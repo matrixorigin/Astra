@@ -48,6 +48,12 @@ const CONTROL_CALLBACK_ATTEMPTS: usize = 2;
 const CALLBACK_ERROR_BODY_LIMIT: usize = 8 * 1024;
 const HEALTH_REQUEST_TIMEOUT_SECS: u64 = 10;
 
+#[derive(Debug, serde::Deserialize)]
+pub struct MemoryListPage {
+    pub items: Vec<Value>,
+    pub next_cursor: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 enum InteractionReceipt {
     Native(tokio::time::Instant),
@@ -735,6 +741,7 @@ impl ThinClient {
         let resp = self
             .http
             .post(url)
+            .timeout(authed_text_request_timeout())
             .header(header::CONTENT_TYPE, "application/json")
             .json(body)
             .send()
@@ -1208,6 +1215,45 @@ impl ThinClient {
             .json(body)
             .send()
             .await?)
+    }
+
+    pub async fn get_memory_list(
+        &self,
+        token: &str,
+        limit: u32,
+        memory_type: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<MemoryListPage, ThinClientError> {
+        let mut url = self.url(paths::MEMORY_LIST)?;
+        url.query_pairs_mut()
+            .append_pair("limit", &limit.to_string());
+        if let Some(memory_type) = memory_type {
+            url.query_pairs_mut()
+                .append_pair("memory_type", memory_type);
+        }
+        if let Some(cursor) = cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        let mut response = self
+            .http
+            .get(url)
+            .headers(self.auth_headers_for(Some(token)).await?)
+            .timeout(authed_text_request_timeout())
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::bounded_api_error(
+                response,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await);
+        }
+        let body = Self::bounded_response_body(
+            &mut response,
+            astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES,
+        )
+        .await?;
+        Ok(serde_json::from_slice(&body)?)
     }
 
     pub async fn post_memory_search_json(
@@ -2008,6 +2054,7 @@ impl ThinClient {
         &self,
         token: &str,
         session_id: &str,
+        include_capacity: bool,
     ) -> Result<
         impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + 'static,
         ThinClientError,
@@ -2017,6 +2064,7 @@ impl ThinClient {
             .http_stream
             .get(url)
             .headers(self.auth_headers_for(Some(token)).await?)
+            .query(&[("include_capacity", include_capacity)])
             .send()
             .await?;
         if !response.status().is_success() {

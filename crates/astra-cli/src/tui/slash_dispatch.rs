@@ -289,6 +289,11 @@ pub(crate) enum MemoryReadRequest {
         api: astra_thin_client::ThinClient,
         profile: Option<String>,
     },
+    List {
+        api: astra_thin_client::ThinClient,
+        profile: Option<String>,
+        args: crate::cli::cli_config::cli_args::MemoryListArgs,
+    },
     Search {
         api: astra_thin_client::ThinClient,
         profile: Option<String>,
@@ -1409,7 +1414,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             let route = match memory_command_route(args) {
                 Ok(route) => route,
                 Err(msg) => {
-                    ctx.show_error(msg.into());
+                    ctx.show_error(msg);
                     return SlashResult::Handled;
                 }
             };
@@ -1444,19 +1449,22 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 ));
             }
 
-            let (query, top_k, stats_view, list_view) = match route {
-                MemoryCommandRoute::Search(query) => (query, 20, false, false),
-                MemoryCommandRoute::List => (
-                    crate::cli::slash::slash_memory::MEMORY_BROWSE_QUERY.to_string(),
-                    crate::cli::slash::slash_memory::MEMORY_BROWSE_TOP_K,
-                    false,
-                    true,
-                ),
+            let (query, top_k, stats_view) = match route {
+                MemoryCommandRoute::Search(query) => (query, 20, false),
+                MemoryCommandRoute::List(args) => {
+                    ctx.show_response("Loading memories…".into());
+                    return SlashResult::background_read(SlashBackgroundRead::Memory(
+                        MemoryReadRequest::List {
+                            api: ctx.api.clone(),
+                            profile: ctx.profile.map(str::to_owned),
+                            args,
+                        },
+                    ));
+                }
                 MemoryCommandRoute::Stats => (
                     crate::cli::slash::slash_memory::MEMORY_BROWSE_QUERY.to_string(),
                     crate::cli::slash::slash_memory::MEMORY_STATS_TOP_K,
                     true,
-                    false,
                 ),
                 MemoryCommandRoute::Session => unreachable!("handled above"),
                 MemoryCommandRoute::Unsupported => unreachable!("handled above"),
@@ -1465,8 +1473,6 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
 
             let progress = if stats_view {
                 "Loading memory stats…"
-            } else if list_view {
-                "Loading memories…"
             } else {
                 "Searching memories…"
             };
@@ -1697,7 +1703,7 @@ pub(crate) fn handle_display_view_result(result: ViewResult, bottom_pane: &mut B
                         memory.content,
                     ],
                 )
-                .with_reopen("/memory"),
+                .with_reopen(&memory.reopen),
             ));
         }
         ViewResult::InsertCommand(command) => {
@@ -2929,7 +2935,7 @@ fn config_command_route(args: &str) -> Result<ConfigCommandRoute, &'static str> 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MemoryCommandRoute {
-    List,
+    List(crate::cli::cli_config::cli_args::MemoryListArgs),
     Search(String),
     Stats,
     Health,
@@ -2950,15 +2956,32 @@ fn skill_command_route(args: &str) -> SkillCommandRoute {
     }
 }
 
-fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, &'static str> {
+fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
     let trimmed = args.trim();
     if trimmed.is_empty() {
-        return Ok(MemoryCommandRoute::List);
+        return Ok(MemoryCommandRoute::List(Default::default()));
     }
 
     let (sub, rest) = split_sub(trimmed);
     match sub {
-        "list" | "ls" if rest.is_empty() => Ok(MemoryCommandRoute::List),
+        "list" | "ls" => {
+            use crate::cli::cli_config::cli_args::{Cli, Command, MemorySubcommand};
+            use clap::Parser;
+            let words = shell_words::split(rest).map_err(|error| error.to_string())?;
+            let cli = Cli::try_parse_from(
+                ["astra", "memory", "list"]
+                    .into_iter()
+                    .chain(words.iter().map(String::as_str)),
+            )
+            .map_err(|error| error.to_string())?;
+            match cli.command {
+                Some(Command::Memory(args)) => match args.command {
+                    Some(MemorySubcommand::List(args)) => Ok(MemoryCommandRoute::List(args)),
+                    _ => unreachable!("parsed a memory list command"),
+                },
+                _ => unreachable!("parsed a memory list command"),
+            }
+        }
         "search" if !rest.is_empty() => Ok(MemoryCommandRoute::Search(rest.to_string())),
         "stats" | "count" if rest.is_empty() => Ok(MemoryCommandRoute::Stats),
         "health" if rest.is_empty() => Ok(MemoryCommandRoute::Health),
@@ -4320,9 +4343,25 @@ mod routing_tests {
 
     #[test]
     fn memory_route_keeps_discovery_actions_native_and_marks_the_rest_unsupported() {
-        assert_eq!(memory_command_route(""), Ok(MemoryCommandRoute::List));
-        assert_eq!(memory_command_route("list"), Ok(MemoryCommandRoute::List));
-        assert_eq!(memory_command_route("ls"), Ok(MemoryCommandRoute::List));
+        for args in ["", "list", "ls"] {
+            assert_eq!(
+                memory_command_route(args),
+                Ok(MemoryCommandRoute::List(Default::default()))
+            );
+        }
+        let listed = memory_command_route(
+            "list --type working --limit 2 --cursor aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .unwrap();
+        assert_eq!(
+            listed,
+            MemoryCommandRoute::List(crate::cli::cli_config::cli_args::MemoryListArgs {
+                memory_type: Some("working".into()),
+                limit: 2,
+                cursor: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            })
+        );
+        assert!(memory_command_route("list --limit 0").is_err());
         assert_eq!(
             memory_command_route("search auth preferences"),
             Ok(MemoryCommandRoute::Search("auth preferences".into()))
@@ -4902,6 +4941,7 @@ mod view_result_tests {
             ViewResult::Memory(crate::tui::bottom_pane::view::MemorySelection {
                 memory_id: "mem-1".into(),
                 content: "remembered fact".into(),
+                reopen: "/memory".into(),
             }),
             &mut state,
             &mut bottom_pane,

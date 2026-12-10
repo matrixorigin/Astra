@@ -1318,6 +1318,10 @@ enum MemoryReadEffect {
         session_id: String,
         result: Box<Result<MemorySessionSurface, String>>,
     },
+    List {
+        args: crate::cli::cli_config::cli_args::MemoryListArgs,
+        result: Result<astra_thin_client::MemoryListPage, String>,
+    },
     Search {
         query: String,
         stats_view: bool,
@@ -1557,7 +1561,7 @@ fn release_work_start_submissions(
         return false;
     }
     if bottom_pane.composer.is_empty() {
-        queued_followup_submissions.extend(pending.drain(..).map(NextTurnSubmission::Interactive));
+        queued_followup_submissions.extend(pending.drain(..).map(NextTurnSubmission::interactive));
         return true;
     }
 
@@ -2232,6 +2236,21 @@ fn dispatch_slash_background_read(
                         result: Box::new(result),
                     })
                 }
+                slash_dispatch::MemoryReadRequest::List { api, profile, args } => {
+                    let token = crate::cli::session::session_runtime::fresh_access_token(
+                        &api,
+                        profile.as_deref(),
+                    )
+                    .await;
+                    let result = match token {
+                        Some(token) => crate::cli::slash::slash_memory::load_memory_list(
+                            &api, &token, &args,
+                        )
+                        .await,
+                        None => Err("Not logged in. Use /login.".to_string()),
+                    };
+                    SlashBackgroundReadEffect::Memory(MemoryReadEffect::List { args, result })
+                }
                 slash_dispatch::MemoryReadRequest::Search {
                     api,
                     profile,
@@ -2346,6 +2365,18 @@ fn apply_memory_read_effect(
                 ));
             }
         },
+        MemoryReadEffect::List { args, result } => match result {
+            Ok(page) => show_memory_browser(
+                page.items,
+                None,
+                Some((args, page.next_cursor)),
+                bottom_pane,
+                chat_widget,
+            ),
+            Err(error) => {
+                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
+            }
+        },
         MemoryReadEffect::Search {
             query,
             stats_view,
@@ -2372,85 +2403,117 @@ fn apply_memory_read_effect(
                 ));
             }
             Ok(memories) => {
-                let mut hidden_session_entries = 0usize;
-                let entries: Vec<_> = memories
-                    .iter()
-                    .filter_map(|memory| {
-                        let content = memory
-                            .get("content")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("?");
-                        if crate::cli::slash::slash_memory::is_session_proto(content) {
-                            hidden_session_entries += 1;
-                            return None;
-                        }
-                        let id = memory
-                            .get("memory_id")
-                            .or_else(|| memory.get("id"))
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        let short_id = &id[..id.len().min(8)];
-                        (!id.is_empty()).then(|| {
-                            (
-                                crate::tui::bottom_pane::list_selection_view::SelectionItem {
-                                    name: crate::cli::slash::slash_memory::format_memory_entry_line(
-                                        memory,
-                                    ),
-                                    description: Some(format!("id:{short_id}")),
-                                    is_current: false,
-                                },
-                                crate::tui::bottom_pane::view::ViewResult::Memory(
-                                    crate::tui::bottom_pane::view::MemorySelection {
-                                        memory_id: id.to_string(),
-                                        content: content.to_string(),
-                                    },
-                                ),
-                            )
-                        })
-                    })
-                    .collect();
-                let (items, results): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
-                if items.is_empty() {
-                    let mut message = "No non-session memories found.".to_string();
-                    if hidden_session_entries > 0 {
-                        message.push_str(" Use /memory session to view session state.");
-                    }
-                    chat_widget
-                        .commit_concurrent_system(history_cell::system::SystemCell::info(message));
-                    return;
-                }
-                let header = format!(
-                    "Memory — {} result{} for: {}{}",
-                    items.len(),
-                    if items.len() == 1 { "" } else { "s" },
-                    query,
-                    if hidden_session_entries > 0 {
-                        format!(
-                            " ({hidden_session_entries} session entr{} hidden)",
-                            if hidden_session_entries == 1 {
-                                "y"
-                            } else {
-                                "ies"
-                            }
-                        )
-                    } else {
-                        String::new()
-                    }
-                );
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    "Opened memory browser",
-                ));
-                bottom_pane.push_view(Box::new(
-                    crate::tui::bottom_pane::list_selection_view::ListSelectionView::new(
-                        items,
-                        Some(header),
-                    )
-                    .with_results(results)
-                    .with_footer_hint("↑↓ select · Enter open · Esc close · Type to filter"),
-                ));
+                show_memory_browser(memories, Some(&query), None, bottom_pane, chat_widget)
             }
         },
     }
+}
+
+fn show_memory_browser(
+    memories: Vec<serde_json::Value>,
+    query: Option<&str>,
+    page: Option<(
+        crate::cli::cli_config::cli_args::MemoryListArgs,
+        Option<String>,
+    )>,
+    bottom_pane: &mut BottomPane,
+    chat_widget: &mut chat_widget::ChatWidget,
+) {
+    use crate::tui::bottom_pane::list_selection_view::{ListSelectionView, SelectionItem};
+    use crate::tui::bottom_pane::view::{MemorySelection, ViewResult};
+
+    let mut hidden = 0usize;
+    let mut items = Vec::new();
+    let mut results = Vec::new();
+    let reopen = page
+        .as_ref()
+        .map(|(args, _)| memory_list_command(args, args.cursor.as_deref()))
+        .unwrap_or_else(|| "/memory".into());
+    for memory in &memories {
+        let content = memory
+            .get("content")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?");
+        if crate::cli::slash::slash_memory::is_session_proto(content) {
+            hidden += 1;
+            continue;
+        }
+        let Some(id) = crate::cli::slash::slash_memory::memory_result_id(memory) else {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
+                "Memory service returned a record without an ID",
+            ));
+            return;
+        };
+        items.push(SelectionItem {
+            name: crate::cli::slash::slash_memory::format_memory_entry_line(memory),
+            description: Some(format!("id:{}", id.chars().take(8).collect::<String>())),
+            is_current: false,
+        });
+        results.push(ViewResult::Memory(MemorySelection {
+            memory_id: id.to_string(),
+            content: content.to_string(),
+            reopen: reopen.clone(),
+        }));
+    }
+    let visible = items.len();
+    if let Some((args, Some(cursor))) = page {
+        items.push(SelectionItem {
+            name: "Next page".to_string(),
+            description: Some("Prepare the next page command; press Enter to load".to_string()),
+            is_current: false,
+        });
+        results.push(ViewResult::InsertCommand(memory_list_command(
+            &args,
+            Some(&cursor),
+        )));
+    }
+    if items.is_empty() {
+        let message = if hidden > 0 {
+            "No non-session memories found. Use /memory session to view session state."
+        } else {
+            "No memories found."
+        };
+        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
+        return;
+    }
+    let mut header = format!(
+        "Memory — {visible} result{}",
+        if visible == 1 { "" } else { "s" }
+    );
+    if let Some(query) = query {
+        header.push_str(&format!(" for: {query}"));
+    }
+    if hidden > 0 {
+        header.push_str(&format!(
+            " ({hidden} session entr{} hidden)",
+            if hidden == 1 { "y" } else { "ies" }
+        ));
+    }
+    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
+        "Opened memory browser",
+    ));
+    bottom_pane.push_view(Box::new(
+        ListSelectionView::new(items, Some(header))
+            .with_results(results)
+            .with_footer_hint(
+                "↑↓ select · Enter open or prepare next · Esc close · Type to filter",
+            ),
+    ));
+}
+
+fn memory_list_command(
+    args: &crate::cli::cli_config::cli_args::MemoryListArgs,
+    cursor: Option<&str>,
+) -> String {
+    let mut command = "/memory list".to_string();
+    if let Some(memory_type) = &args.memory_type {
+        command.push_str(&format!(" --type {}", shell_words::quote(memory_type)));
+    }
+    command.push_str(&format!(" --limit {}", args.limit));
+    if let Some(cursor) = cursor {
+        command.push_str(&format!(" --cursor {}", shell_words::quote(cursor)));
+    }
+    command
 }
 
 fn apply_slash_background_read_effect(
@@ -3378,7 +3441,7 @@ fn settle_followup_submissions(
         queued_followups.extend(
             unapplied_current_turn
                 .into_iter()
-                .map(NextTurnSubmission::Interactive),
+                .map(NextTurnSubmission::interactive),
         );
         queued_followups.append(post_output_current_turn);
         return None;
@@ -3388,7 +3451,7 @@ fn settle_followup_submissions(
     restored.extend(
         unapplied_current_turn
             .into_iter()
-            .map(NextTurnSubmission::Interactive),
+            .map(NextTurnSubmission::interactive),
     );
     restored.append(post_output_current_turn);
     (!restored.is_empty()).then_some(restored)
@@ -3415,7 +3478,15 @@ fn restore_queued_input(entries: VecDeque<NextTurnSubmission>, bottom_pane: &mut
     let mut interactive = Vec::new();
     for entry in entries {
         match entry {
-            NextTurnSubmission::Interactive(text) => interactive.push(text),
+            NextTurnSubmission::Interactive { text, scope } => match scope {
+                None => interactive.push(text),
+                Some(scope) => {
+                    if !interactive.is_empty() {
+                        bottom_pane.restore_inputs_into_composer(std::mem::take(&mut interactive));
+                    }
+                    bottom_pane.restore_scoped_input(text, scope);
+                }
+            },
             NextTurnSubmission::Guidance(intent) => {
                 bottom_pane.retain_returned_root_guidance(intent);
             }
@@ -3637,8 +3708,23 @@ fn consume_queued_handoff(
         return None;
     }
     let next = queue.pop_front()?;
+    if let NextTurnSubmission::Interactive {
+        scope: Some(scope), ..
+    } = &next
+        && !scope.permits_handoff(current_attachment.0, current_attachment.1)
+    {
+        queue.push_front(next);
+        restore_queued_input(std::mem::take(queue), bottom_pane);
+        chat_widget.commit_system(history_cell::system::SystemCell::info(
+            "The sign-in or Session changed. Unsent messages were kept for review.",
+        ));
+        return None;
+    }
     if let NextTurnSubmission::Guidance(intent) = &next
-        && !bottom_pane.can_restore_root_guidance(intent)
+        && (!bottom_pane.can_restore_root_guidance(intent)
+            || intent.root_scope().is_some_and(|scope| {
+                !scope.permits_handoff(current_attachment.0, current_attachment.1)
+            }))
     {
         queue.push_front(next);
         restore_queued_input(std::mem::take(queue), bottom_pane);
@@ -3721,7 +3807,7 @@ fn admit_idle_followup(
     if !submission_starts_conversation(text) || queued_followup_submissions.is_empty() {
         return false;
     }
-    queued_followup_submissions.push_back(NextTurnSubmission::Interactive(text.to_string()));
+    queued_followup_submissions.push_back(NextTurnSubmission::interactive(text.to_string()));
     true
 }
 
@@ -5716,15 +5802,19 @@ impl AgentActionAuth {
         owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
         turn_auth: Option<ActiveTurnAuth>,
     ) -> Self {
-        match turn_auth {
-            Some(auth) => Self::Active(auth),
-            None => Self::Presented(
-                crate::cli::session::session_runtime::capture_presented_auth(
-                    owner.profile_name.as_deref(),
-                    owner,
-                ),
-            ),
+        if let Some((run, auth)) = turn_auth
+            && (run.borrow().is_some() || auth.borrow().is_some())
+        {
+            return Self::Active((run, auth));
         }
+        // An unbound attempt without credentials cannot own a selected
+        // durable Run. Use the same owner-bound action as the idle workbench.
+        Self::Presented(
+            crate::cli::session::session_runtime::capture_presented_auth(
+                owner.profile_name.as_deref(),
+                owner,
+            ),
+        )
     }
 
     async fn resolve(
@@ -9483,6 +9573,8 @@ fn apply_restore_input_request(
             }]),
             bottom_pane,
         );
+    } else if let Some(scope) = &request.scope {
+        bottom_pane.restore_scoped_input(request.text.clone(), scope.clone());
     } else {
         bottom_pane.restore_into_composer(&request.text);
     }
@@ -11087,8 +11179,9 @@ pub(crate) async fn run_tui_session(
                         let runtime_notification_submission =
                             runtime_notification_event && runtime_notification_turn_pending;
                         let queued_replay = matches!(event, TuiEvent::QueuedSubmission(_));
-                        let (continuation, bottom_pane_action) = match event {
+                        let (continuation, bottom_pane_action, queued_owner) = match event {
                             TuiEvent::QueuedSubmission(context) => {
+                                let queued_context_owner = context.owner.clone();
                                 let mut gate = followup_release_gate(model_catalog_loading, background_reads.in_flight);
                                 gate.foreground_busy = !login_tasks.is_empty();
                                 let next = consume_queued_handoff(
@@ -11101,10 +11194,15 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 };
                                 match next {
-                                    NextTurnSubmission::Interactive(text) => (None, BottomPaneAction::SubmitInput(text)),
-                                    NextTurnSubmission::Guidance(intent) => (None, BottomPaneAction::SubmitInput(
-                                        intent.composer_text().into_owned())),
-                                    NextTurnSubmission::Conversation { target, content } => (Some(target), BottomPaneAction::SubmitInput(content)),
+                                    NextTurnSubmission::Interactive { text, scope } => (None, BottomPaneAction::SubmitInput(text), Some(scope.map_or(queued_context_owner.clone(), |scope| scope.owner()))),
+                                    NextTurnSubmission::Guidance(intent) => {
+                                        let owner = intent.root_scope().map_or(queued_context_owner, |scope| scope.owner());
+                                        (None, BottomPaneAction::SubmitInput(intent.composer_text().into_owned()), Some(owner))
+                                    },
+                                    NextTurnSubmission::Conversation { target, content } => {
+                                        let owner = target.0.owner.clone();
+                                        (Some(target), BottomPaneAction::SubmitInput(content), Some(owner))
+                                    },
                                 }
                             }
                             TuiEvent::Key(key, input_at) => {
@@ -11240,7 +11338,7 @@ pub(crate) async fn run_tui_session(
                         } else {
                             bottom_pane.handle_session_key_at(key, input_at, chat_widget.history())
                         };
-                                (None, bottom_pane_action)
+                                (None, bottom_pane_action, None)
                             }
                             _ => unreachable!("only submission events enter this branch"),
                         };
@@ -11886,7 +11984,7 @@ pub(crate) async fn run_tui_session(
                                     let turn_model_choice = state.model.clone();
                                     let turn_model_session = state.session_id.clone();
                                     let turn_model_epoch = state.session_attachment_epoch;
-                                    let turn_model_owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                                    let turn_model_owner = queued_owner.unwrap_or_else(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot);
                                     let mut staged_model: Option<NextModelSelection> = None;
                                     let mut pending_active_plan: Option<PendingActivePlan> = None;
                                     let mut applied_active_plan = false;
@@ -11954,6 +12052,7 @@ pub(crate) async fn run_tui_session(
                                                 attachment_epoch: target.0.attachment_epoch,
                                             }),
                                             post_commit_tx: Some(turn_post_commit_tx.clone()),
+                                            run_observer: Some((&server_agent_observer, &turn_model_owner)),
                                             explain_analyze_terminal_degraded: Some(
                                                 explain_analyze_terminal_degraded.as_ref(),
                                             ),
@@ -11963,17 +12062,74 @@ pub(crate) async fn run_tui_session(
                                             restore_input_queue.clone(),
                                             turn_submission_id.clone(),
                                             continuation.clone(),
+                                            Some(turn_scope.clone()),
                                         );
                                         // Authentication is part of the polled turn future, not
                                         // an await in the UI event handler. Slow refreshes therefore
                                         // leave transcript, composer, resize, and interrupt input
                                         // responsive while the visible state remains `Sending`.
                                         let fut = async {
-                                            let access = if let Some(target) = &continuation {
-                                                crate::cli::session::session_runtime::owner_access_token(turn_api, &target.0.owner, None)
-                                                    .await.ok_or(crate::cli::session::session_runtime::AccessMiss::NotLoggedIn)
+                                            let auth = if let Some(target) = &continuation {
+                                                Some(crate::cli::session::session_runtime::AdmittedAuth::Owner(target.0.owner.clone()))
                                             } else {
-                                                crate::cli::session::session_runtime::presented_access_token(turn_api, profile).await
+                                                crate::cli::session::session_runtime::capture_presented_auth(profile, &turn_model_owner)
+                                            };
+                                            let access = if let Some(auth) = auth {
+                                                let mut announced = false;
+                                                let mut retry_delay = Duration::from_millis(250);
+                                                loop {
+                                                    let attempt = tokio::select! {
+                                                        biased;
+                                                        _ = tui_cancel_token.cancelled() => break None,
+                                                        result = auth.access_token_result(turn_api, None) => result,
+                                                    };
+                                                    match attempt {
+                                                        Err(miss) if miss.is_transient() => {
+                                                            if !announced {
+                                                                crate::cli::ui_adapter::ReplUiAdapter::show_info(
+                                                                    &mut tui_ui,
+                                                                    if miss == crate::cli::session::session_runtime::AccessMiss::NetworkUnavailable {
+                                                                        "Waiting for the sign-in service to reconnect…"
+                                                                    } else {
+                                                                        "Waiting for your sign-in to become available…"
+                                                                    },
+                                                                );
+                                                                announced = true;
+                                                            }
+                                                            if miss == crate::cli::session::session_runtime::AccessMiss::NetworkUnavailable {
+                                                                retry_delay = retry_delay.max(Duration::from_secs(1));
+                                                            }
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = tui_cancel_token.cancelled() => break None,
+                                                                _ = tokio::time::sleep(retry_delay) => {}
+                                                            }
+                                                            let cap = if miss == crate::cli::session::session_runtime::AccessMiss::NetworkUnavailable {
+                                                                Duration::from_secs(30)
+                                                            } else {
+                                                                Duration::from_secs(2)
+                                                            };
+                                                            retry_delay = (retry_delay * 2).min(cap);
+                                                        }
+                                                        result => break Some(result),
+                                                    }
+                                                }
+                                            } else {
+                                                Some(Err(crate::cli::session::session_runtime::AccessMiss::NotLoggedIn))
+                                            };
+                                            let Some(access) = access else {
+                                                if !runtime_notification_submission {
+                                                    crate::cli::ui_adapter::ReplUiAdapter::show_info(
+                                                        &mut tui_ui,
+                                                        "Stopped waiting. Your message was not sent.",
+                                                    );
+                                                    let _ = crate::cli::ui_adapter::ReplUiAdapter::restore_input(
+                                                        &mut tui_ui,
+                                                        plan_command.as_deref().unwrap_or(&submit_text),
+                                                        state.session_id.as_deref(),
+                                                    );
+                                                }
+                                                return Ok(crate::cli::turn::turn_entry::InteractiveTurnOutcome::NotStarted);
                                             };
                                             let (token, missing_access) = match access {
                                                 Ok(token) => (Some(token), crate::cli::session::session_runtime::AccessMiss::NotLoggedIn),
@@ -13722,7 +13878,8 @@ pub(crate) async fn run_tui_session(
 
                                     drop(active_remote_run_id);
                                     let first_bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
-                                    let same_turn_scope = turn_model_owner.is_current() && model_selection_attachment_matches(
+                                    let presented_owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                                    let same_turn_scope = turn_model_owner == presented_owner && turn_model_owner.is_current() && model_selection_attachment_matches(
                                         turn_model_session.as_deref(), turn_model_epoch,
                                         state.session_id.as_deref(), state.session_attachment_epoch,
                                         first_bound_session.as_deref().unwrap_or(""),
@@ -13834,7 +13991,7 @@ pub(crate) async fn run_tui_session(
                                         turn_result,
                                         Ok(crate::cli::turn::turn_entry::InteractiveTurnOutcome::Completed(_))
                                     );
-                                    let should_start_followups = !guidance_handoff_blocked
+                                    let should_start_followups = same_turn_scope && !guidance_handoff_blocked
                                         && !bottom_pane.has_turn_guidance_needing_attention(&turn_submission_id)
                                         && should_start_queued_followups(
                                         turn_succeeded,
@@ -15851,7 +16008,7 @@ mod tests {
     fn interactive_queue<const N: usize>(items: [String; N]) -> VecDeque<NextTurnSubmission> {
         items
             .into_iter()
-            .map(NextTurnSubmission::Interactive)
+            .map(NextTurnSubmission::interactive)
             .collect()
     }
 
@@ -15859,7 +16016,7 @@ mod tests {
         items
             .into_iter()
             .map(|item| match item {
-                NextTurnSubmission::Interactive(text) => text,
+                NextTurnSubmission::Interactive { text, .. } => text,
                 NextTurnSubmission::Guidance(intent) => intent.composer_text().into_owned(),
                 NextTurnSubmission::Conversation { .. } => panic!("expected interactive custody"),
             })
@@ -15904,7 +16061,7 @@ mod tests {
                         target,
                         content: "instruction A".into()
                     },
-                    NextTurnSubmission::Interactive(later.into()),
+                    NextTurnSubmission::interactive(later.into()),
                 ])
             );
             assert!(pane.take_queued_next_turn_submissions().is_empty());
@@ -15941,7 +16098,7 @@ mod tests {
                 &mut armed,
                 followup_release_gate(false, 0)
             ),
-            Some(NextTurnSubmission::Interactive("first".into())),
+            Some(NextTurnSubmission::interactive("first".into())),
         );
         armed = true;
         assert_eq!(
@@ -16041,6 +16198,7 @@ mod tests {
             queue.clone(),
             "continuation-submission",
             Some(target.clone()),
+            None,
         );
         assert!(ui_adapter::ReplUiAdapter::restore_input(
             &mut adapter,
@@ -17235,6 +17393,7 @@ mod tests {
         let request = RestoreInputRequest {
             text: "rejected message".into(),
             continuation: None,
+            scope: None,
             session_id: Some("session-a".into()),
             submission_id: "submission-a".into(),
         };
@@ -17262,6 +17421,7 @@ mod tests {
         let stale = RestoreInputRequest {
             text: "stale session message".into(),
             continuation: None,
+            scope: None,
             session_id: Some("session-old".into()),
             submission_id: "submission-old".into(),
         };
@@ -17278,6 +17438,7 @@ mod tests {
         let later = RestoreInputRequest {
             text: "another rejected message".into(),
             continuation: None,
+            scope: None,
             session_id: Some("session-a".into()),
             submission_id: "submission-b".into(),
         };
@@ -17300,6 +17461,7 @@ mod tests {
         let request = RestoreInputRequest {
             text: "first message".into(),
             continuation: None,
+            scope: None,
             session_id: Some("server-assigned-session".into()),
             submission_id: "active-submission".into(),
         };
@@ -18197,7 +18359,7 @@ mod tests {
         merge_unsubmitted_guidance(&mut queued, pane.finish_turn_user_intents("turn"));
         assert_eq!(
             queued.pop_front(),
-            Some(NextTurnSubmission::Interactive("/session".into()))
+            Some(NextTurnSubmission::interactive("/session".into()))
         );
         assert!(
             matches!(queued.pop_front(), Some(NextTurnSubmission::Guidance(intent)) if intent.text == "later question")
@@ -19042,6 +19204,7 @@ mod tests {
                 observed_at: "2026-10-07T00:00:00Z".into(),
                 node_limit: 2,
                 truncated: false,
+                run_execution_active: Some(true),
                 runs: vec![root, child],
             }),
         }
@@ -20173,7 +20336,7 @@ mod tests {
         let action = pane.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
         assert!(queue_explicit_active_followup(&action, &mut pane));
         let mut queue = pane.take_queued_next_turn_submissions();
-        queue.push_back(NextTurnSubmission::Interactive("second".into()));
+        queue.push_back(NextTurnSubmission::interactive("second".into()));
         // A stale paste tail is consumed without creating a new draft.
         assert!(matches!(
             pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
@@ -20187,13 +20350,13 @@ mod tests {
         assert!(pane.composer.is_empty());
         assert_eq!(
             replay_one_for_test(&mut queue, &mut pane, &mut chat),
-            Some(NextTurnSubmission::Interactive("pasted request".into()))
+            Some(NextTurnSubmission::interactive("pasted request".into()))
         );
         assert!(pane.composer.is_empty());
         assert_eq!(queue, interactive_queue(["second".into()]));
         assert_eq!(
             replay_one_for_test(&mut queue, &mut pane, &mut chat),
-            Some(NextTurnSubmission::Interactive("second".into()))
+            Some(NextTurnSubmission::interactive("second".into()))
         );
         assert!(replay_one_for_test(&mut queue, &mut pane, &mut chat).is_none());
     }
@@ -20277,7 +20440,7 @@ mod tests {
             if case == "ready" {
                 assert_eq!(
                     result,
-                    Some(NextTurnSubmission::Interactive("accepted".into()))
+                    Some(NextTurnSubmission::interactive("accepted".into()))
                 );
                 assert!(queue.is_empty());
             } else {
@@ -20342,7 +20505,7 @@ mod tests {
             &mut armed,
             followup_release_gate(false, 0),
         );
-        assert_eq!(next, Some(NextTurnSubmission::Interactive("older".into())));
+        assert_eq!(next, Some(NextTurnSubmission::interactive("older".into())));
         assert_eq!(queue, interactive_queue(["new physical submission".into()]));
     }
 
@@ -20363,7 +20526,7 @@ mod tests {
         for raw in texts {
             assert_eq!(
                 replay_one_for_test(&mut queue, &mut pane, &mut chat),
-                Some(NextTurnSubmission::Interactive(raw.into()))
+                Some(NextTurnSubmission::interactive(raw.into()))
             );
         }
         assert!(queue.is_empty());
@@ -20420,7 +20583,7 @@ mod tests {
             turn_settlement_followup_handoff(&mut followups, &mut pane, &mut chat, false, 0,),
             QueuedFollowupHandoff::SubmitNext,
         );
-        let Some(NextTurnSubmission::Interactive(text)) =
+        let Some(NextTurnSubmission::Interactive { text, .. }) =
             replay_one_for_test(&mut followups, &mut pane, &mut chat)
         else {
             panic!("ready head must dispatch");
@@ -20887,7 +21050,7 @@ mod tests {
             turn_settlement_followup_handoff(&mut queued, &mut pane, &mut chat, false, 0,),
             QueuedFollowupHandoff::SubmitNext
         );
-        let Some(NextTurnSubmission::Interactive(replayed)) =
+        let Some(NextTurnSubmission::Interactive { text: replayed, .. }) =
             replay_one_for_test(&mut queued, &mut pane, &mut chat)
         else {
             panic!("ready head must dispatch");
@@ -23588,7 +23751,7 @@ mod tests {
                 .take_queued_next_turn_submissions()
                 .into_iter()
                 .collect::<Vec<_>>(),
-            vec![NextTurnSubmission::Interactive("queued follow-up".into())],
+            vec![NextTurnSubmission::interactive("queued follow-up".into())],
             "opening `/tasks` must leave the next-turn FIFO untouched"
         );
 
@@ -24797,10 +24960,10 @@ mod tests {
             let unsent = pane.finish_turn_user_intents("turn");
             let mut queue = pane.take_queued_next_turn_submissions();
             merge_unsubmitted_guidance(&mut queue, unsent);
-            assert_eq!(
+            assert!(matches!(
                 queue.pop_front(),
-                Some(NextTurnSubmission::Interactive("/session".into()))
-            );
+                Some(NextTurnSubmission::Interactive { text, scope: Some(_) }) if text == "/session"
+            ));
             state.set_session_id("session-b");
             let mut widget = chat_widget::ChatWidget::new("session-b");
             assert_eq!(
@@ -31154,6 +31317,77 @@ mod tests {
     }
 
     #[test]
+    fn memory_list_can_continue_when_the_page_only_contains_session_records() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut bottom_pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("session-memory");
+        let args = crate::cli::cli_config::cli_args::MemoryListArgs {
+            memory_type: Some("working".into()),
+            limit: 2,
+            cursor: None,
+        };
+        apply_memory_read_effect(
+            MemoryReadEffect::List {
+                args: args.clone(),
+                result: Ok(astra_thin_client::MemoryListPage {
+                    items: vec![
+                        serde_json::json!({"memory_id":"session", "content":"[@session/active] hidden"}),
+                    ],
+                    next_cursor: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                }),
+            },
+            &mut bottom_pane,
+            &mut widget,
+        );
+        let rendered = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(rendered.contains("Next page"), "{rendered}");
+        assert!(rendered.contains("1 session entry hidden"), "{rendered}");
+        let BottomPaneAction::ViewCompleted {
+            result: Some(result),
+            ..
+        } = bottom_pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("next page must produce a command")
+        };
+        let crate::tui::bottom_pane::view::ViewResult::InsertCommand(command) = result else {
+            panic!("next page must prepare a list command")
+        };
+        assert_eq!(
+            command,
+            "/memory list --type working --limit 2 --cursor aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+
+        apply_memory_read_effect(
+            MemoryReadEffect::List {
+                args: crate::cli::cli_config::cli_args::MemoryListArgs {
+                    cursor: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                    ..args
+                },
+                result: Ok(astra_thin_client::MemoryListPage {
+                    items: vec![
+                        serde_json::json!({"memory_id":"older", "memory_type":"working", "content":"older user memory"}),
+                    ],
+                    next_cursor: None,
+                }),
+            },
+            &mut bottom_pane,
+            &mut widget,
+        );
+        let rendered = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(rendered.contains("older user memory"), "{rendered}");
+        assert!(!rendered.contains("Next page"), "{rendered}");
+        let BottomPaneAction::ViewCompleted {
+            result: Some(crate::tui::bottom_pane::view::ViewResult::Memory(memory)),
+            ..
+        } = bottom_pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("memory must open its details")
+        };
+        assert_eq!(memory.reopen, command);
+    }
+
+    #[test]
     fn background_session_memory_keeps_snapshot_and_status_as_separate_facts() {
         let mut bottom_pane = BottomPane::new();
         let mut widget = chat_widget::ChatWidget::new("session-memory");
@@ -31494,7 +31728,8 @@ mod tests {
             let effective = slash_dispatch::parse_submission(raw).text();
             let queue: RestoreInputQueue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
             let (tx, _rx) = tokio::sync::mpsc::channel(8);
-            let mut ui = ui_adapter::TuiUiAdapter::new(tx, queue.clone(), "escaped-submit", None);
+            let mut ui =
+                ui_adapter::TuiUiAdapter::new(tx, queue.clone(), "escaped-submit", None, None);
             let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
             let mut state = crate::cli::session::session_state::SessionState::default();
             let outcome = crate::cli::turn::turn_entry::handle_chat_input_with_ui(
@@ -31506,6 +31741,7 @@ mod tests {
                     api: &api,
                     profile: None,
                     post_commit_tx: None,
+                    run_observer: None,
                     admission: None,
                     explain_analyze_terminal_degraded: None,
                 },
@@ -31629,7 +31865,7 @@ mod tests {
                     SubmissionProjection::Conversation(&expected)
                 );
             }
-            let queued = VecDeque::from([NextTurnSubmission::Interactive(raw.to_string())]);
+            let queued = VecDeque::from([NextTurnSubmission::interactive(raw.to_string())]);
             assert_eq!(queued.front().unwrap().text(), raw, "queue keeps raw input");
             let mut widget = chat_widget::ChatWidget::new(String::new());
             commit_submission_projection(&mut widget, raw);
@@ -34129,7 +34365,7 @@ mod tests {
             .and(path("/chat/runs/child"))
             .and(header("authorization", "Bearer gateway-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
-            .expect(2)
+            .expect(3)
             .mount(&server)
             .await;
         #[derive(Debug)]
@@ -34178,6 +34414,18 @@ mod tests {
             None,
         );
         let idle_control_auth = AgentActionAuth::capture(&owner, None);
+        let (_unbound_run_tx, unbound_run_rx) = tokio::sync::watch::channel(None);
+        let (_unbound_auth_tx, unbound_auth_rx) = tokio::sync::watch::channel(None);
+        let unbound_control_auth =
+            AgentActionAuth::capture(&owner, Some((unbound_run_rx, unbound_auth_rx)));
+        let (_preparing_run_tx, preparing_run_rx) = tokio::sync::watch::channel(None);
+        let (_preparing_auth_tx, preparing_auth_rx) = tokio::sync::watch::channel(Some(
+            crate::cli::session::session_runtime::AdmittedAuth::new("gateway-token", None),
+        ));
+        assert!(matches!(
+            AgentActionAuth::capture(&owner, Some((preparing_run_rx, preparing_auth_rx))),
+            AgentActionAuth::Active(_)
+        ));
         // The user opened the composer during the turn, but submitted only
         // after it finished and ambient selection had changed to the profile.
         drop(run_tx);
@@ -34224,6 +34472,20 @@ mod tests {
                 &api,
                 &owner,
                 target.0.auth.clone()
+            )
+            .await,
+            Ok(AgentControlExecution::Applied(_))
+        ));
+        assert!(matches!(
+            execute_agent_control(
+                crate::tui::agent_run_projection::AgentControlTarget::DurableRun {
+                    run_id: "child".into()
+                },
+                astra_thin_client::SessionRunAction::Cancel,
+                None,
+                &api,
+                &owner,
+                unbound_control_auth,
             )
             .await,
             Ok(AgentControlExecution::Applied(_))

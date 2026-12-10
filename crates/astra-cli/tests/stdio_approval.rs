@@ -153,23 +153,30 @@ async fn initialize_chat_action_scope(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_cli_and_legacy_stdio_clean_root_answers_for_display() {
     for completed in [true, false] {
-        for args in [
-            [
-                "chat",
-                "--no-resume",
-                "--permission-mode",
-                "auto",
-                "--message",
-                "Report the saved result.",
-            ]
-            .as_slice(),
-            [
-                "--print",
-                "--output-format",
-                "text",
-                "Report the saved result.",
-            ]
-            .as_slice(),
+        for (args, displays_partial) in [
+            (
+                [
+                    "chat",
+                    "--no-resume",
+                    "--permission-mode",
+                    "auto",
+                    "--message",
+                    "Report the saved result.",
+                ]
+                .as_slice(),
+                true,
+            ),
+            (
+                [
+                    "--print",
+                    "--output-format",
+                    "text",
+                    "Report the saved result.",
+                ]
+                .as_slice(),
+                true,
+            ),
+            (["--yes", "Report the saved result."].as_slice(), false),
         ] {
             let mock = if completed {
                 let mock =
@@ -208,10 +215,14 @@ async fn ordinary_cli_and_legacy_stdio_clean_root_answers_for_display() {
                 completed,
                 "{args:?}: {stdout} {stderr}"
             );
-            assert!(
-                stdout.contains(DISPLAY_ROOT_ANSWER),
-                "{args:?}: {stdout} {stderr}"
-            );
+            // The positional entrypoint reports a failed Run without rendering
+            // its partial answer. The other entrypoints expose that answer.
+            if completed || displays_partial {
+                assert!(
+                    stdout.contains(DISPLAY_ROOT_ANSWER),
+                    "{args:?}: {stdout} {stderr}"
+                );
+            }
             assert!(!stdout.contains("private draft"), "{args:?}: {stdout}");
             let requests = mock.received_requests();
             assert_eq!(requests.len(), 1);

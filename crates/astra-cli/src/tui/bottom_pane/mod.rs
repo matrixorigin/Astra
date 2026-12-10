@@ -77,20 +77,23 @@ const MAX_PENDING_INTENTS: usize = 64;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 
 enum UnsentDraft {
-    Returned(String),
+    Returned {
+        text: String,
+        scope: Option<Arc<RootIntentScope>>,
+    },
     Parked(String),
 }
 
 impl UnsentDraft {
     fn text(&self) -> &str {
         match self {
-            Self::Returned(text) | Self::Parked(text) => text,
+            Self::Returned { text, .. } | Self::Parked(text) => text,
         }
     }
 
     fn into_text(self) -> String {
         match self {
-            Self::Returned(text) | Self::Parked(text) => text,
+            Self::Returned { text, .. } | Self::Parked(text) => text,
         }
     }
 }
@@ -101,7 +104,10 @@ enum ModelCatalogState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NextTurnSubmission {
-    Interactive(String),
+    Interactive {
+        text: String,
+        scope: Option<Arc<RootIntentScope>>,
+    },
     Guidance(PendingUserIntent),
     Conversation {
         target: crate::tui::event_loop::SessionContinuationTarget,
@@ -110,9 +116,13 @@ pub(crate) enum NextTurnSubmission {
 }
 
 impl NextTurnSubmission {
+    pub(crate) fn interactive(text: String) -> Self {
+        Self::Interactive { text, scope: None }
+    }
+
     pub(crate) fn text(&self) -> &str {
         match self {
-            Self::Interactive(text) => text,
+            Self::Interactive { text, .. } => text,
             Self::Guidance(intent) => &intent.text,
             Self::Conversation { content, .. } => content,
         }
@@ -324,6 +334,15 @@ impl RootIntentScope {
             }
             None => session_id.is_none() && epoch == self.attachment_epoch,
         }
+    }
+
+    pub(crate) fn owner(&self) -> crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot {
+        self.owner.clone()
+    }
+
+    pub(crate) fn permits_handoff(&self, session_id: Option<&str>, epoch: u64) -> bool {
+        self.owner == crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()
+            && self.attached_in(session_id, epoch)
     }
 
     fn same_session(&self, other: &Self) -> bool {
@@ -564,6 +583,9 @@ impl BottomPane {
         });
         self.detached_editor_limit_notice |= lost_edits;
         self.session_attachment = Some((session_id.map(str::to_owned), epoch));
+        if self.composer.is_empty() {
+            self.restore_next_draft();
+        }
     }
 
     /// Check an explicit switch before changing sessions. None denotes a
@@ -719,6 +741,9 @@ impl BottomPane {
             .iter()
             .filter(|entry| match entry {
                 NextTurnSubmission::Guidance(intent) => self.intent_is_visible(intent),
+                NextTurnSubmission::Interactive {
+                    scope: Some(scope), ..
+                } => self.root_scope_visible(scope),
                 _ => true,
             })
     }
@@ -1677,12 +1702,34 @@ impl BottomPane {
                 let draft = if self.composer.is_history_search_active() {
                     UnsentDraft::Parked(text.to_owned())
                 } else {
-                    UnsentDraft::Returned(text.to_owned())
+                    UnsentDraft::Returned {
+                        text: text.to_owned(),
+                        scope: None,
+                    }
                 };
                 self.restored_drafts.push_back(draft);
             }
         }
         self.restore_next_draft();
+    }
+
+    pub(crate) fn restore_scoped_input(&mut self, text: String, scope: Arc<RootIntentScope>) {
+        if !text.trim().is_empty() {
+            self.restored_drafts.push_back(UnsentDraft::Returned {
+                text,
+                scope: Some(scope),
+            });
+            self.restore_next_draft();
+        }
+    }
+
+    fn draft_is_visible(&self, draft: &UnsentDraft) -> bool {
+        match draft {
+            UnsentDraft::Returned {
+                scope: Some(scope), ..
+            } => self.root_scope_visible(scope),
+            UnsentDraft::Returned { scope: None, .. } | UnsentDraft::Parked(_) => true,
+        }
     }
 
     fn restore_next_draft(&mut self) -> bool {
@@ -1692,20 +1739,26 @@ impl BottomPane {
                 && !parse_submission(text).is_command()
                 && crate::cli::turn::turn_entry::shell_input_body(text).is_none()
         };
-        if self.restored_drafts.is_empty()
-            || self.composer.paste_burst_active()
-            || self.composer.is_history_search_active()
-        {
+        if self.composer.paste_burst_active() || self.composer.is_history_search_active() {
             return false;
         }
+        let Some(first_visible) = self
+            .restored_drafts
+            .iter()
+            .position(|draft| self.draft_is_visible(draft))
+        else {
+            return false;
+        };
+        // Keep drafts for other owners or Sessions parked in place. Work on
+        // the visible suffix once, rather than rescanning it for every merge.
+        let mut visible_suffix = self.restored_drafts.split_off(first_visible);
         let mut raw = self.composer.text();
         let had_visible_draft = !raw.is_empty();
         let mut changed = false;
         let compatible = if !had_visible_draft {
-            raw = self
-                .restored_drafts
+            raw = visible_suffix
                 .pop_front()
-                .expect("nonempty drafts")
+                .expect("visible draft")
                 .into_text();
             changed = true;
             conversation(&raw)
@@ -1716,16 +1769,20 @@ impl BottomPane {
             // Keep the first fragment's composer encoding and paste placeholders.
             // Only later fragments lose their leading literal escape; they no
             // longer occupy a command boundary in the combined conversation.
-            while self.restored_drafts.front().is_some_and(|draft| {
-                (!had_visible_draft || matches!(draft, UnsentDraft::Returned(_)))
-                    && conversation(draft.text())
-            }) {
-                let next = self.restored_drafts.pop_front().expect("checked front");
+            while let Some(draft) = visible_suffix.front() {
+                if !self.draft_is_visible(draft)
+                    || (had_visible_draft && matches!(draft, UnsentDraft::Parked(_)))
+                    || !conversation(draft.text())
+                {
+                    break;
+                }
+                let next = visible_suffix.pop_front().expect("visible draft");
                 raw.push_str("\n\n");
                 raw.push_str(parse_submission(next.text()).text());
                 changed = true;
             }
         }
+        self.restored_drafts.append(&mut visible_suffix);
         if changed {
             self.replace_composer_text(&raw);
         }
@@ -1821,8 +1878,11 @@ impl BottomPane {
         if text.trim().is_empty() {
             return false;
         }
-        self.queued_next_turn_submissions
-            .push_back(NextTurnSubmission::Interactive(text));
+        let submission = NextTurnSubmission::Interactive {
+            text,
+            scope: self.active_root_scope.clone(),
+        };
+        self.queued_next_turn_submissions.push_back(submission);
         true
     }
 
@@ -3949,7 +4009,11 @@ impl BottomPane {
                 style,
             ));
         }
-        if let Some(next) = self.restored_drafts.front() {
+        let mut visible_drafts = self
+            .restored_drafts
+            .iter()
+            .filter(|draft| self.draft_is_visible(draft));
+        if let Some(next) = visible_drafts.next() {
             let preview: String = next
                 .text()
                 .chars()
@@ -3959,7 +4023,7 @@ impl BottomPane {
             lines.push(Line::styled(
                 format!(
                     "Unsent drafts ({}) · send or clear this draft to edit next: {preview}",
-                    self.restored_drafts.len(),
+                    1 + visible_drafts.count(),
                 ),
                 style,
             ));
@@ -4059,7 +4123,7 @@ impl BottomPane {
         let Some(first) = submissions.next() else {
             return;
         };
-        let command = matches!(first, NextTurnSubmission::Interactive(text)
+        let command = matches!(first, NextTurnSubmission::Interactive { text, .. }
             if super::slash_dispatch::parse_submission(text).is_command());
         let title = if command {
             "Command queued · after current work"

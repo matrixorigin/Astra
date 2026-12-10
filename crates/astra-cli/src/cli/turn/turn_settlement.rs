@@ -127,6 +127,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -173,6 +174,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -236,6 +238,7 @@ mod tests {
                 api: &api,
                 profile: None,
                 post_commit_tx: None,
+                run_observer: None,
                 admission: None,
                 explain_analyze_terminal_degraded: None,
             };

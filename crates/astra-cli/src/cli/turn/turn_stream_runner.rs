@@ -88,12 +88,23 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
             },
         }));
     }
-    let prepared = prepare_turn_stream_state(state).await;
+    let mut prepared = prepare_turn_stream_state(state).await;
+    // A preinstalled control belongs to the outer turn, including retries and
+    // settlement. The stream must release only a control that it installed.
+    let stream_owns_control = {
+        let mut control =
+            astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control);
+        if let Some(existing) = control.as_ref() {
+            prepared.run_control = existing.clone();
+            false
+        } else {
+            *control = Some(prepared.run_control.clone());
+            true
+        }
+    };
     prepared.run_control.publish_admitted_auth(
         crate::cli::session::session_runtime::AdmittedAuth::new(input.token, auth_owner.clone()),
     );
-    *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) =
-        Some(prepared.run_control.clone());
     let mut params = build_turn_stream_params(state, input, &prepared);
     params.auth_owner = auth_owner.clone();
     let (result, was_user_cancel) = await_stream_with_interrupts(
@@ -105,33 +116,40 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
     )
     .await;
     // Close the TUI stream at transport close, except when there was no Run
-    // and the same input can still recover under this attachment.
+    // and the same input can still recover under its admitted owner.
     if was_user_cancel
-        || input.admitted_server_turn.is_none()
         || !result.as_ref().is_err_and(|failure| {
-            super::turn_retry::can_recover_server_attachment(failure)
+            super::turn_retry::is_rejected_busy_server_admission(failure)
                 || super::turn_retry::can_refresh_rejected_server_auth(failure)
+                || (input.admitted_server_turn.is_some()
+                    && super::turn_retry::can_recover_server_attachment(failure))
         })
     {
         state.tui_stream_event_tx = None;
     }
-    *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) = None;
+    if stream_owns_control {
+        let mut control =
+            astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control);
+        if control
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &prepared.run_control))
+        {
+            *control = None;
+        }
+    }
 
     match result {
         result if was_user_cancel => TurnAttempt::Interrupted(Box::new(result)),
-        Err(failure) if failure_before_turn_start(&failure, input.admitted_server_turn) => {
+        Err(failure) if failure_before_turn_start(&failure) => {
             TurnAttempt::NotStarted(Box::new(failure))
         }
         result => TurnAttempt::Completed(Box::new(result)),
     }
 }
 
-pub(super) fn failure_before_turn_start(
-    failure: &crate::TurnFailure,
-    attachment: Option<&super::turn_entry::AdmittedServerTurn>,
-) -> bool {
+pub(super) fn failure_before_turn_start(failure: &crate::TurnFailure) -> bool {
     failure.partial.server_admission_not_dispatched
-        || (attachment.is_some() && super::turn_retry::is_rejected_server_admission(failure))
+        || super::turn_retry::is_rejected_server_admission(failure)
 }
 
 async fn prepare_turn_stream_state(state: &SessionState) -> PreparedTurnStreamState {

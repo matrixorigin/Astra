@@ -260,28 +260,24 @@ impl NativeStore {
     }
 
     pub fn current(&self) -> Result<NativeSession, String> {
-        Self::current_from_state(self.read()?)
+        Self::selected_session(self.read()?)
     }
 
-    /// A snapshot for retryable publication; execution still takes a lease.
-    pub fn try_current(&self) -> Result<Option<NativeSession>, String> {
-        let Some(_lock) = self.try_shared_lock()? else {
-            return Ok(None);
-        };
-        Self::current_from_state(self.read_locked()?).map(Some)
+    /// Read the selected identity without waiting for a credential writer.
+    pub fn try_current(&self) -> Result<NativeSession, CredentialFailure> {
+        Self::selected_session(self.read_with_lock(true)?)
+            .map_err(CredentialFailure::from_session_read)
     }
 
     fn try_shared_lock(&self) -> Result<Option<File>, String> {
-        self.check_dir()?;
-        let lock = private_open(&self.root.join("auth.lock"), true)?;
-        match FileExt::try_lock_shared(&lock) {
-            Ok(()) => Ok(Some(lock)),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-            Err(_) => Err("cannot lock MOI credentials".into()),
+        match self.shared_lock(true) {
+            Ok(lock) => Ok(Some(lock)),
+            Err(CredentialFailure::CredentialBusy) => Ok(None),
+            Err(error) => Err(error.to_string()),
         }
     }
 
-    fn current_from_state(state: State) -> Result<NativeSession, String> {
+    fn selected_session(state: State) -> Result<NativeSession, String> {
         let key = state.active.ok_or(MOI_NOT_CONFIGURED)?;
         state
             .sessions
@@ -517,11 +513,32 @@ impl NativeStore {
     }
 
     fn read(&self) -> Result<State, String> {
-        self.check_dir()?;
-        let lock = private_open(&self.root.join("auth.lock"), true)?;
-        crate::local_models::lock_bounded(&lock, false)
-            .map_err(|_| "MOI credentials are busy or unavailable; try again")?;
-        self.read_locked()
+        self.read_with_lock(false)
+            .map_err(|error| error.to_string())
+    }
+
+    fn read_with_lock(&self, nonblocking: bool) -> Result<State, CredentialFailure> {
+        let _guard = self.shared_lock(nonblocking)?;
+        self.read_locked().map_err(CredentialFailure::Unavailable)
+    }
+
+    fn shared_lock(&self, nonblocking: bool) -> Result<File, CredentialFailure> {
+        self.check_dir().map_err(CredentialFailure::Unavailable)?;
+        let lock = private_open(&self.root.join("auth.lock"), true)
+            .map_err(CredentialFailure::Unavailable)?;
+        let acquired = if nonblocking {
+            FileExt::try_lock_shared(&lock)
+        } else {
+            crate::local_models::lock_bounded(&lock, false)
+        };
+        acquired.map_err(|error| {
+            if nonblocking && crate::lock_is_contended(&error) {
+                CredentialFailure::CredentialBusy
+            } else {
+                CredentialFailure::Unavailable("cannot lock MOI credentials".into())
+            }
+        })?;
+        Ok(lock)
     }
 
     fn read_locked(&self) -> Result<State, String> {
@@ -568,7 +585,7 @@ impl NativeStore {
                 control.check()?;
                 match FileExt::try_lock_exclusive(&lock) {
                     Ok(()) => break,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    Err(error) if crate::lock_is_contended(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
                     Err(_) => return Err("cannot lock MOI credentials".into()),
@@ -760,6 +777,9 @@ pub enum CredentialFailure {
     /// Another rotation holds the per-environment lock. The saved session is unchanged.
     #[error("MOI credential refresh is busy")]
     RefreshInProgress,
+    /// Another writer holds the selected credential file lock.
+    #[error("MOI credential file is busy")]
+    CredentialBusy,
     #[error("MOI account or environment changed; restart Astra")]
     AccountChanged,
     /// Storage or protocol failure that does not prove the session is invalid.
@@ -776,6 +796,7 @@ impl CredentialFailure {
                 AccessMiss::ReauthenticationRequired
             }
             Self::RefreshInProgress => AccessMiss::RefreshInProgress,
+            Self::CredentialBusy => AccessMiss::CredentialBusy,
             Self::AccountChanged => AccessMiss::AccountChanged,
             Self::Unavailable(_) => AccessMiss::Unavailable,
         }
@@ -804,11 +825,21 @@ pub enum AccessMiss {
     NetworkUnavailable,
     ReauthenticationRequired,
     RefreshInProgress,
+    /// The selected credential file is temporarily locked by another writer.
+    CredentialBusy,
     AccountChanged,
     Unavailable,
 }
 
 impl AccessMiss {
+    /// The credential owner proved this outcome can be retried safely.
+    pub fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::NetworkUnavailable | Self::RefreshInProgress | Self::CredentialBusy
+        )
+    }
+
     /// Before the workbench exists, recovery commands must be shell commands.
     pub fn startup_warning(self) -> &'static str {
         match self {
@@ -821,6 +852,9 @@ impl AccessMiss {
             }
             Self::RefreshInProgress => {
                 "Your sign-in is still being refreshed. Try starting Astra again shortly; you do not need to log in again."
+            }
+            Self::CredentialBusy => {
+                "Your sign-in is temporarily busy. Try starting Astra again shortly."
             }
             Self::AccountChanged => "Your sign-in changed. Restart Astra.",
             Self::Unavailable => "Cannot use your saved sign-in. Try starting Astra again.",
@@ -837,7 +871,10 @@ impl AccessMiss {
             Self::RefreshInProgress => {
                 "  Sign-in refresh is still running. Retry this message; do not log in again."
             }
-            Self::AccountChanged => "  Sign-in changed. Restart Astra.",
+            Self::CredentialBusy => "  Sign-in is temporarily busy. Retry this message shortly.",
+            Self::AccountChanged => {
+                "  Sign-in changed. Review your unsent message and sign in again if needed."
+            }
             Self::Unavailable => {
                 "  Could not use the saved sign-in. Retry this message; do not log in again."
             }
@@ -905,7 +942,27 @@ impl NativeStore {
     }
 
     pub async fn current_off_runtime(&self) -> Result<NativeSession, String> {
-        self.blocking(|store| store.current()).await
+        self.credential_current(false).await.map_err(String::from)
+    }
+
+    async fn credential_current(
+        &self,
+        nonblocking: bool,
+    ) -> Result<NativeSession, CredentialFailure> {
+        let mut retry_delay = std::time::Duration::from_millis(250);
+        loop {
+            let result = self
+                .blocking(|store| Ok(store.try_current()))
+                .await
+                .map_err(CredentialFailure::Unavailable)?;
+            match result {
+                Err(CredentialFailure::CredentialBusy) if !nonblocking => {
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(2));
+                }
+                result => return result,
+            }
+        }
     }
 
     fn rotation_lock(
@@ -919,7 +976,7 @@ impl NativeStore {
         loop {
             match FileExt::try_lock_exclusive(&rotation) {
                 Ok(()) => return Ok(std::sync::Arc::new(rotation)),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                Err(e) if crate::lock_is_contended(&e) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(CredentialFailure::RefreshInProgress);
                     }
@@ -935,35 +992,34 @@ impl NativeStore {
     }
 
     pub async fn status(&self) -> Result<(NativeSession, SignInStatus), String> {
-        self.blocking(|store| {
-            let previous = store.current()?;
-            if !previous.refresh_pending {
-                return Ok((previous, SignInStatus::SignedIn));
-            }
-            // Hold the same lock used by credential() while re-reading pending.
-            // A free lock is not evidence that an old refresh token is reusable.
-            let rotation =
-                match store.rotation_lock(&previous.environment.key(), std::time::Duration::ZERO) {
-                    Ok(lock) => Some(lock),
-                    Err(CredentialFailure::RefreshInProgress) => None,
-                    Err(error) => return Err(error.into()),
-                };
-            let current = store.current()?;
-            if current.generation != previous.generation
-                || current.environment != previous.environment
-            {
-                return Err(CredentialFailure::AccountChanged.into());
-            }
-            let status = if !current.refresh_pending {
-                SignInStatus::SignedIn
-            } else if rotation.is_some() {
-                SignInStatus::ReauthenticationRequired
-            } else {
-                SignInStatus::RefreshInProgress
-            };
-            Ok((current, status))
-        })
-        .await
+        let previous = self.current_off_runtime().await?;
+        if !previous.refresh_pending {
+            return Ok((previous, SignInStatus::SignedIn));
+        }
+        // Hold the same lock used by credential() while re-reading pending.
+        // A free lock is not evidence that an old refresh token is reusable.
+        let key = previous.environment.key();
+        let rotation = match self
+            .blocking(move |store| Ok(store.rotation_lock(&key, std::time::Duration::ZERO)))
+            .await?
+        {
+            Ok(lock) => Some(lock),
+            Err(CredentialFailure::RefreshInProgress) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let current = self.current_off_runtime().await?;
+        if current.generation != previous.generation || current.environment != previous.environment
+        {
+            return Err(CredentialFailure::AccountChanged.into());
+        }
+        let status = if !current.refresh_pending {
+            SignInStatus::SignedIn
+        } else if rotation.is_some() {
+            SignInStatus::ReauthenticationRequired
+        } else {
+            SignInStatus::RefreshInProgress
+        };
+        Ok((current, status))
     }
 
     pub async fn credential(
@@ -992,6 +1048,23 @@ impl NativeStore {
         .await
     }
 
+    /// Do not wait for credential reads or another owner's rotation lock. A
+    /// rotation started by this caller still uses durable settlement.
+    pub async fn try_credential_with_rejected_token(
+        &self,
+        target: &str,
+        expected_generation: Option<&str>,
+        rejected_access_token: Option<&str>,
+    ) -> Result<Credential, CredentialFailure> {
+        self.credential_with_lock_wait(
+            target,
+            expected_generation,
+            rejected_access_token,
+            std::time::Duration::ZERO,
+        )
+        .await
+    }
+
     pub(crate) async fn credential_with_lock_wait(
         &self,
         target: &str,
@@ -999,10 +1072,8 @@ impl NativeStore {
         rejected_access_token: Option<&str>,
         lock_wait: std::time::Duration,
     ) -> Result<Credential, CredentialFailure> {
-        let frozen = self
-            .blocking(|store| store.current())
-            .await
-            .map_err(CredentialFailure::from_session_read)?;
+        let nonblocking = lock_wait.is_zero();
+        let frozen = self.credential_current(nonblocking).await?;
         frozen
             .environment
             .validate()
@@ -1059,9 +1130,7 @@ impl NativeStore {
             None
         };
         let mut current = if rotation.is_some() {
-            self.blocking(|store| store.current())
-                .await
-                .map_err(CredentialFailure::from_session_read)?
+            self.credential_current(nonblocking).await?
         } else {
             frozen.clone()
         };
@@ -2146,6 +2215,47 @@ mod tests {
         assert!(
             watchdog.join().unwrap(),
             "filesystem locking stalled the async runtime"
+        );
+    }
+
+    #[test]
+    fn cancelled_native_reads_do_not_keep_runtime_shutdown_waiting_for_auth_lock() {
+        let (_directory, store) = store();
+        let (published, _) = store.publish(session("A")).unwrap();
+        store
+            .update_with_control(&published, None, |session| {
+                session.refresh_pending = true;
+                Ok(())
+            })
+            .unwrap();
+        let lock = private_open(&store.root.join("auth.lock"), true).unwrap();
+        FileExt::lock_exclusive(&lock).unwrap();
+        let (finished, completion) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let read_store = store.clone();
+                let read = tokio::spawn(async move { read_store.current_off_runtime().await });
+                let status_store = store.clone();
+                let status = tokio::spawn(async move { status_store.status().await });
+                let credential = tokio::spawn(async move { store.credential("astra", None).await });
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                read.abort();
+                status.abort();
+                credential.abort();
+            });
+            drop(runtime);
+            let _ = finished.send(());
+        });
+        let stopped_while_locked = completion.recv_timeout(std::time::Duration::from_secs(3));
+        drop(lock);
+        worker.join().unwrap();
+        assert!(
+            stopped_while_locked.is_ok(),
+            "cancelled native reads left a blocking worker waiting on auth.lock"
         );
     }
 

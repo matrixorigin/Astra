@@ -259,6 +259,18 @@ pub(crate) fn report_turn_failure(
         ui.show_error("  LLM provider credentials invalid — check model API key configuration.");
     } else if is_auth_error(&failure.error) {
         ui.show_error("  Session expired. Run /login to refresh.");
+    } else if failure.partial.observed_run_terminal.is_none()
+        && failure.partial.run_id.is_some()
+        && matches!(
+            failure.partial.failure_kind,
+            Some(astra_core::ErrorKind::StreamIdle | astra_core::ErrorKind::StreamTransport)
+        )
+        && ui.current_session_status_hint().is_some()
+    {
+        ui.show_error(&format!(
+            "The connection to the task was interrupted. It may still be running.\nYou can send your next message here; Astra can queue it if the server confirms the session is busy.\n{}",
+            failure.error
+        ));
     } else {
         ui.show_error(&format!(
             "  {} {}",
@@ -425,12 +437,42 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn tui_stream_failure_explains_the_remote_run_can_still_be_active() {
+        use crate::tui::{TuiAppEvent, ui_adapter::TuiUiAdapter};
+        let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
+        let _credentials = crate::tests::isolate_credentials();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None, None);
+        let mut state = SessionState {
+            session_id: Some("session-1".into()),
+            ..SessionState::default()
+        };
+        let failure = crate::TurnFailure {
+            error: "stream idle timeout after 300000ms".into(),
+            partial: crate::PartialTurnData {
+                session_id: Some("session-1".into()),
+                run_id: Some("run-1".into()),
+                failure_kind: Some(astra_core::ErrorKind::StreamIdle),
+                ..Default::default()
+            },
+        };
+        report_turn_failure(&mut state, None, "hello", &failure, Instant::now(), &mut ui);
+        let TuiAppEvent::TurnError(message) = rx.try_recv().unwrap() else {
+            panic!("expected the interrupted task message");
+        };
+        assert!(message.contains("may still be running"));
+        assert!(message.contains("next message"));
+        assert!(message.contains("stream idle timeout"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn callback_recovery_keeps_diagnostics_local_and_scopes_the_next_action() {
         use crate::tui::{TuiAppEvent, ui_adapter::TuiUiAdapter};
         let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
         let _credentials = crate::tests::isolate_credentials();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None);
+        let mut ui = TuiUiAdapter::new(tx, Default::default(), "submission", None, None);
         let mut state = SessionState::default();
         let raw = format!(
             "Bash reported success on this device.{}HTTP 405 · request-id-42",
@@ -606,6 +648,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };

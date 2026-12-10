@@ -206,7 +206,10 @@ mod tests {
             crate::native_device::NativeDeviceAttachment::new(&store, &current).unwrap();
         let writer = private_open(&directory.path().join("auth.lock"), true).unwrap();
         FileExt::lock_exclusive(&writer).unwrap();
-        assert!(store.try_current().unwrap().is_none());
+        assert!(matches!(
+            store.try_current(),
+            Err(crate::native::CredentialFailure::CredentialBusy)
+        ));
         assert!(attachment.try_resolve().unwrap().is_none());
         assert_eq!(
             store

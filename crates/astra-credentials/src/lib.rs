@@ -59,6 +59,12 @@ pub struct Profile {
     pub access_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
+    /// Identifies one login across refreshes; a new login gets a new value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_generation: Option<String>,
+    /// A refresh may have consumed the saved token but has not settled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub refresh_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +78,11 @@ impl std::fmt::Debug for Profile {
             .field("account_id", &self.account_id)
             .field("access_token", &self.access_token.as_ref().map(|_| "***"))
             .field("refresh_token", &self.refresh_token.as_ref().map(|_| "***"))
+            .field(
+                "auth_generation",
+                &self.auth_generation.as_ref().map(|_| "***"),
+            )
+            .field("refresh_pending", &self.refresh_pending)
             .field("last_session_id", &self.last_session_id)
             .field(
                 "memoria_api_key",
@@ -79,6 +90,10 @@ impl std::fmt::Debug for Profile {
             )
             .finish()
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Derive the stable local artifact owner for one CLI credential profile.
@@ -161,10 +176,20 @@ impl CredentialStore {
     /// file when the credentials file does not yet exist — pure readers must not
     /// litter the credentials directory on first run.
     pub fn load(&self) -> Result<CredentialsFile, CredentialError> {
+        self.load_with_lock(false)
+    }
+
+    /// Load credentials without waiting for another process's file lock.
+    /// Lock contention is returned as an I/O `WouldBlock` error.
+    pub fn try_load(&self) -> Result<CredentialsFile, CredentialError> {
+        self.load_with_lock(true)
+    }
+
+    fn load_with_lock(&self, nonblocking: bool) -> Result<CredentialsFile, CredentialError> {
         if !self.path.exists() {
             return Ok(CredentialsFile::default());
         }
-        let _lock_file = self.lock_for_read_if_possible()?;
+        let _lock_file = self.lock_for_read_if_possible(nonblocking)?;
         let content = fs::read_to_string(&self.path).map_err(|e| CredentialError::Io {
             path: self.path.clone(),
             source: e,
@@ -178,7 +203,10 @@ impl CredentialStore {
         })
     }
 
-    fn lock_for_read_if_possible(&self) -> Result<Option<File>, CredentialError> {
+    fn lock_for_read_if_possible(
+        &self,
+        nonblocking: bool,
+    ) -> Result<Option<File>, CredentialError> {
         if let Some(parent) = self.path.parent()
             && !parent.exists()
         {
@@ -186,15 +214,49 @@ impl CredentialStore {
         }
         let lock_path = self.path.with_extension("json.lock");
         let lock_file = open_lock_file(&lock_path)?;
-        lock_file.lock_shared().map_err(|e| CredentialError::Io {
+        let lock = if nonblocking {
+            FileExt::try_lock_shared(&lock_file)
+        } else {
+            FileExt::lock_shared(&lock_file)
+        };
+        lock.map_err(|e| CredentialError::Io {
             path: lock_path.clone(),
-            source: e,
+            source: normalize_lock_error(e, nonblocking),
         })?;
         Ok(Some(lock_file))
     }
 
     /// Acquire exclusive lock, read current state, apply mutator, write back atomically.
     pub fn mutate<F, R>(&self, f: F) -> Result<R, CredentialError>
+    where
+        F: FnOnce(&mut CredentialsFile) -> R,
+    {
+        self.mutate_inner(false, false, f).map(|(result, _)| result)
+    }
+
+    /// A refresh intent must be durable before its single-use token is sent.
+    /// The bool reports directory durability after the rename became visible.
+    pub fn try_mutate_durable<F, R>(&self, f: F) -> Result<(R, bool), CredentialError>
+    where
+        F: FnOnce(&mut CredentialsFile) -> R,
+    {
+        self.mutate_inner(true, true, f)
+    }
+
+    /// Settlement may wait for the existing file writer after a request starts.
+    pub fn mutate_durable<F, R>(&self, f: F) -> Result<(R, bool), CredentialError>
+    where
+        F: FnOnce(&mut CredentialsFile) -> R,
+    {
+        self.mutate_inner(false, true, f)
+    }
+
+    fn mutate_inner<F, R>(
+        &self,
+        nonblocking: bool,
+        durable: bool,
+        f: F,
+    ) -> Result<(R, bool), CredentialError>
     where
         F: FnOnce(&mut CredentialsFile) -> R,
     {
@@ -211,12 +273,15 @@ impl CredentialStore {
         let lock_path = self.path.with_extension("json.lock");
         let lock_file = open_lock_file(&lock_path)?;
 
-        lock_file
-            .lock_exclusive()
-            .map_err(|e| CredentialError::Io {
-                path: lock_path.clone(),
-                source: e,
-            })?;
+        let locked = if nonblocking {
+            FileExt::try_lock_exclusive(&lock_file)
+        } else {
+            FileExt::lock_exclusive(&lock_file)
+        };
+        locked.map_err(|e| CredentialError::Io {
+            path: lock_path.clone(),
+            source: normalize_lock_error(e, nonblocking),
+        })?;
 
         // Read current data from the actual credentials file
         let mut data: CredentialsFile = if self.path.exists() {
@@ -259,13 +324,51 @@ impl CredentialStore {
         }
 
         // lock released when `lock_file` drops
-        Ok(result)
+        let directory_synced = !durable
+            || self
+                .path
+                .parent()
+                .is_some_and(|parent| File::open(parent).and_then(|dir| dir.sync_all()).is_ok());
+        Ok((result, directory_synced))
+    }
+
+    /// Serialize rotation of one profile across processes without holding
+    /// the credential-file transaction lock over a network request.
+    pub fn try_lock_refresh(&self, profile: &str) -> Result<Option<File>, CredentialError> {
+        use sha2::{Digest, Sha256};
+        let key = format!("{:x}", Sha256::digest(profile.as_bytes()));
+        let lock_path = self.path.with_extension(format!("json.refresh-{key}.lock"));
+        let file = open_lock_file(&lock_path)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(file)),
+            Err(source) if lock_is_contended(&source) => Ok(None),
+            Err(source) => Err(CredentialError::Io {
+                path: lock_path,
+                source,
+            }),
+        }
     }
 }
 
 impl Default for CredentialStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn lock_is_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock
+        || error
+            .raw_os_error()
+            .zip(fs2::lock_contended_error().raw_os_error())
+            .is_some_and(|(actual, expected)| actual == expected)
+}
+
+fn normalize_lock_error(error: std::io::Error, nonblocking: bool) -> std::io::Error {
+    if nonblocking && lock_is_contended(&error) {
+        std::io::Error::new(std::io::ErrorKind::WouldBlock, error)
+    } else {
+        error
     }
 }
 
@@ -498,6 +601,32 @@ mod tests {
         let store = store_in(&dir);
         let creds = store.load().unwrap();
         assert!(creds.profiles.is_empty());
+    }
+
+    #[test]
+    fn nonblocking_operations_report_real_file_lock_contention() {
+        let dir = TempDir::new().unwrap();
+        let store = store_in(&dir);
+        store.mutate(|_| ()).unwrap();
+        let file = open_lock_file(&store.path().with_extension("json.lock")).unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        for result in [
+            store.try_load().map(|_| ()),
+            store.try_mutate_durable(|_| ()).map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(CredentialError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        }
+        drop(file);
+        assert!(store.try_load().is_ok());
+
+        let refresh = store.try_lock_refresh("profile").unwrap().unwrap();
+        assert!(store.try_lock_refresh("profile").unwrap().is_none());
+        drop(refresh);
+        assert!(store.try_lock_refresh("profile").unwrap().is_some());
     }
 
     #[test]

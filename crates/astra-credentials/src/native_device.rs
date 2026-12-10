@@ -63,8 +63,10 @@ impl NativeDeviceAttachment {
     /// Avoid blocking the publication worker behind a credential writer.
     pub fn try_resolve(&self) -> Result<Option<(NativeStore, NativeSession)>, String> {
         let store = self.store()?;
-        let Some(session) = store.try_current()? else {
-            return Ok(None);
+        let session = match store.try_current() {
+            Ok(session) => session,
+            Err(crate::native::CredentialFailure::CredentialBusy) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
         };
         self.validate(store, session).map(Some)
     }

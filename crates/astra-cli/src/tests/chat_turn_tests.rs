@@ -2,9 +2,8 @@ use super::spawn_mock;
 use crate::cli::cli_config::cli_args::Command;
 use crate::cli::command_router::execute_cli_command;
 use crate::cli::session::session_state::SessionState;
-use crate::cli::slash::slash_memory::handle_memory_domain_command;
 use crate::tests::isolate_credentials;
-use axum::{Router, routing::get, routing::post};
+use axum::{Router, routing::get};
 
 // ── command_router ────────────────────────────────────────────────────
 
@@ -96,34 +95,188 @@ fn history_as_messages_compacted_turn() {
     assert_eq!(msgs[0]["role"], "assistant");
 }
 
-// ── slash_memory mock ─────────────────────────────────────────────────
+#[tokio::test]
+async fn memory_command_forwards_list_options_and_reports_show_and_forget_failures() {
+    use crate::cli::cli_config::cli_args::Cli;
+    use crate::cli::slash::slash_memory::execute_memory_command;
+    use clap::Parser;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+    let invoke = |args: &[&str]| {
+        let cli = Cli::try_parse_from(["astra", "memory"].into_iter().chain(args.iter().copied()))
+            .unwrap();
+        let Some(Command::Memory(args)) = cli.command else {
+            panic!("expected memory command");
+        };
+        execute_memory_command(&api, "fixture-token", args.command)
+    };
+    for (args, limit) in [
+        (&[][..], "20"),
+        (&["list", "--type", "semantic", "--limit", "3"][..], "3"),
+    ] {
+        let mut mock = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", limit));
+        if limit == "3" {
+            mock = mock.and(query_param("memory_type", "semantic"));
+        }
+        mock.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items":[{"memory_id":"known","memory_type":"semantic","content":"synthetic preference"}],
+            "next_cursor":null
+        }))).expect(1).mount(&server).await;
+        invoke(args).await.unwrap();
+    }
+
+    for (id, body) in [
+        (
+            "known",
+            json!({"memory_id":"known","content":"synthetic preference"}),
+        ),
+        ("missing", serde_json::Value::Null),
+        ("mismatch", json!({"memory_id":"another","content":"other"})),
+        ("malformed", json!({"memory_id":"malformed"})),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/memory/expand/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    invoke(&["show", "known"]).await.unwrap();
+    assert_eq!(
+        invoke(&["show", "missing"]).await.unwrap_err(),
+        "Memory not found."
+    );
+
+    assert!(
+        invoke(&["show", "mismatch"])
+            .await
+            .unwrap_err()
+            .contains("requested ID")
+    );
+    assert!(
+        invoke(&["show", "malformed"])
+            .await
+            .unwrap_err()
+            .contains("content")
+    );
+
+    for (id, response) in [
+        (
+            "accepted",
+            ResponseTemplate::new(202).set_body_json(
+                json!({"status":"completed","deleted_count":1,"unresolved_count":0}),
+            ),
+        ),
+        (
+            "known",
+            ResponseTemplate::new(200).set_body_json(
+                json!({"status":"completed","deleted_count":1,"unresolved_count":0}),
+            ),
+        ),
+        (
+            "missing",
+            ResponseTemplate::new(404).set_body_json(json!({"detail":"Memory not found"})),
+        ),
+        (
+            "pending",
+            ResponseTemplate::new(200).set_body_json(json!({"status":"accepted"})),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .and(body_json(
+                json!({"memory_ids":[id],"reason":"synthetic test"}),
+            ))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    assert!(
+        invoke(&["forget", "accepted", "--reason", "synthetic test"])
+            .await
+            .is_err()
+    );
+    invoke(&["forget", "known", "--reason", "synthetic test"])
+        .await
+        .unwrap();
+    assert!(
+        invoke(&["forget", "missing", "--reason", "synthetic test"])
+            .await
+            .unwrap_err()
+            .contains("Memory not found")
+    );
+    assert!(
+        invoke(&["forget", "pending", "--reason", "synthetic test"])
+            .await
+            .unwrap_err()
+            .contains("not confirmed deleted")
+    );
+}
 
 #[tokio::test]
-async fn slash_memory_search_with_mock() {
-    let app = Router::new().route(
-        "/memory/search",
-        post(|| async {
-            axum::Json(serde_json::json!({
-                "results": [
-                    {"content": "user prefers Rust", "memory_type": "profile", "score": 0.9}
-                ]
+async fn memory_search_distinguishes_no_matches_from_failed_requests() {
+    use serde_json::json;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+    use crate::cli::cli_config::cli_args::{MemorySearchArgs, MemorySubcommand};
+    use crate::cli::slash::slash_memory::execute_memory_command;
+    for (query, response, expected_error) in [
+        (
+            "two words",
+            ResponseTemplate::new(200).set_body_json(json!([])),
+            None,
+        ),
+        (
+            "rejected",
+            ResponseTemplate::new(403),
+            Some("Memory search failed"),
+        ),
+        (
+            "invalid",
+            ResponseTemplate::new(200).set_body_json(json!({})),
+            Some("Invalid memory search response"),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/memory/search"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"query":query}),
+            ))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = execute_memory_command(
+            &api,
+            "fixture-token",
+            Some(MemorySubcommand::Search(MemorySearchArgs {
+                query: vec![query.into()],
+            })),
+        )
+        .await;
+        match expected_error {
+            Some(message) => assert!(result.unwrap_err().contains(message)),
+            None => result.unwrap(),
+        }
+    }
+    assert!(
+        execute_memory_command(
+            &api,
+            "fixture-token",
+            Some(MemorySubcommand::Search(MemorySearchArgs {
+                query: vec![String::new()]
             }))
-        }),
+        )
+        .await
+        .is_err()
     );
-    let base = spawn_mock(app).await;
-    let api = astra_thin_client::ThinClient::new(&base, None).unwrap();
-    let mut state = SessionState {
-        session_id: Some("sess-1".to_string()),
-        ..Default::default()
-    };
-    // This should not panic or error
-    let result = handle_memory_domain_command(
-        "/memory",
-        "search rust preferences",
-        &api,
-        &mut state,
-        Some("fake-token"),
-    )
-    .await;
-    assert!(result.is_ok());
 }

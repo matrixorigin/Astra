@@ -19,12 +19,7 @@ fn current_memoria_proxy_target() -> Result<(String, String), String> {
     Ok((base, token))
 }
 
-async fn memoria_proxy_request(
-    method: astra_tools::memoria::HttpMethod,
-    path: &str,
-    timeout: Duration,
-    body: Option<&Value>,
-) -> Result<String, String> {
+pub async fn memoria_health() -> Result<String, String> {
     // Capture destination and credential authority together before awaiting a
     // refresh. A workspace .env must not redirect the native account's bearer,
     // and an in-flight request must not adopt a later login generation.
@@ -34,220 +29,26 @@ async fn memoria_proxy_request(
     } else {
         current_memoria_proxy_target()?
     };
-    let builder = astra_core::net::client_builder_for_target(&base).timeout(timeout);
+    let builder = astra_core::net::client_builder_for_target(&base).timeout(Duration::from_secs(5));
     let builder = if binding.is_some() {
         builder.redirect(reqwest::redirect::Policy::none())
     } else {
         builder
     };
     let client = builder.build().map_err(|e| format!("build client: {e}"))?;
-    let url = format!("{}{}", base.trim_end_matches('/'), path);
-    let req = match method {
-        astra_tools::memoria::HttpMethod::Get => client.get(&url),
-        astra_tools::memoria::HttpMethod::Put => client.put(&url),
-        astra_tools::memoria::HttpMethod::Post => client.post(&url),
-    }
-    .header("Authorization", format!("Bearer {token}"));
-    let req = if let Some(body) = body {
-        req.json(body)
-    } else {
-        req
-    };
-    let resp = req
+    let response = client
+        .get(format!("{}/memory/health", base.trim_end_matches('/')))
+        .header("Authorization", format!("Bearer {token}"))
         .send()
         .await
         .map_err(|e| format!("request failed: {e}"))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
     if status.is_success() {
         Ok(text)
     } else {
         Err(format!("({status}) {text}"))
     }
-}
-
-pub async fn memoria_snapshot_create(name: &str) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        "/memory/snapshots",
-        Duration::from_secs(5),
-        Some(&json!({ "name": name })),
-    )
-    .await
-}
-
-pub async fn memoria_snapshot_rollback(name: &str) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        &format!("/memory/snapshots/{name}/rollback"),
-        Duration::from_secs(10),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_snapshot_diff(name: &str) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Get,
-        &format!("/memory/snapshots/{name}/diff"),
-        Duration::from_secs(5),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_snapshots_list() -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Get,
-        "/memory/snapshots",
-        Duration::from_secs(5),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_branch_create(name: &str) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        "/memory/branches",
-        Duration::from_secs(5),
-        Some(&json!({ "name": name })),
-    )
-    .await
-}
-
-pub async fn memoria_branch_checkout(name: &str) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        &format!("/memory/branches/{name}/checkout"),
-        Duration::from_secs(5),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_branch_merge(name: &str) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        &format!("/memory/branches/{name}/merge"),
-        Duration::from_secs(5),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_branch_diff(name: &str) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Get,
-        &format!("/memory/branches/{name}/diff"),
-        Duration::from_secs(5),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_branches_list() -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Get,
-        "/memory/branches",
-        Duration::from_secs(5),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_reflect() -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        "/memory/reflect",
-        Duration::from_secs(15),
-        Some(&json!({ "mode": "auto" })),
-    )
-    .await
-}
-
-pub async fn memoria_health() -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Get,
-        "/memory/health",
-        Duration::from_secs(5),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_feedback(
-    memory_id: &str,
-    signal: &str,
-    context: Option<&str>,
-) -> Result<String, String> {
-    let mut body = json!({ "signal": signal });
-    if let Some(context) = context {
-        body["context"] = json!(context);
-    }
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        &format!("/memory/feedback/{memory_id}"),
-        Duration::from_secs(5),
-        Some(&body),
-    )
-    .await
-}
-
-pub async fn memoria_show(memory_id: &str) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Get,
-        &format!("/memory/expand/{memory_id}"),
-        Duration::from_secs(5),
-        None,
-    )
-    .await
-}
-
-pub async fn memoria_purge(body: &Value) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        "/memory/purge",
-        Duration::from_secs(5),
-        Some(body),
-    )
-    .await
-}
-
-pub async fn memoria_retrieve(body: &Value, timeout: Duration) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        "/memory/retrieve",
-        timeout,
-        Some(body),
-    )
-    .await
-}
-
-pub async fn memoria_store(body: &Value, timeout: Duration) -> Result<String, String> {
-    let mut enriched = body.clone();
-    astra_tools::memoria::enrich_store_payload_with_views(&mut enriched);
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Post,
-        "/memory/store",
-        timeout,
-        Some(&enriched),
-    )
-    .await
-}
-
-pub async fn memoria_correct(
-    memory_id: &str,
-    body: &Value,
-    timeout: Duration,
-) -> Result<String, String> {
-    memoria_proxy_request(
-        astra_tools::memoria::HttpMethod::Put,
-        &format!("/memory/correct/{memory_id}"),
-        timeout,
-        Some(body),
-    )
-    .await
 }
 
 impl ToolExecutor {
@@ -413,20 +214,17 @@ mod circuit_contract_tests {
 
 // HttpMethod + build_direct_request moved to astra_tools::memoria::MemoriaToolGateway
 // (single source of truth for CLI and server).
+#[cfg(test)]
 use astra_tools::memoria::HttpMethod;
 
+#[cfg(test)]
 fn build_direct_request(base: &str, op: &str, args: &Value) -> (String, Value, HttpMethod) {
     astra_tools::memoria::MemoriaToolGateway::build_direct_request(base, op, args)
 }
 
-// Old build_direct_request body (120 lines) removed.
-
 #[cfg(test)]
 mod build_direct_request_tests {
-    use super::{
-        build_direct_request, memoria_branch_create, memoria_health, memoria_reflect,
-        memoria_snapshot_create,
-    };
+    use super::build_direct_request;
     use serde_json::json;
 
     #[test]
@@ -532,17 +330,5 @@ mod build_direct_request_tests {
         let args = json!({"content": "test", "memory_type": "profile"});
         let (_, pl, _) = build_direct_request("http://mem", "remember", &args);
         assert_eq!(pl["memory_type"], "profile");
-    }
-
-    // ── Cloud helpers now in astra-tools (single source of truth) ──
-
-    #[test]
-    fn cloud_helpers_are_re_exported_from_shared() {
-        // These re-exports prove the shared module exposes all cloud helpers.
-        // If any is removed from astra-tools, this file won't compile.
-        let _ = memoria_snapshot_create;
-        let _ = memoria_branch_create;
-        let _ = memoria_reflect;
-        let _ = memoria_health;
     }
 }

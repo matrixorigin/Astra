@@ -707,10 +707,7 @@ async fn forward_memoria_with_authority(
     .await
     .map_err(|error| format!("Memoria request failed: {error}"))?;
     let status = response.status();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| format!("Memoria response read error: {error}"))?;
+    let text = crate::app_state::read_memoria_response(response, &method, endpoint, &body).await?;
     if !status.is_success() {
         let bounded: String = text.chars().take(4096).collect();
         return Err(format!("Memoria error {status}: {bounded}"));
@@ -980,6 +977,48 @@ pub(super) async fn memory_proxy_retrieve_handler(
         reqwest::Method::POST,
         "/v1/memories/retrieve",
         body,
+    )
+    .await
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct MemoryListQuery {
+    limit: u32,
+    memory_type: Option<String>,
+    cursor: Option<String>,
+}
+
+pub(super) async fn memory_proxy_list_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<MemoryListQuery>,
+) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
+    if !(1..=500).contains(&query.limit) {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "memory list limit must be between 1 and 500",
+        ));
+    }
+    let mut request = serde_json::json!({"limit": query.limit});
+    if let Some(memory_type) = query.memory_type {
+        request["memory_type"] = Value::String(memory_type);
+    }
+    if let Some(cursor) = query.cursor {
+        // Memoria ignores malformed cursors, which would silently repeat page one.
+        if cursor.len() != 32 || !cursor.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(error_response(
+                StatusCode::BAD_REQUEST,
+                "memory list cursor must be a 32-character hexadecimal memory ID",
+            ));
+        }
+        request["cursor"] = Value::String(cursor);
+    }
+    memoria_management_proxy_call(
+        &state,
+        &headers,
+        reqwest::Method::GET,
+        "/v1/memories",
+        Some(request),
     )
     .await
 }

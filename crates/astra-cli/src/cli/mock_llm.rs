@@ -34,6 +34,12 @@ pub enum MockScenario {
     SlowWithFirstAnswer(&'static str),
     /// A Server-owned Run loses its execution stream after the first output.
     InterruptedStream,
+    /// The first stream disconnects, then a busy Session accepts a follow-up.
+    DisconnectThenBusyThenComplete,
+    /// Server rejects the first admission's bearer, then accepts its refresh.
+    AuthRejectedOnceThenComplete,
+    /// Admission is busy while the Run tree cannot show the blocker.
+    DisconnectThenHiddenBusy { writer: bool },
     /// A failed root terminal, with the current action receipt optionally omitted.
     FailedAction {
         acknowledge: bool,
@@ -84,6 +90,11 @@ impl MockScenario {
             Self::Slow => "3s delay before response (tests progress display)",
             Self::SlowWithFirstAnswer(_) => "slow response with an explicit first answer",
             Self::InterruptedStream => "stream interrupted after partial output",
+            Self::DisconnectThenBusyThenComplete => "disconnect, busy Session, then completion",
+            Self::AuthRejectedOnceThenComplete => "rejected admission bearer, then completion",
+            Self::DisconnectThenHiddenBusy { .. } => {
+                "disconnect, hidden Session blocker, then completion"
+            }
             Self::FailedAction { .. } => "confirmed failed root for a stdio action",
             Self::CompletedAction { .. } => "confirmed completed root for a stdio action",
             Self::ChildCompletionBeforeRoot { .. } => "child text before the root completion",
@@ -93,6 +104,13 @@ impl MockScenario {
                 "Server-owned three-slot fanout with one failed child"
             }
         }
+    }
+
+    fn disconnected_busy(self) -> bool {
+        matches!(
+            self,
+            Self::DisconnectThenBusyThenComplete | Self::DisconnectThenHiddenBusy { .. }
+        )
     }
 }
 
@@ -499,6 +517,10 @@ struct ServerState {
     lose_next_tool_ack: Arc<AtomicBool>,
     tool_result_retries: Arc<AtomicU32>,
     completed_fanout_children: Arc<AtomicU8>,
+    disconnected_run_finished: Arc<AtomicBool>,
+    busy_rejections: Arc<AtomicU32>,
+    omit_disconnected_run_once: Arc<AtomicBool>,
+    run_tree_reads: Arc<AtomicU32>,
     cancellation_requests: Arc<Mutex<Vec<String>>>,
     completed_slow_runs: Arc<Mutex<Vec<String>>>,
     callback_ready: Arc<tokio::sync::Notify>,
@@ -993,28 +1015,41 @@ async fn handle_chat_turn(
         MockScenario::CompletedAction { end, .. } if end.disconnects() => Some(end),
         _ => None,
     };
-    if state.scenario == MockScenario::InterruptedStream || interrupted_action.is_some() {
+    if state.scenario == MockScenario::AuthRejectedOnceThenComplete && turn == 1 {
+        let body = sse_line(&serde_json::json!({
+            "type": "error", "message": "bearer rejected", "error_kind": "auth",
+            "http_status": 401, "metadata": {"attempt_admission_state":"rejected", "http_status":401}
+        }));
+        return Response::builder()
+            .header("content-type", "text/event-stream")
+            .header(
+                astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+                astra_server_types::AGENT_INTERACTION_API_MAJOR,
+            )
+            .body(axum::body::Body::from(body))
+            .expect("valid HTTP response");
+    }
+    if state.scenario.disconnected_busy()
+        && turn > 1
+        && !state.disconnected_run_finished.load(Ordering::Acquire)
+    {
+        state.busy_rejections.fetch_add(1, Ordering::Release);
+        return busy_session_response(matches!(
+            state.scenario,
+            MockScenario::DisconnectThenHiddenBusy { writer: true }
+        ));
+    }
+    if state.scenario == MockScenario::InterruptedStream
+        || (state.scenario.disconnected_busy() && turn == 1)
+        || interrupted_action.is_some()
+    {
         use futures_util::StreamExt;
         // Exercise a genuine rejected admission with no Run or session_info.
         if state.scenario == MockScenario::InterruptedStream
             && turn == 1
             && request_body["message"] == "wait for the session slot"
         {
-            let error = sse_line(&serde_json::json!({
-                "type": "error",
-                "message": "session already has an active run",
-                "http_status": 409,
-                "error_code": "session_execution_slot_occupied",
-                "metadata": {"admission_state":"rejected"}
-            }));
-            return Response::builder()
-                .header("content-type", "text/event-stream")
-                .header(
-                    astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
-                    astra_server_types::AGENT_INTERACTION_API_MAJOR,
-                )
-                .body(axum::body::Body::from(error))
-                .unwrap();
+            return busy_session_response(false);
         }
         let run = "mock-run-1";
         let body = interrupted_action
@@ -1069,6 +1104,13 @@ async fn handle_chat_turn(
             body
         }
         MockScenario::InterruptedStream => unreachable!("interrupted fixture returned above"),
+        MockScenario::DisconnectThenBusyThenComplete
+        | MockScenario::AuthRejectedOnceThenComplete
+        | MockScenario::DisconnectThenHiddenBusy { .. } => body_complete(
+            &format!("mock-run-{turn}"),
+            "Message received after the session became available.",
+            false,
+        ),
         MockScenario::CompletedAction { end, .. } => {
             let run = format!("mock-run-{turn}");
             session_info(&run) + &completed_action(&run, end)
@@ -1126,6 +1168,25 @@ async fn handle_chat_turn(
     response
         .body(axum::body::Body::from(sse_body))
         .expect("valid HTTP response")
+}
+
+fn busy_session_response(writer: bool) -> Response<axum::body::Body> {
+    let body = sse_line(&serde_json::json!({
+        "type": "error",
+        "message": "session already has an active run",
+        "http_status": 409,
+        "error_code": if writer { "session_execution_busy" } else { "session_execution_slot_occupied" },
+        "metadata": if writer { serde_json::json!({"admission_state":"rejected", "execution_blocker":"writer_or_reservation"}) }
+                    else { serde_json::json!({"admission_state":"rejected"}) }
+    }));
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header(
+            astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+            astra_server_types::AGENT_INTERACTION_API_MAJOR,
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap()
 }
 
 async fn handle_unimplemented_mock_route(method: Method, uri: Uri) -> StatusCode {
@@ -1328,6 +1389,60 @@ fn orchestration_snapshot(
         SESSION_RUN_TREE_SCHEMA_VERSION, SessionRunAction, SessionRunLifecycleStatus as Status,
         SessionRunNode, SessionRunRuntimeFacts, SessionRunTreeSnapshot,
     };
+    if state.scenario.disconnected_busy() {
+        let finished = state.disconnected_run_finished.load(Ordering::Acquire);
+        let omit = !finished
+            && state
+                .omit_disconnected_run_once
+                .swap(false, Ordering::AcqRel);
+        let mut snapshot = SessionRunTreeSnapshot {
+            schema_version: SESSION_RUN_TREE_SCHEMA_VERSION,
+            session_id: "mock-session".into(),
+            snapshot_revision: format!("disconnected:{finished}"),
+            observed_at: "2026-10-04T00:00:01Z".into(),
+            node_limit: 200,
+            truncated: false,
+            run_execution_active: Some(!finished),
+            runs: vec![SessionRunNode {
+                run_id: "mock-run-1".into(),
+                parent_run_id: None,
+                root_run_id: Some("mock-run-1".into()),
+                depth: 0,
+                agent_id: Some("root".into()),
+                agent_name: None,
+                status: if finished {
+                    Status::Completed
+                } else {
+                    Status::Running
+                },
+                waiting_for: None,
+                error_code: None,
+                error_message: None,
+                run_event_high_watermark: 1,
+                total_tool_calls: 0,
+                runtime: SessionRunRuntimeFacts::default(),
+                available_actions: if finished {
+                    vec![]
+                } else {
+                    vec![SessionRunAction::Cancel]
+                },
+                created_at: "2026-10-04T00:00:00Z".into(),
+                updated_at: "2026-10-04T00:00:01Z".into(),
+            }],
+        };
+        if omit {
+            snapshot.snapshot_revision = "disconnected:partial".into();
+            snapshot.truncated = true;
+            snapshot.run_execution_active = None;
+            snapshot.runs.clear();
+        }
+        if let MockScenario::DisconnectThenHiddenBusy { writer } = state.scenario {
+            snapshot.truncated = !writer;
+            snapshot.run_execution_active = if writer { Some(false) } else { None };
+            snapshot.runs.clear();
+        }
+        return Ok(snapshot);
+    }
     let (root, count) = match state.scenario {
         MockScenario::AgentThenComplete => ("mock-run-agent-root", 1),
         MockScenario::FanoutThenComplete | MockScenario::FanoutPartialThenComplete => {
@@ -1401,6 +1516,7 @@ fn orchestration_snapshot(
         observed_at: "2026-10-04T00:00:01Z".into(),
         node_limit: 200,
         truncated: false,
+        run_execution_active: Some(runs.iter().any(|run| !run.status.is_terminal())),
         runs,
     })
 }
@@ -1412,6 +1528,7 @@ async fn handle_run_tree(
     if session_id != "mock-session" {
         return Err(StatusCode::NOT_FOUND);
     }
+    state.run_tree_reads.fetch_add(1, Ordering::AcqRel);
     orchestration_snapshot(&state).map(axum::Json)
 }
 
@@ -1619,6 +1736,10 @@ pub struct MockLlmServer {
     lose_next_tool_ack: Arc<AtomicBool>,
     tool_result_retries: Arc<AtomicU32>,
     completed_fanout_children: Arc<AtomicU8>,
+    disconnected_run_finished: Arc<AtomicBool>,
+    busy_rejections: Arc<AtomicU32>,
+    omit_disconnected_run_once: Arc<AtomicBool>,
+    run_tree_reads: Arc<AtomicU32>,
     cancellation_requests: Arc<Mutex<Vec<String>>>,
     held_response_release: Option<Arc<tokio::sync::Notify>>,
     held_binding_release: Option<Arc<tokio::sync::Notify>>,
@@ -1700,6 +1821,10 @@ impl MockLlmServer {
         let lose_next_tool_ack = Arc::new(AtomicBool::new(false));
         let tool_result_retries = Arc::new(AtomicU32::new(0));
         let completed_fanout_children = Arc::new(AtomicU8::new(0));
+        let disconnected_run_finished = Arc::new(AtomicBool::new(false));
+        let busy_rejections = Arc::new(AtomicU32::new(0));
+        let omit_disconnected_run_once = Arc::new(AtomicBool::new(false));
+        let run_tree_reads = Arc::new(AtomicU32::new(0));
         let cancellation_requests = Arc::new(Mutex::new(Vec::new()));
         let held_response_release = hold_response.then(|| Arc::new(tokio::sync::Notify::new()));
         let held_binding_release = hold_binding.then(|| Arc::new(tokio::sync::Notify::new()));
@@ -1714,6 +1839,10 @@ impl MockLlmServer {
             lose_next_tool_ack: lose_next_tool_ack.clone(),
             tool_result_retries: tool_result_retries.clone(),
             completed_fanout_children: completed_fanout_children.clone(),
+            disconnected_run_finished: disconnected_run_finished.clone(),
+            busy_rejections: busy_rejections.clone(),
+            omit_disconnected_run_once: omit_disconnected_run_once.clone(),
+            run_tree_reads: run_tree_reads.clone(),
             cancellation_requests: cancellation_requests.clone(),
             completed_slow_runs: Arc::new(Mutex::new(Vec::new())),
             callback_ready: Arc::new(tokio::sync::Notify::new()),
@@ -1765,6 +1894,10 @@ impl MockLlmServer {
             lose_next_tool_ack,
             tool_result_retries,
             completed_fanout_children,
+            disconnected_run_finished,
+            busy_rejections,
+            omit_disconnected_run_once,
+            run_tree_reads,
             cancellation_requests,
             held_response_release,
             held_binding_release,
@@ -1780,6 +1913,28 @@ impl MockLlmServer {
             .lock()
             .map(|requests| requests.clone())
             .unwrap_or_default()
+    }
+
+    /// Settle the detached Run observed by the busy-follow-up fixture.
+    pub fn finish_disconnected_run(&self) {
+        self.disconnected_run_finished
+            .store(true, Ordering::Release);
+    }
+
+    /// Confirmed pre-admission busy responses from this fixture.
+    pub fn busy_rejection_count(&self) -> u32 {
+        self.busy_rejections.load(Ordering::Acquire)
+    }
+
+    /// Return a partial Run tree once, without changing Server admission.
+    pub fn omit_disconnected_run_from_next_snapshot(&self) {
+        self.omit_disconnected_run_once
+            .store(true, Ordering::Release);
+    }
+
+    /// Number of Run-tree requests observed by the mock Server.
+    pub fn run_tree_read_count(&self) -> u32 {
+        self.run_tree_reads.load(Ordering::Acquire)
     }
 
     /// Publish the fixture's first two slot results at an explicit test boundary.

@@ -1,6 +1,6 @@
 use crate::cli::arg_render::{
     apply_system_prompt, render_agent_args, render_bug_args, render_debug_args, render_diff_args,
-    render_grep_args, render_memory_args, render_permissions_args, render_review_args,
+    render_grep_args, render_permissions_args, render_review_args,
 };
 use crate::cli::auth_flow::{clear_profile_auth, do_login, do_memoria_login_with_key, do_register};
 use crate::cli::cli_config::cli_args::{
@@ -40,12 +40,11 @@ use crate::cli::skill_catalog::{
 };
 use crate::cli::slash::slash_bug::handle_bug_command;
 use crate::cli::slash::slash_debug::handle_debug_command;
-use crate::cli::slash::slash_memory::handle_memory_domain_command;
 use crate::cli::slash::{slash_agent, slash_telemetry};
 use crate::cli::stream::streaming_types::StreamResult;
 use crate::cli::workspace_inspection::{handle_grep_command, handle_review_command};
 use crate::cli::{diff_presenter, journal_diff, journal_digest, journal_tree, theme};
-use astra_thin_client::paths;
+use astra_thin_client::{ThinClientError, paths};
 use clap::CommandFactory;
 use crossterm::style::Stylize;
 use std::io::IsTerminal;
@@ -389,7 +388,7 @@ async fn fresh_access_token_or_error(
 }
 
 fn repl_bridge_command_requires_access_token(slash_cmd: &str) -> bool {
-    matches!(slash_cmd, "/memory" | "/plan" | "/review" | "/grep")
+    matches!(slash_cmd, "/plan" | "/review" | "/grep")
 }
 
 async fn repl_bridge_access_token(
@@ -616,12 +615,6 @@ pub(crate) fn finalize_one_shot_stream_result_with_request_lease(
             compute_exit_code(sr)
         }
     }
-}
-
-// The stream renderer also owns tool progress on stderr. Redirecting both
-// outputs must keep the answer plain even when the process has a controlling TTY.
-fn has_terminal_output() -> bool {
-    std::io::stdout().is_terminal() || std::io::stderr().is_terminal()
 }
 
 fn effective_one_shot_model<'a>(
@@ -1206,9 +1199,6 @@ async fn execute_repl_bridge_command_impl(
 
     match slash_cmd {
         "/telemetry" => slash_telemetry::handle_telemetry_command(arg, &state),
-        "/memory" => {
-            handle_memory_domain_command("/memory", arg, api, &mut state, token.as_deref()).await?
-        }
         "/plan" => {
             crate::cli::slash::slash_plan::handle_plan_command(
                 arg,
@@ -1480,7 +1470,7 @@ mod token_refresh_error_tests {
 
     #[test]
     fn repl_bridge_auth_policy_matches_command_capabilities() {
-        for command in ["/memory", "/plan", "/review", "/grep"] {
+        for command in ["/plan", "/review", "/grep"] {
             assert!(
                 repl_bridge_command_requires_access_token(command),
                 "{command} needs cloud auth or delegation wiring and must fail fast"
@@ -1502,7 +1492,7 @@ mod token_refresh_error_tests {
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let missing_profile = Some("__missing_repl_bridge_auth_test_profile__");
 
-        let err = repl_bridge_access_token("/memory", &api, missing_profile)
+        let err = repl_bridge_access_token("/review", &api, missing_profile)
             .await
             .unwrap_err();
         assert!(
@@ -2130,7 +2120,7 @@ async fn execute_cli_command_impl(
                 provider: None,
                 explain: ExplainMode::Off,
                 runtime_config: std::sync::Arc::new(astra_config::RuntimeConfig::load()),
-                render_md: has_terminal_output(),
+                render_md: std::io::stdout().is_terminal(),
                 verbose_mode: true,
                 render_policy: crate::cli::stream::stream_render::RenderPolicy::Stream,
                 cli_context: Some(cli_context),
@@ -2381,15 +2371,11 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Memory(args)) => {
-            execute_repl_bridge_command(
-                "/memory",
-                &render_memory_args(&args),
-                profile.as_deref(),
-                global_model.as_deref(),
-                api,
-                cli_context,
-            )
-            .await
+            try_silent_auth(api, profile.as_deref()).await;
+            let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
+            crate::cli::slash::slash_memory::execute_memory_command(api, &token, args.command)
+                .await?;
+            Ok(ExitCode::Success)
         }
 
         Some(Command::Review(args)) => {
@@ -2793,7 +2779,7 @@ async fn execute_cli_command_impl(
             // --json implies --quiet
             let quiet = args.quiet || args.json;
             // When quiet, don't render markdown (no terminal formatting)
-            let render_md = has_terminal_output() && !quiet;
+            let render_md = std::io::stdout().is_terminal() && !quiet;
 
             let render_policy = if quiet {
                 crate::cli::stream::stream_render::RenderPolicy::Silent
@@ -4960,6 +4946,28 @@ pub(crate) async fn run_print_mode(
 // ═══════════════════════════════════════════════════════ Doctor ═══════════
 
 async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) {
+    let owner = cli_utils::cli_owner_auth_snapshot();
+    let has_native_binding = owner.native_binding.is_some();
+    let environment_token = if !has_native_binding {
+        session_runtime::active_env_access_token(chrono::Utc::now().timestamp())
+    } else {
+        None
+    };
+    let creds = load_credentials();
+    let name = owner
+        .profile_name
+        .clone()
+        .unwrap_or_else(|| profile_name(profile, &creds));
+    let login_profile = profile.or_else(|| {
+        (!has_native_binding
+            && owner
+                .server_account_id
+                .as_deref()
+                .is_some_and(|account| !account.trim().is_empty()))
+        .then_some(name.as_str())
+    });
+    let saved_profile = creds.profiles.get(&name).cloned();
+
     stdout_println!("\n{}", "Astra Doctor".bold());
     stdout_println!("{}\n", "═".repeat(50).dim());
     let mut issues: Vec<String> = Vec::new();
@@ -4979,80 +4987,43 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
 
     // 2. API server connectivity
     stdout_println!("{}", "API Server".bold().magenta());
-    stdout_println!("  {} {}", "URL:".dim(), api.api_origin());
-    match api.get_health_text().await {
-        Ok(body) => stdout_println!(
-            "  {} {} {}",
-            "Status:".dim(),
-            theme::icon_ok(),
-            format!("Healthy ({})", body.trim()).green()
-        ),
-        Err(e) => {
-            stdout_println!(
-                "  {} {} {}",
-                "Status:".dim(),
-                "✗".red(),
-                "Unreachable".red()
-            );
-            issues.push(format!("API server unreachable: {e}"));
+    stdout_println!(
+        "  {} {}",
+        "URL:".dim(),
+        cli_utils::display_api_url(api.base_url())
+    );
+    let health = match api.get_health_text().await {
+        Ok(body) => crate::cli::surface::health_status_surface::doctor_health_status(&body),
+        Err(ThinClientError::Api { status, .. }) => {
+            Err(format!("Health check returned HTTP {}.", status.as_u16()))
         }
-    }
+        Err(error) if error.is_transport() => {
+            Err("Could not reach the API server. Check your connection and server URL.".into())
+        }
+        Err(_) => Err("Could not check API server health.".into()),
+    };
+    print_doctor_status(health, &mut issues);
     stdout_println!();
 
     // 3. Authentication
     stdout_println!("{}", "Authentication".bold().magenta());
-    let creds = load_credentials();
-    let name = profile_name(profile, &creds);
-    stdout_println!("  {} {}", "Profile:".dim(), name);
-    match get_profile_and_token(profile) {
-        Ok((_, _, _, token)) => {
-            match api.get_auth_me_text(&token).await {
-                Ok(body) => {
-                    // Try to extract username from JSON response
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-                        let user = val
-                            .get("username")
-                            .or_else(|| val.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("authenticated");
-                        stdout_println!(
-                            "  {} {} {}",
-                            "Status:".dim(),
-                            theme::icon_ok(),
-                            format!("Logged in as {user}").green()
-                        );
-                    } else {
-                        stdout_println!(
-                            "  {} {} {}",
-                            "Status:".dim(),
-                            theme::icon_ok(),
-                            "Authenticated".green()
-                        );
-                    }
-                }
-                Err(_) => {
-                    stdout_println!(
-                        "  {} {} {}",
-                        "Status:".dim(),
-                        theme::icon_warn(),
-                        "Token may be expired".yellow()
-                    );
-                    issues.push(
-                        "Auth token may be expired — try `astra refresh` or `astra login`".into(),
-                    );
-                }
-            }
-        }
-        Err(e) => {
-            stdout_println!(
-                "  {} {} {}",
-                "Status:".dim(),
-                "✗".red(),
-                "Not logged in".red()
-            );
-            issues.push(format!("Not authenticated: {e}"));
-        }
+    if environment_token.is_some() {
+        stdout_println!("  {} ASTRA_ACCESS_TOKEN", "Source:".dim());
+    } else {
+        stdout_println!("  {} {}", "Profile:".dim(), name);
     }
+    print_doctor_status(
+        doctor_authentication(
+            api,
+            &owner,
+            login_profile,
+            saved_profile.as_ref(),
+            has_native_binding,
+            environment_token,
+        )
+        .await,
+        &mut issues,
+    );
     stdout_println!();
 
     // 4. Cloud synchronization
@@ -5241,6 +5212,263 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
             stdout_println!("  {} {}", theme::icon_warn(), issue);
         }
     }
+}
+
+fn print_doctor_status(result: Result<String, String>, issues: &mut Vec<String>) {
+    match result {
+        Ok(status) => stdout_println!(
+            "  {} {} {}",
+            "Status:".dim(),
+            theme::icon_ok(),
+            status.green()
+        ),
+        Err(issue) => {
+            stdout_println!(
+                "  {} {} {}",
+                "Status:".dim(),
+                theme::icon_warn(),
+                issue.as_str().yellow()
+            );
+            issues.push(issue);
+        }
+    }
+}
+
+fn doctor_auth_issue(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+    issue: astra_credentials::native::AccessMiss,
+) -> String {
+    use astra_credentials::native::AccessMiss;
+    match issue {
+        AccessMiss::NotLoggedIn => format!(
+            "No usable saved sign-in. Run {} to sign in.",
+            doctor_auth_command(api, profile, "login")
+        ),
+        AccessMiss::NetworkUnavailable => format!(
+            "Could not reach the sign-in service. Retry {} when the connection is available.",
+            doctor_auth_command(api, profile, "doctor")
+        ),
+        AccessMiss::ReauthenticationRequired => format!(
+            "Sign-in needs to be renewed. Run {}.",
+            doctor_auth_command(api, profile, "login")
+        ),
+        AccessMiss::RefreshInProgress => format!(
+            "Sign-in refresh is in progress. Wait a moment, then retry {}.",
+            doctor_auth_command(api, profile, "doctor")
+        ),
+        AccessMiss::CredentialBusy => format!(
+            "Sign-in is temporarily busy. Wait a moment, then retry {}.",
+            doctor_auth_command(api, profile, "doctor")
+        ),
+        AccessMiss::AccountChanged => format!(
+            "Sign-in changed. Run {} again.",
+            doctor_auth_command(api, profile, "doctor")
+        ),
+        AccessMiss::Unavailable => format!(
+            "Could not use the saved sign-in. Retry {}.",
+            doctor_auth_command(api, profile, "doctor")
+        ),
+    }
+}
+
+fn doctor_auth_command(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+    action: &str,
+) -> String {
+    let (cli, needs_endpoint) = cli_utils::recovery_cli(api, profile);
+    let command = format!("`{cli} {action}`");
+    if needs_endpoint {
+        format!(
+            "{command} with ASTRA_API_URL set to the current server URL (sensitive URL details omitted)"
+        )
+    } else {
+        command
+    }
+}
+
+fn doctor_legacy_recovery(
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+    saved: Option<&astra_credentials::Profile>,
+) -> String {
+    let can_refresh = saved.is_some_and(|saved| {
+        saved
+            .account_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && saved
+                .refresh_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty())
+    });
+    if can_refresh {
+        format!(
+            "Try {} to renew this profile's sign-in. If refresh is rejected, wait for any concurrent sign-in to finish and retry {}; if sign-in is still unusable, run {}.",
+            doctor_auth_command(api, profile, "refresh"),
+            doctor_auth_command(api, profile, "doctor"),
+            doctor_auth_command(api, profile, "login")
+        )
+    } else {
+        let login = doctor_auth_command(api, profile, "login");
+        if std::env::var_os("ASTRA_ACCESS_TOKEN").is_some() {
+            format!(
+                "ASTRA_ACCESS_TOKEN is unusable. Replace it, or unset it and run {login} to sign in."
+            )
+        } else {
+            format!("Run {login} to sign in.")
+        }
+    }
+}
+
+async fn doctor_authentication(
+    api: &astra_thin_client::ThinClient,
+    owner: &cli_utils::CliOwnerAuthSnapshot,
+    login_profile: Option<&str>,
+    saved_profile: Option<&astra_credentials::Profile>,
+    has_native_binding: bool,
+    environment_token: Option<String>,
+) -> Result<String, String> {
+    use astra_credentials::native::{AccessMiss, SignInStatus};
+
+    // Environment credentials can intentionally select a different account.
+    // Saved credentials remain bound to the identity installed at startup.
+    let uses_saved_credentials = has_native_binding || environment_token.is_none();
+    let (token, rejected_hint) = if has_native_binding {
+        let binding = owner
+            .native_binding
+            .as_deref()
+            .ok_or_else(|| doctor_auth_issue(api, None, AccessMiss::AccountChanged))?;
+        // Inspect an existing rotation without waiting for its writer. If a
+        // refresh is needed, carry the credential owner's typed result.
+        match binding.sign_in_status().await {
+            Ok(SignInStatus::RefreshInProgress) => {
+                return Err(doctor_auth_issue(api, None, AccessMiss::RefreshInProgress));
+            }
+            Ok(SignInStatus::ReauthenticationRequired) => {
+                return Err(doctor_auth_issue(
+                    api,
+                    None,
+                    AccessMiss::ReauthenticationRequired,
+                ));
+            }
+            Ok(SignInStatus::SignedIn) => {}
+            Err(error) => return Err(doctor_auth_issue(api, None, error)),
+        }
+        let token = binding
+            .access_token()
+            .await
+            .map_err(|error| doctor_auth_issue(api, None, error.access_miss()))?;
+        (
+            token,
+            format!(
+                "Check the server or renew sign-in if needed; {} only shows local state.",
+                doctor_auth_command(api, None, "auth status")
+            ),
+        )
+    } else if let Some(token) = environment_token {
+        (token, "Check or replace ASTRA_ACCESS_TOKEN.".into())
+    } else {
+        if !owner.is_current() {
+            return Err(format!(
+                "Sign-in changed. Run {} again.",
+                doctor_auth_command(api, login_profile, "doctor")
+            ));
+        }
+        let token = owner.access_token().await;
+        if !owner.is_current() {
+            return Err(format!(
+                "Sign-in changed. Run {} again.",
+                doctor_auth_command(api, login_profile, "doctor")
+            ));
+        }
+        if token.is_none()
+            && owner.legacy_binding.is_some()
+            && let Some(profile) = owner.profile_name.as_ref()
+            && let Some(miss) = session_runtime::legacy_refresh_miss(profile.clone()).await
+        {
+            if miss == AccessMiss::ReauthenticationRequired {
+                return Err(format!(
+                    "The last sign-in refresh could not be confirmed. Run {} to sign in again.",
+                    doctor_auth_command(api, login_profile, "login")
+                ));
+            }
+            return Err(doctor_auth_issue(api, login_profile, miss));
+        }
+        let token = token.ok_or_else(|| {
+            format!(
+                "No usable saved sign-in. {}",
+                doctor_legacy_recovery(api, login_profile, saved_profile)
+            )
+        })?;
+        let profile = saved_profile.ok_or_else(|| {
+            format!(
+                "No usable saved sign-in. {}",
+                doctor_legacy_recovery(api, login_profile, None)
+            )
+        })?;
+        let hint = doctor_legacy_recovery(api, login_profile, Some(profile));
+        (token, format!("Check the server. {hint}"))
+    };
+
+    let expected_user_id = if uses_saved_credentials {
+        Some(owner.server_account_id.clone().ok_or_else(|| {
+            format!(
+                "Sign-in changed. Run {} again.",
+                doctor_auth_command(api, login_profile, "doctor")
+            )
+        })?)
+    } else {
+        None
+    };
+    if uses_saved_credentials && !owner.is_current() {
+        return Err(format!(
+            "Sign-in changed. Run {} again.",
+            doctor_auth_command(api, login_profile, "doctor")
+        ));
+    }
+    // This diagnostic has already acquired the bearer for its selected owner.
+    let body = api
+        .clone()
+        .without_bearer_provider()
+        .get_auth_me_text(&token)
+        .await
+        .map_err(|error| match error {
+            ThinClientError::Api {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+                ..
+            } => format!("Server rejected your current sign-in (HTTP 401). {rejected_hint}"),
+            ThinClientError::Api { status, .. } => {
+                format!("Could not verify sign-in (HTTP {}).", status.as_u16())
+            }
+            error if error.is_transport() => {
+                "Could not reach the API server to verify sign-in. Check your connection and retry."
+                    .into()
+            }
+            _ => "Could not verify sign-in.".into(),
+        })?;
+    let identity: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&body)
+        .map_err(|_| "The server returned an invalid sign-in response.")?;
+    let user_id = identity
+        .get("user_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("The server returned an invalid sign-in response.")?;
+    if expected_user_id
+        .as_deref()
+        .is_some_and(|expected| expected != user_id)
+    {
+        return Err("The server reports a different account for the selected sign-in. Check the server URL and credentials.".into());
+    }
+    let name = identity
+        .get("username")
+        .or_else(|| identity.get("name"))
+        .and_then(serde_json::Value::as_str);
+    Ok(match name {
+        Some(name) => format!("Logged in as {name}"),
+        None => "Authenticated".into(),
+    })
 }
 
 #[cfg(test)]

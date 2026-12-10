@@ -6694,7 +6694,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         // Parallel progress is static: terminal animation workers must not
         // block callback settlement if the terminal stops reading.
         let parallel_count = conc_reqs.len();
-        let use_grouped_tool_ui = self.render().md.is_some() && parallel_count > 1;
+        let use_grouped_tool_ui = self.render().tool_ui_on_stderr() && parallel_count > 1;
 
         let mut ui_indices: Vec<Option<usize>> = Vec::with_capacity(conc_reqs.len());
         for (i, (_, req)) in conc_reqs.iter().enumerate() {
@@ -7743,6 +7743,21 @@ impl StreamRenderState {
         }
     }
 
+    fn tool_ui_on_stderr(&self) -> bool {
+        self.md.is_some() || !io::stdout().is_terminal()
+    }
+
+    fn write_tool_stderr_line(line: String) -> bool {
+        if io::stderr().is_terminal() {
+            matches!(
+                crate::cli::stream::output_sink::write_stderr_line(&line),
+                Ok(crate::cli::stream::output_sink::OutputWriteStatus::Written)
+            )
+        } else {
+            crate::cli::stream::output_sink::queue_stderr_diagnostic(line)
+        }
+    }
+
     fn stop_tool_stderr_running(&mut self) {
         if let Some(s) = self.tool_stderr_running.take() {
             s.stop_clear();
@@ -7903,7 +7918,7 @@ impl StreamRenderState {
             self.clear_thinking_with_summary(pane, &summary);
         }
         self.suppress_reasoning_viewport = true;
-        if self.md.is_some() {
+        if self.tool_ui_on_stderr() {
             if !animate {
                 let prefix = match self.tool_batch_progress {
                     Some((cur, total)) if total > 1 => format!("[{}/{}] ", cur, total),
@@ -7928,8 +7943,9 @@ impl StreamRenderState {
                     _ => String::new(),
                 };
                 let line = format!("  {} {}{} …", theme::icon_running(), prefix, styled_desc);
-                eprintln!("{line}");
-                self.stderr_lines += 1;
+                if Self::write_tool_stderr_line(line) {
+                    self.stderr_lines += 1;
+                }
             }
             return 0;
         }
@@ -7960,11 +7976,10 @@ impl StreamRenderState {
 
     /// Show a static progress line without creating a blocking spinner worker.
     fn show_static_tool_progress(&mut self, line: &str) {
-        let displayed = if cfg!(target_os = "linux") {
+        let displayed = if !io::stderr().is_terminal() {
+            Self::write_tool_stderr_line(line.to_owned())
+        } else if cfg!(target_os = "linux") {
             crate::cli::stream::output_sink::try_write_stderr_line(line)
-        } else if !io::stderr().is_terminal() {
-            eprintln!("{line}");
-            true
         } else {
             false
         };
@@ -8071,16 +8086,20 @@ impl StreamRenderState {
                 .map(|summary| format_terminal_tool_summary(tool, summary, false))
                 .unwrap_or_default()
         };
-        if self.md.is_some() {
+        if self.tool_ui_on_stderr() {
             self.stop_tool_stderr_running();
             let description = self.format_tool_description_with_output(tool, args, Some(output));
             let styled_desc = style_tool_description(tool, &description);
             let dur_display = format!("{}", duration_suffix.dim());
-            let mut out_lines = 1usize;
-            eprintln!("  {} {}{}", icon, styled_desc, dur_display);
+            let mut out_lines = usize::from(Self::write_tool_stderr_line(format!(
+                "  {} {}{}",
+                icon, styled_desc, dur_display
+            )));
             if !extra_line.is_empty() {
-                eprintln!("{extra_line}");
-                out_lines = out_lines.saturating_add(extra_line.matches('\n').count() + 1);
+                let extra_rows = extra_line.matches('\n').count() + 1;
+                if Self::write_tool_stderr_line(extra_line) {
+                    out_lines = out_lines.saturating_add(extra_rows);
+                }
             }
             self.stderr_lines = self.stderr_lines.saturating_add(out_lines);
             // In md mode, tool-done lines go to stderr but still occupy terminal rows.
@@ -8156,11 +8175,15 @@ impl StreamRenderState {
                 .unwrap_or_default()
         };
 
-        let mut out_lines = 1usize;
-        eprintln!("  {} {}{}", icon, styled_desc, dur_display);
+        let mut out_lines = usize::from(Self::write_tool_stderr_line(format!(
+            "  {} {}{}",
+            icon, styled_desc, dur_display
+        )));
         if !extra_line.is_empty() {
-            eprintln!("{extra_line}");
-            out_lines = out_lines.saturating_add(extra_line.matches('\n').count() + 1);
+            let extra_rows = extra_line.matches('\n').count() + 1;
+            if Self::write_tool_stderr_line(extra_line) {
+                out_lines = out_lines.saturating_add(extra_rows);
+            }
         }
         self.stderr_lines = self.stderr_lines.saturating_add(out_lines);
         // Tool-done lines occupy terminal rows even though they go to stderr.
