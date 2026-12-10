@@ -1807,6 +1807,8 @@ pub enum SessionMemoryExtractionErrorReason {
     /// deliberately distinct from [`Self::LlmTimeout`]: the deadline covers
     /// provider selection, snapshot I/O, persistence, and cleanup together.
     DeadlineExceeded,
+    /// The current snapshot could not be read, so no replacement was written.
+    SnapshotReadFailed,
     LlmTimeout,
     LlmError,
     EmptyResponse,

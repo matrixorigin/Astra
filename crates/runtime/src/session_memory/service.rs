@@ -1047,9 +1047,40 @@ impl MemoryExtractionService {
         // spending selector tokens. A normal turn is idempotent once that
         // snapshot covers it; explicit correction/undo requests may replace a
         // same-turn snapshot with corrected state.
-        let current = self
+        let current = match self
             .load_current_memory_with_freshness(&session_id, CURRENT_SNAPSHOT_READ_TIMEOUT)
-            .await;
+            .await
+        {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::warn!(session_id, %error, "session memory extraction deferred until its current snapshot is readable");
+                let duration_ms = started.elapsed().as_millis() as u64;
+                let breadcrumbs = SessionMemoryExtractionBreadcrumbs {
+                    messages_count: Some(messages_count),
+                    selector_model: None,
+                    attempt: None,
+                    llm_reason: None,
+                    llm_detail: None,
+                    persist_detail: Some("Current session memory could not be read".into()),
+                };
+                self.emit_error_event(
+                    &user_id,
+                    Some(&session_id),
+                    turn,
+                    SessionMemoryExtractionErrorReason::SnapshotReadFailed,
+                    duration_ms,
+                    &breadcrumbs,
+                );
+                self.broker.emit(BackgroundActivity::Errored {
+                    session_id,
+                    turn,
+                    reason: SessionMemoryExtractionErrorReason::SnapshotReadFailed,
+                    detail: Some("Current session memory could not be read; retry later".into()),
+                    duration_ms,
+                });
+                return;
+            }
+        };
         if current
             .as_ref()
             .and_then(|loaded| loaded.updated_turn)
@@ -1610,21 +1641,27 @@ impl MemoryExtractionService {
         &self,
         session_id: &str,
         deadline: Duration,
-    ) -> Option<super::runner::LoadedSessionMemory> {
+    ) -> Result<Option<super::runner::LoadedSessionMemory>, String> {
         if self.require_local_current_snapshot {
-            super::runner::load_current_session_memory_preferring_local_with_deadline(
-                self.memoria_client.as_ref(),
-                session_id,
-                deadline,
+            Ok(
+                super::runner::load_current_session_memory_preferring_local_with_deadline(
+                    self.memoria_client.as_ref(),
+                    session_id,
+                    deadline,
+                )
+                .await,
             )
-            .await
         } else {
-            super::runner::load_current_session_memory_with_deadline(
-                self.memoria_client.as_ref(),
-                session_id,
+            tokio::time::timeout(
                 deadline,
+                super::runner::load_current_session_memory_checked(
+                    self.memoria_client.as_ref(),
+                    session_id,
+                ),
             )
             .await
+            .map_err(|_| "memory snapshot read timed out".to_string())?
+            .map_err(|error| error.to_string())
         }
     }
 
@@ -3225,6 +3262,27 @@ mod tests {
             Arc::clone(&broker),
         ));
         (svc, rx, broker)
+    }
+
+    #[tokio::test]
+    async fn failed_snapshot_read_does_not_replace_existing_memory() {
+        let memoria = Arc::new(ScriptedMemoria {
+            retrieve_fail: true,
+            ..ScriptedMemoria::new()
+        });
+        let (svc, mut rx, _) =
+            build_ctx_with_memoria(None, Arc::clone(&memoria) as Arc<dyn MemoriaPort>);
+        let request = sample_req("unreadable-memory", 1_000, false);
+        assert_eq!(svc.maybe_spawn(request.clone()), SpawnDecision::Spawned);
+        assert_eq!(svc.wait_for_pending(Duration::from_secs(2)).await, 0);
+        assert!(memoria.stored.lock().unwrap().is_empty());
+        assert!(!svc.is_request_current(&request));
+        let events = collect_extraction_events(&mut rx);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].metadata.as_ref().unwrap()["reason"],
+            "snapshot_read_failed"
+        );
     }
 
     #[tokio::test]

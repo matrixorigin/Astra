@@ -577,6 +577,7 @@ fn humanize_session_memory_error(turn: &str, reason: &str, detail: &str) -> Stri
         "llm_timeout" => "timed out while generating session memory",
         "llm_error" => "hit a model error while generating session memory",
         "empty_response" => "returned an empty session-memory update",
+        "snapshot_read_failed" => "could not read the previous session-memory snapshot",
         "purge_failed" => "could not replace the previous session-memory snapshot",
         "write_failed" => "could not store the new session-memory snapshot",
         _ => "failed while updating session memory",
@@ -843,11 +844,9 @@ fn update_fenced_code_block_state(line: &str, active_fence: &mut Option<&'static
 // Memory display helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Returns true if the memory content is an internal session-snapshot entry
-/// that should be hidden from general list/search output.
+/// Session snapshots are transient working state, shown by `/memory session`.
 pub(crate) fn is_session_proto(content: &str) -> bool {
-    let trimmed = content.trim_start();
-    trimmed.starts_with("[@session/memory]") || trimmed.starts_with("[@session/active]")
+    prompts::memory_proto::is_session_namespace_memory(content)
 }
 
 pub(crate) fn memory_result_id(m: &serde_json::Value) -> Option<&str> {
@@ -873,6 +872,18 @@ pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
             .collect();
         format!("[{mtype}] {preview}")
     }
+}
+
+pub(crate) fn memory_display_content(content: &str) -> String {
+    if let Some(entry) = prompts::memory_proto::MemoryEntry::parse(content)
+        && entry.ns == prompts::memory_proto::NS_SESSION
+    {
+        return format!(
+            "Session snapshot (may be refreshed from its conversation)\n\n{}",
+            entry.overview_view()
+        );
+    }
+    content.to_string()
 }
 
 async fn search_memories(
@@ -967,7 +978,7 @@ fn print_memory_detail_value(m: &serde_json::Value) {
         eprintln!("  {:<12}  {}", "tags".dim(), tags.join(", "));
     }
     eprintln!("  {}", "─".repeat(50).dim());
-    for line in content.lines() {
+    for line in memory_display_content(content).lines() {
         eprintln!("  {line}");
     }
     eprintln!();
@@ -1033,10 +1044,10 @@ pub(crate) fn memory_health_lines(body: &str) -> Result<Vec<String>, String> {
 mod tests {
     use super::{
         SessionMemorySurfaceStatus, confirmed_memory_purge_notice, extract_md_section,
-        format_session_memory_response, is_session_proto, load_current_session_memory,
-        load_local_session_memory, memory_health_lines, memory_result_id,
-        parse_session_memory_status_hint_from_journal_text, sanitize_md_section_content,
-        select_session_memory_record, session_memory_headline_from_body,
+        format_session_memory_response, load_current_session_memory, load_local_session_memory,
+        memory_health_lines, memory_result_id, parse_session_memory_status_hint_from_journal_text,
+        sanitize_md_section_content, select_session_memory_record,
+        session_memory_headline_from_body,
     };
     use astra_services::SessionArtifactStore;
 
@@ -1097,8 +1108,8 @@ mod tests {
     fn visible_memory_output_hides_session_records_and_preserves_full_ids() {
         use serde_json::json;
         let items = [
-            json!({"content":"[@session/memory] internal snapshot"}),
-            json!({"content":"[@session/active] internal state"}),
+            json!({"memory_id":"s1","content":"[@session/memory] previous work"}),
+            json!({"memory_id":"s2","content":"[@session/active] active work"}),
             json!({"memory_id":"0123456789abcdef","memory_type":"semantic","content":"visible"}),
         ];
         assert_eq!(
@@ -1430,10 +1441,20 @@ mod tests {
     // ── /memory subcommand contracts ──
 
     #[test]
-    fn session_proto_detection_covers_legacy_and_active_entries() {
-        assert!(is_session_proto("[@session/memory] session_id=sess-1"));
-        assert!(is_session_proto("[@session/active] Active session state"));
-        assert!(!is_session_proto("[@fact/semantic] user prefers rust"));
+    fn session_snapshot_detail_shows_readable_overview() {
+        let content = "[@session/active] A review\n\nLearnings: use concise answers\n<!--layer:detail-->\n{\"internal\":true}";
+        let shown = super::memory_display_content(content);
+        assert!(shown.contains("use concise answers"));
+        assert!(shown.contains("may be refreshed"));
+        assert!(!shown.contains("internal"));
+        let failed = super::parse_session_memory_status_hint_from_journal_text(
+            r#"{"type":"session_memory_extraction","turn":4,"metadata":{"outcome":"errored","reason":"snapshot_read_failed"}}"#,
+        ).unwrap();
+        assert!(
+            failed
+                .summary
+                .contains("could not read the previous session-memory snapshot")
+        );
     }
 
     #[test]

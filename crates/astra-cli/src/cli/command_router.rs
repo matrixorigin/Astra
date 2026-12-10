@@ -72,7 +72,7 @@ async fn create_native_server_session_identity(
     token: &str,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<String, String> {
-    let create = crate::cli::slash::slash_state::create_server_session_identity(api, token);
+    let create = crate::cli::slash::slash_state::create_server_session_identity(api, token, None);
     match deadline {
         Some(deadline) => tokio::time::timeout_at(deadline, create)
             .await

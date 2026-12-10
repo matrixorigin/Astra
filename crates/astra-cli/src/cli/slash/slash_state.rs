@@ -9,9 +9,17 @@ use crate::cli::{
 pub(crate) async fn create_server_session_identity(
     api: &astra_thin_client::ThinClient,
     token: &str,
+    auto_memory_enabled: Option<bool>,
 ) -> Result<String, String> {
+    let request = astra_thin_client::SessionCreateRequest {
+        auto_memory_enabled: auto_memory_enabled.filter(|enabled| !enabled),
+        ..Default::default()
+    };
     let body = api
-        .post_sessions_json(token, &serde_json::json!({}))
+        .post_sessions_json(
+            token,
+            &serde_json::to_value(request).map_err(|error| error.to_string())?,
+        )
         .await
         .map_err(map_thin_err)?;
     let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
@@ -48,7 +56,8 @@ pub(crate) async fn bind_initial_session(
     }
     let (config, version) =
         crate::cli::session::session_startup::prepare_session_runtime_config(state, None)?;
-    let session_id = create_server_session_identity(api, token).await?;
+    let session_id =
+        create_server_session_identity(api, token, Some(state.auto_memory_enabled)).await?;
     state.set_session_id(session_id.clone());
     crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
     crate::cli::session::session_startup::initialize_journal_pub(state, &session_id);
@@ -65,7 +74,8 @@ pub(crate) async fn start_fresh_session(
     let (config, version) =
         crate::cli::session::session_startup::prepare_session_runtime_config(state, None)?;
     let preferred = state.model_preference_for_rebind(None).await;
-    let session_id = create_server_session_identity(api, token).await?;
+    let session_id =
+        create_server_session_identity(api, token, Some(state.auto_memory_enabled)).await?;
     let memory_notice = crate::cli::session::session_cleanup::handoff_memory_before_session_switch(
         state,
         api,
@@ -439,6 +449,33 @@ pub(crate) fn parse_reflection_report(
 #[cfg(test)]
 mod tests {
     use super::{parse_reflect_args, parse_reflection_report, render_reflect_diff};
+
+    #[tokio::test]
+    async fn session_creation_forwards_local_memory_opt_out() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_partial_json, method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .and(body_partial_json(
+                serde_json::json!({"auto_memory_enabled":false}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"session_id":"new"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        assert_eq!(
+            super::create_server_session_identity(&api, "token", Some(false))
+                .await
+                .unwrap(),
+            "new"
+        );
+    }
 
     #[test]
     fn parse_reflect_args_recognises_diff_branch() {

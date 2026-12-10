@@ -7,6 +7,174 @@ use tokio_util::sync::CancellationToken;
 
 const ACTIVE_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 const IDLE_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
+const RECENT_SESSION_WINDOW: i64 = 32;
+const EXTRACTIONS_PER_SESSION_START: usize = 2;
+static DISCOVERY_LIMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// A new root conversation is a low-frequency opportunity to refresh recent
+/// unfinished sessions. Discovery is best effort; the canonical heads remain
+/// intact if the server stops before a request reaches the existing work owner.
+pub(crate) fn schedule_recent_session_extractions(
+    state: &AppState,
+    user: String,
+    current_session: String,
+    provider: Option<astra_services::runs::ProviderRunOwner>,
+) {
+    if state.shared_pool.is_none()
+        || state.auth_service.memoria_credentials().is_none()
+        || state
+            .matrix_cloud_runtime
+            .as_ref()
+            .and_then(|runtime| runtime.clone_memory_extraction_service())
+            .is_none()
+    {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        match tokio::time::timeout(Duration::from_secs(30), async {
+            let _permit = DISCOVERY_LIMIT
+                .acquire()
+                .await
+                .map_err(|_| "memory discovery is shutting down")?;
+            discover_recent_session_extractions(&state, &user, &current_session, provider.as_ref())
+                .await
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "optional recent session memory discovery failed")
+            }
+            Err(_) => tracing::debug!("optional recent session memory discovery timed out"),
+        }
+    });
+}
+
+pub(crate) async fn discover_recent_session_extractions(
+    state: &AppState,
+    user: &str,
+    current_session: &str,
+    provider: Option<&astra_services::runs::ProviderRunOwner>,
+) -> Result<(), String> {
+    use astra_memoria::MemoriaPort;
+    let pool = state
+        .shared_pool
+        .as_ref()
+        .ok_or("memory database unavailable")?;
+    let resolver = state
+        .auth_service
+        .memoria_credentials()
+        .ok_or("memory authority unavailable")?;
+    // The inner limit bounds work even for accounts with very long histories.
+    // Work already pending is left to the shared recovery owner.
+    let candidates =
+        sqlx::query_as::<_, (String, i64, Option<i64>, Option<String>, Option<String>)>(
+            "SELECT s.session_id, h.completed_turn, w.complete,
+                JSON_UNQUOTE(JSON_EXTRACT(w.state_json, '$.completed_turn')), p.pref_value
+         FROM (SELECT session_id, last_active_at FROM agent_sessions
+               WHERE user_id = ? AND status = 'active' AND delete_requested_at IS NULL
+                 AND session_id <> ? ORDER BY last_active_at DESC, session_id DESC LIMIT ?) s
+         JOIN session_context_heads h ON h.isolation_domain = 'server' AND h.owner_user_id = ?
+             AND h.session_id = s.session_id AND h.branch_id = 'main' AND h.completed_turn > 0
+         LEFT JOIN agent_session_memory_work w ON w.user_id = ? AND w.session_id = s.session_id
+         LEFT JOIN user_preferences p ON p.user_id = ? AND p.pref_key = 'auto_memory_enabled'
+         ORDER BY s.last_active_at DESC, s.session_id DESC",
+        )
+        .bind(user)
+        .bind(current_session)
+        .bind(RECENT_SESSION_WINDOW)
+        .bind(user)
+        .bind(user)
+        .bind(user)
+        .fetch_all(pool.get())
+        .await
+        .map_err(|error| error.to_string())?;
+    let store = SessionMemoryLifecycleStore::new(pool.clone());
+    let mut scheduled = 0;
+    let mut client = UserScopedMemoriaPort::new(resolver, user.into());
+    if state.memoria_self_hosted_fallback_enabled
+        && let Some(key) = state.memoria_master_key.clone()
+    {
+        client = client.with_self_hosted_fallback(state.memoria_base_url.clone(), key);
+    }
+    let mut local_authority_checked = false;
+    for (session, turn, complete, completed_turn, preference) in candidates {
+        if preference.as_deref().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "off"
+            )
+        }) {
+            break;
+        }
+        let Ok(turn) = u32::try_from(turn) else {
+            continue;
+        };
+        let finished = completed_turn
+            .as_deref()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0);
+        if complete == Some(0) || turn <= finished {
+            continue;
+        }
+        if let Some(owner) = provider {
+            let authorized = if owner.provider_id == "moi" {
+                astra_services::session_fork_coordinator::authorize_existing_provider_memory_session(
+                    pool.get(), user, &session, owner, &state.fernet_encryptor,
+                ).await
+            } else {
+                astra_services::session_fork_coordinator::authorize_existing_provider_session(
+                    pool.get(),
+                    user,
+                    &session,
+                    owner,
+                    Some(&state.fernet_encryptor),
+                )
+                .await
+            };
+            if authorized.is_err() {
+                continue;
+            }
+        }
+        // Local memory authority is owner-scoped. Provider Sessions can be
+        // workspace-scoped and must each be checked. The worker rechecks all
+        // authority before every actual memory operation.
+        if provider.is_some() || !local_authority_checked {
+            let candidate_client = if provider.is_some() {
+                client.clone().with_session(&session)
+            } else {
+                client.clone()
+            };
+            if candidate_client
+                .resolve_read_write_transport()
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                if provider.is_none() {
+                    break;
+                }
+                continue;
+            }
+            local_authority_checked = true;
+        }
+        if store
+            .request_canonical_extraction(user, &session, turn)
+            .await?
+        {
+            scheduled += 1;
+            if scheduled == EXTRACTIONS_PER_SESSION_START {
+                break;
+            }
+        }
+    }
+    if scheduled > 0 {
+        state.session_memory_wakeup.notify_one();
+    }
+    Ok(())
+}
 
 pub(crate) fn spawn_session_memory_recovery(
     state: AppState,
@@ -142,7 +310,9 @@ pub(crate) async fn drive_session_memory_work(
                     operation_id: "memory_extraction".into(),
                     logical_attempt: 0,
                 },
-                messages: materialized.messages,
+                messages: crate::session_memory::runner::durable_extraction_messages(
+                    &materialized.messages,
+                ),
                 session_facts: facts,
                 had_error: false,
                 reanchors_current_objective: false,
@@ -168,6 +338,9 @@ pub(crate) async fn drive_session_memory_work(
                 .scoped_to_session(user, session)?
                 .run_durable_claim(current_claim)
                 .await;
+        }
+        if !current_claim.work.finalize_requested {
+            return Err("canonical memory extraction input is unavailable".into());
         }
         let mut client = DurableMemoriaPort {
             inner: Arc::new(client),

@@ -110,7 +110,9 @@ pub fn build_extraction_prompt(current_memory: &str, recent_messages: &[Value]) 
     ]
 }
 
-fn render_recent(messages: &[Value]) -> String {
+/// Keep only the evidence the extractor can consume, before it is handed to
+/// durable background work. This bounds persisted input as well as the prompt.
+pub fn bounded_extraction_messages(messages: &[Value]) -> Vec<Value> {
     const MAX_MESSAGES: usize = 64;
     const MAX_TOTAL_CHARS: usize = 20_000;
 
@@ -120,13 +122,10 @@ fn render_recent(messages: &[Value]) -> String {
         .iter()
         .rev()
         .find_map(crate::cloud::history_summary::history_summary_text)
-        .map(|text| {
-            format!(
-                "[HISTORICAL SUMMARY]: {}\n",
-                clip_extraction_message(text, 4_000)
-            )
-        });
-    let mut total_chars = summary.as_ref().map_or(0, |text| text.chars().count());
+        .map(|text| clip_extraction_message(text, 4_000));
+    let mut total_chars = summary.as_ref().map_or(0, |text| {
+        "[HISTORICAL SUMMARY]: \n".len() + text.chars().count()
+    });
     let recent: Vec<_> = messages
         .iter()
         .rev()
@@ -159,13 +158,48 @@ fn render_recent(messages: &[Value]) -> String {
             continue;
         }
         total_chars += line_chars;
-        rendered.push(line);
+        rendered.push(serde_json::json!({"role": role, "content": content}));
     }
     rendered.reverse();
+    // Recovery applies the same conversation projection again. Keep its user
+    // boundary so an assistant message cannot disappear on the second pass.
+    let mut has_user = false;
+    rendered.retain(
+        |message| match message.get("role").and_then(Value::as_str) {
+            Some("user") => {
+                has_user = true;
+                true
+            }
+            Some("assistant") => has_user,
+            _ => true,
+        },
+    );
     if let Some(summary) = summary {
-        rendered.insert(0, summary);
+        rendered.insert(
+            0,
+            crate::cloud::history_summary::history_summary_message(summary),
+        );
     }
-    rendered.concat()
+    rendered
+}
+
+fn render_recent(messages: &[Value]) -> String {
+    bounded_extraction_messages(messages)
+        .iter()
+        .filter_map(|msg| {
+            if let Some(summary) = crate::cloud::history_summary::history_summary_text(msg) {
+                return Some(format!("[HISTORICAL SUMMARY]: {summary}\n"));
+            }
+            let role = msg.get("role")?.as_str()?;
+            let label = match role {
+                "user" => "USER",
+                "assistant" => "ASSISTANT",
+                "tool" => "TOOL",
+                _ => return None,
+            };
+            Some(format!("[{label}]: {}\n", msg.get("content")?.as_str()?))
+        })
+        .collect()
 }
 
 fn extraction_message_content(message: &Value, role: &str) -> Option<String> {
@@ -209,8 +243,10 @@ fn clip_extraction_message(text: &str, max_chars: usize) -> String {
     if count <= max_chars {
         return text.to_string();
     }
-    let head = max_chars.saturating_mul(2) / 3;
-    let tail = max_chars.saturating_sub(head);
+    const OMITTED: &str = "\n…[middle omitted]…\n";
+    let retained = max_chars.saturating_sub(OMITTED.chars().count());
+    let head = retained.saturating_mul(2) / 3;
+    let tail = retained.saturating_sub(head);
     let prefix = text.chars().take(head).collect::<String>();
     let suffix = text
         .chars()
@@ -220,7 +256,7 @@ fn clip_extraction_message(text: &str, max_chars: usize) -> String {
         .into_iter()
         .rev()
         .collect::<String>();
-    format!("{prefix}\n…[middle omitted]…\n{suffix}")
+    format!("{prefix}{OMITTED}{suffix}")
 }
 
 fn is_ephemeral_for_memory_extraction(message: &Value) -> bool {

@@ -688,6 +688,59 @@ async fn commit_canonical_turns(
 
 #[tokio::test]
 #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn concurrent_background_discovery_recovers_canonical_input_once() {
+    let (pool, _, user, session) = setup().await;
+    commit_canonical_turns(pool.clone(), &user, &session, 1).await;
+    let store = SessionMemoryLifecycleStore::new(pool);
+    let (first, second) = tokio::join!(
+        store.request_canonical_extraction(&user, &session, 1),
+        store.request_canonical_extraction(&user, &session, 1),
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    let claim = store.claim(&user, &session).await.unwrap().unwrap();
+    assert!(claim.work.extraction_pending());
+    assert!(!claim.work.finalize_requested);
+    assert_eq!(
+        store
+            .missing_input_head(&user, &session)
+            .await
+            .unwrap()
+            .unwrap()
+            .cursor
+            .completed_turn,
+        1
+    );
+    store
+        .publish_recovery(
+            &claim,
+            json!({"inference_scope":{"turn":1},"session_facts":{"turn":1}}),
+            "turn-1".into(),
+            1,
+        )
+        .await
+        .unwrap();
+    store.finish_extraction(&claim, true, 1).await.unwrap();
+    store
+        .publish(
+            &user,
+            &session,
+            json!({"inference_scope":{"turn":1},"session_facts":{"turn":1}}),
+            "turn-1".into(),
+        )
+        .await
+        .unwrap();
+    store.request_extraction(&user, &session).await.unwrap();
+    assert!(
+        !store
+            .request_canonical_extraction(&user, &session, 1)
+            .await
+            .unwrap()
+    );
+    assert!(store.claim(&user, &session).await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
 async fn close_without_any_journal_recovers_committed_context_after_restart() {
     use astra_services::SessionContextCoordinator;
     let (pool, settings, user, session) = setup().await;

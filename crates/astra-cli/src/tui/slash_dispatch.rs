@@ -45,6 +45,7 @@ pub(crate) struct WorkStartRequest {
     /// is itself a durable action, so the worker creates and binds one rather
     /// than asking the user to send a meaningless message first.
     pub session_id: Option<String>,
+    pub auto_memory_enabled: bool,
     /// Attachment generation at the moment the user asked to start Work.
     /// A completion from an earlier conversation must never adopt a Session
     /// after the user has explicitly switched elsewhere.
@@ -555,6 +556,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                         .as_deref()
                         .filter(|session_id| !session_id.is_empty())
                         .map(str::to_owned),
+                    auto_memory_enabled: ctx.state.auto_memory_enabled,
                     attachment_epoch: ctx.state.session_attachment_epoch,
                     goal,
                 }))

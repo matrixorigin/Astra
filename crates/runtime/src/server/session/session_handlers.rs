@@ -393,10 +393,20 @@ pub(crate) async fn create_session_handler(
             "session_request_invalid",
         )
     })?;
+    let discover_memory = request.auto_memory_enabled != Some(false);
     let data = SessionCreateRequestData {
         agent_id: request.agent_id,
         title: request.title,
         metadata: request.metadata,
+    };
+    let memory_provider = match &principal.origin {
+        astra_services::AuthPrincipalOrigin::ProviderAuthorizedRequest(context) => {
+            Some(astra_services::runs::ProviderRunOwner {
+                provider_id: context.provider_id.clone(),
+                provider_scope_id: context.provider_scope_id.clone(),
+            })
+        }
+        _ => None,
     };
     if matches!(
         &principal.origin,
@@ -422,6 +432,14 @@ pub(crate) async fn create_session_handler(
             )
             .await?;
         let status = if result.created {
+            if discover_memory {
+                crate::server::session_memory_runtime::schedule_recent_session_extractions(
+                    &state,
+                    principal.user.user_id.clone(),
+                    result.session.session_id.clone(),
+                    memory_provider,
+                );
+            }
             StatusCode::CREATED
         } else {
             StatusCode::OK
@@ -430,10 +448,18 @@ pub(crate) async fn create_session_handler(
     }
     let (session, _) = super::session::session_quota::create_session_with_resource_quota(
         &state,
-        principal.user.user_id,
+        principal.user.user_id.clone(),
         data,
     )
     .await?;
+    if discover_memory {
+        crate::server::session_memory_runtime::schedule_recent_session_extractions(
+            &state,
+            principal.user.user_id,
+            session.session_id.clone(),
+            memory_provider,
+        );
+    }
     Ok((StatusCode::CREATED, Json(SessionResponse::from(session))))
 }
 

@@ -590,6 +590,353 @@ async fn public_exit_close_and_status_routes_preserve_ownership_and_durable_hand
     );
 }
 
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
+async fn new_session_refreshes_recent_open_session_without_finalizing_it() {
+    use astra_services::{
+        AcquireWriterAndReserveTurnOutcome, AuthService, DatabaseAuthService,
+        DatabaseSessionContextCoordinator, SessionContextCoordinator, SessionService,
+        auth::{
+            AuthLoginRequestData, AuthRegisterRequestData, DatabaseSessionService,
+            SessionCreateRequestData,
+        },
+    };
+    use astra_turn_types::{
+        ActorContextV1, ActorKindV1, AuthorityEpochsV1, CANONICAL_TURN_DELTA_SCHEMA_VERSION,
+        CanonicalDeltaModeV1, CanonicalTurnDeltaV1, SessionKeyV1, SessionSurfaceV1,
+    };
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let f = fixture().await;
+    astra_services::resource_governor::DatabaseResourceGovernor::new(f.pool.clone())
+        .ensure_tables()
+        .await
+        .unwrap();
+    let transport = f.inner.resolve_tool_transport(true).await.unwrap().unwrap();
+    let settings = MatrixOneSettings::from_env();
+    let encryptor =
+        Arc::new(astra_services::FernetTokenEncryptor::new("fixture-token-encryption").unwrap());
+    let auth = Arc::new(
+        DatabaseAuthService::new(
+            settings.clone(),
+            astra_core::JwtSettings {
+                secret_key: "fixture-jwt-secret".into(),
+                algorithm: "HS256".into(),
+                access_token_expire_minutes: 15,
+                refresh_token_expire_days: 7,
+            },
+        )
+        .with_pool(f.pool.clone())
+        .with_encryptor((*encryptor).clone())
+        .with_memoria_settings(&astra_core::MemoriaSettings {
+            base_url: transport.base_url.clone(),
+            master_key: Some("fixture-deployment-key".into()),
+            self_hosted_master_access: true,
+            issuer: None,
+            web_url: None,
+        })
+        .unwrap(),
+    );
+    let username = format!("user_{}", uuid::Uuid::new_v4().simple());
+    let user = auth
+        .register(AuthRegisterRequestData {
+            username: username.clone(),
+            email: format!("{username}@example.test"),
+            password: "fixture-passphrase".into(),
+            display_name: None,
+        })
+        .await
+        .unwrap();
+    let tokens = auth
+        .login(AuthLoginRequestData {
+            username,
+            password: "fixture-passphrase".into(),
+        })
+        .await
+        .unwrap();
+    let sessions = Arc::new(DatabaseSessionService::new(settings).with_pool(f.pool.clone()));
+    let source = sessions
+        .create_session(
+            user.user_id.clone(),
+            SessionCreateRequestData {
+                agent_id: None,
+                title: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap()
+        .session_id;
+    {
+        let mut backend = f.backend.lock().unwrap();
+        backend.owner = user.user_id.clone();
+        backend.session = source.clone();
+        backend.inventory = Some(Vec::new());
+        backend.working_active = false;
+    }
+    let coordinator = DatabaseSessionContextCoordinator::new(f.pool.clone());
+    let key = SessionKeyV1::owner_session("server", &user.user_id, &source, "main");
+    let actor = ActorContextV1::owner_user(
+        &user.user_id,
+        "memory-test",
+        ActorKindV1::Server,
+        SessionSurfaceV1::Server,
+        None,
+        AuthorityEpochsV1::default(),
+    );
+    let AcquireWriterAndReserveTurnOutcome::Ready { lease, reservation } = coordinator
+        .acquire_writer_and_reserve_turn(
+            &key,
+            None,
+            &actor,
+            Duration::from_secs(30),
+            "writer",
+            "turn",
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("writer unavailable")
+    };
+    coordinator.commit_turn(&reservation, CanonicalTurnDeltaV1 {
+        schema_version: CANONICAL_TURN_DELTA_SCHEMA_VERSION, completed_turn: 1, journal_event_seq: 1,
+        conversation_seq: 1, compaction_generation: 0, config_version_id: None, mode: CanonicalDeltaModeV1::Append,
+        logical_segments: vec![vec![json!({"role":"user", "content":"Please prefer concise answers for future reviews."})]],
+    }, "commit").await.unwrap();
+    coordinator.release_writer(&lease).await.unwrap();
+
+    let template = crate::turn::cloud::memoria_compact::UserScopedMemoriaPort::template(
+        auth.memoria_credentials().unwrap(),
+    )
+    .with_self_hosted_fallback(transport.base_url.clone(), "fixture-deployment-key".into());
+    let runtime = Arc::new(
+        crate::MatrixCloudRuntime::attach(f.pool.clone(), "memory-test")
+            .with_encryptor(encryptor, Some(Arc::new(template))),
+    );
+    let journal = tempfile::TempDir::new().unwrap();
+    let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+    let state = crate::AppState::new(crate::ServiceInfo::default(), Arc::new(Healthy))
+        .with_shared_pool(f.pool.clone())
+        .with_auth_service(auth)
+        .with_session_service(sessions.clone())
+        .with_memoria_config(transport.base_url, Some("fixture-deployment-key".into()))
+        .with_self_hosted_memoria_fallback(true)
+        .with_matrix_cloud_runtime(Some(runtime));
+    let app = crate::build_app(state.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/sessions")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let response_body = axum::body::to_bytes(response.into_body(), 8192)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&response_body)
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.session_memory_wakeup.notified(),
+    )
+    .await
+    .expect("new session should schedule the previous canonical head");
+    crate::server::session_memory_runtime::drive_session_memory_work(
+        &state,
+        &f.store,
+        &user.user_id,
+        &source,
+    )
+    .await
+    .unwrap();
+    let backend = f.backend.lock().unwrap();
+    let working: Vec<_> = backend
+        .writes
+        .values()
+        .filter(|v| v["memory_type"] == "working")
+        .collect();
+    assert_eq!(working.len(), 1);
+    assert!(
+        working[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("concise answers")
+    );
+    assert!(
+        !backend
+            .writes
+            .values()
+            .any(|v| v["memory_type"] == "episodic")
+    );
+    drop(backend);
+    assert_eq!(
+        sessions
+            .get_session(source.clone(), user.user_id.clone())
+            .await
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert!(
+        f.store
+            .claim(&user.user_id, &source)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // A handoff finalizes the old generation but does not close the Session.
+    // New turns after resume must be eligible for background refresh again.
+    f.store
+        .request_finalization(&user.user_id, &source)
+        .await
+        .unwrap();
+    crate::server::session_memory_runtime::drive_session_memory_work(
+        &state,
+        &f.store,
+        &user.user_id,
+        &source,
+    )
+    .await
+    .unwrap();
+    assert!(
+        f.store
+            .claim(&user.user_id, &source)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let head = coordinator.load_head(&key).await.unwrap().unwrap();
+    let AcquireWriterAndReserveTurnOutcome::Ready { lease, reservation } = coordinator
+        .acquire_writer_and_reserve_turn(
+            &key,
+            Some(&head.cursor),
+            &actor,
+            Duration::from_secs(30),
+            "writer-2",
+            "turn-2",
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("second writer unavailable")
+    };
+    coordinator
+        .commit_turn(
+            &reservation,
+            CanonicalTurnDeltaV1 {
+                schema_version: CANONICAL_TURN_DELTA_SCHEMA_VERSION,
+                completed_turn: 2,
+                journal_event_seq: 2,
+                conversation_seq: 2,
+                compaction_generation: 0,
+                config_version_id: None,
+                mode: CanonicalDeltaModeV1::Append,
+                logical_segments: vec![vec![
+                    json!({"role":"user", "content":"For future reviews, use detailed answers instead of concise answers."}),
+                ]],
+            },
+            "commit-2",
+        )
+        .await
+        .unwrap();
+    coordinator.release_writer(&lease).await.unwrap();
+    let response = crate::build_app(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/sessions")
+                .header("authorization", format!("Bearer {}", tokens.access_token))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"auto_memory_enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            state.session_memory_wakeup.notified()
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        f.store
+            .claim(&user.user_id, &source)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("INSERT INTO user_preferences (pref_id, user_id, pref_key, pref_value) VALUES (?, ?, 'auto_memory_enabled', 'false')")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(&user.user_id).execute(f.pool.get()).await.unwrap();
+    crate::server::session_memory_runtime::discover_recent_session_extractions(
+        &state,
+        &user.user_id,
+        "another",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        f.store
+            .claim(&user.user_id, &source)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE user_preferences SET pref_value = 'true' WHERE user_id = ? AND pref_key = 'auto_memory_enabled'")
+        .bind(&user.user_id).execute(f.pool.get()).await.unwrap();
+    crate::server::session_memory_runtime::discover_recent_session_extractions(
+        &state,
+        &user.user_id,
+        "another",
+        None,
+    )
+    .await
+    .unwrap();
+    let claim = f
+        .store
+        .claim(&user.user_id, &source)
+        .await
+        .unwrap()
+        .expect("new committed turn should be scheduled again");
+    assert_eq!(claim.work.completed_turn, Some(1));
+    f.store.release(&claim, true).await.unwrap();
+    crate::server::session_memory_runtime::drive_session_memory_work(
+        &state,
+        &f.store,
+        &user.user_id,
+        &source,
+    )
+    .await
+    .unwrap();
+    // This fixture has no selector model: the fallback keeps the original task
+    // without interpreting the later correction as a preference.
+    assert!(f.backend.lock().unwrap().writes.values().any(|value| {
+        value["memory_type"] == "working"
+            && value["content"].as_str().is_some_and(|content| {
+                crate::session_memory::runner::decode_session_memory_snapshot(content, &source)
+                    .is_some_and(|snapshot| snapshot.updated_turn == 2)
+            })
+    }));
+}
+
 struct ReadGrantPort {
     inner: Arc<dyn MemoriaPort>,
     read_allowed: std::sync::atomic::AtomicBool,

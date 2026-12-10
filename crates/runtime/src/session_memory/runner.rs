@@ -648,6 +648,14 @@ fn session_memory_extraction_messages(messages: &[Value]) -> Vec<Value> {
     filtered
 }
 
+/// Store only the prompt-facing evidence needed to reconstruct this extraction
+/// after a restart, not another copy of the canonical conversation.
+pub(crate) fn durable_extraction_messages(messages: &[Value]) -> Vec<Value> {
+    astra_turn_core::cloud_session_memory_extract::bounded_extraction_messages(
+        &session_memory_extraction_messages(messages),
+    )
+}
+
 fn is_ephemeral_message_for_session_memory(msg: &Value) -> bool {
     is_runtime_owned_message(msg)
 }
@@ -685,14 +693,22 @@ pub async fn load_current_session_memory_with_freshness(
     memoria: &dyn MemoriaPort,
     session_id: &str,
 ) -> Option<LoadedSessionMemory> {
-    load_current_session_memory_snapshot(memoria, session_id)
+    load_current_session_memory_checked(memoria, session_id)
         .await
         .ok()
         .flatten()
+}
+
+pub(crate) async fn load_current_session_memory_checked(
+    memoria: &dyn MemoriaPort,
+    session_id: &str,
+) -> Result<Option<LoadedSessionMemory>, astra_memoria::MemoriaOperationError> {
+    Ok(load_current_session_memory_snapshot(memoria, session_id)
+        .await?
         .map(|snapshot| LoadedSessionMemory {
             content: snapshot.to_markdown(),
             updated_turn: Some(snapshot.updated_turn),
-        })
+        }))
 }
 
 /// Preserve read failures for destructive consumers. Optional context callers
@@ -4224,6 +4240,39 @@ review uncommitted changes
         assert!(text.contains("later message 79"), "{text}");
         assert!(!text.contains("untrusted system text"), "{text}");
         assert!(!text.contains("Obsolete summary"), "{text}");
+    }
+
+    #[test]
+    fn durable_extraction_retains_bounded_recent_evidence_and_summary() {
+        let mut messages = vec![
+            astra_turn_core::cloud::history_summary::history_summary_message(
+                "The user prefers concise reviews.".into(),
+            ),
+            json!({"role":"user", "content":format!("Old request {}", "界".repeat(100_000))}),
+        ];
+        messages.extend((0..79).map(|n| {
+            let role = if n % 2 == 0 { "user" } else { "assistant" };
+            json!({"role":role, "content":format!("message {n} {}", "文".repeat(2_000))})
+        }));
+        messages.push(json!({"role":"user", "content":"Correction: keep the new behavior"}));
+
+        let expected = astra_turn_core::cloud_session_memory_extract::build_extraction_prompt(
+            "",
+            &session_memory_extraction_messages(&messages),
+        );
+        let stored = durable_extraction_messages(&messages);
+        let actual = astra_turn_core::cloud_session_memory_extract::build_extraction_prompt(
+            "",
+            &session_memory_extraction_messages(&stored),
+        );
+        assert!(
+            actual == expected,
+            "recovery changed the bounded extraction input"
+        );
+        let text = actual[1]["content"].as_str().unwrap();
+        assert!(text.contains("The user prefers concise reviews."));
+        assert!(text.contains("Correction: keep the new behavior"));
+        assert!(serde_json::to_vec(&stored).unwrap().len() < 90_000);
     }
 
     #[test]

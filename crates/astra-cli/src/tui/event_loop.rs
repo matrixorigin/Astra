@@ -1423,20 +1423,20 @@ async fn ensure_work_start_session(
     api: &astra_thin_client::ThinClient,
     token: &str,
     session_id: Option<String>,
+    auto_memory_enabled: bool,
 ) -> Result<String, String> {
     if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
         return Ok(session_id);
     }
+    let mut body = serde_json::json!({
+        "title": "Work",
+        "metadata": {"created_by": "tui_work_start"}
+    });
+    if !auto_memory_enabled {
+        body["auto_memory_enabled"] = serde_json::json!(false);
+    }
     let raw = api
-        .post_sessions_json(
-            token,
-            &serde_json::json!({
-                "title": "Work",
-                "metadata": {
-                    "created_by": "tui_work_start"
-                }
-            }),
-        )
+        .post_sessions_json(token, &body)
         .await
         .map_err(|error| format!("Could not create a durable Session: {error}"))?;
     serde_json::from_str::<serde_json::Value>(&raw)
@@ -1471,7 +1471,14 @@ fn dispatch_work_start(
                 // `/work start` is a first-class lifecycle action. A fresh
                 // TUI therefore creates its durable Session as part of this
                 // operation instead of requiring a throwaway chat message.
-                match ensure_work_start_session(&request.api, &token, request.session_id).await {
+                match ensure_work_start_session(
+                    &request.api,
+                    &token,
+                    request.session_id,
+                    request.auto_memory_enabled,
+                )
+                .await
+                {
                     Ok(created_session_id) => {
                         session_id = Some(created_session_id);
                         let session_id = session_id
@@ -2457,7 +2464,9 @@ fn apply_memory_read_effect(
                     "Opened memory",
                 ));
                 bottom_pane.push_view(Box::new(slash_dispatch::memory_detail_view(
-                    id, content, None,
+                    id,
+                    &crate::cli::slash::slash_memory::memory_display_content(content),
+                    None,
                 )));
             }
             Err(error) => {
@@ -18913,20 +18922,47 @@ mod tests {
             .await;
 
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let session_id = ensure_work_start_session(&api, "token", None)
+        let session_id = ensure_work_start_session(&api, "token", None, true)
             .await
             .expect("a pristine Work start should create its Session");
         assert_eq!(session_id, "session-created-for-work");
     }
 
     #[tokio::test]
+    async fn work_start_respects_local_memory_opt_out() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"auto_memory_enabled":false}),
+            ))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"session_id":"work"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        assert_eq!(
+            ensure_work_start_session(&api, "token", None, false)
+                .await
+                .unwrap(),
+            "work"
+        );
+    }
+
+    #[tokio::test]
     async fn work_start_reuses_an_existing_session_without_creating_another() {
         let server = MockServer::start().await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        let session_id =
-            ensure_work_start_session(&api, "token", Some("session-already-bound".to_string()))
-                .await
-                .expect("an existing Session should be reused");
+        let session_id = ensure_work_start_session(
+            &api,
+            "token",
+            Some("session-already-bound".to_string()),
+            true,
+        )
+        .await
+        .expect("an existing Session should be reused");
         assert_eq!(session_id, "session-already-bound");
     }
 

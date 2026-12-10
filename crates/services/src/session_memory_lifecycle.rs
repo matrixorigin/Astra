@@ -53,8 +53,8 @@ pub struct SessionMemoryWork {
 impl SessionMemoryWork {
     pub fn extraction_pending(&self) -> bool {
         self.active_request.is_some()
-            || ((self.extraction_requested || self.finalize_requested)
-                && self.latest_fingerprint != self.completed_fingerprint)
+            || self.extraction_requested
+            || (self.finalize_requested && self.latest_fingerprint != self.completed_fingerprint)
     }
     pub fn pending(&self) -> bool {
         self.extraction_pending() || (self.finalize_requested && !self.optional_complete)
@@ -170,8 +170,41 @@ impl SessionMemoryLifecycleStore {
     pub async fn request_extraction(&self, user: &str, session: &str) -> Result<(), String> {
         self.with_fenced_state(user, session, None, false, |work| {
             Box::pin(async move {
-                work.extraction_requested = true;
+                if work.latest_fingerprint != work.completed_fingerprint
+                    || work.pending_request.is_some()
+                {
+                    work.extraction_requested = true;
+                }
                 Ok(())
+            })
+        })
+        .await
+    }
+
+    /// Schedule an idle session's committed context without publishing another
+    /// copy of the conversation. The existing recovery worker loads that head.
+    pub async fn request_canonical_extraction(
+        &self,
+        user: &str,
+        session: &str,
+        committed_turn: u32,
+    ) -> Result<bool, String> {
+        self.with_fenced_state(user, session, None, false, move |work| {
+            Box::pin(async move {
+                if work.session_closed
+                    || (work.finalize_requested && !work.optional_complete)
+                    || work.extraction_pending()
+                    || committed_turn <= work.completed_turn.unwrap_or(0)
+                {
+                    return Ok(false);
+                }
+                if work.finalize_requested {
+                    work.finalize_requested = false;
+                    work.finalize_turn = None;
+                    work.reset_plan();
+                }
+                work.extraction_requested = true;
+                Ok(true)
             })
         })
         .await

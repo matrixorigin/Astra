@@ -58,8 +58,16 @@ The design does not require one physical backend. Vector, fulltext, graph, tabul
 ## Credential authority and admission
 
 Astra owns memory extraction using its configured models, with a bounded
-rule-based session snapshot as fallback when inference is unavailable. Session-end
-maintenance runs at explicit close/finalize boundaries, using the existing asynchronous
+rule-based session snapshot as fallback when inference is unavailable. Creating
+a root Session also schedules a best-effort background check of the owner's 32
+most recent active Sessions, submitting at most two stale snapshots to the
+existing work owner. Discovery respects the synchronized automatic-memory
+preference and each Session's current memory authority. Once submitted, work is
+durable and retried; discovery itself is retried on a later Session creation.
+This does not delay the new Session, add a per-turn database query, or change
+the stable prompt prefix. A newly created Session may start before that work is
+visible. An open Session with no later Session creation is eligible for extraction
+at its explicit handoff or close. Session-end maintenance uses the same asynchronous
 work owner. During a long-lived Session, the model can explicitly save durable
 facts before finalization. The model can use the existing memory tool to save
 durable preferences and decisions as they arise, subject to the same current
@@ -78,7 +86,11 @@ prevent the switch or trigger a client-side purge. A previously bound
 account is retained when startup identity discovery is unavailable. Explicit
 session close enqueues the same maintenance within the canonical close transaction.
 The CLI's automatic-memory preference controls CLI-initiated background
-handoff; explicit memory operations remain available.
+handoff and Server discovery. A disabled CLI suppresses discovery on its
+Session creation even before its preference is synchronized; enabling it cannot
+override a disabled Server preference. Already submitted work may still finish.
+Explicit memory operations remain available. The general memory browser hides
+transient Session snapshots; `/memory session` displays the current snapshot.
 Direct/in-process providers continue to use the same governance algorithm.
 Without a bound memory provider and session identity, CLI exit skips maintenance.
 CLI turn entry does not retrieve, select, dismiss, inject or checkpoint automatic
