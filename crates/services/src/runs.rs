@@ -28736,6 +28736,9 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                 ] {
                     insert_if_present(obj, &data, key);
                 }
+                if let Some(metadata) = crate::models::ModelErrorMetadata::from_details(&data) {
+                    obj.extend(metadata.wire_fields());
+                }
                 // C0 already persists the exact tool ledger with the terminal.
                 // Preserve that proof on replay without granting it to another
                 // run or generation (or manufacturing a live turn_complete).
@@ -28795,7 +28798,7 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     );
                 }
             }
-            if let Some(metadata) = crate::models::ModelGatewayErrorMetadata::from_details(&data) {
+            if let Some(metadata) = crate::models::ModelErrorMetadata::from_details(&data) {
                 out.extend(metadata.wire_fields());
             }
             for key in ["run_id", "error_kind", "reason", "blocked"] {
@@ -39208,7 +39211,7 @@ mod tests {
         crate::storage::admit_session_execution_write(&mut tx, &session, &user)
             .await
             .unwrap();
-        let metadata = crate::models::ModelGatewayErrorMetadata::from_details(
+        let metadata = crate::models::ModelErrorMetadata::from_details(
             json!({"source":"moi_model_gateway", "retryable":false, "http_status":402})
                 .as_object()
                 .unwrap(),

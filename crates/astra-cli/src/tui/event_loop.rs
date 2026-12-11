@@ -17247,6 +17247,7 @@ mod tests {
                 index: None,
                 status: None,
                 error: None,
+                raw: serde_json::json!({}),
             }, Some("run-1")),
             Some(WorkContinueOutcome::Unknown(message)) if message.contains("without a terminal status")
         ));
@@ -17279,6 +17280,7 @@ mod tests {
                     index: None,
                     status: Some("completed".into()),
                     error: None,
+                    raw: serde_json::json!({}),
                 },
                 Some("root-1"),
             )

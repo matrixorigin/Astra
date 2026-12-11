@@ -881,9 +881,10 @@ impl StepRecorder {
             .as_ref()
             .and_then(|value| value.get("qualified_usage"))
             .and_then(|value| astra_turn_types::CanonicalTokenUsage::from_json(value).ok());
-        let stream_reason = (error.kind == astra_core::ErrorKind::StreamTransport)
-            .then(|| details.as_ref()?.get("stream_failure_reason")?.as_str())
-            .flatten()
+        let stream_reason = details
+            .as_ref()
+            .and_then(|details| details.get("stream_failure_reason"))
+            .and_then(serde_json::Value::as_str)
             .and_then(astra_core::error_kind::validated_stream_failure_reason);
         let (provider_http_status, provider_request_id) = details
             .as_ref()
@@ -905,7 +906,9 @@ impl StepRecorder {
                 "error_kind": error.kind.as_str(),
                 "failure_stage": if details.as_ref().is_some_and(|value| value.get("provider_terminal").is_some()) { "settlement" } else if dispatch_started { "provider" } else { "admission" },
                 "dispatch_started": dispatch_started,
-                "provider_completed": provider_succeeded,
+                // Failure to observe success is not evidence that the
+                // provider did not complete; delivery can be unknown.
+                "provider_completed": provider_succeeded.then_some(true),
                 "deadline_phase": phase,
                 "stream_failure_reason": stream_reason,
                 "provider_request_id": provider_request_id,
@@ -2142,6 +2145,7 @@ mod tests {
         assert_eq!(payload["error_kind"], "provider_deadline");
         assert_eq!(payload["deadline_phase"], "semantic_progress");
         assert_eq!(payload["provider_http_status"], 200);
+        assert!(payload["provider_completed"].is_null());
         assert_eq!(payload["latency_ms"], 41);
         assert!(payload["qualified_usage"].is_null());
         assert!(payload.get("input_tokens").is_none());

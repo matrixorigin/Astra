@@ -8850,6 +8850,9 @@ impl AgenticRunLifecycleService {
                     finished["error"] = Value::String(msg.clone());
                     finished["error_code"] = Value::String(error_code);
                     finished["error_kind"] = json!(error_kind);
+                    if let Some(data) = finished.as_object_mut() {
+                        data.extend(classified_terminal_error_metadata(&err));
+                    }
                     events.push(json!({
                         "event_type": "run_finished",
                         "data": finished,
@@ -14957,7 +14960,7 @@ impl AgenticRunLifecycleService {
                 let terminal_error_metadata = loop_result
                     .as_ref()
                     .err()
-                    .and_then(astra_services::models::ModelGatewayErrorMetadata::from_error);
+                    .and_then(astra_services::models::ModelErrorMetadata::from_error);
                 let terminal_error_code = match &loop_result {
                     Err(error) => Some(classified_terminal_error_code(error)),
                     Ok(AgenticLoopOutcome::Error(message)) => Some(
@@ -26361,7 +26364,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 .map(|interruption| interruption.kind.label()))
             .or_else(|| server_subrun_durable_error_code(projected_status));
         let error_metadata = outcome.as_ref().err()
-            .and_then(astra_services::models::ModelGatewayErrorMetadata::from_error);
+            .and_then(astra_services::models::ModelErrorMetadata::from_error);
         let waiting_for =
             server_subrun_waiting_for(&outcome, durable_status, interruption_reason.as_deref());
         let cancellation_origin = if durable_status == STATUS_CANCELLED {

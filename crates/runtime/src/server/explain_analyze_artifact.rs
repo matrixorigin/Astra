@@ -2499,8 +2499,27 @@ pub(crate) mod tests {
                 "session-a",
                 "plain-run",
                 json!({
+                    "event_type": "run_error",
+                    "data": {
+                        "error": "The model provider reported an incomplete response.",
+                        "error_kind": "unknown", "source": "provider_response",
+                        "provider_http_status": 200,
+                        "provider_request_id": "req_0123456789abcdef",
+                        "stream_failure_reason": "provider_incomplete_event",
+                        "provider_body": "private-provider-marker"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        engine
+            .append_event(
+                "user-a",
+                "session-a",
+                "plain-run",
+                json!({
                     "event_type": "run_finished",
-                    "data": {"run_id": "plain-run", "status": "completed"}
+                    "data": {"run_id": "plain-run", "status": "failed"}
                 }),
             )
             .await
@@ -2511,9 +2530,9 @@ pub(crate) mod tests {
                     user_id: "user-a",
                     expected_session_id: "session-a",
                     run_id: "plain-run",
-                    status: "completed",
+                    status: "failed",
                     waiting_for: None,
-                    error_message: None,
+                    error_message: Some("The model provider reported an incomplete response."),
                     expected_statuses: &["running"],
                 })
                 .await
@@ -2539,7 +2558,20 @@ pub(crate) mod tests {
         assert_eq!(projection["observation"], "exact_run_projection");
         assert_eq!(projection["capture_status"], "durable_event_projection");
         assert_eq!(projection["run"]["run_id"], "plain-run");
-        assert_eq!(projection["run"]["status"], "completed");
+        assert_eq!(projection["run"]["status"], "failed");
+        let failure = projection["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "run_error")
+            .unwrap();
+        assert_eq!(failure["provider_http_status"], 200);
+        assert_eq!(failure["provider_request_id"], "req_0123456789abcdef");
+        assert_eq!(
+            failure["stream_failure_reason"],
+            "provider_incomplete_event"
+        );
+        assert!(!output.output.contains("private-provider-marker"));
         assert_eq!(
             projection["native_stage_observations"][0]["native_stage_observation"],
             native_observation
@@ -2636,7 +2668,7 @@ pub(crate) mod tests {
             serde_json::from_str(default_text.output.split("\n\n").nth(1).unwrap()).unwrap();
         assert!(default_text.output.len() <= DEFAULT_WINDOW_BYTES);
         assert!(default_text.output.contains("run_finished"));
-        assert_eq!(default_projection["run"]["status"], "completed");
+        assert_eq!(default_projection["run"]["status"], "failed");
         assert_eq!(
             default_projection["events"].as_array().unwrap().len() as u64
                 + default_projection["omitted_event_count"].as_u64().unwrap(),

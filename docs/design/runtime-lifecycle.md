@@ -25,7 +25,9 @@ do not grant that transition or another tool-execution attempt.
 A provider attempt that ends with affirmative no-delivery evidence may reserve
 one safe recovery per executed-tool progress epoch. Preparation and reconnect
 do not consume or replenish that reservation; dispatch consumes its pending
-request. The selected route's admitted thinking capability controls the recovery
+request. A classified temporary provider stream event follows the same boundary
+only when provisional reasoning and explicit absence of text and tool calls are
+observed. The selected route's admitted thinking capability controls the recovery
 request. Only positively supported thinking suppression uses the short recovery
 slice; low effort, mandatory thinking and preserved exact controls retain the
 ordinary provider budget, always clamped by the run's original deadline. A

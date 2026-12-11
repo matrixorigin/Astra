@@ -416,6 +416,59 @@ pub(crate) fn basic_chat_context<'a>(
 
 #[tokio::test]
 #[serial_test::serial]
+async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let _journal_guard = ProcessJournalDirGuard::new(temp.path());
+    for replay_only in [false, true] {
+        let mut events = vec![serde_json::json!({
+            "type":"session_info", "session_id":"failure-session", "run_id":"failure-run"
+        })];
+        if !replay_only {
+            events.push(serde_json::json!({
+                "type":"run_error", "run_id":"failure-run", "error":"provider failure",
+                "error_kind":"server_error", "source":"provider_response", "provider_http_status":200,
+                "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
+            }));
+        }
+        events.push(serde_json::json!({
+            "type":"run_finished", "run_id":"failure-run", "owner_generation":1,
+            "status":"failed", "error":"provider failure", "error_kind":"server_error",
+            "source":"provider_response", "provider_http_status":200,
+            "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
+        }));
+        let body = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        let app = Router::new().route(
+            "/chat/stream",
+            post(move || {
+                let body = body.clone();
+                async move { (TEST_SSE_HEADERS, body) }
+            }),
+        );
+        let base = spawn_mock(app).await;
+        let api = astra_thin_client::ThinClient::new(&base, None).unwrap();
+        let registry = astra_runtime::skills::empty_unified_registry();
+        let context = basic_chat_context(&api, &registry, "test");
+        let mut pm = PermissionManager::new(true);
+        let failure = stream_chat_sse(ChatTurnParams::basic_cli(
+            &context,
+            "fake-token",
+            None,
+            &mut pm,
+        ))
+        .await
+        .expect_err("the remote run failed");
+        let metadata = failure.partial.error_metadata.expect("provider evidence");
+        assert_eq!(metadata["provider_http_status"], 200);
+        assert_eq!(metadata["provider_request_id"], "req_0123456789abcdef");
+        assert_eq!(metadata["stream_failure_reason"], "provider_error_event");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn stream_chat_sse_partial_terminal_preserves_remote_tool_accounting() {
     use astra_turn_core::interruption::{
         InterruptionKind, InterruptionRecord, InterruptionStateSummary, ResumeAction,

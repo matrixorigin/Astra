@@ -537,6 +537,7 @@ pub(crate) enum RuntimeAuthorityKind {
     ArtifactRecovery,
     InterruptedRunInputRecovery,
     RuntimeContextSnapshot,
+    RuntimeFeedbackSnapshot,
 }
 
 impl RuntimeAuthorityKind {
@@ -577,8 +578,14 @@ impl RuntimeAuthorityKind {
             Self::ArtifactRecovery => "artifact_recovery",
             Self::InterruptedRunInputRecovery => "interrupted_run_input_recovery",
             Self::RuntimeContextSnapshot => "runtime_context_snapshot",
+            Self::RuntimeFeedbackSnapshot => "runtime_feedback_snapshot",
         }
     }
+}
+
+fn is_advisory_snapshot_kind(kind: &str) -> bool {
+    kind == RuntimeAuthorityKind::RuntimeContextSnapshot.as_str()
+        || kind == RuntimeAuthorityKind::RuntimeFeedbackSnapshot.as_str()
 }
 
 /// A current executable route, derived by the host from its final surface.
@@ -1320,7 +1327,7 @@ pub(crate) fn rehome_append_only_runtime_authority(
         if !active[index] {
             continue;
         }
-        if kind == RuntimeAuthorityKind::RuntimeContextSnapshot.as_str() {
+        if is_advisory_snapshot_kind(&kind) {
             continue;
         }
         message["role"] = Value::String("system".to_string());
@@ -1904,8 +1911,8 @@ pub(crate) fn assemble_llm_messages_with_cache_capability_output(
         // A prior All placement may have retained an advisory snapshot. It
         // cannot become required context when the destination suppresses it.
         compacted_messages.retain(|message| {
-            astra_turn_types::runtime_authority_kind(message)
-                != Some(RuntimeAuthorityKind::RuntimeContextSnapshot.as_str())
+            !astra_turn_types::runtime_authority_kind(message)
+                .is_some_and(is_advisory_snapshot_kind)
         });
     }
     if !cache_cap.is_valid()
@@ -2010,9 +2017,13 @@ pub(crate) fn assemble_llm_messages_with_cache_capability_output(
         astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail
     ) {
         let mut optional_context = Vec::new();
+        let mut feedback_context = Vec::new();
         runtime_system_messages.retain(|message| {
             if is_required_runtime_preamble(message) {
                 true
+            } else if message[DECISION_FEEDBACK_PREAMBLE_MARKER] == true {
+                feedback_context.push(message["content"].clone());
+                false
             } else {
                 optional_context.push(message["content"].clone());
                 false
@@ -2022,19 +2033,48 @@ pub(crate) fn assemble_llm_messages_with_cache_capability_output(
             cache_cap.volatile_delivery,
             astra_turn_core::cache_placement::VolatileDeliveryPolicy::All
         ) {
-            // Selected advisory evidence uses the existing frame, lifetime,
-            // retry and compaction owners. Replacing a wire-only suffix would
-            // invalidate a complete-history cache. An empty snapshot clears
-            // disappeared evidence; an unchanged turn-scoped snapshot dedupes.
-            let snapshot = serde_json::json!({"contexts": optional_context});
-            runtime_system_messages.push(
-                required_runtime_preamble_message(
-                    &snapshot.to_string(),
+            // Keep independently changing decision feedback separate from the
+            // rest of the selected context. Both use the existing lifetime and
+            // retry owners, so unchanged evidence is not recopied on each
+            // feedback revision and the provider history remains append-only.
+            let had_feedback = compacted_messages
+                .iter()
+                .rposition(|message| {
+                    astra_turn_types::runtime_authority_kind(message)
+                        == Some(RuntimeAuthorityKind::RuntimeFeedbackSnapshot.as_str())
+                })
+                .is_some_and(|index| {
+                    astra_turn_types::append_only_runtime_authority_is_active(
+                        &compacted_messages,
+                        index,
+                    )
+                });
+            for (kind, contexts) in [
+                (
                     RuntimeAuthorityKind::RuntimeContextSnapshot,
-                    astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
-                )
-                .expect("a nonempty snapshot has text content"),
-            );
+                    optional_context,
+                ),
+                (
+                    RuntimeAuthorityKind::RuntimeFeedbackSnapshot,
+                    feedback_context,
+                ),
+            ] {
+                if kind == RuntimeAuthorityKind::RuntimeFeedbackSnapshot
+                    && contexts.is_empty()
+                    && !had_feedback
+                {
+                    continue;
+                }
+                let snapshot = serde_json::json!({"contexts": contexts});
+                runtime_system_messages.push(
+                    required_runtime_preamble_message(
+                        &snapshot.to_string(),
+                        kind,
+                        astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
+                    )
+                    .expect("a nonempty snapshot has text content"),
+                );
+            }
         }
     }
     // Re-homed authority precedes live source projections. If the same kind
@@ -2876,6 +2916,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn append_only_feedback_changes_do_not_copy_unchanged_context() {
+        use astra_turn_core::cache_placement::VolatileDeliveryPolicy;
+        let capability = astra_turn_core::cache_placement::CacheCapability {
+            volatile_delivery: VolatileDeliveryPolicy::All,
+            ..append_only_required_capability()
+        };
+        let assemble = |history, feedback: &str| {
+            let mut preamble =
+                vec![runtime_system_context_message("stable evidence", false).unwrap()];
+            preamble.extend(decision_feedback_preamble_message(feedback));
+            assemble_llm_messages_with_cache_capability_output(
+                vec![json!({"role":"system","content":"stable rules"})],
+                preamble,
+                Vec::new(),
+                history,
+                &PostCompactAttachments::default(),
+                "sid",
+                "openai",
+                "alias",
+                &astra_turn_core::thinking_config::ThinkingConfig::ModelDefault,
+                Some(capability),
+                &cache_cfg(),
+            )
+            .unwrap()
+        };
+        let mut history = vec![json!({"role":"user","content":"request"})];
+        let first = assemble(history.clone(), "feedback 1");
+        assert_eq!(first.new_append_only_runtime_messages.len(), 2);
+        history.extend(first.new_append_only_runtime_messages.clone());
+        history.extend([
+            json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"call-1","content":"tool evidence"}),
+        ]);
+        let changed = assemble(history.clone(), "feedback 2");
+        assert!(changed.messages.starts_with(&first.messages));
+        assert_eq!(changed.new_append_only_runtime_messages.len(), 1);
+        assert_eq!(
+            astra_turn_types::runtime_authority_kind(&changed.new_append_only_runtime_messages[0]),
+            Some("runtime_feedback_snapshot")
+        );
+        let wire = serde_json::to_string(&changed.messages).unwrap();
+        assert_eq!(wire.matches("stable evidence").count(), 1);
+        assert!(wire.contains("tool evidence"));
+        history.extend(changed.new_append_only_runtime_messages);
+        let cleared = assemble(history.clone(), "");
+        assert_eq!(cleared.new_append_only_runtime_messages.len(), 1);
+        let frame = astra_turn_types::parse_append_only_runtime_authority_frame(
+            &cleared.new_append_only_runtime_messages[0],
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&frame.payload).unwrap()["contexts"],
+            json!([])
+        );
+        history.extend(cleared.new_append_only_runtime_messages);
+        assert!(
+            assemble(history, "")
+                .new_append_only_runtime_messages
+                .is_empty()
+        );
+    }
+
     fn settlement(
         round_index: u32,
         signal: &str,
@@ -3442,7 +3545,14 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let original = vec![human, required, snapshot];
+        let feedback = required_append_only_runtime_authority_message(
+            r#"{"contexts":["old feedback"]}"#,
+            RuntimeAuthorityKind::RuntimeFeedbackSnapshot,
+            astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
+        )
+        .unwrap()
+        .unwrap();
+        let original = vec![human, required, snapshot, feedback];
         for (policy, current, expected) in [
             (
                 VolatileDeliveryPolicy::All,

@@ -15,6 +15,7 @@ export type {
   RunStartedEvent,
   RunPausedEvent,
   RunResumedEvent,
+  ModelErrorEvidence,
   RunFinishedEvent,
   RunCancelledEvent,
   RunWaitingEvent,

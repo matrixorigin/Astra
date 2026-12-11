@@ -1448,22 +1448,36 @@ pub(crate) fn finish_unavailable_verification(
     ).with_reason(InterruptionReason::EvidenceUnavailable));
 }
 
-pub(crate) fn finish_unavailable_policy(
+const POLICY_OBSERVATION_SCHEMA: &str = "runtime_policy_observation.v1";
+
+pub(crate) fn reset_unavailable_policy(
     state: &mut AgenticLoopState,
     error: crate::turn::runtime_policy::RuntimePolicyContinuationError,
 ) {
-    state.final_text_model_item_id = None;
-    state.final_text = "The execution evidence could not be continued consistently. Completed tool results are preserved, but the task is not complete.".into();
-    state.final_text_streamed = false;
-    state.interruption = Some(
-        InterruptionRecord::new(
-            InterruptionKind::ExecutionIncomplete,
-            ResumeAction::RequiresIntervention {
-                description: "Restore the original execution evidence before resuming.".into(),
-            },
-            interruption_state_summary(state, Some(error.to_string())),
-        )
-        .with_reason(InterruptionReason::EvidenceUnavailable),
+    use crate::turn::runtime_policy::RuntimePolicyContinuationError;
+    let reason = match error {
+        RuntimePolicyContinuationError::HistoryUnavailable => "history_unavailable",
+        RuntimePolicyContinuationError::RevisionExhausted => "revision_exhausted",
+    };
+    tracing::warn!(
+        target: "astra::runtime_policy",
+        session_id = state.current_session_id.as_deref().unwrap_or(""),
+        run_id = state.current_run_id.as_deref().unwrap_or(""),
+        round = state.current_round_index,
+        reason,
+        "advisory policy observation unavailable; discarded stale observation"
+    );
+    state.stall.runtime_policy_evaluation = Default::default();
+    state.stall.active_policy_feedback = Default::default();
+    state.push_volatile_payload(
+        super::host::VolatileKind::PolicyAdvisory,
+        serde_json::json!({
+            "schema": POLICY_OBSERVATION_SCHEMA,
+            "status": "unavailable",
+            "reason": reason,
+            "effect": "Advisory reset; task controls unchanged.",
+            "authority": "advisory_evidence_only",
+        }),
     );
 }
 
@@ -2587,12 +2601,14 @@ fn schedule_safe_provider_recovery(
     state: &mut AgenticLoopState,
     error: &astra_core::ClassifiedError,
 ) -> bool {
-    if !matches!(
-        error.kind,
-        astra_core::ErrorKind::ProviderDeadline
-            | astra_core::ErrorKind::StreamTransport
-            | astra_core::ErrorKind::StreamIdle
-    ) || state.provider_adaptation.safe_recovery_attempted
+    if state.provider_adaptation.safe_recovery_attempted
+        || !matches!(
+            error.kind,
+            astra_core::ErrorKind::ProviderDeadline
+                | astra_core::ErrorKind::StreamTransport
+                | astra_core::ErrorKind::StreamIdle
+                | astra_core::ErrorKind::ServerError
+        )
     {
         return false;
     }
@@ -2603,6 +2619,18 @@ fn schedule_safe_provider_recovery(
     else {
         return false;
     };
+    let transient_provider_event = error.kind == astra_core::ErrorKind::ServerError
+        && details
+            .get("provider_response_observed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && details
+            .get("stream_failure_reason")
+            .and_then(serde_json::Value::as_str)
+            == Some("provider_error_event");
+    if error.kind == astra_core::ErrorKind::ServerError && !transient_provider_event {
+        return false;
+    }
     let no_visible_text = details
         .get("partial_full_text")
         .and_then(serde_json::Value::as_str)
@@ -2648,13 +2676,14 @@ fn schedule_safe_provider_recovery(
         return false;
     }
     // A semantic-progress deadline is a known safe convergence boundary even
-    // when the provider did not expose reasoning. Transport/idle failures need
+    // when the provider did not expose reasoning. Stream failures need
     // affirmative partial-attempt evidence: otherwise an error from before
     // delivery must remain fail-closed rather than becoming a retry loop.
-    let transport_or_idle = matches!(
-        error.kind,
-        astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle
-    );
+    let stream_failure = transient_provider_event
+        || matches!(
+            error.kind,
+            astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle
+        );
     let recovery_evidence = observed_provisional_reasoning
         || (error.kind == astra_core::ErrorKind::ProviderDeadline
             && (semantic_progress_deadline
@@ -2663,7 +2692,7 @@ fn schedule_safe_provider_recovery(
     if !no_visible_text
         || !no_selected_tool
         || !recovery_evidence
-        || (transport_or_idle && !explicit_transport_partial)
+        || (stream_failure && !explicit_transport_partial)
     {
         return false;
     }
@@ -2679,6 +2708,7 @@ fn schedule_safe_provider_recovery(
         astra_core::ErrorKind::ProviderDeadline => "spent its action window",
         astra_core::ErrorKind::StreamTransport => "encountered a provider stream error",
         astra_core::ErrorKind::StreamIdle => "stalled before delivery completed",
+        astra_core::ErrorKind::ServerError => "received a temporary provider failure",
         _ => unreachable!("safe provider recovery checked the error kind"),
     };
     let instruction = if text_only {
@@ -3721,11 +3751,18 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
     // Project the immutable policy revision selected at the preceding
     // authoritative tool boundary. Request retries and preparation reruns
     // render the same bytes; they never evaluate or advance policy state.
-    state.clear_volatile(super::host::VolatileKind::PolicyAdvisory);
     if let Some(payload) =
         crate::turn::runtime_policy::policy_advisory_payload(&state.stall.active_policy_feedback)
     {
         state.push_volatile_payload(super::host::VolatileKind::PolicyAdvisory, payload);
+    } else {
+        // A one-shot unavailable observation uses this same delivery owner.
+        // Keep it until an attempt consumes it or fresh evidence replaces it.
+        state.volatile_pending.retain(|entry| {
+            entry.kind != super::host::VolatileKind::PolicyAdvisory
+                || (entry.payload["schema"] == POLICY_OBSERVATION_SCHEMA
+                    && entry.payload["status"] == "unavailable")
+        });
     }
 
     // Interaction mode controls only whether policy evidence is also rendered
@@ -8228,7 +8265,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_policy_history_preserves_tool_terminal_and_ends_incomplete() {
+    async fn missing_policy_history_remains_observable_without_stopping_the_task() {
         let mut state = make_state();
         let prior = vec![
             astra_services::session_journal::ToolCallRecord {
@@ -8248,8 +8285,7 @@ mod tests {
             3,
             None,
         )])
-        .with_valid_tools(&["read_file"])
-        .with_stop_after_success_completion("read_file", Some("must not replace incomplete"));
+        .with_valid_tools(&["read_file"]);
         let subject = host.runtime_policy_subject(&state);
         crate::turn::runtime_policy::evaluate_tool_boundary(
             &mut state.stall.runtime_policy_evaluation,
@@ -8258,7 +8294,6 @@ mod tests {
             1,
         )
         .unwrap();
-        let policy_before = serde_json::to_value(&state.stall.runtime_policy_evaluation).unwrap();
         state.step_recorder.begin_turn(1);
         let budget = (
             state.max_turns,
@@ -8283,13 +8318,9 @@ mod tests {
         .unwrap();
         assert!(matches!(
             outcome,
-            super::super::tool_phase::TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed)
+            super::super::tool_phase::TurnToolPhaseControl::ContinueLoop
         ));
-        assert_eq!(
-            state.interruption.as_ref().map(|record| record.kind),
-            Some(InterruptionKind::ExecutionIncomplete)
-        );
-        assert!(!state.final_text.contains("must not replace incomplete"));
+        assert!(state.interruption.is_none());
         assert_eq!(
             (
                 state.max_turns,
@@ -8298,19 +8329,33 @@ mod tests {
             ),
             budget
         );
-        assert_eq!(
-            serde_json::to_value(&state.stall.runtime_policy_evaluation).unwrap(),
-            policy_before
-        );
+        assert!(matches!(
+            &state.stall.active_policy_feedback,
+            astra_turn_core::context_feedback::RuntimePolicyFeedbackSet::NotEvaluated
+        ));
+        let snapshot = super::super::host::build_introspect_snapshot(&state, String::new(), None);
+        assert!(snapshot.volatile_pending.iter().any(|entry| {
+            entry.kind == "PolicyAdvisory" && entry.content.contains("history_unavailable")
+        }));
         assert!(
-            host.final_policy_snapshots.is_empty(),
-            "phase returns an outcome; shared loop exit renders it"
+            astra_turn_core::introspect::render_volatile_pending(&snapshot)
+                .contains("history_unavailable")
         );
         assert!(!state.stall.tool_call_records.is_empty());
         assert!(state.messages.iter().any(|message| {
             message
                 .to_string()
                 .contains("preserved policy-boundary result")
+        }));
+
+        let mut next = MockHost::new(vec![text_result("done", 10, 5, Some(1))]);
+        execute_turn_and_ingest_phase(&mut next, &mut state, 1, prep(false))
+            .await
+            .expect("the model can continue");
+        assert!(next.executed_volatile[0].iter().any(|entry| {
+            entry.kind == VolatileKind::PolicyAdvisory
+                && entry.payload["status"] == "unavailable"
+                && entry.payload["reason"] == "history_unavailable"
         }));
     }
 
@@ -8337,6 +8382,23 @@ mod tests {
         )])
         .with_valid_tools(&["read_file"])
         .with_stop_after_success_completion("read_file", Some("must not replace incomplete"));
+        let prior = vec![
+            astra_services::session_journal::ToolCallRecord {
+                name: "read_file".into(),
+                ok: true,
+                round: Some(1),
+                ..Default::default()
+            };
+            10
+        ];
+        let subject = host.runtime_policy_subject(&state);
+        crate::turn::runtime_policy::evaluate_tool_boundary(
+            &mut state.stall.runtime_policy_evaluation,
+            subject,
+            &prior,
+            1,
+        )
+        .unwrap();
         // Delivery happens through admission. A changed contract discovered
         // after execution must preserve its receipt before ending the turn.
         let turn_result = host.execute_turn(&mut state).await.unwrap();
@@ -13490,6 +13552,89 @@ mod tests {
     }
 
     #[test]
+    fn transient_provider_event_recovers_only_before_visible_or_tool_delivery() {
+        for (details, kind, expected) in [
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                true,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"answer", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[{"function":{"name":"read_file"}}]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_failed_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::Unknown,
+                false,
+            ),
+        ] {
+            let mut state = make_state();
+            state.remaining_turns = 3;
+            let error = astra_core::ClassifiedError::new(kind, "provider failure")
+                .with_details_json(details.to_string());
+            assert_eq!(
+                schedule_safe_provider_recovery(&mut state, &error),
+                expected,
+                "{details}"
+            );
+            assert!(!schedule_safe_provider_recovery(&mut state, &error));
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_provider_event_schedules_recovery_through_turn_execution() {
+        let mut state = make_state();
+        state.remaining_turns = 3;
+        let mut host = DirectErrorHost::new(
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::ServerError, "provider failure")
+                .with_details_json(serde_json::json!({
+                    "provider_response_observed":true, "stream_failure_reason":"provider_error_event",
+                    "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]
+                }).to_string()),
+        );
+        let result = execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await;
+        assert!(matches!(result, Ok(TurnExecutionControl::ContinueLoop)));
+        assert_eq!(host.turn_count(), 1);
+        assert!(state.provider_adaptation.safe_recovery_pending);
+    }
+
+    #[test]
     fn safe_provider_recovery_never_supersedes_visible_or_tool_output() {
         for details in [
             serde_json::json!({
@@ -17386,12 +17531,9 @@ mod tests {
             .find(|entry| entry.kind == VolatileKind::PolicyAdvisory)
             .expect("policy must reach provider")
             .payload;
-        assert!(
-            payload["entries"][0]["instruction"]
-                .as_str()
-                .unwrap()
-                .contains("one decisive check or synthesize")
-        );
+        assert_eq!(payload["entries"][0]["signal"], "round_activity");
+        assert_eq!(payload["entries"][0]["evidence_count"], 8);
+        assert!(payload["entries"][0].get("instruction").is_none());
     }
 
     #[test]

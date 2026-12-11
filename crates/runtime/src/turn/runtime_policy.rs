@@ -934,7 +934,7 @@ fn feedback_has_persistent_round_activity(set: &RuntimePolicyFeedbackSet) -> boo
 }
 
 /// Stable Context Pipeline projection. It contains typed subject/evidence and
-/// recommendations, never an execution command.
+/// heuristic observations, never an execution command.
 pub fn policy_advisory_payload(set: &RuntimePolicyFeedbackSet) -> Option<serde_json::Value> {
     let RuntimePolicyFeedbackSet::Evaluated {
         revision,
@@ -949,73 +949,15 @@ pub fn policy_advisory_payload(set: &RuntimePolicyFeedbackSet) -> Option<serde_j
     if entries.is_empty() && recovery.is_none() {
         return None;
     }
-    let projected_entries = entries
-        .iter()
-        .map(|entry| {
-            serde_json::json!({
-                "signal": entry.signal,
-                "stage": entry.stage,
-                "observed_at_round": entry.observed_at_round,
-                "evidence_count": entry.evidence_count,
-                "recommendation": entry.recommendation,
-                "instruction": if entry.signal == RuntimePolicySignal::RepeatedOperation && entry.stage == RuntimePolicyStage::Converge {
-                    "The same operation has remained repeated across policy boundaries. Before another call, use the evidence already returned to answer or choose one concrete missing fact; repeat only when a real state change or an explicit verification requirement justifies it."
-                } else if entry.signal == RuntimePolicySignal::RepeatedOperation {
-                    "The same operation succeeded repeatedly within the captured window. The count does not establish identical results or lack of progress. Compare results with the current goal; authorized verification, sampling, waiting and recovery may require repeats."
-                } else if entry.signal == RuntimePolicySignal::NoNewObservationEvidence {
-                    "The same read-only request delivered the same evidence identity repeatedly. This proves only repeated delivery of the recorded result, not that the underlying state is unchanged; auxiliary judgment/selection activity, usage, and application receipts may still have changed. Reuse the delivered evidence, state the remaining gap, or choose one check that resolves a concrete missing fact; a scheduled or explicitly required recheck remains allowed."
-                } else {
-                    recommendation_text(entry.recommendation, entry.stage)
-                },
-            })
-        })
-        .collect::<Vec<_>>();
     Some(serde_json::json!({
         "schema": format!("runtime_policy_feedback.v{}", RuntimePolicyFeedbackSet::SCHEMA_VERSION),
         "revision": revision,
         "subject": subject,
-        "entries": projected_entries,
+        "entries": entries,
         "recovery": recovery,
         "authority": "advisory_evidence_only",
+        "interpretation": "These are heuristic observations of bounded runtime activity, not proof of task progress or unchanged external state, and not instructions about what to do next.",
     }))
-}
-
-fn recommendation_text(
-    recommendation: RuntimePolicyRecommendation,
-    stage: RuntimePolicyStage,
-) -> &'static str {
-    match (recommendation, stage) {
-        (RuntimePolicyRecommendation::TestExactHypothesis, RuntimePolicyStage::Observe) => {
-            "Exploration remains in one family. State the unresolved hypothesis and test it directly instead of repeating the family by default."
-        }
-        (RuntimePolicyRecommendation::TestExactHypothesis, RuntimePolicyStage::Converge) => {
-            "The same exploration family persists across observed boundaries. Use the evidence already present to decide the hypothesis, or run one materially different decisive check."
-        }
-        (RuntimePolicyRecommendation::DiagnoseToolOutcomes, RuntimePolicyStage::Observe) => {
-            "Some tool calls failed. Treat each failure as scoped evidence: stop retrying the same operation, use a known-good alternative, and continue the task's next authorized mutation when its prerequisites are sufficient. Do not claim the affected Work item is delivered until its outcome is directly evidenced; report blocked/failed only when the failure prevents the requested result."
-        }
-        (RuntimePolicyRecommendation::DiagnoseToolOutcomes, RuntimePolicyStage::Converge) => {
-            "The same operation still fails. Stop retrying adjacent variants; use introspect or one materially different path. This failure does not block unrelated authorized progress, but do not mark the affected Work item delivered until direct evidence resolves it; otherwise settle blocked/failed with the verified limitation."
-        }
-        (RuntimePolicyRecommendation::RepairToolRequest, RuntimePolicyStage::Observe) => {
-            "Several tool requests were rejected before execution. Re-read the visible schema and repair the exact arguments or authority boundary before issuing another request."
-        }
-        (RuntimePolicyRecommendation::RepairToolRequest, RuntimePolicyStage::Converge) => {
-            "Rejected requests persist across observed boundaries. Stop guessing at the call shape; inspect the live trace/schema and make one contract-valid request."
-        }
-        (RuntimePolicyRecommendation::NarrowEvidenceSearch, RuntimePolicyStage::Observe) => {
-            "Search fan-out reached the advisory threshold. Summarize what is already known, name the remaining evidence gap, and run one narrow query for that gap. This is guidance, not evidence that the task should stop."
-        }
-        (RuntimePolicyRecommendation::NarrowEvidenceSearch, RuntimePolicyStage::Converge) => {
-            "Search fan-out persists across observed boundaries. Stop broad discovery; decide from collected evidence or inspect one exact unresolved location."
-        }
-        (RuntimePolicyRecommendation::ReviewTaskProgress, RuntimePolicyStage::Converge) => {
-            "The observed low-yield trajectory persists across tool boundaries. Before another broad inspection, compare the evidence already collected with the user's deliverables, name one material uncertainty, then choose one decisive check or synthesize with explicit limits. Continue necessary authorized work when that evidence is still missing."
-        }
-        (RuntimePolicyRecommendation::ReviewTaskProgress, RuntimePolicyStage::Observe) => {
-            "Recorded activity crossed the review threshold. Round count alone does not measure progress. Compare observed results with the user's requirements; continue needed work or report the result and unresolved gaps."
-        }
-    }
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -1156,11 +1098,14 @@ mod tests {
         assert_eq!(entry.stage, RuntimePolicyStage::Converge);
         assert_eq!(entry.evidence_count, 3);
         let payload = policy_advisory_payload(&converged).expect("advisory payload");
-        assert!(payload.to_string().contains("same read-only request"));
+        assert!(payload["entries"].as_array().unwrap().iter().any(|entry| {
+            entry["signal"] == "no_new_observation_evidence" && entry["evidence_count"] == 3
+        }));
         assert!(
-            payload
-                .to_string()
-                .contains("auxiliary judgment/selection activity")
+            payload["interpretation"]
+                .as_str()
+                .unwrap()
+                .contains("not proof")
         );
 
         records.push(observed_read(4, "new snapshot"));
@@ -3164,16 +3109,11 @@ mod tests {
             .expect("unresolved outcome advisory");
         assert_eq!(entry["stage"], "converge");
         assert_eq!(entry["recommendation"], "diagnose_tool_outcomes");
-        assert!(
-            entry["instruction"]
-                .as_str()
-                .unwrap()
-                .contains("introspect")
-        );
+        assert!(entry.get("instruction").is_none());
     }
 
     #[test]
-    fn observe_feedback_is_actionable_without_becoming_execution_control() {
+    fn policy_feedback_is_observation_without_an_execution_directive() {
         for stage in [RuntimePolicyStage::Observe, RuntimePolicyStage::Converge] {
             let set = RuntimePolicyFeedbackSet::Evaluated {
                 schema_version: RuntimePolicyFeedbackSet::SCHEMA_VERSION,
@@ -3203,36 +3143,19 @@ mod tests {
             assert_eq!(activity["signal"], "round_activity");
             assert_eq!(activity["recommendation"], "review_task_progress");
             assert_eq!(activity["evidence_count"], 12);
-            let instruction = activity["instruction"].as_str().unwrap();
-            assert!(match stage {
-                RuntimePolicyStage::Observe =>
-                    instruction.contains("Round count alone does not measure progress"),
-                RuntimePolicyStage::Converge =>
-                    instruction.contains("observed low-yield trajectory persists"),
-            });
             let search = &payload["entries"][1];
             assert_eq!(search["signal"], "search_fanout");
             assert_eq!(search["recommendation"], "narrow_evidence_search");
+            for entry in payload["entries"].as_array().unwrap() {
+                assert!(entry.get("instruction").is_none());
+            }
             assert!(
-                search["instruction"]
+                payload["interpretation"]
                     .as_str()
                     .unwrap()
-                    .contains("Search fan-out")
+                    .contains("not proof")
             );
-            for entry in payload["entries"].as_array().unwrap() {
-                let instruction = entry["instruction"].as_str().unwrap();
-                assert!(instruction.len() <= 500);
-            }
         }
-
-        let outcomes = recommendation_text(
-            RuntimePolicyRecommendation::DiagnoseToolOutcomes,
-            RuntimePolicyStage::Observe,
-        );
-        assert!(outcomes.contains("known-good alternative"));
-        assert!(outcomes.contains("affected Work item"));
-        assert!(outcomes.contains("requested result"));
-        assert!(outcomes.contains("blocked/failed"));
     }
 
     #[test]

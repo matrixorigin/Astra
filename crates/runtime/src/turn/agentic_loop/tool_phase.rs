@@ -2021,6 +2021,9 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             .runtime_policy_evaluation
             .preflight_history(state.stall.tool_call_records.len())
             .err();
+        if let Some(error) = policy_history_error {
+            super::execution_phase::reset_unavailable_policy(state, error);
+        }
         let verification_error = state
             .stall
             .verification_frontier
@@ -2118,9 +2121,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         }
         match verification_error
             .is_none()
-            .then_some(())
-            .filter(|_| policy_history_error.is_none())
-            .is_some()
             .then(|| canonical_work_settlement_boundary(&round_tool_calls, &new_tool_results))
             .flatten()
         {
@@ -2168,12 +2168,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             state.step_recorder.end_turn(false);
             return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
         }
-        if let Some(error) = policy_history_error {
-            super::execution_phase::finish_unavailable_policy(state, error);
-            state.step_recorder.end_turn(false);
-            return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
-        }
-
         if matches!(
             admitted_tool_call_control,
             super::host::AdmittedToolCallControl::PermissionModePending
@@ -2513,21 +2507,24 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
 
         let policy_subject = host.runtime_policy_subject(state);
         let mut policy_state = std::mem::take(&mut state.stall.runtime_policy_evaluation);
-        let policy_update = crate::turn::runtime_policy::evaluate_tool_boundary_with_thresholds(
-            &mut policy_state,
-            policy_subject,
-            &state.stall.tool_call_records,
-            state.llm_rounds_completed,
-            state.evaluation_thresholds,
-            state.turn_guard.recovery_evidence(),
-        );
+        let policy_update = if policy_history_error.is_none() {
+            crate::turn::runtime_policy::evaluate_tool_boundary_with_thresholds(
+                &mut policy_state,
+                policy_subject,
+                &state.stall.tool_call_records,
+                state.llm_rounds_completed,
+                state.evaluation_thresholds,
+                state.turn_guard.recovery_evidence(),
+            )
+        } else {
+            Ok(None)
+        };
         state.stall.runtime_policy_evaluation = policy_state;
         let policy_update = match policy_update {
             Ok(update) => update,
             Err(error) => {
-                super::execution_phase::finish_unavailable_policy(state, error);
-                state.step_recorder.end_turn(false);
-                return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
+                super::execution_phase::reset_unavailable_policy(state, error);
+                None
             }
         };
         if let Some(policy_feedback) = policy_update {
