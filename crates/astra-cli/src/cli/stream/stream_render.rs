@@ -12910,12 +12910,13 @@ mod tests {
                                 .send(chat_stream::ApprovalResponse::AllowOnce)
                                 .unwrap();
                         }
-                        outcome
+                        Some(outcome)
                     }
                 )
             })
             .await
             .unwrap();
+            let reply = reply.expect("approval outcome receiver");
             assert_eq!(
                 tokio::time::timeout(std::time::Duration::from_secs(1), reply)
                     .await
@@ -19420,9 +19421,10 @@ mod tests {
                         .response_tx
                         .send(chat_stream::ApprovalResponse::AlwaysAllow)
                         .expect("send response");
-                    outcome
+                    Some(outcome)
                 };
-                let (decision, mut outcome) = tokio::join!(decision_fut, responder);
+                let (decision, outcome) = tokio::join!(decision_fut, responder);
+                let mut outcome = outcome.expect("approval outcome receiver");
                 if queued {
                     assert!(matches!(
                         outcome.try_recv(),
