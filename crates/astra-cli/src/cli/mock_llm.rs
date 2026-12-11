@@ -40,6 +40,8 @@ pub enum MockScenario {
     AuthRejectedOnceThenComplete,
     /// Admission is busy while the Run tree cannot show the blocker.
     DisconnectThenHiddenBusy { writer: bool },
+    /// Emit a preview, then hold the stream before a Run identity arrives.
+    UnboundStream,
     /// A failed root terminal, with the current action receipt optionally omitted.
     FailedAction {
         acknowledge: bool,
@@ -95,6 +97,7 @@ impl MockScenario {
             Self::DisconnectThenHiddenBusy { .. } => {
                 "disconnect, hidden Session blocker, then completion"
             }
+            Self::UnboundStream => "stream waiting for Run identity",
             Self::FailedAction { .. } => "confirmed failed root for a stdio action",
             Self::CompletedAction { .. } => "confirmed completed root for a stdio action",
             Self::ChildCompletionBeforeRoot { .. } => "child text before the root completion",
@@ -981,6 +984,23 @@ async fn handle_chat_turn(
         .map(str::to_string)
         .unwrap_or_else(|| format!("agent-{turn}"));
 
+    if state.scenario == MockScenario::UnboundStream {
+        use futures_util::StreamExt;
+        let stream = futures_util::stream::once(async {
+            Ok::<_, std::io::Error>(text_delta("waiting for identity"))
+        })
+        .chain(futures_util::stream::pending());
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header(
+                astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+                astra_server_types::AGENT_INTERACTION_API_MAJOR,
+            )
+            .body(axum::body::Body::from_stream(stream))
+            .expect("fixture stream");
+    }
+
     if matches!(
         state.scenario,
         MockScenario::AgentThenComplete
@@ -1103,7 +1123,9 @@ async fn handle_chat_turn(
                 .push(format!("mock-run-{turn}"));
             body
         }
-        MockScenario::InterruptedStream => unreachable!("interrupted fixture returned above"),
+        MockScenario::InterruptedStream | MockScenario::UnboundStream => {
+            unreachable!("stream fixture returned above")
+        }
         MockScenario::DisconnectThenBusyThenComplete
         | MockScenario::AuthRejectedOnceThenComplete
         | MockScenario::DisconnectThenHiddenBusy { .. } => body_complete(

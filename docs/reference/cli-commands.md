@@ -9,12 +9,79 @@ Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 uses the same permission manager as the terminal. When a tool needs approval,
 `approval/requested` carries its approval ID; answer with `approval/respond`
 using `approvalId` and `decision` (`allow_once`, `always`, or `deny`).
-If the approval has already closed, `approval/respond` returns an error rather
-than confirming a decision that was not received.
+For a Server-owned approval, `approval/respond` succeeds after the Server
+confirms the decision, including a matching resolution for a queued response.
+If the approval has already closed, the error has `data.code: "approval_closed"`.
+`approval_unconfirmed` means the Server outcome is unknown; check the run before
+acting again. When a prompt closes, `approval/closed` identifies it with
+`threadId`, `turnId`, and `approvalId`; clients should remove that prompt.
 `turn/interrupt` closes pending approvals without authorizing execution.
+For a turn without a chat action identity, `turn_stop_unconfirmed` means the
+Server did not confirm cancellation. The run may still be active; check the
+session before retrying.
 The approval transport does not provide the `ask_user` question interface.
 Prompt execution without an approval transport or terminal prompt sink fails
 before a model request is admitted.
+
+### Send guidance while a turn is running
+
+When `initialize` reports `capabilities.activeRunGuidance: true`, send
+`turn/guide` with `threadId`, `turnId`, a client-generated UUID `intentId`,
+and the user's `text`. The CLI uses the same Server Run and login that were
+bound to that turn. It does not start another turn. New guidance may supersede
+an earlier approval when that action no longer reflects the user's direction.
+The existing Server Run binding is exposed as `turn/runBound` with `threadId`,
+`turnId`, and `runId`, including when an active action is observed again.
+Guidance requests are submitted in stdin order, while interrupt and approval
+handling remain independent. If an earlier request is unconfirmed, new
+guidance for that turn is rejected until the earlier intent is reconciled;
+this prevents later instructions from overtaking it. A successful RPC means
+the Server durably accepted the intent. The existing `turn/userIntentApplied`
+and `turn/userIntentReturned` events report the eventual decision and resolve
+the corresponding unconfirmed request. Buffered events are drained before turn
+completion; if output cannot be drained and the transport permits, a warning
+reports that live output or guidance outcomes may be unavailable.
+
+`turn/observe` restores that same Run and owner binding after process recovery,
+so a recovered active turn can accept `turn/guide`. The observation stream also
+forwards `turn/userIntentApplied` and `turn/userIntentReturned` events.
+
+A `guidance_unconfirmed` error means the intent may have reached the Server.
+Its data includes `intentId` and, when known, `runId`. If `attemptNotAdmitted` is
+true, this particular RPC was not admitted; an earlier attempt may still have
+been. A client that knows this was its first attempt can return or queue the
+input. Otherwise preserve the original identity and text and retry them exactly.
+When another unresolved intent prevents sending, `blockingIntentId` identifies
+the earlier input to reconcile first. `guidance_not_sent` identifies a rejected
+RPC; it does not by itself settle an earlier attempt. The Server's
+`guidance_intent_not_admitted` response confirms that no matching intent was
+accepted before the Run ended, so its text may be submitted as a new turn.
+`guidance_identity_conflict` rejects an input that does not match a locally
+confirmed intent; retain the original identity and text for correlation.
+
+The CLI keeps at most 64 local bindings without retaining guidance text. During
+the turn, a Server receipt or disposition can answer an exact retry without
+another POST. Successfully written facts are released at turn settlement;
+unwritten or unconfirmed facts remain available for exact retry. At capacity,
+confirmed facts and then older turns may be evicted; eviction does not establish
+an outcome. A successful stdout write does not prove client consumption. If the
+binding was released after the turn ended, the result remains unconfirmed. The
+client can inspect the existing
+`GET /chat/runs/{runId}/intents/{intentId}?expected_session_id={threadId}`
+status or the Run's disposition events before resending. The status is for the
+intent identity; the client must preserve and correlate the original text. If
+the Run identity was not received, preserve the unconfirmed message and observe
+the original action when possible; its outcome may remain unavailable.
+
+The FIFO admits at most 32 queued requests and includes queue time in the
+12-second admission deadline. An excess or expired attempt is not sent, but an
+earlier attempt may still be queued or admitted. A receipt's `duplicate` is null
+when local Server evidence proves acceptance without a new acknowledgement.
+A new intent still requires an active Run. Use `turn/interrupt` for an explicit
+stop.
+
+Stdio JSON-RPC IDs are strings of at most 512 bytes, numbers, or null. Invalid
+or oversized IDs are rejected without echoing the supplied value.
 
 ## Turn summary
 

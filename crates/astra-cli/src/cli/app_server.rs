@@ -4,6 +4,7 @@
 //! long-lived gateway integrations: JSON-RPC lines on stdin/stdout, with turn
 //! progress emitted as notifications.
 
+mod guidance;
 mod observation;
 
 use std::collections::HashMap;
@@ -19,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::chat_stream::{ApprovalRequest, ApprovalResponse, StreamEvent};
+use crate::cli::chat_stream::{ApprovalOutcome, ApprovalRequest, ApprovalResponse, StreamEvent};
 use crate::cli::cli_config::cli_utils::{CliOwnerAuthSnapshot, get_profile_and_token};
 use crate::cli::permission_manager::{PermissionLoadPolicy, PermissionManager, PermissionMode};
 use crate::cli::session::session_continuation::try_load_session_continuation_for_recovery;
@@ -120,18 +121,44 @@ struct AppState {
     thread_id: Option<String>,
     developer_instructions: Option<String>,
     active_turn: Option<ActiveTurn>,
+    // Wake the guidance worker when its current turn loses the active slot.
+    turn_changed: CancellationToken,
     pending_approvals: HashMap<String, PendingApproval>,
+    guidance_bindings: HashMap<(String, String, String), Arc<guidance::RunGuidanceBinding>>,
+}
+
+impl AppState {
+    fn notify_turn_changed(&mut self) {
+        self.turn_changed.cancel();
+        self.turn_changed = CancellationToken::new();
+    }
 }
 
 struct ActiveTurn {
     thread_id: String,
     turn_id: String,
     cancel: Arc<CancellationToken>,
+    guidance: Option<guidance::RunGuidance>,
 }
 
 struct PendingApproval {
+    thread_id: String,
     turn_id: String,
-    response_tx: oneshot::Sender<ApprovalResponse>,
+    response_tx: oneshot::Sender<PendingApprovalResponse>,
+    delivered: oneshot::Receiver<bool>,
+    outcome: Option<oneshot::Receiver<ApprovalOutcome>>,
+}
+
+#[derive(Debug)]
+enum PendingApprovalResponse {
+    User(ApprovalResponse),
+    Deny,
+}
+
+struct ApprovalDelivery {
+    target: oneshot::Sender<ApprovalResponse>,
+    response: oneshot::Receiver<PendingApprovalResponse>,
+    delivered: oneshot::Sender<bool>,
 }
 
 const TURN_CONFLICT_CODE: &str = "turn_conflict";
@@ -141,8 +168,11 @@ const SESSION_COMMIT_UNKNOWN_CODE: &str = "session_commit_unknown";
 const TURN_FAILED_CODE: &str = "turn_failed";
 const ACTION_CREDENTIALS_UNAVAILABLE: &str = "credentials_unavailable";
 const EDGE_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RPC_ID_BYTES: usize = 512;
 // Leave headroom for gateway clients with a 30-second app-server RPC deadline.
 const SESSION_BIND_TIMEOUT: Duration = Duration::from_secs(25);
+const APPROVAL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(25);
+const EVENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AppServerFailure {
@@ -153,9 +183,30 @@ struct AppServerFailure {
     commit_unknown: bool,
     projection_repair_required: bool,
     canonical_session_id: Option<String>,
+    guidance_run_id: Option<Box<str>>,
+    guidance_intent_id: Option<Box<str>>,
+    guidance_blocking_intent_id: Option<Box<str>>,
+    guidance_attempt_not_admitted: bool,
 }
 
 impl AppServerFailure {
+    fn approval_closed(message: &str) -> Self {
+        Self {
+            code: "approval_closed",
+            ..Self::turn_failed(message)
+        }
+    }
+
+    fn approval_unconfirmed() -> Self {
+        Self {
+            code: "approval_unconfirmed",
+            commit_unknown: true,
+            ..Self::turn_failed(
+                "The Server did not confirm the approval decision. Check the run before acting again.",
+            )
+        }
+    }
+
     fn action_credentials_unavailable() -> Self {
         Self {
             code: ACTION_CREDENTIALS_UNAVAILABLE,
@@ -174,6 +225,10 @@ impl AppServerFailure {
             commit_unknown: false,
             projection_repair_required: false,
             canonical_session_id: None,
+            guidance_run_id: None,
+            guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
@@ -188,6 +243,10 @@ impl AppServerFailure {
             commit_unknown: false,
             projection_repair_required: false,
             canonical_session_id: None,
+            guidance_run_id: None,
+            guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
@@ -217,6 +276,10 @@ impl AppServerFailure {
             commit_unknown,
             projection_repair_required: settlement.projection_repair_required,
             canonical_session_id: settlement.canonical_session_id,
+            guidance_run_id: None,
+            guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
@@ -229,6 +292,10 @@ impl AppServerFailure {
             commit_unknown: false,
             projection_repair_required: false,
             canonical_session_id: None,
+            guidance_run_id: None,
+            guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
     }
 
@@ -241,7 +308,17 @@ impl AppServerFailure {
             commit_unknown: false,
             projection_repair_required: false,
             canonical_session_id: None,
+            guidance_run_id: None,
+            guidance_intent_id: None,
+            guidance_blocking_intent_id: None,
+            guidance_attempt_not_admitted: false,
         }
+    }
+
+    fn with_guidance_receipt(mut self, run_id: &str, intent_id: &str) -> Self {
+        self.guidance_run_id = Some(run_id.into());
+        self.guidance_intent_id = Some(intent_id.into());
+        self
     }
 }
 
@@ -330,6 +407,25 @@ async fn run_app_server_lines(
     writer: JsonWriter,
     session_bind_timeout: Duration,
 ) -> Result<(), String> {
+    // A single FIFO worker preserves stdin order across authentication and the
+    // Server POST without making the RPC reader wait for guidance admission.
+    let (guidance_tx, mut guidance_rx) = tokio::sync::mpsc::channel(guidance::QUEUE_CAPACITY);
+    let guidance_task = {
+        let api = ctx.api.clone();
+        let state = state.clone();
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            while let Some((id, params)) = guidance_rx.recv().await {
+                let result = guidance::submit(&api, &state, params)
+                    .await
+                    .write(&writer, id)
+                    .await;
+                if let Err(error) = result {
+                    eprintln!("app-server guidance response unavailable: {error}");
+                }
+            }
+        })
+    };
     for line in lines {
         let line = line.map_err(|e| format!("stdin read failed: {e}"))?;
         let trimmed = line.trim();
@@ -348,7 +444,16 @@ async fn run_app_server_lines(
                 continue;
             }
         };
-        let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+        let id = match parsed.get("id") {
+            None | Some(Value::Null) => Value::Null,
+            Some(Value::Number(id)) => Value::Number(id.clone()),
+            Some(Value::String(id)) if id.len() <= MAX_RPC_ID_BYTES => Value::String(id.clone()),
+            _ => {
+                write_response_error(&writer, Value::Null, "invalid or oversized JSON-RPC id")
+                    .await?;
+                continue;
+            }
+        };
         let Some(method) = parsed.get("method").and_then(Value::as_str) else {
             write_response_error(&writer, id, "missing method").await?;
             continue;
@@ -370,7 +475,11 @@ async fn run_app_server_lines(
                             "name": "astra-cli",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
-                        "capabilities": {"resumableChatActions": scope.is_some(), "chatActionScope": scope}
+                        "capabilities": {
+                            "resumableChatActions": scope.is_some(),
+                            "chatActionScope": scope,
+                            "activeRunGuidance": true,
+                        }
                     }),
                 )
                 .await?;
@@ -604,6 +713,7 @@ async fn run_app_server_lines(
                             thread_id: &thread_id,
                             action_id: &action_id,
                             stop: &stop,
+                            state: &state,
                             admitted,
                         },
                         &scope,
@@ -611,6 +721,25 @@ async fn run_app_server_lines(
                     .await;
                     finish_turn_task(&state, &writer, &thread_id, &action_id, Ok(result)).await;
                 });
+            }
+            "turn/guide" => {
+                let request = match guidance::GuidanceRequest::parse(&params) {
+                    Ok(request) => request,
+                    Err(failure) => {
+                        write_response_failure(&writer, id, &failure).await?;
+                        continue;
+                    }
+                };
+                match guidance_tx.try_send((id, request)) {
+                    Ok(()) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Full((id, request))) => {
+                        let failure = request.queue_full(&state).await;
+                        write_response_failure(&writer, id, &failure).await?;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                        return Err("guidance worker unavailable".to_string());
+                    }
+                }
             }
             "turn/interrupt" => {
                 let turn_id = {
@@ -656,14 +785,74 @@ async fn run_app_server_lines(
                 };
                 let pending = state.lock().await.pending_approvals.remove(&approval_id);
                 let Some(pending) = pending else {
-                    write_response_error(&writer, id, "unknown approvalId").await?;
+                    write_response_failure(
+                        &writer,
+                        id,
+                        &AppServerFailure::approval_closed("unknown approvalId"),
+                    )
+                    .await?;
                     continue;
                 };
-                if pending.response_tx.send(response).is_err() {
-                    write_response_error(&writer, id, "approval is no longer pending").await?;
+                if pending
+                    .response_tx
+                    .send(PendingApprovalResponse::User(response))
+                    .is_err()
+                    || !pending.delivered.await.unwrap_or(false)
+                {
+                    write_response_failure(
+                        &writer,
+                        id,
+                        &AppServerFailure::approval_closed("approval is no longer pending"),
+                    )
+                    .await?;
                     continue;
                 }
-                write_response(&writer, id, serde_json::json!({"ok": true})).await?;
+                if let Some(outcome) = pending.outcome {
+                    let writer = writer.clone();
+                    tokio::spawn(async move {
+                        let outcome =
+                            match tokio::time::timeout(APPROVAL_CONFIRM_TIMEOUT, outcome).await {
+                                Ok(Ok(outcome)) => outcome,
+                                Ok(Err(_)) | Err(_) => ApprovalOutcome::Unconfirmed,
+                            };
+                        if outcome != ApprovalOutcome::Confirmed {
+                            let _ = write_notification(
+                                &writer,
+                                "approval/closed",
+                                serde_json::json!({"threadId": pending.thread_id, "turnId": pending.turn_id, "approvalId": approval_id}),
+                            )
+                            .await;
+                        }
+                        let response = match outcome {
+                            ApprovalOutcome::Confirmed => {
+                                write_response(&writer, id, serde_json::json!({"ok": true})).await
+                            }
+                            ApprovalOutcome::Closed => {
+                                write_response_failure(
+                                    &writer,
+                                    id,
+                                    &AppServerFailure::approval_closed(
+                                        "approval is no longer pending",
+                                    ),
+                                )
+                                .await
+                            }
+                            ApprovalOutcome::Unconfirmed => {
+                                write_response_failure(
+                                    &writer,
+                                    id,
+                                    &AppServerFailure::approval_unconfirmed(),
+                                )
+                                .await
+                            }
+                        };
+                        if let Err(error) = response {
+                            eprintln!("app-server approval response unavailable: {error}");
+                        }
+                    });
+                } else {
+                    write_response(&writer, id, serde_json::json!({"ok": true})).await?;
+                }
             }
             _ => {
                 write_response_error(&writer, id, &format!("unknown method `{method}`")).await?;
@@ -671,6 +860,10 @@ async fn run_app_server_lines(
         }
     }
 
+    drop(guidance_tx);
+    guidance_task
+        .await
+        .map_err(|error| format!("guidance worker failed: {error}"))?;
     Ok(())
 }
 
@@ -705,6 +898,8 @@ async fn finish_turn_task(
         .is_some_and(|active| active.turn_id == turn_id)
     {
         guard.active_turn = None;
+        guard.notify_turn_changed();
+        guidance::release_confirmed(&mut guard, thread_id, turn_id);
         if matches!(
             &result,
             Ok(TurnOutcome::Terminal {
@@ -944,6 +1139,7 @@ async fn run_turn(
                     thread_id: &thread_id,
                     action_id: &turn_id,
                     stop: &cancel,
+                    state: &state,
                     admitted: false,
                 },
                 scope,
@@ -955,6 +1151,18 @@ async fn run_turn(
         }
         Err(failure) => return Err(failure),
     };
+    if let Some(active) = state
+        .lock()
+        .await
+        .active_turn
+        .as_mut()
+        .filter(|turn| turn.turn_id == turn_id)
+    {
+        active.guidance = Some(guidance::RunGuidance {
+            run_id: None,
+            auth: session_runtime::AdmittedAuth::new(&token, auth_owner.clone()),
+        });
+    }
     let (continuation, local_projection_error) =
         match try_load_session_continuation_for_recovery(&thread_id) {
             Ok(continuation) => (continuation, None),
@@ -972,21 +1180,54 @@ async fn run_turn(
         .or(ctx.default_model.clone());
     let (stream_tx, mut stream_rx) = crate::cli::chat_stream::stream_event_channel();
     let event_writer = writer.clone();
+    let event_state = state.clone();
     let event_thread_id = thread_id.clone();
     let event_turn_id = turn_id.clone();
+    let (drain_events, mut drain_requested) = oneshot::channel::<()>();
     let event_task = tokio::spawn(async move {
-        while let Some(event) = stream_rx.recv().await {
+        let mut bound_run = None;
+        let mut draining = false;
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = &mut drain_requested, if !draining => {
+                    // Stop accepting new events, but deliver the already queued
+                    // control facts before publishing turn completion.
+                    draining = true;
+                    stream_rx.close();
+                    continue;
+                }
+                event = stream_rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             let result = if action_id.is_some() && matches!(event, StreamEvent::ChatActionAdmitted)
             {
                 write_admitted(&event_writer, &event_thread_id, &event_turn_id).await
+            } else if let StreamEvent::RunBound(run_id) = &event {
+                guidance::bind_run(&event_state, &event_thread_id, &event_turn_id, run_id).await;
+                bound_run.get_or_insert_with(|| run_id.clone());
+                write_run_bound(&event_writer, &event_thread_id, &event_turn_id, run_id).await
+            } else if matches!(
+                event,
+                StreamEvent::UserIntentApplied { .. } | StreamEvent::UserIntentReturned { .. }
+            ) {
+                guidance::forward_disposition(
+                    &event_state,
+                    &event_writer,
+                    &event_thread_id,
+                    &event_turn_id,
+                    bound_run.as_deref(),
+                    event,
+                )
+                .await
             } else {
                 write_stream_notification(&event_writer, event).await
             };
-            if let Err(error) = result {
-                eprintln!("app-server stream observer unavailable: {error}");
-                break;
-            }
+            result?;
         }
+        Ok::<(), String>(())
     });
     let (approval_tx, mut approval_rx) =
         tokio::sync::mpsc::channel(crate::cli::chat_stream::INTERACTIVE_REQUEST_CHANNEL_CAPACITY);
@@ -1004,18 +1245,20 @@ async fn run_turn(
                 reason,
                 args,
                 response_tx,
+                outcome_rx,
                 metadata: _,
             } = approval;
-            if !register_pending_approval(
+            let Some(delivery) = register_pending_approval(
                 &approval_state,
                 &approval_id,
                 &approval_turn_id,
                 response_tx,
+                outcome_rx,
             )
             .await
-            {
+            else {
                 continue;
-            }
+            };
             let params = approval_notification_params(ApprovalNotification {
                 approval_id: &approval_id,
                 thread_id: &approval_thread_id,
@@ -1026,10 +1269,21 @@ async fn run_turn(
                 reason: &reason,
                 args: &args,
             });
-            if write_notification(&approval_writer, "approval/requested", params)
+            let (notification_done, notified) = oneshot::channel();
+            tokio::spawn(deliver_approval(
+                delivery,
+                notified,
+                approval_state.clone(),
+                approval_writer.clone(),
+                approval_thread_id.clone(),
+                approval_turn_id.clone(),
+                approval_id.clone(),
+            ));
+            let notified = write_notification(&approval_writer, "approval/requested", params)
                 .await
-                .is_err()
-            {
+                .is_ok();
+            let _ = notification_done.send(());
+            if !notified {
                 deny_pending_approval(&approval_state, &approval_id).await;
             }
         }
@@ -1103,7 +1357,17 @@ async fn run_turn(
     .await;
     drop(chat_ctx);
     drop(approval_tx);
-    join_or_abort_app_server_task(event_task, Duration::from_millis(250)).await;
+    let _ = drain_events.send(());
+    if let Err(error) = drain_app_server_events(event_task).await {
+        eprintln!("app-server stream observer unavailable: {error}");
+        let _ = write_notification(
+            &writer,
+            "warning",
+            serde_json::json!({"threadId": thread_id, "turnId": turn_id,
+                "message": "Some live output or guidance outcomes could not be delivered. Check the run before retrying."}),
+        )
+        .await;
+    }
     join_or_abort_app_server_task(approval_task, Duration::from_millis(250)).await;
     deny_pending_approvals_for_turn(&state, &turn_id).await;
     let mut sr = match result {
@@ -1199,6 +1463,7 @@ async fn run_turn(
                     thread_id: &thread_id,
                     action_id: &turn_id,
                     stop: &cancel,
+                    state: &state,
                     admitted: partial.chat_action_admitted
                         || partial.error_code.as_deref() == Some("chat_action_admitted"),
                 },
@@ -1207,6 +1472,21 @@ async fn run_turn(
             .await);
         }
         Err(err) => {
+            let partial = &err.partial;
+            if cancel.is_cancelled()
+                && (partial.remote_cancel_required
+                    || (partial.run_id.is_none()
+                        && !partial.server_admission_not_dispatched
+                        && !partial.admission_rejected
+                        && partial.observed_run_terminal.is_none()))
+            {
+                return Err(AppServerFailure {
+                    code: "turn_stop_unconfirmed",
+                    ..AppServerFailure::turn_failed(
+                        "Stop was requested, but the Server did not confirm that the run stopped. Check the session before retrying.",
+                    )
+                });
+            }
             let error = crate::cli::turn::turn_failure_reporting::turn_failure_diagnostic(&err);
             return Err(AppServerFailure::turn_failed(error));
         }
@@ -1234,6 +1514,7 @@ async fn run_turn(
                         thread_id: &thread_id,
                         action_id: &turn_id,
                         stop: &cancel,
+                        state: &state,
                         admitted: sr.chat_action_admitted,
                     },
                     owner,
@@ -1348,7 +1629,9 @@ fn activate_turn(
         thread_id: thread_id.to_string(),
         turn_id: turn_id.to_string(),
         cancel,
+        guidance: None,
     });
+    state.notify_turn_changed();
     Ok(())
 }
 
@@ -1556,6 +1839,20 @@ async fn join_or_abort_app_server_task<T>(mut task: tokio::task::JoinHandle<T>, 
     }
 }
 
+async fn drain_app_server_events(
+    mut task: tokio::task::JoinHandle<Result<(), String>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(EVENT_DRAIN_TIMEOUT, &mut task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(format!("stream observer task failed: {error}")),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            Err("stream observer drain timed out".to_string())
+        }
+    }
+}
+
 fn extract_turn_message(params: &Value) -> Option<String> {
     let input = params.get("input")?.as_array()?;
     let mut parts = Vec::new();
@@ -1682,30 +1979,98 @@ async fn register_pending_approval(
     state: &Arc<Mutex<AppState>>,
     approval_id: &str,
     turn_id: &str,
-    response_tx: oneshot::Sender<ApprovalResponse>,
-) -> bool {
+    target: oneshot::Sender<ApprovalResponse>,
+    outcome: Option<oneshot::Receiver<ApprovalOutcome>>,
+) -> Option<ApprovalDelivery> {
     let mut guard = state.lock().await;
-    let active_matches = guard
+    let thread_id = guard
         .active_turn
         .as_ref()
-        .is_some_and(|active| active.turn_id == turn_id);
-    if !active_matches {
-        let _ = response_tx.send(ApprovalResponse::Deny);
-        return false;
-    }
+        .filter(|active| active.turn_id == turn_id)
+        .map(|active| active.thread_id.clone());
+    let Some(thread_id) = thread_id else {
+        let _ = target.send(ApprovalResponse::Deny);
+        return None;
+    };
+    let (response_tx, response) = oneshot::channel();
+    let (delivered, receipt) = oneshot::channel();
     guard.pending_approvals.insert(
         approval_id.to_string(),
         PendingApproval {
+            thread_id,
             turn_id: turn_id.to_string(),
             response_tx,
+            delivered: receipt,
+            outcome,
         },
     );
-    true
+    Some(ApprovalDelivery {
+        target,
+        response,
+        delivered,
+    })
+}
+
+async fn deliver_approval(
+    delivery: ApprovalDelivery,
+    notified: oneshot::Receiver<()>,
+    state: Arc<Mutex<AppState>>,
+    writer: JsonWriter,
+    thread_id: String,
+    turn_id: String,
+    approval_id: String,
+) {
+    let ApprovalDelivery {
+        mut target,
+        response,
+        delivered,
+    } = delivery;
+    let response = tokio::select! {
+        biased;
+        _ = target.closed() => None,
+        response = response => match response {
+            Ok(response) => Some(response),
+            Err(_) => return,
+        },
+    };
+    if let Some(response) = response {
+        let (response, notify_closed) = match response {
+            PendingApprovalResponse::User(response) => (response, false),
+            PendingApprovalResponse::Deny => (ApprovalResponse::Deny, true),
+        };
+        let accepted = target.send(response).is_ok();
+        let _ = delivered.send(accepted);
+        if accepted && !notify_closed {
+            return;
+        }
+    } else {
+        let _ = delivered.send(false);
+    }
+    state.lock().await.pending_approvals.remove(&approval_id);
+    // The write may have reached the pipe even if its acknowledgement timed out.
+    // Keep closure behind that attempt; an unmatched closure is harmless.
+    let _ = notified.await;
+    let _ = write_notification(
+        &writer,
+        "approval/closed",
+        serde_json::json!({
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "approvalId": approval_id,
+        }),
+    )
+    .await;
 }
 
 async fn deny_pending_approval(state: &Arc<Mutex<AppState>>, approval_id: &str) {
-    if let Some(pending) = state.lock().await.pending_approvals.remove(approval_id) {
-        let _ = pending.response_tx.send(ApprovalResponse::Deny);
+    let pending = state.lock().await.pending_approvals.remove(approval_id);
+    if let Some(pending) = pending
+        && pending
+            .response_tx
+            .send(PendingApprovalResponse::Deny)
+            .is_ok()
+    {
+        let _ = pending.delivered.await;
     }
 }
 
@@ -1723,7 +2088,13 @@ async fn deny_pending_approvals_for_turn(state: &Arc<Mutex<AppState>>, turn_id: 
             .collect::<Vec<_>>()
     };
     for pending in pending {
-        let _ = pending.response_tx.send(ApprovalResponse::Deny);
+        if pending
+            .response_tx
+            .send(PendingApprovalResponse::Deny)
+            .is_ok()
+        {
+            let _ = pending.delivered.await;
+        }
     }
 }
 
@@ -1784,6 +2155,20 @@ async fn write_admitted(writer: &JsonWriter, thread_id: &str, turn_id: &str) -> 
         writer,
         "turn/admitted",
         serde_json::json!({"threadId":thread_id, "turnId":turn_id}),
+    )
+    .await
+}
+
+async fn write_run_bound(
+    writer: &JsonWriter,
+    thread_id: &str,
+    turn_id: &str,
+    run_id: &str,
+) -> Result<(), String> {
+    write_notification(
+        writer,
+        "turn/runBound",
+        serde_json::json!({"threadId":thread_id, "turnId":turn_id, "runId":run_id}),
     )
     .await
 }
@@ -2042,6 +2427,18 @@ fn response_failure_value(id: Value, failure: &AppServerFailure) -> Value {
     if let Some(session_id) = failure.canonical_session_id.as_ref() {
         value["error"]["data"]["sessionId"] = Value::String(session_id.clone());
     }
+    if let Some(run_id) = failure.guidance_run_id.as_deref() {
+        value["error"]["data"]["runId"] = Value::String(run_id.to_owned());
+    }
+    if let Some(intent_id) = failure.guidance_intent_id.as_deref() {
+        value["error"]["data"]["intentId"] = Value::String(intent_id.to_owned());
+    }
+    if failure.guidance_attempt_not_admitted {
+        value["error"]["data"]["attemptNotAdmitted"] = Value::Bool(true);
+    }
+    if let Some(intent_id) = failure.guidance_blocking_intent_id.as_deref() {
+        value["error"]["data"]["blockingIntentId"] = Value::String(intent_id.to_owned());
+    }
     value
 }
 
@@ -2103,7 +2500,8 @@ mod tests {
         AppServerFailure, AppState, JsonWriter, SESSION_COMMIT_UNKNOWN_CODE,
         SESSION_PERSISTENCE_FAILED_CODE, SESSION_PROJECTION_FAILED_CODE, ServerContext,
         TURN_CONFLICT_CODE, TurnRequest, approval_response_from_params, begin_turn,
-        execute_turn_task, explain_mode_from_params, extract_turn_message, interrupt_matching_turn,
+        deliver_approval, deny_pending_approvals_for_turn, execute_turn_task,
+        explain_mode_from_params, extract_turn_message, interrupt_matching_turn,
         join_or_abort_app_server_task, next_thread_id_after_turn, permission_mode_from_params,
         persist_app_server_turn, publish_committed_session_authority, register_edge_before_chat,
         register_pending_approval, requested_thread_id, response_failure_value,
@@ -2128,21 +2526,20 @@ mod tests {
 
     #[tokio::test]
     async fn app_server_rejects_a_closed_approval_without_false_success() {
-        let state = Arc::new(Mutex::new(AppState::default()));
-        let (closed_tx, closed_rx) = oneshot::channel();
-        drop(closed_rx);
-        let (live_tx, live_rx) = oneshot::channel();
+        let state = Arc::new(Mutex::new(AppState {
+            thread_id: Some("thread".into()),
+            ..Default::default()
+        }));
         {
-            let mut state = state.lock().await;
-            for (id, response_tx) in [("closed", closed_tx), ("live", live_tx)] {
-                state.pending_approvals.insert(
-                    id.into(),
-                    super::PendingApproval {
-                        turn_id: "turn".into(),
-                        response_tx,
-                    },
-                );
-            }
+            let mut guard = state.lock().await;
+            begin_turn(
+                &mut guard,
+                None,
+                "turn",
+                Arc::new(CancellationToken::new()),
+                None,
+            )
+            .unwrap();
         }
         let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
         let output = captured.clone();
@@ -2150,6 +2547,25 @@ mod tests {
             output.lock().unwrap().push(line.to_string());
             Ok(())
         });
+        let (closed_tx, closed_rx) = oneshot::channel();
+        drop(closed_rx);
+        let (live_tx, live_rx) = oneshot::channel();
+        for (id, target) in [("closed", closed_tx), ("live", live_tx)] {
+            let delivery = register_pending_approval(&state, id, "turn", target, None)
+                .await
+                .unwrap();
+            let (notification_done, notified) = oneshot::channel();
+            notification_done.send(()).unwrap();
+            tokio::spawn(deliver_approval(
+                delivery,
+                notified,
+                state.clone(),
+                writer.clone(),
+                "thread".into(),
+                "turn".into(),
+                id.into(),
+            ));
+        }
         let ctx = ServerContext {
             api: astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap(),
             auth_profile: None,
@@ -2176,13 +2592,70 @@ mod tests {
             .iter()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(
-            responses[0]["error"]["message"],
-            "approval is no longer pending"
+        assert!(responses.iter().any(|response| response["id"] == 0
+            && response["error"]["data"]["code"] == "approval_closed"));
+        assert!(
+            responses
+                .iter()
+                .any(|response| response["id"] == 1 && response["result"]["ok"] == true)
         );
-        assert_eq!(responses[1]["result"]["ok"], true);
         assert_eq!(live_rx.await.unwrap(), ApprovalResponse::AllowOnce);
         assert!(state.lock().await.pending_approvals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn automatic_denial_closes_the_prompt_without_authorizing_it() {
+        let state = Arc::new(Mutex::new(AppState {
+            thread_id: Some("thread".into()),
+            ..Default::default()
+        }));
+        {
+            let mut guard = state.lock().await;
+            begin_turn(
+                &mut guard,
+                Some("thread".into()),
+                "turn",
+                Arc::new(CancellationToken::new()),
+                None,
+            )
+            .unwrap();
+        }
+        let (target, response) = oneshot::channel();
+        let delivery = register_pending_approval(&state, "approval", "turn", target, None)
+            .await
+            .unwrap();
+        let (notification_done, notified) = oneshot::channel();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let writer = JsonWriter::start(move |line| {
+            let _ = events.send(line.to_owned());
+            Ok(())
+        });
+        tokio::spawn(deliver_approval(
+            delivery,
+            notified,
+            state.clone(),
+            writer,
+            "thread".into(),
+            "turn".into(),
+            "approval".into(),
+        ));
+        deny_pending_approvals_for_turn(&state, "turn").await;
+        assert_eq!(response.await.unwrap(), ApprovalResponse::Deny);
+        assert!(matches!(
+            received.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        // A timed-out or canceled write may still have reached the client.
+        drop(notification_done);
+        let event: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(event["method"], "approval/closed");
+        assert_eq!(event["params"]["approvalId"], "approval");
     }
 
     #[tokio::test]
@@ -3366,9 +3839,21 @@ mod tests {
         }
 
         let (approval_tx, approval_rx) = oneshot::channel();
-        assert!(
-            register_pending_approval(&state, "approval-first", "turn-first", approval_tx,).await
-        );
+        let delivery =
+            register_pending_approval(&state, "approval-first", "turn-first", approval_tx, None)
+                .await
+                .unwrap();
+        let (notification_done, notified) = oneshot::channel();
+        notification_done.send(()).unwrap();
+        tokio::spawn(deliver_approval(
+            delivery,
+            notified,
+            state.clone(),
+            JsonWriter::start(|_| Ok(())),
+            "thread-1".into(),
+            "turn-first".into(),
+            "approval-first".into(),
+        ));
 
         let second_cancel = Arc::new(CancellationToken::new());
         let failure = {
@@ -3408,8 +3893,11 @@ mod tests {
         };
         pending
             .response_tx
-            .send(ApprovalResponse::AllowOnce)
+            .send(super::PendingApprovalResponse::User(
+                ApprovalResponse::AllowOnce,
+            ))
             .expect("first approval receiver remains alive");
+        assert!(pending.delivered.await.unwrap());
 
         assert!(
             first_cancel.is_cancelled(),
