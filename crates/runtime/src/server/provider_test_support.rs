@@ -1031,9 +1031,7 @@ mod tests {
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
     async fn execute_turn_keeps_working_memory_but_not_frozen_snapshots_after_compaction() {
-        use crate::session_memory::snapshot::{
-            SESSION_MEMORY_PREFIX, fixture_session_memory_entry,
-        };
+        use crate::session_memory::snapshot::fixture_session_memory_entry;
         use crate::turn::agentic_loop::host::AgenticLoopHost;
         use astra_memoria::{MemoriaMemory, MemoriaOperationError, MemoriaPort};
         use astra_turn_core::cloud::compact_prompt::COMPACT_SYSTEM_PROMPT;
@@ -1051,18 +1049,18 @@ mod tests {
                 &self,
                 query: &str,
                 session_id: Option<&str>,
-                _top_k: usize,
+                top_k: usize,
                 filter_session: bool,
             ) -> Result<Vec<MemoriaMemory>, MemoriaOperationError> {
                 assert_eq!(session_id, Some(self.session_id.as_str()));
                 assert!(filter_session);
                 assert!(
-                    !query.starts_with(SESSION_MEMORY_PREFIX),
+                    !query.starts_with("[@session/active]"),
                     "ordinary preparation must not load an implicit memory snapshot"
                 );
                 self.reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(vec![
+                let mut memories = vec![
                     MemoriaMemory {
                         memory_id: "session-snapshot".into(),
                         session_id: Some(self.session_id.clone()),
@@ -1077,7 +1075,15 @@ mod tests {
                         content: "A saved note about this review.".into(),
                         ..Default::default()
                     },
-                ])
+                ];
+                memories.extend((2..top_k).map(|index| MemoriaMemory {
+                    memory_id: format!("historical-{index}"),
+                    session_id: Some(self.session_id.clone()),
+                    memory_type: "working".into(),
+                    content: self.historical_snapshot.clone(),
+                    ..Default::default()
+                }));
+                Ok(memories)
             }
         }
 
@@ -1159,6 +1165,7 @@ mod tests {
         let messages = serde_json::to_string(&requests[1].body["messages"]).unwrap();
         assert!(!messages.contains("Refreshed snapshot"));
         assert!(messages.contains("A saved note about this review."));
+        assert!(messages.contains("Other saved working memories may be missing"));
         assert!(messages.contains("Summarize the review evidence."));
     }
 

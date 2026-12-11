@@ -2751,7 +2751,7 @@ async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
 async fn memory_list_restores_page_after_details_in_a_real_pty() {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
-        matchers::{method, path, query_param, query_param_is_missing},
+        matchers::{body_json, method, path, query_param, query_param_is_missing},
     };
 
     const CURSOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -2762,9 +2762,9 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     for (cursor, items, next, calls) in [
         (
             None,
-            serde_json::json!([{"memory_id":"session", "content":"[@session/active] hidden"}]),
+            serde_json::json!([{"memory_id":CURSOR, "content":"[@session/active] old session state"}]),
             Some(CURSOR),
-            1,
+            2,
         ),
         (
             Some(CURSOR),
@@ -2788,10 +2788,27 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
         .mount(&server)
         .await;
     }
+    Mock::given(method("POST"))
+        .and(path("/memory/purge"))
+        .and(body_json(
+            serde_json::json!({"memory_ids":[CURSOR], "reason":"outdated"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status":"completed", "deleted_count":1, "unresolved_count":0
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     let mut astra = PtyAstra::spawn(home.path(), &server.uri());
     astra.wait_for("Message Astra", Duration::from_secs(15));
     astra.paste_and_submit("/memory list --type working --limit 2");
     astra.wait_for("Next page", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("Historical session snapshot", UI_TRANSITION_TIMEOUT);
+    astra.wait_for(CURSOR, UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for("Next page", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[B");
     astra.write(b"\r");
     astra.wait_for("--cursor", UI_TRANSITION_TIMEOUT);
     astra.write(b"\r");
@@ -2810,6 +2827,8 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     );
     astra.write(b"\x1b");
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit(&format!("/memory forget {CURSOR} --reason outdated"));
+    astra.wait_for("Forgot memory", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }

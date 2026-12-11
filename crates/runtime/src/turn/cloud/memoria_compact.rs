@@ -953,8 +953,32 @@ pub async fn compact_with_memoria(
     } else {
         Vec::new()
     };
-    let retrieved_memory_entries =
-        build_retrieved_working_memory_entries(&memories, config.max_memory_tokens);
+    // A full bounded retrieval cannot prove that the session has no other
+    // memories. Keep this evidence in the existing volatile context lane
+    // without adding another database read.
+    let notice = (config.max_memories > 0 && memories.len() >= config.max_memories)
+        .then(|| {
+            astra_turn_core::context_sources::MemoryEntry::scored(
+                concat!(
+                    "The session working-memory retrieval reached its limit. ",
+                    "Other saved working memories may be missing from this context; ",
+                    "use the memory tool to recall them if relevant."
+                ),
+                1.0,
+            )
+            .with_source("memoria.compaction_inventory_notice")
+        })
+        .filter(|entry| entry.token_estimate as usize <= config.max_memory_tokens);
+    let notice_tokens = notice
+        .as_ref()
+        .map_or(0, |entry| entry.token_estimate as usize);
+    let mut retrieved_memory_entries = build_retrieved_working_memory_entries(
+        &memories,
+        config.max_memory_tokens.saturating_sub(notice_tokens),
+    );
+    if let Some(notice) = notice {
+        retrieved_memory_entries.push(notice);
+    }
     let memory_chars = retrieved_memory_entries
         .iter()
         .map(|entry| {

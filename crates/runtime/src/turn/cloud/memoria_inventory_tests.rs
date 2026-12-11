@@ -192,3 +192,58 @@ async fn ordinary_typed_recall_preserves_top_k_limit() {
     assert_eq!(rows.len(), 500);
     assert_eq!(f.backend.lock().unwrap().queries.len(), 1);
 }
+
+#[tokio::test]
+async fn compaction_reports_possible_omission_without_another_list_request() {
+    for (count, historical, expect_notice) in [(3, true, true), (3, false, true), (1, false, false)]
+    {
+        let f = fixture(count, Fault::None).await;
+        if historical {
+            let mut backend = f.backend.lock().unwrap();
+            for row in backend.rows.iter_mut().take(2) {
+                row["content"] = json!(
+                    crate::session_memory::snapshot::fixture_session_memory_entry(
+                        "session-1",
+                        "## Current State\n- Historical state"
+                    )
+                );
+            }
+            backend.rows[2]["content"] = json!("A model-saved working note on the next page");
+        }
+        let result = compact_with_memoria(
+            &[json!({"role":"user", "content":"Continue the work"})],
+            Some("session-1"),
+            &MemoriaCompactConfig {
+                min_tokens_for_retrieval: 1,
+                max_memories: 2,
+                max_memory_tokens: 1_000,
+            },
+            &MemoriaCompactParams {
+                budget_chars: 10_000,
+                keep_chars: 2_000,
+                tier: CompactionTier::TrimSchemas,
+                keep_recent_turns: 1,
+                current_tokens: 1_000,
+            },
+            Some(&f.client),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(f.backend.lock().unwrap().queries.len(), 1);
+        let notice = result
+            .retrieved_memory_entries
+            .iter()
+            .find(|entry| entry.source.as_deref() == Some("memoria.compaction_inventory_notice"));
+        assert_eq!(notice.is_some(), expect_notice);
+        if let Some(notice) = notice {
+            assert!(notice.memory_id.is_none());
+            assert!(notice.content.contains("may be missing"));
+            assert!(notice.content.contains("memory tool"));
+        }
+        if historical {
+            assert_eq!(result.retrieved_memory_entries.len(), 1);
+            assert!(!notice.unwrap().content.contains("Historical state"));
+        }
+    }
+}

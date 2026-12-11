@@ -51,6 +51,8 @@ const HEALTH_REQUEST_TIMEOUT_SECS: u64 = 10;
 #[derive(Debug, serde::Deserialize)]
 pub struct MemoryListPage {
     pub items: Vec<Value>,
+    /// A final page explicitly returns null; an absent cursor is not proof of completion.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub next_cursor: Option<String>,
 }
 
@@ -1223,6 +1225,8 @@ impl ThinClient {
         limit: u32,
         memory_type: Option<&str>,
         cursor: Option<&str>,
+        session_id: Option<&str>,
+        branch: Option<&str>,
     ) -> Result<MemoryListPage, ThinClientError> {
         let mut url = self.url(paths::MEMORY_LIST)?;
         url.query_pairs_mut()
@@ -1233,6 +1237,12 @@ impl ThinClient {
         }
         if let Some(cursor) = cursor {
             url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        if let Some(session_id) = session_id {
+            url.query_pairs_mut().append_pair("session_id", session_id);
+        }
+        if let Some(branch) = branch {
+            url.query_pairs_mut().append_pair("branch", branch);
         }
         let mut response = self
             .http

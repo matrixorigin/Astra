@@ -11769,7 +11769,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn introspect_session_memory_uses_authenticated_remote_source() {
         use astra_services::SessionArtifactStore;
-        use wiremock::matchers::{body_partial_json, header, method, path};
+        use wiremock::matchers::{header, method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -11786,13 +11786,13 @@ pub(crate) mod tests {
                 "content":crate::test_utils::fixture_session_memory_entry(
                     "session-1", "## Active Goals\n- Continue review\n")
             });
-            let payload = json!({"memories": if present { vec![memory] } else { vec![] }});
-            Mock::given(method("POST"))
-                .and(path("/memory/retrieve"))
+            let payload =
+                json!({"items": if present { vec![memory] } else { vec![] }, "next_cursor":null});
+            Mock::given(method("GET"))
+                .and(path("/memory/list"))
                 .and(header("authorization", "Bearer selected-token"))
-                .and(body_partial_json(
-                    json!({"session_id":"session-1","session_scope":"only"}),
-                ))
+                .and(query_param("session_id", "session-1"))
+                .and(query_param("branch", "main"))
                 .respond_with(if status == 200 {
                     ResponseTemplate::new(status).set_body_json(payload)
                 } else {

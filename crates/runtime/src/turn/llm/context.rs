@@ -2854,6 +2854,8 @@ mod context_cache_contract_tests {
             let entries = vec![
                 MemoryEntry::scored("lower value memory", 1.0),
                 MemoryEntry::scored("higher value memory", 2.0),
+                MemoryEntry::scored("working memory may be missing", 1.0)
+                    .with_source("memoria.compaction_inventory_notice"),
             ];
             let mut input = context_contract_input(
                 &mut state,
@@ -2882,7 +2884,12 @@ mod context_cache_contract_tests {
                 .find("lower value memory")
                 .expect("low-priority recall visible");
             assert!(high < low);
-            for text in ["higher value memory", "lower value memory"] {
+            assert!(volatile.contains("working memory may be missing"));
+            for text in [
+                "higher value memory",
+                "lower value memory",
+                "working memory may be missing",
+            ] {
                 assert!(
                     !stable.contains(text),
                     "memory must stay outside stable prefix: {provider}"

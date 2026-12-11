@@ -2420,7 +2420,6 @@ fn show_memory_browser(
     use crate::tui::bottom_pane::list_selection_view::{ListSelectionView, SelectionItem};
     use crate::tui::bottom_pane::view::{MemorySelection, ViewResult};
 
-    let mut hidden = 0usize;
     let mut items = Vec::new();
     let mut results = Vec::new();
     let reopen = page
@@ -2432,10 +2431,6 @@ fn show_memory_browser(
             .get("content")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("?");
-        if crate::cli::slash::slash_memory::is_session_proto(content) {
-            hidden += 1;
-            continue;
-        }
         let Some(id) = crate::cli::slash::slash_memory::memory_result_id(memory) else {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
                 "Memory service returned a record without an ID",
@@ -2449,7 +2444,7 @@ fn show_memory_browser(
         });
         results.push(ViewResult::Memory(MemorySelection {
             memory_id: id.to_string(),
-            content: content.to_string(),
+            content: crate::cli::slash::slash_memory::memory_display_content(content),
             reopen: reopen.clone(),
         }));
     }
@@ -2466,12 +2461,8 @@ fn show_memory_browser(
         )));
     }
     if items.is_empty() {
-        let message = if hidden > 0 {
-            "No non-session memories found. Use /memory session to view session state."
-        } else {
-            "No memories found."
-        };
-        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
+        chat_widget
+            .commit_concurrent_system(history_cell::system::SystemCell::info("No memories found."));
         return;
     }
     let mut header = format!(
@@ -2480,12 +2471,6 @@ fn show_memory_browser(
     );
     if let Some(query) = query {
         header.push_str(&format!(" for: {query}"));
-    }
-    if hidden > 0 {
-        header.push_str(&format!(
-            " ({hidden} session entr{} hidden)",
-            if hidden == 1 { "y" } else { "ies" }
-        ));
     }
     chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
         "Opened memory browser",

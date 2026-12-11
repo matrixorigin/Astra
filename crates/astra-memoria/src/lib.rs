@@ -131,7 +131,7 @@ fn exact_scope_component(field: &str, value: String) -> Result<String, String> {
 
 /// Fail-closed validation for a strict session recall response.
 ///
-/// Memoria may return either a top-level array or `{ "memories": [...] }`.
+/// Memoria may return an array or an envelope with a single memory collection.
 /// Every item must echo both owner and session identity. A missing identity is
 /// treated as a boundary violation rather than as a legacy response: callers
 /// cannot safely surface content whose ownership was not proven.
@@ -242,26 +242,36 @@ pub fn merge_strict_recall_working_memory(
 }
 
 fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
-    payload
-        .as_array()
-        .or_else(|| payload.get("memories").and_then(Value::as_array))
-        .or_else(|| payload.get("items").and_then(Value::as_array))
-        .map(Vec::as_slice)
-        .ok_or_else(|| {
-            "memory_scope_violation: strict recall response has no supported memory collection"
-                .to_string()
-        })
+    let entries = match payload {
+        Value::Array(entries) => Some(entries),
+        Value::Object(object) => {
+            let mut collections = ["memories", "items", "results"]
+                .into_iter()
+                .filter_map(|key| object.get(key));
+            match (collections.next(), collections.next()) {
+                (Some(Value::Array(entries)), None) => Some(entries),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    entries.map(Vec::as_slice).ok_or_else(|| {
+        "memory_scope_violation: strict recall response has no single supported memory collection".to_string()
+    })
 }
 
 fn strict_recall_entries_mut(payload: &mut Value) -> Option<&mut Vec<Value>> {
     match payload {
         Value::Array(entries) => Some(entries),
         Value::Object(object) => {
-            if object.contains_key("memories") {
-                object.get_mut("memories").and_then(Value::as_array_mut)
-            } else {
-                object.get_mut("items").and_then(Value::as_array_mut)
+            let mut keys = ["memories", "items", "results"]
+                .into_iter()
+                .filter(|key| object.contains_key(*key));
+            let key = keys.next()?;
+            if keys.next().is_some() {
+                return None;
             }
+            object.get_mut(key).and_then(Value::as_array_mut)
         }
         _ => None,
     }
@@ -1149,6 +1159,16 @@ mod tests {
         validate_strict_recall_payload(&json!([]), &scope).unwrap();
         validate_strict_recall_payload(&json!({"memories": []}), &scope).unwrap();
         assert!(validate_strict_recall_payload(&json!({"items": []}), &scope).is_ok());
+        let mut explained = json!({"results":[{"memory_id":"m", "user_id":"user-1", "session_id":"session-1"}], "explain":{"reason":"ranked"}});
+        attest_strict_recall_payload(&mut explained, "user-1", &scope).unwrap();
+        assert_eq!(explained["explain"]["reason"], "ranked");
+        assert!(
+            validate_strict_recall_payload(
+                &json!({"items":[], "results":[{"user_id":"other"}]}),
+                &scope
+            )
+            .is_err()
+        );
     }
 
     #[test]

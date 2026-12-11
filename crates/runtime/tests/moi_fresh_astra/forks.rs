@@ -1993,6 +1993,16 @@ async fn provider_session_memory_preserves_owner_scope_and_grant() {
                 "metadata":{"original":"private stored contents"}
             }))).into_response()
         }).get(move |headers: HeaderMap, axum::extract::Query(query): axum::extract::Query<std::collections::BTreeMap<String, String>>| {
+            let memory_list_owner = memory_list_owner.clone();
+            async move {
+            if let Some(session) = query.get("session_id") {
+                assert_eq!(query.get("limit").map(String::as_str), Some("500"));
+                assert_eq!(query.get("memory_type").map(String::as_str), Some("working"));
+                assert_eq!(query.get("branch").map(String::as_str), Some("main"));
+                let owner = headers["x-user-id"].to_str().unwrap().to_owned();
+                memory_list_owner.send(owner.clone()).unwrap();
+                return Json(json!({"items":[{"memory_id":"scoped", "user_id":owner, "session_id":session, "memory_type":"working", "content":"historical"}],"next_cursor":null}));
+            }
             let oversized = query.get("memory_type").is_some_and(|value| value == "oversized");
             let mut expected = std::collections::BTreeMap::from([
                 ("limit".to_owned(), "3".to_owned()),
@@ -2006,7 +2016,6 @@ async fn provider_session_memory_preserves_owner_scope_and_grant() {
             };
             assert_eq!(query, expected);
             memory_list_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
-            async move {
                 if oversized {
                     Json(json!({"items":[{"memory_id":"large", "extra_metadata": "x".repeat(astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES)}],"next_cursor":null}))
                 } else {
@@ -2397,6 +2406,24 @@ async fn provider_session_memory_preserves_owner_scope_and_grant() {
         let (status, _) = response(&app, call(path, &memory_request, workspace)).await;
         assert_eq!(status, expected, "{path}");
     }
+    let scoped_list_path = format!(
+        "/memory/list?limit=500&memory_type=working&branch=main&session_id={edge_session_id}"
+    );
+    let (status, page) = response(
+        &app,
+        edge_request("GET", &scoped_list_path, "", "moi-contract-workspace"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["session_id"], edge_session_id);
+    assert_eq!(management_owners.try_recv().unwrap(), first_owner);
+    let (status, _) = response(
+        &app,
+        edge_request("GET", &scoped_list_path, "", "other-workspace"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(management_owners.try_recv().is_err());
     let first_page_path = "/memory/list?limit=3&memory_type=semantic&user_id=ignored";
     let (status, first_page) = response(
         &app,

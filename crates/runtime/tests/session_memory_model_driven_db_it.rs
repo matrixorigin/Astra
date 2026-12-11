@@ -79,6 +79,10 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
     let listed_rows = listed.clone();
     let list_calls = Arc::new(AtomicUsize::new(0));
     let observed_lists = list_calls.clone();
+    let list_queries = Arc::new(Mutex::new(Vec::new()));
+    let observed_queries = list_queries.clone();
+    let recall_queries = Arc::new(Mutex::new(Vec::new()));
+    let observed_recalls = recall_queries.clone();
     let backend = Router::new().route(
         "/v1/memories",
         post(move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -95,6 +99,7 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
                   Query(query): Query<std::collections::HashMap<String, String>>| {
                 let rows = listed_rows.clone();
                 let count = observed_lists.clone();
+                let queries = observed_queries.clone();
                 async move {
                     assert_eq!(headers["authorization"], "Memoria-Owner fixture-memory-key");
                     assert_eq!(
@@ -102,11 +107,28 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
                         Some("working")
                     );
                     count.fetch_add(1, Ordering::SeqCst);
-                    Json(json!({"items":rows.lock().unwrap().clone(), "next_cursor":null}))
+                    let subject = query.get("subject_id").cloned();
+                    queries.lock().unwrap().push(query);
+                    let rows = rows.lock().unwrap();
+                    let items = rows.iter().filter(|row| subject.as_ref().is_none_or(|subject|
+                        row.get("subject_id").and_then(Value::as_str) == Some(subject)
+                    )).cloned().collect::<Vec<_>>();
+                    Json(json!({"items":items, "next_cursor":null}))
                 }
             },
         ),
-    );
+    ).route("/v1/memories/retrieve", post(move |Json(body): Json<Value>| {
+        let recalls = observed_recalls.clone();
+        async move {
+            let explained = body["explain"] == "basic";
+            recalls.lock().unwrap().push(body);
+            Json(if explained {
+                json!({"results":[], "explain":{"reason":"ranked"}})
+            } else {
+                json!({"memories":[]})
+            })
+        }
+    }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_url = format!("http://{}", listener.local_addr().unwrap());
     let backend_task = tokio::spawn(async move { axum::serve(listener, backend).await.unwrap() });
@@ -236,8 +258,7 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
         assert_eq!(calls[0].0, user.user_id);
         assert_eq!(calls[0].1["session_id"], second);
     }
-    // The actual public Session view must see the current snapshot even when
-    // a full relevance-ranked page would have omitted it.
+    // The Session view uses the ordinary owner- and session-scoped list.
     let encode_snapshot = |turn, text: &str| {
         let snapshot = astra_runtime::session_memory::snapshot::SessionMemorySnapshot {
             schema_version: 2,
@@ -258,96 +279,116 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
         )
         .encode()
     };
-    let mut records = vec![json!({
-        "memory_id":"old-snapshot", "user_id":user.user_id, "session_id":second,
-        "memory_type":"working", "content":encode_snapshot(1, "Old state")
-    })];
-    records.extend((0..64).map(|index| {
-        json!({
-            "memory_id":format!("working-{index}"), "user_id":user.user_id, "session_id":second,
-            "memory_type":"working", "content":"other working memory"
-        })
-    }));
-    records.push(json!({
-        "memory_id":"new-snapshot", "user_id":user.user_id, "session_id":second,
-        "memory_type":"working", "content":encode_snapshot(9, "Current corrected state")
-    }));
-    *listed.lock().unwrap() = records;
-    let (status, snapshot) = request(
-        app.clone(),
-        &tokens.access_token,
-        "POST",
-        "/memory/retrieve",
-        json!({
-            "query":"[@session/active]", "top_k":64, "session_id":second,
-            "session_scope":"only", "memory_types":["working"]
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{snapshot}");
-    assert_eq!(snapshot["memories"][0]["memory_id"], "new-snapshot");
-    assert_eq!(snapshot["memory_scope"]["session_id"], second);
-    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
-
-    let ambiguous = json!({
-        "memory_id":"duplicate", "user_id":user.user_id, "session_id":second,
-        "memory_type":"working", "content":encode_snapshot(9, "Private state")
-    });
-    *listed.lock().unwrap() = vec![ambiguous.clone(), ambiguous];
-    let (status, error) = request(
-        app.clone(),
-        &tokens.access_token,
-        "POST",
-        "/memory/retrieve",
-        json!({
-            "query":"[@session/active]", "top_k":64, "session_id":second,
-            "session_scope":"only", "memory_types":["working"]
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{error}");
-    assert!(!error.to_string().contains("Private state"));
-    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
-
-    *listed.lock().unwrap() = vec![
-        json!({"memory_id":"z-older", "user_id":user.user_id, "session_id":second,
-            "memory_type":"working", "content":encode_snapshot(9, "Older private state")}),
-        json!({"memory_id":"a-newer", "user_id":user.user_id, "session_id":second,
-            "memory_type":"working", "content":encode_snapshot(9, "Corrected private state")}),
+    let rows = vec![
+        json!({"memory_id":"old-snapshot", "user_id":user.user_id, "session_id":second,
+            "memory_type":"working", "content":encode_snapshot(1, "Old state")}),
+        json!({"memory_id":"new-snapshot", "user_id":user.user_id, "session_id":second,
+            "memory_type":"working", "content":encode_snapshot(9, "Current corrected state")}),
     ];
-    let (status, error) = request(
+    *listed.lock().unwrap() = rows;
+    let list_path =
+        format!("/memory/list?limit=500&memory_type=working&session_id={second}&branch=main");
+    let (status, page) = request(
+        app.clone(),
+        &tokens.access_token,
+        "GET",
+        &list_path,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let memories = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .cloned()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<astra_memoria::MemoriaMemory>, _>>()
+        .unwrap();
+    let (memory, snapshot) =
+        astra_runtime::session_memory::snapshot::select_latest_session_memory_snapshot(
+            &memories, second,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(memory.memory_id, "new-snapshot");
+    assert_eq!(snapshot.updated_turn, 9);
+    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        list_queries.lock().unwrap()[0]
+            .get("branch")
+            .map(String::as_str),
+        Some("main")
+    );
+
+    // A generic recall whose query happens to be the old snapshot marker must
+    // reach semantic retrieval and keep subject/branch on reconciliation.
+    *listed.lock().unwrap() = vec![
+        json!({"memory_id":"subject-a", "user_id":user.user_id, "session_id":second,
+            "memory_type":"working", "subject_id":"a", "content":"selected"}),
+        json!({"memory_id":"subject-b", "user_id":user.user_id, "session_id":second,
+            "memory_type":"working", "subject_id":"b", "content":"other"}),
+    ];
+    let (status, result) = request(
         app.clone(),
         &tokens.access_token,
         "POST",
         "/memory/retrieve",
         json!({
-            "query":"[@session/active]", "top_k":64, "session_id":second,
-            "session_scope":"only", "memory_types":["working"]
+            "query":"[@session/active]", "top_k":5, "session_id":second,
+            "session_scope":"only", "memory_types":["working"], "subject_id":"a", "branch":"draft"
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{error}");
-    assert!(!error.to_string().contains("private state"));
-    assert_eq!(list_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["memories"][0]["memory_id"], "subject-a");
+    assert_eq!(result["memories"].as_array().unwrap().len(), 1);
+    assert_eq!(recall_queries.lock().unwrap()[0]["branch"], "draft");
+    {
+        let queries = list_queries.lock().unwrap();
+        assert_eq!(queries[1].get("subject_id").map(String::as_str), Some("a"));
+        assert_eq!(queries[1].get("branch").map(String::as_str), Some("draft"));
+    }
+
+    let before = list_calls.load(Ordering::SeqCst);
+    let (status, result) = request(app.clone(), &tokens.access_token, "POST", "/memory/retrieve", json!({
+        "query":"ordinary", "session_id":second, "session_scope":"only", "memory_types":["semantic"]
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(list_calls.load(Ordering::SeqCst), before);
+
+    let (status, explained) = request(app.clone(), &tokens.access_token, "POST", "/memory/retrieve", json!({
+        "query":"ordinary", "session_id":second, "session_scope":"only", "memory_types":["working"], "explain":"basic"
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{explained}");
+    assert_eq!(explained["explain"]["reason"], "ranked");
+    assert_eq!(list_calls.load(Ordering::SeqCst), before);
 
     *listed.lock().unwrap() = vec![json!({
         "memory_id":"foreign-secret-id", "user_id":"another-owner", "session_id":second,
         "memory_type":"working", "content":"foreign-private-state"
     })];
     let (status, error) = request(
-        app,
+        app.clone(),
         &tokens.access_token,
-        "POST",
-        "/memory/retrieve",
-        json!({
-            "query":"[@session/active]", "top_k":64, "session_id":second,
-            "session_scope":"only", "memory_types":["working"]
-        }),
+        "GET",
+        &list_path,
+        Value::Null,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{error}");
     assert!(!error.to_string().contains("foreign-"));
-    assert_eq!(list_calls.load(Ordering::SeqCst), 4);
+    let before = list_calls.load(Ordering::SeqCst);
+    let (status, _) = request(
+        app,
+        &tokens.access_token,
+        "GET",
+        "/memory/list?limit=5&session_id=missing",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(list_calls.load(Ordering::SeqCst), before);
     backend_task.abort();
     pool.close().await;
 }

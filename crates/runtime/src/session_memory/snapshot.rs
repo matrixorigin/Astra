@@ -5,7 +5,6 @@ use astra_prompts::memory_proto::{MemoryEntry, NS_SESSION, ST_ACTIVE};
 use astra_turn_types::session_facts::SessionFacts;
 use serde::{Deserialize, Serialize};
 
-pub const SESSION_MEMORY_PREFIX: &str = "[@session/active]";
 pub const SESSION_MEMORY_MEMORIA_TYPE: &str = "working";
 const SESSION_MEMORY_SCHEMA_VERSION: u16 = 2;
 

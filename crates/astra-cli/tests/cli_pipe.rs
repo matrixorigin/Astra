@@ -102,7 +102,7 @@ async fn memory_commands_report_full_details_and_search_failure_to_the_caller() 
 }
 
 #[tokio::test]
-async fn memory_list_can_continue_past_hidden_session_records() {
+async fn memory_list_shows_historical_records_and_can_continue() {
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -160,7 +160,9 @@ async fn memory_list_can_continue_past_hidden_session_records() {
         assert!(output.status.success());
         let text = String::from_utf8_lossy(&output.stderr);
         if cursor.is_none() {
-            assert!(text.contains("2 session entries hidden"), "{text}");
+            assert!(text.contains("[historical session]"), "{text}");
+            assert!(text.contains("session-1"), "{text}");
+            assert!(text.contains("session-2"), "{text}");
             assert!(text.contains(CURSOR), "{text}");
         } else {
             assert!(text.contains("older user memory"), "{text}");

@@ -1,6 +1,7 @@
 use crate::cli::{cli_config::cli_utils::map_thin_err, session::session_runtime};
 use astra_runtime::prompts;
 use crossterm::style::Stylize;
+use serde::Deserialize;
 
 const SECTION_DISPLAY_NAMES: &[(&str, &str)] = &[
     ("Active Goals", "🎯 Active Goals"),
@@ -173,6 +174,8 @@ pub(crate) async fn load_memory_list(
         args.limit,
         args.memory_type.as_deref(),
         args.cursor.as_deref(),
+        None,
+        None,
     )
     .await
     .map_err(|error| match error {
@@ -227,7 +230,8 @@ fn select_session_memory_record(
 ) -> Result<Option<SessionMemoryRecord>, String> {
     // The authenticated Server verifies the owner; Edge also checks that
     // every returned row belongs to the requested Session.
-    astra_memoria::validate_strict_recall_session_payload(payload, session_id)?;
+    astra_memoria::validate_strict_recall_session_payload(payload, session_id)
+        .map_err(|_| "Session memory response violated the requested session scope.")?;
     let memories = payload
         .get("memories")
         .and_then(serde_json::Value::as_array)
@@ -235,13 +239,17 @@ fn select_session_memory_record(
         .or_else(|| payload.as_array())
         .ok_or("Session memory response has no memory collection")?
         .iter()
-        .map(|entry| {
-            serde_json::from_value::<astra_runtime::turn::cloud::memoria_compact::MemoriaMemory>(
-                entry.clone(),
-            )
-        })
+        .map(astra_runtime::turn::cloud::memoria_compact::MemoriaMemory::deserialize)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Invalid session memory response: {error}"))?;
+    let mut ids = std::collections::HashSet::with_capacity(memories.len());
+    if memories.iter().any(|memory| {
+        memory.memory_type != astra_runtime::session_memory::snapshot::SESSION_MEMORY_MEMORIA_TYPE
+            || astra_memoria::validate_memory_id(&memory.memory_id).is_err()
+            || !ids.insert(&memory.memory_id)
+    }) {
+        return Err("Session memory inventory contains invalid or duplicate records.".into());
+    }
     let Some((memory, snapshot)) =
         astra_runtime::session_memory::snapshot::select_latest_session_memory_snapshot(
             &memories, session_id,
@@ -265,43 +273,27 @@ pub(crate) async fn load_remote_session_memory(
     token: &str,
     session_id: &str,
 ) -> Result<Option<SessionMemoryRecord>, String> {
-    const SESSION_MEMORY_TOP_K: usize = 64;
-    const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-    let typed_payload = serde_json::json!({
-        "query": astra_runtime::session_memory::snapshot::SESSION_MEMORY_PREFIX,
-        "top_k": SESSION_MEMORY_TOP_K,
-        "session_id": session_id,
-        "session_scope": "only",
-        "memory_types": [astra_runtime::session_memory::snapshot::SESSION_MEMORY_MEMORIA_TYPE],
-    });
+    const SESSION_MEMORY_LIMIT: u32 = 500;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let mut response = api
-            .post_memory_retrieve_json(token, &typed_payload)
+        let page = api
+            .get_memory_list(
+                token,
+                SESSION_MEMORY_LIMIT,
+                Some(astra_runtime::session_memory::snapshot::SESSION_MEMORY_MEMORIA_TYPE),
+                None,
+                Some(session_id),
+                Some("main"),
+            )
             .await
-            .map_err(|error| format!("memory retrieve failed: {}", map_thin_err(error)))?;
-        let status = response.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| format!("memory retrieve read failed: {error}"))?
-        {
-            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err("Session memory response exceeds 4 MiB.".into());
-            }
-            bytes.extend_from_slice(&chunk);
+            .map_err(|error| match error {
+                astra_thin_client::ThinClientError::ResponseTooLarge { .. } =>
+                    "Session memory inventory exceeds 4 MiB; the latest snapshot cannot be determined safely.".to_string(),
+                error => format!("Session memory retrieval failed: {}", map_thin_err(error)),
+            })?;
+        if page.next_cursor.is_some() || page.items.len() > SESSION_MEMORY_LIMIT as usize {
+            return Err("Session memory inventory is incomplete.".into());
         }
-        if !status.is_success() {
-            return Err(format!(
-                "memory retrieve failed: {}",
-                crate::cli::cli_config::cli_utils::read_api_error(
-                    status.as_u16(),
-                    &String::from_utf8_lossy(&bytes),
-                )
-            ));
-        }
-        let payload = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("memory retrieve parse failed: {error}"))?;
+        let payload = serde_json::Value::Array(page.items);
         select_session_memory_record(&payload, session_id)
     })
     .await
@@ -439,11 +431,6 @@ fn update_fenced_code_block_state(line: &str, active_fence: &mut Option<&'static
 // Memory display helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Session snapshots are transient working state, shown by `/memory session`.
-pub(crate) fn is_session_proto(content: &str) -> bool {
-    prompts::memory_proto::is_session_namespace_memory(content)
-}
-
 pub(crate) fn memory_result_id(m: &serde_json::Value) -> Option<&str> {
     m.get("id")
         .or_else(|| m.get("memory_id"))
@@ -455,7 +442,11 @@ pub(crate) fn memory_result_id(m: &serde_json::Value) -> Option<&str> {
 pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
     let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("?");
     if let Some(entry) = prompts::memory_proto::MemoryEntry::parse(content) {
-        entry.display_line()
+        if entry.ns == prompts::memory_proto::NS_SESSION {
+            format!("[historical session] {}", entry.compact_view())
+        } else {
+            entry.display_line()
+        }
     } else {
         let mtype = m.get("memory_type").and_then(|v| v.as_str()).unwrap_or("?");
         let preview: String = content
@@ -474,7 +465,7 @@ pub(crate) fn memory_display_content(content: &str) -> String {
         && entry.ns == prompts::memory_proto::NS_SESSION
     {
         return format!(
-            "Session snapshot (may be refreshed from its conversation)\n\n{}",
+            "Historical session snapshot (not automatically refreshed)\n\n{}",
             entry.overview_view()
         );
     }
@@ -514,9 +505,6 @@ fn format_visible_memories(
 ) -> Result<String, String> {
     let mut lines = Vec::new();
     for item in items {
-        if is_session_proto(item.get("content").and_then(|v| v.as_str()).unwrap_or("")) {
-            continue;
-        }
         let id = memory_result_id(item).ok_or("Memory service returned a record without an ID")?;
         lines.push(format!(
             "  {}. {}  {id}",
@@ -524,12 +512,8 @@ fn format_visible_memories(
             format_memory_entry_line(item)
         ));
     }
-    let hidden = items.len() - lines.len();
     if items.is_empty() {
         lines.push(format!("  {empty_message}"));
-    }
-    if hidden > 0 {
-        lines.push(format!("  ({hidden} session entries hidden)"));
     }
     Ok(lines.join("\n"))
 }
@@ -667,18 +651,19 @@ mod tests {
 
     #[tokio::test]
     async fn remote_session_memory_does_not_retry_empty_or_failed_typed_queries() {
-        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         for status in [200, 503] {
             let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .and(path("/memory/retrieve"))
-                .and(body_partial_json(serde_json::json!({
-                    "session_id": "session-1", "session_scope": "only", "memory_types": ["working"]
-                })))
+            Mock::given(method("GET"))
+                .and(path("/memory/list"))
+                .and(query_param("session_id", "session-1"))
+                .and(query_param("memory_type", "working"))
+                .and(query_param("branch", "main"))
                 .respond_with(if status == 200 {
-                    ResponseTemplate::new(status).set_body_json(serde_json::json!({"memories": []}))
+                    ResponseTemplate::new(status)
+                        .set_body_json(serde_json::json!({"items": [], "next_cursor":null}))
                 } else {
                     ResponseTemplate::new(status)
                         .set_body_json(serde_json::json!({"detail": "unavailable"}))
@@ -699,7 +684,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_session_display_uses_the_authoritative_snapshot_response() {
-        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
@@ -707,14 +692,13 @@ mod tests {
             "session-1",
             "## Current State\n- Current corrected state\n",
         );
-        Mock::given(method("POST"))
-            .and(path("/memory/retrieve"))
-            .and(body_partial_json(serde_json::json!({
-                "query":astra_runtime::session_memory::snapshot::SESSION_MEMORY_PREFIX,
-                "session_id":"session-1", "memory_types":["working"]
-            })))
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("session_id", "session-1"))
+            .and(query_param("memory_type", "working"))
+            .and(query_param("branch", "main"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "memories":[{"memory_id":"current", "session_id":"session-1", "memory_type":"working", "content":content}]
+                "items":[{"memory_id":"current", "session_id":"session-1", "memory_type":"working", "content":content}], "next_cursor":null
             })))
             .expect(1)
             .mount(&server).await;
@@ -742,8 +726,8 @@ mod tests {
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/memory/retrieve"))
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_bytes(vec![b'x'; 4 * 1024 * 1024 + 1]),
             )
@@ -757,21 +741,60 @@ mod tests {
         assert!(error.contains("exceeds 4 MiB"));
     }
 
+    #[tokio::test]
+    async fn remote_session_memory_rejects_incomplete_or_invalid_inventories() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let item = serde_json::json!({
+            "memory_id":"entry", "memory_type":"working", "session_id":"session-1", "content":"work"
+        });
+        for payload in [
+            serde_json::json!({"items":[], "next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+            serde_json::json!({"items":[]}),
+            serde_json::json!({"items":[item.clone(), item.clone()], "next_cursor":null}),
+            serde_json::json!({"items":[{"memory_id":"entry", "memory_type":"semantic", "session_id":"session-1", "content":"work"}], "next_cursor":null}),
+            serde_json::json!({"items":[{"memory_id":"foreign", "memory_type":"working", "session_id":"another-session", "content":"private"}], "next_cursor":null}),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/memory/list"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(payload))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+            let error = super::load_remote_session_memory(&api, "token", "session-1")
+                .await
+                .expect_err("an incomplete or invalid inventory is not evidence of absence");
+            assert!(!error.contains("private"), "{error}");
+        }
+    }
+
     #[test]
-    fn visible_memory_output_hides_session_records_and_preserves_full_ids() {
+    fn memory_output_includes_historical_records_with_full_ids() {
         use serde_json::json;
         let items = [
             json!({"memory_id":"s1","content":"[@session/memory] previous work"}),
             json!({"memory_id":"s2","content":"[@session/active] active work"}),
             json!({"memory_id":"0123456789abcdef","memory_type":"semantic","content":"visible"}),
         ];
-        assert_eq!(
-            super::format_visible_memories(&items, "Empty").unwrap(),
-            "  1. [semantic] visible  0123456789abcdef\n  (2 session entries hidden)"
+        let output = super::format_visible_memories(&items, "Empty").unwrap();
+        assert!(
+            output.contains("[historical session] previous work  s1"),
+            "{output}"
+        );
+        assert!(
+            output.contains("[historical session] active work  s2"),
+            "{output}"
+        );
+        assert!(
+            output.contains("[semantic] visible  0123456789abcdef"),
+            "{output}"
         );
         assert_eq!(
-            super::format_visible_memories(&items[..2], "Empty").unwrap(),
-            "  (2 session entries hidden)"
+            super::format_visible_memories(&[], "Empty").unwrap(),
+            "  Empty"
         );
         assert!(super::format_visible_memories(&[json!({"content":"no id"})], "Empty").is_err());
     }
@@ -996,18 +1019,18 @@ mod tests {
         .expect("write session memory");
 
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/memory/retrieve"))
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
             .and(header("authorization", "Bearer selected-token"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "memories": [{
+                "items": [{
                     "memory_id": "remote-current",
                     "memory_type": "working",
                     "session_id": session_id,
                     "content": crate::test_utils::fixture_session_memory_entry(
                         &session_id, "## Current State\n- Current remote state\n"
                     )
-                }]
+                }], "next_cursor":null
             })))
             .expect(1)
             .mount(&server)
@@ -1030,7 +1053,7 @@ mod tests {
         let content = "[@session/active] A review\n\nLearnings: use concise answers\n<!--layer:detail-->\n{\"internal\":true}";
         let shown = super::memory_display_content(content);
         assert!(shown.contains("use concise answers"));
-        assert!(shown.contains("may be refreshed"));
+        assert!(shown.contains("not automatically refreshed"));
         assert!(!shown.contains("internal"));
     }
 
