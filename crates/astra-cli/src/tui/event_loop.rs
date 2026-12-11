@@ -13313,6 +13313,7 @@ pub(crate) async fn run_tui_session(
                                                         !matches!(
                                                             &ae,
                                                             TuiAppEvent::ExplainAnalyze(_)
+                                                                | TuiAppEvent::ExplainAnalyzeRecovery { .. }
                                                                 | TuiAppEvent::ExplainAnalyzeSnapshot { .. }
                                                                 | TuiAppEvent::ExplainAnalyzeGap
                                                         )
@@ -15695,6 +15696,7 @@ fn handle_app_event(
         | TuiAppEvent::RunModelOutcome { .. }
         | TuiAppEvent::Compaction(_)
         | TuiAppEvent::ExplainAnalyze(_)
+        | TuiAppEvent::ExplainAnalyzeRecovery { .. }
         | TuiAppEvent::ExplainAnalyzeSnapshot { .. }
         | TuiAppEvent::ExplainAnalyzeGap
         | TuiAppEvent::VerdictReport(_)

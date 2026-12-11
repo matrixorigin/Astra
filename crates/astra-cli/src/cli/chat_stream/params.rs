@@ -311,6 +311,11 @@ pub enum StreamEvent {
     /// a slow renderer cannot stall the SSE reader. This bounded snapshot is
     /// the repair boundary: consumers replace their live projection with the
     /// complete accumulator before treating the turn as settled.
+    ExplainAnalyzeRecovery {
+        run_id: String,
+        events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
+        complete: bool,
+    },
     ExplainAnalyzeSnapshot {
         events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
         delivery_degraded: bool,

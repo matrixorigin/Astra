@@ -97,6 +97,90 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
 }
 
 #[tokio::test]
+async fn reattach_detects_child_wait_absent_from_root_replay() {
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(format!("data: {binding}\n\n"), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/sessions/session/runs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "schema_version": 5, "session_id": "session",
+            "snapshot_revision": "fixture", "observed_at": "2026-12-11T00:00:00Z",
+            "node_limit": 200, "truncated": false,
+            "runs": [{
+                "run_id": "child", "root_run_id": "root", "parent_run_id": "root",
+                "depth": 1, "status": "waiting", "waiting_for": "user_input",
+                "run_event_high_watermark": 1, "total_tool_calls": 0,
+                "available_actions": [], "created_at": "", "updated_at": ""
+            }],
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let result = observe(&api, "session", "root", &AdmittedAuth::new("test", None)).await;
+    assert!(
+        matches!(result, Err(reason) if reason.contains("A child task is waiting for your answer")
+        && reason.contains("session cancel session") && reason.contains("--resume session"))
+    );
+}
+
+#[tokio::test]
+async fn reattach_reconciles_observed_tool_requests_without_running_them() {
+    for settled in [false, true] {
+        let server = MockServer::start().await;
+        let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+        let request = json!({"type":"tool_request","run_id":"root","index":0,
+            "request_id":"read","tool":"read_file"});
+        let result = json!({"type":"tool_call_end","index":1,"call_id":"read"});
+        let terminal = json!({"type":"run_finished","run_id":"root","index":2,
+            "status":"completed","owner_generation":1});
+        let tail = if settled {
+            format!("data: {result}\n\ndata: {terminal}\n\n")
+        } else {
+            String::new()
+        };
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/root/stream"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("data: {binding}\n\ndata: {request}\n\n{tail}data: [DONE]\n\n"),
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let outcome = observe(&api, "session", "root", &AdmittedAuth::new("test", None)).await;
+        if settled {
+            assert!(
+                matches!(outcome, Ok(recovered) if recovered.terminal.status == DurableRunTerminalStatus::Completed)
+            );
+        } else {
+            assert!(
+                matches!(outcome, Err(reason) if reason.contains("A local tool result could not be confirmed")
+                && reason.contains("session cancel session") && reason.contains("--resume session"))
+            );
+        }
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method.as_str() == "GET")
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_live_child_approval_uses_the_root_session_stop_action() {
     let server = MockServer::start().await;
     let binding = json!({"type":"session_info","session_id":"parent-session","run_id":"parent"});
@@ -225,7 +309,7 @@ async fn readonly_events_and_explain_publication_survive_root_settlement() {
         matches!(rx.try_recv(), Ok(StreamEvent::UserIntentReturned { intent_id, .. }) if intent_id == "second")
     );
     assert!(
-        matches!(rx.try_recv(), Ok(StreamEvent::ExplainAnalyzeSnapshot { events, delivery_degraded: false }) if events.iter().map(|fact| fact.event_id.as_str()).eq(["clock-1:1"]))
+        matches!(rx.try_recv(), Ok(StreamEvent::ExplainAnalyzeRecovery { events, complete: true, .. }) if events.iter().map(|fact| fact.event_id.as_str()).eq(["clock-1:1"]))
     );
     assert!(
         matches!(rx.try_recv(), Ok(StreamEvent::ArtifactPublication(fact)) if fact == published)
@@ -713,6 +797,8 @@ async fn check_recovered_turn(
             .unwrap()
             .iter()
             .all(|r| r.url.path() == "/chat/runs/admitted-run/stream"
+                || (r.method.as_str() == "GET"
+                    && r.url.path() == "/sessions/sleep-reconnect/runs")
                 || r.url.path() == "/sessions/sleep-reconnect/resume"
                 || ((r.method.as_str() == "GET"
                     || (stop_after_completion && r.method.as_str() == "DELETE"))

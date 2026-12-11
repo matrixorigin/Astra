@@ -548,6 +548,15 @@ pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
             TuiAppEvent::PermissionAutoApproved { tool, reason }
         }
         StreamEvent::ExplainAnalyze(event) => TuiAppEvent::ExplainAnalyze(event),
+        StreamEvent::ExplainAnalyzeRecovery {
+            run_id,
+            events,
+            complete,
+        } => TuiAppEvent::ExplainAnalyzeRecovery {
+            run_id,
+            events,
+            complete,
+        },
         StreamEvent::ExplainAnalyzeSnapshot {
             events,
             delivery_degraded,

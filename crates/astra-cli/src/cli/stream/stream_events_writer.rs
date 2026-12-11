@@ -422,6 +422,13 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
             }
             value
         }
+        StreamEvent::ExplainAnalyzeRecovery {
+            events, complete, ..
+        } => serde_json::json!({
+            "type": "explain_analyze_snapshot",
+            "events": events,
+            "delivery_degraded": !complete,
+        }),
         StreamEvent::ExplainAnalyzeSnapshot {
             events,
             delivery_degraded,

@@ -1,6 +1,10 @@
 //! Observe an already admitted interactive Run. This lane has no tool executor.
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
+use astra_server_types::{SessionRunLifecycleStatus, SessionRunTreeSnapshot};
 use astra_thin_client::{ThinClient, ThinClientError, sse::RunStreamFrame};
 use astra_turn_core::chat_turn_sse_dispatch::{
     ChatTurnSseAccum, DurableRunTerminal, DurableRunTerminalStatus, SseRenderEffect,
@@ -116,13 +120,22 @@ impl ReconnectProjection<'_> {
             fact.recorded && matches!(fact.result, ArtifactPublicationResult::Published { .. })
         });
         let events = std::mem::take(&mut self.accum.explain_analyze_events);
-        self.send(StreamEvent::ExplainAnalyzeSnapshot {
-            delivery_degraded: self.accum.explain_analyze_degraded
-                || !published
-                || events.is_empty(),
-            events,
-        })
-        .await?;
+        let snapshot = match terminal {
+            Some(terminal)
+                if published && !self.accum.explain_analyze_degraded && !events.is_empty() =>
+            {
+                StreamEvent::ExplainAnalyzeRecovery {
+                    run_id: terminal.run_id.clone(),
+                    events,
+                    complete: true,
+                }
+            }
+            _ => StreamEvent::ExplainAnalyzeSnapshot {
+                events,
+                delivery_degraded: true,
+            },
+        };
+        self.send(snapshot).await?;
         if let Some(publication) = publication {
             self.send(StreamEvent::ArtifactPublication(publication))
                 .await?;
@@ -152,6 +165,7 @@ fn check_http_status(
     }
 }
 
+const RECONNECT_STATE_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_OBSERVATION_TIME: Duration = Duration::from_secs(10 * 60);
 // The Server's live attachment waits up to five seconds for publication.
 const EXPLAIN_RECONNECT_GRACE: Duration = Duration::from_secs(10);
@@ -172,8 +186,8 @@ pub(super) fn reconnectable(failure: &crate::TurnFailure, session: &str) -> bool
         })
 }
 
-fn waiting_action(event: &serde_json::Value) -> Option<&'static str> {
-    match event["waiting_for"].as_str()? {
+fn waiting_action(waiting_for: Option<&str>) -> Option<&'static str> {
+    match waiting_for? {
         "tool_approval" => Some("your approval"),
         "user_input" => Some("your answer"),
         "provider_interaction" => Some("your response to a provider request"),
@@ -186,9 +200,60 @@ fn interaction_wait_kind(event: &serde_json::Value) -> Option<&str> {
         "approval_required" | "approval_batch_required" => Some("tool_approval"),
         "user_prompt_required" => Some("user_input"),
         "provider_interaction_required" => Some("provider_interaction"),
-        "run_waiting" if waiting_action(event).is_some() => event["waiting_for"].as_str(),
+        "run_waiting" if waiting_action(event["waiting_for"].as_str()).is_some() => {
+            event["waiting_for"].as_str()
+        }
         _ => None,
     }
+}
+
+fn waiting_descendant(tree: &SessionRunTreeSnapshot, root_id: &str) -> Option<&'static str> {
+    if tree
+        .runs
+        .iter()
+        .any(|node| node.run_id == root_id && node.status.is_terminal())
+    {
+        return None;
+    }
+    tree.runs
+        .iter()
+        .filter(|node| {
+            node.run_id != root_id
+                && node.root_run_id.as_deref() == Some(root_id)
+                && node.status == SessionRunLifecycleStatus::Waiting
+        })
+        .find_map(|node| waiting_action(node.waiting_for.as_deref()))
+}
+
+async fn reconcile_descendant_waits(
+    api: &ThinClient,
+    token: &str,
+    session_id: &str,
+    run_id: &str,
+    stop_hint: &str,
+) -> Result<bool, String> {
+    let Ok(Ok(tree)) = tokio::time::timeout(
+        RECONNECT_STATE_INTERVAL,
+        api.get_session_run_tree(Some(token), session_id, 200),
+    )
+    .await
+    else {
+        return Ok(false);
+    };
+    if tree.session_id != session_id {
+        return Err("The Server returned a different session while checking child tasks.".into());
+    }
+    if let Some(action) = waiting_descendant(&tree, run_id) {
+        return Err(format!("A child task is waiting for {action}. {stop_hint}"));
+    }
+    Ok(!tree.truncated)
+}
+
+fn unconfirmed_tool_hint(projection: &ReconnectProjection<'_>) -> String {
+    format!(
+        "A local tool result could not be confirmed after reconnecting. The session may still be waiting for it. {}",
+        projection.stop_hint,
+    )
 }
 
 async fn retry_after_disconnect(delay: &mut Duration) {
@@ -213,6 +278,9 @@ async fn observe(
     let mut paused = false;
     let mut usage = None;
     let mut checked_interactions_through = 0;
+    let mut next_state_check = tokio::time::Instant::now();
+    let mut unchecked_tree = false;
+    let mut pending_tools = HashMap::<String, HashSet<String>>::new();
     loop {
         let token = match tokio::time::timeout(
             Duration::from_secs(30),
@@ -235,6 +303,7 @@ async fn observe(
         let starting_cursor = cursor;
         let mut stream = Box::pin(api.observe_run(run_id, cursor, &token));
         let mut connected = false;
+        let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         loop {
             let wait = projection
                 .pending_explain
@@ -245,9 +314,48 @@ async fn observe(
             if wait.is_zero() {
                 break;
             }
-            let Ok(Some(frame)) = tokio::time::timeout(wait, stream.next()).await else {
+            let frame = if connected && projection.pending_explain.is_none() {
+                match tokio::time::timeout_at(next_state_check.min(idle_deadline), stream.next())
+                    .await
+                {
+                    Ok(frame) => frame,
+                    Err(_) if tokio::time::Instant::now() >= idle_deadline => break,
+                    Err(_) => {
+                        if pending_tools.values().any(|requests| !requests.is_empty()) {
+                            return Err(unconfirmed_tool_hint(projection));
+                        }
+                        let verified = reconcile_descendant_waits(
+                            &api,
+                            &token,
+                            session_id,
+                            run_id,
+                            &projection.stop_hint,
+                        )
+                        .await?;
+                        if unchecked_tree && !verified {
+                            return Err(format!(
+                                "Astra could not verify whether a child task needs your input. {}",
+                                projection.stop_hint,
+                            ));
+                        }
+                        unchecked_tree = !verified;
+                        next_state_check = tokio::time::Instant::now() + RECONNECT_STATE_INTERVAL;
+                        continue;
+                    }
+                }
+            } else {
+                tokio::time::timeout(wait, stream.next())
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            let Some(frame) = frame else {
+                if connected && pending_tools.values().any(|requests| !requests.is_empty()) {
+                    return Err(unconfirmed_tool_hint(projection));
+                }
                 break;
             };
+            idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             let event = match frame {
                 Ok(RunStreamFrame::Event(event)) => event,
                 Ok(RunStreamFrame::End {
@@ -261,6 +369,11 @@ async fn observe(
                         "The original task is waiting. Open /session status for its next action."
                             .into(),
                     );
+                }
+                Ok(RunStreamFrame::End { .. })
+                    if pending_tools.values().any(|requests| !requests.is_empty()) =>
+                {
+                    return Err(unconfirmed_tool_hint(projection));
                 }
                 Ok(RunStreamFrame::End { .. }) | Err(ThinClientError::Http(_)) => break,
                 Err(_) if projection.pending_explain.is_some() => break,
@@ -278,6 +391,17 @@ async fn observe(
                     return Err("The Server returned a different task while reconnecting.".into());
                 }
                 connected = true;
+                if tokio::time::Instant::now() >= next_state_check {
+                    unchecked_tree = !reconcile_descendant_waits(
+                        &api,
+                        &token,
+                        session_id,
+                        run_id,
+                        &projection.stop_hint,
+                    )
+                    .await?;
+                    next_state_check = tokio::time::Instant::now() + RECONNECT_STATE_INTERVAL;
+                }
                 continue;
             }
             let event_run = event["run_id"].as_str();
@@ -388,7 +512,7 @@ async fn observe(
                 rejected = None;
                 if status["status"] == "waiting"
                     && status["waiting_for"] == expected_wait
-                    && let Some(action) = waiting_action(&status)
+                    && let Some(action) = waiting_action(status["waiting_for"].as_str())
                 {
                     let task = if child_event {
                         "A child task"
@@ -406,6 +530,34 @@ async fn observe(
                         .and_then(|n| u32::try_from(n).ok())
                         .unwrap_or(0);
                 }
+            }
+            match kind {
+                Some("tool_request") if projection.pending_explain.is_none() => {
+                    if let (Some(owner), Some(request_id)) =
+                        (event_run, event["request_id"].as_str())
+                        && !request_id.is_empty()
+                    {
+                        pending_tools
+                            .entry(owner.to_owned())
+                            .or_default()
+                            .insert(request_id.to_owned());
+                    }
+                }
+                Some("tool_call_end") => {
+                    // A root replay can omit run_id on the result envelope.
+                    // Live descendant events carry an explicit owner.
+                    if let Some(requests) = pending_tools.get_mut(event_run.unwrap_or(run_id))
+                        && let Some(call_id) = event["call_id"].as_str()
+                    {
+                        requests.remove(call_id);
+                    }
+                }
+                Some("run_finished" | "run_resumed") => {
+                    if let Some(owner) = event_run {
+                        pending_tools.remove(owner);
+                    }
+                }
+                _ => {}
             }
             if child_event {
                 continue;

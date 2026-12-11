@@ -2639,7 +2639,8 @@ impl CliSseObserver<'_> {
             return;
         }
         let slot = match &event {
-            chat_stream::StreamEvent::ExplainAnalyzeSnapshot { .. } => {
+            chat_stream::StreamEvent::ExplainAnalyzeSnapshot { .. }
+            | chat_stream::StreamEvent::ExplainAnalyzeRecovery { .. } => {
                 &mut self.pending_explain_analyze_snapshot
             }
             _ => &mut self.pending_reliable_stream_event,
@@ -9202,13 +9203,27 @@ pub(crate) async fn consume_turn_sse(
             // Explain Analyze coverage. Mark that fact explicitly and emit a
             // terminal snapshot even when the accumulator is empty, so a
             // TUI that saw only a live prefix never freezes it as complete.
-            result.accum.explain_analyze_degraded = true;
-            host.observer
-                .emit_reliable_stream_event(chat_stream::StreamEvent::ExplainAnalyzeSnapshot {
-                    events: result.accum.explain_analyze_events.clone(),
+            let events = result.accum.explain_analyze_events.clone();
+            let snapshot = match (abort, result.accum.run_id.as_ref()) {
+                (
+                    Some(
+                        astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle,
+                    ),
+                    Some(run_id),
+                ) if !result.accum.explain_analyze_degraded => {
+                    chat_stream::StreamEvent::ExplainAnalyzeRecovery {
+                        run_id: run_id.clone(),
+                        events,
+                        complete: false,
+                    }
+                }
+                _ => chat_stream::StreamEvent::ExplainAnalyzeSnapshot {
+                    events,
                     delivery_degraded: true,
-                })
-                .await;
+                },
+            };
+            result.accum.explain_analyze_degraded = true;
+            host.observer.emit_reliable_stream_event(snapshot).await;
         }
         // The consumer owns every local result together with its producer
         // scope. Child observations and the foreground turn borrow from that

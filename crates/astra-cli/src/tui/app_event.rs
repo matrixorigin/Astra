@@ -170,6 +170,11 @@ pub(crate) enum TuiAppEvent {
     ExplainAnalyze(astra_turn_types::ExplainAnalyzeEventV1),
     /// Terminal canonical Explain Analyze snapshot used to repair any lossy
     /// live projection before the turn is considered settled.
+    ExplainAnalyzeRecovery {
+        run_id: String,
+        events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
+        complete: bool,
+    },
     ExplainAnalyzeSnapshot {
         events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
         delivery_degraded: bool,

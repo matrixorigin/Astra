@@ -182,6 +182,11 @@ pub(crate) enum WireEvent {
     /// System-level informational message. Rendered as `SystemCell::info` in scrollback.
     SystemInfo(String),
     ExplainAnalyze(astra_turn_types::ExplainAnalyzeEventV1),
+    ExplainAnalyzeRecovery {
+        run_id: String,
+        events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
+        complete: bool,
+    },
     ExplainAnalyzeSnapshot {
         events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
         delivery_degraded: bool,
@@ -1868,6 +1873,8 @@ pub(crate) struct ChatWidget {
     explain_analyze_events: Option<Vec<astra_turn_types::ExplainAnalyzeEventV1>>,
     /// Integrity failures reported by any confirmed snapshot of this turn.
     explain_analyze_delivery_degraded: bool,
+    /// Physical streams that disconnected and need an exact-run replay.
+    explain_analyze_detaches: std::collections::HashSet<String>,
     /// A streamed fact or gap has not been covered by a terminal snapshot.
     explain_analyze_snapshot_pending: bool,
     /// Whether Explain Analyze detail rows are expanded for the current UI
@@ -1956,6 +1963,7 @@ impl ChatWidget {
             late_reasoning: None,
             explain_analyze_events: None,
             explain_analyze_delivery_degraded: false,
+            explain_analyze_detaches: Default::default(),
             explain_analyze_snapshot_pending: false,
             explain_analyze_verbose: false,
             explain_analyze_report_format:
@@ -2871,8 +2879,9 @@ impl ChatWidget {
 
     fn commit_explain_analyze_projection(&mut self) {
         let pending = std::mem::take(&mut self.explain_analyze_snapshot_pending);
+        let detached = !std::mem::take(&mut self.explain_analyze_detaches).is_empty();
         let delivery_degraded =
-            std::mem::take(&mut self.explain_analyze_delivery_degraded) || pending;
+            std::mem::take(&mut self.explain_analyze_delivery_degraded) || pending || detached;
         let events = self.explain_analyze_events.take();
         if events.is_none() && !delivery_degraded {
             return;
@@ -3291,6 +3300,30 @@ impl ChatWidget {
             WireEvent::SystemWarning(msg) => self.on_system_warning(msg),
             WireEvent::SystemInfo(msg) => self.on_system_info(msg),
             WireEvent::ExplainAnalyze(fact) => self.on_explain_analyze(fact),
+            WireEvent::ExplainAnalyzeRecovery {
+                run_id,
+                events,
+                complete,
+            } => {
+                if complete {
+                    let by_id: std::collections::HashMap<_, _> = events
+                        .iter()
+                        .map(|fact| (fact.event_id.as_str(), fact))
+                        .collect();
+                    let recovered = self.explain_analyze_events.as_ref().is_none_or(|existing| {
+                        existing
+                            .iter()
+                            .filter(|fact| fact.run_id == run_id)
+                            .all(|fact| by_id.get(fact.event_id.as_str()).copied() == Some(fact))
+                    });
+                    if recovered {
+                        self.explain_analyze_detaches.remove(&run_id);
+                    }
+                } else {
+                    self.explain_analyze_detaches.insert(run_id);
+                }
+                self.on_explain_analyze_snapshot(events, false);
+            }
             WireEvent::ExplainAnalyzeSnapshot {
                 events,
                 delivery_degraded,
@@ -5367,6 +5400,43 @@ mod tests {
             !frozen.contains("stream gap"),
             "stale live gap leaked: {frozen}"
         );
+    }
+
+    #[test]
+    fn recovered_explain_snapshot_repairs_only_the_matching_detach() {
+        for detach_run in ["run-1", "different-run"] {
+            let mut widget = fresh();
+            let started = explain_turn_start();
+            let finished = explain_turn_finish();
+
+            widget.handle_event(AppEvent::wire(WireEvent::ExplainAnalyze(started.clone())));
+            widget.handle_event(AppEvent::wire(WireEvent::ExplainAnalyzeRecovery {
+                run_id: detach_run.into(),
+                events: vec![started.clone()],
+                complete: false,
+            }));
+            widget.handle_event(AppEvent::wire(WireEvent::ExplainAnalyzeRecovery {
+                run_id: "run-1".into(),
+                events: vec![started, finished],
+                complete: true,
+            }));
+            widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+            let explain = widget
+                .history
+                .iter()
+                .find_map(|cell| cell.as_any_ref().downcast_ref::<ExplainAnalyzeCell>())
+                .expect("recovered facts are committed to the transcript");
+            let frozen = history_cell_text(explain, 100);
+            assert!(
+                frozen.contains("End recorded") || frozen.contains("15ms"),
+                "{frozen}"
+            );
+            assert_eq!(
+                frozen.contains("incomplete"),
+                detach_run != "run-1",
+                "{frozen}"
+            );
+        }
     }
 
     #[test]
