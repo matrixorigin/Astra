@@ -4,8 +4,6 @@ use super::*;
 use crate::auth::uc::UcNativeProvider;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-const GENESIS_CATALOG_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
-
 fn catalog_timeout() -> (StatusCode, Json<ErrorResponse>) {
     error_response_coded(
         StatusCode::GATEWAY_TIMEOUT,
@@ -148,15 +146,17 @@ impl DatabaseModelService {
         &self,
         subject: &str,
     ) -> Result<GenesisCatalog, (StatusCode, Json<ErrorResponse>)> {
-        // One budget covers PAT, product policy and all catalog pages. Do not
-        // multiply the allowed wait by the number of pages or retry stale grants.
-        tokio::time::timeout(GENESIS_CATALOG_BUDGET, self.genesis_catalog_inner(subject))
+        let provider = self.uc_provider.as_ref().ok_or_else(unavailable)?;
+        let budget = provider.settings.genesis_catalog_timeouts.total;
+        // One budget covers credential acquisition, policy and all catalog pages.
+        tokio::time::timeout(budget, Self::genesis_catalog_inner(provider, subject))
             .await
             .map_err(|_| {
                 tracing::warn!(
                     component = "genesis",
                     operation = "model_catalog",
                     code = "genesis_timeout",
+                    timeout_secs = budget.as_secs(),
                     "model catalog lookup exceeded its deadline"
                 );
                 catalog_timeout()
@@ -164,10 +164,10 @@ impl DatabaseModelService {
     }
 
     async fn genesis_catalog_inner(
-        &self,
+        provider: &UcNativeProvider,
         subject: &str,
     ) -> Result<GenesisCatalog, (StatusCode, Json<ErrorResponse>)> {
-        let provider = self.uc_provider.as_ref().ok_or_else(unavailable)?;
+        let timeouts = provider.settings.genesis_catalog_timeouts;
         let mut url = crate::auth::uc::validate_uc_url(&provider.settings.adapter_url)
             .map_err(|_| unavailable())?;
         url.path_segments_mut().map_err(|_| unavailable())?.extend([
@@ -187,6 +187,7 @@ impl DatabaseModelService {
             .client
             .get(url)
             .bearer_auth(provider.service_bearer().await?)
+            .timeout(timeouts.preparation_request)
             .send()
             .await
             .map_err(|error| transport_failure("runtime_pat", error))?;
@@ -211,6 +212,7 @@ impl DatabaseModelService {
                 provider.settings.moi_api_url
             ))
             .header("X-API-Key", &pat.api_key)
+            .timeout(timeouts.preparation_request)
             .send()
             .await
             .map_err(|error| transport_failure("product_policy", error))?;
@@ -240,10 +242,9 @@ impl DatabaseModelService {
                     provider.settings.genesis_url
                 ))
                 .bearer_auth(&pat.api_key)
-                // Override the UC client's 10s default. The outer deadline is
-                // authoritative, including preparation and all prior pages;
-                // this does NOT reserve another 20s for each page.
-                .timeout(GENESIS_CATALOG_BUDGET)
+                // Override the general UC timeout. The shared deadline
+                // already accounts for preparation and all preceding pages.
+                .timeout(timeouts.total)
                 .query(&[
                     ("type", "chat"),
                     ("status", "enabled"),
@@ -388,7 +389,7 @@ impl DatabaseModelService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::config::UcNativeSettings;
+    use astra_core::config::{GenesisCatalogTimeouts, UcNativeSettings};
     use axum::{
         Router,
         extract::{Path, Query, State},
@@ -399,6 +400,8 @@ mod tests {
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+    use std::time::Duration;
+    use tokio::sync::Notify;
 
     #[derive(Clone, Default)]
     struct Fixture {
@@ -409,6 +412,30 @@ mod tests {
         delay: Arc<Mutex<std::time::Duration>>,
         preparation_delay: Arc<Mutex<std::time::Duration>>,
         catalog_status: Arc<Mutex<StatusCode>>,
+        pat_gate: Option<Arc<DependencyGate>>,
+        policy_gate: Option<Arc<DependencyGate>>,
+    }
+
+    #[derive(Default)]
+    struct DependencyGate {
+        arrived: Notify,
+        release: Notify,
+    }
+
+    impl DependencyGate {
+        async fn block_response(&self) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
+
+        async fn elapse(&self, seconds: u64) {
+            tokio::time::timeout(Duration::from_secs(5), self.arrived.notified())
+                .await
+                .expect("fixture did not receive its request");
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::time::resume();
+        }
     }
 
     struct Server(tokio::task::JoinHandle<()>);
@@ -419,11 +446,21 @@ mod tests {
     }
 
     async fn fixture() -> (DatabaseModelService, Fixture, Server) {
+        fixture_with_timeouts(GenesisCatalogTimeouts::default(), None, None).await
+    }
+
+    async fn fixture_with_timeouts(
+        timeouts: GenesisCatalogTimeouts,
+        pat_gate: Option<Arc<DependencyGate>>,
+        policy_gate: Option<Arc<DependencyGate>>,
+    ) -> (DatabaseModelService, Fixture, Server) {
         let state = Fixture {
             policy: Arc::new(Mutex::new(serde_json::json!({
                 "code": "OK",
                 "data": {"default_model": "genesis-model-1", "models": ["genesis-model-1", "genesis-model-2"]}
             }))),
+            pat_gate,
+            policy_gate,
             ..Fixture::default()
         };
         let app = Router::new()
@@ -432,6 +469,9 @@ mod tests {
                 Json(serde_json::json!({"access_token":"synthetic-service", "token_type":"Bearer", "expires_in":300}))
             }))
             .route("/api/v1/uc/internal/accounts/{subject}/aistudio-pat", get(|State(state): State<Fixture>, Path(subject): Path<String>, headers: HeaderMap| async move {
+                if let Some(gate) = &state.pat_gate {
+                    gate.block_response().await;
+                }
                 let delay = *state.preparation_delay.lock().unwrap();
                 tokio::time::sleep(delay).await;
                 assert_eq!(headers["authorization"], "Bearer synthetic-service");
@@ -442,6 +482,9 @@ mod tests {
                 assert!(headers["x-api-key"].to_str().unwrap().starts_with("synthetic-pat-"));
                 assert!(!headers.contains_key("authorization"));
                 assert!(!headers.contains_key("x-workspace-id"));
+                if let Some(gate) = &state.policy_gate {
+                    gate.block_response().await;
+                }
                 (*state.policy_status.lock().unwrap(), Json(state.policy.lock().unwrap().clone()))
             }))
             .route("/api/v1/taas/llm/model-offerings", get(|State(state): State<Fixture>, headers: HeaderMap, Query(query): Query<HashMap<String,String>>| async move {
@@ -472,6 +515,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         }));
         let provider = UcNativeProvider::new(UcNativeSettings {
+            genesis_catalog_timeouts: timeouts,
             genesis_usage_signing_key: None,
             builtin_memory: false,
             issuer: format!("{origin}/realms/moi"),
@@ -487,6 +531,78 @@ mod tests {
         )
         .with_uc_native(Some(provider));
         (service, state, server)
+    }
+
+    #[tokio::test]
+    async fn genesis_catalog_overrides_both_preparation_request_timeouts() {
+        let pat = Arc::new(DependencyGate::default());
+        let policy = Arc::new(DependencyGate::default());
+        let timeouts = GenesisCatalogTimeouts {
+            preparation_request: Duration::from_secs(20),
+            total: Duration::from_secs(28),
+        };
+        let (service, _, _server) =
+            fixture_with_timeouts(timeouts, Some(pat.clone()), Some(policy.clone())).await;
+        let catalog = tokio::spawn(async move { service.genesis_catalog("account-A").await });
+
+        pat.elapse(11).await;
+        pat.release.notify_one();
+        policy.elapse(11).await;
+        policy.release.notify_one();
+
+        let catalog = tokio::time::timeout(Duration::from_secs(5), catalog)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            catalog
+                .items
+                .iter()
+                .any(|item| item.name == "genesis-model-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn genesis_catalog_enforces_configured_request_and_total_deadlines() {
+        let pat = Arc::new(DependencyGate::default());
+        let timeouts = GenesisCatalogTimeouts {
+            preparation_request: Duration::from_secs(2),
+            total: Duration::from_secs(19),
+        };
+        let (service, _, _server) = fixture_with_timeouts(timeouts, Some(pat.clone()), None).await;
+        let catalog = tokio::spawn(async move { service.genesis_catalog("account-A").await });
+        pat.elapse(3).await;
+        let (status, body) = tokio::time::timeout(Duration::from_secs(2), catalog)
+            .await
+            .expect("configured per-request deadline must fire")
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body.0.error_code.as_deref(), Some("genesis_timeout"));
+
+        let pat = Arc::new(DependencyGate::default());
+        let policy = Arc::new(DependencyGate::default());
+        let timeouts = GenesisCatalogTimeouts {
+            preparation_request: Duration::from_secs(15),
+            total: Duration::from_secs(18),
+        };
+        let (service, state, _server) =
+            fixture_with_timeouts(timeouts, Some(pat.clone()), Some(policy.clone())).await;
+        let catalog = tokio::spawn(async move { service.genesis_catalog("account-A").await });
+        pat.elapse(12).await;
+        pat.release.notify_one();
+        policy.elapse(7).await;
+        let (status, body) = tokio::time::timeout(Duration::from_millis(500), catalog)
+            .await
+            .expect("configured total deadline must include both dependencies")
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body.0.error_code.as_deref(), Some("genesis_timeout"));
+        assert_eq!(state.requests.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
