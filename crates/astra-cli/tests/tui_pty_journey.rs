@@ -1177,6 +1177,293 @@ fn seed_account(home: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credential_file_lock_keeps_the_composer_responsive() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    // An empty environment bearer exercises the actual stored legacy profile.
+    let mut astra = PtyAstra::spawn_with_config(home.path(), &mock.base_url, "mock-model", "", &[]);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    let lock = std::fs::File::open(home.path().join(".astra/credentials.json.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    astra.paste_and_submit("first request");
+    astra.write(b"second while locked");
+    astra.wait_for_screen(
+        "editable input while credentials are locked",
+        Duration::from_secs(3),
+        |screen| screen.contains("second while locked"),
+    );
+    assert!(mock.received_requests().is_empty());
+    drop(lock);
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "request did not start after releasing the lock"
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(mock.received_requests()[0]["message"], "first request");
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_credential_wait_restores_input_without_sending() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    let mut astra = PtyAstra::spawn_with_config(home.path(), &mock.base_url, "mock-model", "", &[]);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    let lock = std::fs::File::open(home.path().join(".astra/credentials.json.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    astra.paste_and_submit("do not send yet");
+    astra.wait_for("Waiting for your sign-in", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x03");
+    astra.wait_for("Stopped waiting", UI_TRANSITION_TIMEOUT);
+    astra.wait_for_screen("restored message", UI_TRANSITION_TIMEOUT, |screen| {
+        screen
+            .lines()
+            .any(|line| line.contains("│› do not send yet"))
+    });
+    assert!(mock.received_requests().is_empty());
+    drop(lock);
+    let deadline = Instant::now() + Duration::from_millis(750);
+    while Instant::now() < deadline {
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        mock.received_requests().is_empty(),
+        "cancelled message was sent later"
+    );
+    assert!(mock.cancellation_requests().is_empty());
+    astra.write(b"\r");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().is_empty() {
+        assert!(Instant::now() < deadline, "restored message did not send");
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(mock.received_requests()[0]["message"], "do not send yet");
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_in_connection_failure_retries_the_unsent_message_after_reconnect() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::{Json, Router, routing::post};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn proxy(listener: tokio::net::TcpListener, upstream: String) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((mut client, _)) = listener.accept().await {
+                let upstream = upstream.clone();
+                connections.spawn(async move {
+                    if let Ok(mut server) = tokio::net::TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+            }
+        })
+    }
+
+    let _journey = pty_journey_lock().lock().await;
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let seen = refreshes.clone();
+    let routes = Router::new().route(
+        "/auth/refresh",
+        post(move || {
+            let seen = seen.clone();
+            async move {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({
+                    "user_id": "pty-owner",
+                    "access_token": "renewed-access",
+                    "refresh_token": "renewed-refresh"
+                }))
+            }
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::Slow, routes)
+        .await
+        .unwrap();
+    let upstream = mock.base_url.trim_start_matches("http://").to_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy_task = proxy(listener, upstream.clone());
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    let store =
+        astra_credentials::CredentialStore::with_path(home.path().join(".astra/credentials.json"));
+    store
+        .mutate(|credentials| {
+            let profile = credentials.profiles.get_mut("pty-journey").unwrap();
+            profile.auth_generation = Some("original-login".into());
+            profile.refresh_token = Some("refresh-token".into());
+        })
+        .unwrap();
+    let mut astra = PtyAstra::spawn_with_config(
+        home.path(),
+        &format!("http://{address}"),
+        "mock-model",
+        "",
+        &[],
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    proxy_task.abort();
+    let _ = proxy_task.await;
+    store
+        .mutate(|credentials| {
+            credentials
+                .profiles
+                .get_mut("pty-journey")
+                .unwrap()
+                .access_token = Some("header.eyJleHAiOjF9.signature".into());
+        })
+        .unwrap();
+    astra.paste_and_submit("send after sign-in reconnects");
+    astra.wait_for(
+        "Waiting for the sign-in service to reconnect",
+        UI_TRANSITION_TIMEOUT,
+    );
+    let waiting_count = count_bytes(
+        &astra.output,
+        b"Waiting for the sign-in service to reconnect",
+    );
+    astra.write(b"\x03");
+    astra.wait_for("Stopped waiting", UI_TRANSITION_TIMEOUT);
+    astra.wait_for_screen("restored message", UI_TRANSITION_TIMEOUT, |screen| {
+        screen
+            .lines()
+            .any(|line| line.contains("│› send after sign-in reconnects"))
+    });
+    astra.wait_for("total", UI_TRANSITION_TIMEOUT);
+    assert!(mock.received_requests().is_empty());
+    assert!(mock.cancellation_requests().is_empty());
+    let saved = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(credentials) = store.try_load()
+                && let Some(profile) = credentials.profiles.get("pty-journey")
+                && !profile.refresh_pending
+            {
+                break profile.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a failed connection left the refresh unconfirmed");
+    assert_eq!(saved.refresh_token.as_deref(), Some("refresh-token"));
+    astra.write(b"\r");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while count_bytes(
+        &astra.output,
+        b"Waiting for the sign-in service to reconnect",
+    ) <= waiting_count
+    {
+        assert!(
+            Instant::now() < deadline,
+            "resubmitted message did not wait for sign-in"
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let proxy_task = proxy(listener, upstream);
+    astra.wait_for(
+        "I have finished the assigned work successfully",
+        Duration::from_secs(25),
+    );
+    let requests = mock.received_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["message"], "send after sign-in reconnects");
+    assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+    proxy_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn login_replacement_during_credential_wait_keeps_the_old_message() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    let mut astra = PtyAstra::spawn_with_config(home.path(), &mock.base_url, "mock-model", "", &[]);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    let store =
+        astra_credentials::CredentialStore::with_path(home.path().join(".astra/credentials.json"));
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let replacement = std::thread::spawn(move || {
+        store
+            .mutate(|credentials| {
+                let profile = credentials.profiles.get_mut("pty-journey").unwrap();
+                profile.access_token = Some("new-login-token".into());
+                profile.auth_generation = Some("new-login-generation".into());
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            })
+            .unwrap();
+    });
+    locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    astra.paste_and_submit("message for original login");
+    astra.wait_for("Waiting for your sign-in", UI_TRANSITION_TIMEOUT);
+    release_tx.send(()).unwrap();
+    replacement.join().unwrap();
+    astra.wait_for("Sign-in changed", UI_TRANSITION_TIMEOUT);
+    astra.wait_for_screen(
+        "original message restored",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen
+                .lines()
+                .any(|line| line.contains("│› message for original login"))
+        },
+    );
+    astra.wait_for("total", UI_TRANSITION_TIMEOUT);
+    assert!(mock.received_requests().is_empty());
+    // A deliberate resubmission captures the new login; it is never an
+    // automatic continuation of the old login's pending message.
+    astra.write(b"\r");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "deliberately resubmitted message did not send\n{}",
+            astra.screen_diagnostic()
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        mock.received_requests()[0]["message"],
+        "message for original login"
+    );
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rejected_plan_guidance_can_be_recovered_without_exiting_plan_mode() {
     use axum::{Json, extract::Path, http::StatusCode, routing::post};
     use std::sync::{
@@ -2909,6 +3196,430 @@ async fn session_status_shortcut_keeps_the_draft_until_the_user_sends_it() {
     mock.release_held_response();
     astra.wait_for("(turn 2)", UI_TRANSITION_TIMEOUT);
     assert_eq!(mock.received_requests()[1]["message"], "continue from here");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnected_session_sends_a_busy_followup_after_the_run_finishes() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::DisconnectThenBusyThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+    assert_eq!(mock.received_requests().len(), 2);
+    assert!(mock.cancellation_requests().is_empty());
+
+    astra.write(b"\x03"); // Ctrl+C stops this unadmitted turn.
+    astra.wait_for("Stopped waiting", UI_TRANSITION_TIMEOUT);
+    astra.wait_for_screen("restored follow-up", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.lines().any(|line| line.contains("› follow-up"))
+    });
+    assert!(mock.cancellation_requests().is_empty());
+    astra.write(b"\r");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().len() < 3 {
+        assert!(Instant::now() < deadline, "follow-up was not resent");
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    mock.finish_disconnected_run();
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(25),
+    );
+    let requests = mock.received_requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0]["message"], "original task");
+    assert_eq!(requests[1]["message"], "follow-up");
+    assert_eq!(requests[2]["message"], "follow-up");
+    assert_eq!(requests[3]["message"], "follow-up");
+    assert!(mock.cancellation_requests().is_empty());
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_followup_survives_a_rotation_in_another_process() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::DisconnectThenBusyThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    let store =
+        astra_credentials::CredentialStore::with_path(home.path().join(".astra/credentials.json"));
+    store
+        .mutate(|credentials| {
+            let profile = credentials.profiles.get_mut("pty-journey").unwrap();
+            profile.auth_generation = Some("original-login".into());
+            profile.refresh_token = Some("original-refresh".into());
+        })
+        .unwrap();
+    let mut astra = PtyAstra::spawn_with_config(home.path(), &mock.base_url, "mock-model", "", &[]);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("queued follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+
+    // The process running the TUI is separate. Persist the same result that a
+    // successful refresh publishes; issuer and cross-process settlement are
+    // exercised in the credential owner's integration test.
+    store
+        .mutate(|credentials| {
+            let profile = credentials.profiles.get_mut("pty-journey").unwrap();
+            profile.access_token = Some("rotated-access".into());
+            profile.refresh_token = Some("rotated-refresh".into());
+        })
+        .unwrap();
+    mock.finish_disconnected_run();
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(25),
+    );
+    let requests = mock.received_requests();
+    assert_eq!(requests[0]["message"], "original task");
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request["message"] == "queued follow-up")
+    );
+    assert!(mock.cancellation_requests().is_empty());
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_followup_stays_with_the_original_login() {
+    use astra_cli::cli::mock_llm::MockLlmServer;
+
+    let _journey = pty_journey_lock().lock().await;
+    for replace_login in [false, true] {
+        let mock = MockLlmServer::start_with_held_slow_response(axum::Router::new())
+            .await
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        seed_trusted_workspace(home.path());
+        seed_account(home.path());
+        let store = astra_credentials::CredentialStore::with_path(
+            home.path().join(".astra/credentials.json"),
+        );
+        store
+            .mutate(|credentials| {
+                credentials
+                    .profiles
+                    .get_mut("pty-journey")
+                    .unwrap()
+                    .auth_generation = Some("original-login".into());
+            })
+            .unwrap();
+        let mut astra =
+            PtyAstra::spawn_with_config(home.path(), &mock.base_url, "mock-model", "", &[]);
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+        astra.paste_and_submit("original task");
+        let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+        while mock.received_requests().is_empty() {
+            assert!(Instant::now() < deadline, "original task did not start");
+            astra.receive(Duration::from_millis(25));
+            tokio::task::yield_now().await;
+        }
+        astra.write(b"\x1b[200~queued private follow-up\x1b[201~\x11");
+        astra.wait_for("queued private follow-up", UI_TRANSITION_TIMEOUT);
+        store
+            .mutate(|credentials| {
+                let profile = credentials.profiles.get_mut("pty-journey").unwrap();
+                profile.access_token = Some("changed-access".into());
+                if replace_login {
+                    profile.auth_generation = Some("replacement-login".into());
+                }
+            })
+            .unwrap();
+        mock.release_held_response();
+        if replace_login {
+            astra.wait_for_screen("retained follow-up", UI_TRANSITION_TIMEOUT, |screen| {
+                screen
+                    .lines()
+                    .any(|line| line.contains("│› queued private follow-up"))
+            });
+            assert_eq!(
+                mock.received_requests().len(),
+                1,
+                "queued follow-up was sent under a different login"
+            );
+        } else {
+            let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+            while mock.received_requests().len() < 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "same-login rotation blocked the queued message\n{}",
+                    astra.screen_diagnostic()
+                );
+                astra.receive(Duration::from_millis(25));
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                mock.received_requests()[1]["message"],
+                "queued private follow-up"
+            );
+        }
+        astra.signal(nix::sys::signal::Signal::SIGHUP);
+        assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_followup_keeps_previous_run_controls_available() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::DisconnectThenBusyThenComplete)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+
+    // A partial tree may wake a speculative retry even though admission is
+    // still busy. Exercise controls after that second rejection as well.
+    mock.omit_disconnected_run_from_next_snapshot();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while mock.received_requests().len() < 3 {
+        assert!(Instant::now() < deadline, "the first retry was not sent");
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    let reads = mock.run_tree_read_count();
+    let refresh_deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.run_tree_read_count() == reads {
+        assert!(
+            Instant::now() < refresh_deadline,
+            "the second busy wait did not refresh"
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+
+    astra.write(&[0x07]); // Ctrl+G opens the existing Run's workbench.
+    astra.wait_for("Agent runs", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("X stop", UI_TRANSITION_TIMEOUT);
+    astra.write(b"x");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.cancellation_requests().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "cancel not received: {}",
+            astra.screen_diagnostic()
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(mock.cancellation_requests(), ["mock-run-1"]);
+    mock.finish_disconnected_run();
+    astra.write(b"\x1b");
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(25),
+    );
+    let requests = mock.received_requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1]["message"], "follow-up");
+    assert_eq!(requests[2]["message"], "follow-up");
+    assert_eq!(requests[3]["message"], "follow-up");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_busy_followup_remains_queued_until_release() {
+    hidden_busy_followup_remains_queued_until_release(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn truncated_busy_followup_remains_queued_until_release() {
+    hidden_busy_followup_remains_queued_until_release(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_followup_wakes_on_a_scoped_capacity_notice() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::{
+        Router,
+        extract::Query,
+        response::sse::{Event, Sse},
+        routing::get,
+    };
+    use futures_util::StreamExt;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let _journey = pty_journey_lock().lock().await;
+    let (released, _) = tokio::sync::broadcast::channel::<()>(8);
+    let subscribed = Arc::new(AtomicBool::new(false));
+    let notice_tx = released.clone();
+    let notice_subscribed = Arc::clone(&subscribed);
+    let routes = Router::new().route(
+        "/sessions/{session_id}/runs/admissions",
+        get(move |Query(params): Query<std::collections::HashMap<String, String>>| {
+            let events = notice_tx.subscribe();
+            let include = params.get("include_capacity").is_some_and(|value| value == "true");
+            let notice_subscribed = Arc::clone(&notice_subscribed);
+            async move {
+                if include {
+                    notice_subscribed.store(true, Ordering::Release);
+                }
+                let ready = futures_util::stream::once(async {
+                    Ok::<_, std::convert::Infallible>(Event::default().data(r#"{"type":"run_observation_ready"}"#))
+                });
+                let notices = futures_util::stream::unfold(events, move |mut events| async move {
+                    loop {
+                        events.recv().await.ok()?;
+                        if include {
+                            return Some((Ok::<_, std::convert::Infallible>(Event::default().data(
+                                r#"{"type":"run_observation_notice","event":"capacity_changed"}"#,
+                            )), events));
+                        }
+                    }
+                });
+                Sse::new(ready.chain(notices))
+            }
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(
+        MockScenario::DisconnectThenHiddenBusy { writer: true },
+        routes,
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while mock.busy_rejection_count() < 3 || !subscribed.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "queued observer did not subscribe"
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    mock.finish_disconnected_run();
+    released.send(()).unwrap();
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(5),
+    );
+    assert!(mock.cancellation_requests().is_empty());
+    assert!(
+        mock.received_requests()[1..]
+            .iter()
+            .all(|request| request["message"] == "follow-up")
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+async fn hidden_busy_followup_remains_queued_until_release(writer: bool) {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::DisconnectThenHiddenBusy { writer })
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("original task");
+    astra.wait_for(
+        "The connection to the task was interrupted",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("follow-up");
+    astra.wait_for("The session is busy", UI_TRANSITION_TIMEOUT);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while mock.busy_rejection_count() < 3 {
+        assert!(
+            Instant::now() < deadline,
+            "queued message stopped retrying for hidden blocker (writer={writer})"
+        );
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    let reads = mock.run_tree_read_count();
+    let no_extra_reads_until = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < no_extra_reads_until {
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        mock.run_tree_read_count(),
+        reads,
+        "a persistent hidden blocker must not trigger accelerated polling"
+    );
+    mock.finish_disconnected_run();
+    astra.wait_for(
+        "Message received after the session became available",
+        Duration::from_secs(30),
+    );
+    let requests = mock.received_requests();
+    assert!(requests.len() >= 5);
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|request| request["message"] == "follow-up")
+    );
+    assert!(mock.cancellation_requests().is_empty());
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());

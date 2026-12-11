@@ -8,6 +8,48 @@ use crate::tui::task_status::TaskStatus;
 use ratatui::{buffer::Buffer, layout::Rect};
 use std::time::Instant;
 
+#[serial_test::serial]
+#[test]
+fn scoped_unsent_message_is_visible_only_to_its_original_account_and_session() {
+    use crate::cli::{auth_flow, cli_config::cli_utils};
+    use std::sync::{Arc, Mutex};
+
+    let _credentials = crate::tests::isolate_credentials();
+    let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+    let _identity =
+        cli_utils::install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+    let login = |user_id: &str| {
+        auth_flow::save_profile_auth_tokens(
+            Some("default"),
+            "user",
+            &auth_flow::AuthTokenPayload {
+                user_id: user_id.into(),
+                access_token: format!("access-{user_id}"),
+                refresh_token: format!("refresh-{user_id}"),
+            },
+        )
+        .unwrap();
+    };
+    login("owner");
+    let owner = cli_utils::cli_owner_auth_snapshot();
+    let scope = Arc::new(super::RootIntentScope::new(
+        owner,
+        1,
+        Arc::new(Mutex::new(Some("session-a".into()))),
+    ));
+    let mut pane = BottomPane::new();
+    pane.set_session_attachment(Some("session-a"), 1);
+    login("other");
+    pane.restore_scoped_input("private queued message".into(), scope);
+    assert!(pane.composer.is_empty());
+    assert!(!render_text(&pane, Rect::new(0, 0, 90, 10)).contains("private queued message"));
+    login("owner");
+    pane.set_session_attachment(Some("session-b"), 2);
+    assert!(!pane.restore_next_draft());
+    pane.set_session_attachment(Some("session-a"), 3);
+    assert_eq!(pane.composer.text(), "private queued message");
+}
+
 fn accept_guidance(pane: &mut BottomPane, intent_id: &str, text: &str) {
     assert!(pane.accept_user_intent(
         intent_id,
@@ -466,8 +508,8 @@ fn next_turn_queue_confirms_visibility_and_preserves_fifo() {
             .into_iter()
             .collect::<Vec<_>>(),
         vec![
-            super::NextTurnSubmission::Interactive("summarize the findings".into()),
-            super::NextTurnSubmission::Interactive("then prepare the patch".into())
+            super::NextTurnSubmission::interactive("summarize the findings".into()),
+            super::NextTurnSubmission::interactive("then prepare the patch".into())
         ],
         "the next-turn lane must retain the user's submission order"
     );

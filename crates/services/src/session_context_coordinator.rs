@@ -669,6 +669,7 @@ pub trait SessionContextCoordinator: Send + Sync {
 #[derive(Clone)]
 pub struct DatabaseSessionContextCoordinator {
     pool: SharedPool,
+    capacity_notices: Option<crate::runs::RunTreeNotices>,
 }
 
 /// Frozen opening facts, not an execution grant. Context mutation additionally
@@ -1156,11 +1157,19 @@ impl DatabaseSessionContextCoordinator {
             ));
         }
         admit_controller_context_write(&mut tx, prepared.authority.key()).await?;
-        let outcome = self.stage_turn_commit(&mut tx, prepared).await?;
+        let (outcome, writer_released) = self.stage_turn_commit(&mut tx, prepared).await?;
         tx.commit()
             .await
             .map_err(|source| database_error("commit_turn", source))?;
         connection.release();
+        if writer_released {
+            let key = prepared.authority.key();
+            crate::runs::notify_session_capacity(
+                self.capacity_notices.as_ref(),
+                &key.owner_user_id,
+                &key.session_id,
+            );
+        }
         outcome.into_result()
     }
 
@@ -1185,7 +1194,12 @@ impl DatabaseSessionContextCoordinator {
                 .stage_run_context_commit(tx, prepared, authority, admission)
                 .await;
         }
-        match self.stage_turn_commit(tx, prepared).await?.into_result()? {
+        match self
+            .stage_turn_commit(tx, prepared)
+            .await?
+            .0
+            .into_result()?
+        {
             CoordinatorMutationV1::Applied { cursor }
             | CoordinatorMutationV1::AlreadyApplied { cursor } => Ok(cursor),
             CoordinatorMutationV1::Conflict { .. } => Err(SessionContextCoordinatorError::Invalid(
@@ -1631,8 +1645,10 @@ impl DatabaseSessionContextCoordinator {
         &self,
         tx: &mut Transaction<'_, MySql>,
         prepared: &PreparedSessionContextCommit,
-    ) -> Result<StagedCoordinatorMutation<CoordinatorMutationV1>, SessionContextCoordinatorError>
-    {
+    ) -> Result<
+        (StagedCoordinatorMutation<CoordinatorMutationV1>, bool),
+        SessionContextCoordinatorError,
+    > {
         let ContextCommitAuthority::Controller(reservation) = &prepared.authority else {
             return Err(SessionContextCoordinatorError::Invalid(
                 "controller commit requires its real reservation".into(),
@@ -1661,14 +1677,14 @@ impl DatabaseSessionContextCoordinator {
                 },
             )
             .await?;
-            if release_writer {
-                release_committed_writer_in_tx(tx, &mut state, reservation).await?;
-            }
+            let released = release_writer
+                && release_committed_writer_in_tx(tx, &mut state, reservation).await?;
 
-            return Ok(StagedCoordinatorMutation::Mutation(
-                CoordinatorMutationV1::AlreadyApplied {
+            return Ok((
+                StagedCoordinatorMutation::Mutation(CoordinatorMutationV1::AlreadyApplied {
                     cursor: last.cursor.clone(),
-                },
+                }),
+                released,
             ));
         }
         if let Err(error) = validate_active_reservation(&state, reservation, now) {
@@ -1697,14 +1713,14 @@ impl DatabaseSessionContextCoordinator {
                     },
                 )
                 .await?;
-                if release_writer {
-                    release_committed_writer_in_tx(tx, &mut state, reservation).await?;
-                }
+                let released = release_writer
+                    && release_committed_writer_in_tx(tx, &mut state, reservation).await?;
 
-                return Ok(StagedCoordinatorMutation::Mutation(
-                    CoordinatorMutationV1::AlreadyApplied {
+                return Ok((
+                    StagedCoordinatorMutation::Mutation(CoordinatorMutationV1::AlreadyApplied {
                         cursor: receipt.cursor,
-                    },
+                    }),
+                    released,
                 ));
             }
             record_database_authority_event(
@@ -1721,7 +1737,7 @@ impl DatabaseSessionContextCoordinator {
             )
             .await?;
 
-            return Ok(StagedCoordinatorMutation::Rejected(error));
+            return Ok((StagedCoordinatorMutation::Rejected(error), false));
         }
         if state.head.as_ref().map(|head| &head.cursor) != reservation.expected_cursor.as_ref() {
             let current_cursor = state.head.as_ref().map(|head| head.cursor.clone());
@@ -1739,14 +1755,15 @@ impl DatabaseSessionContextCoordinator {
             )
             .await?;
 
-            return Ok(StagedCoordinatorMutation::Mutation(
-                CoordinatorMutationV1::Conflict {
+            return Ok((
+                StagedCoordinatorMutation::Mutation(CoordinatorMutationV1::Conflict {
                     current_cursor,
                     safe_options: vec![
                         CoordinatorConflictOptionV1::Refresh,
                         CoordinatorConflictOptionV1::Fork,
                     ],
-                },
+                }),
+                false,
             ));
         }
         validate_delta_advance(state.head.as_ref(), reservation.reserved_turn, delta)?;
@@ -1798,17 +1815,28 @@ impl DatabaseSessionContextCoordinator {
             },
         )
         .await?;
-        if !release_writer || !release_committed_writer_in_tx(tx, &mut state, reservation).await? {
+        let released =
+            release_writer && release_committed_writer_in_tx(tx, &mut state, reservation).await?;
+        if !released {
             update_database_state(tx, &state).await?;
         }
 
-        Ok(StagedCoordinatorMutation::Mutation(
-            CoordinatorMutationV1::Applied { cursor },
+        Ok((
+            StagedCoordinatorMutation::Mutation(CoordinatorMutationV1::Applied { cursor }),
+            released,
         ))
     }
 
     pub fn new(pool: SharedPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            capacity_notices: None,
+        }
+    }
+
+    pub fn with_capacity_notices(mut self, notices: crate::runs::RunTreeNotices) -> Self {
+        self.capacity_notices = Some(notices);
+        self
     }
 
     /// Publish a server-prepared continuation without opening or completing a Run.
@@ -3927,6 +3955,13 @@ impl SessionContextCoordinator for DatabaseSessionContextCoordinator {
             .await
             .map_err(|source| database_error("commit_release_writer", source))?;
         connection.release();
+        if outcome == "released" {
+            crate::runs::notify_session_capacity(
+                self.capacity_notices.as_ref(),
+                &lease.key.owner_user_id,
+                &lease.key.session_id,
+            );
+        }
         Ok(())
     }
 
@@ -4326,6 +4361,7 @@ impl SessionContextCoordinator for DatabaseSessionContextCoordinator {
             connection.release();
             return Err(error);
         }
+        let had_writer = state.active_writer.is_some() || state.active_reservation.is_some();
         let outcome = if epochs != state.authority_epochs {
             archive_database_state_receipts(&mut tx, &state).await?;
             state.authority_epochs = epochs;
@@ -4356,6 +4392,13 @@ impl SessionContextCoordinator for DatabaseSessionContextCoordinator {
             .await
             .map_err(|source| database_error("commit_advance_authority", source))?;
         connection.release();
+        if outcome == "advanced" && had_writer {
+            crate::runs::notify_session_capacity(
+                self.capacity_notices.as_ref(),
+                &key.owner_user_id,
+                &key.session_id,
+            );
+        }
         Ok(())
     }
 }

@@ -155,6 +155,27 @@ pub(crate) struct TurnContext<'a> {
     /// Shared outer-turn marker used to keep a TUI Explain Analyze projection
     /// incomplete when terminal repair cannot reach its stream consumer.
     pub(crate) explain_analyze_terminal_degraded: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Existing surface observation, used only after a definite busy rejection.
+    pub(crate) run_observer: Option<(
+        &'a dyn SessionRunObserver,
+        &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    )>,
+}
+
+/// Wake and observe the existing session projection; the Server owns admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionRunRetryHint {
+    Wait,
+    Ready,
+    Unavailable(&'static str),
+}
+
+pub(crate) trait SessionRunObserver: Send + Sync {
+    fn set_waiting(&self, session_id: &str, waiting: bool);
+    fn notify_busy(&self, session_id: &str);
+    fn retry_hint_after(&self, session_id: &str, after: Instant) -> SessionRunRetryHint;
+    fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool;
+    fn retry_wakeup(&self) -> &tokio::sync::Notify;
 }
 
 /// A queued input's immutable attachment, checked again at admission/retry.
@@ -266,12 +287,10 @@ async fn run_chat_turn(request: TurnExecutionRequest<'_>) -> TurnAttempt {
     let attempt = execute_stream_turn(TurnExecutionRequest { state, input }).await;
     let not_started = match &attempt {
         TurnAttempt::NotStarted(_) => true,
-        TurnAttempt::Interrupted(result) => result.as_ref().as_ref().is_err_and(|failure| {
-            super::turn_stream_runner::failure_before_turn_start(
-                failure,
-                input.admitted_server_turn,
-            )
-        }),
+        TurnAttempt::Interrupted(result) => result
+            .as_ref()
+            .as_ref()
+            .is_err_and(|failure| super::turn_stream_runner::failure_before_turn_start(failure)),
         TurnAttempt::Completed(_) => false,
     };
     if not_started {
@@ -619,13 +638,6 @@ pub(crate) async fn handle_chat_input_with_ui(
         },
     })
     .await;
-    if let Some(run_control) = &local_run_control {
-        // The stream runner releases the active slot at transport close. Put
-        // the same provider back for auth/session retries and for facts that
-        // arrive during slower post-stream settlement.
-        *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) =
-            Some(run_control.clone());
-    }
     let turn_usage_sink = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut dispatch = TurnDispatch {
         ctx: &ctx,
@@ -793,10 +805,6 @@ pub(crate) async fn handle_runtime_notifications_with_ui(
         },
     })
     .await;
-    if let Some(run_control) = &local_run_control {
-        *astra_core::sync_poison::recover_mutex_lock(&state.active_turn_local_run_control) =
-            Some(run_control.clone());
-    }
     let turn_usage_sink = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut dispatch = TurnDispatch {
         ctx: &ctx,
@@ -1060,6 +1068,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1152,6 +1161,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1286,6 +1296,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1344,6 +1355,7 @@ mod tests {
                     api: &api,
                     profile: None,
                     post_commit_tx: None,
+                    run_observer: None,
                     admission: None,
                     explain_analyze_terminal_degraded: None,
                 },
@@ -1381,6 +1393,7 @@ mod tests {
                 api: &api,
                 profile: None,
                 post_commit_tx: None,
+                run_observer: None,
                 admission: None,
                 explain_analyze_terminal_degraded: None,
             },
@@ -1427,6 +1440,7 @@ mod tests {
                     api: &api,
                     profile: None,
                     post_commit_tx: None,
+                    run_observer: None,
                     admission: Some(super::TurnAdmission {
                         owner: &owner,
                         session_id: Some("bound-session"),
@@ -1456,6 +1470,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1613,6 +1628,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1703,6 +1719,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1809,6 +1826,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1829,6 +1847,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1933,6 +1952,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };
@@ -1979,6 +1999,7 @@ mod tests {
             api: &api,
             profile: None,
             post_commit_tx: None,
+            run_observer: None,
             admission: None,
             explain_analyze_terminal_degraded: None,
         };

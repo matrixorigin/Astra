@@ -9,6 +9,7 @@ pub(crate) struct TuiUiAdapter {
     restore_input_queue: RestoreInputQueue,
     submission_id: String,
     continuation: Option<crate::tui::event_loop::SessionContinuationTarget>,
+    scope: Option<std::sync::Arc<crate::tui::bottom_pane::RootIntentScope>>,
 }
 
 impl TuiUiAdapter {
@@ -17,12 +18,14 @@ impl TuiUiAdapter {
         restore_input_queue: RestoreInputQueue,
         submission_id: impl Into<String>,
         continuation: Option<crate::tui::event_loop::SessionContinuationTarget>,
+        scope: Option<std::sync::Arc<crate::tui::bottom_pane::RootIntentScope>>,
     ) -> Self {
         Self {
             tx,
             restore_input_queue,
             submission_id: submission_id.into(),
             continuation,
+            scope,
         }
     }
 
@@ -70,6 +73,7 @@ impl ReplUiAdapter for TuiUiAdapter {
                 super::slash_dispatch::conversation_for_composer(text).into_owned()
             },
             continuation: self.continuation.clone(),
+            scope: self.scope.clone(),
             session_id: session_id.map(str::to_string),
             submission_id: self.submission_id.clone(),
         };
@@ -126,7 +130,7 @@ mod tests {
         tx.try_send(TuiAppEvent::StatusLine("occupy the queue".into()))
             .expect("the first event should fit");
         let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let mut adapter = TuiUiAdapter::new(tx, queue.clone(), "submission-a", None);
+        let mut adapter = TuiUiAdapter::new(tx, queue.clone(), "submission-a", None, None);
 
         assert!(adapter.restore_input("draft", Some("session-a")));
         // A duplicate callback for the same turn must not enqueue another
@@ -145,7 +149,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         drop(rx);
         let queue = Arc::new(Mutex::new(VecDeque::new()));
-        let mut adapter = TuiUiAdapter::new(tx, queue.clone(), "submission-a", None);
+        let mut adapter = TuiUiAdapter::new(tx, queue.clone(), "submission-a", None, None);
 
         assert!(!adapter.restore_input("draft", Some("session-a")));
         assert!(queue.lock().unwrap().is_empty());

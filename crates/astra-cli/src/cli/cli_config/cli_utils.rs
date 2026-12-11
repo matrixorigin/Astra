@@ -7,41 +7,70 @@ use std::sync::{LazyLock, RwLock};
 
 type TokenPair = (Option<String>, Option<String>);
 type BindingKey = (PathBuf, String);
+type BindingRegistry = std::collections::HashMap<BindingKey, std::sync::Weak<LegacyAuthBinding>>;
 
-/// One login's confirmed rotations, shared by all owner snapshots and refresh
-/// callers. Unknown disk replacement is a new generation, never a rotation.
+/// One login's rotations, shared by all owner snapshots and refresh callers.
 pub(crate) struct LegacyAuthBinding {
     key: BindingKey,
+    identity: [u8; 32],
     pub(crate) pair: std::sync::Arc<tokio::sync::Mutex<TokenPair>>,
     revoked: std::sync::atomic::AtomicBool,
 }
 
-struct LegacyBindingEntry {
-    binding: std::sync::Weak<LegacyAuthBinding>,
-    fingerprint: [u8; 32],
+static LEGACY_AUTH_BINDINGS: LazyLock<std::sync::Mutex<BindingRegistry>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn try_legacy_bindings(
+    path: &std::path::Path,
+) -> Result<std::sync::MutexGuard<'static, BindingRegistry>, astra_credentials::CredentialError> {
+    match LEGACY_AUTH_BINDINGS.try_lock() {
+        Ok(bindings) => Ok(bindings),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+            tracing::warn!("legacy credential registry lock was poisoned; recovering");
+            Ok(poisoned.into_inner())
+        }
+        Err(std::sync::TryLockError::WouldBlock) => Err(astra_credentials::CredentialError::Io {
+            path: path.to_owned(),
+            source: std::io::ErrorKind::WouldBlock.into(),
+        }),
+    }
 }
 
-static LEGACY_AUTH_BINDINGS: LazyLock<
-    std::sync::Mutex<std::collections::HashMap<BindingKey, LegacyBindingEntry>>,
-> = LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-
-fn credential_fingerprint(account: Option<&str>, pair: &TokenPair) -> [u8; 32] {
+/// Existing profiles acquire a stable generation when their first refresh is
+/// committed. Until then its value is derived from the original pair, so
+/// independent processes agree without a write on every credential read.
+pub(crate) fn legacy_auth_generation(profile: &Profile) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(serde_json::to_vec(&(account, pair)).expect("credential identity serializes"))
-        .into()
+    profile
+        .auth_generation
+        .as_deref()
+        .filter(|generation| !generation.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            let source = (
+                &profile.account_id,
+                &profile.access_token,
+                &profile.refresh_token,
+            );
+            format!(
+                "sha256:{:x}",
+                Sha256::digest(
+                    serde_json::to_vec(&source).expect("credential identity serializes")
+                )
+            )
+        })
 }
 
-pub(crate) fn legacy_auth_binding(
-    profile_name: &str,
-    account: Option<&str>,
-) -> Option<std::sync::Arc<LegacyAuthBinding>> {
-    capture_legacy_auth_binding(profile_name, account, None)
+fn credential_identity(profile: &Profile) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let identity = (&profile.account_id, legacy_auth_generation(profile));
+    Sha256::digest(serde_json::to_vec(&identity).expect("credential identity serializes")).into()
 }
 
 pub(crate) fn legacy_refresh_binding(
     profile_name: &str,
     expected: &Profile,
-) -> Option<std::sync::Arc<LegacyAuthBinding>> {
+) -> Result<Option<std::sync::Arc<LegacyAuthBinding>>, astra_credentials::CredentialError> {
     capture_legacy_auth_binding(profile_name, expected.account_id.as_deref(), Some(expected))
 }
 
@@ -49,49 +78,46 @@ fn capture_legacy_auth_binding(
     profile_name: &str,
     account: Option<&str>,
     expected: Option<&Profile>,
-) -> Option<std::sync::Arc<LegacyAuthBinding>> {
-    let account = account.filter(|account| !account.trim().is_empty())?;
+) -> Result<Option<std::sync::Arc<LegacyAuthBinding>>, astra_credentials::CredentialError> {
+    let Some(account) = account.filter(|account| !account.trim().is_empty()) else {
+        return Ok(None);
+    };
     let store = credential_store();
-    let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
-    bindings.retain(|_, entry| entry.binding.strong_count() > 0);
-    let credentials = store.load().ok()?;
+    let mut bindings = try_legacy_bindings(store.path())?;
+    bindings.retain(|_, entry| entry.strong_count() > 0);
+    let credentials = store.try_load()?;
     let key = (store.path().clone(), profile_name.to_owned());
     let profile = credentials.profiles.get(profile_name);
-    let disk_fingerprint = profile.map(|profile| {
-        credential_fingerprint(
-            profile.account_id.as_deref(),
-            &(profile.access_token.clone(), profile.refresh_token.clone()),
-        )
-    });
+    let disk_identity = profile.map(credential_identity);
     if bindings
         .get(&key)
-        .is_some_and(|entry| Some(entry.fingerprint) != disk_fingerprint)
-        && let Some(binding) = bindings
-            .remove(&key)
-            .and_then(|entry| entry.binding.upgrade())
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|binding| Some(binding.identity) != disk_identity)
+        && let Some(binding) = bindings.remove(&key).and_then(|entry| entry.upgrade())
     {
         binding
             .revoked
             .store(true, std::sync::atomic::Ordering::Release);
     }
     if profile.is_none_or(|profile| profile.account_id.as_deref() != Some(account)) {
-        return None;
+        return Ok(None);
     }
-    let profile = profile?;
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
     if expected.is_some_and(|expected| {
         profile.account_id != expected.account_id
-            || profile.access_token != expected.access_token
-            || profile.refresh_token != expected.refresh_token
+            || credential_identity(profile) != credential_identity(expected)
     }) {
-        return None;
+        return Ok(None);
     }
     let pair = (profile.access_token.clone(), profile.refresh_token.clone());
-    let fingerprint = credential_fingerprint(Some(account), &pair);
+    let identity = credential_identity(profile);
     if let Some(entry) = bindings.get(&key)
-        && let Some(binding) = entry.binding.upgrade()
+        && let Some(binding) = entry.upgrade()
     {
-        if entry.fingerprint == fingerprint && binding.is_active() {
-            return Some(binding);
+        if binding.identity == identity && binding.is_active() {
+            return Ok(Some(binding));
         }
         binding
             .revoked
@@ -99,57 +125,63 @@ fn capture_legacy_auth_binding(
     }
     let binding = std::sync::Arc::new(LegacyAuthBinding {
         key: key.clone(),
+        identity,
         pair: std::sync::Arc::new(tokio::sync::Mutex::new(pair)),
         revoked: std::sync::atomic::AtomicBool::new(false),
     });
-    bindings.insert(
-        key,
-        LegacyBindingEntry {
-            binding: std::sync::Arc::downgrade(&binding),
-            fingerprint,
-        },
-    );
-    Some(binding)
+    bindings.insert(key, std::sync::Arc::downgrade(&binding));
+    Ok(Some(binding))
 }
 
 impl LegacyAuthBinding {
-    fn validated_token(&self, pair: &TokenPair) -> Option<String> {
-        let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
-        let entry = bindings.get_mut(&self.key)?;
+    fn try_validated_token(
+        &self,
+        pair: &mut TokenPair,
+    ) -> Result<Option<String>, astra_credentials::CredentialError> {
+        let bindings = try_legacy_bindings(&self.key.0)?;
+        let Some(entry) = bindings.get(&self.key) else {
+            return Ok(None);
+        };
         if !self.is_active()
-            || entry.binding.as_ptr() != std::ptr::from_ref(self)
+            || entry.as_ptr() != std::ptr::from_ref(self)
             || self.key.0 != credential_store().path().clone()
         {
-            return None;
+            return Ok(None);
         }
         // A read failure denies this read; only confirmed replacement retires the owner.
-        let credentials = credential_store().load().ok()?;
-        let matches = credentials
-            .profiles
-            .get(&self.key.1)
-            .is_some_and(|profile| {
-                entry.fingerprint
-                    == credential_fingerprint(
-                        profile.account_id.as_deref(),
-                        &(profile.access_token.clone(), profile.refresh_token.clone()),
-                    )
-                    && profile.access_token == pair.0
-                    && profile.refresh_token == pair.1
-            });
+        let credentials = credential_store().try_load()?;
+        let profile = credentials.profiles.get(&self.key.1);
+        if profile.is_some_and(|profile| profile.refresh_pending) {
+            return Ok(None);
+        }
+        let matches = profile.is_some_and(|profile| self.matches_credentials(profile));
         if !matches {
             self.revoked
                 .store(true, std::sync::atomic::Ordering::Release);
-            return None;
+            return Ok(None);
         }
-        pair.0.clone()
+        let Some(profile) = profile else {
+            return Ok(None);
+        };
+        *pair = (profile.access_token.clone(), profile.refresh_token.clone());
+        Ok(pair.0.clone())
     }
 
     pub(crate) fn is_active(&self) -> bool {
         !self.revoked.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(crate) fn retire(&self) {
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn matches_profile(&self, profile: &str) -> bool {
         self.is_active() && self.key == (credential_store().path().clone(), profile.to_owned())
+    }
+
+    pub(crate) fn matches_credentials(&self, profile: &Profile) -> bool {
+        self.is_active() && self.identity == credential_identity(profile)
     }
 
     pub(crate) fn commit_rotation(
@@ -159,22 +191,20 @@ impl LegacyAuthBinding {
         replacement: TokenPair,
         write: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
-        let entry = bindings
-            .get_mut(&self.key)
+        let bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
+        bindings
+            .get(&self.key)
             .filter(|entry| {
                 self.is_active()
                     && self.key.0 == credential_store().path().clone()
-                    && entry.binding.as_ptr() == std::ptr::from_ref(self)
-                    && entry.fingerprint
-                        == credential_fingerprint(expected.account_id.as_deref(), pair)
+                    && entry.as_ptr() == std::ptr::from_ref(self)
+                    && self.matches_credentials(expected)
                     && pair.0 == expected.access_token
                     && pair.1 == expected.refresh_token
             })
             .ok_or_else(|| "refresh login binding was replaced".to_string())?;
         write()?;
         *pair = replacement;
-        entry.fingerprint = credential_fingerprint(expected.account_id.as_deref(), pair);
         Ok(())
     }
 }
@@ -187,7 +217,7 @@ pub(crate) fn replace_profile_auth(
     let mut bindings = astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS);
     let name = write()?;
     if let Some(entry) = bindings.remove(&(credential_store().path().clone(), name.clone()))
-        && let Some(binding) = entry.binding.upgrade()
+        && let Some(binding) = entry.upgrade()
     {
         binding
             .revoked
@@ -279,11 +309,12 @@ pub(crate) fn normalize_model_override_owned(model: Option<String>) -> Option<St
     astra_core::model_override::normalize_model_override_owned(model)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct CliProfileIdentity {
     profile_name: String,
     account_id: Option<String>,
     local_owner_id: String,
+    legacy_binding: Option<std::sync::Arc<LegacyAuthBinding>>,
 }
 
 #[derive(Clone)]
@@ -340,29 +371,40 @@ impl CliOwnerAuthSnapshot {
         if self.is_current() {
             return true;
         }
-        let (profile, account) = installed_cli_owner_metadata();
-        if account.is_none()
-            || self.server_account_id != account
-            || self.profile_name != profile
+        let Some(identity) = current_cli_profile_identity() else {
+            return false;
+        };
+        if identity.account_id.is_none()
+            || self.server_account_id != identity.account_id
+            || self.profile_name.as_deref() != Some(identity.profile_name.as_str())
             || self.owner_scope != astra_services::local_owner_scope()
         {
             return false;
         }
-        let Some(profile) = profile else { return false };
         if let Some(binding) = crate::cli::native_auth::active() {
-            return binding.profile_name() == profile;
+            return binding.profile_name() == identity.profile_name;
         }
-        let key = (credential_store().path().clone(), profile);
-        astra_core::sync_poison::recover_mutex_lock(&LEGACY_AUTH_BINDINGS)
-            .get(&key)
-            .and_then(|entry| entry.binding.upgrade())
+        identity
+            .legacy_binding
             .is_some_and(|binding| binding.is_active())
     }
 
     pub(crate) async fn access_token(&self) -> Option<String> {
         let binding = self.legacy_binding.as_ref()?;
-        let pair = binding.pair.lock().await;
-        binding.validated_token(&pair)
+        loop {
+            if !binding.is_active() {
+                return None;
+            }
+            let mut pair = binding.pair.lock().await;
+            match binding.try_validated_token(&mut pair) {
+                Ok(token) => return token,
+                Err(astra_credentials::CredentialError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => return None,
+            }
+            drop(pair);
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
     }
 }
 
@@ -401,11 +443,19 @@ pub(crate) fn install_cli_profile_identity(
     let profile_name = profile_name.into();
     let owner_scope = cli_profile_owner_scope(&profile_name, account_id.as_deref())?;
     let local_owner_id = owner_scope.id().to_string();
+    let legacy_binding = if crate::cli::native_auth::active().is_none() {
+        capture_legacy_auth_binding(&profile_name, account_id.as_deref(), None)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     astra_services::configure_local_owner_scope(owner_scope);
     let identity = CliProfileIdentity {
         profile_name,
         account_id,
         local_owner_id,
+        legacy_binding,
     };
     match CLI_PROFILE_IDENTITY.write() {
         Ok(mut current) => *current = Some(identity),
@@ -483,40 +533,129 @@ pub(crate) fn recovery_cli(
 /// either the old matching owner/token pair, the new matching pair, or no
 /// token; it can never send one owner's outbox with another owner's token.
 pub(crate) fn cli_owner_auth_snapshot() -> CliOwnerAuthSnapshot {
+    match try_cli_owner_auth_snapshot(false) {
+        Ok(snapshot) => {
+            remember_legacy_binding(&snapshot);
+            snapshot
+        }
+        Err(error) => {
+            let busy = error == astra_credentials::native::AccessMiss::CredentialBusy;
+            let installed = current_cli_profile_identity();
+            cli_owner_auth_snapshot_with(
+                |profile, account| {
+                    Ok::<_, std::convert::Infallible>(installed.as_ref().and_then(|identity| {
+                        (busy
+                            && identity.profile_name == profile
+                            && identity.account_id.as_deref() == account)
+                            .then(|| identity.legacy_binding.clone())
+                            .flatten()
+                            .filter(|binding| binding.is_active())
+                    }))
+                },
+                |binding| Ok(busy.then(|| binding.bound_account_id().to_owned())),
+            )
+            .unwrap()
+        }
+    }
+}
+
+/// Capture the presented owner without waiting for a credential file lock.
+/// Native authentication retains precedence over an environment bearer.
+pub(crate) fn try_presented_owner_auth_snapshot()
+-> Result<CliOwnerAuthSnapshot, astra_credentials::native::AccessMiss> {
+    let snapshot = try_cli_owner_auth_snapshot(true)?;
+    if snapshot.legacy_binding.is_some() {
+        remember_legacy_binding(&snapshot);
+    }
+    Ok(snapshot)
+}
+
+fn remember_legacy_binding(snapshot: &CliOwnerAuthSnapshot) {
+    // Keep the already-bound login available while a different process holds
+    // the credential lock. Effects still revalidate the store.
+    let Some(binding) = &snapshot.legacy_binding else {
+        return;
+    };
+    let mut current = match CLI_PROFILE_IDENTITY.write() {
+        Ok(current) => current,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(identity) = current.as_mut()
+        && snapshot.profile_name.as_deref() == Some(identity.profile_name.as_str())
+        && snapshot.server_account_id == identity.account_id
+        && binding.is_active()
+    {
+        identity.legacy_binding = Some(binding.clone());
+    }
+}
+
+fn try_cli_owner_auth_snapshot(
+    skip_legacy_for_environment: bool,
+) -> Result<CliOwnerAuthSnapshot, astra_credentials::native::AccessMiss> {
+    use astra_credentials::native::AccessMiss;
+
+    cli_owner_auth_snapshot_with(
+        |profile, account| {
+            if skip_legacy_for_environment
+                && crate::cli::session::session_runtime::has_environment_access_token()
+            {
+                Ok(None)
+            } else {
+                capture_legacy_auth_binding(profile, account, None).map_err(|error| match error {
+                    astra_credentials::CredentialError::Io { source, .. }
+                        if source.kind() == std::io::ErrorKind::WouldBlock =>
+                    {
+                        AccessMiss::CredentialBusy
+                    }
+                    _ => AccessMiss::Unavailable,
+                })
+            }
+        },
+        |binding| {
+            binding
+                .try_account_id()
+                .map(Some)
+                .map_err(|error| error.access_miss())
+        },
+    )
+}
+
+fn cli_owner_auth_snapshot_with<E>(
+    legacy: impl FnOnce(&str, Option<&str>) -> Result<Option<std::sync::Arc<LegacyAuthBinding>>, E>,
+    native_account: impl FnOnce(&crate::cli::native_auth::Binding) -> Result<Option<String>, E>,
+) -> Result<CliOwnerAuthSnapshot, E> {
     let Some(identity) = current_cli_profile_identity() else {
-        return CliOwnerAuthSnapshot {
+        return Ok(CliOwnerAuthSnapshot {
             owner_scope: astra_services::local_owner_scope(),
             profile_name: None,
             server_account_id: None,
             legacy_binding: None,
             native_binding: None,
-        };
+        });
     };
     let owner_scope = astra_services::OwnerScope::user(identity.local_owner_id.clone())
         .expect("installed CLI owner identity is valid");
     let native_binding = crate::cli::native_auth::active();
     if let Some(binding) = &native_binding {
         let matches_owner = binding.profile_name() == identity.profile_name
-            && binding
-                .account_id()
-                .is_ok_and(|account_id| Some(account_id) == identity.account_id);
-        return CliOwnerAuthSnapshot {
+            && native_account(binding)?
+                .is_some_and(|account_id| Some(account_id) == identity.account_id);
+        return Ok(CliOwnerAuthSnapshot {
             owner_scope,
             profile_name: Some(identity.profile_name),
             server_account_id: identity.account_id.filter(|_| matches_owner),
             legacy_binding: None,
             native_binding: matches_owner.then(|| binding.clone()),
-        };
+        });
     }
-    let legacy_binding =
-        legacy_auth_binding(&identity.profile_name, identity.account_id.as_deref());
-    CliOwnerAuthSnapshot {
+    let legacy_binding = legacy(&identity.profile_name, identity.account_id.as_deref())?;
+    Ok(CliOwnerAuthSnapshot {
         owner_scope,
         profile_name: Some(identity.profile_name),
         server_account_id: identity.account_id,
         legacy_binding,
         native_binding: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -580,6 +719,9 @@ pub(crate) fn configure_cli_profile_identity(
 }
 
 pub(crate) fn bound_profile_access_token(profile: &Profile) -> Option<&str> {
+    if profile.refresh_pending {
+        return None;
+    }
     profile
         .account_id
         .as_deref()
@@ -1455,6 +1597,122 @@ mod tests {
             .expect("enqueue B");
         assert_eq!(outbox_a.status().expect("status A").pending, 1);
         assert_eq!(outbox_b.status().expect("status B").pending, 1);
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn nonblocking_owner_capture_does_not_wait_for_a_registry_user_blocked_on_file() {
+        use fs2::FileExt;
+        use std::sync::{TryLockError, mpsc};
+        use std::time::{Duration, Instant};
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let _identity =
+            install_cli_profile_identity_for_test("profile-a", Some("account-a")).unwrap();
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "profile-a".into(),
+            Profile {
+                account_id: Some("account-a".into()),
+                access_token: Some("access-a".into()),
+                refresh_token: Some("refresh-a".into()),
+                ..Default::default()
+            },
+        );
+        save_credentials(&credentials).unwrap();
+        let bound = super::cli_owner_auth_snapshot();
+        assert!(bound.legacy_binding.is_some());
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(super::credential_store().path().with_extension("json.lock"))
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        let blocking = std::thread::spawn(|| {
+            let _bindings = super::LEGACY_AUTH_BINDINGS.lock().unwrap();
+            super::credential_store().load()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                super::LEGACY_AUTH_BINDINGS.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "registry owner did not start");
+            std::thread::yield_now();
+        }
+
+        let (sent, received) = mpsc::channel();
+        let capture = std::thread::spawn(move || {
+            let result = super::try_presented_owner_auth_snapshot().map(|_| ());
+            let snapshot = super::cli_owner_auth_snapshot();
+            sent.send((result, snapshot)).unwrap();
+        });
+        let early = received.recv_timeout(Duration::from_secs(1));
+        drop(file);
+        blocking.join().unwrap().unwrap();
+        capture.join().unwrap();
+        assert!(
+            matches!(
+                &early,
+                Ok((
+                    Err(astra_credentials::native::AccessMiss::CredentialBusy),
+                    _
+                ))
+            ),
+            "nonblocking capture waited for the registry owner"
+        );
+        let (_, snapshot) = early.unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            bound.legacy_binding.as_ref().unwrap(),
+            snapshot.legacy_binding.as_ref().unwrap()
+        ));
+        assert!(super::try_presented_owner_auth_snapshot().is_ok());
+    }
+
+    #[cfg(unix)]
+    #[serial_test::serial]
+    #[test]
+    fn stale_unbound_snapshot_cannot_clear_a_new_login_binding() {
+        use fs2::FileExt;
+
+        let _credentials = crate::tests::isolate_credentials();
+        let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let _identity = install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+        let stale = super::cli_owner_auth_snapshot();
+        assert!(stale.legacy_binding.is_none());
+        crate::cli::auth_flow::save_profile_auth_tokens(
+            Some("default"),
+            "user",
+            &crate::cli::auth_flow::AuthTokenPayload {
+                user_id: "owner".into(),
+                access_token: "fresh-access".into(),
+                refresh_token: "fresh-refresh".into(),
+            },
+        )
+        .unwrap();
+        let current = super::cli_owner_auth_snapshot();
+        super::remember_legacy_binding(&stale);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(super::credential_store().path().with_extension("json.lock"))
+            .unwrap();
+        FileExt::lock_exclusive(&file).unwrap();
+        let during_lock = super::cli_owner_auth_snapshot();
+        drop(file);
+        assert!(std::sync::Arc::ptr_eq(
+            current.legacy_binding.as_ref().unwrap(),
+            during_lock
+                .legacy_binding
+                .as_ref()
+                .expect("stale unbound snapshot cleared the new login")
+        ));
     }
 
     #[serial_test::serial]
@@ -2571,8 +2829,10 @@ mod tests {
             account_id: Some("account-1".into()),
             access_token: Some("sk-secret-token-12345".into()),
             refresh_token: Some("rt-refresh-abcdef".into()),
+            auth_generation: Some("private-generation".into()),
             last_session_id: Some("sess-001".into()),
             memoria_api_key: Some("mem-key-xyz".into()),
+            refresh_pending: false,
         };
         let dbg = format!("{:?}", profile);
         assert!(dbg.contains("alice"), "username should be visible");
@@ -2583,6 +2843,10 @@ mod tests {
         assert!(dbg.contains("sess-001"), "session_id should be visible");
         assert!(!dbg.contains("sk-secret"), "access_token must be masked");
         assert!(!dbg.contains("rt-refresh"), "refresh_token must be masked");
+        assert!(
+            !dbg.contains("private-generation"),
+            "auth generation must be masked"
+        );
         assert!(!dbg.contains("mem-key"), "memoria_api_key must be masked");
         assert!(dbg.contains("***"), "masked fields should show ***");
     }

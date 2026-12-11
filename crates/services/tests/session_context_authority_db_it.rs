@@ -32,7 +32,9 @@ async fn canonical_commit_releases_only_its_own_completed_writer() {
         None,
         AuthorityEpochsV1::default(),
     );
-    let coordinator = DatabaseSessionContextCoordinator::new(pool.clone());
+    let (notices, mut notice_rx) = tokio::sync::broadcast::channel(8);
+    let coordinator =
+        DatabaseSessionContextCoordinator::new(pool.clone()).with_capacity_notices(notices);
     let (lease, reservation) = match coordinator
         .acquire_writer_and_reserve_turn(
             &key,
@@ -72,11 +74,26 @@ async fn canonical_commit_releases_only_its_own_completed_writer() {
         Some(lease)
     );
     assert!(coordinator.load_head(&key).await.unwrap().is_none());
+    assert!(matches!(
+        notice_rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     let (first, concurrent_retry) = tokio::join!(
         coordinator.commit_turn_and_release_writer(&reservation, delta(1), "commit-1"),
         coordinator.commit_turn_and_release_writer(&reservation, delta(1), "commit-1"),
     );
     let outcomes = [first.unwrap(), concurrent_retry.unwrap()];
+    let notice = notice_rx
+        .try_recv()
+        .expect("committed writer release emits a hint");
+    assert_eq!(
+        (notice.user_id, notice.session_id, notice.capacity_changed),
+        (owner.clone(), session.clone(), true)
+    );
+    assert!(matches!(
+        notice_rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     assert_eq!(
         outcomes
             .iter()
@@ -148,6 +165,10 @@ async fn canonical_commit_releases_only_its_own_completed_writer() {
         coordinator.load_active_writer(&key).await.unwrap(),
         Some(next_lease.clone())
     );
+    assert!(matches!(
+        notice_rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     // The next reservation must still be valid, not just the writer row.
     let next_cursor = match coordinator
         .commit_turn(&next_reservation, delta(2), "commit-2")

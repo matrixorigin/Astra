@@ -14,12 +14,13 @@ use std::time::Duration;
 const STATE_OPEN: u8 = 0;
 const STATE_CLOSED: u8 = 1;
 const STATE_FAILED: u8 = 2;
+const STDERR_DIAGNOSTIC_MAX_BYTES: usize = 16 * 1024;
 
 static STDOUT_STATE: AtomicU8 = AtomicU8::new(STATE_OPEN);
 static STDERR_DIAGNOSTICS: Mutex<Option<StderrDiagnostics>> = Mutex::new(None);
 
 struct StderrDiagnostics {
-    lines: mpsc::SyncSender<&'static str>,
+    lines: mpsc::SyncSender<String>,
     finished: mpsc::Receiver<()>,
 }
 
@@ -253,14 +254,15 @@ pub(crate) fn try_write_stderr_line(_text: &str) -> bool {
     false
 }
 
-/// Queue a human diagnostic without blocking the stream on a slow stderr.
-pub(crate) fn queue_stderr_diagnostic(text: &'static str) {
+/// Queue a bounded human diagnostic without blocking on a slow stderr.
+/// Returns false if the queue or its consumer is unavailable.
+pub(crate) fn queue_stderr_diagnostic(text: impl Into<String>) -> bool {
     let mut writer = astra_core::sync_poison::recover_mutex_lock(&STDERR_DIAGNOSTICS);
     if writer.is_none() {
         let Ok(mut stderr) = duplicate_stderr() else {
-            return;
+            return false;
         };
-        let (lines, pending) = mpsc::sync_channel::<&'static str>(16);
+        let (lines, pending) = mpsc::sync_channel::<String>(16);
         let (complete, finished) = mpsc::channel();
         // A blocked diagnostic must neither hold the stdio stderr lock nor
         // hold up Tokio shutdown. The process can exit with this worker blocked.
@@ -276,13 +278,23 @@ pub(crate) fn queue_stderr_diagnostic(text: &'static str) {
             })
             .is_err()
         {
-            return;
+            return false;
         }
         *writer = Some(StderrDiagnostics { lines, finished });
     }
-    if let Some(writer) = writer.as_ref() {
-        let _ = writer.lines.try_send(text);
-    }
+    let text = text.into();
+    let text = if text.len() > STDERR_DIAGNOSTIC_MAX_BYTES {
+        let mut end = STDERR_DIAGNOSTIC_MAX_BYTES - '…'.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &text[..end])
+    } else {
+        text
+    };
+    writer
+        .as_ref()
+        .is_some_and(|writer| writer.lines.try_send(text).is_ok())
 }
 
 #[cfg(unix)]

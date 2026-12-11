@@ -502,6 +502,61 @@ remote run remains protected by Server session-slot admission. An unconfirmed
 local execution or failed owner cleanup is not treated as a clean stream
 failure and retains its local exclusion until its own authority settles.
 
+When the Server definitively rejects a new TUI message because a Run or a
+transient writer still owns the Session, the TUI holds that unadmitted message in
+memory and signals its existing Session observer to refresh. This coalesced wake
+uses the observer's normal rate limit and backoff; it may trigger an additional
+read but adds no separate polling path. The Run tree includes a derived
+`run_execution_active` hint from the same rows: a live executor lease and a
+durable active child still count even when the displayed status is terminal.
+While a message is waiting, a visible active Run triggers a coalesced refresh
+at the normal active-Run interval; without a queued message the existing
+observation cadence is unchanged. An incomplete tree cannot prove the absence
+of an unseen Run. The hint does not cover writers or reservations, and the
+Server still decides admission. A queued input subscribes to confirmed releases
+through the existing scoped observation stream, including when the release races
+the busy response. Other observers do not receive these notices. Admission
+notices and capacity hints use separate bounded buffers for local and peer
+delivery: a lost admission invalidates observation, while a lost capacity hint
+falls back to the existing safety read. There is no ordering guarantee between
+the two types, and a hint cannot grant admission. The first two busy rejections
+can request a coalesced refresh. If a notification is lost, a
+lease expires, or the stream is unavailable, later retries use existing safety
+reads and may wait for the normal 15- or 60-second observation cadence. Each
+retry repeats the existing admission SQL. The release itself adds no SQL, while
+establishing the observation stream and reauthorizing a delivered notice use
+the existing authentication and session-resolution paths. The input remains
+queued until admission, cancellation, or a non-retryable failure. Stopping the
+wait returns it to the composer. A 401 refreshes only the owner bound to the
+rejected bearer. Proven temporary credential and Run-tree failures keep the
+message queued. Native credential rotation uses its existing durable intent.
+Messages queued during an active turn retain that turn's login and Session
+through handoff. If either changes, unsent input is kept for review instead of
+being automatically sent under the replacement authority. A confirmed token
+rotation for the same login continues normally.
+Legacy credentials record the same uncertainty in their existing credential
+file and coordinate refresh across updated processes that share that file. A
+stalled legacy refresh has a bounded HTTP deadline. If its outcome cannot be
+established, it is not replayed and the user must sign in again. Independently
+copied credentials on another machine are outside this local fence. This path
+neither cancels the earlier Run nor
+replays its message or tools. The snapshot is a retry hint, not proof that
+execution or external effects have settled. A lost executor stream is not
+reattached by this mechanism. For restored Sessions, a rejected stale cursor
+uses the existing continuation refresh before retry; that cold path reads the
+canonical history from the Server.
+
+When a credential file is temporarily locked before a TUI turn starts, the
+already-bound login is retained while its credential is checked without
+blocking the terminal. The pending input remains in memory and retries after
+the lock becomes available; the user can continue typing or stop the wait. A
+stopped wait restores the unsent input. A replacement login is not adopted by
+that pending turn, even when it belongs to the same account. Before refresh
+dispatch, cancelling a credential read does not leave a worker waiting on the
+file lock. An already dispatched refresh retains its settlement owner. The
+same wait covers a sign-in connection failure that proves the refresh request
+did not reach its issuer; an unconfirmed refresh is never retried.
+
 CLI stream output, live guidance, and tool lifecycle events share their
 delivery order. If an observer remains unable to receive events, the client
 stops the physical stream with an explicit observer error; the error does not

@@ -120,6 +120,11 @@ pub struct SessionRunTreeSnapshot {
     pub observed_at: String,
     pub node_limit: u32,
     pub truncated: bool,
+    /// Whether a visible durable run still occupies the session execution
+    /// slot. False is reported only for a complete tree. This is a read hint;
+    /// admission also checks writers, reservations, and concurrent changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_execution_active: Option<bool>,
     pub runs: Vec<SessionRunNode>,
 }
 
@@ -136,6 +141,7 @@ mod tests {
             observed_at: "2026-07-11T00:00:00Z".into(),
             node_limit: 200,
             truncated: false,
+            run_execution_active: Some(true),
             runs: vec![SessionRunNode {
                 run_id: "child-1".into(),
                 parent_run_id: Some("root-1".into()),
