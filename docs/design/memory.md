@@ -68,10 +68,12 @@ Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
 background extraction queue or discovery scan. Ordinary model preparation does
 not implicitly recall long-term memories. Context compaction can still read
-session-scoped working memories under the current read grant. When bounded retrieval
-reaches its limit, a volatile context notice tells the model that other working
-memories may be missing and can be recalled when relevant, subject to the
-available context budget. The notice does not trigger reads beyond the existing
+session-scoped working memories under the current read grant. When bounded
+retrieval reaches its limit or a record does not fit the memory budget, a
+volatile context notice tells the model that working memories may be missing
+and can be recalled when relevant, subject to the available context budget.
+Oversized records are omitted so smaller complete records can still fit. The
+notice does not trigger reads beyond the existing
 retrieval bound or guarantee automatic inclusion. Session restore uses the
 canonical conversation without waiting for optional memory. A model-selected
 memory operation can add a tool round trip, and its actual work is subject to
@@ -127,7 +129,8 @@ that did not fit, and reports when the working-memory check was unavailable;
 neither establishes that a candidate matches the query. A confirmed write
 receipt includes its ID, which can be expanded directly.
 Ordinary recall keeps its query and filters; query text does not select a
-different operation.
+different operation. Memoria does not support `min_confidence` on retrieve or
+search, so Astra rejects it rather than silently returning unfiltered results.
 
 Snapshot, branch and health management also resolve the current grant and
 workspace scope. Until [Memoria #589](https://github.com/matrixorigin/memoria/issues/589)

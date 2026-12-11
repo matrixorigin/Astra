@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use super::compaction::CompactResult;
 use super::compaction::compact_tiered_impl;
 use crate::prompts::{CompactConfig, CompactionTier};
-use astra_text_utils::str_preview::truncate_str;
 use astra_turn_core::cloud_summary::SummaryLlmClient;
 
 /// Bind the configured provider to the authenticated owner and Session.
@@ -717,15 +716,17 @@ impl MemoriaPort for HttpMemoriaPort {
 fn build_retrieved_working_memory_entries(
     memories: &[MemoriaMemory],
     max_tokens: usize,
+    more_may_exist: bool,
 ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
     if max_tokens == 0 {
         return Vec::new();
     }
 
-    let mut entries = Vec::new();
+    let mut candidates = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_content = std::collections::HashSet::new();
-    let mut remaining_tokens = max_tokens;
+    let mut candidate_tokens = 0_usize;
+    let mut omitted = more_may_exist;
 
     for memory in memories {
         if memory.memory_type != "working" {
@@ -733,11 +734,11 @@ fn build_retrieved_working_memory_entries(
         }
         let memory_id = memory.memory_id.trim();
         let content = memory.content.trim();
-        if memory_id.is_empty()
-            || content.is_empty()
-            || !seen_ids.insert(memory_id.to_string())
-            || !seen_content.insert(content.to_string())
-        {
+        if memory_id.is_empty() || content.is_empty() {
+            omitted = true;
+            continue;
+        }
+        if !seen_ids.insert(memory_id.to_string()) || !seen_content.insert(content.to_string()) {
             continue;
         }
 
@@ -746,34 +747,54 @@ fn build_retrieved_working_memory_entries(
             "Current-session working-memory evidence. It may be incomplete or stale; the latest user request and live tool results take precedence.\n{content}{freshness}"
         );
         let estimated_tokens = crate::prompts::estimate_str_tokens(&evidence).max(1);
-        let bounded_content = if estimated_tokens > remaining_tokens {
-            if !entries.is_empty() {
-                break;
-            }
-            truncate_str(&evidence, remaining_tokens.saturating_mul(4).max(1))
-        } else {
-            evidence
-        };
-        let bounded_tokens = crate::prompts::estimate_str_tokens(&bounded_content).max(1);
-        if bounded_tokens > remaining_tokens {
-            break;
+        if estimated_tokens > max_tokens {
+            omitted = true;
+            continue;
         }
 
         let score = memory
             .retrieval_score
             .filter(|score| score.is_finite())
             .unwrap_or(0.0);
-        entries.push(
-            astra_turn_core::context_sources::MemoryEntry::scored(bounded_content, score)
+        candidate_tokens = candidate_tokens.saturating_add(estimated_tokens);
+        candidates.push(
+            astra_turn_core::context_sources::MemoryEntry::scored(evidence, score)
                 .with_memory_identity(memory_id, "working")
-                .with_source("memoria.compaction_working"),
+                .with_source("memoria.compaction_working")
+                .with_token_estimate(u32::try_from(estimated_tokens).unwrap_or(u32::MAX)),
         );
-        remaining_tokens = remaining_tokens.saturating_sub(bounded_tokens);
-        if remaining_tokens == 0 {
-            break;
-        }
     }
 
+    // Account for the notice before selecting candidates, so a large earlier
+    // record cannot displace both the notice and a smaller useful record.
+    let notice = (omitted || candidate_tokens > max_tokens)
+        .then(|| {
+            astra_turn_core::context_sources::MemoryEntry::scored(
+                concat!(
+                    "Some session working memories may be missing from this context; ",
+                    "use the memory tool to recall them if relevant."
+                ),
+                1.0,
+            )
+            .with_source("memoria.compaction_inventory_notice")
+        })
+        .filter(|entry| entry.token_estimate as usize <= max_tokens);
+    let mut remaining_tokens = max_tokens.saturating_sub(
+        notice
+            .as_ref()
+            .map_or(0, |entry| entry.token_estimate as usize),
+    );
+    let mut entries = Vec::new();
+    for entry in candidates {
+        let tokens = entry.token_estimate as usize;
+        if tokens <= remaining_tokens {
+            remaining_tokens -= tokens;
+            entries.push(entry);
+        }
+    }
+    if let Some(notice) = notice {
+        entries.push(notice);
+    }
     entries
 }
 
@@ -943,32 +964,11 @@ pub async fn compact_with_memoria(
     } else {
         Vec::new()
     };
-    // A full bounded retrieval cannot prove that the session has no other
-    // memories. Keep this evidence in the existing volatile context lane
-    // without adding another database read.
-    let notice = (config.max_memories > 0 && memories.len() >= config.max_memories)
-        .then(|| {
-            astra_turn_core::context_sources::MemoryEntry::scored(
-                concat!(
-                    "The session working-memory retrieval reached its limit. ",
-                    "Other saved working memories may be missing from this context; ",
-                    "use the memory tool to recall them if relevant."
-                ),
-                1.0,
-            )
-            .with_source("memoria.compaction_inventory_notice")
-        })
-        .filter(|entry| entry.token_estimate as usize <= config.max_memory_tokens);
-    let notice_tokens = notice
-        .as_ref()
-        .map_or(0, |entry| entry.token_estimate as usize);
-    let mut retrieved_memory_entries = build_retrieved_working_memory_entries(
+    let retrieved_memory_entries = build_retrieved_working_memory_entries(
         &memories,
-        config.max_memory_tokens.saturating_sub(notice_tokens),
+        config.max_memory_tokens,
+        config.max_memories > 0 && memories.len() >= config.max_memories,
     );
-    if let Some(notice) = notice {
-        retrieved_memory_entries.push(notice);
-    }
     let memory_chars = retrieved_memory_entries
         .iter()
         .map(|entry| {
@@ -1280,7 +1280,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let entries = build_retrieved_working_memory_entries(&memories, 1_000);
+        let entries = build_retrieved_working_memory_entries(&memories, 1_000, false);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].memory_id.as_deref(), Some("working-1"));
         assert!(entries[0].content.contains("Continue the migration"));
@@ -1393,6 +1393,107 @@ mod tests {
                 .content
                 .contains("server route still needs verification")
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_reports_budget_omissions_and_keeps_smaller_memories() {
+        let params = MemoriaCompactParams {
+            budget_chars: 10_000,
+            keep_chars: 2_000,
+            tier: CompactionTier::CompactHistory,
+            keep_recent_turns: 4,
+            current_tokens: 6_000,
+        };
+        let working = |id: &str, content: String| MemoriaMemory {
+            memory_id: id.into(),
+            content,
+            memory_type: "working".into(),
+            session_id: Some("sess1".into()),
+            ..Default::default()
+        };
+        for oversized in ["a".repeat(20_000), "\u{72b6}\u{6001}".repeat(4_000)] {
+            let mock = MockMemoriaPort::new(vec![
+                working("long", oversized),
+                working("short", "Verify the server route".into()),
+            ]);
+            let result = compact_with_memoria(
+                &[user("continue")],
+                Some("sess1"),
+                &MemoriaCompactConfig::default(),
+                &params,
+                Some(&mock),
+                None,
+                None,
+            )
+            .await;
+            let entries = &result.retrieved_memory_entries;
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.memory_id.as_deref() == Some("short"))
+            );
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.memory_id.as_deref() == Some("long"))
+            );
+            assert!(entries.iter().any(|entry| entry.source.as_deref()
+                == Some("memoria.compaction_inventory_notice")
+                && entry.content.contains("may be missing")));
+            assert!(
+                entries
+                    .iter()
+                    .map(|entry| entry.token_estimate as usize)
+                    .sum::<usize>()
+                    <= 4_000
+            );
+            assert_eq!(
+                mock.admissions.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+
+        let mock = MockMemoriaPort::new(vec![
+            working("almost-full", "a".repeat(250)),
+            working("short", "Verify".into()),
+        ]);
+        let result = compact_with_memoria(
+            &[user("continue")],
+            Some("sess1"),
+            &MemoriaCompactConfig {
+                max_memory_tokens: 100,
+                ..Default::default()
+            },
+            &params,
+            Some(&mock),
+            None,
+            None,
+        )
+        .await;
+        assert!(result.retrieved_memory_entries.iter().any(|entry|
+            entry.source.as_deref() == Some("memoria.compaction_inventory_notice")));
+        assert!(
+            result
+                .retrieved_memory_entries
+                .iter()
+                .any(|entry| entry.memory_id.as_deref() == Some("short"))
+        );
+        assert!(
+            result
+                .retrieved_memory_entries
+                .iter()
+                .map(|entry| entry.token_estimate as usize)
+                .sum::<usize>()
+                <= 100
+        );
+
+        let entries = build_retrieved_working_memory_entries(
+            &[working("almost-full", "a".repeat(250))],
+            100,
+            false,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].memory_id.as_deref(), Some("almost-full"));
     }
 
     // ── Summary integration tests ────────────────────────────────────────────

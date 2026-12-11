@@ -2028,9 +2028,6 @@ impl MemoriaToolGateway {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");
                 let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(10);
                 let mut pl = json!({"query": query, "top_k": top_k});
-                if let Some(mc) = args.get("min_confidence").and_then(Value::as_f64) {
-                    pl["min_confidence"] = json!(mc);
-                }
                 inject_identity(&mut pl);
                 // v2 `scope` → v1 `session_scope`. Memoria v1 understands
                 // "prefer" (rank session matches higher, still surface
@@ -2251,6 +2248,9 @@ impl MemoriaToolGateway {
     /// open circuit cannot hide a deterministic, actionable request error.
     pub fn validate_before_side_effects(op: &str, args: &Value) -> Option<Value> {
         match op {
+            "recall" => astra_memoria::validate_recall_filters(args)
+                .err()
+                .map(|error| json!({"error": error})),
             "remember" => {
                 let content = args.get("content").and_then(Value::as_str).unwrap_or("");
                 if content.trim().is_empty() {
@@ -3028,6 +3028,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn strict_recall_retains_ranked_result_when_working_list_is_malformed() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/memories/retrieve"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{
+                "memory_id":"m1", "memory_type":"working", "content":"valid fact",
+                "user_id":"u", "session_id":"s", "retrieval_score":0.8
+            }]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/memories"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{
+                "memory_id":"m1", "memory_type":"working", "content":null,
+                "user_id":"u", "session_id":"s"
+            }], "next_cursor":null})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let port = Arc::new(ToolTransportPort {
+            transport: astra_memoria::MemoriaToolTransport {
+                base_url: server.uri(),
+                credential: "scoped-key".into(),
+                owner_user_id: "u".into(),
+                owner_scoped_master: false,
+            },
+            admission: Arc::new(std::sync::Mutex::new(Vec::new())),
+            denied: None,
+            write_owner: None,
+            after_snapshot: None,
+        });
+        let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
+        let output = gateway
+            .call(
+                "recall",
+                &json!({"query":"context", "scope":"session", "session_id":"s", "user_id":"u"}),
+            )
+            .await;
+        let output: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(output["items"][0]["content"], "valid fact");
+        assert_eq!(output["items"][0]["retrieval_score"], 0.8);
+        assert!(
+            output["astra_memory_reconciliation"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be checked")
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn unsupported_confidence_filter_fails_before_resolving_memory_authority() {
+        let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = Arc::new(ToolTransportPort {
+            transport: astra_memoria::MemoriaToolTransport {
+                base_url: "http://127.0.0.1:9".into(),
+                credential: "scoped-key".into(),
+                owner_user_id: "u".into(),
+                owner_scoped_master: false,
+            },
+            admission: admission.clone(),
+            denied: None,
+            write_owner: None,
+            after_snapshot: None,
+        });
+        let output = MemoriaToolGateway::new(None, None)
+            .with_memoria_port(port)
+            .call("recall", &json!({"query":"context", "min_confidence":0.9}))
+            .await;
+        assert!(
+            output.contains("does not support min_confidence"),
+            "{output}"
+        );
+        assert!(admission.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn strict_recall_preserves_scope_and_limit_and_reports_degraded_reads() {
         use wiremock::matchers::{body_partial_json, query_param};
         let server = MockServer::start().await;
@@ -3439,10 +3517,6 @@ mod tests {
         assert_eq!(pl["session_id"], "user-42");
         assert_eq!(pl["user_id"], "user-42");
         assert_eq!(pl["query"], "rust patterns");
-        assert!(
-            pl.get("min_confidence").is_none(),
-            "min_confidence should only be sent when explicitly provided"
-        );
 
         // search
         let (_, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "recall", &args);
@@ -3504,17 +3578,6 @@ mod tests {
         let (_, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "recall", &args);
         assert!(pl.get("session_id").is_none());
         assert!(pl.get("user_id").is_none());
-        assert!(
-            pl.get("min_confidence").is_none(),
-            "min_confidence omitted when not provided"
-        );
-    }
-
-    #[test]
-    fn build_direct_request_retrieve_respects_explicit_min_confidence() {
-        let args = json!({"query": "q", "min_confidence": 0.7});
-        let (_, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "recall", &args);
-        assert_eq!(pl["min_confidence"], json!(0.7));
     }
 
     #[test]
@@ -3689,9 +3752,9 @@ mod tests {
         ]}"#;
         let working = r#"{"items":[
             {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s","content":"current"},
-            {"memory_id":"working-2","memory_type":"working","user_id":"u","session_id":"s"},
+            {"memory_id":"working-2","memory_type":"working","content":"second","user_id":"u","session_id":"s"},
             {"memory_id":"episodic-2","memory_type":"episodic","user_id":"u","session_id":"s"},
-            {"memory_id":"working-3","memory_type":"working","user_id":"u","session_id":"s"}
+            {"memory_id":"working-3","memory_type":"working","content":"third","user_id":"u","session_id":"s"}
         ]}"#;
         let args = json!({"scope":"session", "session_id":"s", "user_id":"u", "top_k":3});
 
@@ -3709,7 +3772,7 @@ mod tests {
     #[test]
     fn strict_recall_working_reconciliation_preserves_transport_for_caller_validation() {
         let original = r#"{"memories":[{"memory_id":"m1","memory_type":"episodic","user_id":"u","session_id":"s"}]}"#;
-        let foreign = r#"{"memories":[{"memory_id":"m2","memory_type":"working","user_id":"other","session_id":"s"}]}"#;
+        let foreign = r#"{"memories":[{"memory_id":"m2","memory_type":"working","content":"other","user_id":"other","session_id":"s"}]}"#;
         let args = json!({"scope":"session", "session_id":"s", "user_id":"u"});
         let merged = merge_strict_recall_working_memory(original, foreign, &args);
         let merged: Value = serde_json::from_str(&merged).unwrap();

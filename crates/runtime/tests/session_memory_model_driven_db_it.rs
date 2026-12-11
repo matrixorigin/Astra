@@ -260,6 +260,24 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
         assert_eq!(calls[0].0, user.user_id);
         assert_eq!(calls[0].1["session_id"], second);
     }
+    for path in ["/memory/retrieve", "/memory/search"] {
+        let (status, result) = request(
+            app.clone(),
+            &tokens.access_token,
+            "POST",
+            path,
+            json!({"query":"context", "min_confidence":0.9}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+        assert!(
+            result
+                .to_string()
+                .contains("does not support min_confidence")
+        );
+    }
+    assert!(recall_queries.lock().unwrap().is_empty());
+    assert_eq!(list_calls.load(Ordering::SeqCst), 0);
     // A generic recall whose query happens to be the old snapshot marker must
     // reach semantic retrieval and keep subject/branch on reconciliation.
     *listed.lock().unwrap() = vec![
@@ -317,6 +335,26 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(!result.to_string().contains("foreign-"));
+    assert!(
+        result["astra_memory_reconciliation"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be checked")
+    );
+    *listed.lock().unwrap() = vec![json!({
+        "memory_id":"malformed", "user_id":user.user_id, "session_id":second,
+        "memory_type":"working", "content":null
+    })];
+    let (status, result) = request(
+        app.clone(),
+        &tokens.access_token,
+        "POST",
+        "/memory/retrieve",
+        json!({"query":"ordinary", "session_id":second, "session_scope":"only"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["memories"], json!([]));
     assert!(
         result["astra_memory_reconciliation"]["message"]
             .as_str()

@@ -311,6 +311,10 @@ async fn memory_proxy_call_for_user(
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let user_id = &principal.user.user_id;
+    if operation == MemoryAction::Recall {
+        astra_memoria::validate_recall_filters(&body)
+            .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
+    }
     // The authenticated route owns the operation. Record IDs are opaque.
     let requires_write = astra_tools::memoria::memory_operation_requires_write(operation.as_str());
     let requires_read = !requires_write || operation == MemoryAction::Reflect;
@@ -1654,7 +1658,7 @@ mod tests {
         assert_eq!(limit, 100);
         assert_eq!(list["limit"], 50);
         let mut ranked = json!({"items": (0..80).map(|id| json!({"memory_id":format!("ranked-{id}")})).collect::<Vec<_>>()});
-        let working = json!({"items":[{"memory_id":"new-working", "memory_type":"working"}]});
+        let working = json!({"items":[{"memory_id":"new-working", "memory_type":"working", "content":"new fact"}]});
         assert!(astra_memoria::merge_strict_recall_working_memory(
             &mut ranked,
             &working,
@@ -1677,10 +1681,10 @@ mod tests {
         });
         let working = json!({
             "items": [
-                {"memory_id": "existing", "memory_type": "working", "user_id": "user-3", "session_id": "session-7"},
-                {"memory_id": "working-1", "memory_type": "working", "user_id": "user-3", "session_id": "session-7"},
+                {"memory_id": "existing", "memory_type": "working", "content":"existing", "user_id": "user-3", "session_id": "session-7"},
+                {"memory_id": "working-1", "memory_type": "working", "content":"first", "user_id": "user-3", "session_id": "session-7"},
                 {"memory_id": "not-working", "memory_type": "episodic", "user_id": "user-3", "session_id": "session-7"},
-                {"memory_id": "working-2", "memory_type": "working", "user_id": "user-3", "session_id": "session-7"}
+                {"memory_id": "working-2", "memory_type": "working", "content":"second", "user_id": "user-3", "session_id": "session-7"}
             ]
         });
 

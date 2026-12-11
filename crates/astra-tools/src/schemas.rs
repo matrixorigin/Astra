@@ -2555,7 +2555,6 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "description": "Category."
                         },
                         "top_k": {"type": "integer"},
-                        "min_confidence": {"type": "number"},
                         "scope": {
                             "type": "string",
                             "enum": ["all","session"],
@@ -5251,6 +5250,11 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(actions, crate::memory_tool_contract::MEMORY_ACTIONS);
+        assert!(
+            memory["function"]["parameters"]["properties"]
+                .get("min_confidence")
+                .is_none()
+        );
     }
 
     #[test]

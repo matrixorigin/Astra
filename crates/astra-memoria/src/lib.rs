@@ -20,6 +20,20 @@ pub const MAX_STRICT_RECALL_RESULTS: usize = 100;
 pub const MAX_STRICT_RECALL_WORKING_ITEMS: usize = 50;
 const MAX_RECALL_NOTICE_ID_BYTES: usize = 256;
 
+/// Memoria's retrieve and search APIs do not support confidence filtering.
+pub fn validate_recall_filters(request: &Value) -> Result<(), &'static str> {
+    if request
+        .get("min_confidence")
+        .is_some_and(|value| !value.is_null())
+    {
+        Err(
+            "Memory recall does not support min_confidence; omit it and assess the returned evidence.",
+        )
+    } else {
+        Ok(())
+    }
+}
+
 /// Per-operation HTTP authority resolved by the composition-owned memory port.
 ///
 /// The credential is intentionally short-lived at the call site: user-scoped
@@ -212,18 +226,30 @@ pub fn merge_strict_recall_working_memory(
 
     let mut listed = HashMap::new();
     for entry in candidates {
-        if entry.get("memory_type").and_then(Value::as_str) != Some("working") {
-            continue;
+        match entry.get("memory_type").and_then(Value::as_str) {
+            Some("working") => {}
+            Some(_) => continue,
+            None => return note_strict_recall_working_unavailable(payload),
         }
-        let Some(id) = entry.get("memory_id").and_then(Value::as_str) else {
-            more_may_exist = true;
-            continue;
+        let Some(id) = entry
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .filter(|id| validate_memory_id(id).is_ok())
+        else {
+            return note_strict_recall_working_unavailable(payload);
         };
-        if validate_memory_id(id).is_err() {
-            more_may_exist = true;
-            continue;
+        if !entry
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.trim().is_empty())
+        {
+            return note_strict_recall_working_unavailable(payload);
         }
-        listed.entry(id).or_insert(entry);
+        if let Some(previous) = listed.insert(id, entry)
+            && previous != entry
+        {
+            return note_strict_recall_working_unavailable(payload);
+        }
     }
     if listed.is_empty() {
         return more_may_exist
@@ -337,15 +363,14 @@ fn refreshed_working_memory(ranked: &Value, listed: &Value) -> (Value, bool) {
 
 /// Report that the optional current-working-memory read did not complete.
 /// The ranked response remains usable, but may be stale or incomplete.
-pub fn note_strict_recall_working_unavailable(payload: &mut Value) {
-    if strict_recall_entries(payload).is_ok() {
-        set_strict_recall_notice(
+pub fn note_strict_recall_working_unavailable(payload: &mut Value) -> bool {
+    strict_recall_entries(payload).is_ok()
+        && set_strict_recall_notice(
             payload,
             serde_json::json!({
                 "message": "Current session working memories could not be checked; ranked results may be stale or incomplete."
             }),
-        );
-    }
+        )
 }
 
 fn set_strict_recall_notice(payload: &mut Value, notice: Value) -> bool {
@@ -1228,10 +1253,10 @@ mod tests {
         });
         let working = json!({
             "items": [
-                {"memory_id": "working-1", "memory_type": "working", "user_id": "user-1", "session_id": "session-1"},
-                {"memory_id": "working-1", "memory_type": "working", "user_id": "user-1", "session_id": "session-1"},
+                {"memory_id": "working-1", "memory_type": "working", "content": "first", "user_id": "user-1", "session_id": "session-1"},
+                {"memory_id": "working-1", "memory_type": "working", "content": "first", "user_id": "user-1", "session_id": "session-1"},
                 {"memory_id": "episodic-2", "memory_type": "episodic", "user_id": "user-1", "session_id": "session-1"},
-                {"memory_id": "working-2", "memory_type": "working", "user_id": "user-1", "session_id": "session-1"}
+                {"memory_id": "working-2", "memory_type": "working", "content": "second", "user_id": "user-1", "session_id": "session-1"}
             ]
         });
 
@@ -1279,8 +1304,8 @@ mod tests {
     fn strict_recall_reports_unranked_and_incomplete_working_results() {
         let mut response = json!([{"memory_id":"ranked", "memory_type":"episodic"}]);
         let working = json!({"items":[
-            {"memory_id":"recent", "memory_type":"working"},
-            {"memory_id":"extra", "memory_type":"working"}
+            {"memory_id":"recent", "memory_type":"working", "content":"recent fact"},
+            {"memory_id":"extra", "memory_type":"working", "content":"extra fact"}
         ], "next_cursor":null});
         assert!(merge_strict_recall_working_memory(
             &mut response,
@@ -1300,7 +1325,7 @@ mod tests {
 
         let mut response = json!({"items":[{"memory_id":"ranked"}]});
         let working = json!({"items": (0..=MAX_STRICT_RECALL_WORKING_ITEMS)
-            .map(|index| json!({"memory_id":format!("m{index}"), "memory_type":"working"}))
+            .map(|index| json!({"memory_id":format!("m{index}"), "memory_type":"working", "content":"fact"}))
             .collect::<Vec<_>>(), "next_cursor":null});
         assert!(merge_strict_recall_working_memory(
             &mut response,
@@ -1331,7 +1356,7 @@ mod tests {
 
         let mut response = json!({"items":[{"memory_id":"ranked"}]});
         let working = json!({"items":[{
-            "memory_id":"x".repeat(MAX_RECALL_NOTICE_ID_BYTES + 1), "memory_type":"working"
+            "memory_id":"x".repeat(MAX_RECALL_NOTICE_ID_BYTES + 1), "memory_type":"working", "content":"fact"
         }], "next_cursor":null});
         assert!(merge_strict_recall_working_memory(
             &mut response,
@@ -1347,6 +1372,34 @@ mod tests {
             Some(true)
         );
         assert!(response.to_string().len() < 1024);
+    }
+
+    #[test]
+    fn malformed_working_pages_do_not_replace_valid_ranked_results() {
+        let ranked = json!({"items":[{"memory_id":"m1", "content":"ranked fact"}]});
+        for items in [
+            json!([{"memory_id":"m1", "memory_type":"working", "content":null}]),
+            json!([{"memory_id":"m1", "memory_type":"working"}]),
+            json!([{"memory_id":"m1", "memory_type":"working", "content":"  "}]),
+            json!([
+                {"memory_id":"m1", "memory_type":"working", "content":"first"},
+                {"memory_id":"m1", "memory_type":"working", "content":"conflicting"}
+            ]),
+        ] {
+            let mut response = ranked.clone();
+            assert!(merge_strict_recall_working_memory(
+                &mut response,
+                &json!({"items":items, "next_cursor":null}),
+                5
+            ));
+            assert_eq!(response["items"], ranked["items"]);
+            assert!(
+                response["astra_memory_reconciliation"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not be checked")
+            );
+        }
     }
 
     #[test]
