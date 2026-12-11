@@ -79,6 +79,11 @@ the configured backend's capacity. Session deletion removes local session data
 but does not promise to erase remote memories; explicit deletion and Memoria
 retention govern those records.
 
+This design does not migrate or identify records written by the retired
+automatic extractor. Recreating the Astra database does not clear external
+Memoria storage. Deployments must start with clean Memoria data for affected
+owners; otherwise old snapshots may be retrieved as ordinary working memories.
+
 Recall keeps its latest selection for referential follow-ups. A later tool's
 success does not establish usefulness, so it does not generate feedback. Explicit
 feedback remains available. The selection is bounded process-local state; after
