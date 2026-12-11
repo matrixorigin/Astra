@@ -29,7 +29,9 @@ use astra_turn_core::agentic_turn_ingest::{
 };
 use astra_turn_core::compaction_types::{CompactionEvent, CompactionKind, CompactionTier};
 use astra_turn_core::interaction_types::TurnInteractionMode;
-use astra_turn_core::interruption::{InterruptionKind, InterruptionRecord, ResumeAction};
+use astra_turn_core::interruption::{
+    InterruptionKind, InterruptionReason, InterruptionRecord, ResumeAction,
+};
 use astra_turn_types::NormalizedPromptCacheUsage;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -447,11 +449,14 @@ fn finish_direct_child_barrier_incomplete(state: &mut AgenticLoopState, reason: 
     // already produced. Finalization retains provider text as partial output;
     // the interruption carries runtime diagnostics separately.
     if state.interruption.is_none() {
-        state.interruption = Some(InterruptionRecord::new(
-            InterruptionKind::ExecutionIncomplete,
-            ResumeAction::ContinueImmediately,
-            interruption_state_summary(state, Some(reason.to_string())),
-        ));
+        state.interruption = Some(
+            InterruptionRecord::new(
+                InterruptionKind::ExecutionIncomplete,
+                ResumeAction::ContinueImmediately,
+                interruption_state_summary(state, Some(reason.to_string())),
+            )
+            .with_reason(InterruptionReason::EvidenceUnavailable),
+        );
     }
 }
 
@@ -1412,17 +1417,20 @@ fn enforce_explicit_verification_before_text_completion(state: &mut AgenticLoopS
         missing.join(", ")
     );
     state.final_text_streamed = false;
-    state.interruption = Some(InterruptionRecord::new(
-        InterruptionKind::ExecutionIncomplete,
-        ResumeAction::ContinueImmediately,
-        interruption_state_summary(
-            state,
-            Some(format!(
-                "verification contract unmet: {}",
-                missing.join(", ")
-            )),
-        ),
-    ));
+    state.interruption = Some(
+        InterruptionRecord::new(
+            InterruptionKind::ExecutionIncomplete,
+            ResumeAction::ContinueImmediately,
+            interruption_state_summary(
+                state,
+                Some(format!(
+                    "verification contract unmet: {}",
+                    missing.join(", ")
+                )),
+            ),
+        )
+        .with_reason(InterruptionReason::VerificationIncomplete),
+    );
     false
 }
 
@@ -1437,7 +1445,7 @@ pub(crate) fn finish_unavailable_verification(
         InterruptionKind::ExecutionIncomplete,
         ResumeAction::RequiresIntervention { description: "Restore the verification history and its original contract before resuming this execution.".into() },
         interruption_state_summary(state, Some(error.to_string())),
-    ));
+    ).with_reason(InterruptionReason::EvidenceUnavailable));
 }
 
 pub(crate) fn finish_unavailable_policy(
@@ -1447,13 +1455,16 @@ pub(crate) fn finish_unavailable_policy(
     state.final_text_model_item_id = None;
     state.final_text = "The execution evidence could not be continued consistently. Completed tool results are preserved, but the task is not complete.".into();
     state.final_text_streamed = false;
-    state.interruption = Some(InterruptionRecord::new(
-        InterruptionKind::ExecutionIncomplete,
-        ResumeAction::RequiresIntervention {
-            description: "Restore the original execution evidence before resuming.".into(),
-        },
-        interruption_state_summary(state, Some(error.to_string())),
-    ));
+    state.interruption = Some(
+        InterruptionRecord::new(
+            InterruptionKind::ExecutionIncomplete,
+            ResumeAction::RequiresIntervention {
+                description: "Restore the original execution evidence before resuming.".into(),
+            },
+            interruption_state_summary(state, Some(error.to_string())),
+        )
+        .with_reason(InterruptionReason::EvidenceUnavailable),
+    );
 }
 
 /// Close a typed completion-action window after its one attempt.  A matching
@@ -1571,14 +1582,17 @@ pub(crate) fn enforce_completion_action_window_before_text_completion(
             "The bounded completion action was not executed or did not match the declared obligation."
                 .to_string();
         state.final_text_streamed = false;
-        state.interruption = Some(InterruptionRecord::new(
-            InterruptionKind::ExecutionIncomplete,
-            ResumeAction::ContinueImmediately,
-            interruption_state_summary(
-                state,
-                Some("typed completion action was not satisfied".to_string()),
-            ),
-        ));
+        state.interruption = Some(
+            InterruptionRecord::new(
+                InterruptionKind::ExecutionIncomplete,
+                ResumeAction::ContinueImmediately,
+                interruption_state_summary(
+                    state,
+                    Some("typed completion action was not satisfied".to_string()),
+                ),
+            )
+            .with_reason(InterruptionReason::RequiredActionIncomplete),
+        );
         return CompletionActionBoundary::TerminalIncomplete;
     }
 
@@ -1593,14 +1607,17 @@ pub(crate) fn enforce_completion_action_window_before_text_completion(
             "The bounded completion action ran, but the requested work remains unverified ({pending_label})."
         );
         state.final_text_streamed = false;
-        state.interruption = Some(InterruptionRecord::new(
-            InterruptionKind::ExecutionIncomplete,
-            ResumeAction::ContinueImmediately,
-            interruption_state_summary(
-                state,
-                Some("typed completion action did not settle the obligation".to_string()),
-            ),
-        ));
+        state.interruption = Some(
+            InterruptionRecord::new(
+                InterruptionKind::ExecutionIncomplete,
+                ResumeAction::ContinueImmediately,
+                interruption_state_summary(
+                    state,
+                    Some("typed completion action did not settle the obligation".to_string()),
+                ),
+            )
+            .with_reason(InterruptionReason::VerificationIncomplete),
+        );
         return CompletionActionBoundary::TerminalIncomplete;
     }
 
@@ -3163,7 +3180,6 @@ pub(crate) fn apply_acknowledged_user_intents<H: AgenticLoopHost>(
         // effect and completion authority until the bounded classifier owns a
         // new value. Otherwise ReadOnly/MustMutate can leak across user
         // steering and make tool admission contradict the current request.
-        state.begin_observer_guidance(&last_guidance.intent_id);
         state.canonical_turn_chain_id = Some(last_guidance.intent_id.clone());
         state.turn_intent = None;
         state.task_profile.mutates_workspace = false;
@@ -4346,7 +4362,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
     // PR 5a: post-sampling hook. Fires exactly once after a
     // successful turn has been received AND cleanly ingested
     // (non-Fatal outcome), BEFORE any side effects (tool phase,
-    // microcompact prep, memory extraction).
+    // microcompact prep).
     //
     // Fatal ingest outcomes include SSE-embedded rate limits,
     // context-window overflows, and provider 5xx strings. On those,
@@ -10168,6 +10184,13 @@ mod tests {
         assert_eq!(
             state.interruption.as_ref().map(|record| record.kind),
             Some(InterruptionKind::ExecutionIncomplete)
+        );
+        assert_eq!(
+            state
+                .interruption
+                .as_ref()
+                .and_then(|record| record.reason.as_deref()),
+            Some("required_action_incomplete")
         );
     }
 

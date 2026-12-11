@@ -51,6 +51,8 @@ const HEALTH_REQUEST_TIMEOUT_SECS: u64 = 10;
 #[derive(Debug, serde::Deserialize)]
 pub struct MemoryListPage {
     pub items: Vec<Value>,
+    /// A final page explicitly returns null; an absent cursor is not proof of completion.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
     pub next_cursor: Option<String>,
 }
 

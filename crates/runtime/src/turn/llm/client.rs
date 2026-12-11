@@ -37,8 +37,7 @@ mod device;
 mod responses;
 pub(crate) use device::RunDeviceInference;
 
-const INCOMPLETE_TOOL_CONTINUATION_MESSAGE: &str =
-    "Some previous tool results could not be verified. Check their effects, then start a new turn.";
+const INCOMPLETE_TOOL_CONTINUATION_MESSAGE: &str = "Some previous tool results could not be verified. Inspect the recorded calls and their effects before retrying, then start a new turn.";
 
 #[cfg(test)]
 use crate::prompts;
@@ -5779,24 +5778,46 @@ pub(crate) fn prepare_streaming_call_with_origin<'a>(
             "The selected inference protocol is incompatible with this provider",
         ));
     }
-    if call
+    if let Some(group) = call
         .messages
         .iter()
         .rev()
         .take_while(|message| !astra_turn_types::is_human_user_message(message))
-        .any(|message| {
+        .find(|message| {
             message["role"] == "assistant"
                 && message
                     .get(astra_turn_core::prompt_facing::INCOMPLETE_TOOL_GROUP_FIELD)
                     .is_some()
         })
     {
+        // The marker covers a whole provider group; recorded calls in it are
+        // not necessarily the missing calls. Do not expose arguments or guess
+        // which effect occurred.
+        let names: std::collections::BTreeSet<_> = group
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(tool_call_name)
+            .filter_map(canonical_valid_tool_name)
+            .filter(|name| name.len() <= 128 && !name.chars().any(char::is_control))
+            .take(8)
+            .collect();
+        let message = if names.is_empty() {
+            INCOMPLETE_TOOL_CONTINUATION_MESSAGE.to_string()
+        } else {
+            format!(
+                "{} Recorded tool group includes: {}.",
+                INCOMPLETE_TOOL_CONTINUATION_MESSAGE,
+                names.iter().copied().collect::<Vec<_>>().join(", ")
+            )
+        };
         return Err(astra_core::ClassifiedError::new(
-            astra_core::ErrorKind::InvalidRequest,
-            INCOMPLETE_TOOL_CONTINUATION_MESSAGE,
+            astra_core::ErrorKind::ToolOutcomeUnknown,
+            message,
         )
         .with_details_json(
-            json!({"source":"runtime","code":"tool_continuation_incomplete"}).to_string(),
+            json!({"source":"runtime","code":"tool_continuation_incomplete", "tool_group_sample": names}).to_string(),
         ));
     }
     if call
@@ -13170,6 +13191,40 @@ mod tests {
             temperature: None,
             thinking: &ThinkingConfig::Off,
         }
+    }
+
+    #[test]
+    fn incomplete_tool_group_reports_unknown_outcome_without_leaking_arguments() {
+        let messages = vec![
+            json!({"role":"user", "content":"perform the task"}),
+            json!({"role":"assistant", "_astra_incomplete_tool_group":true, "tool_calls":[
+                {"id":"call-a", "type":"function", "function":{"name":"bash", "arguments":"fixture-private-value"}},
+                {"id":"call-b", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}
+            ]}),
+        ];
+        let error = prepare_streaming_call(
+            trace_fixture_call(&messages, "https://example.invalid", "openai"),
+            RuntimeToolChoice::Auto,
+        )
+        .err()
+        .expect("an incomplete group must not be replayed");
+        assert_eq!(error.kind, astra_core::ErrorKind::ToolOutcomeUnknown);
+        assert!(error.message.contains("bash"));
+        assert!(error.message.contains("read_file"));
+        assert!(!error.message.contains("fixture-private-value"));
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["code"], "tool_continuation_incomplete");
+        assert_eq!(details["tool_group_sample"], json!(["bash", "read_file"]));
+        assert!(!details.to_string().contains("fixture-private-value"));
+
+        let clean = vec![json!({"role":"user", "content":"a new task"})];
+        assert!(
+            prepare_streaming_call(
+                trace_fixture_call(&clean, "https://example.invalid", "openai"),
+                RuntimeToolChoice::Auto,
+            )
+            .is_ok()
+        );
     }
 
     async fn call_trace_fixture(

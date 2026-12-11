@@ -335,8 +335,7 @@ authority. Observation loss after admission keeps the existing continuation for
 reconnection rather than treating the Run as failed or dispatching another turn.
 
 The shared loop exit owns terminal rendering, SessionFacts and the final
-checkpoint. Canonical Context retains conversation input; memory extraction
-is owned by explicit Session close/finalize, without a second per-turn handoff. Execution/tool phases return outcomes;
+checkpoint. Canonical Context retains conversation input. Models manage memory through explicit tool calls; Session lifecycle transitions do not schedule extraction. Execution/tool phases return outcomes;
 they do not independently finalize the same turn. A retained input wait keeps
 its unfinished execution and is not a terminal settlement. SessionEnd is emitted
 once at that shared boundary, after cancellation and final text normalization.
@@ -1252,7 +1251,7 @@ run a separate diagnostic repair transaction. They do not create the product
 graph stream, persist its typed facts, or publish a graph artifact. Resume carries the run's
 durable Explain request so recovery cannot accidentally change that capture
 policy. Delegated child runs do not inherit the root's Explain request.
-hook DB writes, observer extraction, and auxiliary events keep their existing
+Hook DB writes and auxiliary events keep their existing
 owners. Removing the unused snapshot-link updater does not remove context
 snapshots or their introspection reads. Automatic request/response attribution
 requires exact owned capture identities; it must not infer links from the latest

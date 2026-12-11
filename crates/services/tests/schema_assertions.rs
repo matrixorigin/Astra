@@ -167,9 +167,15 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .await
         .expect("load generated core schema table authority");
     assert!(
-        contracts.len() == 67,
+        contracts.len() == 66,
         "bootstrap must publish the complete generated authority, got {} claims",
         contracts.len()
+    );
+    assert!(
+        contracts
+            .iter()
+            .all(|table| table.name != "agent_session_memory_work"),
+        "retired memory work must not be part of the fresh schema"
     );
     let missing = contracts
         .iter()
@@ -656,7 +662,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .await
         .unwrap();
 
-    sqlx::query("UPDATE astra_schema_contracts SET contract_version = '2026-10-29-v116' WHERE component = 'astra-core'")
+    sqlx::query("UPDATE astra_schema_contracts SET contract_version = '2026-12-01-v135' WHERE component = 'astra-core'")
         .execute(pool.get()).await.unwrap();
     let error = ensure_core_schema(&settings, &bootstrap_catalog)
         .await
@@ -669,7 +675,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     .fetch_one(pool.get())
     .await
     .unwrap();
-    assert_eq!(unchanged, "2026-10-29-v116");
+    assert_eq!(unchanged, "2026-12-01-v135");
 
     sqlx::query(
         "UPDATE astra_schema_contracts SET contract_version = ? WHERE component = 'astra-core'",

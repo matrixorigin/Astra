@@ -53,7 +53,6 @@ class CapacityProbeTests(unittest.TestCase):
                     "# TYPE astra_capacity_run_slots_total gauge",
                     "astra_capacity_run_slots_total 100",
                     'astra_run_admission_attempts_total{outcome="timeout"} 2',
-                    'astra_turn_observer_dispatches_total{mode="async",outcome="scheduled"} 3',
                     'astra_run_control_poll_attempts_total{operation="status",outcome="ok"} 8',
                     'astra_run_recovery_runs_total{action="fail_crashed",outcome="committed"} 1',
                     "astra_edge_dispatch_claimed_total 10",
@@ -68,10 +67,6 @@ class CapacityProbeTests(unittest.TestCase):
         self.assertEqual(
             metrics['astra_run_admission_attempts_total{outcome="timeout"}'],
             2.0,
-        )
-        self.assertEqual(
-            metrics['astra_turn_observer_dispatches_total{mode="async",outcome="scheduled"}'],
-            3.0,
         )
         self.assertEqual(
             metrics['astra_run_control_poll_attempts_total{operation="status",outcome="ok"}'],

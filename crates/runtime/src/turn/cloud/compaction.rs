@@ -191,7 +191,6 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         "[attention:",
         "[session-anchor]",
         "[working-set:",
-        "[session-memory:",
         "(cached",
     ];
     let is_synthetic_user = |s: &str| {
@@ -1152,9 +1151,6 @@ pub struct CompactResult {
     pub boundary: Option<CompactBoundary>,
     /// The tier that was applied.
     pub tier: CompactionTier,
-    /// Structured current-session memory routed separately through the
-    /// context pipeline instead of being injected as a synthetic history blob.
-    pub session_memory_context: Option<String>,
     /// Additional current-session working memories retrieved during
     /// compaction. These stay structured so callers can re-run the shared
     /// Memory binder and preserve identity, ranking, budgeting, and
@@ -1338,7 +1334,6 @@ pub(crate) fn compact_tiered_impl_with_protection(
         messages: compacted,
         boundary,
         tier,
-        session_memory_context: None,
         retrieved_memory_entries: Vec::new(),
         history_summary: None,
     }
@@ -1372,6 +1367,20 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::HashSet;
+
+    #[test]
+    fn spill_summary_keeps_user_text_that_starts_with_a_retired_memory_marker() {
+        let messages = [json!({
+            "role": "user",
+            "content": "[session-memory:example] Please investigate this text"
+        })];
+
+        let summary = build_spill_summary(&messages);
+        assert!(
+            summary.contains("Please investigate this text"),
+            "{summary}"
+        );
+    }
 
     #[test]
     fn request_summary_acceptance_rejects_unproven_or_unprofitable_rewrites() {
@@ -1408,7 +1417,6 @@ mod tests {
             )),
             messages: candidate.messages,
             tier: CompactionTier::AggressivePrune,
-            session_memory_context: None,
             retrieved_memory_entries: Vec::new(),
             history_summary: None,
         };

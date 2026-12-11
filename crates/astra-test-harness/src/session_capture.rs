@@ -129,12 +129,7 @@ impl SessionCapture {
     pub fn latest_canonical_turn(&self) -> Option<u64> {
         self.events
             .iter()
-            .filter(|event| {
-                matches!(
-                    event.event_type.as_str(),
-                    "turn" | "turn_error" | "session_memory_extraction"
-                )
-            })
+            .filter(|event| matches!(event.event_type.as_str(), "turn" | "turn_error"))
             .filter_map(|event| event.raw.get("turn").and_then(|value| value.as_u64()))
             .max()
     }
@@ -3013,7 +3008,7 @@ mod tests {
                     event_type: "subsystem_settled".into(),
                     raw: serde_json::json!({
                         "turn": 7,
-                        "metadata": {"subsystem": "post_loop_memory"}
+                        "metadata": {"subsystem": "artifact_flush"}
                     }),
                 },
             ],
@@ -3023,7 +3018,7 @@ mod tests {
         };
 
         assert_eq!(capture.latest_canonical_turn(), Some(8));
-        assert!(!capture.subsystem_settled_for_latest_turn("post_loop_memory"));
+        assert!(!capture.subsystem_settled_for_latest_turn("artifact_flush"));
     }
 
     #[test]

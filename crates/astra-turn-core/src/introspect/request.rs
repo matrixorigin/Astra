@@ -111,7 +111,7 @@ fn split_topic_facet(topic: &str) -> (&str, Option<&str>) {
 fn default_facet_for_topic(topic: ObservationTopic) -> &'static str {
     match topic {
         ObservationTopic::Execution => "errors",
-        ObservationTopic::Knowledge => "session_memory",
+        ObservationTopic::Knowledge => "trace",
         _ => "session",
     }
 }
@@ -179,10 +179,12 @@ mod tests {
     #[test]
     fn from_args_topic_path_normalizes_to_topic_facet() {
         let req = IntrospectRequest::from_args(&serde_json::json!({
-            "topic": "knowledge/session_memory"
+            "topic": "knowledge/trace"
         }));
         assert_eq!(req.topic, ObservationTopic::Knowledge);
-        assert_eq!(req.facet, ObservationFacet::SessionMemory);
+        assert_eq!(req.facet, ObservationFacet::Trace);
+        let default = IntrospectRequest::from_args(&serde_json::json!({"topic": "knowledge"}));
+        assert_eq!(default.facet, ObservationFacet::Trace);
     }
 
     #[test]

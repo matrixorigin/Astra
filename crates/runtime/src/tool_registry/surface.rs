@@ -465,7 +465,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         ),
         "memory" => (
             &["action", "content", "query", "memory_type", "scope"][..],
-            "remember/recall.",
+            "remember/recall useful durable context, including preferences and decisions. Current instructions and verified facts override memory.",
         ),
         "read_file" => (&["path", "start_line", "end_line", "outline"][..], "Read."),
         "list_dir" => (&["path", "depth"][..], "List."),

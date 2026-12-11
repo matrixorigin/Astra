@@ -221,29 +221,6 @@ fn estimate_json_tokens_u64(value: &Value) -> u64 {
     }
 }
 
-fn session_memory_injection(
-    entry: Option<&astra_turn_core::context_sources::MemoryEntry>,
-) -> Option<astra_turn_core::context_assembly_trace::MemoryInjection> {
-    let entry = entry?;
-    if entry.content.trim().is_empty() {
-        return None;
-    }
-    let source = entry
-        .source
-        .clone()
-        .unwrap_or_else(|| "session_memory".into());
-    Some(astra_turn_core::context_assembly_trace::MemoryInjection {
-        memory_id: "session-memory".into(),
-        memory_type: source.clone(),
-        tokens: astra_turn_core::section_types::estimate_text_tokens(&entry.content).max(1),
-        relevance_score: session_memory_relevance_score(&source),
-        content_preview: astra_turn_core::context_assembly_trace::preview_snippet(
-            &entry.content,
-            100,
-        ),
-    })
-}
-
 pub(crate) fn prompt_memory_injections(
     entries: &[astra_turn_core::context_sources::MemoryEntry],
 ) -> Vec<astra_turn_core::context_assembly_trace::MemoryInjection> {
@@ -269,14 +246,6 @@ pub(crate) fn prompt_memory_injections(
             },
         )
         .collect()
-}
-
-fn session_memory_relevance_score(source: &str) -> f64 {
-    if source == "session_memory.reanchor" {
-        1.0
-    } else {
-        0.35
-    }
 }
 
 fn resolve_pipeline_session_current_date(
@@ -377,7 +346,6 @@ pub(crate) struct RuntimeSignals<'a> {
     pub extra_volatile_sections: &'a [crate::prompts::PromptSection],
     pub memory_entries: &'a [astra_turn_core::context_sources::MemoryEntry],
     pub memory_provider_source: Option<&'a str>,
-    pub session_memory_entry: Option<astra_turn_core::context_sources::MemoryEntry>,
 }
 
 impl<'a> RuntimeSignals<'a> {
@@ -392,7 +360,6 @@ impl<'a> RuntimeSignals<'a> {
             extra_volatile_sections: &[],
             memory_entries: &[],
             memory_provider_source: None,
-            session_memory_entry: None,
         }
     }
 
@@ -403,14 +370,6 @@ impl<'a> RuntimeSignals<'a> {
     ) -> Self {
         self.extra_stable_sections = stable;
         self.extra_volatile_sections = volatile;
-        self
-    }
-
-    pub(crate) fn with_session_memory_entry(
-        mut self,
-        session_memory_entry: Option<astra_turn_core::context_sources::MemoryEntry>,
-    ) -> Self {
-        self.session_memory_entry = session_memory_entry;
         self
     }
 
@@ -680,9 +639,8 @@ fn runtime_manifest_with_memory_context(
     mut manifest: Option<Value>,
     provider_source: Option<&str>,
     prompt_entry_count: usize,
-    session_snapshot_injected: bool,
 ) -> Option<Value> {
-    if provider_source.is_none() && prompt_entry_count == 0 && !session_snapshot_injected {
+    if provider_source.is_none() && prompt_entry_count == 0 {
         return manifest;
     }
     let root = manifest.get_or_insert_with(|| json!({}));
@@ -692,7 +650,6 @@ fn runtime_manifest_with_memory_context(
     root["memory_context"] = json!({
         "provider_source": provider_source,
         "prompt_entry_count": prompt_entry_count,
-        "session_snapshot_injected": session_snapshot_injected,
         "delivery": "typed_runtime_dynamic",
     });
     manifest
@@ -1001,7 +958,6 @@ pub(crate) fn assemble_context_pipeline(
         .push(crate::turn::prompt_cache::model_identity_prompt_section(
             input.model_name,
         ));
-    external.session_memory_entry = input.runtime_signals.session_memory_entry.clone();
     let required_runtime_texts = astra_turn_core::chat_turn_edge_profile::edge_profile_texts(
         input.runtime_signals.edge_profile,
         astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RUNTIME_REQUIRED_TEXTS,
@@ -1157,9 +1113,6 @@ pub(crate) fn assemble_context_pipeline(
     let mut breakdown = astra_turn_core::context_assembly_trace::SystemPromptBreakdown {
         total_tokens: 0,
         repository_memories: prompt_memory_injections(&external.memory_entries),
-        session_memory_injected: session_memory_injection(
-            input.runtime_signals.session_memory_entry.as_ref(),
-        ),
         context_signals: astra_turn_core::context_assembly_trace::PromptContextSignals {
             system_prompt_override,
             ..Default::default()
@@ -1313,7 +1266,6 @@ pub(crate) fn assemble_context_pipeline(
                 state.runtime_manifest.clone(),
                 input.runtime_signals.memory_provider_source,
                 external.memory_entries.len(),
-                input.runtime_signals.session_memory_entry.is_some(),
             ),
         },
     })
@@ -2050,21 +2002,6 @@ mod context_cache_contract_tests {
     }
 
     #[test]
-    fn session_memory_injection_uses_shared_unicode_token_estimate() {
-        let entry = astra_turn_core::context_sources::MemoryEntry::new("你好世界🚀🔥💻")
-            .with_source("session_memory.reanchor");
-
-        let injection =
-            session_memory_injection(Some(&entry)).expect("non-empty memory entry should inject");
-
-        assert_eq!(
-            injection.tokens,
-            astra_turn_core::section_types::estimate_text_tokens(&entry.content).max(1)
-        );
-        assert_eq!(injection.relevance_score, 1.0);
-    }
-
-    #[test]
     fn prompt_memory_trace_preserves_backend_identity_and_type() {
         let entry = astra_turn_core::context_sources::MemoryEntry::scored(
             "typed compact recall evidence",
@@ -2720,7 +2657,6 @@ mod context_cache_contract_tests {
         assert_eq!(output.tool_schemas, tools);
         assert!(!output.system_messages.is_empty());
         assert!(output.breakdown.repository_memories.is_empty());
-        assert!(output.breakdown.session_memory_injected.is_none());
         assert_eq!(
             output.breakdown.total_tokens,
             output
@@ -2903,7 +2839,7 @@ mod context_cache_contract_tests {
     }
 
     #[test]
-    fn shared_assembly_ranks_recall_and_keeps_session_memory_volatile() {
+    fn shared_assembly_ranks_recall_and_keeps_memory_volatile() {
         use astra_turn_core::context_sources::MemoryEntry;
         for provider in ["openai", "anthropic"] {
             let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
@@ -2917,16 +2853,13 @@ mod context_cache_contract_tests {
             let entries = vec![
                 MemoryEntry::scored("lower value memory", 1.0),
                 MemoryEntry::scored("higher value memory", 2.0),
+                MemoryEntry::scored("working memory may be missing", 1.0)
+                    .with_source("memoria.compaction_inventory_notice"),
             ];
             let mut input = context_contract_input(
                 &mut state,
                 ToolSurfacePlan::from_visible_tools(&tools, &restricted),
-                RuntimeSignals::new(&edge, None)
-                    .with_memory_entries(&entries)
-                    .with_session_memory_entry(Some(
-                        MemoryEntry::new("## Session State\nLatest working progress")
-                            .with_source("turn_learning"),
-                    )),
+                RuntimeSignals::new(&edge, None).with_memory_entries(&entries),
                 &cache,
             );
             input.provider = provider;
@@ -2950,30 +2883,17 @@ mod context_cache_contract_tests {
                 .find("lower value memory")
                 .expect("low-priority recall visible");
             assert!(high < low);
-            assert!(volatile.contains("## Session State\nLatest working progress"));
+            assert!(volatile.contains("working memory may be missing"));
             for text in [
                 "higher value memory",
                 "lower value memory",
-                "## Session State\nLatest working progress",
+                "working memory may be missing",
             ] {
                 assert!(
                     !stable.contains(text),
                     "memory must stay outside stable prefix: {provider}"
                 );
             }
-            let memory = output
-                .breakdown
-                .session_memory_injected
-                .as_ref()
-                .expect("session memory trace");
-            assert_eq!(memory.memory_id, "session-memory");
-            assert_eq!(memory.memory_type, "turn_learning");
-            assert_eq!(
-                memory.tokens,
-                astra_turn_core::section_types::estimate_text_tokens(
-                    "## Session State\nLatest working progress"
-                )
-            );
         }
     }
 

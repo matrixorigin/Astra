@@ -1,10 +1,7 @@
-//! Fixture contract for Memoria `/v1/observe`, pinned to the owner-header
-//! rules in memoria-api/src/auth.rs::validate_owner_scoped_master_request.
-//! This is deliberately test-only; live_memoria_owner_observe verifies the
-//! production backend independently so a permissive fixture cannot certify it.
+//! Owner-scoped authentication for the loopback Memoria fixture.
 use axum::http::{HeaderMap, StatusCode};
 
-pub fn validate_observer_auth(
+pub fn validate_memory_auth(
     headers: &HeaderMap,
     master_key: &str,
     scoped_key: Option<&str>,

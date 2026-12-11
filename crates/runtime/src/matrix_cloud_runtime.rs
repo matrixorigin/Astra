@@ -1,5 +1,5 @@
 //! Matrix-backed cloud plumbing in one place: [`SharedPool`], journal ingestion,
-//! memory extraction, and ingestion shutdown. Used by `astra-server` [`AppState`]
+//! and ingestion shutdown. Used by `astra-server` [`AppState`]
 //! as a shared `Arc` attachment.
 
 use std::sync::{Arc, Mutex};
@@ -22,69 +22,7 @@ pub fn matrix_settings_from_env() -> Result<MatrixOneSettings, String> {
     MatrixOneSettings::from_env_strict()
 }
 
-/// Production resolver that reads the `"selector"`-tagged cheap model
-/// from the `infra_llm_models` registry. Used to feed
-/// [`crate::session_memory::MemoryExtractionService`] without pulling
-/// the full MatrixCloudRuntime into every caller.
-pub struct PoolMemoryInferenceResolver {
-    pool: SharedPool,
-    encryptor: Arc<astra_services::FernetTokenEncryptor>,
-}
-
-impl PoolMemoryInferenceResolver {
-    pub fn new(pool: SharedPool, encryptor: Arc<astra_services::FernetTokenEncryptor>) -> Self {
-        Self { pool, encryptor }
-    }
-}
-
-impl std::fmt::Debug for PoolMemoryInferenceResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PoolMemoryInferenceResolver").finish()
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::session_memory::MemoryInferenceResolver for PoolMemoryInferenceResolver {
-    async fn resolve_candidates(
-        &self,
-        user_id: &str,
-    ) -> Vec<crate::memory_hooks::MemoryInferenceClient> {
-        let settings = self.pool.settings();
-        let pool = self.pool.get();
-        let offerings = match astra_services::models::resolve_memory_offerings(
-            settings,
-            &self.encryptor,
-            user_id,
-            Some(pool),
-        )
-        .await
-        {
-            Ok(offerings) => offerings,
-            Err(error) => {
-                tracing::warn!(
-                    target: "astra_runtime::memory_model",
-                    %error,
-                    "memory model resolution failed"
-                );
-                return Vec::new();
-            }
-        };
-        offerings
-            .into_iter()
-            .map(|offering| {
-                Arc::new(crate::memory_hooks::DurableMemoryInferenceClient::new(
-                    offering.offering_id,
-                    offering.model.model_name,
-                    self.pool.clone(),
-                    self.encryptor.clone(),
-                    user_id,
-                )) as crate::memory_hooks::MemoryInferenceClient
-            })
-            .collect()
-    }
-}
-
-/// Shared pool, ingestion worker, and memory extraction coordinator.
+/// Shared pool and ingestion worker.
 pub struct MatrixCloudRuntime {
     shared_pool: SharedPool,
     ingestion: Mutex<Option<astra_services::event_ingestion::IngestionSender>>,
@@ -99,13 +37,6 @@ pub struct MatrixCloudRuntime {
     ingestion_config: astra_services::event_ingestion::IngestionConfig,
     edge_agent_id: Arc<str>,
     encryptor: Option<Arc<astra_services::FernetTokenEncryptor>>,
-    /// Lazy slot for the session-memory extraction coordinator. The
-    /// service depends on the encryptor (for selector resolution) so
-    /// we can't build it in [`Self::attach`]; it's populated by
-    /// [`Self::with_encryptor`] when both pool and encryptor are
-    /// available, and exposed via
-    /// [`Self::clone_memory_extraction_service`].
-    memory_extraction_service: Option<Arc<crate::session_memory::MemoryExtractionService>>,
 }
 
 impl MatrixCloudRuntime {
@@ -134,85 +65,13 @@ impl MatrixCloudRuntime {
             ingestion_config,
             edge_agent_id,
             encryptor: None,
-            memory_extraction_service: None,
         }
     }
 
-    /// Attach a token encryptor for decrypting model API keys from the
-    /// DB. Call this after `attach()` when the encryptor is available.
-    ///
-    /// Also spins up the [`crate::session_memory::MemoryExtractionService`]
-    /// here, because it needs all three of: encryptor (for selector
-    /// resolve), ingestion sender (for events), and a [`MemoriaPort`]
-    /// (the sole persistence target for L1 session memory). Scoped ports
-    /// resolve consent on every operation; trusted self-hosted ports bind the
-    /// deployment credential to the authenticated owner.
-    pub fn with_encryptor(
-        mut self,
-        enc: Arc<astra_services::FernetTokenEncryptor>,
-        memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
-    ) -> Self {
-        self.encryptor = Some(Arc::clone(&enc));
-        let ingestion = self.ingestion.lock().ok().and_then(|g| g.as_ref().cloned());
-        if let (Some(ingestion), Some(memoria_client)) = (ingestion, memoria_client) {
-            let resolver: Arc<dyn crate::session_memory::MemoryInferenceResolver> =
-                Arc::new(PoolMemoryInferenceResolver {
-                    pool: self.shared_pool.clone(),
-                    encryptor: Arc::clone(&enc),
-                });
-            let broker = Arc::new(crate::session_memory::BackgroundActivityBroker::new());
-            let svc = Arc::new(
-                crate::session_memory::MemoryExtractionService::new_owner_scoped_template(
-                    resolver,
-                    memoria_client,
-                    ingestion,
-                    broker,
-                )
-                .with_durable_store(self.shared_pool.clone())
-                .with_local_event_sink(Arc::new(|event, user_id| {
-                    let Some(session_id) = event
-                        .session_id
-                        .as_deref()
-                        .filter(|session_id| !session_id.is_empty())
-                    else {
-                        return;
-                    };
-                    match astra_services::session_journal::JournalWriter::for_user(
-                        user_id, session_id,
-                    ) {
-                        Ok(writer) => {
-                            if let Err(error) = writer.append(event) {
-                                tracing::warn!(
-                                    user_id,
-                                    session_id,
-                                    event_type = ?event.event_type,
-                                    ?error,
-                                    "failed to append owner-scoped session-memory event"
-                                );
-                            }
-                        }
-                        Err(error) => tracing::warn!(
-                            user_id,
-                            session_id,
-                            event_type = ?event.event_type,
-                            ?error,
-                            "failed to open owner-scoped session-memory journal"
-                        ),
-                    }
-                })),
-            );
-            self.memory_extraction_service = Some(svc);
-        }
+    /// Attach the token encryptor used for model credentials.
+    pub fn with_encryptor(mut self, encryptor: Arc<astra_services::FernetTokenEncryptor>) -> Self {
+        self.encryptor = Some(encryptor);
         self
-    }
-
-    /// Clone the memory-extraction coordinator for consumers (server
-    /// lifecycle service). `None` if `with_encryptor`
-    /// hasn't been called, or ingestion was already shut down.
-    pub fn clone_memory_extraction_service(
-        &self,
-    ) -> Option<Arc<crate::session_memory::MemoryExtractionService>> {
-        self.memory_extraction_service.clone()
     }
 
     pub fn edge_agent_id(&self) -> &str {

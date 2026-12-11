@@ -4029,9 +4029,6 @@ impl ToolExecutor {
         if !request.format.is_json() && request.source_policy.allows_edge_local_artifacts() {
             match request.facet {
                 astra_core::ObservationFacet::Cache => return self.handle_introspect_cache(),
-                astra_core::ObservationFacet::SessionMemory => {
-                    return self.render_session_memory_introspect();
-                }
                 _ => {}
             }
         }
@@ -4151,309 +4148,6 @@ impl ToolExecutor {
             Err(error) => {
                 format!("{rendered}\n\nExplain Analyze artifact status unavailable: {error}")
             }
-        }
-    }
-
-    /// Render `introspect facet=session_memory`. Answers the
-    /// recurring question "what did astra extract this session, and
-    /// what did the last compaction inject?" without dumping enough
-    /// content to pressure context.
-    ///
-    /// Extraction events and prompt-placement traces are reconstructed from
-    /// the durable local journal. This keeps introspection aligned with the
-    /// cross-process source of truth instead of a second in-memory event copy.
-    fn render_session_memory_introspect(&self) -> String {
-        let surface_status = self
-            .active_session_id()
-            .filter(|sid| !sid.is_empty())
-            .map(|sid| {
-                let record = crate::cli::slash::slash_memory::load_local_session_memory(&sid);
-                crate::cli::slash::slash_memory::session_memory_surface_status(
-                    &sid,
-                    record.as_ref(),
-                )
-            });
-        let surface_block = surface_status
-            .as_ref()
-            .map(crate::cli::slash::slash_memory::render_session_memory_surface_status)
-            .filter(|block| !block.trim().is_empty());
-        let body = match self.load_active_session_memory_journal() {
-            Ok(Some((session_id, events))) => {
-                Self::render_session_memory_journal_fallback(&session_id, &events).unwrap_or_else(
-                    || {
-                        "# session-memory diagnostics\n\n\
-                         source: local_journal\n\
-                         No session-memory events or context-assembly traces recorded yet."
-                            .to_string()
-                    },
-                )
-            }
-            Ok(None) => "# session-memory diagnostics\n\nNo active session journal.".to_string(),
-            Err(error) => format!("# session-memory diagnostics\n\njournal unavailable: {error}"),
-        };
-        Self::prepend_session_memory_surface_status(surface_block.as_deref(), &body)
-    }
-
-    fn load_active_session_memory_journal(
-        &self,
-    ) -> Result<Option<(String, Vec<astra_services::session_journal::JournalEvent>)>, String> {
-        let Some(session_id) = self.active_session_id().filter(|sid| !sid.is_empty()) else {
-            return Ok(None);
-        };
-        let events = astra_services::session_journal::read_journal(&session_id)
-            .map_err(|error| format!("failed to read session journal for {session_id}: {error}"))?;
-        Ok(Some((session_id, events)))
-    }
-
-    fn render_session_memory_journal_fallback(
-        session_id: &str,
-        events: &[astra_services::session_journal::JournalEvent],
-    ) -> Option<String> {
-        use std::fmt::Write as _;
-
-        if events.is_empty() {
-            return None;
-        }
-
-        let extractions: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event.event_type
-                    == astra_services::session_journal::JournalEventType::SessionMemoryExtraction
-            })
-            .collect();
-        let session_end = events.iter().any(|event| {
-            event.event_type == astra_services::session_journal::JournalEventType::SessionEnd
-        });
-        let last_turn_error = events.iter().rev().find(|event| {
-            event.event_type == astra_services::session_journal::JournalEventType::TurnError
-        });
-        let last_cache_break = events.iter().rev().find(|event| {
-            event.event_type == astra_services::session_journal::JournalEventType::PipelineAlert
-                && event
-                    .metadata
-                    .as_ref()
-                    .and_then(|meta| meta.get("alert_rule"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("prompt_cache_break")
-        });
-
-        let mut out = String::from("# session-memory diagnostics\n\n");
-        writeln!(out, "source: local_journal").ok();
-        writeln!(out, "session_id: {session_id}").ok();
-        writeln!(
-            out,
-            "session_end: {}",
-            if session_end { "present" } else { "missing" }
-        )
-        .ok();
-
-        if extractions.is_empty() {
-            out.push_str("\n## extraction journal\n(none recorded in local journal)\n");
-        } else {
-            let extracted = extractions
-                .iter()
-                .filter(|event| {
-                    event
-                        .metadata
-                        .as_ref()
-                        .and_then(|m| m.get("outcome"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("extracted")
-                })
-                .count();
-            let skipped = extractions
-                .iter()
-                .filter(|event| {
-                    event
-                        .metadata
-                        .as_ref()
-                        .and_then(|m| m.get("outcome"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("skipped")
-                })
-                .count();
-            let errored = extractions
-                .iter()
-                .filter(|event| {
-                    event
-                        .metadata
-                        .as_ref()
-                        .and_then(|m| m.get("outcome"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("errored")
-                })
-                .count();
-            writeln!(
-                out,
-                "\nextractions_journal: {}  extracted={} skipped={} errored={}",
-                extractions.len(),
-                extracted,
-                skipped,
-                errored
-            )
-            .ok();
-            out.push_str("\n## extraction journal (newest last)\n");
-            for event in extractions
-                .iter()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                let meta = event.metadata.as_ref();
-                let outcome = meta
-                    .and_then(|m| m.get("outcome"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("?");
-                let reason = meta
-                    .and_then(|m| m.get("reason"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("-");
-                let source = meta
-                    .and_then(|m| m.get("source"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("-");
-                let model = meta
-                    .and_then(|m| m.get("selector_model"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("-");
-                let llm_reason = meta
-                    .and_then(|m| m.get("llm_reason"))
-                    .and_then(serde_json::Value::as_str);
-                let llm_detail = meta
-                    .and_then(|m| m.get("llm_detail"))
-                    .and_then(serde_json::Value::as_str);
-                let messages = meta
-                    .and_then(|m| m.get("messages_count"))
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                let mut line = format!("- t{} {}", event.turn.unwrap_or(0), outcome,);
-                if source != "-" {
-                    line.push_str(&format!(" source={source}"));
-                }
-                if reason != "-" {
-                    line.push_str(&format!(" reason={reason}"));
-                }
-                if let Some(llm_reason) = llm_reason {
-                    line.push_str(&format!(" llm_reason={llm_reason}"));
-                }
-                if let Some(llm_detail) = llm_detail {
-                    line.push_str(&format!(" llm_detail={llm_detail}"));
-                }
-                line.push_str(&format!(" model={model} messages={messages}"));
-                writeln!(out, "{line}").ok();
-            }
-            if extractions.len() > 8 {
-                writeln!(out, "… ({} older records elided)", extractions.len() - 8).ok();
-            }
-        }
-
-        if let Some(event) = last_turn_error {
-            let error = event.error.as_deref().unwrap_or("-");
-            writeln!(
-                out,
-                "\nlast_turn_error: t{} {}",
-                event.turn.unwrap_or(0),
-                error
-            )
-            .ok();
-        }
-        if let Some(event) = last_cache_break {
-            let msg = event
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get("alert_message"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("prompt cache break");
-            writeln!(out, "last_cache_alert: {msg}").ok();
-        }
-        if !session_end {
-            out.push_str(
-                "\nnote: session_end is missing, so any shutdown-time session-memory flush did not run.\n",
-            );
-        }
-        if let Some(pipeline) = Self::render_session_memory_pipeline_traces(&events) {
-            writeln!(out, "\n{pipeline}").ok();
-        }
-        Some(out)
-    }
-
-    fn render_session_memory_pipeline_traces(
-        events: &[astra_services::session_journal::JournalEvent],
-    ) -> Option<String> {
-        use std::fmt::Write as _;
-
-        let traces: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event.event_type
-                    == astra_services::session_journal::JournalEventType::ContextAssemblyRecorded
-            })
-            .filter_map(Self::render_session_memory_pipeline_trace_line)
-            .collect();
-        if traces.is_empty() {
-            return None;
-        }
-
-        let mut out = String::from("## turn-pipeline session memory (newest last)\n");
-        let tail = traces.iter().rev().take(6).collect::<Vec<_>>();
-        for line in tail.into_iter().rev() {
-            writeln!(out, "{line}").ok();
-        }
-        if traces.len() > 6 {
-            writeln!(out, "… ({} older records elided)", traces.len() - 6).ok();
-        }
-        Some(out)
-    }
-
-    fn render_session_memory_pipeline_trace_line(
-        event: &astra_services::session_journal::JournalEvent,
-    ) -> Option<String> {
-        let trace = event.context_assembly_trace.as_ref()?;
-        let system_prompt = trace.get("system_prompt")?;
-        let session_memory = system_prompt.get("session_memory_injected");
-        let selected = trace
-            .get("memory")
-            .and_then(|memory| memory.get("memories_selected"))
-            .and_then(serde_json::Value::as_array)
-            .map(|entries| entries.len())
-            .unwrap_or(0);
-        let turn = event.turn.unwrap_or(0);
-
-        let Some(session_memory) = session_memory.filter(|value| !value.is_null()) else {
-            return Some(format!(
-                "- t{turn} session_memory=absent retrieved_memories={selected}"
-            ));
-        };
-
-        let source = session_memory
-            .get("memory_type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("-");
-        let tokens = session_memory
-            .get("tokens")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        let preview = session_memory
-            .get("content_preview")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .replace('\n', " ⏎ ");
-        let preview =
-            astra_text_utils::credential_redaction::redact_credentials_for_display(&preview).0;
-        let preview: String = preview.chars().take(80).collect();
-
-        Some(format!(
-            "- t{turn} session_memory=present source={source} tokens={tokens} retrieved_memories={selected} preview=\"{preview}\""
-        ))
-    }
-
-    fn prepend_session_memory_surface_status(surface_block: Option<&str>, body: &str) -> String {
-        match surface_block.filter(|block| !block.trim().is_empty()) {
-            Some(block) => format!("{block}\n\n{body}"),
-            None => body.to_string(),
         }
     }
 
@@ -5918,26 +5612,6 @@ impl ToolExecutor {
                             Ok(action) => action,
                             Err(error) => return format!("Error: {error}"),
                         };
-                    if action == astra_tools::memory_tool_contract::MemoryAction::SessionAudit {
-                        let Some(session_id) = self.active_session_id().filter(|id| !id.is_empty())
-                        else {
-                            return "Error: memory session_audit requires an active session_id"
-                                .to_string();
-                        };
-                        let inventory = match astra_services::session_memory_inventory::load_local_session_memory_inventory(
-                            &session_id,
-                        ) {
-                            Ok(inventory) => inventory,
-                            Err(error) => {
-                                return format!(
-                                    "Error: session memory extraction audit failed: {error}"
-                                );
-                            }
-                        };
-                        return serde_json::to_string(&inventory).unwrap_or_else(|error| {
-                            format!("Error: serialize session memory extraction audit: {error}")
-                        });
-                    }
                     let clean_args = self.memory_args_with_context(args);
                     self.memoria_call(action.as_str(), &clean_args).await
                 }
@@ -10616,10 +10290,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn introspect_json_session_memory_reports_structured_data_coverage() {
+    fn introspect_json_cache_reports_structured_data_coverage() {
         let executor = test_executor();
         let out = executor.handle_introspect(&serde_json::json!({
-            "facet": "session_memory",
+            "facet": "cache",
             "format": "json"
         }));
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|error| {
@@ -10631,9 +10305,9 @@ pub(crate) mod tests {
             astra_turn_core::introspect::INTROSPECT_REPORT_SCHEMA_VERSION
         );
         assert_eq!(parsed["tool"], "introspect");
-        assert_eq!(parsed["facet"], "session_memory");
+        assert_eq!(parsed["facet"], "cache");
         assert_eq!(parsed["data_coverage"], parsed["view"]["data_coverage"]);
-        assert_eq!(parsed["view"]["facet"], "session_memory");
+        assert_eq!(parsed["view"]["facet"], "cache");
         assert_eq!(
             parsed["view"]["data_coverage"]["source"],
             "edge_local_artifacts_unavailable"
@@ -10656,7 +10330,7 @@ pub(crate) mod tests {
         );
         assert!(
             !out.contains("No observatory attached"),
-            "json mode must not return legacy session_memory text: {out}"
+            "json mode must not return legacy cache text: {out}"
         );
     }
 
@@ -10941,60 +10615,6 @@ pub(crate) mod tests {
         assert_eq!(args["session_id"].as_str(), Some("mem-session"));
         assert_eq!(args["turn"].as_u64(), Some(9));
         assert_eq!(args["_attribution_id"].as_str(), Some("run-memory-9"));
-    }
-
-    #[tokio::test]
-    async fn memory_session_audit_reads_authoritative_local_journal_without_memoria_recall() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
-        let session_id = "cli-memory-inventory";
-        let writer = astra_services::session_journal::JournalWriter::new(session_id).unwrap();
-        writer
-            .append(&astra_services::session_journal::JournalEvent::session_memory_extraction(
-                Some(session_id),
-                5,
-                20,
-                astra_services::session_journal::SessionMemoryExtractionOutcome::Extracted {
-                    source:
-                        astra_services::session_journal::SessionMemoryExtractionSource::RuleFallback,
-                    bytes_written: 80,
-                },
-                &astra_services::session_journal::SessionMemoryExtractionBreadcrumbs::default(),
-            ))
-            .unwrap();
-        let executor = test_executor().with_active_session_id(session_id);
-
-        let output = executor
-            .execute("memory", &serde_json::json!({"action": "session_audit"}))
-            .await;
-        let inventory: astra_services::session_memory_inventory::SessionMemoryInventory =
-            serde_json::from_str(&output).unwrap();
-
-        assert_eq!(inventory.session_id, session_id);
-        assert_eq!(inventory.successful_extraction_versions, 1);
-        assert_eq!(inventory.rule_fallback_versions, 1);
-        assert_eq!(inventory.logical_current_snapshot_count, Some(0));
-        assert_eq!(inventory.inventory_source, "local_journal");
-    }
-
-    #[tokio::test]
-    async fn memory_session_audit_surfaces_corrupt_journal_instead_of_reporting_zero() {
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(temp.path());
-        let session_id = "cli-memory-inventory-corrupt";
-        let path = astra_services::session_journal::journal_file_path(session_id);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "{not-json}\n").unwrap();
-        let executor = test_executor().with_active_session_id(session_id);
-
-        let result = astra_tools::ToolExecutor::execute_with_metadata(
-            &executor,
-            "memory",
-            &serde_json::json!({"action": "session_audit"}),
-        )
-        .await;
-
-        assert!(result.is_error);
     }
 
     // ── File-journal persistence wiring (regression guard) ──────────────
@@ -11683,156 +11303,5 @@ pub(crate) mod tests {
                 "{result}"
             );
         }
-    }
-
-    // ── introspect facet=session_memory (unhappy first) ───────────────
-
-    #[test]
-    fn introspect_session_memory_missing_observatory_falls_back_to_journal() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = "sess-introspect-memory";
-        let writer = astra_services::session_journal::JournalWriter::new(session_id).unwrap();
-        let breadcrumbs = astra_services::session_journal::SessionMemoryExtractionBreadcrumbs {
-            messages_count: Some(13),
-            selector_model: Some("haiku".to_string()),
-            attempt: Some(1),
-            llm_reason: None,
-            llm_detail: None,
-            persist_detail: None,
-        };
-        writer
-            .append(&astra_services::session_journal::JournalEvent::session_memory_extraction(
-                Some(session_id),
-                2,
-                120,
-                astra_services::session_journal::SessionMemoryExtractionOutcome::Errored {
-                    reason: astra_services::session_journal::SessionMemoryExtractionErrorReason::LlmError,
-                },
-                &breadcrumbs,
-            ))
-            .unwrap();
-        let turn_error = astra_services::session_journal::JournalEvent::turn_error(
-            Some(session_id),
-            2,
-            Some("deepseek-v4-pro-anthropic"),
-            "continue",
-            "[cancelled] user_interrupted",
-            0,
-        );
-        writer.append(&turn_error).unwrap();
-
-        let executor = test_executor().with_active_session_id(session_id);
-        let out = executor.handle_introspect(&serde_json::json!({"facet": "session_memory"}));
-        assert!(out.contains("source: local_journal"), "{out}");
-        assert!(out.contains("session_end: missing"), "{out}");
-        assert!(out.contains("errored reason=llm_error"), "{out}");
-        assert!(
-            out.contains("last_turn_error: t2 [cancelled] user_interrupted"),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn introspect_session_memory_journal_shows_fallback_recovery_chain() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = "sess-introspect-fallback";
-        let writer = astra_services::session_journal::JournalWriter::new(session_id).unwrap();
-        let breadcrumbs = astra_services::session_journal::SessionMemoryExtractionBreadcrumbs {
-            messages_count: Some(7),
-            selector_model: Some("haiku".to_string()),
-            attempt: Some(1),
-            llm_reason: Some(
-                astra_services::session_journal::SessionMemoryExtractionErrorReason::LlmError,
-            ),
-            llm_detail: Some("http 502: upstream model gateway timed out".to_string()),
-            persist_detail: None,
-        };
-        writer
-            .append(&astra_services::session_journal::JournalEvent::session_memory_extraction(
-                Some(session_id),
-                3,
-                180,
-                astra_services::session_journal::SessionMemoryExtractionOutcome::Extracted {
-                    source: astra_services::session_journal::SessionMemoryExtractionSource::RuleFallback,
-                    bytes_written: 42,
-                },
-                &breadcrumbs,
-            ))
-            .unwrap();
-
-        let executor = test_executor().with_active_session_id(session_id);
-        let out = executor.handle_introspect(&serde_json::json!({"facet": "session_memory"}));
-        assert!(out.contains("extracted source=rule_fallback"), "{out}");
-        assert!(out.contains("llm_reason=llm_error"), "{out}");
-        assert!(
-            out.contains("llm_detail=http 502: upstream model gateway timed out"),
-            "{out}"
-        );
-        assert!(out.contains("model=haiku"), "{out}");
-    }
-
-    #[test]
-    fn introspect_session_memory_journal_surfaces_turn_pipeline_injection() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = "sess-introspect-pipeline";
-        let writer = astra_services::session_journal::JournalWriter::new(session_id).unwrap();
-        writer
-            .append(
-                &astra_services::session_journal::JournalEvent::context_assembly_recorded(
-                    Some(session_id),
-                    4,
-                    serde_json::json!({
-                        "system_prompt": {
-                            "session_memory_injected": {
-                                "memory_id": "session-memory",
-                                "memory_type": "session_memory_llm",
-                                "tokens": 27,
-                                "relevance_score": 1.0,
-                                "content_preview": "Session memory injected into current turn"
-                            }
-                        },
-                        "memory": {
-                            "memories_selected": [
-                                {"memory_id": "old-1"},
-                                {"memory_id": "old-2"}
-                            ]
-                        }
-                    }),
-                ),
-            )
-            .unwrap();
-
-        let executor = test_executor().with_active_session_id(session_id);
-        let out = executor.handle_introspect(&serde_json::json!({"facet": "session_memory"}));
-        assert!(out.contains("## turn-pipeline session memory"), "{out}");
-        assert!(
-            out.contains(
-                "t4 session_memory=present source=session_memory_llm tokens=27 retrieved_memories=2"
-            ),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn introspect_session_memory_unreadable_journal_surfaces_error() {
-        let tmp = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
-        let session_id = "sess-introspect-unreadable";
-        std::fs::create_dir_all(astra_services::session_journal::journal_file_path(
-            session_id,
-        ))
-        .unwrap();
-
-        let executor = test_executor().with_active_session_id(session_id);
-        let out = executor.handle_introspect(&serde_json::json!({"facet": "session_memory"}));
-        assert!(out.contains("journal unavailable:"), "{out}");
-        assert!(
-            out.contains("failed to read session journal for sess-introspect-unreadable"),
-            "{out}"
-        );
-        assert!(out.contains("# session-memory diagnostics"), "{out}");
     }
 }

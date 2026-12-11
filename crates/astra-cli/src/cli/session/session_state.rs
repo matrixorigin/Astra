@@ -173,7 +173,6 @@ pub(crate) struct ContinuationAnchor {
     pub recent_user_input: Option<String>,
     pub objective_context: Vec<String>,
     pub assistant_direction: Option<String>,
-    pub has_session_memory_recap: bool,
 }
 
 impl ContinuationAnchor {
@@ -188,13 +187,7 @@ impl ContinuationAnchor {
             recent_user_input,
             objective_context,
             assistant_direction,
-            has_session_memory_recap: false,
         }
-    }
-
-    pub(crate) fn with_session_memory_recap(mut self) -> Self {
-        self.has_session_memory_recap = true;
-        self
     }
 
     #[cfg(test)]
@@ -329,9 +322,6 @@ pub(crate) struct SessionState {
     /// Local edit versions fence delayed cloud reads, including ABA edits.
     pub(crate) local_preference_revisions: std::collections::BTreeMap<&'static str, u64>,
     pub verbose_mode: bool,
-    /// User preference: enable background memory-extraction agent.
-    /// Synced via `pref_keys::AUTO_MEMORY_ENABLED`.
-    pub auto_memory_enabled: bool,
     /// User preference: send desktop notifications when turns complete.
     /// Synced via `pref_keys::NOTIFICATIONS_ENABLED`.
     pub notifications_enabled: bool,
@@ -460,11 +450,6 @@ pub(crate) struct SessionState {
     /// Original user query at session start (for drift baseline comparison).
     pub drift_original_query: Option<String>,
 
-    /// Background session-memory.md extraction coordinator. `None` means
-    /// the current CLI path has no API-backed extraction service.
-    pub session_memory_port:
-        Option<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>>,
-
     // ── Observability ──
     /// Global observability hub for profiles, traces, and feedback signals.
     /// Created at REPL startup, shared across sessions.
@@ -592,7 +577,6 @@ impl Default for SessionState {
             explain: ExplainMode::Off,
             local_preference_revisions: Default::default(),
             verbose_mode: true,
-            auto_memory_enabled: true,
             notifications_enabled: true,
             notification_method: crate::cli::notifications::NotificationMethod::Auto,
             notification_threshold_secs: 10,
@@ -650,7 +634,6 @@ impl Default for SessionState {
             resume_guidance: None,
             resume_restricted_tools: Vec::new(),
             drift_original_query: None,
-            session_memory_port: None,
 
             // Observability: hub is created at REPL startup, session on first turn
             observability_hub: None,
@@ -1193,7 +1176,6 @@ mod default_tests {
             model: Some("gpt-5".into()),
             explain: ExplainMode::Verbose,
             verbose_mode: true,
-            auto_memory_enabled: false,
             notifications_enabled: false,
             notification_method: crate::cli::notifications::NotificationMethod::Bell,
             notification_threshold_secs: 30,
@@ -1207,7 +1189,6 @@ mod default_tests {
         assert_eq!(state.model.as_deref(), Some("gpt-5"));
         assert_eq!(state.explain, ExplainMode::Verbose);
         assert!(state.verbose_mode);
-        assert!(!state.auto_memory_enabled);
         assert!(!state.notifications_enabled);
         assert_eq!(
             state.notification_method,

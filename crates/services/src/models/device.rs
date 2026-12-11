@@ -462,6 +462,7 @@ mod tests {
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let provider = crate::auth::uc::UcNativeProvider::new(UcNativeSettings {
+                genesis_catalog_timeouts: Default::default(),
                 genesis_usage_signing_key: None,
                 issuer: format!("{origin}/realms/moi"),
                 adapter_url: origin.clone(),

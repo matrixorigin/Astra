@@ -299,7 +299,7 @@ impl RootIntentScope {
     }
 
     pub(crate) fn visible_in(&self, session_id: Option<&str>, epoch: u64) -> bool {
-        if !self.owner.can_view_local_draft() {
+        if !self.owner.can_view_presentation() {
             return false;
         }
         match astra_core::sync_poison::recover_mutex_lock(&self.session_binding).as_deref() {
@@ -309,12 +309,12 @@ impl RootIntentScope {
     }
 
     pub(crate) fn owner_can_view(&self) -> bool {
-        self.owner.can_view_local_draft()
+        self.owner.can_view_presentation()
     }
 
     fn returned_unbound_visible_in(&self, session_id: Option<&str>) -> bool {
         session_id.is_none()
-            && self.owner.can_view_local_draft()
+            && self.owner.can_view_presentation()
             && astra_core::sync_poison::recover_mutex_lock(&self.session_binding).is_none()
     }
 

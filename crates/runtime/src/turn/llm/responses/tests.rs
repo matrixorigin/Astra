@@ -556,6 +556,15 @@ async fn api_key_responses_replays_tool_round_with_scoped_reasoning() {
         response::IntoResponse,
         routing::post,
     };
+    fn assert_unverified_tool_outcome(error: &astra_core::ClassifiedError) {
+        assert_eq!(error.kind, astra_core::ErrorKind::ToolOutcomeUnknown);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["code"], "tool_continuation_incomplete");
+        let message = error.message.to_ascii_lowercase();
+        assert!(message.contains("effect"), "{message}");
+        assert!(message.contains("retry"), "{message}");
+        assert!(message.contains("new turn"), "{message}");
+    }
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let wire_requests = Arc::clone(&requests);
     let app = Router::new().route("/responses", post(
@@ -852,7 +861,7 @@ async fn api_key_responses_replays_tool_round_with_scoped_reasoning() {
         )
         .await
         .unwrap_err();
-        assert!(error.message.contains("Check their effects"));
+        assert_unverified_tool_outcome(&error);
         assert_eq!(
             requests.lock().unwrap().len(),
             1,
@@ -904,7 +913,7 @@ async fn api_key_responses_replays_tool_round_with_scoped_reasoning() {
             )
             .await
             .unwrap_err();
-            assert!(error.message.contains("Check their effects"));
+            assert_unverified_tool_outcome(&error);
             assert_eq!(requests.lock().unwrap().len(), 1);
         }
         restored.push(json!({"role":"user", "content":"start a new turn"}));
@@ -934,7 +943,7 @@ async fn api_key_responses_replays_tool_round_with_scoped_reasoning() {
         )
         .await
         .unwrap_err();
-        assert!(error.message.contains("Check their effects"));
+        assert_unverified_tool_outcome(&error);
         assert_eq!(
             requests.lock().unwrap().len(),
             1,
@@ -952,7 +961,7 @@ async fn api_key_responses_replays_tool_round_with_scoped_reasoning() {
             Err(error) => error,
             Ok(_) => panic!("{protocol:?} accepted an incomplete turn"),
         };
-        assert!(error.message.contains("Check their effects"));
+        assert_unverified_tool_outcome(&error);
     }
     let mut unanchored_call = messages.last().unwrap().clone();
     unanchored_call
@@ -976,7 +985,7 @@ async fn api_key_responses_replays_tool_round_with_scoped_reasoning() {
     )
     .await
     .unwrap_err();
-    assert!(failure.message.contains("Check their effects"));
+    assert_unverified_tool_outcome(&failure);
     assert_eq!(requests.lock().unwrap().len(), 1);
     let mut with_runtime_authority = unanchored.clone();
     with_runtime_authority.push(snapshot("runtime context is not a user turn"));
@@ -997,7 +1006,7 @@ async fn api_key_responses_replays_tool_round_with_scoped_reasoning() {
     )
     .await
     .unwrap_err();
-    assert!(failure.message.contains("Check their effects"));
+    assert_unverified_tool_outcome(&failure);
     assert_eq!(requests.lock().unwrap().len(), 1);
     unanchored.push(json!({"role":"user", "content":"start again"}));
     assert!(
@@ -1104,7 +1113,7 @@ async fn api_key_responses_replays_tool_round_with_scoped_reasoning() {
             Err(error) => error,
             Ok(_) => panic!("{protocol:?} accepted inconsistent saved calls"),
         };
-        assert!(error.message.contains("Check their effects"));
+        assert_unverified_tool_outcome(&error);
     }
     inconsistent.push(json!({"role":"user", "content":"continue in a new turn"}));
     for protocol in [

@@ -53,6 +53,14 @@ durable terminal have no cursor; only the final owner receipt advances it.
 Interruption and a waiting event with execution_live false remain provisional,
 so a connection loss before the final projection keeps that root attachable.
 
+An incomplete execution can include a bounded public `reason` alongside its
+existing interruption kind. The owner supplies this reason from the observed
+runtime boundary; public messages and resume guidance use it without exposing
+raw provider or runtime diagnostics. A missing remote execution summary leaves
+its model-round count unknown rather than reporting zero, including in local
+interruption records and resume guidance. A forbidden Server response preserves
+the denial without inferring that credentials are invalid.
+
 Work continuation decoders validate Work control envelopes and reject structural
 session identity. The canonical server projector owns the runtime publication
 catalog; public runtime observations pass through without a duplicate client
@@ -152,6 +160,18 @@ observed ring-buffer loss and interrupted flushes per authorized source before
 filtering supplemental events. A missing loss marker does not prove complete
 coverage. Interruption records include the run and producing layer when known;
 older unscoped records remain unattributed.
+
+Long turns retain a bounded window of early and recent diagnostics. Events in
+the middle may be omitted; the first retained event after the gap records the
+number omitted. The first and latest retained traces also mark
+`turn_events_omitted` so remote observers can report known incomplete coverage
+without extra trace writes or queries, even if later traces are shed under
+pressure. This count includes all turn event types, not just trace spans.
+The window is flushed at the existing terminal boundary; an unexpected process
+exit can lose diagnostics that have not yet been flushed.
+Compaction-cascade alerts describe the onset of sustained pressure; repeated
+feedback within the same cascade does not emit the same alert every round.
+Compactions recorded during feedback are evaluated with that feedback snapshot.
 Delegation-group events are not sub-runs. Child model-round token observations
 are reported separately from qualified terminal totals; neither they nor
 model-returned tool requests establish billing or tool execution. Digest tool

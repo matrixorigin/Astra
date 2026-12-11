@@ -44,7 +44,6 @@ DEFAULT_METRIC_PREFIXES = (
     "astra_interaction_",
     "astra_task_lease_",
     "astra_multi_agent_",
-    "astra_turn_observer_",
 )
 
 

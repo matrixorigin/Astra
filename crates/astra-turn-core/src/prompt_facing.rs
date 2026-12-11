@@ -53,7 +53,7 @@ pub fn sanitize_prompt_facing_messages(messages: Vec<Value>) -> Vec<Value> {
 }
 
 /// Canonical continuation/resume projection that retains validated user-turn
-/// semantics between runtime boundaries. Provider/session-memory projections
+/// semantics between runtime boundaries. Provider-facing projections
 /// use [`sanitize_prompt_facing_messages`] and therefore never receive this
 /// internal metadata.
 pub fn sanitize_prompt_facing_messages_with_turn_semantics(messages: Vec<Value>) -> Vec<Value> {
@@ -94,9 +94,6 @@ fn sanitize_prompt_facing_messages_impl(
             continue;
         }
         let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        if role == "tool" {
-            continue;
-        }
         if !matches!(role, "user" | "assistant" | "system") {
             continue;
         }
@@ -882,7 +879,8 @@ pub fn runtime_recap_message(state: &SessionStateCompact) -> Option<Value> {
     ))
 }
 
-fn latest_compaction_boundary_start(messages: &[Value]) -> Option<usize> {
+/// Start of the latest canonical compaction boundary, when present.
+pub fn latest_compaction_boundary_start(messages: &[Value]) -> Option<usize> {
     messages.iter().rposition(|message| {
         message.get("_compact_boundary").and_then(Value::as_bool) == Some(true)
     })

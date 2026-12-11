@@ -437,7 +437,6 @@ fn ingestion_event_priority_for_type(event_type: &str) -> IngestionEventPriority
         | "pipeline_alert"
         | "pipeline_compaction_audit"
         | "pipeline_feedback"
-        | "session_memory_extraction"
         | "trace_span" => IngestionEventPriority::Telemetry,
         _ => IngestionEventPriority::Critical,
     }

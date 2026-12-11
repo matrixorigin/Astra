@@ -456,13 +456,11 @@ pub static TOOL_CATALOG: &[ToolMeta] = &[
         binding_validation: RuntimeBindingValidation::None,
         schema_tokens: 25,
     },
-    // ToolSpec marks memory as always-load: intrinsic memory capability. The
-    // model must always be able to store and retrieve memories regardless of
-    // query content. Without this, implicit preferences and background
-    // extraction have no stable path.
+    // Memory is normally discovered on demand; an explicit runtime pin may
+    // make the compact remember/recall surface resident.
     ToolMeta {
         name: "memory",
-        description: "Memory operations: store, retrieve, purge, correct, profile, search, feedback. Pass action parameter.",
+        description: "Remember, recall and manage useful facts, preferences and context when appropriate.",
         triggers: &[
             "memory", "remember", "recall", "forget", "store", "retrieve", "记忆", "记住", "回忆",
             "存储",

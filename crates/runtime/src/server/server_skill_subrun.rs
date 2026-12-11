@@ -207,10 +207,8 @@ pub struct ServerSkillSubRunExecutor {
     /// so sub-run snapshots appear in the parent's history.
     #[cfg(feature = "harness")]
     harness_sink: Option<std::sync::Arc<dyn astra_harness::SnapshotSink>>,
-    /// Shared background session-memory extraction coordinator cloned
-    /// from the parent lifecycle service. `None` → no extraction in
-    /// skill sub-runs (rarely surfaces user-relevant memory).
-    memory_extraction_service: Option<Arc<crate::session_memory::MemoryExtractionService>>,
+    /// Parent-configured memory provider, bound to this Session on use.
+    memoria_client: Option<Arc<dyn astra_memoria::MemoriaPort>>,
     /// Shared persisted-reflection service inherited from the parent run.
     reflect_service: Arc<dyn ReflectService>,
     /// Request-level permissions inherited from the parent server run.
@@ -329,7 +327,7 @@ impl ServerSkillSubRunExecutor {
             edge_registry_service: None,
             #[cfg(feature = "harness")]
             harness_sink: None,
-            memory_extraction_service: None,
+            memoria_client: None,
             reflect_service: Arc::new(UnconfiguredReflectService),
             inherited_permissions: crate::orchestration::InheritedPermissions::auto_approve(),
             interaction_mode: RequestedTurnInteractionMode::Headless,
@@ -337,11 +335,8 @@ impl ServerSkillSubRunExecutor {
         }
     }
 
-    pub fn with_memory_extraction_service(
-        mut self,
-        svc: Arc<crate::session_memory::MemoryExtractionService>,
-    ) -> Self {
-        self.memory_extraction_service = Some(svc);
+    pub fn with_memoria_client(mut self, svc: Arc<dyn astra_memoria::MemoriaPort>) -> Self {
+        self.memoria_client = Some(svc);
         self
     }
 
@@ -622,10 +617,12 @@ impl ServerSkillSubRunExecutor {
         .with_runtime_process_authorization(self.runtime_process_authorization.clone())
         .with_runtime_edge_dispatch_authorization(self.runtime_edge_dispatch_authorization.clone())
         .with_tool_execution_service(builder.build());
-        if let Some(memoria_port) = self.memory_extraction_service.as_ref().and_then(|service| {
-            service
-                .memoria_client_for_session(&self.user_id, &self.session_id)
-                .ok()
+        if let Some(memoria_port) = self.memoria_client.as_ref().and_then(|service| {
+            crate::turn::cloud::memoria_compact::bind_session_memory(
+                service,
+                &self.user_id,
+                &self.session_id,
+            )
         }) {
             executor = executor.with_memoria_port(memoria_port);
         }
@@ -1054,8 +1051,8 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
             builder = builder.with_pool(pool.clone());
         }
 
-        builder = builder.with_memoria_client(self.memory_extraction_service.as_ref()
-            .and_then(|svc| svc.memoria_client_for_session(&self.user_id, &self.session_id).ok()));
+        builder = builder.with_memoria_client(self.memoria_client.as_ref()
+            .and_then(|svc| crate::turn::cloud::memoria_compact::bind_session_memory(svc, &self.user_id, &self.session_id)));
         let mut host = builder.build();
         if let Some(sink) = &self.interaction_sink {
             host.set_interaction_sink(Arc::clone(sink));
@@ -1186,7 +1183,6 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
             task_profile: infer_task_execution_profile(task_context),
             max_turn_input_tokens,
             permission_context: Some(permission_context),
-            memory_extraction_service: self.memory_extraction_service.clone(),
             canonical_turn_chain_id: Some(child_turn_chain_id),
             harness: {
                 #[cfg(feature = "harness")]

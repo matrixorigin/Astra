@@ -1520,7 +1520,7 @@ fn preserve_exhausted_output_cap_as_interruption(
                     .to_string(),
             ),
         ),
-    ));
+    ).with_reason(astra_turn_core::interruption::InterruptionReason::OutputLimit));
     true
 }
 
@@ -17808,12 +17808,11 @@ impl ServerAgenticLoopHost {
         model_name: &str,
         user_content: &str,
     ) -> Result<PipelineTurnOutcome, astra_core::ClassifiedError> {
-        self.run_turn_pipeline_with_model_limits_and_session_memory(
+        self.run_turn_pipeline_with_model_limits_and_memory(
             state,
             visible_tools,
             provider,
             model_name,
-            None,
             None,
             None,
             None,
@@ -17823,7 +17822,7 @@ impl ServerAgenticLoopHost {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_turn_pipeline_with_model_limits_and_session_memory(
+    fn run_turn_pipeline_with_model_limits_and_memory(
         &mut self,
         state: &mut AgenticLoopState,
         visible_tools: &[Value],
@@ -17832,7 +17831,6 @@ impl ServerAgenticLoopHost {
         model_context_window: Option<u32>,
         model_max_completion_tokens: Option<u32>,
         cache_capability: Option<astra_turn_core::cache_placement::CacheCapability>,
-        session_memory_entry: Option<astra_turn_core::context_sources::MemoryEntry>,
         memory_entries: &[astra_turn_core::context_sources::MemoryEntry],
         user_content: &str,
     ) -> Result<PipelineTurnOutcome, astra_core::ClassifiedError> {
@@ -17963,8 +17961,7 @@ impl ServerAgenticLoopHost {
                 .with_memory_entries(memory_entries)
                 .with_memory_provider_source(
                     self.memoria_client.is_some().then_some("server_config"),
-                )
-                .with_session_memory_entry(session_memory_entry),
+                ),
                 cache_cfg: &cache_cfg,
                 provider,
                 model_name,
@@ -18022,7 +18019,6 @@ impl ServerAgenticLoopHost {
             memoria_client: self.memoria_client.as_deref(),
             summary_client,
             tier,
-            session_facts: None,
         };
         let mut result = ctx.compact(messages, system_messages, visible_tools).await;
         if let Some(client) = accounted_client {
@@ -20608,7 +20604,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if let Some((scope, model)) = llm_cfg.responses_budget_scope() {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
-        let turn_pipeline = match self.run_turn_pipeline_with_model_limits_and_session_memory(
+        let turn_pipeline = match self.run_turn_pipeline_with_model_limits_and_memory(
             state,
             context_tool_surface,
             &llm_cfg.provider,
@@ -20616,7 +20612,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             llm_cfg.context_window,
             llm_cfg.max_completion_tokens,
             llm_cfg.cache_capability,
-            None,
             &[],
             &user_content,
         ) {
@@ -20723,29 +20718,22 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             state,
             &context_compactions,
         );
-        let rerun = match crate::turn::wire_assembly::rerun_with_compaction_memory_for_user_turn(
-            compact_result.session_memory_context.as_deref(),
-            None,
-            None,
-            &[],
-            &compact_result.retrieved_memory_entries,
-            |session_memory_entry, memory_entries| {
-                self.run_turn_pipeline_with_model_limits_and_session_memory(
-                    state,
-                    context_tool_surface,
-                    &llm_cfg.provider,
-                    &llm_cfg.model_name,
-                    llm_cfg.context_window,
-                    llm_cfg.max_completion_tokens,
-                    llm_cfg.cache_capability,
-                    session_memory_entry,
-                    memory_entries,
-                    &user_content,
-                )
-            },
-        )
-        .transpose()
-        {
+        let rerun = match if compact_result.retrieved_memory_entries.is_empty() {
+            Ok(None)
+        } else {
+            self.run_turn_pipeline_with_model_limits_and_memory(
+                state,
+                context_tool_surface,
+                &llm_cfg.provider,
+                &llm_cfg.model_name,
+                llm_cfg.context_window,
+                llm_cfg.max_completion_tokens,
+                llm_cfg.cache_capability,
+                &compact_result.retrieved_memory_entries,
+                &user_content,
+            )
+            .map(Some)
+        } {
             Ok(rerun) => rerun,
             Err(error) => {
                 if let Some(node_id) = context_assembly_node_id.as_deref() {
@@ -23019,7 +23007,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 config.cache_capability,
                 &config.provider,
             );
-        let pipeline = match self.run_turn_pipeline_with_model_limits_and_session_memory(
+        let pipeline = match self.run_turn_pipeline_with_model_limits_and_memory(
             state,
             &visible_tools,
             &config.provider,
@@ -23027,7 +23015,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             config.context_window,
             config.max_completion_tokens,
             Some(cache_capability),
-            None,
             &[],
             &user_content,
         ) {
@@ -24171,9 +24158,6 @@ mod tests {
         struct UnexpectedMemory;
         #[async_trait::async_trait]
         impl astra_memoria::MemoriaPort for UnexpectedMemory {
-            async fn admits_operation(&self, _: bool) -> Result<bool, String> {
-                panic!("ordinary rounds must not resolve memory credentials")
-            }
             async fn retrieve_ext(
                 &self,
                 _: &str,
@@ -24183,18 +24167,6 @@ mod tests {
             ) -> Result<Vec<astra_memoria::MemoriaMemory>, astra_memoria::MemoriaOperationError>
             {
                 panic!("ordinary rounds must not retrieve implicit memory")
-            }
-            async fn store(
-                &self,
-                _: &str,
-                _: &str,
-                _: Option<&str>,
-                _: Option<&str>,
-            ) -> Result<String, String> {
-                panic!("ordinary rounds must not extract memory")
-            }
-            async fn purge_working(&self, _: &str) -> Result<u64, String> {
-                panic!("ordinary rounds must not purge memory")
             }
         }
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
@@ -38051,6 +38023,15 @@ mod tests {
             interruption.resume_action,
             astra_turn_core::interruption::ResumeAction::ContinueImmediately
         );
+        let public = interruption.public_projection().to_json();
+        assert_eq!(public["reason"], "output_limit");
+        assert!(public["error_detail"].is_null());
+        assert!(
+            public["user_message"]
+                .as_str()
+                .unwrap()
+                .contains("output limit")
+        );
     }
 
     #[test]
@@ -39979,20 +39960,6 @@ mod tests {
                 .push(session_id.unwrap().into());
             Ok(Vec::new())
         }
-
-        async fn store(
-            &self,
-            _: &str,
-            _: &str,
-            _: Option<&str>,
-            _: Option<&str>,
-        ) -> Result<String, String> {
-            panic!("request compaction must not create a memory write")
-        }
-
-        async fn purge_working(&self, _: &str) -> Result<u64, String> {
-            panic!("request compaction must not purge memory")
-        }
     }
 
     fn compaction_reuse_history(fact: &str, generation: usize) -> Vec<Value> {
@@ -40090,7 +40057,7 @@ mod tests {
                     state.llm_rounds_completed = round;
                     state.last_request_message_count = Some(state.messages.len());
                     let pipeline = host
-                        .run_turn_pipeline_with_model_limits_and_session_memory(
+                        .run_turn_pipeline_with_model_limits_and_memory(
                             &mut state,
                             &[],
                             &config.provider,
@@ -40098,7 +40065,6 @@ mod tests {
                             config.context_window,
                             config.max_completion_tokens,
                             config.cache_capability,
-                            None,
                             &[],
                             "continue",
                         )
@@ -40334,7 +40300,7 @@ mod tests {
                 state.current_round_index = round;
                 state.llm_rounds_completed = round;
                 let pipeline = host
-                    .run_turn_pipeline_with_model_limits_and_session_memory(
+                    .run_turn_pipeline_with_model_limits_and_memory(
                         &mut state,
                         &[],
                         &config.provider,
@@ -40342,7 +40308,6 @@ mod tests {
                         config.context_window,
                         config.max_completion_tokens,
                         config.cache_capability,
-                        None,
                         &[],
                         "continue",
                     )
@@ -40356,7 +40321,6 @@ mod tests {
                     memoria_client: Some(&memory),
                     summary_client: Some(&summary),
                     tier: pipeline.tier,
-                    session_facts: None,
                 };
                 let result = ctx.compact(&pipeline.messages, &fixed, &[]).await;
                 assert!(result.history_summary.is_some());
@@ -41709,7 +41673,7 @@ mod tests {
         for round in [0u32, 1, 5] {
             state.current_round_index = round;
             let out = host
-                .run_turn_pipeline_with_model_limits_and_session_memory(
+                .run_turn_pipeline_with_model_limits_and_memory(
                     &mut state,
                     &tools,
                     "openai",
@@ -41717,7 +41681,6 @@ mod tests {
                     None,
                     None,
                     Some(capability),
-                    None,
                     &[],
                     "hi",
                 )
@@ -41770,7 +41733,7 @@ mod tests {
         for round in [0u32, 1, 5] {
             state.current_round_index = round;
             let out = host
-                .run_turn_pipeline_with_model_limits_and_session_memory(
+                .run_turn_pipeline_with_model_limits_and_memory(
                     &mut state,
                     &tools,
                     "openai",
@@ -41778,7 +41741,6 @@ mod tests {
                     None,
                     None,
                     Some(capability),
-                    None,
                     &[],
                     "hi",
                 )

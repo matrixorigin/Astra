@@ -416,11 +416,10 @@ impl PipelineSession {
             }
         }
 
-        self.stats.record(model_id, query_source, feedback);
         self.recovery.process_feedback(feedback.was_truncated);
 
         if feedback.was_truncated
-            && self.stats.turns_executed > 1
+            && self.stats.turns_executed > 0
             && self.recovery.consecutive_ptl_errors > 0
         {
             let tokens_freed = feedback.tokens.cache_creation;
@@ -428,6 +427,9 @@ impl PipelineSession {
                 self.stats.record_compaction(tokens_freed);
             }
         }
+        // Compactions happen between feedback snapshots. Record them before
+        // advancing the snapshot so cascade onset is evaluated consistently.
+        self.stats.record(model_id, query_source, feedback);
 
         if !recorded_pending_sections && let Some(output) = turn_output {
             let mut usage = std::collections::HashMap::new();

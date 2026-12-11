@@ -3195,8 +3195,7 @@ pub async fn resolve_memory_offerings(
     let pool = require_pool(pool, matrixone).await?;
 
     // A memory-write grant is not authorization to spend deployment credentials.
-    // Personal BYOK has no implicit background selector binding: use the
-    // existing deterministic extraction path until one is explicitly admitted.
+    // The caller may separately resolve an owner-selected personal Offering.
     if !deployment_models_allowed(&pool, user_id).await? {
         return Ok(Vec::new());
     }
@@ -3209,7 +3208,7 @@ pub async fn resolve_memory_offerings(
     .map_err(|e| format!("DB query memory model: {e}"))?;
 
     if rows.is_empty() {
-        return Err("No active LLM model configured.".to_string());
+        return Ok(Vec::new());
     }
 
     rank_memory_model_candidate_indices(&rows)?

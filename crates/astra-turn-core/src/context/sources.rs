@@ -332,9 +332,6 @@ pub struct ExternalSources {
     /// Memory entries already retrieved by the runtime before entering the
     /// pure core pipeline. Core does not perform Memoria I/O.
     pub memory_entries: Vec<MemoryEntry>,
-    /// Current-session recovery state, carried as a dedicated typed source
-    /// instead of being flattened into synthetic compacted-history messages.
-    pub session_memory_entry: Option<MemoryEntry>,
     /// Delegation system override (injected by orchestrator).
     pub system_override: Option<String>,
     /// Plan-in-progress reminder ("You are executing step 3 of 5...").

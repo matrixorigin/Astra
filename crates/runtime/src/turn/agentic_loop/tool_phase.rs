@@ -1575,11 +1575,22 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                         ),
                     ),
                 };
-                state.interruption = Some(astra_turn_core::interruption::InterruptionRecord::new(
+                let interruption = astra_turn_core::interruption::InterruptionRecord::new(
                     interruption_kind,
                     astra_turn_core::interruption::ResumeAction::ContinueImmediately,
                     super::lifecycle::interruption_state_summary(state, Some(detail)),
-                ));
+                );
+                state.interruption = Some(
+                    if interruption_kind
+                        == astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete
+                    {
+                        interruption.with_reason(
+                            astra_turn_core::interruption::InterruptionReason::ExecutionSliceEnded,
+                        )
+                    } else {
+                        interruption
+                    },
+                );
             }
             tracing::warn!(
                 target: "astra::loop_guard",

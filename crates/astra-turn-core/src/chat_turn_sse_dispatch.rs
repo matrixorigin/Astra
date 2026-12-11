@@ -1057,6 +1057,37 @@ fn approval_request_from_event(event: &Value) -> Option<EdgeApprovalRequest> {
     })
 }
 
+/// Project common structured error envelopes without copying arbitrary fields
+/// or exposing credential-bearing diagnostics to a display surface.
+fn structured_error_message(value: &Value) -> Option<String> {
+    fn detail(value: &Value, depth: usize) -> Option<&str> {
+        if depth == 0 {
+            return None;
+        }
+        match value {
+            Value::String(text) if !text.trim().is_empty() => Some(text),
+            Value::Object(fields) => ["message", "detail", "error", "msg"]
+                .into_iter()
+                .find_map(|key| fields.get(key).and_then(|value| detail(value, depth - 1))),
+            Value::Array(values) => values.iter().find_map(|value| detail(value, depth - 1)),
+            _ => None,
+        }
+    }
+
+    let text = detail(value, 4)?;
+    if text.len() > 4096 {
+        return None;
+    }
+    let (redacted, _) =
+        astra_text_utils::credential_redaction::redact_credentials_for_display_bounded(text, 4096)
+            .ok()?;
+    let sanitized: String = redacted
+        .chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+        .collect();
+    (!sanitized.trim().is_empty()).then_some(sanitized)
+}
+
 fn apply_one_event(
     event: &Value,
     accum: &mut ChatTurnSseAccum,
@@ -2039,8 +2070,12 @@ fn apply_one_event(
             }
             let msg = event
                 .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
+                .and_then(|value| match value {
+                    Value::String(text) => Some(text.clone()),
+                    _ => structured_error_message(value),
+                })
+                .or_else(|| event.get("error").and_then(structured_error_message))
+                .unwrap_or_else(|| "unknown error".to_string());
             accum.error_message = Some(format!("Error: {msg}"));
             accum.error_code = event
                 .get("error_code")

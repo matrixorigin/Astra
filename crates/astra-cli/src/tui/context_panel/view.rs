@@ -1135,24 +1135,17 @@ fn append_memory_focus(out: &mut Vec<Line<'static>>, focus: &super::model::Memor
             ]));
         }
     }
-    if !focus.repository_injected.is_empty() {
+    if !focus.prompt_injected.is_empty() {
         out.push(Line::from(vec![
             Span::raw("    └ "),
             Span::styled(
-                format!(
-                    "Prompt-injected repository memories ({})",
-                    focus.repository_injected.len()
-                ),
+                format!("Prompt memory context ({})", focus.prompt_injected.len()),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]));
-        for r in &focus.repository_injected {
+        for r in &focus.prompt_injected {
             out.push(Line::from(vec![
                 Span::raw("        └ "),
-                Span::styled(
-                    format!("{}: ", r.source_label),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
                 Span::raw(format!(
                     "\"{}\"",
                     astra_turn_core::context_assembly_trace::preview_snippet(&r.preview, 100)
@@ -1168,34 +1161,6 @@ fn append_memory_focus(out: &mut Vec<Line<'static>>, focus: &super::model::Memor
             ]));
         }
     }
-    if let Some(r) = focus.session_injected.as_ref() {
-        out.push(Line::from(vec![
-            Span::raw("    └ "),
-            Span::styled(
-                "Prompt-injected session snapshot".to_string(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        out.push(Line::from(vec![
-            Span::raw("        └ "),
-            Span::styled(
-                format!("{}: ", r.source_label),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(format!(
-                "\"{}\"",
-                astra_turn_core::context_assembly_trace::preview_snippet(&r.preview, 100)
-            )),
-            Span::styled(
-                format!("   {} tokens", fmt_tokens(r.tokens)),
-                Style::default().add_modifier(Modifier::DIM),
-            ),
-            Span::styled(
-                format!("  (rel {:.2})", r.relevance),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
-    }
 }
 
 fn append_memory_focus_collapsed(out: &mut Vec<Line<'static>>, focus: &super::model::MemoryFocus) {
@@ -1208,23 +1173,12 @@ fn append_memory_focus_collapsed(out: &mut Vec<Line<'static>>, focus: &super::mo
             ),
         ]));
     }
-    let session_count = usize::from(focus.session_injected.is_some());
-    let repository_count = focus.repository_injected.len();
-    if session_count > 0 || repository_count > 0 {
-        let mut parts = Vec::new();
-        if session_count > 0 {
-            parts.push("1 session snapshot".to_string());
-        }
-        if repository_count > 0 {
-            parts.push(format!(
-                "{repository_count} repository {}",
-                if repository_count == 1 {
-                    "memory"
-                } else {
-                    "memories"
-                }
-            ));
-        }
+    let injected_count = focus.prompt_injected.len();
+    if injected_count > 0 {
+        let summary = format!(
+            "{injected_count} {}",
+            if injected_count == 1 { "item" } else { "items" }
+        );
         out.push(Line::from(vec![
             Span::raw("    └ "),
             Span::styled(
@@ -1232,7 +1186,7 @@ fn append_memory_focus_collapsed(out: &mut Vec<Line<'static>>, focus: &super::mo
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(parts.join(" + "), Style::default().fg(Color::DarkGray)),
+            Span::styled(summary, Style::default().fg(Color::DarkGray)),
         ]));
     }
 }
@@ -2174,7 +2128,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_section_renders_rejected_and_repository_on_expand() {
+    fn memory_section_renders_rejected_and_prompt_context_on_expand() {
         let mut t = trace(100_000, 1_000, 0, 500, 0, 0);
         t.memory.memories_selected = vec![MemorySelection {
             memory_id: "m1".into(),
@@ -2219,57 +2173,16 @@ mod tests {
         assert!(text.contains("42ms"), "latency missing: {text}");
         assert!(text.contains("Rejected (1)"), "rejected header: {text}");
         assert!(text.contains("below threshold"), "reason: {text}");
-        t.system_prompt.session_memory_injected = Some(MemoryInjection {
-            memory_id: "sess".into(),
-            memory_type: "working".into(),
-            tokens: 120,
-            relevance_score: 1.0,
-            content_preview: "# Session Memory\n## Session Title\nAstra self reflection".into(),
-        });
-        let b = ContextBreakdown::from_trace(&t);
-        let state = ViewState {
-            focus: Some(Section::Memory),
-            expanded: Some(Section::Memory),
-            selected_item: 0,
-            drilled: false,
-        };
-        let text: String = build_lines_with(&b, 80, state)
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(text.contains("retrieval bug"), "query missing: {text}");
-        assert!(text.contains("7 candidates"), "candidates missing: {text}");
-        assert!(text.contains("42ms"), "latency missing: {text}");
-        assert!(text.contains("Rejected (1)"), "rejected header: {text}");
-        assert!(text.contains("below threshold"), "reason: {text}");
         assert!(
-            text.contains("Prompt-injected repository memories (1)"),
+            text.contains("Prompt memory context (1)"),
             "repo header: {text}"
         );
-        assert!(text.contains("Repository memory"), "repo label: {text}");
         assert!(text.contains("# Project rules"), "repo preview: {text}");
-        assert!(
-            text.contains("Prompt-injected session snapshot"),
-            "session header: {text}"
-        );
-        assert!(text.contains("Session memory"), "session label: {text}");
-        assert!(
-            text.contains("# Session Memory ⏎ ## Session Title"),
-            "session preview: {text}"
-        );
     }
 
     #[test]
     fn memory_section_collapsed_distinguishes_prompt_only_injection() {
         let mut t = trace(100_000, 0, 0, 0, 0, 0);
-        t.system_prompt.session_memory_injected = Some(MemoryInjection {
-            memory_id: "sess".into(),
-            memory_type: "working".into(),
-            tokens: 120,
-            relevance_score: 1.0,
-            content_preview: "# Session Memory".into(),
-        });
         t.system_prompt.repository_memories = vec![MemoryInjection {
             memory_id: "repo".into(),
             memory_type: "repository".into(),
@@ -2294,8 +2207,7 @@ mod tests {
             "collapsed summary regressed: {text}"
         );
         assert!(
-            text.contains("prompt injections:")
-                && text.contains("1 session snapshot + 1 repository memory"),
+            text.contains("prompt injections:") && text.contains("1 item"),
             "prompt-only summary missing: {text}"
         );
     }

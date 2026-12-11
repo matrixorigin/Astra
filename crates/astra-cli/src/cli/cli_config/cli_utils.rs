@@ -367,7 +367,8 @@ impl CliOwnerAuthSnapshot {
                 && self.owner_scope == other.owner_scope)
     }
 
-    pub(crate) fn can_view_local_draft(&self) -> bool {
+    /// Whether the current presentation may show this owner's local content.
+    pub(crate) fn can_view_presentation(&self) -> bool {
         if self.is_current() {
             return true;
         }
