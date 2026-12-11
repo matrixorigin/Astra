@@ -355,21 +355,41 @@ impl PipelineStats {
     /// than optimization can stabilize it.
     #[must_use]
     pub fn has_compaction_cascade(&self) -> bool {
-        let tight_window_start = self.turns_executed.saturating_sub(3);
+        self.has_compaction_cascade_at(self.turns_executed, None)
+    }
+
+    /// Report the onset once, using existing compaction history rather than a
+    /// separate alert state. Compactions recorded during a feedback cycle are
+    /// considered on the next cycle.
+    #[must_use]
+    pub fn has_new_compaction_cascade(&self) -> bool {
+        let Some(last) = self.compact_events.last() else {
+            return false;
+        };
+        last.turn.saturating_add(1) == self.turns_executed
+            && self.has_compaction_cascade()
+            && !self
+                .has_compaction_cascade_at(self.turns_executed.saturating_sub(1), Some(last.turn))
+    }
+
+    fn has_compaction_cascade_at(&self, turn: u32, before_turn: Option<u32>) -> bool {
+        let tight_window_start = turn.saturating_sub(3);
         let tight_recent = self
             .compact_events
             .iter()
-            .filter(|e| e.turn > tight_window_start)
+            .filter(|e| e.turn > tight_window_start && before_turn.is_none_or(|end| e.turn < end))
             .count();
         if tight_recent >= 2 {
             return true;
         }
 
-        let sustained_window_start = self.turns_executed.saturating_sub(10);
+        let sustained_window_start = turn.saturating_sub(10);
         let sustained_recent = self
             .compact_events
             .iter()
-            .filter(|e| e.turn > sustained_window_start)
+            .filter(|e| {
+                e.turn > sustained_window_start && before_turn.is_none_or(|end| e.turn < end)
+            })
             .count();
         sustained_recent >= 3
     }

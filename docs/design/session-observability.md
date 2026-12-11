@@ -53,6 +53,12 @@ durable terminal have no cursor; only the final owner receipt advances it.
 Interruption and a waiting event with execution_live false remain provisional,
 so a connection loss before the final projection keeps that root attachable.
 
+An incomplete execution can include a bounded public `reason` alongside its
+existing interruption kind. The owner supplies this reason from the observed
+runtime boundary; public messages and resume guidance use it without exposing
+raw provider or runtime diagnostics. A missing remote execution summary leaves
+its model-round count unknown rather than reporting zero.
+
 Work continuation decoders validate Work control envelopes and reject structural
 session identity. The canonical server projector owns the runtime publication
 catalog; public runtime observations pass through without a duplicate client
@@ -152,6 +158,20 @@ observed ring-buffer loss and interrupted flushes per authorized source before
 filtering supplemental events. A missing loss marker does not prove complete
 coverage. Interruption records include the run and producing layer when known;
 older unscoped records remain unattributed.
+
+Owner-bound long turns spill older diagnostics to the existing local journal
+in bounded batches while retaining the recent trace window for remote
+ingestion. This does not increase remote trace writes. The first retained trace
+marks `turn_events_before_trace_window` when earlier events are outside that
+remote window. The count includes all types of turn events, so it is not a
+count of missing trace spans. Spilled diagnostics remain local during journal synchronization;
+their marker never suppresses permission or other audit events. A spill failure
+leaves the affected events unconfirmed and the local loss marker reflects that
+incomplete evidence.
+Compaction-cascade alerts describe the onset of sustained pressure; repeated
+feedback within the same cascade does not emit the same alert every round.
+Compactions recorded during feedback are evaluated on the next eligible
+feedback; if none arrives, the underlying compaction audit remains available.
 Delegation-group events are not sub-runs. Child model-round token observations
 are reported separately from qualified terminal totals; neither they nor
 model-returned tool requests establish billing or tool execution. Digest tool

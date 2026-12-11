@@ -413,11 +413,14 @@ fn enforce_completed_tool_ledger_closure(
         });
         return;
     }
-    state.interruption = Some(astra_turn_core::interruption::InterruptionRecord::new(
-        InterruptionKind::ExecutionIncomplete,
-        ResumeAction::ContinueImmediately,
-        crate::turn::agentic_loop::lifecycle::interruption_state_summary(state, Some(reason)),
-    ));
+    state.interruption = Some(
+        astra_turn_core::interruption::InterruptionRecord::new(
+            InterruptionKind::ExecutionIncomplete,
+            ResumeAction::ContinueImmediately,
+            crate::turn::agentic_loop::lifecycle::interruption_state_summary(state, Some(reason)),
+        )
+        .with_reason(astra_turn_core::interruption::InterruptionReason::EvidenceUnavailable),
+    );
 }
 
 enum DurableLiveFanoutControl {

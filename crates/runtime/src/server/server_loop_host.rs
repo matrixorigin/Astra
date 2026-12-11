@@ -1520,7 +1520,7 @@ fn preserve_exhausted_output_cap_as_interruption(
                     .to_string(),
             ),
         ),
-    ));
+    ).with_reason(astra_turn_core::interruption::InterruptionReason::OutputLimit));
     true
 }
 
@@ -37973,6 +37973,15 @@ mod tests {
         assert_eq!(
             interruption.resume_action,
             astra_turn_core::interruption::ResumeAction::ContinueImmediately
+        );
+        let public = interruption.public_projection().to_json();
+        assert_eq!(public["reason"], "output_limit");
+        assert!(public["error_detail"].is_null());
+        assert!(
+            public["user_message"]
+                .as_str()
+                .unwrap()
+                .contains("output limit")
         );
     }
 

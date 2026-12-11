@@ -66,7 +66,7 @@ pub fn evaluate_alerts(
     }
 
     // Rule 3: Compaction cascade — 2+ events in 3 turns
-    if stats.has_compaction_cascade() {
+    if stats.has_new_compaction_cascade() {
         alerts.push(TraceAlert {
             severity: AlertSeverity::Warning,
             rule: "compaction_cascade".into(),
@@ -183,9 +183,38 @@ mod tests {
         stats.record_compaction(1000);
         stats.turns_executed = 6;
         stats.record_compaction(2000);
+        stats.turns_executed = 7;
         let recovery = RecoveryState::default();
         let alerts = evaluate_alerts(7, &f, &stats, &recovery);
         assert!(alerts.iter().any(|a| a.rule == "compaction_cascade"));
+    }
+
+    #[test]
+    fn sustained_compaction_emits_one_alert_until_pressure_clears() {
+        let feedback = make_feedback(1000, 0);
+        let recovery = RecoveryState::default();
+        let mut stats = PipelineStats::default();
+        let mut alerts = 0;
+        for turn in 1..=12 {
+            stats.record_compaction(1000);
+            stats.turns_executed = turn;
+            alerts += evaluate_alerts(turn, &feedback, &stats, &recovery)
+                .iter()
+                .filter(|alert| alert.rule == "compaction_cascade")
+                .count();
+        }
+        assert_eq!(alerts, 1);
+        stats.turns_executed = 30;
+        assert!(!stats.has_compaction_cascade());
+        stats.record_compaction(1000);
+        stats.turns_executed = 31;
+        stats.record_compaction(1000);
+        stats.turns_executed = 32;
+        assert!(
+            evaluate_alerts(32, &feedback, &stats, &recovery)
+                .iter()
+                .any(|alert| alert.rule == "compaction_cascade")
+        );
     }
 
     #[test]

@@ -1049,6 +1049,13 @@ fn completed_run_is_failed_before_commit_when_tool_ledger_is_open() {
         state.interruption.as_ref().map(|record| record.kind),
         Some(InterruptionKind::ExecutionIncomplete)
     );
+    assert_eq!(
+        state
+            .interruption
+            .as_ref()
+            .and_then(|record| record.reason.as_deref()),
+        Some("evidence_unavailable")
+    );
     let allow_empty_delta = should_allow_empty_delta(&outcome, state.interruption.is_some());
     assert!(allow_empty_delta);
     let messages = vec![
