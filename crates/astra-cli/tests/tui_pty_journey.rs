@@ -2734,6 +2734,52 @@ async fn ctrl_c_after_transport_disconnect_stops_the_observed_run() {
     assert_eq!(mock.received_requests().len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnected_child_approval_offers_an_actionable_stop_command() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::{Json, routing::get};
+    let _journey = pty_journey_lock().lock().await;
+    let routes = axum::Router::new()
+        .route("/chat/runs/mock-run-1/stream", get(|| async {
+            let binding = serde_json::json!({"type":"session_info","session_id":"mock-session","run_id":"mock-run-1"});
+            let request = serde_json::json!({
+                "type":"approval_required","session_id":"mock-child-session",
+                "run_id":"mock-child","request_id":"approval-before-tool"
+            });
+            ([("content-type", "text/event-stream")], format!("data: {binding}\n\ndata: {request}\n\n"))
+        }))
+        .route("/chat/runs/mock-child", get(|| async {
+            Json(serde_json::json!({
+                "run_id":"mock-child","session_id":"mock-child-session",
+                "status":"waiting","waiting_for":"tool_approval",
+            }))
+        }));
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Wait for the child");
+    astra.wait_for(
+        "child task is waiting for your approval",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for_screen(
+        "stop and resume commands",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.contains("session cancel mock-session")
+                && text.contains("--resume mock-session")
+                && screen.contains("Message Astra")
+        },
+    );
+    assert!(mock.cancellation_requests().is_empty());
+    assert_eq!(mock.received_requests().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
     let _journey = pty_journey_lock().lock().await;

@@ -7,6 +7,19 @@ use wiremock::{
     matchers::{method, path},
 };
 
+async fn observe(
+    api: &ThinClient,
+    session_id: &str,
+    run_id: &str,
+    auth: &AdmittedAuth,
+) -> Result<RecoveredRun, String> {
+    let mut projection = ReconnectProjection {
+        stop_hint: stop_interaction_hint(api, None, session_id),
+        ..Default::default()
+    };
+    super::observe(api, session_id, run_id, auth, &mut projection).await
+}
+
 #[tokio::test]
 async fn rejects_observation_bound_to_a_different_session() {
     let server = MockServer::start().await;
@@ -70,7 +83,7 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
         let api = ThinClient::new(&server.uri(), None).unwrap();
         let result = observe(&api, "session", "one", &AdmittedAuth::new("test", None)).await;
         assert!(
-            matches!(result, Err(reason) if reason.contains(message) && reason.contains("/session status"))
+            matches!(result, Err(reason) if reason.contains(message) && reason.contains("session cancel session") && reason.contains("--resume session"))
         );
         assert!(
             server
@@ -81,6 +94,262 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
                 .all(|r| r.method.as_str() == "GET")
         );
     }
+}
+
+#[tokio::test]
+async fn a_live_child_approval_uses_the_root_session_stop_action() {
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"parent-session","run_id":"parent"});
+    let gate = json!({"type":"approval_required","run_id":"child","session_id":"child-session","request_id":"ap-1"});
+    let old_child_terminal =
+        json!({"type":"run_finished","run_id":"other-child","index":500,"status":"failed"});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/parent/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {old_child_terminal}\n\ndata: {gate}\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/child"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "session_id":"child-session","run_id":"child","status":"waiting","waiting_for":"tool_approval"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let result = observe(
+        &api,
+        "parent-session",
+        "parent",
+        &AdmittedAuth::new("test", None),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(reason) if reason.contains("child task is waiting for your approval")
+        && reason.contains("session cancel parent-session") && reason.contains("--resume parent-session"))
+    );
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.method.as_str() == "GET")
+    );
+}
+
+#[tokio::test]
+async fn readonly_events_and_explain_publication_survive_root_settlement() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let bind = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let warning = json!({"type":"warning","code":"hook_configuration","index":0,"message":"The configured hook is unavailable."});
+    let applied = json!({"type":"user_intent_applied","index":1,"run_id":"root","intent_id":"first","delivery":"guide_current_run","status":"applied","event_index":1,"content":"Use the first approach"});
+    let interrupted = json!({"type":"error","code":"stream_observation_interrupted","error_kind":"stream_transport","run_id":"root"});
+    let child = json!({"type":"user_intent_applied","index":300,"run_id":"child","intent_id":"wrong","delivery":"guide_current_run","status":"applied","event_index":300,"content":"Wrong run"});
+    let returned = json!({"type":"user_intent_returned","index":2,"run_id":"root","intent_id":"second","delivery":"guide_current_run","status":"returned","event_index":2,"content":"Consider the second approach"});
+    let fact = json!({
+        "type":"explain_analyze","schema_version":1,"index":3,"event_id":"clock-1:1","run_id":"root",
+        "turn_id":"turn-1","node_id":"turn-1/admission","producer_id":"server-loop","clock_domain_id":"clock-1",
+        "kind":"admission","label":"Semantic admission","transition":"started","elapsed_ms":12
+    });
+    let done = json!({"type":"run_finished","index":4,"run_id":"root","status":"completed","owner_generation":1});
+    let published = ArtifactPublicationV1 {
+        schema_version: 1,
+        run_id: "root".into(),
+        turn_id: "turn-1".into(),
+        execution_owner_generation: 1,
+        artifact_type: "explain_analyze_snapshot".into(),
+        recorded: true,
+        result: ArtifactPublicationResult::Published {
+            handle: format!("artifact://session/explain-analyze/{}", "a".repeat(64)),
+        },
+    };
+    let marker = published.to_wire();
+    for (cursor, frames) in [
+        ("0", vec![&bind, &warning, &applied, &interrupted]),
+        (
+            "2",
+            vec![
+                &bind, &warning, &applied, &child, &returned, &fact, &done, &marker,
+            ],
+        ),
+    ] {
+        let wire: String = frames
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/root/stream"))
+            .and(query_param("last_index", cursor))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let (tx, mut rx) = crate::cli::chat_stream::stream_event_channel();
+    let mut projection = ReconnectProjection {
+        tx: Some(&tx),
+        explain_requested: true,
+        ..Default::default()
+    };
+    let recovered = super::observe(
+        &api,
+        "session",
+        "root",
+        &AdmittedAuth::new("test", None),
+        &mut projection,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered.terminal.status,
+        DurableRunTerminalStatus::Completed
+    );
+    projection
+        .finish_explain(Some(&recovered.terminal))
+        .await
+        .unwrap();
+    assert!(
+        matches!(rx.try_recv(), Ok(StreamEvent::SystemWarning(message)) if message == "The configured hook is unavailable.")
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(StreamEvent::UserIntentApplied { intent_id, .. }) if intent_id == "first")
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(StreamEvent::UserIntentReturned { intent_id, .. }) if intent_id == "second")
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(StreamEvent::ExplainAnalyzeSnapshot { events, delivery_degraded: false }) if events.iter().map(|fact| fact.event_id.as_str()).eq(["clock-1:1"]))
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(StreamEvent::ArtifactPublication(fact)) if fact == published)
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn missing_explain_publication_preserves_the_run_result_and_reports_the_gap() {
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let done = json!({"type":"run_finished","index":0,"run_id":"root","status":"completed","owner_generation":1});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {done}\n\nid: 1\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let (tx, mut rx) = crate::cli::chat_stream::stream_event_channel();
+    let mut projection = ReconnectProjection {
+        tx: Some(&tx),
+        explain_requested: true,
+        ..Default::default()
+    };
+    let result = super::observe(
+        &api,
+        "session",
+        "root",
+        &AdmittedAuth::new("test", None),
+        &mut projection,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.terminal.status, DurableRunTerminalStatus::Completed);
+    projection
+        .finish_explain(Some(&result.terminal))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(StreamEvent::ExplainAnalyzeSnapshot {
+            delivery_degraded: true,
+            ..
+        })
+    ));
+    assert!(
+        matches!(rx.try_recv(), Ok(StreamEvent::SystemWarning(warning)) if warning.contains("could not confirm the Explain Analyze report"))
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn ending_observation_during_report_wait_retains_the_confirmed_terminal() {
+    use crate::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::response::sse::{Event, Sse};
+    use std::convert::Infallible;
+
+    let routes = axum::Router::new().route(
+        "/chat/runs/root/stream",
+        axum::routing::get(|| async {
+            let frames = [
+                json!({"type":"session_info","session_id":"session","run_id":"root"}),
+                json!({"type":"run_finished","index":0,"run_id":"root","status":"completed","owner_generation":1}),
+                json!({"type":"warning","index":1,"message":"Publication is pending."}),
+            ];
+            Sse::new(
+                futures_util::stream::iter(frames.map(|frame| {
+                    Ok::<_, Infallible>(Event::default().data(frame.to_string()))
+                }))
+                .chain(futures_util::stream::pending()),
+            )
+        }),
+    );
+    let server = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let api = ThinClient::new(&server.base_url, None).unwrap();
+    let auth = AdmittedAuth::new("test", None);
+    let (tx, mut rx) = crate::cli::chat_stream::stream_event_channel();
+    let mut projection = ReconnectProjection {
+        tx: Some(&tx),
+        explain_requested: true,
+        ..Default::default()
+    };
+    {
+        let mut observation = std::pin::pin!(super::observe(
+            &api,
+            "session",
+            "root",
+            &auth,
+            &mut projection,
+        ));
+        tokio::select! {
+            _ = &mut observation => panic!("the report stream is still open"),
+            warning = tokio::time::timeout(Duration::from_secs(5), rx.recv()) => {
+                assert!(matches!(
+                    warning,
+                    Ok(Some(StreamEvent::SystemWarning(message))) if message == "Publication is pending."
+                ));
+            }
+        }
+    }
+    let run = projection
+        .take_pending_run()
+        .expect("terminal survives ending observation");
+    assert_eq!(run.terminal.status, DurableRunTerminalStatus::Completed);
+    projection
+        .finish_explain(Some(&run.terminal))
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(StreamEvent::ExplainAnalyzeSnapshot {
+            delivery_degraded: true,
+            ..
+        })
+    ));
+    assert!(
+        matches!(rx.try_recv(), Ok(StreamEvent::SystemWarning(message)) if message.contains("could not confirm the Explain Analyze report"))
+    );
 }
 
 #[tokio::test]
@@ -182,22 +451,32 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
 #[tokio::test]
 #[serial_test::serial]
 async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
-    check_recovered_turn(false, astra_core::ErrorKind::StreamTransport).await;
+    check_recovered_turn(false, false, astra_core::ErrorKind::StreamTransport).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn idle_stream_recovers_same_run_and_commits_the_reply_once() {
-    check_recovered_turn(false, astra_core::ErrorKind::StreamIdle).await;
+    check_recovered_turn(false, false, astra_core::ErrorKind::StreamIdle).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn stop_after_server_completion_recovers_the_answer() {
-    check_recovered_turn(true, astra_core::ErrorKind::StreamTransport).await;
+    check_recovered_turn(true, false, astra_core::ErrorKind::StreamTransport).await;
 }
 
-async fn check_recovered_turn(stop_after_completion: bool, failure_kind: astra_core::ErrorKind) {
+#[tokio::test]
+#[serial_test::serial]
+async fn failed_recovery_keeps_the_partial_reply_and_the_unknown_tool_outcome() {
+    check_recovered_turn(false, true, astra_core::ErrorKind::StreamTransport).await;
+}
+
+async fn check_recovered_turn(
+    stop_after_completion: bool,
+    failed: bool,
+    failure_kind: astra_core::ErrorKind,
+) {
     use astra_turn_core::active_conversation::ActiveConversation;
     use serde_json::json;
     use wiremock::{
@@ -255,11 +534,13 @@ async fn check_recovered_turn(stop_after_completion: bool, failure_kind: astra_c
         json!({"type":"run_finished","index":20,"run_id":"child","status":"failed","owner_generation":1}),
         json!({"type":"run_finished","index":2,"run_id":run_id,"status":"paused","owner_generation":1}),
         json!({"type":"run_resumed","index":3,"run_id":run_id}),
-        json!({"type":"text_done","index":4,"run_id":run_id,"full_text":"Checks finished"}),
+        json!({"type":"text_done","index":4,"run_id":run_id,"full_text":"Checks finished","partial":failed}),
         usage_frame,
-        json!({"type":"run_finished","index":5,"run_id":run_id,"status":"completed","owner_generation":1,
+        json!({"type":"run_finished","index":5,"run_id":run_id,
+                "status":if failed {"failed"} else {"completed"},"owner_generation":1,
+                "error":if failed {Some("Execution failed")} else {None},
                 "canonical_context_cursor":conversation.cursor(),
-                "tool_ledger_receipt":if stop_after_completion {Some(&ledger)} else {None}}),
+                "tool_ledger_receipt":if stop_after_completion || failed {Some(&ledger)} else {None}}),
     ];
     Mock::given(method("GET"))
         .and(path(format!("/chat/runs/{run_id}")))
@@ -282,7 +563,8 @@ async fn check_recovered_turn(stop_after_completion: bool, failure_kind: astra_c
             .mount(&server)
             .await;
     }
-    Mock::given(method("POST")).and(path(format!("/sessions/{session_id}/resume")))
+    if !failed {
+        Mock::given(method("POST")).and(path(format!("/sessions/{session_id}/resume")))
             .and(query_param("continuation_only","true"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session_id":session_id, "resume_bundle":astra_turn_types::ResumeBundleV1 {
@@ -292,6 +574,7 @@ async fn check_recovered_turn(stop_after_completion: bool, failure_kind: astra_c
                     materialized_conversation_root_hash:None, degraded_reasons:Vec::new(), repair_actions:Vec::new(), projections:Default::default(),
                 }
             }))).expect(1).mount(&server).await;
+    }
     let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
     let mut state = SessionState::default();
     state.set_session_id(session_id);
@@ -348,6 +631,29 @@ async fn check_recovered_turn(stop_after_completion: bool, failure_kind: astra_c
             ..Default::default()
         },
     })));
+    if failed {
+        let outcome = super::recover_interactive_attempt(&mut state, &mut dispatch, detached).await;
+        let TurnAttempt::Completed(result) = outcome else {
+            panic!("expected an already settled failure")
+        };
+        let failure = result.err().expect("failed root remains failed");
+        assert_eq!(failure.partial.partial_text, "Checks finished");
+        assert!(
+            failure.error.contains("Execution failed"),
+            "{}",
+            failure.error
+        );
+        assert_eq!(failure.partial.tool_outcomes.unwrap().started_unknown, 1);
+        assert!(matches!(
+            rendered.try_recv(),
+            Ok(StreamEvent::RecoveredAnswer { text, .. }) if text == "Checks finished"
+        ));
+        assert!(matches!(
+            rendered.try_recv(),
+            Ok(StreamEvent::SystemWarning(message)) if message.contains("outcome of a tool call is unknown")
+        ));
+        return;
+    }
     let outcome = crate::cli::turn::turn_retry::settle_turn_attempt(
         &mut state,
         &mut dispatch,

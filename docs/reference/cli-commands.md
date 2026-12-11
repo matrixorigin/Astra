@@ -585,10 +585,13 @@ If the interactive terminal loses its network connection after the Server has
 accepted a turn, keep the terminal open. Astra reconnects to the same run and
 checks its recorded result. Tool calls already dispatched are not resubmitted.
 Automatic observation lasts up to ten minutes and backs off between failed
-connections. If the run is still waiting for approval or an answer, Astra
-returns control and directs you to `/session status`. A replayed request never
-automatically grants approval or repeats a tool call. If a recorded tool result
-has an unknown outcome, verify its effects before repeating it.
+connections. If the run or a child task is still waiting for approval or an
+answer, Astra shows how to stop the waiting session and resume it afterward.
+A replayed request never automatically grants approval or repeats a tool call.
+If a recorded tool result has an unknown outcome, verify its effects before
+repeating it. A failed run can still show the partial reply recovered from the
+Server. When Explain Analyze was enabled, Astra also checks whether the Server
+published the report.
 Ctrl+C requests a stop for that run. If it already finished, Astra retrieves
 its recorded outcome and shows the reply when available.
 

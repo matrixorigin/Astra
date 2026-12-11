@@ -5602,31 +5602,7 @@ impl SseStreamObserver for CliSseObserver<'_> {
                         Some(StreamEvent::RuntimeWait { waiting: *waiting })
                     }
                     SseRenderEffect::GuidanceDisposition { intent, status } => {
-                        let intent_id = intent.intent_id.clone();
-                        let delivery = intent.delivery;
-                        let event_index = intent.event_index;
-                        let content = intent.content.clone();
-                        match status {
-                            astra_turn_types::UserIntentStatus::Applied => {
-                                Some(StreamEvent::UserIntentApplied {
-                                    intent_id,
-                                    delivery,
-                                    status: *status,
-                                    event_index,
-                                    content,
-                                })
-                            }
-                            astra_turn_types::UserIntentStatus::Returned => {
-                                Some(StreamEvent::UserIntentReturned {
-                                    intent_id,
-                                    delivery,
-                                    status: *status,
-                                    event_index,
-                                    content,
-                                })
-                            }
-                            _ => None,
-                        }
+                        guidance_disposition_event(intent.clone(), *status)
                     }
                     SseRenderEffect::StreamText {
                         model_item_id,
@@ -9550,6 +9526,37 @@ fn append_skill_loaded_marker(result: &str, skill_name: &str) -> String {
 #[cfg(test)]
 #[path = "mcp_result_tests.rs"]
 mod mcp_result_tests;
+
+pub(crate) fn guidance_disposition_event(
+    intent: astra_turn_core::chat_turn_sse_dispatch::StreamAppliedUserIntent,
+    status: astra_turn_types::UserIntentStatus,
+) -> Option<crate::cli::chat_stream::StreamEvent> {
+    use crate::cli::chat_stream::StreamEvent;
+    use astra_turn_types::UserIntentStatus;
+    let astra_turn_core::chat_turn_sse_dispatch::StreamAppliedUserIntent {
+        intent_id,
+        delivery,
+        event_index,
+        content,
+    } = intent;
+    match status {
+        UserIntentStatus::Applied => Some(StreamEvent::UserIntentApplied {
+            intent_id,
+            delivery,
+            status,
+            event_index,
+            content,
+        }),
+        UserIntentStatus::Returned => Some(StreamEvent::UserIntentReturned {
+            intent_id,
+            delivery,
+            status,
+            event_index,
+            content,
+        }),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {
