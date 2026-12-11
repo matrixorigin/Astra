@@ -251,6 +251,7 @@ async fn test_model_service(
     sqlx::query("INSERT INTO auth_external_identities (provider_id,external_subject,astra_user_id) VALUES (?,?,?)")
         .bind(format!("uc:{issuer}")).bind("synthetic-uc-user").bind(user).execute(shared.get()).await.unwrap();
     let provider = astra_services::auth::uc::UcNativeProvider::new(astra_core::UcNativeSettings {
+        genesis_catalog_timeouts: Default::default(),
         genesis_usage_signing_key: None,
         issuer,
         adapter_url: origin.clone(),
