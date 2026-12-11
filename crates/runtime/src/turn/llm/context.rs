@@ -2657,7 +2657,6 @@ mod context_cache_contract_tests {
         assert_eq!(output.tool_schemas, tools);
         assert!(!output.system_messages.is_empty());
         assert!(output.breakdown.repository_memories.is_empty());
-        assert!(output.breakdown.session_memory_injected.is_none());
         assert_eq!(
             output.breakdown.total_tokens,
             output
@@ -2895,7 +2894,6 @@ mod context_cache_contract_tests {
                     "memory must stay outside stable prefix: {provider}"
                 );
             }
-            assert!(output.breakdown.session_memory_injected.is_none());
         }
     }
 

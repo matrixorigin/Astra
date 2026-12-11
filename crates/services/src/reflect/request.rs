@@ -208,7 +208,7 @@ fn reflect_topic_for_standalone_facet(facet: &str) -> Option<ObservationTopic> {
     match facet.trim().to_ascii_lowercase().replace('-', "_").as_str() {
         "errors" | "tools" | "trace" | "recent" => Some(ObservationTopic::Execution),
         "performance" | "runtime" | "cache" | "stall" | "noise" => Some(ObservationTopic::Runtime),
-        "context" | "memory" | "session_memory" => Some(ObservationTopic::Knowledge),
+        "context" | "memory" => Some(ObservationTopic::Knowledge),
         "overview" | "all" => Some(ObservationTopic::Overview),
         _ => None,
     }
@@ -222,7 +222,7 @@ fn normalize_reflect_facet(facet: &str) -> ObservationFacet {
         "performance" => ObservationFacet::Session,
         "tools" => ObservationFacet::Recent,
         "context" => ObservationFacet::Overview,
-        "memory" => ObservationFacet::SessionMemory,
+        "memory" => ObservationFacet::Overview,
         normalized => normalized.parse().unwrap_or(ObservationFacet::Session),
     }
 }
@@ -283,7 +283,7 @@ mod tests {
     fn source_policy_and_context_are_carried_into_view_coverage() {
         let request = ReflectRequest::from_observation_params_with_source(
             Some("knowledge"),
-            Some("session_memory"),
+            Some("memory"),
             Some("hint"),
             Some("session"),
             Some("local_only"),
@@ -293,7 +293,7 @@ mod tests {
         );
 
         assert_eq!(request.topic, ObservationTopic::Knowledge);
-        assert_eq!(request.facet, ObservationFacet::SessionMemory);
+        assert_eq!(request.facet, ObservationFacet::Overview);
         assert_eq!(request.depth, ObservationDepth::Hint);
         assert_eq!(request.source_policy, SourcePolicy::LocalOnly);
         assert!(request.include_context);

@@ -466,9 +466,7 @@ fn memory_entry_from_value(value: &Value) -> Option<MemoryEntry> {
         return None;
     }
     let protocol = astra_prompts::memory_proto::MemoryEntry::parse(content)?;
-    if protocol.ns == astra_prompts::memory_proto::NS_SESSION
-        || astra_prompts::memory_proto::ns_to_memory_type(&protocol.ns) != memory_type
-    {
+    if astra_prompts::memory_proto::ns_to_memory_type(&protocol.ns) != memory_type {
         return None;
     }
     let mut entry = MemoryEntry::scored(

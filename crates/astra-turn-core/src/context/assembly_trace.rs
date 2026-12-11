@@ -141,9 +141,6 @@ pub struct SystemPromptBreakdown {
     pub environment_tokens: u32,
     /// Repository memories injected.
     pub repository_memories: Vec<MemoryInjection>,
-    /// Current-session memory injected through the dedicated pipeline lane.
-    #[serde(default)]
-    pub session_memory_injected: Option<MemoryInjection>,
     /// User preferences/settings tokens.
     pub user_preferences_tokens: u32,
     /// Structured dynamic context signals present in the prompt.
@@ -567,7 +564,6 @@ pub fn build_memory_trace_from_retrieval(
     let memories_selected: Vec<MemorySelection> = ranked_results
         .iter()
         .filter(|(_, score)| score.is_finite() && *score >= MEMORY_TRACE_MIN_RELEVANCE_SCORE)
-        .filter(|(content, _)| !astra_prompts::memory_proto::is_session_namespace_memory(content))
         .filter(|(content, _)| !content.trim().is_empty())
         .filter(|(content, _)| seen.insert(memory_trace_dedup_key(content)))
         .enumerate()
@@ -790,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_trace_drops_session_namespace_entries() {
+    fn memory_trace_keeps_session_tagged_entries() {
         let trace = build_memory_trace_from_retrieval(
             "memory",
             4,
@@ -802,10 +798,10 @@ mod tests {
             12,
         );
 
-        assert_eq!(trace.memories_selected.len(), 1);
+        assert_eq!(trace.memories_selected.len(), 3);
         assert_eq!(
             trace.memories_selected[0].content_preview,
-            "[@pref/active] prefer Rust"
+            "[@session/active] Session 1 active state"
         );
         assert_eq!(trace.candidates_considered, 4);
     }

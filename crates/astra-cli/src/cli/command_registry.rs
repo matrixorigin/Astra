@@ -298,9 +298,6 @@ const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
         "Lower retrieval score for matching memories (needs query)",
     ),
     ("help", "Show the full /memory help surface"),
-    // ── Session ──
-    ("session", "Show current session memory"),
-    ("edit", "Edit a session memory section (needs section)"),
     // ── Manage ──
     ("forget", "Delete a memory (needs id)"),
     ("snapshot", "Create a memory checkpoint"),
@@ -324,7 +321,6 @@ const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("show", "Show a memory by its full ID"),
     ("forget", "Delete a memory by its full ID"),
     ("health", "Open memory statistics"),
-    ("session", "Show memory for this session"),
 ];
 
 // `/session list` is a native alias for the resume picker. Keep it accepted

@@ -67,7 +67,6 @@ pub mod observability;
 pub use astra_plan as plan;
 pub mod prompts;
 pub mod server;
-pub mod session_memory;
 pub mod tool_registry;
 pub mod turn;
 

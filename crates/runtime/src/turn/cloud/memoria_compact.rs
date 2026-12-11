@@ -42,7 +42,7 @@ pub struct MemoriaCompactConfig {
     pub min_tokens_for_retrieval: usize,
     /// Maximum memories to retrieve for context.
     pub max_memories: usize,
-    /// Maximum prompt tokens reserved for non-snapshot working memories.
+    /// Maximum prompt tokens reserved for working memories.
     pub max_memory_tokens: usize,
 }
 
@@ -718,8 +718,7 @@ impl MemoriaPort for HttpMemoriaPort {
 // Compaction Logic
 // ---------------------------------------------------------------------------
 
-/// Preserve session working memories without treating frozen historical
-/// snapshots as current state.
+/// Preserve model-saved session working memories as bounded, attributed context.
 fn build_retrieved_working_memory_entries(
     memories: &[MemoriaMemory],
     max_tokens: usize,
@@ -737,10 +736,6 @@ fn build_retrieved_working_memory_entries(
         if memory.memory_type != "working" {
             continue;
         }
-        if astra_prompts::memory_proto::is_session_namespace_memory(&memory.content) {
-            continue;
-        }
-
         let memory_id = memory.memory_id.trim();
         let content = memory.content.trim();
         if memory_id.is_empty()
@@ -908,7 +903,7 @@ pub fn memoria_compact_retrieve_query(messages: &[Value]) -> String {
 ///
 /// Flow:
 /// 1. If below threshold, skip (return original)
-/// 2. Retrieve the canonical working-memory snapshot for the session
+/// 2. Retrieve a bounded set of session working memories
 /// 3. Apply tier-based truncation
 /// 4. Optionally generate a typed runtime summary for this request
 pub async fn compact_with_memoria(
@@ -1270,14 +1265,11 @@ mod tests {
     }
 
     #[test]
-    fn retrieved_working_memory_entries_exclude_snapshot_and_preserve_identity() {
+    fn retrieved_working_memory_entries_preserve_identity_and_content() {
         let memories = vec![
             MemoriaMemory {
-                memory_id: "snapshot-1".to_string(),
-                content: crate::session_memory::snapshot::fixture_session_memory_entry(
-                    "sess-1",
-                    "## Current State\n- canonical snapshot\n",
-                ),
+                memory_id: "working-1".to_string(),
+                content: "[@session/active] Continue the migration".to_string(),
                 memory_type: "working".to_string(),
                 session_id: Some("sess-1".to_string()),
                 retrieval_score: Some(1.0),
@@ -1292,18 +1284,13 @@ mod tests {
                 ..Default::default()
             },
         ];
-
         let entries = build_retrieved_working_memory_entries(&memories, 1_000);
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].memory_id.as_deref(), Some("working-2"));
-        assert_eq!(entries[0].memory_type.as_deref(), Some("working"));
-        assert_eq!(
-            entries[0].source.as_deref(),
-            Some("memoria.compaction_working")
-        );
-        assert!(entries[0].content.contains("server bridge"));
-        assert!(!entries[0].content.contains("canonical snapshot"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].memory_id.as_deref(), Some("working-1"));
+        assert!(entries[0].content.contains("Continue the migration"));
+        assert_eq!(entries[1].memory_id.as_deref(), Some("working-2"));
+        assert_eq!(entries[1].memory_type.as_deref(), Some("working"));
+        assert!(entries[1].content.contains("server bridge"));
     }
 
     #[tokio::test]
@@ -1366,40 +1353,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_preserves_working_memory_without_injecting_historical_snapshots() {
+    async fn compact_preserves_model_saved_working_memory() {
         let msgs = vec![user("finish the migration"), assistant("continuing")];
         let config = MemoriaCompactConfig {
             min_tokens_for_retrieval: 100,
             ..Default::default()
         };
-        let mock = MockMemoriaPort::new(vec![
-            MemoriaMemory {
-                memory_id: "snapshot-1".to_string(),
-                content: crate::session_memory::snapshot::fixture_session_memory_entry(
-                    "sess1",
-                    "## Current State\n- Obsolete state\n",
-                ),
-                memory_type: "working".to_string(),
-                session_id: Some("sess1".to_string()),
-                ..Default::default()
-            },
-            MemoriaMemory {
-                memory_id: "snapshot-2".to_string(),
-                content: "[@session/active] malformed historical snapshot".to_string(),
-                memory_type: "working".to_string(),
-                session_id: Some("sess1".to_string()),
-                ..Default::default()
-            },
-            MemoriaMemory {
-                memory_id: "working-1".to_string(),
-                content: "CLI route is complete; server route still needs verification."
-                    .to_string(),
-                memory_type: "working".to_string(),
-                session_id: Some("sess1".to_string()),
-                retrieval_score: Some(0.9),
-                ..Default::default()
-            },
-        ]);
+        let mock = MockMemoriaPort::new(vec![MemoriaMemory {
+            memory_id: "working-1".to_string(),
+            content: "CLI route is complete; server route still needs verification.".to_string(),
+            memory_type: "working".to_string(),
+            session_id: Some("sess1".to_string()),
+            retrieval_score: Some(0.9),
+            ..Default::default()
+        }]);
         let params = MemoriaCompactParams {
             budget_chars: 10_000,
             keep_chars: 2_000,

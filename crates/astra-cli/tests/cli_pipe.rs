@@ -102,7 +102,7 @@ async fn memory_commands_report_full_details_and_search_failure_to_the_caller() 
 }
 
 #[tokio::test]
-async fn memory_list_shows_historical_records_and_can_continue() {
+async fn memory_list_shows_records_and_can_continue() {
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -113,8 +113,8 @@ async fn memory_list_shows_historical_records_and_can_continue() {
         (
             None,
             serde_json::json!([
-                {"memory_id":"session-1","content":"[@session/active] internal"},
-                {"memory_id":"session-2","content":"[@session/active] internal"}
+                {"memory_id":"working-1","memory_type":"working","content":"first note"},
+                {"memory_id":"working-2","memory_type":"working","content":"second note"}
             ]),
             Some(CURSOR),
         ),
@@ -160,9 +160,9 @@ async fn memory_list_shows_historical_records_and_can_continue() {
         assert!(output.status.success());
         let text = String::from_utf8_lossy(&output.stderr);
         if cursor.is_none() {
-            assert!(text.contains("[historical session]"), "{text}");
-            assert!(text.contains("session-1"), "{text}");
-            assert!(text.contains("session-2"), "{text}");
+            assert!(text.contains("[working] first note"), "{text}");
+            assert!(text.contains("working-1"), "{text}");
+            assert!(text.contains("working-2"), "{text}");
             assert!(text.contains(CURSOR), "{text}");
         } else {
             assert!(text.contains("older user memory"), "{text}");

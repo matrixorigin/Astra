@@ -2762,7 +2762,7 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     for (cursor, items, next, calls) in [
         (
             None,
-            serde_json::json!([{"memory_id":CURSOR, "content":"[@session/active] old session state"}]),
+            serde_json::json!([{"memory_id":CURSOR, "memory_type":"working", "content":"current working note"}]),
             Some(CURSOR),
             2,
         ),
@@ -2804,7 +2804,7 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     astra.paste_and_submit("/memory list --type working --limit 2");
     astra.wait_for("Next page", UI_TRANSITION_TIMEOUT);
     astra.write(b"\r");
-    astra.wait_for("Historical session snapshot", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Memory detail", UI_TRANSITION_TIMEOUT);
     astra.wait_for(CURSOR, UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b");
     astra.wait_for("Next page", UI_TRANSITION_TIMEOUT);

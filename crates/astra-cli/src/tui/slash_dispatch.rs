@@ -293,11 +293,6 @@ pub(crate) enum MemoryReadRequest {
         api: astra_thin_client::ThinClient,
         auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
     },
-    Session {
-        session_id: String,
-        api: astra_thin_client::ThinClient,
-        profile: Option<String>,
-    },
     List {
         api: astra_thin_client::ThinClient,
         profile: Option<String>,
@@ -1430,7 +1425,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             };
             match route {
                 MemoryCommandRoute::Unsupported => {
-                    ctx.show_error("Available: `/memory`, `/memory search <query>`, `/memory show <id>`, `/memory forget <id> [--reason <text>]`, `/memory health`, `/memory session`.".into());
+                    ctx.show_error("Available: `/memory`, `/memory search <query>`, `/memory show <id>`, `/memory forget <id> [--reason <text>]`, `/memory health`.".into());
                     SlashResult::Handled
                 }
                 MemoryCommandRoute::Health => {
@@ -1447,20 +1442,6 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                         MemoryReadRequest::Health {
                             api: ctx.api.clone().without_bearer_provider(),
                             auth: Box::new(auth),
-                        },
-                    ))
-                }
-                MemoryCommandRoute::Session => {
-                    let Some(session_id) = ctx.state.session_id.clone() else {
-                        ctx.show_error("No active session yet.".into());
-                        return SlashResult::Handled;
-                    };
-                    ctx.show_response("Loading session memory…".into());
-                    SlashResult::background_read(SlashBackgroundRead::Memory(
-                        MemoryReadRequest::Session {
-                            session_id,
-                            api: ctx.api.clone(),
-                            profile: ctx.profile.map(str::to_owned),
                         },
                     ))
                 }
@@ -2984,7 +2965,6 @@ enum MemoryCommandRoute {
         reason: Option<String>,
     },
     Health,
-    Session,
     Unsupported,
 }
 
@@ -3036,7 +3016,6 @@ fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
         }
         "search" if !rest.is_empty() => Ok(MemoryCommandRoute::Search(rest.to_string())),
         "stats" | "count" | "health" if rest.is_empty() => Ok(MemoryCommandRoute::Health),
-        "session" if rest.is_empty() => Ok(MemoryCommandRoute::Session),
         _ => Ok(MemoryCommandRoute::Unsupported),
     }
 }
@@ -4447,7 +4426,7 @@ mod routing_tests {
         );
         assert_eq!(
             memory_command_route("session"),
-            Ok(MemoryCommandRoute::Session)
+            Ok(MemoryCommandRoute::Unsupported)
         );
         assert_eq!(
             memory_command_route("help"),

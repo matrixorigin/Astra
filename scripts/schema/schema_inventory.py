@@ -335,16 +335,6 @@ TABLE_METADATA: dict[str, TableMetadata] = {
         migration_owner="astra_services::storage",
         product_owner="session list, lifecycle cleanup, summaries, project retention",
     ),
-    "agent_session_memory_work": TableMetadata(
-        semantic_owner="astra_services::session_lifecycle (retired memory work cleanup)",
-        state_class="retained historical session-memory work records",
-        primary_query="owner/session deletion cleanup",
-        retention_policy="retain existing rows until owner-scoped session or user deletion; no new work is scheduled",
-        rebuildability="historical records are not recreated by the model-directed memory tool",
-        merge_guidance="retain the existing table for data preservation and deletion; do not use it for new memory scheduling",
-        migration_owner="astra_services::storage",
-        product_owner="historical session deletion cleanup",
-    ),
     "agent_session_lifecycle_fences": TableMetadata(
         semantic_owner="astra_services::session_lifecycle",
         state_class="durable session lifecycle and irreversible delete-intent authority",

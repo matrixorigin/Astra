@@ -1299,10 +1299,6 @@ async fn execute_work_continue(
 /// the same semantics as a foreground action without blocking input.
 enum MemoryReadEffect {
     Health(Result<String, String>),
-    Session {
-        session_id: String,
-        result: Box<Result<Option<crate::cli::slash::slash_memory::SessionMemoryRecord>, String>>,
-    },
     List {
         args: crate::cli::cli_config::cli_args::MemoryListArgs,
         result: Result<astra_thin_client::MemoryListPage, String>,
@@ -1780,17 +1776,6 @@ fn load_session_picker() -> crate::tui::session_picker::SessionDiscovery {
     )
 }
 
-async fn load_memory_session_surface(
-    session_id: String,
-    api: astra_thin_client::ThinClient,
-    profile: Option<String>,
-) -> Result<Option<crate::cli::slash::slash_memory::SessionMemoryRecord>, String> {
-    let token = crate::cli::session::session_runtime::fresh_access_token(&api, profile.as_deref())
-        .await
-        .ok_or_else(|| "Not logged in. Use /login.".to_string())?;
-    crate::cli::slash::slash_memory::load_remote_session_memory(&api, &token, &session_id).await
-}
-
 async fn load_memory_search(
     api: astra_thin_client::ThinClient,
     profile: Option<String>,
@@ -2205,18 +2190,6 @@ fn dispatch_slash_background_read(
                         crate::cli::slash::slash_memory::load_memory_health(&api, &auth).await,
                     ))
                 }
-                slash_dispatch::MemoryReadRequest::Session {
-                    session_id,
-                    api,
-                    profile,
-                } => {
-                    let result =
-                        load_memory_session_surface(session_id.clone(), api, profile).await;
-                    SlashBackgroundReadEffect::Memory(MemoryReadEffect::Session {
-                        session_id,
-                        result: Box::new(result),
-                    })
-                }
                 slash_dispatch::MemoryReadRequest::List { api, profile, args } => {
                     let token = crate::cli::session::session_runtime::fresh_access_token(
                         &api,
@@ -2328,28 +2301,6 @@ fn apply_memory_read_effect(
                 "Memory health failed: {error}"
             )));
         }
-        MemoryReadEffect::Session { session_id, result } => match *result {
-            Ok(record) => {
-                let body = record
-                    .as_ref()
-                    .map(|memory| memory.body.as_str())
-                    .unwrap_or_default();
-                let summary = record.as_ref().and_then(|memory| memory.summary.as_deref());
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    crate::cli::slash::slash_memory::format_session_memory_response(
-                        summary,
-                        body,
-                        Some(&session_id),
-                        record.as_ref().map(|memory| memory.updated_turn),
-                    ),
-                ));
-            }
-            Err(error) => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
-                    format!("Session memory failed: {error}"),
-                ));
-            }
-        },
         MemoryReadEffect::List { args, result } => match result {
             Ok(page) => show_memory_browser(
                 page.items,
@@ -2381,9 +2332,7 @@ fn apply_memory_read_effect(
                     "Opened memory",
                 ));
                 bottom_pane.push_view(Box::new(slash_dispatch::memory_detail_view(
-                    id,
-                    &crate::cli::slash::slash_memory::memory_display_content(content),
-                    None,
+                    id, content, None,
                 )));
             }
             Err(error) => {
@@ -2444,7 +2393,7 @@ fn show_memory_browser(
         });
         results.push(ViewResult::Memory(MemorySelection {
             memory_id: id.to_string(),
-            content: crate::cli::slash::slash_memory::memory_display_content(content),
+            content: content.to_string(),
             reopen: reopen.clone(),
         }));
     }
@@ -15337,8 +15286,8 @@ pub(crate) async fn run_tui_session(
             }
         }
     };
-    // A graceful exit can spend time settling journals, background workers,
-    // and session memory. Render that accepted lifecycle state before any of
+    // A graceful exit can spend time settling journals and background workers.
+    // Render that accepted lifecycle state before any of
     // those waits so the terminal never appears unresponsive.
     if result.is_ok() {
         let now = std::time::Instant::now();
@@ -31278,7 +31227,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_list_can_continue_when_the_page_only_contains_session_records() {
+    fn memory_list_can_continue_after_showing_working_records() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut bottom_pane = BottomPane::new();
@@ -31293,7 +31242,7 @@ mod tests {
                 args: args.clone(),
                 result: Ok(astra_thin_client::MemoryListPage {
                     items: vec![
-                        serde_json::json!({"memory_id":"session", "content":"[@session/active] hidden"}),
+                        serde_json::json!({"memory_id":"working", "memory_type":"working", "content":"current user memory"}),
                     ],
                     next_cursor: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
                 }),
@@ -31303,7 +31252,8 @@ mod tests {
         );
         let rendered = render_bottom_pane_text(&bottom_pane, 100, 12);
         assert!(rendered.contains("Next page"), "{rendered}");
-        assert!(rendered.contains("1 session entry hidden"), "{rendered}");
+        assert!(rendered.contains("current user memory"), "{rendered}");
+        bottom_pane.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
         let BottomPaneAction::ViewCompleted {
             result: Some(result),
             ..
@@ -31346,40 +31296,6 @@ mod tests {
             panic!("memory must open its details")
         };
         assert_eq!(memory.reopen, command);
-    }
-
-    #[test]
-    fn background_session_memory_keeps_snapshot_and_status_as_separate_facts() {
-        let mut bottom_pane = BottomPane::new();
-        let mut widget = chat_widget::ChatWidget::new("session-memory");
-        let record = Some(crate::cli::slash::slash_memory::SessionMemoryRecord {
-            summary: Some("Review branch state".into()),
-            body: "## Active Goals\n- Finish the review".into(),
-            updated_turn: 7,
-        });
-
-        apply_slash_background_read_effect(
-            true,
-            0,
-            SlashBackgroundReadEffect::Memory(MemoryReadEffect::Session {
-                session_id: "session-memory".into(),
-                result: Box::new(Ok(record)),
-            }),
-            &mut bottom_pane,
-            &mut widget,
-        );
-
-        assert!(!bottom_pane.has_active_view());
-        assert!(matches!(
-            widget.history()[0].to_persist(),
-            Some(crate::tui::turn_event::TurnEvent::System {
-                level: crate::tui::turn_event::SystemLevel::Response,
-                text,
-                ..
-            }) if text.contains("Review branch state")
-                && text.contains("Finish the review")
-                && text.contains("Historical session snapshot through turn 7")
-        ));
     }
 
     #[tokio::test]

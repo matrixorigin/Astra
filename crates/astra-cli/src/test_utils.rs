@@ -7,54 +7,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
-pub(crate) fn fixture_session_memory_entry(session_id: &str, markdown: &str) -> String {
-    use astra_runtime::session_memory::snapshot::{SessionMemorySnapshot, SessionNarrative};
-    let mut narrative = SessionNarrative::default();
-    let mut section = "";
-    for line in markdown.lines() {
-        let line = line.trim();
-        if let Some(heading) = line.strip_prefix("## ") {
-            section = heading;
-            continue;
-        }
-        let value = line.strip_prefix("- ").unwrap_or(line).trim();
-        if value.is_empty() {
-            continue;
-        }
-        match section {
-            "Session Title" => narrative.session_title = value.to_owned(),
-            "Task Specification" => narrative.task_spec = value.to_owned(),
-            "Current State" => narrative.current_state.push(value.to_owned()),
-            "Active Goals" => narrative.active_goals.push(value.to_owned()),
-            "Pending Todos" => narrative.pending_todos.push(value.to_owned()),
-            "Errors & Corrections" => narrative.corrections.push(value.to_owned()),
-            "Learnings" => narrative.learnings.push(value.to_owned()),
-            _ => {}
-        }
-    }
-    let label = narrative
-        .current_state
-        .first()
-        .or(narrative.active_goals.first())
-        .cloned()
-        .unwrap_or_else(|| "Session memory".to_string());
-    let snapshot = SessionMemorySnapshot {
-        schema_version: 2,
-        session_id: session_id.to_owned(),
-        updated_turn: 0,
-        facts: Default::default(),
-        narrative,
-    };
-    astra_prompts::memory_proto::MemoryEntry::new_layered(
-        "session",
-        "active",
-        &label,
-        None,
-        Some(&serde_json::to_string(&snapshot).unwrap()),
-    )
-    .encode()
-}
-
 pub(crate) fn mock_model_catalog_json(names: &[&str]) -> serde_json::Value {
     let items = names
         .iter()

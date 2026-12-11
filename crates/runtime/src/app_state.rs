@@ -783,7 +783,6 @@ pub(crate) async fn read_memoria_response(
     mut response: reqwest::Response,
     method: &reqwest::Method,
     endpoint: &str,
-    request_body: &serde_json::Value,
 ) -> Result<String, String> {
     if *method != reqwest::Method::GET || endpoint != "/v1/memories" {
         return response
@@ -797,14 +796,10 @@ pub(crate) async fn read_memoria_response(
     }
     let limit = astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES;
     let too_large = || {
-        if request_body.get("session_id").is_some() {
-            "Memoria error 502 Bad Gateway: Session memory inventory exceeds 4 MiB; the complete inventory could not be read safely.".to_string()
-        } else {
-            format!(
-                "Memoria error 502 Bad Gateway: {}",
-                astra_server_types::MEMORY_LIST_TOO_LARGE
-            )
-        }
+        format!(
+            "Memoria error 502 Bad Gateway: {}",
+            astra_server_types::MEMORY_LIST_TOO_LARGE
+        )
     };
     if response
         .content_length()
@@ -958,7 +953,7 @@ impl MemoriaForwarder for ReqwestMemoriaForwarder {
             let text = Self::bounded_error_body(resp, 4096).await;
             return Err(Self::owner_scoped_error(status, &text));
         }
-        let text = read_memoria_response(resp, &method, endpoint, &body).await?;
+        let text = read_memoria_response(resp, &method, endpoint).await?;
         if text.trim().is_empty() {
             return Ok((status, serde_json::json!({})));
         }
@@ -1099,7 +1094,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memoria_forwarder_bounds_browsing_and_session_inventory() {
+    async fn memoria_forwarder_bounds_unscoped_and_session_scoped_lists() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1154,10 +1149,7 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(
-            error.contains("Session memory inventory exceeds 4 MiB"),
-            "{error}"
-        );
+        assert!(error.contains("smaller --limit"), "{error}");
         server.await.unwrap();
     }
 

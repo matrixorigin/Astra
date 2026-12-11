@@ -191,7 +191,6 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         "[attention:",
         "[session-anchor]",
         "[working-set:",
-        "[session-memory:",
         "(cached",
     ];
     let is_synthetic_user = |s: &str| {
@@ -1368,6 +1367,20 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::HashSet;
+
+    #[test]
+    fn spill_summary_keeps_user_text_that_starts_with_a_retired_memory_marker() {
+        let messages = [json!({
+            "role": "user",
+            "content": "[session-memory:example] Please investigate this text"
+        })];
+
+        let summary = build_spill_summary(&messages);
+        assert!(
+            summary.contains("Please investigate this text"),
+            "{summary}"
+        );
+    }
 
     #[test]
     fn request_summary_acceptance_rejects_unproven_or_unprofitable_rewrites() {

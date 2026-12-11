@@ -43,7 +43,7 @@ identity, payload digest and resulting branch revision for exact replay.
 
 ## Canonical storage for Work and server coordination
 
-The v135 fresh schema contains 71 table declarations, including 10 Work tables.
+The v136 fresh schema contains 70 table declarations, including 10 Work tables.
 The Work root stores the initial goal. A terminal attempt stores the graph
 revision and control epoch it finalized, with one winner per branch graph.
 The establishment operation retains the exact trigger attempts for its
@@ -290,13 +290,12 @@ result on the branch row and updates its branch revision in the same write.
 The existing Work event records the change. Fresh bootstrap declares
 101 tables, including 24 Work tables.
 
-## Retired session-memory work records
+## Model-directed memory schema
 
-The existing schema still includes `agent_session_memory_work`. Astra no longer
-schedules, scans or executes these records; model-directed memory uses the
-ordinary authorized memory tool. Existing records are retained and are removed
-by the normal owner-scoped Session deletion path. This change does not drop or
-rewrite a deployed database table.
+Fresh schema contract `2026-12-11-v136` removes `agent_session_memory_work`.
+Session deletion no longer issues a query for this retired table. The model uses
+the ordinary authorized memory tool. This follows the fresh-database contract:
+v135 and earlier databases require an explicit cutover and are not migrated.
 
 The CLI's composite checkpoint index is committed atomically with its local
 checkpoint. It is not mirrored into `session_artifacts`: Server recovery uses

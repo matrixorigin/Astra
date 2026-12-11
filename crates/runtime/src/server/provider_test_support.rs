@@ -1030,8 +1030,7 @@ mod tests {
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
-    async fn execute_turn_keeps_working_memory_but_not_frozen_snapshots_after_compaction() {
-        use crate::session_memory::snapshot::fixture_session_memory_entry;
+    async fn execute_turn_keeps_working_memory_after_compaction() {
         use crate::turn::agentic_loop::host::AgenticLoopHost;
         use astra_memoria::{MemoriaMemory, MemoriaOperationError, MemoriaPort};
         use astra_turn_core::cloud::compact_prompt::COMPACT_SYSTEM_PROMPT;
@@ -1039,7 +1038,6 @@ mod tests {
 
         struct CompactionMemoryFixture {
             session_id: String,
-            historical_snapshot: String,
             reads: std::sync::atomic::AtomicUsize,
         }
 
@@ -1060,27 +1058,18 @@ mod tests {
                 );
                 self.reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let mut memories = vec![
-                    MemoriaMemory {
-                        memory_id: "session-snapshot".into(),
-                        session_id: Some(self.session_id.clone()),
-                        memory_type: "working".into(),
-                        content: self.historical_snapshot.clone(),
-                        ..Default::default()
-                    },
-                    MemoriaMemory {
-                        memory_id: "working-note".into(),
-                        session_id: Some(self.session_id.clone()),
-                        memory_type: "working".into(),
-                        content: "A saved note about this review.".into(),
-                        ..Default::default()
-                    },
-                ];
-                memories.extend((2..top_k).map(|index| MemoriaMemory {
-                    memory_id: format!("historical-{index}"),
+                let mut memories = vec![MemoriaMemory {
+                    memory_id: "working-note".into(),
                     session_id: Some(self.session_id.clone()),
                     memory_type: "working".into(),
-                    content: self.historical_snapshot.clone(),
+                    content: "A saved note about this review.".into(),
+                    ..Default::default()
+                }];
+                memories.extend((1..top_k).map(|index| MemoriaMemory {
+                    memory_id: format!("working-{index}"),
+                    session_id: Some(self.session_id.clone()),
+                    memory_type: "working".into(),
+                    content: format!("Working note {index}"),
                     ..Default::default()
                 }));
                 Ok(memories)
@@ -1118,10 +1107,6 @@ mod tests {
         let session = format!("memory-refresh-{}", uuid::Uuid::new_v4());
         let memory = Arc::new(CompactionMemoryFixture {
             session_id: session.clone(),
-            historical_snapshot: fixture_session_memory_entry(
-                &session,
-                "## Current State\n- Refreshed snapshot: review remains active.",
-            ),
             reads: std::sync::atomic::AtomicUsize::new(0),
         });
         let mut host =
@@ -1163,7 +1148,6 @@ mod tests {
         let requests = gateway.requests.lock().await;
         assert_eq!(requests.len(), 2);
         let messages = serde_json::to_string(&requests[1].body["messages"]).unwrap();
-        assert!(!messages.contains("Refreshed snapshot"));
         assert!(messages.contains("A saved note about this review."));
         assert!(messages.contains("Other saved working memories may be missing"));
         assert!(messages.contains("Summarize the review evidence."));

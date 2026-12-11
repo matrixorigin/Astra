@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-01-v135";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-11-v136";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -3164,26 +3164,6 @@ async fn ensure_core_schema_while_leased(
 
     core_schema_create!(
         pool,
-        "agent_session_memory_work",
-        "CREATE TABLE IF NOT EXISTS agent_session_memory_work (
-            user_id VARCHAR(128) NOT NULL,
-            session_id VARCHAR(64) NOT NULL,
-            state_json JSON NOT NULL,
-            lease_token VARCHAR(36) NULL,
-            lease_expires_at DATETIME(6) NULL,
-            next_attempt_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            attempts BIGINT NOT NULL DEFAULT 0,
-            complete BOOLEAN NOT NULL DEFAULT TRUE,
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, session_id),
-            INDEX idx_session_memory_due (complete, next_attempt_at)
-        )",
-    )
-    .execute(&pool)
-    .await?;
-
-    core_schema_create!(
-        pool,
         "agent_session_lifecycle_fences",
         "CREATE TABLE IF NOT EXISTS agent_session_lifecycle_fences (
             session_id VARCHAR(64) NOT NULL,
@@ -4503,20 +4483,6 @@ async fn verify_core_schema_shape(
     })
     .collect::<Result<BTreeSet<_>, sqlx::Error>>()?;
     for (table, required) in [
-        (
-            "agent_session_memory_work",
-            &[
-                "user_id",
-                "session_id",
-                "state_json",
-                "lease_token",
-                "lease_expires_at",
-                "next_attempt_at",
-                "attempts",
-                "complete",
-                "updated_at",
-            ][..],
-        ),
         (
             "auth_refresh_tokens",
             &["session_id", "browser_handle_hash", "browser_ciphertext"][..],

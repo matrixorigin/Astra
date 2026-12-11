@@ -175,17 +175,6 @@ pub const NS_LESSON: &str = "lesson";
 pub const NS_FEEDBACK: &str = "feedback";
 pub const NS_SESSION: &str = "session";
 
-/// Returns `true` when `content` is a `[@session/…]` tagged memory entry.
-///
-/// Session-namespace entries are historical snapshots, not ordinary working
-/// memory. Compaction uses this check to avoid presenting them as current.
-///
-/// Uses `MemoryEntry::parse` as the sole schema boundary. Malformed rows are
-/// not granted namespace semantics by a textual prefix.
-pub fn is_session_namespace_memory(content: &str) -> bool {
-    MemoryEntry::parse(content).is_some_and(|entry| entry.ns == NS_SESSION)
-}
-
 // ── Status values ────────────────────────────────────────────────
 pub const ST_PENDING: &str = "pending";
 pub const ST_ACTIVE: &str = "active";

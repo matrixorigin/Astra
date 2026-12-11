@@ -945,7 +945,7 @@ point these tests at QA, production or a populated local database. Loopback
 fixtures use synthetic identities and do not require live memory credentials.
 
 ```bash
-cargo test -p astra-runtime --lib session_memory::snapshot::tests
+cargo test -p astra-runtime --lib memoria_inventory_tests
 cargo test -p astra-runtime --lib memory_tool_
 cargo test -p astra-cli --lib cli::slash::slash_memory::tests
 ```

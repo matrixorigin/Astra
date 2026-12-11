@@ -1739,10 +1739,6 @@ pub enum JournalEventType {
     LlmRequestFull,
     /// Full LLM response payload for a single attempt within a round.
     LlmResponseFull,
-    /// Background session-memory (session-memory.md) extraction completed.
-    /// Describes a single atomic rewrite of the session-memory L1
-    /// artifact.
-    SessionMemoryExtraction,
     /// A durable, structured diagnostic from asynchronous subsystem work.
     ///
     /// This is intentionally separate from free-form logs: product verification
@@ -1767,176 +1763,12 @@ pub enum JournalEventType {
     TraceSpan,
 }
 
-/// Why the gate rejected a session-memory extraction attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionMemoryExtractionSkipReason {
-    NoSessionId,
-    NoGrowth,
-    /// The selector returned a structurally valid empty sparse patch. This is
-    /// a successful semantic decision: retrying other models cannot create
-    /// evidence that the conversation did not contain.
-    NoSemanticChange,
-    /// A durable snapshot already covers this turn. This closes the
-    /// cross-process/restart gap that an in-memory debounce cannot observe.
-    AlreadyCurrent,
-    InFlight,
-    /// A newer canonical turn already owns extraction for this session. The
-    /// older snapshot is intentionally discarded instead of being allowed to
-    /// overwrite or delay newer memory.
-    Superseded,
-    SelectorCooldown,
-    /// The account has no current Memoria write capability. This is an
-    /// intentional capability boundary, not a failed extraction attempt.
-    AccessDisabled,
-    /// Memoria endpoint tripped the circuit breaker after consecutive
-    /// failures. Emitted synchronously — no spawn, no retry attempted
-    /// until the cooldown TTL elapses.
-    MemoriaUnhealthy,
-}
-
-/// Why an attempt errored during the LLM/write phase.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionMemoryExtractionErrorReason {
-    /// The caller supplied a non-session inference owner to session-memory
-    /// extraction. No provider or Memoria request was attempted.
-    InvalidScope,
-    /// The complete background extraction operation exceeded its bounded
-    /// deadline before it reached a durable terminal outcome. This is
-    /// deliberately distinct from [`Self::LlmTimeout`]: the deadline covers
-    /// provider selection, snapshot I/O, persistence, and cleanup together.
-    DeadlineExceeded,
-    /// The current snapshot could not be read, so no replacement was written.
-    SnapshotReadFailed,
-    LlmTimeout,
-    LlmError,
-    EmptyResponse,
-    /// Pre-store purge of previous L1 failed after retries — aborting
-    /// the store avoids leaving two L1 rows in Memoria for one session,
-    /// which would make prefix-based retrieval non-deterministic.
-    PurgeFailed,
-    WriteFailed,
-}
-
-/// Which code path produced the written content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionMemoryExtractionSource {
-    Llm,
-    RuleFallback,
-}
-
 /// Operational impact of a structured subsystem diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubsystemDiagnosticSeverity {
     Warning,
     Error,
-}
-
-/// Full outcome of a single extraction attempt. Serialized flat into the
-/// event metadata: `{"outcome": "extracted", "source": "llm",
-/// "bytes_written": 4021}` or `{"outcome": "skipped", "reason": "in_flight"}`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionMemoryExtractionOutcome {
-    Extracted {
-        source: SessionMemoryExtractionSource,
-        bytes_written: u64,
-    },
-    Skipped {
-        reason: SessionMemoryExtractionSkipReason,
-    },
-    Errored {
-        reason: SessionMemoryExtractionErrorReason,
-    },
-}
-
-/// Operational breadcrumbs merged into the session-memory extraction
-/// event's metadata. None-valued fields are omitted from the JSON so
-/// skip events (which carry no LLM state) don't emit nonsense keys.
-///
-/// These fields exist for operator debugging (`SELECT ... FROM
-/// agent_events WHERE event_type='session_memory_extraction'` on a
-/// puzzling session) and must not drive any runtime behaviour — the
-/// logic-bearing fields are `outcome` / `reason` / `source`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SessionMemoryExtractionBreadcrumbs {
-    /// Number of messages fed into the extractor. Helps triage
-    /// "why does this session have no L1" (possibly 0 messages).
-    pub messages_count: Option<u32>,
-    /// Selector model that was actually used (or would have been, if
-    /// the call failed before dispatch). Absent on pure-gate skips and
-    /// on pure rule-based runs with no selector. Present on degraded
-    /// fallback writes when a selector existed but was unhealthy.
-    pub selector_model: Option<String>,
-    /// Final attempt count (1 = succeeded first try, 2 = recovered
-    /// after one retry). Absent when no persist attempt occurred.
-    pub attempt: Option<u32>,
-    /// When the LLM fails before the final persist error, keep that
-    /// upstream reason so the journal reflects the full failure chain.
-    pub llm_reason: Option<SessionMemoryExtractionErrorReason>,
-    /// Short human-readable detail for the upstream LLM failure (for
-    /// example an HTTP status or provider error message snippet).
-    pub llm_detail: Option<String>,
-    /// Short human-readable detail for the final persist failure (for
-    /// example a backend validation or proxy error snippet).
-    pub persist_detail: Option<String>,
-}
-
-impl SessionMemoryExtractionOutcome {
-    /// Short tag matching the top-level `outcome` field. Cheap enough to
-    /// call from log lines and UX bridges that don't want to match the
-    /// full enum.
-    pub fn tag(&self) -> &'static str {
-        match self {
-            Self::Extracted { .. } => "extracted",
-            Self::Skipped { .. } => "skipped",
-            Self::Errored { .. } => "errored",
-        }
-    }
-
-    fn to_json(&self, bc: &SessionMemoryExtractionBreadcrumbs) -> serde_json::Value {
-        let mut obj = match self {
-            Self::Extracted {
-                source,
-                bytes_written,
-            } => serde_json::json!({
-                "outcome": "extracted",
-                "source": source,
-                "bytes_written": bytes_written,
-            }),
-            Self::Skipped { reason } => serde_json::json!({
-                "outcome": "skipped",
-                "reason": reason,
-            }),
-            Self::Errored { reason } => serde_json::json!({
-                "outcome": "errored",
-                "reason": reason,
-            }),
-        };
-        if let Some(map) = obj.as_object_mut() {
-            if let Some(n) = bc.messages_count {
-                map.insert("messages_count".into(), serde_json::json!(n));
-            }
-            if let Some(ref m) = bc.selector_model {
-                map.insert("selector_model".into(), serde_json::json!(m));
-            }
-            if let Some(a) = bc.attempt {
-                map.insert("attempt".into(), serde_json::json!(a));
-            }
-            if let Some(llm_reason) = bc.llm_reason {
-                map.insert("llm_reason".into(), serde_json::json!(llm_reason));
-            }
-            if let Some(ref llm_detail) = bc.llm_detail {
-                map.insert("llm_detail".into(), serde_json::json!(llm_detail));
-            }
-            if let Some(ref persist_detail) = bc.persist_detail {
-                map.insert("persist_detail".into(), serde_json::json!(persist_detail));
-            }
-        }
-        obj
-    }
 }
 
 /// Writer that appends events to a session journal file.
@@ -7173,24 +7005,6 @@ impl JournalEvent {
                 }).collect::<Vec<_>>(),
             }
         }));
-        evt
-    }
-
-    /// Session-memory (session-memory.md) extraction outcome event.
-    ///
-    /// Metadata is a flat, self-describing object driven by the
-    /// [`SessionMemoryExtractionOutcome`] enum.
-    pub fn session_memory_extraction(
-        session_id: Option<&str>,
-        turn: u32,
-        duration_ms: u64,
-        outcome: SessionMemoryExtractionOutcome,
-        breadcrumbs: &SessionMemoryExtractionBreadcrumbs,
-    ) -> Self {
-        let mut evt = Self::base(JournalEventType::SessionMemoryExtraction, session_id);
-        evt.turn = Some(turn);
-        evt.duration_ms = Some(duration_ms);
-        evt.metadata = Some(outcome.to_json(breadcrumbs));
         evt
     }
 

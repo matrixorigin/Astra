@@ -66,12 +66,9 @@ a confirmed memory write.
 
 Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
-background extraction queue or discovery scan. After all old Server processes
-have stopped, retained work records are not retried; requests already sent by an
-older process can still finish. Ordinary model preparation does not implicitly
-recall long-term memories. Context compaction can still read
-session-scoped working memories under the current read grant, but does not
-inject frozen historical snapshots as current state. When bounded retrieval
+background extraction queue or discovery scan. Ordinary model preparation does
+not implicitly recall long-term memories. Context compaction can still read
+session-scoped working memories under the current read grant. When bounded retrieval
 reaches its limit, a volatile context notice tells the model that other working
 memories may be missing and can be recalled when relevant, subject to the
 available context budget. The notice does not trigger reads beyond the existing
@@ -87,18 +84,8 @@ success does not establish usefulness, so it does not generate feedback. Explici
 feedback remains available. The selection is bounded process-local state; after
 eviction, restart or routing to another Server, recall again before using it.
 
-`/memory session` can display an older stored session snapshot. New sessions do
-not create or refresh that snapshot automatically; the view labels its last
-recorded turn. Model-saved memories can be found through the memory browser or
-an explicit recall. `memory(action=session_audit)`
-reports historical extraction events, not a count of stored memories. CLI/Edge
-reports local journal evidence and Server reports its own event evidence. The
-memory browser and list include historical snapshots with their exact IDs, so
-users can inspect or delete them through the ordinary memory commands.
-If distinct historical snapshots share the latest turn and cannot be ordered,
-the Session view reports an error instead of claiming one is current. This
-view reads at most 500 working records; it reports an incomplete inventory
-instead of guessing when there are more.
+Model-saved memories can be inspected or deleted by their exact IDs through the
+memory browser, or found through an explicit recall.
 
 ## Credential authority and admission
 
@@ -131,11 +118,8 @@ Memoria owner and Session. The Server checks the owner and Session on every row;
 the CLI additionally checks the Session identity. General recall preserves
 relevance ranking, so a full result need not include a just-written working
 memory. A confirmed write receipt includes its ID, which can be expanded directly.
-The historical Session view reads the existing owner/session-scoped working
-list on `main` and selects the latest snapshot by turn. An incomplete list or
-an inventory larger than the 4 MiB response budget is an error, not evidence
-of absence. Ordinary recall keeps its query and filters; query text does not
-select a different operation.
+Ordinary recall keeps its query and filters; query text does not select a
+different operation.
 
 Snapshot, branch and health management also resolve the current grant and
 workspace scope. Until [Memoria #589](https://github.com/matrixorigin/memoria/issues/589)

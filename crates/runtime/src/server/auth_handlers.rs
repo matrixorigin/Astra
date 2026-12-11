@@ -342,7 +342,6 @@ async fn memory_proxy_call_for_user(
     } else {
         None
     };
-    let scoped_list = method == reqwest::Method::GET && endpoint == "/v1/memories";
     let authority = resolve_memoria_user_authority(
         state,
         principal,
@@ -360,15 +359,6 @@ async fn memory_proxy_call_for_user(
                 .map_err(|error| error_response(StatusCode::INTERNAL_SERVER_ERROR, error))?,
         ),
         None => None,
-    };
-    let list_validation_scope = if scoped_list {
-        requested_scope
-            .as_ref()
-            .map(|scope| astra_memoria::MemoryScope::new(authority.owner(), &scope.session_id))
-            .transpose()
-            .map_err(|error| error_response(StatusCode::INTERNAL_SERVER_ERROR, error))?
-    } else {
-        None
     };
     let body = apply_memory_proxy_identity(body, user_id, endpoint)
         .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
@@ -410,16 +400,6 @@ async fn memory_proxy_call_for_user(
             )
         })?;
         return Ok(Json(receipt));
-    }
-
-    if let Some(scope) = list_validation_scope.as_ref() {
-        astra_memoria::validate_strict_recall_payload(&response, scope).map_err(|error| {
-            tracing::error!(endpoint, error = %error, "Memoria list violated session scope");
-            error_response(
-                StatusCode::BAD_GATEWAY,
-                "memory backend violated the requested session scope",
-            )
-        })?;
     }
 
     if let Some(scope) = strict_validation_scope.as_ref() {
@@ -715,7 +695,7 @@ async fn forward_memoria_with_authority(
     .await
     .map_err(|error| format!("Memoria request failed: {error}"))?;
     let status = response.status();
-    let text = crate::app_state::read_memoria_response(response, &method, endpoint, &body).await?;
+    let text = crate::app_state::read_memoria_response(response, &method, endpoint).await?;
     if !status.is_success() {
         let bounded: String = text.chars().take(4096).collect();
         return Err(format!("Memoria error {status}: {bounded}"));
@@ -1034,8 +1014,6 @@ pub(super) struct MemoryListQuery {
     limit: u32,
     memory_type: Option<String>,
     cursor: Option<String>,
-    session_id: Option<String>,
-    branch: Option<String>,
 }
 
 pub(super) async fn memory_proxy_list_handler(
@@ -1062,21 +1040,6 @@ pub(super) async fn memory_proxy_list_handler(
             ));
         }
         request["cursor"] = Value::String(cursor);
-    }
-    if let Some(branch) = query.branch {
-        request["branch"] = Value::String(branch);
-    }
-    if let Some(session_id) = query.session_id {
-        request["session_id"] = Value::String(session_id);
-        return memory_proxy_call(
-            &state,
-            &headers,
-            MemoryAction::Recall,
-            reqwest::Method::GET,
-            "/v1/memories",
-            request,
-        )
-        .await;
     }
     memoria_management_proxy_call(
         &state,

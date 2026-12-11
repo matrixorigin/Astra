@@ -2532,8 +2532,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["remember","recall","session_audit","expand","forget","update","reflect","profile","feedback"],
-                            "description": "Operation. session_audit reports historical extraction events; recall is ranked, not a count."
+                            "enum": ["remember","recall","expand","forget","update","reflect","profile","feedback"],
+                            "description": "Operation. Recall is ranked, not a count."
                         },
                         "content": {"type": "string"},
                         "query": {"type": "string"},
@@ -2843,7 +2843,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                     "x-astra-discovery-summary": "History: explain={\"target\":\"previous\"} (or run+run_id). ONE query/run; live facet is not history.",
                     "properties": {
                         "topic": {"type": "string", "enum": ["overview","runtime","execution","knowledge"], "description": "Area: runtime is default; execution covers errors/trace, knowledge covers context artifacts."},
-                        "facet": {"type": "string", "enum": ["session","overview","recent","errors","trace","volatile","stall","noise","cache","session_memory"], "description": "Live runtime observation facet."},
+                        "facet": {"type": "string", "enum": ["session","overview","recent","errors","trace","volatile","stall","noise","cache"], "description": "Live runtime observation facet."},
                         "depth": {"type": "string", "enum": ["hint","summary","diagnostic","forensic"], "description": "Default/hint/summary project bounded execution facts. diagnostic/forensic include full live data or raw Explain artifact pages when available."},
                         "horizon": {"type": "string", "enum": ["now","current_turn","recent","turn","session","cross_session"], "description": "Window label for live observation. Historical labels return a marked recent live projection, not exact execution history; use Explain with an exact run or reflect for persisted history."},
                         "question": {"type": "string", "description": "Optional context label; it does not widen evidence."},
@@ -5312,16 +5312,8 @@ mod tests {
         assert_eq!(
             enum_values(&properties["facet"]),
             vec![
-                "session",
-                "overview",
-                "recent",
-                "errors",
-                "trace",
-                "volatile",
-                "stall",
-                "noise",
+                "session", "overview", "recent", "errors", "trace", "volatile", "stall", "noise",
                 "cache",
-                "session_memory",
             ],
             "introspect facet schema must expose canonical leaf facets"
         );

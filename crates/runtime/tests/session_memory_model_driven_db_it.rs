@@ -63,6 +63,8 @@ async fn request(
 #[tokio::test]
 #[ignore = "requires isolated ASTRA_TEST_DATABASE and ASTRA_TEST_DB_IT=1"]
 async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember() {
+    let journal_dir = tempfile::tempdir().unwrap();
+    let _journal_guard = astra_services::session_journal::JournalDirGuard::new(journal_dir.path());
     let settings = MatrixOneSettings::from_env();
     isolated_database::require_isolated_database(&settings.database);
     astra_services::storage::ensure_core_schema(&settings, "mysql")
@@ -220,12 +222,12 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
-    let count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM agent_session_memory_work WHERE user_id = ?")
-            .bind(&user.user_id)
-            .fetch_one(pool.get())
-            .await
-            .unwrap();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'agent_session_memory_work'",
+    )
+    .fetch_one(pool.get())
+    .await
+    .unwrap();
     assert_eq!(count, 0);
     assert!(
         calls.lock().unwrap().is_empty(),
@@ -258,69 +260,6 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
         assert_eq!(calls[0].0, user.user_id);
         assert_eq!(calls[0].1["session_id"], second);
     }
-    // The Session view uses the ordinary owner- and session-scoped list.
-    let encode_snapshot = |turn, text: &str| {
-        let snapshot = astra_runtime::session_memory::snapshot::SessionMemorySnapshot {
-            schema_version: 2,
-            session_id: second.to_owned(),
-            updated_turn: turn,
-            facts: Default::default(),
-            narrative: astra_runtime::session_memory::snapshot::SessionNarrative {
-                current_state: vec![text.to_owned()],
-                ..Default::default()
-            },
-        };
-        astra_prompts::memory_proto::MemoryEntry::new_layered(
-            "session",
-            "active",
-            text,
-            None,
-            Some(&serde_json::to_string(&snapshot).unwrap()),
-        )
-        .encode()
-    };
-    let rows = vec![
-        json!({"memory_id":"old-snapshot", "user_id":user.user_id, "session_id":second,
-            "memory_type":"working", "content":encode_snapshot(1, "Old state")}),
-        json!({"memory_id":"new-snapshot", "user_id":user.user_id, "session_id":second,
-            "memory_type":"working", "content":encode_snapshot(9, "Current corrected state")}),
-    ];
-    *listed.lock().unwrap() = rows;
-    let list_path =
-        format!("/memory/list?limit=500&memory_type=working&session_id={second}&branch=main");
-    let (status, page) = request(
-        app.clone(),
-        &tokens.access_token,
-        "GET",
-        &list_path,
-        Value::Null,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{page}");
-    let memories = page["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .cloned()
-        .map(serde_json::from_value)
-        .collect::<Result<Vec<astra_memoria::MemoriaMemory>, _>>()
-        .unwrap();
-    let (memory, snapshot) =
-        astra_runtime::session_memory::snapshot::select_latest_session_memory_snapshot(
-            &memories, second,
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(memory.memory_id, "new-snapshot");
-    assert_eq!(snapshot.updated_turn, 9);
-    assert_eq!(list_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        list_queries.lock().unwrap()[0]
-            .get("branch")
-            .map(String::as_str),
-        Some("main")
-    );
-
     // A generic recall whose query happens to be the old snapshot marker must
     // reach semantic retrieval and keep subject/branch on reconciliation.
     *listed.lock().unwrap() = vec![
@@ -346,8 +285,8 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
     assert_eq!(recall_queries.lock().unwrap()[0]["branch"], "draft");
     {
         let queries = list_queries.lock().unwrap();
-        assert_eq!(queries[1].get("subject_id").map(String::as_str), Some("a"));
-        assert_eq!(queries[1].get("branch").map(String::as_str), Some("draft"));
+        assert_eq!(queries[0].get("subject_id").map(String::as_str), Some("a"));
+        assert_eq!(queries[0].get("branch").map(String::as_str), Some("draft"));
     }
 
     let before = list_calls.load(Ordering::SeqCst);
@@ -368,27 +307,36 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
         "memory_id":"foreign-secret-id", "user_id":"another-owner", "session_id":second,
         "memory_type":"working", "content":"foreign-private-state"
     })];
-    let (status, error) = request(
+    let (status, result) = request(
         app.clone(),
         &tokens.access_token,
-        "GET",
-        &list_path,
-        Value::Null,
+        "POST",
+        "/memory/retrieve",
+        json!({"query":"ordinary", "session_id":second, "session_scope":"only"}),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{error}");
-    assert!(!error.to_string().contains("foreign-"));
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(!result.to_string().contains("foreign-"));
     let before = list_calls.load(Ordering::SeqCst);
     let (status, _) = request(
-        app,
+        app.clone(),
         &tokens.access_token,
-        "GET",
-        "/memory/list?limit=5&session_id=missing",
-        Value::Null,
+        "POST",
+        "/memory/retrieve",
+        json!({"query":"ordinary", "session_id":"missing", "session_scope":"only"}),
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(list_calls.load(Ordering::SeqCst), before);
+    let (status, _) = request(
+        app,
+        &tokens.access_token,
+        "DELETE",
+        &format!("/sessions/{first}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     backend_task.abort();
     pool.close().await;
 }
