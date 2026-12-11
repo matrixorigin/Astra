@@ -1135,6 +1135,42 @@ fn structured_error_message(value: &Value) -> Option<String> {
     (!sanitized.trim().is_empty()).then_some(sanitized)
 }
 
+/// Preserve ordinary error metadata while accepting only bounded model facts.
+fn event_error_metadata(event: &Value) -> Option<Value> {
+    let flat = event
+        .as_object()
+        .and_then(astra_services::models::ModelErrorMetadata::from_details)
+        .map(|metadata| metadata.wire_fields());
+    let nested = event.get("metadata").cloned();
+    let Some(Value::Object(mut fields)) = nested.clone() else {
+        return flat.map(Value::Object).or(nested);
+    };
+    let nested_model = astra_services::models::ModelErrorMetadata::from_details(&fields)
+        .map(|metadata| metadata.wire_fields());
+    if nested_model.is_some() || flat.is_some() {
+        for key in ["source", "retryable", "action", "http_status"] {
+            fields.remove(key);
+        }
+    }
+    for key in [
+        "provider_http_status",
+        "provider_request_id",
+        "stream_failure_reason",
+    ] {
+        fields.remove(key);
+    }
+    match (nested_model, flat) {
+        (Some(mut nested), Some(flat)) if nested.get("source") == flat.get("source") => {
+            nested.extend(flat);
+            fields.extend(nested);
+        }
+        (_, Some(flat)) => fields.extend(flat),
+        (Some(nested), None) => fields.extend(nested),
+        (None, None) => {}
+    }
+    Some(Value::Object(fields))
+}
+
 fn apply_one_event(
     event: &Value,
     accum: &mut ChatTurnSseAccum,
@@ -2008,6 +2044,7 @@ fn apply_one_event(
                 .get("error_code")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            accum.error_metadata = event_error_metadata(event);
             accum.error_kind = event
                 .get("error_kind")
                 .or_else(|| event.get("error_code"))
@@ -2086,7 +2123,7 @@ fn apply_one_event(
                 .get("error_code")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            accum.error_metadata = event.get("metadata").cloned();
+            accum.error_metadata = event_error_metadata(event);
             accum.error_kind = event
                 .get("error_kind")
                 .and_then(|v| v.as_str())
@@ -2317,6 +2354,25 @@ fn apply_one_event(
                                 Some("Root failure contradicted by terminal outcome".into());
                             return;
                         }
+                        if accum.error_kind != Some(astra_core::ErrorKind::ContractViolation)
+                            && matches!(
+                                terminal.status,
+                                DurableRunTerminalStatus::Failed
+                                    | DurableRunTerminalStatus::Cancelled
+                            )
+                        {
+                            let same_root_failure = !accum.pending_attempt_error
+                                && accum.has_final_error()
+                                && terminal.status == DurableRunTerminalStatus::Failed
+                                && terminal.error_kind == accum.error_kind
+                                && terminal.error.as_deref() == accum.error_message.as_deref()
+                                && event.get("error_code").and_then(Value::as_str)
+                                    == accum.error_code.as_deref();
+                            let metadata = event_error_metadata(event);
+                            if metadata.is_some() || !same_root_failure {
+                                accum.error_metadata = metadata;
+                            }
+                        }
                         if terminal.owner_generation.is_some()
                             && accum.error_message.is_some()
                             && accum.error_kind != Some(astra_core::ErrorKind::ContractViolation)
@@ -2355,7 +2411,6 @@ fn apply_one_event(
                                         .get("error_code")
                                         .and_then(Value::as_str)
                                         .map(str::to_owned);
-                                    accum.error_metadata = event.get("metadata").cloned();
                                     accum.pending_attempt_error = false;
                                 }
                                 DurableRunTerminalStatus::Completed
@@ -3536,6 +3591,129 @@ mod tests {
                     DurableRunTerminalStatus::Cancelled
                 }
             );
+        }
+    }
+
+    #[test]
+    fn root_failure_metadata_survives_replay_and_rejects_unbounded_fields() {
+        let mut accum = ChatTurnSseAccum::default();
+        let events = [
+            serde_json::json!({"type":"session_info","session_id":"s","run_id":"root"}),
+            serde_json::json!({"type":"run_error","run_id":"root","error":"provider failure","error_kind":"server_error", "source":"provider_response", "provider_http_status":200, "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event", "metadata":{"other":"retained", "provider_request_id":"secret", "stream_failure_reason":"secret"}}),
+            serde_json::json!({"type":"run_error","run_id":"child","error":"child failure","error_kind":"server_error", "source":"provider_response", "provider_request_id":"req_ffffffffffffffff"}),
+            serde_json::json!({"type":"run_finished","run_id":"root","owner_generation":1,"status":"failed","error":"provider failure","error_kind":"server_error"}),
+        ];
+        for event in events {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut accum,
+                &mut vec![],
+            );
+        }
+        let metadata = accum.error_metadata.unwrap();
+        assert_eq!(metadata["other"], "retained");
+        assert_eq!(metadata["provider_http_status"], 200);
+        assert_eq!(metadata["provider_request_id"], "req_0123456789abcdef");
+        assert_eq!(metadata["stream_failure_reason"], "provider_error_event");
+        assert!(!metadata.to_string().contains("secret"));
+
+        let mut replay = ChatTurnSseAccum::default();
+        for event in [
+            serde_json::json!({"type":"session_info","session_id":"s","run_id":"root"}),
+            serde_json::json!({"type":"run_finished","run_id":"root","owner_generation":1,"status":"failed","error":"provider failure","error_kind":"server_error", "source":"provider_response", "provider_http_status":999, "provider_request_id":"private-token", "stream_failure_reason":"private-body", "metadata":{"kept":true, "provider_request_id":"nested-secret"}}),
+        ] {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut replay,
+                &mut vec![],
+            );
+        }
+        let metadata = replay.error_metadata.unwrap();
+        assert_eq!(metadata["kept"], true);
+        assert!(metadata.get("provider_http_status").is_none());
+        assert!(metadata.get("provider_request_id").is_none());
+        assert!(metadata.get("stream_failure_reason").is_none());
+        assert!(!metadata.to_string().contains("private"));
+        assert!(!metadata.to_string().contains("nested-secret"));
+
+        let mut superseded = ChatTurnSseAccum::default();
+        for event in [
+            serde_json::json!({"type":"session_info","session_id":"s","run_id":"root"}),
+            serde_json::json!({"type":"run_error","run_id":"root","error":"first failure","error_kind":"server_error", "source":"provider_response", "provider_request_id":"req_0123456789abcdef"}),
+            serde_json::json!({"type":"run_finished","run_id":"root","owner_generation":2,"status":"failed","error":"different failure","error_kind":"server_error"}),
+        ] {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut superseded,
+                &mut vec![],
+            );
+        }
+        assert!(superseded.error_metadata.is_none());
+
+        let mut conflict = ChatTurnSseAccum::default();
+        dispatch_chat_turn_sse_event_block(
+            "data: {\"type\":\"session_info\",\"session_id\":\"s\",\"run_id\":\"root\"}\n\n",
+            &mut conflict,
+            &mut vec![],
+        );
+        conflict.error_kind = Some(astra_core::ErrorKind::ContractViolation);
+        conflict.error_message = Some("invalid stream".into());
+        let terminal = serde_json::json!({"type":"run_finished","run_id":"root","owner_generation":1,"status":"failed", "error":"provider failure","error_kind":"server_error", "source":"provider_response", "provider_http_status":200});
+        dispatch_chat_turn_sse_event_block(
+            &format!("data: {terminal}\n\n"),
+            &mut conflict,
+            &mut vec![],
+        );
+        assert_eq!(
+            conflict.error_kind,
+            Some(astra_core::ErrorKind::ContractViolation)
+        );
+        assert!(conflict.error_metadata.is_none());
+    }
+
+    #[test]
+    fn lifecycle_metadata_preserves_negotiated_gateway_recovery() {
+        let event = serde_json::json!({"source":"moi_model_gateway", "retryable":false,
+            "action":"purchase_credits", "http_status":402, "provider_http_status":200,
+            "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event",
+            "metadata":{"other":"retained"}});
+        let metadata = event_error_metadata(&event).unwrap();
+        assert_eq!(metadata["source"], "moi_model_gateway");
+        assert_eq!(metadata["retryable"], false);
+        assert_eq!(metadata["action"], "purchase_credits");
+        assert_eq!(metadata["http_status"], 402);
+        assert_eq!(metadata["provider_http_status"], 200);
+        assert_eq!(metadata["other"], "retained");
+
+        let combined = serde_json::json!({"source":"moi_model_gateway", "provider_http_status":200,
+            "metadata":{"source":"moi_model_gateway", "retryable":false,
+                "action":"purchase_credits", "http_status":402}});
+        let metadata = event_error_metadata(&combined).unwrap();
+        assert_eq!(metadata["action"], "purchase_credits");
+        assert_eq!(metadata["http_status"], 402);
+        assert_eq!(metadata["provider_http_status"], 200);
+
+        let nested = serde_json::json!({"metadata":{"source":"moi_model_gateway",
+            "retryable":"private", "action":"secret text", "http_status":"private",
+            "provider_request_id":"private", "other":"retained"}});
+        let metadata = event_error_metadata(&nested).unwrap();
+        assert_eq!(metadata["source"], "moi_model_gateway");
+        assert_eq!(metadata["other"], "retained");
+        for key in ["retryable", "action", "http_status", "provider_request_id"] {
+            assert!(metadata.get(key).is_none());
+        }
+        assert!(!metadata.to_string().contains("private"));
+        assert!(!metadata.to_string().contains("secret"));
+
+        let conflicting = serde_json::json!({"source":"provider_response", "provider_http_status":200,
+            "metadata":{"source":"moi_model_gateway", "retryable":true,
+                "action":"purchase_credits", "http_status":402, "other":"retained"}});
+        let metadata = event_error_metadata(&conflicting).unwrap();
+        assert_eq!(metadata["source"], "provider_response");
+        assert_eq!(metadata["provider_http_status"], 200);
+        assert_eq!(metadata["other"], "retained");
+        for key in ["retryable", "action", "http_status"] {
+            assert!(metadata.get(key).is_none());
         }
     }
 

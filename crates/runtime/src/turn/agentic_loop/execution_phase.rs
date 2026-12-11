@@ -2601,12 +2601,14 @@ fn schedule_safe_provider_recovery(
     state: &mut AgenticLoopState,
     error: &astra_core::ClassifiedError,
 ) -> bool {
-    if !matches!(
-        error.kind,
-        astra_core::ErrorKind::ProviderDeadline
-            | astra_core::ErrorKind::StreamTransport
-            | astra_core::ErrorKind::StreamIdle
-    ) || state.provider_adaptation.safe_recovery_attempted
+    if state.provider_adaptation.safe_recovery_attempted
+        || !matches!(
+            error.kind,
+            astra_core::ErrorKind::ProviderDeadline
+                | astra_core::ErrorKind::StreamTransport
+                | astra_core::ErrorKind::StreamIdle
+                | astra_core::ErrorKind::ServerError
+        )
     {
         return false;
     }
@@ -2617,6 +2619,18 @@ fn schedule_safe_provider_recovery(
     else {
         return false;
     };
+    let transient_provider_event = error.kind == astra_core::ErrorKind::ServerError
+        && details
+            .get("provider_response_observed")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        && details
+            .get("stream_failure_reason")
+            .and_then(serde_json::Value::as_str)
+            == Some("provider_error_event");
+    if error.kind == astra_core::ErrorKind::ServerError && !transient_provider_event {
+        return false;
+    }
     let no_visible_text = details
         .get("partial_full_text")
         .and_then(serde_json::Value::as_str)
@@ -2662,13 +2676,14 @@ fn schedule_safe_provider_recovery(
         return false;
     }
     // A semantic-progress deadline is a known safe convergence boundary even
-    // when the provider did not expose reasoning. Transport/idle failures need
+    // when the provider did not expose reasoning. Stream failures need
     // affirmative partial-attempt evidence: otherwise an error from before
     // delivery must remain fail-closed rather than becoming a retry loop.
-    let transport_or_idle = matches!(
-        error.kind,
-        astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle
-    );
+    let stream_failure = transient_provider_event
+        || matches!(
+            error.kind,
+            astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle
+        );
     let recovery_evidence = observed_provisional_reasoning
         || (error.kind == astra_core::ErrorKind::ProviderDeadline
             && (semantic_progress_deadline
@@ -2677,7 +2692,7 @@ fn schedule_safe_provider_recovery(
     if !no_visible_text
         || !no_selected_tool
         || !recovery_evidence
-        || (transport_or_idle && !explicit_transport_partial)
+        || (stream_failure && !explicit_transport_partial)
     {
         return false;
     }
@@ -2693,6 +2708,7 @@ fn schedule_safe_provider_recovery(
         astra_core::ErrorKind::ProviderDeadline => "spent its action window",
         astra_core::ErrorKind::StreamTransport => "encountered a provider stream error",
         astra_core::ErrorKind::StreamIdle => "stalled before delivery completed",
+        astra_core::ErrorKind::ServerError => "received a temporary provider failure",
         _ => unreachable!("safe provider recovery checked the error kind"),
     };
     let instruction = if text_only {
@@ -13533,6 +13549,89 @@ mod tests {
                 .provider_adaptation
                 .safe_recovery_attempted
         );
+    }
+
+    #[test]
+    fn transient_provider_event_recovers_only_before_visible_or_tool_delivery() {
+        for (details, kind, expected) in [
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                true,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"answer", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[{"function":{"name":"read_file"}}]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_failed_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                astra_core::ErrorKind::Unknown,
+                false,
+            ),
+        ] {
+            let mut state = make_state();
+            state.remaining_turns = 3;
+            let error = astra_core::ClassifiedError::new(kind, "provider failure")
+                .with_details_json(details.to_string());
+            assert_eq!(
+                schedule_safe_provider_recovery(&mut state, &error),
+                expected,
+                "{details}"
+            );
+            assert!(!schedule_safe_provider_recovery(&mut state, &error));
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_provider_event_schedules_recovery_through_turn_execution() {
+        let mut state = make_state();
+        state.remaining_turns = 3;
+        let mut host = DirectErrorHost::new(
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::ServerError, "provider failure")
+                .with_details_json(serde_json::json!({
+                    "provider_response_observed":true, "stream_failure_reason":"provider_error_event",
+                    "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]
+                }).to_string()),
+        );
+        let result = execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await;
+        assert!(matches!(result, Ok(TurnExecutionControl::ContinueLoop)));
+        assert_eq!(host.turn_count(), 1);
+        assert!(state.provider_adaptation.safe_recovery_pending);
     }
 
     #[test]

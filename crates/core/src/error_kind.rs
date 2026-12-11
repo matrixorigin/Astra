@@ -331,7 +331,7 @@ impl ErrorKind {
                 "Rate limit hit. Check the run's recovery status; reduce parallel requests if this persists."
             }
             Self::ServerError => {
-                "LLM provider returned a server error (5xx). Check the run's recovery status before retrying."
+                "The model provider reported a server error. Check the run's recovery status before retrying."
             }
             Self::Auth => {
                 "Authentication failed. \

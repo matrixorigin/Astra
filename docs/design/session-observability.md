@@ -30,8 +30,9 @@ Only the run owner publishes a settled run outcome. A root-scoped
 run; it must not release a Work controller or overwrite a later owner outcome.
 When an inference response was observed, its terminal error can carry bounded
 `provider_http_status`, `provider_request_id`, and `stream_failure_reason`
-facts through live delivery, durable replay, and the ordinary previous-run
-durable event projection.
+facts through live delivery, durable replay, the shared CLI stream consumer,
+and the ordinary previous-run durable event projection. A settlement failure
+keeps these bounded facts alongside its own failure classification.
 These facts describe the observed response, not its cause; an HTTP 200 does not
 prove a streaming response completed. Arbitrary provider messages and response
 bodies are not part of this diagnostic contract.
