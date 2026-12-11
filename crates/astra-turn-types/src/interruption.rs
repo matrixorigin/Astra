@@ -329,8 +329,8 @@ pub struct InterruptionRecord {
     pub has_checkpoint: bool,
     /// Number of tool calls completed before the interruption.
     pub tool_calls_completed: u32,
-    /// Agentic turns completed before the interruption.
-    pub turns_completed: u32,
+    /// Agentic turns completed before the interruption, when observed.
+    pub turns_completed: Option<u32>,
     /// Remaining turns in the budget (0 for budget exhaustion).
     pub remaining_turns: u32,
     /// Optional error message from the provider/runtime.
@@ -549,7 +549,7 @@ impl InterruptionRecord {
 pub struct InterruptionStateSummary {
     pub has_checkpoint: bool,
     pub tool_calls_completed: u32,
-    pub turns_completed: u32,
+    pub turns_completed: Option<u32>,
     pub remaining_turns: u32,
     pub error_detail: Option<String>,
     /// Optional stall-signal breadcrumb. See
@@ -679,7 +679,7 @@ fn summarize_stall_signal_for_user(signal: &str) -> Option<StallSummary> {
 struct ResumeInput<'j> {
     kind: &'j str,
     resume_mode: ResumeMode,
-    turns: u64,
+    turns: Option<u64>,
     tool_calls: u64,
     has_checkpoint: bool,
     user_msg: &'j str,
@@ -692,10 +692,7 @@ impl<'j> ResumeInput<'j> {
     fn from_json(v: &'j serde_json::Value) -> Option<Self> {
         let kind = v.get("kind")?.as_str()?;
         let resume_mode = ResumeMode::from_json_value(v.get("resume_mode"), kind);
-        let turns = v
-            .get("turns_completed")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
+        let turns = v.get("turns_completed").and_then(|x| x.as_u64());
         let tool_calls = v
             .get("tool_calls_completed")
             .and_then(|x| x.as_u64())
@@ -758,12 +755,21 @@ pub fn build_resume_guidance_with_context(
     );
     use std::fmt::Write;
     writeln!(g, "  Reason: {}", inp.kind).ok();
-    writeln!(
-        g,
-        "  Progress: {} turn(s), {} tool call(s) completed",
-        inp.turns, inp.tool_calls
-    )
-    .ok();
+    if let Some(turns) = inp.turns {
+        writeln!(
+            g,
+            "  Progress: {turns} turn(s), {} tool call(s) completed",
+            inp.tool_calls
+        )
+        .ok();
+    } else {
+        writeln!(
+            g,
+            "  Progress: turn count unknown, {} tool call(s) completed",
+            inp.tool_calls
+        )
+        .ok();
+    }
     if inp.has_checkpoint {
         g.push_str("  Checkpoint: saved — prior tool results are preserved in context\n");
     }
@@ -1132,7 +1138,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 5,
-                turns_completed: 15,
+                turns_completed: Some(15),
                 remaining_turns: 0,
                 error_detail: None,
                 stall_signal: None,
@@ -1204,7 +1210,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 5,
-                turns_completed: 3,
+                turns_completed: Some(3),
                 remaining_turns: 4,
                 error_detail: Some("agentic loop completed without final text".to_string()),
                 stall_signal: None,
@@ -1235,7 +1241,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 3,
-                turns_completed: 2,
+                turns_completed: Some(2),
                 remaining_turns: 8,
                 error_detail: Some("429 Too Many Requests".to_string()),
                 stall_signal: None,
@@ -1258,7 +1264,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 10,
-                turns_completed: 5,
+                turns_completed: Some(5),
                 remaining_turns: 5,
                 error_detail: Some("context_length_exceeded".to_string()),
                 stall_signal: None,
@@ -1275,7 +1281,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 20,
-                turns_completed: 14,
+                turns_completed: Some(14),
                 remaining_turns: 0,
                 error_detail: None,
                 stall_signal: Some("exploration_family=read;streak=5".to_string()),
@@ -1297,7 +1303,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 28,
-                turns_completed: 16,
+                turns_completed: Some(16),
                 remaining_turns: 134,
                 error_detail: None,
                 stall_signal: Some("exploration_family=read;streak=6".to_string()),
@@ -1322,7 +1328,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: false,
                 tool_calls_completed: 43,
-                turns_completed: 37,
+                turns_completed: Some(37),
                 remaining_turns: 2,
                 error_detail: Some(
                     "persistent unresolved tool outcome; internal detail must stay private".into(),
@@ -1414,6 +1420,28 @@ mod tests {
     }
 
     #[test]
+    fn unknown_progress_remains_unknown_in_recovery_guidance() {
+        for turns in [None, Some(0), Some(3)] {
+            let record = InterruptionRecord::new(
+                InterruptionKind::StreamTransport,
+                ResumeAction::ContinueImmediately,
+                InterruptionStateSummary {
+                    turns_completed: turns,
+                    ..Default::default()
+                },
+            );
+            let wire = record.to_json();
+            let restored: InterruptionRecord = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(restored.turns_completed, turns);
+            let guidance = build_resume_guidance(&wire).unwrap();
+            match turns {
+                None => assert!(guidance.contains("turn count unknown")),
+                Some(turns) => assert!(guidance.contains(&format!("{turns} turn(s)"))),
+            }
+        }
+    }
+
+    #[test]
     fn executor_dropped_message_does_not_claim_unsaved_progress() {
         let without_checkpoint = InterruptionRecord::new(
             InterruptionKind::ExecutorDropped,
@@ -1421,7 +1449,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: false,
                 tool_calls_completed: 2,
-                turns_completed: 1,
+                turns_completed: Some(1),
                 remaining_turns: 1,
                 error_detail: Some("worker exited unexpectedly".into()),
                 stall_signal: None,
@@ -1446,7 +1474,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 2,
-                turns_completed: 1,
+                turns_completed: Some(1),
                 remaining_turns: 1,
                 error_detail: None,
                 stall_signal: None,

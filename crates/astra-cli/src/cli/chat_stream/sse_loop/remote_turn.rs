@@ -178,7 +178,10 @@ impl RemoteTurnState {
         InterruptionStateSummary {
             has_checkpoint: self.stall.last_heavy_checkpoint.is_some(),
             tool_calls_completed: self.total_tool_calls,
-            turns_completed: self.llm_rounds_completed,
+            turns_completed: self
+                .remote_summary
+                .as_ref()
+                .map(|summary| summary.llm_rounds),
             remaining_turns: 0,
             error_detail: Some(detail),
             stall_signal: None,

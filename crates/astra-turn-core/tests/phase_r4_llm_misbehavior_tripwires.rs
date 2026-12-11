@@ -260,6 +260,9 @@ fn structured_error_message_reaches_the_caller() {
         nested.error_message.as_deref(),
         Some("Error: service unavailable")
     );
+    let list =
+        drive_all(&[json!({"type":"error", "message":{"detail":[{"msg":"invalid input"}]}})]);
+    assert_eq!(list.error_message.as_deref(), Some("Error: invalid input"));
     let top_level = drive_all(&[json!({"type":"error", "error":{"message":"connection lost"}})]);
     assert_eq!(
         top_level.error_message.as_deref(),

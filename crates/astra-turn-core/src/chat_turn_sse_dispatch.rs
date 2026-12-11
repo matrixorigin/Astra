@@ -1065,9 +1065,10 @@ fn structured_error_message(value: &Value) -> Option<String> {
         }
         match value {
             Value::String(text) if !text.trim().is_empty() => Some(text),
-            Value::Object(fields) => ["message", "detail", "error"]
+            Value::Object(fields) => ["message", "detail", "error", "msg"]
                 .into_iter()
                 .find_map(|key| fields.get(key).and_then(|value| detail(value, depth - 1))),
+            Value::Array(values) => values.iter().find_map(|value| detail(value, depth - 1)),
             _ => None,
         }
     }

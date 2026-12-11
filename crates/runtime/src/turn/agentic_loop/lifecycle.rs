@@ -1732,7 +1732,7 @@ pub(crate) fn interruption_state_summary(
     InterruptionStateSummary {
         has_checkpoint: state.stall.last_heavy_checkpoint.is_some(),
         tool_calls_completed: completed_tool_calls(state),
-        turns_completed: current_agentic_step(state),
+        turns_completed: Some(current_agentic_step(state)),
         remaining_turns: state.remaining_turns as u32,
         error_detail,
         stall_signal: exploration_stall(state)

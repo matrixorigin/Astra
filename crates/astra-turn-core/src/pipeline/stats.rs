@@ -359,8 +359,8 @@ impl PipelineStats {
     }
 
     /// Report the onset once, using existing compaction history rather than a
-    /// separate alert state. Compactions recorded during a feedback cycle are
-    /// considered on the next cycle.
+    /// separate alert state. Compactions are associated with the preceding
+    /// feedback snapshot and evaluated when the next snapshot is recorded.
     #[must_use]
     pub fn has_new_compaction_cascade(&self) -> bool {
         let Some(last) = self.compact_events.last() else {

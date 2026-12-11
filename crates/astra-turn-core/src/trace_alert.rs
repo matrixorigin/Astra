@@ -218,6 +218,26 @@ mod tests {
     }
 
     #[test]
+    fn feedback_compactions_emit_an_alert_on_the_real_feedback_path() {
+        use crate::pipeline::{config::PipelineConfig, session::PipelineSession};
+
+        let mut session = PipelineSession::new(PipelineConfig::default());
+        session.recovery.record_ptl_error();
+        let mut cascade_alerts = Vec::new();
+        for turn in 1..=6 {
+            let mut feedback = ContextFeedback::from_usage(100, 0, 500, 10, true);
+            session.record_feedback("model", "test", &mut feedback, None);
+            if evaluate_alerts(turn, &feedback, &session.stats, &session.recovery)
+                .iter()
+                .any(|alert| alert.rule == "compaction_cascade")
+            {
+                cascade_alerts.push(turn);
+            }
+        }
+        assert_eq!(cascade_alerts, [3]);
+    }
+
+    #[test]
     fn recovery_loop_alert_on_ptl_gte_2() {
         let f = make_feedback(1000, 0);
         let stats = PipelineStats::default();

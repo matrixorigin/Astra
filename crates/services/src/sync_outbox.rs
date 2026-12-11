@@ -1224,13 +1224,7 @@ fn syncs_journal_event(event: &JournalEvent) -> bool {
     !matches!(
         event.event_type,
         JournalEventType::TranscriptItem | JournalEventType::Bootstrap
-    ) && !(event.event_type.is_turn_diagnostic()
-        && event
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get(crate::session_journal::LOCAL_TURN_DIAGNOSTIC_SPILL))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true))
+    )
 }
 
 impl PreparedJournalDelta {
@@ -1768,56 +1762,6 @@ fn invalid_data(error: impl std::fmt::Display) -> std::io::Error {
 mod tests {
     use super::*;
     use crate::session_journal::JournalDirGuard;
-
-    #[test]
-    fn local_diagnostic_spill_does_not_expand_cloud_sync_or_hide_audit() {
-        use crate::session_journal::{
-            LOCAL_TURN_DIAGNOSTIC_SPILL, TURN_EVENT_BUFFER_CAP, TURN_EVENT_SPILL_BATCH,
-            TurnEventBuffer,
-        };
-
-        let temp = tempfile::tempdir().unwrap();
-        let _guard = JournalDirGuard::new(temp.path());
-        let owner = OwnerScope::user("spill-owner").unwrap();
-        let session = "spill-sync-session";
-        let mut buffer = TurnEventBuffer::begin_turn(Some(session), 1);
-        buffer
-            .bind_journal_owner(Some(owner.id()), session)
-            .unwrap();
-        for index in 0..(TURN_EVENT_BUFFER_CAP + TURN_EVENT_SPILL_BATCH + 7) {
-            let mut event = JournalEvent::base_public(JournalEventType::TraceSpan, Some(session));
-            event.metadata = Some(serde_json::json!({"index":index}));
-            buffer.record(event);
-        }
-        buffer
-            .flush_for_owner(Some(owner.id()), session, false)
-            .unwrap();
-        let delta = prepare_journal_delta_for_owner(&owner, session, 0).unwrap();
-        assert_eq!(
-            delta
-                .candidates
-                .iter()
-                .filter(|item| item.event_type == "trace_span")
-                .count(),
-            TURN_EVENT_BUFFER_CAP
-        );
-        let first_trace = delta
-            .candidates
-            .iter()
-            .find(|item| item.event_type == "trace_span")
-            .unwrap();
-        assert_eq!(
-            first_trace.payload["metadata"]["turn_events_before_trace_window"],
-            TURN_EVENT_SPILL_BATCH + 7
-        );
-
-        let mut audit = JournalEvent::base_public(JournalEventType::PermissionAudit, Some(session));
-        audit.metadata = Some(serde_json::json!({(LOCAL_TURN_DIAGNOSTIC_SPILL):true}));
-        assert!(
-            syncs_journal_event(&audit),
-            "a diagnostic marker must not suppress audit events"
-        );
-    }
 
     fn test_store() -> (tempfile::TempDir, JournalDirGuard, SyncOutboxStore) {
         let temp = tempfile::tempdir().expect("tempdir");

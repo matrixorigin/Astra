@@ -5651,7 +5651,7 @@ mod tests {
                 ResumeAction::ContinueImmediately,
                 InterruptionStateSummary {
                     tool_calls_completed: 3,
-                    turns_completed: 2,
+                    turns_completed: Some(2),
                     remaining_turns: 5,
                     error_detail: Some("private-terminal-diagnostic".into()),
                     stall_signal: Some("private-stall-signal".into()),

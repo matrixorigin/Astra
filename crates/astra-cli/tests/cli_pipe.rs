@@ -2132,7 +2132,7 @@ async fn server_turn_reports_interruption_reason_and_observed_rounds() {
                     let interruption = InterruptionRecord::new(
                         InterruptionKind::ExecutionIncomplete,
                         ResumeAction::ContinueImmediately,
-                        InterruptionStateSummary { turns_completed: 2, ..Default::default() },
+                        InterruptionStateSummary { turns_completed: Some(2), ..Default::default() },
                     ).with_reason(InterruptionReason::OutputLimit).public_projection();
                     events.push(json!({"type":"run_finished", "run_id":RUN, "owner_generation":1,
                         "status":"failed", "error_code":"execution_incomplete",
@@ -2413,7 +2413,7 @@ async fn headless_hard_failure_preserves_only_the_admitted_root_identity() {
                         String::from_utf8_lossy(&output.stderr)
                     );
                 }
-                assert_no_completed_turn(home.path().join(".astra/sessions"), SESSION);
+                assert_no_completed_turn(home.path().join(".astra"), SESSION);
                 continue;
             }
             assert_eq!(
@@ -2515,32 +2515,49 @@ async fn headless_hard_failure_preserves_only_the_admitted_root_identity() {
                 assert_eq!(result["llm_rounds"], Value::Null);
                 assert_eq!(result["fresh_prompt_tokens"], 10);
                 assert_eq!(result["completion_tokens"], 5);
-                assert_no_completed_turn(home.path().join(".astra/sessions"), SESSION);
+                assert_no_completed_turn(home.path().join(".astra"), SESSION);
+                if !closed && mode == "chat-json" {
+                    let events = session_journal_events(&home.path().join(".astra"), SESSION);
+                    let interruption = events
+                        .iter()
+                        .find(|event| event["type"] == "interruption_recorded")
+                        .expect("client-side interruption must be recorded");
+                    assert!(interruption["metadata"]["interruption"]["turns_completed"].is_null());
+                }
             }
         }
         server.abort();
     }
 }
 
-fn assert_no_completed_turn(directory: std::path::PathBuf, session_id: &str) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            assert_no_completed_turn(path, session_id);
-        } else if path.file_name().and_then(|name| name.to_str())
-            == Some(&format!("{session_id}.jsonl"))
-        {
-            for line in std::fs::read_to_string(path).unwrap().lines() {
-                let event: serde_json::Value = serde_json::from_str(line).unwrap();
-                assert_ne!(
-                    event["type"], "turn",
-                    "a hard failure must not commit a completed turn"
+fn session_journal_events(directory: &std::path::Path, session_id: &str) -> Vec<serde_json::Value> {
+    let mut events = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                events.extend(session_journal_events(&path, session_id));
+            } else if path.file_name().and_then(|name| name.to_str())
+                == Some(&format!("{session_id}.jsonl"))
+            {
+                events.extend(
+                    std::fs::read_to_string(path)
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).expect("journal event")),
                 );
             }
         }
+    }
+    events
+}
+
+fn assert_no_completed_turn(directory: std::path::PathBuf, session_id: &str) {
+    for event in session_journal_events(&directory, session_id) {
+        assert_ne!(
+            event["type"], "turn",
+            "a hard failure must not commit a completed turn"
+        );
     }
 }
 

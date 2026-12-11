@@ -9564,7 +9564,7 @@ fn server_subrun_immediately_resumable_interruption_is_partial_not_paused() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("provider returned an empty completion".to_string()),
             stall_signal: None,
@@ -9982,7 +9982,7 @@ fn server_subrun_automatic_intervention_hint_has_no_pause_authority() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("paused task needs direction".to_string()),
             stall_signal: None,
@@ -10030,7 +10030,7 @@ fn server_subrun_tool_only_empty_completion_is_terminal_partial() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("loop ended without final text".to_string()),
             stall_signal: None,
@@ -10067,7 +10067,7 @@ fn server_subrun_budget_exhaustion_preserves_reason_without_leaving_child_paused
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 4,
-            turns_completed: 13,
+            turns_completed: Some(13),
             remaining_turns: 0,
             error_detail: Some("adaptive hard turn limit reached".to_string()),
             stall_signal: None,
@@ -10277,7 +10277,7 @@ fn server_subrun_nonresumable_interruption_is_failed_not_completed() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: false,
             tool_calls_completed: 0,
-            turns_completed: 0,
+            turns_completed: Some(0),
             remaining_turns: 13,
             error_detail: Some("fatal invariant violation".to_string()),
             stall_signal: None,
@@ -10564,7 +10564,7 @@ fn build_run_turn_complete_event_marks_interrupted_turns() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 7,
-            turns_completed: 15,
+            turns_completed: Some(15),
             remaining_turns: 0,
             error_detail: Some("Round budget hard-limit reached".to_string()),
             stall_signal: None,
@@ -23088,7 +23088,7 @@ fn finalize_run_events_interrupted_completed_outcome_is_partial_not_completed() 
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 5,
-            turns_completed: 15,
+            turns_completed: Some(15),
             remaining_turns: 0,
             error_detail: Some("Round budget hard-limit reached".to_string()),
             stall_signal: None,
@@ -23201,7 +23201,7 @@ fn finalize_run_events_provider_error_retains_typed_failure() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 5,
-            turns_completed: 4,
+            turns_completed: Some(4),
             remaining_turns: 0,
             error_detail: Some("LLM time budget exhausted".to_string()),
             stall_signal: None,
@@ -23391,7 +23391,7 @@ fn finalize_run_events_fails_empty_completion_without_resume_authority() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("agentic loop reached an empty terminal completion".to_string()),
             stall_signal: None,
@@ -23435,7 +23435,7 @@ fn finalize_run_events_debugger_pause_retains_its_wait_reason() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("external approval is required".to_string()),
             stall_signal: None,
