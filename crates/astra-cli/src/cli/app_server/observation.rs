@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use astra_thin_client::{ThinClient, ThinClientError, sse::RunStreamFrame};
 use astra_turn_core::chat_turn_sse_dispatch::{
-    DurableRunTerminalStatus, durable_run_terminal_from_event,
+    DurableRunTerminalStatus, durable_run_terminal_from_event, parse_user_intent_disposition,
 };
 use futures_util::StreamExt;
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use super::{JsonWriter, TurnOutcome, write_notification};
+use super::{AppState, JsonWriter, TurnOutcome, write_notification};
 use crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot;
 use crate::cli::session::session_runtime::AdmittedAuth;
 
@@ -17,6 +18,7 @@ pub(super) struct Observation<'a> {
     pub thread_id: &'a str,
     pub action_id: &'a str,
     pub stop: &'a CancellationToken,
+    pub state: &'a Mutex<AppState>,
     /// The caller has already observed this action being admitted. A
     /// temporarily missing Run must never cause another submission.
     pub admitted: bool,
@@ -41,10 +43,27 @@ impl Observation<'_> {
         owner: CliOwnerAuthSnapshot,
     ) -> Result<TurnOutcome, String> {
         let auth = AdmittedAuth::Owner(owner.clone());
+        let mut bound_run = {
+            let mut state = self.state.lock().await;
+            state
+                .active_turn
+                .as_mut()
+                .filter(|turn| turn.thread_id == self.thread_id && turn.turn_id == self.action_id)
+                .and_then(|active| {
+                    active
+                        .guidance
+                        .get_or_insert_with(|| super::guidance::RunGuidance {
+                            run_id: None,
+                            auth: auth.clone(),
+                        })
+                        .run_id
+                        .clone()
+                })
+        };
         let api = api.clone().without_bearer_provider();
         let mut rejected = None;
         let mut cursor = 0;
-        let mut bound_run = None::<String>;
+        let mut announced_run = false;
         let mut answer = None;
         let mut usage = None;
         let mut paused = None;
@@ -221,7 +240,19 @@ impl Observation<'_> {
                         let newly_bound = bound_run.is_none();
                         if newly_bound {
                             bound_run = Some(run_id.to_owned());
+                            super::guidance::bind_run(
+                                self.state,
+                                self.thread_id,
+                                self.action_id,
+                                run_id,
+                            )
+                            .await;
+                        }
+                        if !announced_run {
                             super::write_admitted(writer, self.thread_id, self.action_id).await?;
+                            super::write_run_bound(writer, self.thread_id, self.action_id, run_id)
+                                .await?;
+                            announced_run = true;
                         }
                         if !connected && !stopping {
                             self.status(writer, "connected", None).await?;
@@ -302,6 +333,50 @@ impl Observation<'_> {
                                 ),
                             )
                             .await?;
+                        }
+                    }
+                    Some("user_intent_applied" | "user_intent_returned") if position.is_some() => {
+                        let parsed = if event["run_id"].as_str() != bound_run.as_deref() {
+                            Err(
+                                "The Server sent guidance without the original Run identity. The outcome is unconfirmed.",
+                            )
+                        } else {
+                            parse_user_intent_disposition(&event).map_err(|_| "The Server sent an invalid guidance outcome. The outcome is unconfirmed.")
+                        };
+                        match parsed {
+                            Err(message) => {
+                                self.problem(writer, &mut last_problem, message).await?
+                            }
+                            Ok((intent, status)) => {
+                                use crate::cli::chat_stream::StreamEvent;
+                                let disposition = match status {
+                                    astra_turn_types::UserIntentStatus::Returned => {
+                                        StreamEvent::UserIntentReturned {
+                                            intent_id: intent.intent_id,
+                                            delivery: intent.delivery,
+                                            status,
+                                            event_index: intent.event_index,
+                                            content: intent.content,
+                                        }
+                                    }
+                                    _ => StreamEvent::UserIntentApplied {
+                                        intent_id: intent.intent_id,
+                                        delivery: intent.delivery,
+                                        status,
+                                        event_index: intent.event_index,
+                                        content: intent.content,
+                                    },
+                                };
+                                super::guidance::forward_disposition(
+                                    self.state,
+                                    writer,
+                                    self.thread_id,
+                                    self.action_id,
+                                    bound_run.as_deref(),
+                                    disposition,
+                                )
+                                .await?;
+                            }
                         }
                     }
                     Some("usage") if event["usage_scope"] == "run_total" => {

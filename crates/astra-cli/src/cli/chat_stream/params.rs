@@ -358,6 +358,14 @@ pub enum ApprovalResponse {
     AlwaysAllow,
 }
 
+/// The authoritative outcome of submitting a remote approval response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalOutcome {
+    Confirmed,
+    Closed,
+    Unconfirmed,
+}
+
 impl ApprovalResponse {
     pub fn is_approved(&self) -> bool {
         matches!(self, Self::AllowOnce | Self::AlwaysAllow)
@@ -402,6 +410,8 @@ pub struct ApprovalRequest {
     /// when the caller has no structured args (rare).
     pub args: serde_json::Value,
     pub response_tx: tokio::sync::oneshot::Sender<ApprovalResponse>,
+    /// Present when the decision must also be confirmed by the Server.
+    pub(crate) outcome_rx: Option<tokio::sync::oneshot::Receiver<ApprovalOutcome>>,
     /// Optional enriched metadata. Stored as `Option<Box<…>>` so
     /// the empty case stays cheap on the message channel.
     pub(crate) metadata: Option<Box<crate::tui::approval::queue::ApprovalMetadata>>,
@@ -424,6 +434,7 @@ impl ApprovalRequest {
             reason,
             args,
             response_tx,
+            outcome_rx: None,
             metadata: None,
         }
     }
