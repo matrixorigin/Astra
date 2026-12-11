@@ -2701,6 +2701,40 @@ async fn sighup_during_an_active_turn_detaches_without_cancelling_the_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_after_transport_disconnect_stops_the_observed_run() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let attached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let observed = attached.clone();
+    let routes = axum::Router::new().route(
+        "/chat/runs/mock-run-1/stream",
+        axum::routing::get(move || async move {
+            observed.notify_one();
+            std::future::pending::<String>().await
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("keep this exact run");
+    tokio::time::timeout(UI_TRANSITION_TIMEOUT, attached.notified())
+        .await
+        .expect("original run reattached");
+    astra.write(&[0x03]);
+    astra.wait_for_screen(
+        "cancelled original run and available composer",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("Message Astra") && !mock.cancellation_requests().is_empty(),
+    );
+    assert_eq!(mock.cancellation_requests(), ["mock-run-1"]);
+    assert_eq!(mock.received_requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
     let _journey = pty_journey_lock().lock().await;
     let mock =

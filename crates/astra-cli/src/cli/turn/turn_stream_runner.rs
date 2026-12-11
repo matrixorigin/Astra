@@ -116,10 +116,12 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
     )
     .await;
     // Close the TUI stream at transport close, except when there was no Run
-    // and the same input can still recover under its admitted owner.
+    // and the same input can still recover, or an admitted Run can reattach.
     if was_user_cancel
         || !result.as_ref().is_err_and(|failure| {
-            super::turn_retry::is_rejected_busy_server_admission(failure)
+            (state.tui_cancel_token.is_some()
+                && super::turn_reconnect::reconnectable(failure, input.session_id))
+                || super::turn_retry::is_rejected_busy_server_admission(failure)
                 || super::turn_retry::can_refresh_rejected_server_auth(failure)
                 || (input.admitted_server_turn.is_some()
                     && super::turn_retry::can_recover_server_attachment(failure))

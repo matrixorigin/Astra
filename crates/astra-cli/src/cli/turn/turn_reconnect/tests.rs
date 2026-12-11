@@ -40,6 +40,84 @@ async fn authorization_rejection_stops_observation_without_resubmission() {
 }
 
 #[tokio::test]
+async fn reattach_checks_the_live_interaction_before_returning_control() {
+    for (kind, waiting, message) in [
+        ("approval_required", "tool_approval", "your approval"),
+        ("run_waiting", "tool_approval", "your approval"),
+        ("user_prompt_required", "user_input", "your answer"),
+        (
+            "provider_interaction_required",
+            "provider_interaction",
+            "your response",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        let binding = json!({"type":"session_info","session_id":"session","run_id":"one"});
+        let gate = json!({"type":kind,"run_id":"one","index":0,"waiting_for":waiting});
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/one/stream"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!("data: {binding}\n\ndata: {gate}\n\n"),
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET")).and(path("/chat/runs/one"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "session_id":"session","run_id":"one","status":"waiting","waiting_for":waiting,"events_count":1
+            }))).expect(1).mount(&server).await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let result = observe(&api, "session", "one", &AdmittedAuth::new("test", None)).await;
+        assert!(
+            matches!(result, Err(reason) if reason.contains(message) && reason.contains("/session status"))
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.method.as_str() == "GET")
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_observers_reconnect_at_their_own_durable_cursors() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let auth = AdmittedAuth::new("test", None);
+    let observers = (1..=16).map(|cursor| {
+        let api = &api;
+        let auth = &auth;
+        let server = &server;
+        async move {
+            let run = format!("run-{cursor}");
+            let session = format!("session-{cursor}");
+            let binding = json!({"type":"session_info","session_id":session,"run_id":run});
+            let progress = json!({"type":"text_done","index":cursor-1,"run_id":run,"full_text":run});
+            let lost = json!({"type":"error","code":"stream_observation_interrupted","error_kind":"stream_transport","run_id":run});
+            let done = json!({"type":"run_finished","index":cursor,"run_id":run,"status":"completed","owner_generation":1});
+            for (index, frames) in [(0, vec![&binding, &progress, &lost]), (cursor, vec![&binding, &done])] {
+                let body: String = frames.iter().map(|event| format!("data: {event}\n\n")).collect();
+                Mock::given(method("GET"))
+                    .and(path(format!("/chat/runs/{run}/stream")))
+                    .and(query_param("last_index", index.to_string()))
+                    .respond_with(ResponseTemplate::new(200).set_body_raw(body,"text/event-stream"))
+                    .expect(1)
+                    .mount(server).await;
+            }
+            let recovered = observe(api, &session, &run, auth).await.unwrap();
+            assert_eq!(recovered.answer.as_deref(), Some(run.as_str()));
+            assert_eq!(recovered.terminal.run_id, run);
+        }
+    });
+    futures_util::future::join_all(observers).await;
+}
+
+#[tokio::test]
 async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
     let server = MockServer::start().await;
     Mock::given(method("DELETE"))
@@ -141,8 +219,9 @@ async fn check_recovered_turn(stop_after_completion: bool) {
     let binding = json!({"type":"session_info","session_id":session_id,"run_id":run_id});
     let first = [
         binding.clone(),
-        json!({"type":"tool_call_start","run_id":run_id,"index":0,"tool":"bash"}),
+        json!({"type":"approval_required","run_id":run_id,"index":0}),
         json!({"type":"text_done","run_id":run_id,"index":1,"full_text":"Checks finished"}),
+        json!({"type":"error","run_id":run_id,"code":"stream_observation_interrupted","error_kind":"stream_transport","message":"fixture reader interrupted"}),
     ];
     let usage =
         astra_turn_types::CanonicalTokenUsage::new(Some(17), Some(3), Some(0), Some(7)).unwrap();
@@ -150,6 +229,21 @@ async fn check_recovered_turn(stop_after_completion: bool) {
     usage_frame["type"] = json!("usage");
     usage_frame["usage_scope"] = json!("run_total");
     usage_frame["qualified_usage"] = usage.to_json();
+    let ledger = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::new(
+        run_id,
+        1,
+        1,
+        1,
+        0,
+        astra_turn_types::tool_ledger_receipt::ToolLedgerResultClassCounts {
+            started_unknown: 1,
+            ..Default::default()
+        },
+        1,
+        "a".repeat(64),
+        true,
+    );
+    assert!(ledger.validate().is_ok());
     let rest = [
         binding,
         json!({"type":"run_finished","index":20,"run_id":"child","status":"failed","owner_generation":1}),
@@ -158,8 +252,17 @@ async fn check_recovered_turn(stop_after_completion: bool) {
         json!({"type":"text_done","index":4,"run_id":run_id,"full_text":"Checks finished"}),
         usage_frame,
         json!({"type":"run_finished","index":5,"run_id":run_id,"status":"completed","owner_generation":1,
-                "canonical_context_cursor":conversation.cursor()}),
+                "canonical_context_cursor":conversation.cursor(),
+                "tool_ledger_receipt":if stop_after_completion {Some(&ledger)} else {None}}),
     ];
+    Mock::given(method("GET"))
+        .and(path(format!("/chat/runs/{run_id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "session_id":session_id, "run_id":run_id, "status":"completed", "events_count":6
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     for (cursor, events) in [("0", &first[..]), ("2", &rest[..])] {
         let body: String = events
             .iter()
@@ -187,6 +290,8 @@ async fn check_recovered_turn(stop_after_completion: bool) {
     let mut state = SessionState::default();
     state.set_session_id(session_id);
     state.journal = Some(astra_services::session_journal::JournalWriter::new(session_id).unwrap());
+    let (events, mut rendered) = crate::cli::chat_stream::stream_event_channel();
+    state.tui_stream_event_tx = Some(events);
     let stop = state.reset_tui_turn_cancel_token();
     if stop_after_completion {
         Mock::given(method("DELETE"))
@@ -228,6 +333,7 @@ async fn check_recovered_turn(stop_after_completion: bool) {
     let detached = TurnAttempt::Completed(Box::new(Err(crate::TurnFailure {
         error: "stream observation interrupted".into(),
         partial: crate::PartialTurnData {
+            partial_text: "Checks ".into(),
             session_id: Some(session_id.into()),
             run_id: Some(run_id.into()),
             remote_cancel_required: true,
@@ -250,6 +356,19 @@ async fn check_recovered_turn(stop_after_completion: bool) {
         "{:?}",
         ui.errors
     );
+    assert!(
+        matches!(rendered.try_recv(),Ok(crate::cli::chat_stream::StreamEvent::RecoveredAnswer { text, .. }) if text == "Checks finished")
+    );
+    if stop_after_completion {
+        assert!(
+            matches!(rendered.try_recv(), Ok(crate::cli::chat_stream::StreamEvent::SystemWarning(msg)) if msg.contains("outcome of a tool call is unknown"))
+        );
+    } else {
+        assert!(
+            rendered.try_recv().is_err(),
+            "missing receipt alone must not imply unknown execution"
+        );
+    }
     assert_eq!(
         state.history,
         [("check status".into(), "Checks finished".into())]
@@ -283,8 +402,8 @@ async fn check_recovered_turn(stop_after_completion: bool) {
             .iter()
             .all(|r| r.url.path() == "/chat/runs/admitted-run/stream"
                 || r.url.path() == "/sessions/sleep-reconnect/resume"
-                || (stop_after_completion
-                    && r.method.as_str() == "DELETE"
+                || ((r.method.as_str() == "GET"
+                    || (stop_after_completion && r.method.as_str() == "DELETE"))
                     && r.url.path() == "/chat/runs/admitted-run"))
     );
 }

@@ -46,6 +46,33 @@ fn check_http_status(
     }
 }
 
+const MAX_OBSERVATION_TIME: Duration = Duration::from_secs(10 * 60);
+
+pub(super) fn reconnectable(failure: &crate::TurnFailure, session: &str) -> bool {
+    failure.is_clean_internal_stream_detach()
+        && matches!(
+            failure.partial.failure_kind,
+            Some(astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle)
+        )
+        && failure.partial.session_id.as_deref() == Some(session)
+        && failure.partial.run_id.as_deref().is_some_and(|run| {
+            failure
+                .partial
+                .remote_cancel_run_id
+                .as_deref()
+                .is_none_or(|id| id == run)
+        })
+}
+
+fn waiting_action(event: &serde_json::Value) -> Option<&'static str> {
+    match event["waiting_for"].as_str()? {
+        "tool_approval" => Some("your approval"),
+        "user_input" => Some("your answer"),
+        "provider_interaction" => Some("your response to a provider request"),
+        _ => None,
+    }
+}
+
 async fn retry_after_disconnect(delay: &mut Duration) {
     tokio::time::sleep(crate::cli::edge_lifecycle::jitter(*delay)).await;
     *delay = (*delay * 2).min(Duration::from_secs(5));
@@ -65,6 +92,7 @@ async fn observe(
     let mut delay = Duration::from_millis(250);
     let mut paused = false;
     let mut usage = None;
+    let mut checked_interactions_through = 0;
     loop {
         let token = match tokio::time::timeout(
             Duration::from_secs(30),
@@ -115,10 +143,28 @@ async fn observe(
                     return Err("The Server returned a different task while reconnecting.".into());
                 }
                 connected = true;
-                rejected = None;
+                continue;
+            }
+            if event["run_id"].as_str().is_some_and(|id| id != run_id) {
                 continue;
             }
             if kind == Some("error") {
+                if event["code"] == "stream_observation_interrupted"
+                    && event["error_kind"] == "stream_transport"
+                    && event.get("http_status").is_none()
+                    && event["run_id"] == run_id
+                {
+                    let diagnostic = astra_logging::redact_known_secret_patterns(
+                        event["message"].as_str().unwrap_or_default(),
+                    );
+                    tracing::warn!(
+                        run_id,
+                        code = "stream_observation_interrupted",
+                        diagnostic = ?diagnostic.chars().take(512).collect::<String>(),
+                        "retrying interrupted task observation"
+                    );
+                    break;
+                }
                 let status = event["http_status"]
                     .as_u64()
                     .and_then(|n| u16::try_from(n).ok())
@@ -130,9 +176,6 @@ async fn observe(
             }
             if !connected {
                 return Err("The Server did not confirm the original task identity.".into());
-            }
-            if event["run_id"].as_str().is_some_and(|id| id != run_id) {
-                continue;
             }
             // The server projects the final run total just before the indexed receipt.
             // It shares the receipt's replay position and can be delivered again.
@@ -155,6 +198,45 @@ async fn observe(
             };
             if index < cursor {
                 continue;
+            }
+            // A request in replay can already have been answered. Inspect the current
+            // frontier before handing control back; never act on the historical callback.
+            if index >= checked_interactions_through
+                && event["run_id"] == run_id
+                && (matches!(
+                    kind,
+                    Some(
+                        "approval_required"
+                            | "approval_batch_required"
+                            | "user_prompt_required"
+                            | "provider_interaction_required"
+                    )
+                ) || (kind == Some("run_waiting") && waiting_action(&event).is_some()))
+            {
+                let status = match tokio::time::timeout(Duration::from_secs(30), api.get_run(Some(&token), run_id)).await {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(ThinClientError::Api { status, .. })) => {
+                        check_http_status(status.as_u16(), &token, &mut rejected)?;
+                        break;
+                    }
+                    Err(_) | Ok(Err(ThinClientError::Http(_))) => break,
+                    Ok(Err(_)) => return Err("Could not read the pending interaction. Open /session status to inspect the original task.".into()),
+                };
+                if status["run_id"] != run_id || status["session_id"] != session_id {
+                    return Err("The Server returned a different task while checking its pending interaction.".into());
+                }
+                rejected = None;
+                if status["status"] == "waiting"
+                    && let Some(action) = waiting_action(&status)
+                {
+                    return Err(format!(
+                        "The original task is waiting for {action}. Open /session status to inspect the request."
+                    ));
+                }
+                checked_interactions_through = status["events_count"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
             }
             cursor = index
                 .checked_add(1)
@@ -223,18 +305,8 @@ pub(super) async fn recover_interactive_attempt(
     ) else {
         return TurnAttempt::Completed(result);
     };
-    if !failure.is_clean_internal_stream_detach()
-        || !matches!(
-            failure.partial.failure_kind,
-            Some(astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle)
-        )
+    if !reconnectable(failure, dispatch.session_id)
         || state.session_id.as_deref() != Some(dispatch.session_id)
-        || failure.partial.session_id.as_deref() != Some(dispatch.session_id)
-        || failure
-            .partial
-            .remote_cancel_run_id
-            .as_deref()
-            .is_some_and(|id| id != run_id)
         || !dispatch.ctx.permits_admission(state)
     {
         return TurnAttempt::Completed(result);
@@ -268,7 +340,8 @@ pub(super) async fn recover_interactive_attempt(
                 Err(error) => Err(format!("Stop could not be confirmed for the original task: {error}")),
             }
         }
-        observed = observe(api, dispatch.session_id, run_id, &auth) => observed,
+        observed = tokio::time::timeout(MAX_OBSERVATION_TIME, observe(api, dispatch.session_id, run_id, &auth)) =>
+            observed.unwrap_or_else(|_| Err("Could not confirm the original task within ten minutes. Open /session status to check it.".into())),
     };
     let recovered = match recovered {
         Ok(observed)
@@ -315,8 +388,29 @@ pub(super) async fn recover_interactive_attempt(
         &mut answer,
         ledger.as_ref().is_none_or(|receipt| receipt.attempted > 0),
     );
-    if !answer.is_empty() && answer != failure.partial.partial_text {
-        dispatch.ui.show_info(&format!("Recovered reply\n{answer}"));
+    if let Some(tx) = &state.tui_stream_event_tx {
+        use crate::cli::chat_stream::StreamEvent;
+        let unknown_tools = ledger.as_ref().is_some_and(|receipt| {
+            receipt.result_classes.unknown > 0 || receipt.result_classes.started_unknown > 0
+        });
+        if !answer.is_empty()
+            && tx
+                .send(StreamEvent::RecoveredAnswer {
+                    model_item_id: recovered.model_item_id.clone(),
+                    text: answer.clone(),
+                })
+                .await
+                .is_err()
+        {
+            failure.error = "The original task finished, but the terminal closed before its reply could be displayed. Use /resume to read it.".into();
+            return TurnAttempt::Completed(result);
+        }
+        if unknown_tools && tx.send(StreamEvent::SystemWarning(
+            "The task finished, but the outcome of a tool call is unknown. Verify its effects before repeating it.".into()
+        )).await.is_err() {
+            failure.error = "The original task finished with an unknown tool outcome. Verify its effects before repeating it.".into();
+            return TurnAttempt::Completed(result);
+        }
     }
     let continuation = async {
         let expected = terminal.canonical_context_cursor.as_ref()?;

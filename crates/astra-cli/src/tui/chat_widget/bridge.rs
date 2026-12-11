@@ -60,6 +60,13 @@ impl TurnContext {
 /// the bottom pane, the new loop handles scrollback.
 pub(crate) fn translate(ev: TuiAppEvent, ctx: TurnContext) -> Option<AppEvent> {
     match ev {
+        TuiAppEvent::RecoveredAnswer {
+            model_item_id,
+            text,
+        } => Some(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id,
+            text,
+        })),
         TuiAppEvent::Token {
             model_item_id,
             text,

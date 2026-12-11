@@ -95,6 +95,11 @@ pub(crate) enum WireEvent {
         text: String,
     },
 
+    /// Complete assistant text confirmed by the exact reattached run.
+    RecoveredAnswer {
+        model_item_id: Option<String>,
+        text: String,
+    },
     /// Chunk of reasoning / thinking content. Separate from
     /// `AnswerDelta` so the cell types don't get muddled —
     /// ReasoningCell vs AssistantCell are different things.
@@ -3197,6 +3202,10 @@ impl ChatWidget {
                     self.active_root_run_id = Some(run_id);
                 }
             }
+            WireEvent::RecoveredAnswer {
+                model_item_id,
+                text,
+            } => self.on_recovered_answer(&text, model_item_id.as_deref()),
             WireEvent::AnswerDelta {
                 model_item_id,
                 text,
@@ -3355,6 +3364,33 @@ impl ChatWidget {
         // observations. Terminal history remains available to the Workbench;
         // the durable server snapshot is the only bounded authority.
         self.agent_runs.mark_active_unconfirmed();
+    }
+
+    fn on_recovered_answer(&mut self, text: &str, id: Option<&str>) {
+        // Compare with the bytes the view actually received. Producer-side partial
+        // output can include deltas that were still queued when transport failed.
+        let mut remaining = text;
+        // Legacy streams have no item IDs. Only a live unkeyed answer can be
+        // reconciled safely; a previous anonymous answer may be a different item.
+        if id.is_some() {
+            for cell in self.history.iter().skip(self.root_stream_history_start) {
+                if let Some(answer) = cell.as_any_ref().downcast_ref::<AssistantCell>()
+                    && answer.model_item_id.as_deref() == id
+                {
+                    remaining = remaining.strip_prefix(answer.source()).unwrap_or(remaining);
+                }
+            }
+        }
+        if let Some(answer) = self
+            .active_cell
+            .as_mut()
+            .and_then(|cell| cell.as_any_mut().downcast_mut::<AssistantCell>())
+            && answer.model_item_id.as_deref() == id
+        {
+            answer.reconcile_text(remaining);
+        } else if !remaining.is_empty() {
+            self.on_answer_delta(remaining, id);
+        }
     }
 
     fn on_answer_delta(&mut self, delta: &str, model_item_id: Option<&str>) {
@@ -5419,6 +5455,35 @@ mod tests {
             frozen.contains("incomplete"),
             "without terminal canonical confirmation the report must stay incomplete: {frozen}"
         );
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_displayed_prefix_using_model_identity() {
+        let mut widget = fresh();
+        for (id, text) in [("first", "Checking"), ("last", "Che")] {
+            widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+                model_item_id: Some(id.into()),
+                text: text.into(),
+            }));
+        }
+        for _ in 0..2 {
+            let event = crate::tui::stream_bridge::map_stream_event(
+                crate::cli::chat_stream::StreamEvent::RecoveredAnswer {
+                    model_item_id: Some("last".into()),
+                    text: "Checks finished".into(),
+                },
+            )
+            .unwrap();
+            widget.handle_event(translate(event, TurnContext::default()).unwrap());
+        }
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Checking", "Checks finished"]);
     }
 
     #[test]

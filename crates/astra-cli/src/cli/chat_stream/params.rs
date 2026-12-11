@@ -165,6 +165,11 @@ pub enum StreamEvent {
         model_item_id: Option<String>,
         text: String,
     },
+    /// Complete assistant text confirmed by the exact reattached run.
+    RecoveredAnswer {
+        model_item_id: Option<String>,
+        text: String,
+    },
     /// Model thinking/reasoning started or stopped.
     Thinking(bool),
     /// Thinking/reasoning preview chunk.

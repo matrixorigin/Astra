@@ -48,6 +48,11 @@ pub(crate) enum TuiAppEvent {
         model_item_id: Option<String>,
         text: String,
     },
+    /// Complete assistant text confirmed by the exact reattached run.
+    RecoveredAnswer {
+        model_item_id: Option<String>,
+        text: String,
+    },
     ThinkingStarted,
     ThinkingStopped,
     ThinkingChunk {

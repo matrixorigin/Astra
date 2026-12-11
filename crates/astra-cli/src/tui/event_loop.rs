@@ -15628,7 +15628,7 @@ fn handle_app_event(
         TuiAppEvent::ReportedRunUsage(usage) => {
             status_indicator.set_reported_usage(*usage);
         }
-        TuiAppEvent::Token { .. } => {
+        TuiAppEvent::Token { .. } | TuiAppEvent::RecoveredAnswer { .. } => {
             bottom_pane.set_task_status(TaskStatus::TurnRunning { started_at: now });
             // A provider may stream its first token without a distinct
             // ModelResponding event. Promote Dispatching directly so the

@@ -208,6 +208,12 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
         } => {
             serde_json::json!({"type": "token", "model_item_id": model_item_id, "text": text})
         }
+        StreamEvent::RecoveredAnswer {
+            model_item_id,
+            text,
+        } => serde_json::json!({
+            "type": "text_done", "model_item_id": model_item_id, "full_text": text,
+        }),
         StreamEvent::Thinking(active) => {
             serde_json::json!({"type": "thinking", "active": active})
         }

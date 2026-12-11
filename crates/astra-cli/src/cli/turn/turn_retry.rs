@@ -635,6 +635,7 @@ async fn settle_attempt_without_retry(
     retry: TurnAttempt,
 ) -> TurnSettlementOutcome {
     let retry = super::turn_reconnect::recover_interactive_attempt(state, dispatch, retry).await;
+    state.tui_stream_event_tx = None;
     match retry {
         TurnAttempt::NotStarted(failure) => {
             invalidate_attempt_auth(state);
