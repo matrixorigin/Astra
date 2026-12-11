@@ -206,7 +206,9 @@ pub fn merge_strict_recall_working_memory(
             Some(_) => true,
             None => list_limit > 0 && candidates.len() >= list_limit,
         };
-    let candidates = &candidates[..candidates.len().min(list_limit)];
+    // The backend can return more than requested. Consider the bounded page
+    // we actually received; the output itself remains limited by `limit`.
+    let candidates = &candidates[..candidates.len().min(MAX_STRICT_RECALL_WORKING_ITEMS)];
 
     let mut listed = HashMap::new();
     for entry in candidates {
@@ -1278,7 +1280,7 @@ mod tests {
         let mut response = json!([{"memory_id":"ranked", "memory_type":"episodic"}]);
         let working = json!({"items":[
             {"memory_id":"recent", "memory_type":"working"},
-            {"memory_id":"out-of-bound", "memory_type":"working"}
+            {"memory_id":"extra", "memory_type":"working"}
         ], "next_cursor":null});
         assert!(merge_strict_recall_working_memory(
             &mut response,
@@ -1286,15 +1288,33 @@ mod tests {
             1
         ));
         assert_eq!(response["memories"][0]["memory_id"], "ranked");
+        assert_eq!(response["memories"].as_array().unwrap().len(), 1);
         assert_eq!(
             response["astra_memory_reconciliation"]["omitted_ids"],
-            json!(["recent"])
+            json!(["recent", "extra"])
         );
         assert_eq!(
             response["astra_memory_reconciliation"]["more_working_memories_may_exist"].as_bool(),
             Some(true)
         );
-        assert!(!response.to_string().contains("out-of-bound"));
+
+        let mut response = json!({"items":[{"memory_id":"ranked"}]});
+        let working = json!({"items": (0..=MAX_STRICT_RECALL_WORKING_ITEMS)
+            .map(|index| json!({"memory_id":format!("m{index}"), "memory_type":"working"}))
+            .collect::<Vec<_>>(), "next_cursor":null});
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            1
+        ));
+        assert_eq!(
+            response["astra_memory_reconciliation"]["omitted_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            MAX_STRICT_RECALL_WORKING_ITEMS
+        );
+        assert!(!response.to_string().contains("m50"));
 
         let mut response =
             json!({"items":[{"memory_id":"ranked", "memory_type":"working", "content":"same"}]});
