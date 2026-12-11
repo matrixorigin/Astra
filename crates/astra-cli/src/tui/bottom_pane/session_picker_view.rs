@@ -169,6 +169,7 @@ mod tests {
             tokens_in: 100,
             tokens_out: 50,
             cost_usd: None,
+            name: None,
             summary: Some(summary.into()),
             status: "completed".into(),
             model: "s".into(),

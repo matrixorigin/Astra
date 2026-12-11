@@ -21,6 +21,7 @@ pub(crate) struct SessionEntry {
     /// Session-level cumulative USD cost (sum across turns). `None`
     /// when the workspace predates cost tracking.
     pub cost_usd: Option<f64>,
+    pub name: Option<String>,
     pub summary: Option<String>,
     pub status: String,
     pub model: String,
@@ -80,8 +81,9 @@ impl SessionSource for FsSessionSource {
                         tokens_in: ws.total_tokens_in,
                         tokens_out: ws.total_tokens_out,
                         cost_usd: None,
+                        name: ws.session_name,
                         summary: decorate_picker_summary(
-                            ws.session_name.or(ws.summary),
+                            ws.summary,
                             ws.last_persistence_error.as_deref(),
                         ),
                         status: ws.status,
@@ -99,6 +101,7 @@ impl SessionSource for FsSessionSource {
                             tokens_in: 0,
                             tokens_out: 0,
                             cost_usd: None,
+                            name: None,
                             summary: peek.first_prompt,
                             status: "journal_only".to_string(),
                             model: peek.model.unwrap_or_else(|| "default".to_string()),
@@ -314,6 +317,10 @@ fn haystack(e: &SessionEntry) -> String {
         s.push(' ');
         s.push_str(b);
     }
+    if let Some(name) = e.name.as_deref() {
+        s.push(' ');
+        s.push_str(name);
+    }
     if let Some(sum) = e.summary.as_deref() {
         s.push(' ');
         s.push_str(sum);
@@ -470,9 +477,12 @@ mod tests {
                 .iter()
                 .find(|entry| entry.id == sid)
                 .expect("named session");
-            assert_eq!(entry.summary.as_deref(), Some("模型-catalog-debug"));
+            assert_eq!(entry.name.as_deref(), Some("模型-catalog-debug"));
+            assert_eq!(entry.summary.as_deref(), Some("rich metadata"));
 
             let mut discovery = SessionDiscovery::new(FsSessionSource::new(), 10);
+            discovery.set_filter("rich metadata");
+            assert_eq!(discovery.matches()[0].id, sid);
             discovery.set_filter("模型-catalog");
             let matches = discovery.matches();
             assert_eq!(matches.len(), 1);

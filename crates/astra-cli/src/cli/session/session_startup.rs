@@ -120,14 +120,22 @@ fn initialize_journal_with_launch_name(
 
 /// `--session-id` bypasses `bind_initial_session`, so persist its explicit
 /// launch name once during startup rather than waiting for a later turn.
-fn persist_explicit_session_id_launch_name(
+fn bind_explicit_session_name(
     state: &mut SessionState,
     explicit_session_id: Option<&str>,
     launch_name: Option<&str>,
 ) {
-    if let (Some(session_id), Some(name)) = (explicit_session_id, launch_name) {
+    let Some(session_id) = explicit_session_id else {
+        return;
+    };
+    if let Some(name) = launch_name {
         state.session_name = Some(name.to_string());
         initialize_journal_for_launch_pub(state, session_id);
+    } else {
+        match astra_services::session_workspace::read_workspace_optional(session_id) {
+            Ok(workspace) => state.session_name = workspace.and_then(|ws| ws.session_name),
+            Err(error) => tracing::warn!(%error, "could not read saved session name"),
+        }
     }
 }
 
@@ -813,7 +821,7 @@ pub(crate) async fn complete_session_startup(
     if let Some(name) = cli_context.session_name.as_ref() {
         state.session_name = Some(name.clone());
     }
-    persist_explicit_session_id_launch_name(
+    bind_explicit_session_name(
         state,
         cli_context.session_id.as_deref(),
         cli_context.session_name.as_deref(),
@@ -1005,9 +1013,9 @@ pub(crate) async fn complete_session_startup(
 #[cfg(test)]
 mod tests {
     use super::{
-        CliSessionMemoryMemoriaPort, build_cli_session_memory_port, initialize_journal,
-        initialize_journal_for_launch_pub, persist_explicit_session_id_launch_name,
-        prune_stale_pending_recovery, sync_pending_observability_config,
+        CliSessionMemoryMemoriaPort, bind_explicit_session_name, build_cli_session_memory_port,
+        initialize_journal, initialize_journal_for_launch_pub, prune_stale_pending_recovery,
+        sync_pending_observability_config,
     };
     use crate::cli::session::session_state::SessionState;
     use astra_runtime::turn::cloud::memoria_compact::MemoriaPort;
@@ -1311,7 +1319,7 @@ mod tests {
             ..Default::default()
         };
         state.set_session_id(sid.clone());
-        persist_explicit_session_id_launch_name(&mut state, Some(&sid), Some("排障"));
+        bind_explicit_session_name(&mut state, Some(&sid), Some("排障"));
 
         assert_eq!(state.session_name.as_deref(), Some("排障"));
         assert_eq!(
@@ -1321,6 +1329,11 @@ mod tests {
                 .as_deref(),
             Some("排障")
         );
+
+        let mut reopened = SessionState::default();
+        reopened.set_session_id(sid.clone());
+        bind_explicit_session_name(&mut reopened, Some(&sid), None);
+        assert_eq!(reopened.session_name.as_deref(), Some("排障"));
 
         // The existing-ID first-turn path must preserve the explicitly saved name.
         initialize_journal(&mut state, &sid);

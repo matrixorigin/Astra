@@ -132,8 +132,9 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane
         let turns = format!("{} turns", entry.turn_count);
         let cwd = shorten_path(&entry.cwd, 30);
         let summary = entry
-            .summary
+            .name
             .as_deref()
+            .or(entry.summary.as_deref())
             .unwrap_or("(no summary)")
             .to_string();
 
@@ -326,6 +327,7 @@ mod tests {
             tokens_in: tin,
             tokens_out: tout,
             cost_usd: cost,
+            name: None,
             summary: Some(sum.into()),
             status: "completed".into(),
             model: "sonnet-4.6".into(),
