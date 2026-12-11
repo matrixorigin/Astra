@@ -908,11 +908,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .filter(|_| READ_ONLY_TOOLS.contains(&execution.name.as_str()))
             .map(IdempotencyKey::cache_key);
         let args_preview = safe_args_preview(&execution.name, &execution.args);
-        self.ctx.step_recorder.begin_tool_with_key_and_args_preview(
+        self.ctx.step_recorder.begin_tool_with_observation(
             &execution.name,
             &execution.id,
             tool_idem_key.as_deref(),
             args_preview.as_deref(),
+            Some(if execution.is_edge_tool {
+                astra_pipeline::step_recorder::ToolCallStartObservation::Terminal
+            } else {
+                astra_pipeline::step_recorder::ToolCallStartObservation::Dispatch
+            }),
         );
 
         if let Some(emitter) = self.ctx.progress_emitter {
@@ -5663,6 +5668,30 @@ mod tests {
         let result = pipeline.postprocess_execution(execution, None, started, completed);
         assert_eq!(result.executed_ms, 2);
         assert_eq!(result.start_offset_ms, Some(1000));
+
+        let (mut edge, _) = resolve_headless_tool_execution(
+            HeadlessResolvedToolSlot {
+                id: "edge-call".into(),
+                name: "read_file".into(),
+                args: json!({"path":"evidence.txt"}),
+            },
+            &Vec::<EdgeToolExecResult>::new(),
+            &mut [],
+        );
+        edge.is_edge_tool = true;
+        edge.edge_duration_ms = 0;
+        edge.result_str = "evidence".into();
+        let observed = pipeline.postprocess_execution(
+            edge,
+            None,
+            started,
+            started + std::time::Duration::from_millis(50),
+        );
+        assert_eq!(
+            observed.executed_ms, 0,
+            "a measured zero is not postprocessing time"
+        );
+        assert_eq!(observed.start_offset_ms, None);
     }
 
     #[test]

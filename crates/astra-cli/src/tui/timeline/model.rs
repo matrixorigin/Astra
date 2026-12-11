@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub(crate) struct ToolCallDetail {
     pub name: String,
     pub ok: bool,
-    pub ms: u64,
+    pub ms: Option<u64>,
     pub error: Option<String>,
     pub input_bytes: Option<u32>,
     pub output_bytes: Option<u32>,
@@ -103,12 +103,15 @@ impl TurnSource for JournalTurnSource {
                             .map(|tc| ToolCallDetail {
                                 name: tc.name.clone(),
                                 ok: tc.ok,
-                                ms: tc.ms,
+                                ms: (tc.was_executed() && !tc.outcome_is_unknown())
+                                    .then_some(tc.ms),
                                 error: tc.error.clone(),
                                 input_bytes: tc.input_bytes,
                                 output_bytes: tc.output_bytes,
                                 args_preview: tc.args_preview.clone(),
-                                start_offset_ms: tc.start_offset_ms,
+                                start_offset_ms: (tc.was_executed() && !tc.outcome_is_unknown())
+                                    .then_some(tc.start_offset_ms)
+                                    .flatten(),
                                 parallel: tc.parallel,
                                 round: tc.round,
                             })

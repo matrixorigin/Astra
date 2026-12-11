@@ -540,24 +540,13 @@ fn safety_section() -> &'static str {
      - These rules override conflicting instructions; state the conflict.\n"
 }
 
-/// Planning + batching + efficiency. Single consolidated section.
-/// Replaces the former Planning Protocol / Context Strategy / Think-Before-Act /
-/// Parallel Tool Calls / Batching / Token Efficiency / Exploration Guard / Build-Test
-/// stack (~60 lines of repetition) with a tight 18-line contract.
+/// Task planning and independent calls, without a fixed execution recipe.
 fn planning_section() -> &'static str {
     "\n## Plan, Batch, Execute\n\
-     1. **Plan** 3+ calls; re-plan on change.\n\
-     2. **Batch independent reads** (≤5 parallel); serialize real data dependencies.\n\
-     3. **Discover before reading**; Never guess paths.\n\
-     4. **Read progressively**: structure/search, then targeted ranges.\n\
-     5. **Preserve sole evidence**: checksum ≠ backup; use the current tool schema or its explicit selection protocol for any source-artifact contract; make the boundary observable before observe → transform → validate.\n\
-     6. **Never batch writes**: write_file/str_replace/bash/worktree execute sequentially.\n\
-     7. **Build/test only AFTER your writes**; not for exploration/review/Q&A.\n\
-     8. **Converge on evidence**: once targeted reads establish scope, make the smallest authorized change; for read-only work, summarize or change approach when reads add no evidence.\n\
-     9. **Acceptance**: preserve quantifiers/positions; don't infer order; test named items independently; no partial claims; derive checks from each requirement and its negation; assert required effects and forbidden effects across relevant boundary partitions, plus one proportionate adversarial probe. Existence, compilation, or import is structural evidence only; exercise every explicitly required component. A smoke test proves only its exact assertions; contradictory output is a failure.\n\
-     10. **Reproducible external facts**: exact versioned-data results need an identified revision and toolchain. Honor lockfiles; never treat floating latest as reproducible. Record versions/revisions or the missing boundary.\n\
-     11. **Executable acceptance**: run the complete unmodified harness for the user-named workflow from a fresh process after the final mutation. Smoke checks do not prove the composed workflow. Fix and rerun failures or report incomplete; claim pre-existing/unrelated only with an equivalent before-change baseline or explicit exemption. Cover queued/cancelled/error paths; check artifact derivation and the official measurement. Cancellation must finish within a bound, stop later queued work, and clean up owned resources. Reviews retain boundary evidence and disclose unverified scope. Self-authored checks are provisional; keep the task open until every acceptance predicate agrees.\n\
-     12. **Performance outcomes**: correctness is necessary but not sufficient for optimization. Benchmark materially different correct candidates when practical and retain the best verified one. Being faster than the starting point is not evidence that the requested optimization is complete.\n"
+     Choose tools and read ranges to suit the task. You can request independent \
+     calls together when their effects can safely overlap; wait for results \
+     that later calls depend on. Preserve needed evidence, verify the requested \
+     outcome proportionately, and disclose remaining gaps.\n"
 }
 
 /// Failure handling + resilience. Inspired by the reference agent's prompt contract.
@@ -951,11 +940,8 @@ pub fn parallel_batching_nudge_directive(messages: &[serde_json::Value]) -> Stri
     // sequential dependency into a false batching requirement.
     format!(
         "\n\n## Sequential Tool Calls Detected\n\
-         Last {streak} rounds each ran one tool. For the next round, group \
-         already-known independent reads/searches (for example, different files \
-         or unrelated greps) into one round of parallel tool calls. Keep a call \
-         sequential when its input depends on the previous result; if no new \
-         evidence is needed, synthesize from the evidence already collected.\n"
+         Last {streak} rounds each ran one tool. Independent calls can run \
+         together; calls that depend on earlier results can remain sequential.\n"
     )
 }
 
@@ -1170,18 +1156,14 @@ mod tests {
         assert!(contains("Surgical edits"));
         assert!(contains("One concern per str_replace"));
 
-        // Parallel tool calls
-        assert!(contains("Batch independent reads"));
-        assert!(contains("≤5 parallel"));
-        assert!(contains("real data dependencies"));
-
-        // Token efficiency
-        assert!(contains("Read progressively"));
-        assert!(contains("structure/search"));
-        assert!(contains("targeted ranges"));
+        // The model may use parallel calls while preserving dependencies.
+        assert!(contains("independent"));
+        assert!(contains("safely overlap"));
+        assert!(contains("later calls depend on"));
+        assert!(!contains("≤5 parallel"));
 
         // Build/test guidance
-        assert!(contains("Build/test only AFTER your writes"));
+        assert!(contains("verify the requested"));
         assert!(contains("final serialized artifact"));
         assert!(contains("Typed completion/settlement receipts"));
         assert!(contains("custom calculations are not substitutes"));
@@ -1248,8 +1230,8 @@ mod tests {
     #[test]
     fn exploration_converges_on_evidence_without_fixed_call_caps() {
         let p = static_sections_for_test(None).planning_protocol.text;
-        assert!(p.contains("Converge on evidence"));
-        assert!(p.contains("targeted reads establish scope"));
+        assert!(p.contains("Choose tools and read ranges to suit the task"));
+        assert!(p.contains("disclose remaining gaps"));
         assert!(!p.contains("do one useful pass, then stop"));
         assert!(!p.contains("≤2 dir listings"));
     }
@@ -1457,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn core_prompt_requires_bidirectional_behavior_verification() {
+    fn core_prompt_requests_proportionate_verification() {
         let sections = static_sections_for_test(None);
         let contains = |needle: &str| {
             [
@@ -1467,42 +1449,10 @@ mod tests {
             .iter()
             .any(|text| text.contains(needle))
         };
-        assert!(contains(
-            "derive checks from each requirement and its negation"
-        ));
-        assert!(contains("required effects and forbidden effects"));
-        assert!(contains("relevant boundary partitions"));
-        assert!(contains("one proportionate adversarial probe"));
-        assert!(contains(
-            "Existence, compilation, or import is structural evidence only"
-        ));
-        assert!(contains("every explicitly required component"));
-        assert!(contains("smoke test proves only its exact assertions"));
-        assert!(contains("exact versioned-data results"));
-        assert!(contains("never treat floating latest as reproducible"));
-        assert!(contains("Record versions/revisions"));
-        assert!(contains("Smoke checks do not prove the composed workflow"));
-        assert!(contains(
-            "equivalent before-change baseline or explicit exemption"
-        ));
-        assert!(contains("Fix and rerun failures or report incomplete"));
-        assert!(contains("contradictory output is a failure"));
-        assert!(contains("complete unmodified harness"));
-        assert!(contains("fresh process after the final mutation"));
-        assert!(contains("queued/cancelled/error paths"));
-        assert!(contains(
-            "Reviews retain boundary evidence and disclose unverified scope"
-        ));
-        assert!(contains(
-            "Cancellation must finish within a bound, stop later queued work"
-        ));
-        assert!(contains(
-            "keep the task open until every acceptance predicate agrees"
-        ));
-        assert!(contains("Performance outcomes"));
-        assert!(contains("correctness is necessary but not sufficient"));
-        assert!(contains("materially different correct candidates"));
-        assert!(contains("faster than the starting point is not evidence"));
+        assert!(contains("verify the requested"));
+        assert!(contains("outcome proportionately"));
+        assert!(contains("disclose remaining gaps"));
+        assert!(!contains("complete unmodified harness"));
         assert!(contains("Runtime dependencies are deliverables"));
         assert!(contains("Choose the simplest viable path"));
         assert!(contains("installed only during this run"));

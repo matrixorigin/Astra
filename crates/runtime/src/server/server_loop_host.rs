@@ -1016,11 +1016,8 @@ static BUILTIN_TOOL_CONTRACTS: OnceLock<astra_runtime_env::ToolRegistry> = OnceL
 fn observed_ttft_ms(
     first_stream_update_ms: Option<u64>,
     first_visible_text_ms: Option<u64>,
-    completed_ms: u64,
-) -> u64 {
-    first_stream_update_ms
-        .or(first_visible_text_ms)
-        .unwrap_or(completed_ms)
+) -> Option<u64> {
+    first_stream_update_ms.or(first_visible_text_ms)
 }
 
 /// Whether a root run that owns a canonical Work graph may perform this call
@@ -15313,7 +15310,7 @@ impl ServerAgenticLoopHost {
                     Some(stop),
                 )
                 .await;
-                (tc, receipt, work, role, started.elapsed())
+                (tc, receipt, work, role)
             }
         };
         let observe_recorded = |host: &mut Self,
@@ -15674,11 +15671,10 @@ impl ServerAgenticLoopHost {
         let mut batches = batches.into_iter().enumerate();
         loop {
             // Dropping `next()` leaves every in-flight receipt in its owning collection.
-            while let Some(Some((tc, receipt, work, role, elapsed))) =
+            while let Some(Some((tc, receipt, work, role))) =
                 disconnected.run_until_cancelled(waits.next()).await
             {
-                let result =
-                    self.collected_edge_tool_result(run_id, tc, receipt, work, role, elapsed);
+                let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role);
                 results_by_id.insert(result.request_id.clone(), result);
             }
             let Some((batch_number, batch)) = batches.next() else {
@@ -16177,7 +16173,7 @@ impl ServerAgenticLoopHost {
                                 tc,
                                 Ok(&frozen_work_attribution),
                             );
-                            let (_, receipt, work, _, _) = wait_for_receipt(
+                            let (_, receipt, work, _) = wait_for_receipt(
                                 tc,
                                 identity,
                                 ToolReceiptWait::Observer(&selected_edge_agent_id),
@@ -16523,8 +16519,8 @@ impl ServerAgenticLoopHost {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(receipt_deadline), if !receipt_stop.is_cancelled() => receipt_stop.cancel(),
-                Some((tc, receipt, work, role, elapsed)) = waits.next() => {
-                    let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role, elapsed);
+                Some((tc, receipt, work, role)) = waits.next() => {
+                    let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role);
                     results_by_id.insert(result.request_id.clone(), result);
                 }
             }
@@ -16559,10 +16555,9 @@ impl ServerAgenticLoopHost {
         receipt: astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery,
         work: WorkInvocationAttribution,
         role: ToolReceiptWait<'_>,
-        elapsed: Duration,
     ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
         let disconnected = self.client_executor_is_disconnected();
-        let mut result = if !receipt.receipt_missing
+        if !receipt.receipt_missing
             || self
                 .client_cancel_token
                 .as_deref()
@@ -16577,9 +16572,7 @@ impl ServerAgenticLoopHost {
                 "This tool was submitted. Its result could not be confirmed."
             };
             self.edge_action_outcome_unknown_result(tc, reason, Some(work))
-        };
-        result.duration_ms = elapsed.as_millis() as u64;
-        result
+        }
     }
 
     fn edge_result_from_delivery(
@@ -16609,15 +16602,16 @@ impl ServerAgenticLoopHost {
             })
             .unwrap_or("")
             .to_string();
-        let (status, execution_completion, fields) = match delivery.tool_results.into_iter().next()
-        {
-            Some(result) => (
-                result.status,
-                result.execution_completion,
-                result.tool_result_fields,
-            ),
-            None => ("unknown".into(), None, None),
-        };
+        let (status, execution_completion, fields, reported_duration_ms) =
+            match delivery.tool_results.into_iter().next() {
+                Some(result) => (
+                    result.status,
+                    result.execution_completion,
+                    result.tool_result_fields,
+                    result.reported_duration_ms,
+                ),
+                None => ("unknown".into(), None, None, None),
+            };
         let tool_result_fields =
             self.edge_result_fields_with_runtime(&id, &tool_name, &args, fields);
 
@@ -16642,7 +16636,7 @@ impl ServerAgenticLoopHost {
             output,
             tool_result_fields: Some(tool_result_fields),
             status,
-            duration_ms: 0,
+            duration_ms: reported_duration_ms.unwrap_or_default(),
         }
     }
 
@@ -18270,7 +18264,6 @@ impl ServerAgenticLoopHost {
     fn admitted_work_turn_result(
         &mut self,
         state: &mut AgenticLoopState,
-        turn_started: Instant,
         provider_result: &LlmCallResult,
         aggregate_usage: Option<crate::turn::token_usage::TokenUsage>,
     ) -> Result<Option<HostTurnResult>, astra_core::ClassifiedError> {
@@ -18376,7 +18369,7 @@ impl ServerAgenticLoopHost {
         accum.has_tool_calls = true;
         Ok(Some(HostTurnResult {
             accum,
-            ttft_ms: Some(turn_started.elapsed().as_millis() as u64),
+            ttft_ms: None,
 
             error_kind: None,
         }))
@@ -21757,10 +21750,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         ),
                         ..Default::default()
                     };
-                    let ttft_ms = Some(turn_started.elapsed().as_millis() as u64);
                     return Ok(HostTurnResult {
                         accum,
-                        ttft_ms,
+                        ttft_ms: None,
 
                         error_kind: Some(astra_core::ErrorKind::ContextWindow),
                     });
@@ -22440,7 +22432,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         }
         if !explicit_work_continuation
             && let Some(mut admitted_work) = self.admitted_work_turn_result(
-                state, turn_started, &result, Some(physical_attempt_usage),
+                state, &result, Some(physical_attempt_usage),
             )? {
             admitted_work.accum.qualified_usage = qualified_attempt_usage;
             return Ok(admitted_work);
@@ -22587,11 +22579,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         self.emit_progress_event(logical_request_usage_event(physical_attempt_usage, &result, qualified_attempt_usage));
 
         // ── 5. Build turn result ────────────────────────────────────────
-        let ttft_ms = Some(observed_ttft_ms(
+        let ttft_ms = observed_ttft_ms(
             first_stream_update_turn_ms,
             first_visible_text_turn_ms,
-            turn_started.elapsed().as_millis() as u64,
-        ));
+        );
         state.pending_provider_continuation=result.provider_continuation.clone();
         let mut accum = Self::result_to_accum_with_usage(&result, Some(physical_attempt_usage));
         accum.model_item_id = state.current_model_item_id.clone();
@@ -30500,9 +30491,9 @@ mod tests {
 
     #[test]
     fn ttft_prefers_the_first_stream_update_including_reasoning() {
-        assert_eq!(observed_ttft_ms(Some(240), Some(900), 1_600), 240);
-        assert_eq!(observed_ttft_ms(None, Some(900), 1_600), 900);
-        assert_eq!(observed_ttft_ms(None, None, 1_600), 1_600);
+        assert_eq!(observed_ttft_ms(Some(240), Some(900)), Some(240));
+        assert_eq!(observed_ttft_ms(None, Some(900)), Some(900));
+        assert_eq!(observed_ttft_ms(None, None), None);
     }
 
     #[test]
@@ -44817,7 +44808,6 @@ mod tests {
         let replacement = host
             .admitted_work_turn_result(
                 &mut state,
-                Instant::now(),
                 &LlmCallResult {
                     full_text: "must not complete before Work receipt".to_string(),
                     ..Default::default()
@@ -46075,7 +46065,7 @@ mod tests {
                 execution_phase::TurnExecutionPhase, lifecycle::TurnIterationPrep,
             };
             let phase = TurnExecutionPhase {
-                llm_wall_start: Instant::now(),
+                llm_elapsed_ms: None,
                 turn_result: HostTurnResult {
                     accum: astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum {
                         tool_calls: vec![call],
@@ -47136,7 +47126,7 @@ mod tests {
             ));
 
         let replacement = host
-            .admitted_work_turn_result(&mut state, Instant::now(), &provider_result, None)
+            .admitted_work_turn_result(&mut state, &provider_result, None)
             .expect("typed Work replacement")
             .expect("admitted Work result");
 
@@ -47200,7 +47190,7 @@ mod tests {
             ));
 
         let replacement = host
-            .admitted_work_turn_result(&mut state, Instant::now(), &provider_result, None)
+            .admitted_work_turn_result(&mut state, &provider_result, None)
             .expect("typed Work replacement")
             .expect("an empty provider batch still crosses the Work boundary");
         assert_eq!(replacement.accum.tool_calls.len(), 1);
@@ -56619,7 +56609,7 @@ mod tests {
                 ProgressEventType::LlmCallCompleted {
                     turn: 2,
                     ttft_ms: Some(17),
-                    duration_ms: 91,
+                    duration_ms: Some(91),
                 },
                 "llm_call_completed",
                 json!({"turn": 2, "ttft_ms": 17, "duration_ms": 91}),

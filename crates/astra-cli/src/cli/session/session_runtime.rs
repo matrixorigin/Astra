@@ -2495,7 +2495,14 @@ fn restored_turn_history_pairs(event: &session_journal::JournalEvent) -> Vec<(St
     let base = event.user_input.clone().unwrap_or_default();
     let assistant = event.assistant_output.clone().unwrap_or_default();
     let applied_intents = applied_user_intents_from_turn_metadata(event.metadata.as_ref());
+    successful_turn_history_pairs(base, assistant, applied_intents)
+}
 
+pub(crate) fn successful_turn_history_pairs(
+    base: String,
+    assistant: String,
+    applied_intents: Vec<String>,
+) -> Vec<(String, String)> {
     let mut inputs = Vec::with_capacity(1 + applied_intents.len());
     if !base.trim().is_empty() {
         inputs.push(base);

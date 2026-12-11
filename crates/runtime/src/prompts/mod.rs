@@ -185,7 +185,7 @@ mod tests {
             sections
                 .planning_protocol
                 .text
-                .contains("Executable acceptance")
+                .contains("verify the requested")
         );
     }
 }

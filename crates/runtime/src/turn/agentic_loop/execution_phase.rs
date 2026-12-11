@@ -3487,10 +3487,10 @@ fn runtime_feedback_run_usage(
 fn record_early_exit_llm_round(
     state: &mut AgenticLoopState,
     turn_result: &HostTurnResult,
-    turn_start: Instant,
+    duration_ms: Option<u64>,
     finish_reason: Option<&str>,
 ) {
-    record_observed_llm_round(state, turn_result, turn_start, finish_reason, Vec::new());
+    record_observed_llm_round(state, turn_result, duration_ms, finish_reason, Vec::new());
 }
 
 /// Retain the physical provider facts for a response whose conversational
@@ -3500,7 +3500,7 @@ fn record_early_exit_llm_round(
 fn record_superseded_llm_round(
     state: &mut AgenticLoopState,
     turn_result: &HostTurnResult,
-    turn_start: Instant,
+    duration_ms: Option<u64>,
 ) {
     if state.telemetry.first_ttft_ms.is_none() {
         state.telemetry.first_ttft_ms = turn_result.ttft_ms;
@@ -3536,7 +3536,7 @@ fn record_superseded_llm_round(
     record_observed_llm_round(
         state,
         turn_result,
-        turn_start,
+        duration_ms,
         Some("superseded_by_runtime_input"),
         tool_names,
     );
@@ -3545,18 +3545,12 @@ fn record_superseded_llm_round(
 fn record_observed_llm_round(
     state: &mut AgenticLoopState,
     turn_result: &HostTurnResult,
-    turn_start: Instant,
+    duration_ms: Option<u64>,
     finish_reason: Option<&str>,
     tool_call_names: Vec<String>,
 ) {
     let agentic_step = current_agentic_step(state);
     let run_id = state.current_run_id.clone();
-    let duration_ms = turn_start.elapsed().as_millis() as u64;
-    let start_offset_ms = state
-        .turn_event_buffer
-        .as_ref()
-        .map(|buffer| buffer.offset_ms().saturating_sub(duration_ms))
-        .unwrap_or_default();
     state.push_recent_round(super::host::RecentRoundSummary {
         qualified_usage: turn_result.accum.qualified_usage,
         purpose: state.inference_purpose,
@@ -3570,7 +3564,6 @@ fn record_observed_llm_round(
         completion_tokens: turn_result.accum.completion_tokens,
         tool_calls_returned: tool_call_names.len() as u32,
         tool_call_names: tool_call_names.clone(),
-        start_offset_ms,
         duration_ms,
         finish_reason: finish_reason.map(ToString::to_string),
     });
@@ -3600,8 +3593,37 @@ fn record_observed_llm_round(
 }
 
 pub(crate) struct TurnExecutionPhase {
-    pub(crate) llm_wall_start: Instant,
+    pub(crate) llm_elapsed_ms: Option<u64>,
     pub(crate) turn_result: HostTurnResult,
+}
+
+fn observed_provider_duration_ms(
+    events: &[astra_pipeline::step_protocol::StepEvent],
+) -> Option<u64> {
+    use astra_pipeline::step_protocol::StepEventType;
+    let mut started = 0_usize;
+    let mut finished = 0_usize;
+    let mut dispatched = false;
+    let mut duration = 0_u64;
+    for event in events {
+        match event.event_type {
+            StepEventType::LlmRoundStarted => started += 1,
+            StepEventType::LlmRoundCompleted | StepEventType::LlmRoundFailed => {
+                finished += 1;
+                let payload = event.payload.as_ref()?;
+                if payload
+                    .get("dispatch_started")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(false)
+                {
+                    duration = duration.saturating_add(payload.get("latency_ms")?.as_u64()?);
+                    dispatched = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (started > 0 && started == finished && dispatched).then_some(duration)
 }
 
 pub(crate) enum TurnExecutionControl {
@@ -3887,6 +3909,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
     // calls for guidance-threshold purposes, not just successful ones).
     let llm_wall_start = Instant::now();
     let t_llm_start = std::time::Instant::now();
+    let provider_event_start = state.step_recorder.events().len();
     if !host.owns_model_inference_timing() {
         host.on_turn_phase_started(
             state,
@@ -3948,12 +3971,17 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
             (execution.await, false)
         }
     };
+    let llm_elapsed_ms = state
+        .step_recorder
+        .events()
+        .get(provider_event_start..)
+        .and_then(observed_provider_duration_ms);
     state.cancellation.inference_token = previous_inference_token;
     if let Some(ref emitter) = state.messaging.progress_emitter {
         emitter.llm_call_completed(
             turn_index as u32,
             turn_result.as_ref().ok().and_then(|result| result.ttft_ms),
-            llm_wall_start.elapsed().as_millis() as u64,
+            llm_elapsed_ms,
         );
     }
     // `text_only` applies to one successful model boundary. Keep it through
@@ -4251,7 +4279,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
     {
         // Physical usage and round evidence remain true even though the
         // response no longer has conversational or execution authority.
-        record_superseded_llm_round(state, &turn_result, prep.turn_start_time);
+        record_superseded_llm_round(state, &turn_result, llm_elapsed_ms);
         update_turn_trace_collector(state, &turn_result);
     }
     let input_changed = match action_fence {
@@ -4895,10 +4923,15 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_early_exit_llm_round(
                     state,
                     &turn_result,
-                    prep.turn_start_time,
+                    llm_elapsed_ms,
                     Some("interrupted"),
                 );
-                observe_turn_end_without_tools(state, prep.turn_start_time, turn_result.ttft_ms);
+                observe_turn_end_without_tools(
+                    state,
+                    prep.turn_start_time,
+                    llm_elapsed_ms,
+                    turn_result.ttft_ms,
+                );
                 state.step_recorder.end_turn(false);
                 try_write_heavy_checkpoint(state);
                 return Ok(TurnExecutionControl::Return(AgenticLoopOutcome::Completed));
@@ -4915,7 +4948,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_early_exit_llm_round(
                     state,
                     &turn_result,
-                    prep.turn_start_time,
+                    llm_elapsed_ms,
                     Some("direct_child_completion_wait"),
                 );
                 state.step_recorder.end_turn(false);
@@ -4930,7 +4963,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_early_exit_llm_round(
                     state,
                     &turn_result,
-                    prep.turn_start_time,
+                    llm_elapsed_ms,
                     Some("runtime_input_arrived_before_settlement"),
                 );
                 state.step_recorder.end_turn(false);
@@ -4952,7 +4985,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_early_exit_llm_round(
                     state,
                     &turn_result,
-                    prep.turn_start_time,
+                    llm_elapsed_ms,
                     Some("textless_response_retry"),
                 );
                 state.step_recorder.end_turn(false);
@@ -4985,12 +5018,13 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                         record_early_exit_llm_round(
                             state,
                             &turn_result,
-                            prep.turn_start_time,
+                            llm_elapsed_ms,
                             Some("canonical_work_revalidation_unavailable"),
                         );
                         observe_turn_end_without_tools(
                             state,
                             prep.turn_start_time,
+                            llm_elapsed_ms,
                             turn_result.ttft_ms,
                         );
                         state.step_recorder.end_turn(false);
@@ -5017,7 +5051,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                         record_early_exit_llm_round(
                             state,
                             &turn_result,
-                            prep.turn_start_time,
+                            llm_elapsed_ms,
                             Some("paused_after_provider_response"),
                         );
                         state.step_recorder.end_turn(false);
@@ -5071,12 +5105,13 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     record_early_exit_llm_round(
                         state,
                         &turn_result,
-                        prep.turn_start_time,
+                        llm_elapsed_ms,
                         Some("canonical_work_synthesis_revoked"),
                     );
                     observe_turn_end_without_tools(
                         state,
                         prep.turn_start_time,
+                        llm_elapsed_ms,
                         turn_result.ttft_ms,
                     );
                     state.step_recorder.end_turn(false);
@@ -5095,7 +5130,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_early_exit_llm_round(
                     state,
                     &turn_result,
-                    prep.turn_start_time,
+                    llm_elapsed_ms,
                     Some("work_settlement_retry"),
                 );
                 state.step_recorder.end_turn(false);
@@ -5109,7 +5144,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     record_early_exit_llm_round(
                         state,
                         &turn_result,
-                        prep.turn_start_time,
+                        llm_elapsed_ms,
                         Some("completion_action_no_tool_retry"),
                     );
                     state.step_recorder.end_turn(false);
@@ -5124,12 +5159,13 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     record_early_exit_llm_round(
                         state,
                         &turn_result,
-                        prep.turn_start_time,
+                        llm_elapsed_ms,
                         Some("completion_action_incomplete"),
                     );
                     observe_turn_end_without_tools(
                         state,
                         prep.turn_start_time,
+                        llm_elapsed_ms,
                         turn_result.ttft_ms,
                     );
                     state.step_recorder.end_turn(false);
@@ -5143,7 +5179,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_early_exit_llm_round(
                     state,
                     &turn_result,
-                    prep.turn_start_time,
+                    llm_elapsed_ms,
                     Some("execution_custody_unsettled"),
                 );
                 state.step_recorder.end_turn(false);
@@ -5158,7 +5194,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_early_exit_llm_round(
                     state,
                     &turn_result,
-                    prep.turn_start_time,
+                    llm_elapsed_ms,
                     Some("explicit_verification_retry"),
                 );
                 state.step_recorder.end_turn(false);
@@ -5190,14 +5226,19 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_early_exit_llm_round(
                     state,
                     &turn_result,
-                    prep.turn_start_time,
+                    llm_elapsed_ms,
                     Some(if round_slice_incomplete {
                         "round_slice_without_typed_completion"
                     } else {
                         "completion_contract_incomplete"
                     }),
                 );
-                observe_turn_end_without_tools(state, prep.turn_start_time, turn_result.ttft_ms);
+                observe_turn_end_without_tools(
+                    state,
+                    prep.turn_start_time,
+                    llm_elapsed_ms,
+                    turn_result.ttft_ms,
+                );
                 state.step_recorder.end_turn(false);
                 try_write_heavy_checkpoint(state);
                 return Ok(TurnExecutionControl::Return(AgenticLoopOutcome::Completed));
@@ -5223,22 +5264,22 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
             // Record the LLM round even for text-only responses (no tool calls).
             // Without this, simple Q&A turns have llm_rounds=0 in the
             // journal despite the LLM being called.
-            record_early_exit_llm_round(state, &turn_result, prep.turn_start_time, Some("stop"));
+            record_early_exit_llm_round(state, &turn_result, llm_elapsed_ms, Some("stop"));
             state.step_recorder.end_turn(true);
 
-            observe_turn_end_without_tools(state, prep.turn_start_time, turn_result.ttft_ms);
+            observe_turn_end_without_tools(
+                state,
+                prep.turn_start_time,
+                llm_elapsed_ms,
+                turn_result.ttft_ms,
+            );
 
             return Ok(TurnExecutionControl::Return(AgenticLoopOutcome::Completed));
         }
         AgenticIngestIterationControl::ContinueIterating => {
             // Intentionally skip record_verdict: no evaluation happened, only
             // StepIncomplete is emitted as the terminal event.
-            record_early_exit_llm_round(
-                state,
-                &turn_result,
-                prep.turn_start_time,
-                Some("continue"),
-            );
+            record_early_exit_llm_round(state, &turn_result, llm_elapsed_ms, Some("continue"));
             state.step_recorder.end_turn(false);
             try_write_heavy_checkpoint(state);
             return Ok(TurnExecutionControl::ContinueLoop);
@@ -5255,7 +5296,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
 
     Ok(TurnExecutionControl::Proceed(Box::new(
         TurnExecutionPhase {
-            llm_wall_start,
+            llm_elapsed_ms,
             turn_result,
         },
     )))
@@ -5940,6 +5981,7 @@ fn update_turn_trace_collector(state: &mut AgenticLoopState, turn_result: &HostT
 pub(crate) fn observe_turn_end_without_tools(
     state: &mut AgenticLoopState,
     turn_start_time: Instant,
+    llm_elapsed_ms: Option<u64>,
     ttft_ms: Option<u64>,
 ) {
     // ── Telemetry timing ─────────────────────────────────────────
@@ -5950,10 +5992,10 @@ pub(crate) fn observe_turn_end_without_tools(
         let total_ms = turn_start_time.elapsed().as_millis() as u64;
         let timing = crate::observability::TurnTiming {
             turn: session_turn_number(state),
-            context_assembly_ms: 0,
-            ttft_ms: ttft_ms.unwrap_or(0),
-            llm_total_ms: total_ms,
-            tool_execution_ms: 0,
+            context_assembly_ms: None,
+            ttft_ms,
+            llm_total_ms: llm_elapsed_ms,
+            tool_execution_ms: Some(0),
             total_ms,
         };
         let mut session_guard = astra_core::sync_poison::recover_rwlock_write(session);
@@ -8313,7 +8355,7 @@ mod tests {
                 turn_start_time: Instant::now(),
             },
             TurnExecutionPhase {
-                llm_wall_start: Instant::now(),
+                llm_elapsed_ms: None,
                 turn_result,
             },
         )
@@ -8414,7 +8456,7 @@ mod tests {
                 turn_start_time: Instant::now(),
             },
             TurnExecutionPhase {
-                llm_wall_start: Instant::now(),
+                llm_elapsed_ms: None,
                 turn_result,
             },
         )
@@ -10988,6 +11030,35 @@ mod tests {
     }
 
     #[test]
+    fn provider_duration_uses_recorded_attempts_and_preserves_missing_evidence() {
+        use astra_pipeline::step_recorder::StepRecorder;
+        use astra_turn_types::InferencePurpose;
+        let mut recorder = StepRecorder::new("user", "session", "task");
+        recorder.begin_turn(1);
+        let start = recorder.events().len();
+        assert_eq!(
+            observed_provider_duration_ms(&recorder.events()[start..]),
+            None
+        );
+        recorder.begin_llm_round("model", InferencePurpose::PrimaryAgent, "attempt-1", 0);
+        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, 0, 0, 0, 0, 12);
+        assert_eq!(
+            observed_provider_duration_ms(&recorder.events()[start..]),
+            Some(12)
+        );
+        recorder.begin_llm_round("model", InferencePurpose::PrimaryAgent, "attempt-2", 1);
+        assert_eq!(
+            observed_provider_duration_ms(&recorder.events()[start..]),
+            None
+        );
+        recorder.end_llm_round("model", InferencePurpose::PrimaryAgent, 0, 0, 0, 0, 0);
+        assert_eq!(
+            observed_provider_duration_ms(&recorder.events()[start..]),
+            Some(12)
+        );
+    }
+
+    #[test]
     fn observe_turn_end_without_tools_records_outer_session_turn() {
         let mut state = make_state();
         state.session_turn = 6;
@@ -11004,11 +11075,12 @@ mod tests {
         state.telemetry.observability_session = Some(session.clone());
 
         let turn_start_time = Instant::now() - Duration::from_millis(25);
-        observe_turn_end_without_tools(&mut state, turn_start_time, Some(7));
+        observe_turn_end_without_tools(&mut state, turn_start_time, Some(12), Some(7));
 
         let guard = session.read().unwrap();
         assert_eq!(guard.turn_timings.len(), 1);
         assert_eq!(guard.turn_timings[0].turn, 6);
+        assert_eq!(guard.turn_timings[0].llm_total_ms, Some(12));
     }
 
     #[test]
@@ -15887,7 +15959,7 @@ mod tests {
             "function":{"name":"read_file","arguments":"{}"}
         })];
 
-        record_superseded_llm_round(&mut state, &result, Instant::now());
+        record_superseded_llm_round(&mut state, &result, None);
 
         assert_eq!(state.total_prompt, 120);
         assert_eq!(state.qualified_usage, result.accum.qualified_usage);
@@ -15911,7 +15983,7 @@ mod tests {
             "stale tools must not execute"
         );
         result.accum.current_request_usage = Some(astra_turn_types::RequestTokenUsage::default());
-        record_superseded_llm_round(&mut state, &result, Instant::now());
+        record_superseded_llm_round(&mut state, &result, None);
         assert_eq!(state.last_measured_prompt_tokens, Some(0));
     }
 
@@ -16153,7 +16225,7 @@ mod tests {
         result.accum.cache_read_tokens = 900;
         result.accum.current_request_usage =
             Some(astra_turn_types::RequestTokenUsage::try_new(100, 900, 0, 10).unwrap());
-        record_superseded_llm_round(&mut state, &result, Instant::now());
+        record_superseded_llm_round(&mut state, &result, None);
         assert_eq!(state.provider_input_tokens(), 2_000);
         assert_eq!(state.provider_total_tokens(), 2_013);
         assert_eq!(state.last_measured_prompt_tokens, Some(1_000));
@@ -16172,7 +16244,7 @@ mod tests {
         result.accum.current_request_usage = None;
         result.accum.current_request_input_tokens = Some(100_000);
 
-        record_superseded_llm_round(&mut state, &result, Instant::now());
+        record_superseded_llm_round(&mut state, &result, None);
 
         assert_eq!(state.last_request_usage, None);
         assert_eq!(state.last_measured_prompt_tokens, Some(100_000));

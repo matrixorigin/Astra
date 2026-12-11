@@ -64,11 +64,11 @@ pub const TOOL_RESULT_ARTIFACT_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Number of chars to include as a preview in the replacement message.
 ///
-/// The preview is the model's first bounded view of an artifact.  Keeping it
-/// at roughly one token-cache block avoids forcing a second/third introspect
-/// round for ordinary source/config windows, while the complete result remains
-/// durable and pageable through the artifact handle.
-pub const TOOL_RESULT_PREVIEW_CHARS: usize = 4_000;
+/// Reserve space in the generic inline budget for the recovery envelope.
+/// The canonical serialized-byte budget remains authoritative for escaped or
+/// multibyte content and unusually long identities.
+pub const TOOL_RESULT_PREVIEW_CHARS: usize =
+    astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS.saturating_sub(1_024);
 
 /// XML-style tag that wraps the persisted-output reference.
 const PERSISTED_TAG_OPEN: &str = "<persisted-output>";
@@ -1288,7 +1288,7 @@ fn build_replacement(
          {preview}\n\
          ...[truncated — full output is available through the session tool-result artifact, not workspace filesystem tools]\n\
          {PERSISTED_TAG_CLOSE}",
-        prev_len = preview.len(),
+        prev_len = preview.chars().count(),
     )
 }
 

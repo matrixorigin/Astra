@@ -979,7 +979,9 @@ pub fn redact_unparsed_credential_json(text: &mut String, input_truncated: bool)
                 continue;
             }
         }
-        rendered.push_str("[REDACTED:UNPARSED_JSON]");
+        rendered.push_str(
+            "[REDACTED:UNPARSED_JSON] [remaining output withheld: unparsed sensitive content]",
+        );
         cursor = text.len();
         count += 1;
         break;

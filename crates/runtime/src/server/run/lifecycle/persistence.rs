@@ -3243,8 +3243,7 @@ mod tests {
             completion_tokens: 2,
             tool_calls_returned: 1,
             tool_call_names: vec!["read_file".to_string()],
-            start_offset_ms: 10,
-            duration_ms: 20,
+            duration_ms: Some(20),
             finish_reason: Some("tool_calls".to_string()),
         });
         state

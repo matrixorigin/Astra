@@ -22131,8 +22131,7 @@ fn finalize_run_events_separates_run_accounting_from_latest_request_context() {
         completion_tokens: 901,
         tool_calls_returned: 0,
         tool_call_names: Vec::new(),
-        start_offset_ms: 0,
-        duration_ms: 10,
+        duration_ms: Some(10),
         finish_reason: Some("stop".into()),
     });
 

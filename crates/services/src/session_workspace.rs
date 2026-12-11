@@ -90,13 +90,13 @@ pub struct ContextTraceTimingSignal {
     #[serde(default)]
     pub turn: u32,
     #[serde(default)]
-    pub context_assembly_ms: u64,
+    pub context_assembly_ms: Option<u64>,
     #[serde(default)]
-    pub ttft_ms: u64,
+    pub ttft_ms: Option<u64>,
     #[serde(default)]
-    pub llm_total_ms: u64,
+    pub llm_total_ms: Option<u64>,
     #[serde(default)]
-    pub tool_execution_ms: u64,
+    pub tool_execution_ms: Option<u64>,
     #[serde(default)]
     pub total_ms: u64,
 }
@@ -1830,10 +1830,10 @@ mod tests {
             }),
             timing: Some(ContextTraceTimingSignal {
                 turn: 7,
-                context_assembly_ms: 14,
-                ttft_ms: 220,
-                llm_total_ms: 1100,
-                tool_execution_ms: 330,
+                context_assembly_ms: Some(14),
+                ttft_ms: Some(220),
+                llm_total_ms: Some(1100),
+                tool_execution_ms: Some(330),
                 total_ms: 1600,
             }),
         });

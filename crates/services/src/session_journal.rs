@@ -2932,7 +2932,7 @@ impl JournalWriter {
 pub struct LlmRoundRecord {
     pub purpose: InferencePurpose,
     pub ttft_ms: Option<u64>,
-    pub duration_ms: u64,
+    pub duration_ms: Option<u64>,
     /// Fresh input tokens for this provider call. Cache buckets are disjoint.
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -2961,7 +2961,7 @@ impl LlmRoundRecord {
         Self {
             purpose,
             ttft_ms: None,
-            duration_ms: 0,
+            duration_ms: None,
             prompt_tokens: 0,
             completion_tokens: 0,
             cache_read_tokens: 0,
@@ -3238,9 +3238,8 @@ impl TurnEventBuffer {
         }
         evt.agentic_step = r.agentic_step;
         evt.round = Some(self.round);
-        evt.offset_ms = Some(self.offset_ms().saturating_sub(r.duration_ms));
         evt.ttft_ms = r.ttft_ms;
-        evt.duration_ms = Some(r.duration_ms);
+        evt.duration_ms = r.duration_ms;
         evt.tokens_in = Some(r.prompt_tokens);
         evt.tokens_out = Some(r.completion_tokens);
         if r.cache_read_tokens > 0 {
@@ -3260,8 +3259,8 @@ impl TurnEventBuffer {
         // schema stores generic metadata plus token counters, so without
         // these bounded scalar fields a normal `llm_round` loses its duration
         // and TTFT and reflection cannot explain where a session spent time.
-        if r.duration_ms > 0 {
-            meta.insert("duration_ms".into(), serde_json::json!(r.duration_ms));
+        if let Some(duration_ms) = r.duration_ms {
+            meta.insert("duration_ms".into(), serde_json::json!(duration_ms));
         }
         if let Some(ttft_ms) = r.ttft_ms {
             meta.insert("ttft_ms".into(), serde_json::json!(ttft_ms));
@@ -11711,7 +11710,7 @@ mod turn_event_buffer_tests {
     fn late_session_binding_retrofits_first_round_events() {
         let mut buf = TurnEventBuffer::begin_turn(None, 1);
         buf.record_llm_round(LlmRoundRecord {
-            duration_ms: 20,
+            duration_ms: Some(20),
             prompt_tokens: 100,
             completion_tokens: 10,
             ..LlmRoundRecord::new(InferencePurpose::PrimaryAgent)
@@ -11747,7 +11746,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-1"), 1);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
-            duration_ms: 500,
+            duration_ms: Some(500),
             prompt_tokens: 1000,
             completion_tokens: 200,
             cache_read_tokens: 0,
@@ -11766,7 +11765,7 @@ mod turn_event_buffer_tests {
 
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
-            duration_ms: 300,
+            duration_ms: Some(300),
             prompt_tokens: 2000,
             completion_tokens: 100,
             cache_read_tokens: 500,
@@ -11815,7 +11814,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-1"), 5);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(42),
-            duration_ms: 800,
+            duration_ms: Some(800),
             prompt_tokens: 3000,
             completion_tokens: 400,
             cache_read_tokens: 1000,
@@ -11880,7 +11879,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-embed"), 2);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(10),
-            duration_ms: 200,
+            duration_ms: Some(200),
             prompt_tokens: 100,
             completion_tokens: 20,
             cache_read_tokens: 0,
@@ -12013,7 +12012,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-turn"), 7);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
-            duration_ms: 500,
+            duration_ms: Some(500),
             prompt_tokens: 5000,
             completion_tokens: 200,
             cache_read_tokens: 0,
@@ -12043,7 +12042,7 @@ mod turn_event_buffer_tests {
         // Simulate a text-only response (0 tool calls)
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(48521),
-            duration_ms: 120000,
+            duration_ms: Some(120000),
             prompt_tokens: 24829,
             completion_tokens: 1281,
             cache_read_tokens: 0,
@@ -12077,7 +12076,7 @@ mod turn_event_buffer_tests {
         // Normal round
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
-            duration_ms: 500,
+            duration_ms: Some(500),
             prompt_tokens: 10000,
             completion_tokens: 200,
             cache_read_tokens: 0,
@@ -12094,7 +12093,7 @@ mod turn_event_buffer_tests {
         // Tagged sub-call round
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
-            duration_ms: 0,
+            duration_ms: Some(0),
             prompt_tokens: 54000,
             completion_tokens: 500,
             cache_read_tokens: 0,
@@ -12158,7 +12157,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-rl"), 2);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(50),
-            duration_ms: 200,
+            duration_ms: Some(200),
             prompt_tokens: 8000,
             completion_tokens: 0,
             cache_read_tokens: 0,
@@ -12185,7 +12184,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-tb"), 5);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
-            duration_ms: 100,
+            duration_ms: Some(100),
             prompt_tokens: 128000,
             completion_tokens: 50,
             cache_read_tokens: 64000,
@@ -12216,7 +12215,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-flush"), 1);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
-            duration_ms: 100,
+            duration_ms: Some(100),
             prompt_tokens: 500,
             completion_tokens: 50,
             cache_read_tokens: 0,
@@ -12260,7 +12259,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-interrupted"), 1);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(50),
-            duration_ms: 200,
+            duration_ms: Some(200),
             prompt_tokens: 1000,
             completion_tokens: 100,
             cache_read_tokens: 0,
@@ -13592,7 +13591,7 @@ mod turn_event_buffer_tests {
         let mut buf1 = TurnEventBuffer::begin_turn(Some("sess-e2e-turn"), 1);
         buf1.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(988),
-            duration_ms: 1831,
+            duration_ms: Some(1831),
             prompt_tokens: 9375,
             completion_tokens: 11,
             cache_read_tokens: 0,
@@ -13625,7 +13624,7 @@ mod turn_event_buffer_tests {
         let mut buf2 = TurnEventBuffer::begin_turn(Some("sess-e2e-turn"), 2);
         buf2.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(2388),
-            duration_ms: 3500,
+            duration_ms: Some(3500),
             prompt_tokens: 10070,
             completion_tokens: 30,
             cache_read_tokens: 0,
@@ -13641,7 +13640,7 @@ mod turn_event_buffer_tests {
         });
         buf2.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(1200),
-            duration_ms: 7121,
+            duration_ms: Some(7121),
             prompt_tokens: 19744,
             completion_tokens: 539,
             cache_read_tokens: 0,
@@ -13674,7 +13673,7 @@ mod turn_event_buffer_tests {
         let mut buf3 = TurnEventBuffer::begin_turn(Some("sess-e2e-turn"), 3);
         buf3.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(21633),
-            duration_ms: 85243,
+            duration_ms: Some(85243),
             prompt_tokens: 21454,
             completion_tokens: 1347,
             cache_read_tokens: 0,

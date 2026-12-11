@@ -383,6 +383,14 @@ membership. Callback records without a scheduling observation leave
 the batch fields unset. The digest reports `parallel: null` when it has no
 scheduling evidence.
 
+An admitted step records its start independently of a later plan observation.
+For an Edge result, its locally recorded start may be the terminal observation,
+while the execution duration comes from the authenticated executor receipt.
+Pre-dispatch delay includes preparation and scheduling; it is not model time.
+Summed tool durations may overlap, so neither subtracting them from elapsed
+time nor comparing them with it establishes the dominant phase. Missing or
+unknown execution durations remain unknown.
+
 Malformed non-critical stream events should be isolated when possible. Identity or cursor corruption should fail closed with structured error and should not corrupt durable run state.
 
 Execution inspection reports persisted run totals. Those aggregates can lag

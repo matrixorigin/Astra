@@ -602,9 +602,13 @@ fn extend_runtime_sidecar_events(
     }
 }
 
-fn local_tool_observability_is_complete(result: &StreamResult) -> bool {
+pub(crate) fn local_tool_observability_is_complete(result: &StreamResult) -> bool {
     !result.tool_record_coverage_partial
         && (result.tool_calls_count == 0 || !result.tool_call_records.is_empty())
+        && result
+            .tool_call_records
+            .iter()
+            .all(|record| !record.outcome_is_unknown())
 }
 
 fn build_primary_turn_event(
@@ -621,7 +625,11 @@ fn build_primary_turn_event(
     // post-commit worker enriches them after the primary turn is durable.
     let turn_observability_events = std::mem::take(&mut result.turn_observability_events);
 
-    let effective_user_input = result.effective_user_input(line);
+    let effective_user_input = if result.applied_user_intents.is_empty() {
+        result.effective_user_input(line)
+    } else {
+        line.to_string()
+    };
     let mut turn_event = session_journal::JournalEvent::turn(
         state.session_id.as_deref(),
         state.turn,
@@ -672,9 +680,6 @@ fn build_primary_turn_event(
             .map(|record| record.ms)
             .sum();
         turn_event.total_tool_ms = Some(tool_ms);
-        if let Some(duration) = turn_event.duration_ms {
-            turn_event.total_llm_ms = Some(duration.saturating_sub(tool_ms));
-        }
     }
     if let Some(interruption) = result.interruption.as_ref() {
         turn_event.metadata = Some(merge_interruption_metadata(
@@ -944,6 +949,30 @@ pub(super) mod tests {
         assert!(sidecars.iter().all(|event| {
             event.event_type != session_journal::JournalEventType::TurnEvaluation
         }));
+    }
+
+    #[test]
+    fn journal_does_not_infer_model_time_from_parallel_tool_durations() {
+        let state = SessionState {
+            turn: 1,
+            ..Default::default()
+        };
+        let mut result = crate::tests::stub_stream_result("done");
+        result.tool_calls_count = 2;
+        result.tool_call_records = ["read_file", "grep"]
+            .into_iter()
+            .map(|name| session_journal::ToolCallRecord {
+                name: name.into(),
+                ok: true,
+                ms: 500,
+                parallel: Some(true),
+                ..Default::default()
+            })
+            .collect();
+
+        let (event, _) = build_primary_turn_event(&state, "review", &mut result, Instant::now());
+        assert_eq!(event.total_tool_ms, Some(1000));
+        assert_eq!(event.total_llm_ms, None);
     }
 
     #[test]

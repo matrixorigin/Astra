@@ -2340,6 +2340,16 @@ impl ReflectService for DatabaseReflectService {
         session_id: &str,
         request: ReflectRequest,
     ) -> ServiceResult<ReflectReport> {
+        if matches!(
+            request.source_policy,
+            astra_core::SourcePolicy::LiveOnly | astra_core::SourcePolicy::LocalOnly
+        ) {
+            return Err(astra_core::error_response_coded(
+                StatusCode::BAD_REQUEST,
+                "The requested live or device-local source is unavailable from the saved server event service.",
+                "reflect_source_unavailable",
+            ));
+        }
         let pool = self
             .get_pool()
             .await

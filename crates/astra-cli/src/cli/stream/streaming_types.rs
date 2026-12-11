@@ -21,6 +21,100 @@ pub(crate) struct AppliedStreamUserIntent {
     pub(crate) content: String,
 }
 
+/// Boundaries owned by one thin Server-stream projection. They are local to
+/// this result and must never be applied to a runtime-owned, compacted history.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteGuidanceProjection {
+    pub(crate) run_id: String,
+    pub(crate) message_start: usize,
+    pub(crate) transcript_start: usize,
+    pub(crate) projected_count: usize,
+}
+
+pub(crate) fn remote_guidance_messages(
+    run_id: &str,
+    intents: &[AppliedStreamUserIntent],
+) -> Vec<serde_json::Value> {
+    ordered_applied_user_intents(intents)
+        .into_iter()
+        .map(|intent| {
+            let mut message = serde_json::json!({"role": "user", "content": intent.content});
+            astra_turn_types::mark_run_user_input(&mut message, run_id, false);
+            astra_turn_types::mark_turn_message(&mut message, &intent.intent_id);
+            message
+        })
+        .collect()
+}
+
+pub(crate) fn ordered_applied_user_intents(
+    intents: &[AppliedStreamUserIntent],
+) -> Vec<&AppliedStreamUserIntent> {
+    let mut ordered = intents.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|intent| intent.event_index);
+    let mut seen = std::collections::HashSet::new();
+    ordered
+        .into_iter()
+        .filter(|intent| {
+            intent.status == astra_turn_types::UserIntentStatus::Applied
+                && intent.delivery == astra_turn_types::UserIntentDelivery::GuideCurrentRun
+                && !intent.intent_id.is_empty()
+                && seen.insert(intent.intent_id.as_str())
+        })
+        .collect()
+}
+
+impl RemoteGuidanceProjection {
+    fn contains_our_messages(&self, messages: &[serde_json::Value], start: usize) -> bool {
+        let Some(end) = start.checked_add(self.projected_count) else {
+            return false;
+        };
+        messages.get(start..end).is_some_and(|slice| {
+            slice.iter().all(|message| {
+                astra_turn_types::run_user_input_provenance(message)
+                    .is_some_and(|source| source.run_id == self.run_id && !source.opening)
+            })
+        })
+    }
+
+    pub(crate) fn reconcile(
+        &self,
+        messages: &mut Vec<serde_json::Value>,
+        transcript: &mut Vec<serde_json::Value>,
+        intents: &[AppliedStreamUserIntent],
+    ) -> bool {
+        if !self.contains_our_messages(messages, self.message_start)
+            || !self.contains_our_messages(transcript, self.transcript_start)
+        {
+            return false;
+        }
+        let replacement = remote_guidance_messages(&self.run_id, intents);
+        messages.splice(
+            self.message_start..self.message_start + self.projected_count,
+            replacement.iter().cloned(),
+        );
+        transcript.splice(
+            self.transcript_start..self.transcript_start + self.projected_count,
+            replacement,
+        );
+        true
+    }
+
+    pub(crate) fn reconcile_transcript(
+        &self,
+        transcript: &mut Vec<serde_json::Value>,
+        intents: &[AppliedStreamUserIntent],
+    ) -> bool {
+        if !self.contains_our_messages(transcript, self.transcript_start) {
+            return false;
+        }
+        transcript.splice(
+            self.transcript_start..self.transcript_start + self.projected_count,
+            remote_guidance_messages(&self.run_id, intents),
+        );
+        true
+    }
+}
+
 /// Merge dispositions recovered after the live stream without changing the
 /// server's original guidance order or duplicating an observed identity.
 pub(crate) fn merge_applied_user_intents(
@@ -452,6 +546,7 @@ pub(crate) struct PartialTurnData {
     /// failed. Failure is not permission to erase user-authored input from
     /// local restart history.
     pub applied_user_intents: Vec<AppliedStreamUserIntent>,
+    pub(crate) remote_guidance_projection: Option<RemoteGuidanceProjection>,
     pub session_id: Option<String>,
     pub run_id: Option<String>,
     /// Runtime classification retained across the CLI failure boundary.
@@ -864,6 +959,7 @@ pub(crate) struct StreamResult {
     /// This is the durable fact source for active-run guidance; `final_messages`
     /// is only a prompt projection fallback.
     pub(crate) applied_user_intents: Vec<AppliedStreamUserIntent>,
+    pub(crate) remote_guidance_projection: Option<RemoteGuidanceProjection>,
 }
 
 pub(crate) fn canonical_tool_outcomes(
@@ -1049,6 +1145,61 @@ mod user_input_tests {
             effective_user_input_from_applied_user_intents("1", &inputs),
             "1\n\n2\n\n3"
         );
+    }
+
+    #[test]
+    fn remote_guidance_reconciles_only_its_owned_slice_by_identity() {
+        use astra_turn_types::{UserIntentDelivery, UserIntentStatus};
+        let intent = |id: &str, index, status| AppliedStreamUserIntent {
+            intent_id: id.into(),
+            delivery: UserIntentDelivery::GuideCurrentRun,
+            status,
+            event_index: index,
+            content: "same text".into(),
+        };
+        let live = vec![intent("second", 20, UserIntentStatus::Applied)];
+        let older_group = json!({"role":"user","content":"earlier grouped guidance"});
+        let mut messages = vec![
+            older_group.clone(),
+            json!({"role":"user","content":"opening"}),
+        ];
+        messages.extend(super::remote_guidance_messages("root", &live));
+        messages.push(json!({"role":"assistant","content":"answer"}));
+        let mut transcript = messages.clone();
+        let projection = super::RemoteGuidanceProjection {
+            run_id: "root".into(),
+            message_start: 2,
+            transcript_start: 2,
+            projected_count: 1,
+        };
+        let intents = vec![
+            live[0].clone(),
+            intent("first", 10, UserIntentStatus::Applied),
+            intent("second", 20, UserIntentStatus::Applied),
+            intent("returned", 30, UserIntentStatus::Returned),
+        ];
+        assert!(projection.reconcile(&mut messages, &mut transcript, &intents));
+        assert_eq!(messages, transcript);
+        assert_eq!(messages[0], older_group);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2]["content"], "same text");
+        assert_eq!(messages[3]["content"], "same text");
+        assert_eq!(
+            astra_turn_types::turn_message_provenance(&messages[2])
+                .unwrap()
+                .unwrap()
+                .turn_chain_id,
+            "first"
+        );
+        assert_eq!(messages[4]["content"], "answer");
+
+        let before = messages.clone();
+        let wrong_root = super::RemoteGuidanceProjection {
+            run_id: "another-root".into(),
+            ..projection
+        };
+        assert!(!wrong_root.reconcile(&mut messages, &mut transcript, &intents));
+        assert_eq!(messages, before);
     }
 
     #[test]
@@ -1667,6 +1818,7 @@ impl Default for StreamResult {
             deferred_tool_activations: Vec::new(),
             run_transcript_messages: Vec::new(),
             applied_user_intents: Vec::new(),
+            remote_guidance_projection: None,
         }
     }
 }

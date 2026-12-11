@@ -2982,10 +2982,7 @@ pub struct RecentRoundSummary {
     pub completion_tokens: u64,
     pub tool_calls_returned: u32,
     pub tool_call_names: Vec<String>,
-    /// Offset from the current turn's wall-clock anchor when provider I/O
-    /// began. This survives post-loop batch persistence.
-    pub start_offset_ms: u64,
-    pub duration_ms: u64,
+    pub duration_ms: Option<u64>,
     pub finish_reason: Option<String>,
 }
 
@@ -5372,7 +5369,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
         };
 
         let TurnExecutionPhase {
-            llm_wall_start,
+            llm_elapsed_ms,
             turn_result,
         } = match execute_turn_and_ingest_phase(
             host,
@@ -5489,7 +5486,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                     turn_start_time,
                 },
                 TurnExecutionPhase {
-                    llm_wall_start,
+                    llm_elapsed_ms,
                     turn_result,
                 },
             )
@@ -5506,7 +5503,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                 turn_start_time,
             },
             TurnExecutionPhase {
-                llm_wall_start,
+                llm_elapsed_ms,
                 turn_result,
             },
         )
@@ -9467,7 +9464,7 @@ pub(crate) mod tests {
         // presentation budget plus bounded compaction annotations, rather
         // than replaying either original 50 000-character payload.
         const FOLD_BOUND_CHARS: usize =
-            astra_turn_core::tool_result_sanitize::READ_FILE_MODEL_RESULT_CHARS + 1_000;
+            astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS + 1_000;
         assert!(
             tool_contents
                 .iter()

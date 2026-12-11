@@ -825,7 +825,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 .and_then(Value::as_i64)
                 .is_some_and(|code| code > 0);
 
-        let executed_ms = if execution.is_edge_tool && execution.edge_duration_ms > 0 {
+        let executed_ms = if execution.is_edge_tool {
             execution.edge_duration_ms
         } else {
             tool_finished

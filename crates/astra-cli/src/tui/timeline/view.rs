@@ -333,7 +333,7 @@ fn render_drill(tl: &Timeline, area: Rect, buf: &mut Buffer) {
     if let Some(rounds) = t.llm_rounds {
         lines.push(Line::from(vec![
             Span::styled("  Rounds   ", label),
-            Span::styled(format!("{rounds} LLM→tool cycles"), dim),
+            Span::styled(format!("{rounds} model rounds"), dim),
         ]));
     }
     if let (Some(tin), Some(tout)) = (t.tokens_in, t.tokens_out) {
@@ -361,86 +361,32 @@ fn render_drill(tl: &Timeline, area: Rect, buf: &mut Buffer) {
 
     lines.push(Line::default());
 
-    // Timeline bar chart
-    let total_ms = t.duration_ms.unwrap_or(1) as f64;
-    let tool_time_ms = t
-        .total_tool_ms
-        .unwrap_or_else(|| t.tool_calls.iter().map(|tc| tc.ms).sum());
-    let llm_time_ms = t
-        .total_llm_ms
-        .unwrap_or_else(|| t.duration_ms.unwrap_or(0).saturating_sub(tool_time_ms));
-    let bar_width = (inner.width as usize).saturating_sub(24).min(40);
-
-    if bar_width > 4 {
-        lines.push(Line::from(Span::styled("  Timeline", bold)));
-        let llm_pct = (llm_time_ms as f64 / total_ms * 100.0).min(100.0) as usize;
-        let llm_bar_len = (llm_pct * bar_width / 100).max(1);
+    // Durations are independent observations, not a partition of wall time:
+    // tools can overlap and model time is unavailable in some topologies.
+    lines.push(Line::from(Span::styled("  Durations", bold)));
+    lines.push(Line::from(vec![
+        Span::styled("    Model        ", label),
+        Span::styled(
+            t.total_llm_ms
+                .map_or_else(|| "unknown".to_string(), |ms| format!("{ms}ms")),
+            dim,
+        ),
+    ]));
+    if let Some(tool_ms) = t.total_tool_ms {
         lines.push(Line::from(vec![
-            Span::styled("    LLM      ", label),
-            Span::styled(format!("{:>5}ms {:>3}% ", llm_time_ms, llm_pct), dim),
-            Span::styled("█".repeat(llm_bar_len), Style::default().fg(theme.accent)),
+            Span::styled("    Tools (sum)  ", label),
+            Span::styled(format!("{tool_ms}ms"), dim),
         ]));
-
-        for tc in &t.tool_calls {
-            let pct = (tc.ms as f64 / total_ms * 100.0).min(100.0) as usize;
-            let bar_len = (pct * bar_width / 100).max(1);
-            let bar_color = tool_status_color(tc.ok, &theme);
-            let name: String = tc.name.chars().take(10).collect();
-            lines.push(Line::from(vec![
-                Span::styled(format!("    {:<10} ", name), label),
-                Span::styled(format!("{:>5}ms {:>3}% ", tc.ms, pct), dim),
-                Span::styled("█".repeat(bar_len), Style::default().fg(bar_color)),
-            ]));
-        }
-        lines.push(Line::default());
     }
 
-    // Trace tree
-    if !t.tool_calls.is_empty() || t.context_ms.is_some() {
-        lines.push(Line::from(Span::styled("  Trace", bold)));
-        let mut offset: u64 = 0;
-
-        if let Some(ctx) = t.context_ms {
-            lines.push(Line::from(vec![
-                Span::styled(format!("    [{:>5}ms] ", offset), dim),
-                Span::styled("├─ ", dim),
-                Span::raw("Context assembly"),
-            ]));
-            offset = ctx;
-        }
-
-        lines.push(Line::from(vec![
-            Span::styled(format!("    [{:>5}ms] ", offset), dim),
-            Span::styled("├─ ", dim),
-            Span::raw("LLM request"),
-        ]));
-        if let Some(ttft) = t.ttft_ms {
-            lines.push(Line::from(vec![
-                Span::styled(format!("    [{:>5}ms] ", offset + ttft), dim),
-                Span::styled("│  ", dim),
-                Span::styled("first token", Style::default().fg(theme.warn)),
-            ]));
-        }
-        offset += llm_time_ms;
-        lines.push(Line::from(vec![
-            Span::styled(format!("    [{:>5}ms] ", offset), dim),
-            Span::styled("│  ", dim),
-            Span::styled(format!("LLM complete ({llm_time_ms}ms)"), dim),
-        ]));
-
-        let has_real_offsets = t.tool_calls.iter().any(|tc| tc.start_offset_ms.is_some());
+    if !t.tool_calls.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled("  Tool calls", bold)));
         for (i, tc) in t.tool_calls.iter().enumerate() {
             let is_last = i == t.tool_calls.len() - 1;
             let branch = if is_last { "└─ " } else { "├─ " };
             let status = if tc.ok { "✓" } else { "✗" };
             let status_color = tool_status_color(tc.ok, &theme);
-
-            let tool_offset = if has_real_offsets {
-                tc.start_offset_ms.unwrap_or(offset)
-            } else {
-                offset
-            };
-
             let round_tag = tc.round.map(|r| format!(" R{r}")).unwrap_or_default();
             let par_tag = if tc.parallel == Some(true) {
                 " ∥"
@@ -455,11 +401,24 @@ fn render_drill(tl: &Timeline, area: Rect, buf: &mut Buffer) {
                 .unwrap_or_else(|| tc.name.clone());
 
             lines.push(Line::from(vec![
-                Span::styled(format!("    [{:>5}ms] ", tool_offset), dim),
+                Span::styled(
+                    tc.start_offset_ms.map_or_else(
+                        || "               ".to_string(),
+                        |offset| format!("    [{offset:>5}ms] "),
+                    ),
+                    dim,
+                ),
                 Span::styled(branch, dim),
                 Span::styled(format!("{status} "), Style::default().fg(status_color)),
                 Span::styled(display, Style::default().fg(theme.accent)),
-                Span::styled(format!(" {}ms{round_tag}{par_tag}", tc.ms), dim),
+                Span::styled(
+                    format!(
+                        " {}{round_tag}{par_tag}",
+                        tc.ms
+                            .map_or_else(|| "duration unknown".to_string(), |ms| format!("{ms}ms"))
+                    ),
+                    dim,
+                ),
             ]));
 
             if let Some(ref err) = tc.error {
@@ -471,38 +430,8 @@ fn render_drill(tl: &Timeline, area: Rect, buf: &mut Buffer) {
                     Span::styled(preview, Style::default().fg(theme.error)),
                 ]));
             }
-
-            if !has_real_offsets {
-                offset += tc.ms;
-            }
         }
     }
-
-    // Breakdown summary
-    lines.push(Line::default());
-    lines.push(Line::from(Span::styled("  Breakdown", bold)));
-    let llm_pct = if total_ms > 0.0 {
-        (llm_time_ms as f64 / total_ms * 100.0) as u32
-    } else {
-        0
-    };
-    let tool_pct = 100u32.saturating_sub(llm_pct);
-    let llm_note = if llm_pct > 80 { " ← bottleneck" } else { "" };
-    let tool_note = if tool_pct > 80 { " ← bottleneck" } else { "" };
-    lines.push(Line::from(vec![
-        Span::styled("    LLM          ", label),
-        Span::styled(
-            format!("{:>5}ms  {:>3}%{llm_note}", llm_time_ms, llm_pct),
-            dim,
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("    Tools        ", label),
-        Span::styled(
-            format!("{:>5}ms  {:>3}%{tool_note}", tool_time_ms, tool_pct),
-            dim,
-        ),
-    ]));
 
     // Error
     if let Some(ref err) = t.error {
@@ -678,5 +607,41 @@ mod tests {
             assert_eq!(tool_status_color(false, &theme), theme.error);
             assert_ne!(theme.success, theme.error);
         }
+    }
+
+    #[test]
+    fn drill_shows_only_measured_durations_and_offsets() {
+        use super::super::model::ToolCallDetail;
+
+        let mut turn = mk(1, 20, 10, 2, "inspect", None);
+        turn.duration_ms = Some(1_000);
+        turn.llm_rounds = Some(2);
+        turn.total_tool_ms = Some(1_400);
+        turn.tool_calls = [("read_file", Some(12)), ("grep", None)]
+            .into_iter()
+            .map(|(name, start_offset_ms)| ToolCallDetail {
+                name: name.into(),
+                ok: true,
+                ms: Some(700),
+                error: None,
+                input_bytes: None,
+                output_bytes: None,
+                args_preview: None,
+                start_offset_ms,
+                parallel: Some(true),
+                round: Some(1),
+            })
+            .collect();
+        let mut timeline = Timeline::new(StaticTurnSource::new(vec![turn]), "session");
+        timeline.enter_drill();
+        let output = render_tl(&timeline, 100, 30);
+
+        assert!(output.contains("Model        unknown"), "{output}");
+        assert!(output.contains("Tools (sum)  1400ms"), "{output}");
+        assert!(output.contains("[   12ms]"), "{output}");
+        let grep_line = output.lines().find(|line| line.contains("grep")).unwrap();
+        assert!(!grep_line.contains('['), "{grep_line}");
+        assert!(!output.contains("bottleneck"), "{output}");
+        assert!(!output.contains("LLM complete"), "{output}");
     }
 }

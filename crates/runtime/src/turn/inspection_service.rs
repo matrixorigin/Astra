@@ -195,13 +195,14 @@ pub fn local_reflect_from_snapshot(
 
         ObservationFacet::Errors => {
             lines.push(format!(
-                "tool_failures={} (failed executions; not a tool ban)",
+                "tool_errors={} (execution errors and pre-dispatch rejections; not a tool ban)",
                 snapshot.tool_errors.len(),
             ));
             for err in &snapshot.tool_errors {
                 lines.push(format!(
-                    "  {}: {}",
+                    "  {} [{}]: {}",
                     err.tool,
+                    err.failure_category.as_deref().unwrap_or("unclassified"),
                     err.error_preview.as_deref().unwrap_or("(no preview)"),
                 ));
             }
@@ -221,12 +222,14 @@ pub fn local_reflect_from_snapshot(
 
         ObservationFacet::Recent | ObservationFacet::Trace => {
             lines.push(format!("recent_rounds={}", snapshot.recent_rounds.len()));
-            for round in snapshot.recent_rounds.iter().take(5) {
+            for round in snapshot.recent_rounds.iter().rev().take(5) {
                 lines.push(format!(
-                    "  round {}: {} tool_calls duration={}ms",
+                    "  round {}: {} tool_calls duration={}",
                     round.round,
                     round.tool_call_names.join(", "),
-                    round.duration_ms,
+                    round
+                        .duration_ms
+                        .map_or_else(|| "unknown".to_string(), |ms| format!("{ms}ms")),
                 ));
             }
         }
@@ -406,6 +409,37 @@ mod tests {
         assert!(summary.contains("execution_topology: server_only"));
         assert!(summary.contains("test_alert"));
         assert!(summary.contains("circuit_breaker: monitoring"));
+    }
+
+    #[test]
+    fn snapshot_reflect_labels_rejections_and_shows_newest_rounds() {
+        let snapshot = IntrospectSnapshot {
+            tool_errors: vec![astra_turn_core::introspect::ToolErrorEntry {
+                tool: "read_file".into(),
+                signature_hint: "call".into(),
+                failure_category: Some("admission_rejected".into()),
+                error_preview: None,
+                at_epoch: 0,
+                error_message: String::new(),
+                file_path: None,
+                file_range: None,
+                turn: 1,
+                round: 1,
+            }],
+            recent_rounds: (1..=7)
+                .map(|round| astra_turn_core::introspect::RoundSnapshotEntry {
+                    round,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let errors = local_reflect_from_snapshot(&snapshot, ObservationFacet::Errors);
+        assert!(errors.contains("admission_rejected"));
+        assert!(!errors.contains("failed executions"));
+        let recent = local_reflect_from_snapshot(&snapshot, ObservationFacet::Recent);
+        assert!(recent.contains("round 7:"));
+        assert!(!recent.contains("round 1:"));
     }
 
     #[test]

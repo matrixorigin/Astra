@@ -11,7 +11,9 @@ use astra_turn_core::{
 use serde_json::Value;
 use std::collections::HashSet;
 
-use crate::cli::stream::streaming_types::{AppliedStreamUserIntent, UsageAttribution};
+use crate::cli::stream::streaming_types::{
+    AppliedStreamUserIntent, RemoteGuidanceProjection, UsageAttribution,
+};
 use crate::{ExplainMode, StreamResult, VerdictEvent};
 use astra_config::runtime_config::ExplainReportFormat;
 
@@ -122,6 +124,7 @@ pub(crate) struct StreamResultBuild<'a> {
     pub(crate) deferred_tool_activations: Vec<astra_turn_types::DeferredToolActivation>,
     pub(crate) run_transcript_messages: Vec<serde_json::Value>,
     pub(crate) applied_user_intents: Vec<AppliedStreamUserIntent>,
+    pub(crate) remote_guidance_projection: Option<RemoteGuidanceProjection>,
 }
 
 pub(crate) fn resolved_tool_metrics<I>(
@@ -248,6 +251,7 @@ pub(crate) fn build_stream_result(ctx: StreamResultBuild<'_>) -> StreamResult {
         deferred_tool_activations,
         run_transcript_messages,
         applied_user_intents,
+        remote_guidance_projection,
     } = ctx;
     let (tool_calls_count, tools_used) = resolved_tool_metrics(
         tool_calls_count,
@@ -368,6 +372,7 @@ pub(crate) fn build_stream_result(ctx: StreamResultBuild<'_>) -> StreamResult {
         deferred_tool_activations,
         run_transcript_messages,
         applied_user_intents,
+        remote_guidance_projection,
     }
 }
 #[cfg(test)]
@@ -445,6 +450,7 @@ mod tests {
             }],
             run_transcript_messages: Vec::new(),
             applied_user_intents: Vec::new(),
+            remote_guidance_projection: None,
         }
     }
 

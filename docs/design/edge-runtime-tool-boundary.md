@@ -86,6 +86,16 @@ missing bounds and invalid values keep their usual meaning. Tool status and
 deduplication use the same ordered range while the original arguments remain
 available for audit.
 
+Ordinary text reads have an 8,000-character presentation budget; an explicit
+line range may use up to 24,000 characters. Source size, byte limits and
+context pressure can make either result smaller. When complete numbered lines
+are omitted, the result identifies the actual delivered boundary for a follow-up
+range. All-safe tool batches can execute concurrently; a CLI batch containing
+an operation that requires serial execution preserves the original call order.
+Generic retained tool results also provide a larger initial preview within the
+existing inline budget; the artifact handle remains available when the full
+result does not fit.
+
 ### Foreground Bash output
 
 The CLI keeps command output in the existing private task capture, bounded by
@@ -567,10 +577,13 @@ unavailable label is reported as unknown rather than silently as the root.
 
 Tool-output governance preserves retained plaintext segments and decoded JSON
 string content, including line endings and whitespace. It removes injection lines
-and redacts credentials; JSON serialization may normalize the surrounding format. Reapplying governance must preserve the same governed result; display
-projections cannot replace full journal evidence. CLI and Server journal records
-use the same governed content without UI-only diff attachments; the original
-callback and local UI output remain separate.
+and redacts credentials; JSON serialization may normalize the surrounding format.
+When a potentially sensitive value cannot be parsed, governance reports that it
+withheld the remaining output. A file read may require a separate range after the
+withheld field. Reapplying governance must preserve the same governed result;
+display projections cannot replace full journal evidence. CLI and Server journal
+records use the same governed content without UI-only diff attachments; the
+original callback and local UI output remain separate.
 
 Tool output crossing runtime boundaries must be enveloped:
 

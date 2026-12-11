@@ -35,6 +35,13 @@ use astra_turn_types::InferencePurpose;
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// What the recorder observed when creating a tool lifecycle start event.
+#[derive(Clone, Copy)]
+pub enum ToolCallStartObservation {
+    Dispatch,
+    Terminal,
+}
+
 /// Bound persisted previews by Unicode scalar count without splitting UTF-8.
 fn clip_output_preview(text: &str) -> String {
     astra_text_utils::str_preview::truncate_str(text, 500)
@@ -740,6 +747,7 @@ impl StepRecorder {
         );
 
         self.emit(step.step_id(), StepEventType::StepCreated);
+        self.emit(step.step_id(), StepEventType::StepStarted);
         self.current_step = Some(step);
     }
 
@@ -775,7 +783,7 @@ impl StepRecorder {
     ) {
         self.transition_phase(StepAction::Plan);
         self.emit_with_payload(
-            StepEventType::StepStarted,
+            StepEventType::StepPlanPrepared,
             serde_json::json!({
                 "visible_tools": visible_tools,
                 "budget_pressure": budget_pressure,
@@ -988,6 +996,17 @@ impl StepRecorder {
         idempotency_key: Option<&str>,
         args_preview: Option<&str>,
     ) {
+        self.begin_tool_with_observation(tool_name, call_id, idempotency_key, args_preview, None);
+    }
+
+    pub fn begin_tool_with_observation(
+        &mut self,
+        tool_name: &str,
+        call_id: &str,
+        idempotency_key: Option<&str>,
+        args_preview: Option<&str>,
+        observation: Option<ToolCallStartObservation>,
+    ) {
         let (sanitized_args_preview, redactions) = sanitize_args_preview_for_storage(args_preview);
         let slot_idx = self.slot_counter;
         self.slot_counter += 1;
@@ -1008,6 +1027,12 @@ impl StepRecorder {
             "call_id": call_id,
             "idempotency_key": idempotency_key,
         });
+        if let Some(observation) = observation {
+            payload["timing_scope"] = serde_json::json!(match observation {
+                ToolCallStartObservation::Dispatch => "dispatch_observed",
+                ToolCallStartObservation::Terminal => "terminal_observed",
+            });
+        }
         if let Some(args_preview) = sanitized_args_preview {
             payload["args_preview"] = serde_json::json!(args_preview);
         }
@@ -1473,6 +1498,7 @@ impl StepRecorder {
             "tool_name": tool_name,
             "slot_index": slot_idx,
             "call_id": call_id,
+            "timing_scope": "terminal_observed",
         });
         if let Some(ap) = args_preview.as_deref() {
             started_payload["args_preview"] = serde_json::json!(ap);
@@ -2085,7 +2111,13 @@ mod tests {
 
         assert!(rec.current_step().is_some());
         assert_eq!(rec.current_step().unwrap().action(), StepAction::Perceive);
-        assert_eq!(rec.events().len(), 1); // StepCreated
+        assert_eq!(rec.events().len(), 2);
+        assert_eq!(rec.events()[0].event_type, StepEventType::StepCreated);
+        assert_eq!(rec.events()[1].event_type, StepEventType::StepStarted);
+        assert_eq!(
+            rec.events()[1].caused_by,
+            vec![rec.events()[0].event_id.clone()]
+        );
     }
 
     #[test]
@@ -2249,7 +2281,12 @@ mod tests {
 
         let step = rec.current_step().unwrap();
         assert_eq!(step.execution.cursor.phase, StepAction::Plan);
-        assert!(rec.events().len() >= 2); // Created + Started
+        let events = rec.events();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].event_type, StepEventType::StepCreated);
+        assert_eq!(events[1].event_type, StepEventType::StepStarted);
+        assert_eq!(events[2].event_type, StepEventType::StepPlanPrepared);
+        assert_eq!(events[2].payload.as_ref().unwrap()["budget_pressure"], 0.3);
     }
 
     #[test]
@@ -2908,9 +2945,11 @@ mod tests {
             second.current_step().unwrap().step_id(),
             "sess-continued-run-task-2-turn-1-step-1"
         );
-        let created = second.events().last().unwrap();
+        let created = second.events().first().unwrap();
         assert_eq!(created.event_type, StepEventType::StepCreated);
         assert_eq!(created.caused_by, vec![previous_tail]);
+        assert_eq!(second.events()[1].event_type, StepEventType::StepStarted);
+        assert_eq!(second.events()[1].caused_by, vec![created.event_id.clone()]);
         let trace_context = created
             .payload
             .as_ref()
@@ -3048,8 +3087,10 @@ mod tests {
             "already-settled step must not emit another terminal"
         );
         restored.begin_turn_with_context(7, 4);
-        let event = restored.events().last().unwrap();
+        let event = restored.events().first().unwrap();
         assert_eq!(event.caused_by, vec![tail]);
+        assert_eq!(restored.events()[1].event_type, StepEventType::StepStarted);
+        assert_eq!(restored.events()[1].caused_by, vec![event.event_id.clone()]);
         assert_eq!(
             event.payload.as_ref().unwrap()["trace_context"]["step_sequence"],
             1

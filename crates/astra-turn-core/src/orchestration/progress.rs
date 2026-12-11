@@ -79,7 +79,7 @@ pub enum ProgressEventType {
     LlmCallCompleted {
         turn: u32,
         ttft_ms: Option<u64>,
-        duration_ms: u64,
+        duration_ms: Option<u64>,
     },
     /// Intermediate metrics snapshot after each turn (allows UI to show progress).
     MetricsUpdate {
@@ -282,7 +282,7 @@ impl AgentProgressEmitter {
         self.emit(ProgressEventType::LlmCallStarted { turn });
     }
 
-    pub fn llm_call_completed(&self, turn: u32, ttft_ms: Option<u64>, duration_ms: u64) {
+    pub fn llm_call_completed(&self, turn: u32, ttft_ms: Option<u64>, duration_ms: Option<u64>) {
         self.emit(ProgressEventType::LlmCallCompleted {
             turn,
             ttft_ms,

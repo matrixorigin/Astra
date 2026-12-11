@@ -6638,19 +6638,17 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
 
         // An explicit path requiring sandbox approval must use the existing
         // pre-execution approval path, not a retry inferred from tool output.
-        let conc_flags: Vec<bool> = requests
-            .iter()
-            .map(|req| {
-                is_tool_concurrency_safe(&req.tool, Some(&req.args))
-                    && crate::sandbox_retry::explicit_file_tool_path_args(&req.tool, &req.args)
-                        .iter()
-                        .all(|path| self.executor.resolve_checked(path).is_ok())
-            })
-            .collect();
-        let conc_count = conc_flags.iter().filter(|&&f| f).count();
+        let all_concurrent = requests.iter().all(|req| {
+            is_tool_concurrency_safe(&req.tool, Some(&req.args))
+                && crate::sandbox_retry::explicit_file_tool_path_args(&req.tool, &req.args)
+                    .iter()
+                    .all(|path| self.executor.resolve_checked(path).is_ok())
+        });
 
-        // < 2 concurrent-safe tools: no parallelism benefit.
-        if conc_count < 2 {
+        // An approval or serial operation is a barrier. Preserve request
+        // order across the whole mixed batch rather than moving it ahead of
+        // earlier reads.
+        if !all_concurrent {
             let mut out = Vec::with_capacity(n);
             for (i, req) in requests.iter().enumerate() {
                 self.render().tool_batch_progress = Some((i + 1, n));
@@ -6662,39 +6660,16 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
 
         let mut results: Vec<Option<EdgeToolExecResult>> = (0..n).map(|_| None).collect();
 
-        // Collect concurrent-safe requests (preserving order) and run sequential ones first.
-        let mut seq_done = 0usize;
-        let seq_total = requests
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !conc_flags[*i])
-            .count();
-        let mut conc_reqs: Vec<(usize, &ToolBatchRequest)> = Vec::with_capacity(conc_count);
-        for (i, req) in requests.iter().enumerate() {
-            if conc_flags[i] {
-                conc_reqs.push((i, req));
-            } else {
-                // Side-effect tools execute eagerly in original order.
-                seq_done += 1;
-                self.render().tool_batch_progress = Some((seq_done, seq_total + conc_count));
-                results[i] = Some(execute_server_budgeted(self, req, &req.args).await);
-            }
-        }
-        // Batch-size observation: correlates the read-only batching prompt
-        // (`prompts/system.rs`) with actual LLM emission patterns. When >=2
-        // concurrent tools arrive together the model followed the guidance;
-        // when conc_reqs is empty or has a single entry, batching didn't
-        // happen this turn. Target: `astra::tool_batching::batch_size`.
-        if !conc_reqs.is_empty() {
-            tracing::info!(
-                target: "astra::tool_batching::batch_size",
-                parallel_count = conc_reqs.len(),
-                sequential_count = seq_total,
-                tool_names = ?conc_reqs.iter().map(|(_, r)| r.tool.as_str()).collect::<Vec<_>>(),
-                session_id = self.executor.active_session_id().as_deref().unwrap_or(""),
-                "LLM emitted parallel tool batch"
-            );
-        }
+        let conc_reqs: Vec<_> = requests.iter().enumerate().collect();
+        // Record actual batch size without inferring why the model chose it.
+        tracing::info!(
+            target: "astra::tool_batching::batch_size",
+            parallel_count = conc_reqs.len(),
+            sequential_count = 0,
+            tool_names = ?conc_reqs.iter().map(|(_, r)| r.tool.as_str()).collect::<Vec<_>>(),
+            session_id = self.executor.active_session_id().as_deref().unwrap_or(""),
+            "LLM emitted parallel tool batch"
+        );
 
         // Pre-check: can all concurrent tools auto-proceed?
         // Read-only tools hit the fast-path in check_nonblocking (SideEffect::Read → Allow).
@@ -14406,6 +14381,51 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test]
+    async fn mixed_batch_preserves_read_write_read_order() {
+        use serde_json::json;
+
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        std::fs::write(workspace.path().join("evidence.txt"), "before\n").unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let requests = vec![
+            parallel_batch_request(
+                "order",
+                "read-before",
+                "read_file",
+                json!({"path":"evidence.txt"}),
+            ),
+            parallel_batch_request(
+                "order",
+                "write",
+                "write_file",
+                json!({"path":"evidence.txt", "content":"after\n"}),
+            ),
+            parallel_batch_request(
+                "order",
+                "read-after",
+                "read_file",
+                json!({"path":"evidence.txt"}),
+            ),
+        ];
+        for request in &requests {
+            host.on_server_tool_surface_admission(request).unwrap();
+        }
+        let results = host.execute_tools_batch(requests).await;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].status, "completed", "{}", results[0].output);
+        assert_eq!(results[1].status, "completed", "{}", results[1].output);
+        assert_eq!(results[2].status, "completed", "{}", results[2].output);
+        assert!(
+            results[0].output.contains("before"),
+            "{}",
+            results[0].output
+        );
+        assert!(results[2].output.contains("after"), "{}", results[2].output);
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
     async fn parallel_external_path_uses_existing_approval_before_execution() {
         use crate::cli::permission_manager::{PermissionManager, PermissionMode};
 
@@ -15073,12 +15093,6 @@ mod tests {
         let mut host_b = fixture.host(workspace.path(), None);
         let requests_a = vec![
             parallel_recall("a", "capacity-a-first"),
-            parallel_batch_request(
-                "a",
-                "capacity-a-write",
-                "write_file",
-                serde_json::json!({"path": "marker.txt", "content": "mutation first\n"}),
-            ),
             parallel_recall("a", "capacity-a-last"),
         ];
         let requests_b = vec![
@@ -15096,10 +15110,6 @@ mod tests {
             }).await.expect("real recall must enter the proxy");
             admitted.push(arrival);
         }
-        assert_eq!(
-            std::fs::read_to_string(workspace.path().join("marker.txt")).unwrap(),
-            "mutation first\n"
-        );
         assert_eq!(sem.available_permits(), 0);
         let mut batch_b = Box::pin(host_b.execute_tools_batch(requests_b.clone()));
         assert!(futures_util::poll!(batch_b.as_mut()).is_pending());

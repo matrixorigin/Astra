@@ -8158,6 +8158,7 @@ mod one_shot_persistence_tests {
             deferred_tool_activations: Vec::new(),
             run_transcript_messages: Vec::new(),
             applied_user_intents: Vec::new(),
+            remote_guidance_projection: None,
         };
 
         let settlement = persist_headless_session_state(
@@ -8296,6 +8297,7 @@ mod one_shot_persistence_tests {
             deferred_tool_activations: Vec::new(),
             run_transcript_messages: Vec::new(),
             applied_user_intents: Vec::new(),
+            remote_guidance_projection: None,
         };
 
         let exit_code = finalize_one_shot_stream_result_with_request_lease(
