@@ -2050,6 +2050,7 @@ async fn provider_session_memory_lifecycle_preserves_owner_scope_and_grant() {
             }])
             .with_uc_native(Some(
                 UcNativeProvider::new(UcNativeSettings {
+                    genesis_catalog_timeouts: Default::default(),
                     genesis_usage_signing_key: None,
                     issuer: base.clone(),
                     adapter_url: base.clone(),
