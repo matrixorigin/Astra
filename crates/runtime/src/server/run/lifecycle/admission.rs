@@ -51,6 +51,7 @@ pub(super) enum PreSpawnFailureCode {
     RunAdmissionClosed,
     PreSpawnFailure,
     SessionContextNeedsRepair,
+    WeightedSessionAdmissionRejected,
 }
 
 impl PreSpawnFailureCode {
@@ -60,6 +61,7 @@ impl PreSpawnFailureCode {
             Self::RunAdmissionClosed => "run_admission_closed",
             Self::PreSpawnFailure => "pre_spawn_failure",
             Self::SessionContextNeedsRepair => "session_context_needs_repair",
+            Self::WeightedSessionAdmissionRejected => "weighted_session_admission_rejected",
         }
     }
 }
@@ -93,7 +95,13 @@ pub(super) fn pre_spawn_failure_terminal_events(
     terminal["data"]["error"] = json!(message);
     terminal["data"]["error_code"] = json!(error_code);
     terminal["data"]["error_kind"] = json!("server_error");
-    terminal["data"]["source"] = json!("pre_admission");
+    terminal["data"]["source"] = json!(if failure_code
+        == PreSpawnFailureCode::WeightedSessionAdmissionRejected
+    {
+        "run_preparation"
+    } else {
+        "pre_admission"
+    });
     [
         json!({
             "event_type": "run_error",

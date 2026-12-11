@@ -11239,6 +11239,8 @@ pub(crate) async fn run_tui_session(
                                     attachment_epoch,
                                     draft_text,
                                     original_parts,
+                                    model_name,
+                                    offering_id,
                                     result: result.map(|message| (parts, message)),
                                 };
                                 let _ = tx.send(event).await;

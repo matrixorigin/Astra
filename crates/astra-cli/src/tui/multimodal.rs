@@ -107,6 +107,10 @@ pub(crate) fn apply_clipboard_image_read(
 ) -> crate::tui::history_cell::system::SystemCell {
     if pane.has_active_view()
         || pane.composer.is_history_search_active()
+        || event.model_name.as_deref()
+            != astra_core::model_override::normalize_model_override(state.model.as_deref())
+        || event.offering_id.as_deref()
+            != state.model.as_ref().and_then(|model| model.offering_id())
         || !event.is_current(
             state.session_id.as_deref(),
             state.session_attachment_epoch,
@@ -119,7 +123,7 @@ pub(crate) fn apply_clipboard_image_read(
             state.clipboard_image_request_id = None;
         }
         return crate::tui::history_cell::system::SystemCell::info(
-            "Clipboard image result discarded because the session or draft changed.",
+            "Clipboard image result discarded because the model, session, or draft changed. Paste again to attach it.",
         );
     }
 
@@ -316,8 +320,26 @@ mod review_tests {
             attachment_epoch: state.session_attachment_epoch,
             draft_text: String::new(),
             original_parts: Vec::new(),
+            model_name: None,
+            offering_id: None,
             result: Ok((vec![part.clone()], String::new())),
         };
+        state.model = Some("a-different-model".into());
+        let stale = crate::tui::event::ClipboardImageReadEvent {
+            result: event.result.clone(),
+            request_id: "paste".into(),
+            session_id: None,
+            attachment_epoch: state.session_attachment_epoch,
+            draft_text: String::new(),
+            original_parts: Vec::new(),
+            model_name: None,
+            offering_id: None,
+        };
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, stale);
+        assert!(state.pending_image_parts.is_empty());
+        assert!(state.draft_image_marker.is_none());
+        state.model = None;
+        state.clipboard_image_request_id = Some("paste".into());
         let _ = apply_clipboard_image_read(&mut state, &mut pane, event);
         let draft = pane.composer.clear_and_submit();
         assert!(draft.contains(state.draft_image_marker.as_deref().unwrap()));

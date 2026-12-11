@@ -6060,6 +6060,9 @@ fn retained_context_tokens(canonical_bytes: u64, messages: &[Value]) -> u64 {
     canonical_bytes.saturating_sub(encoded_images).div_ceil(4)
 }
 
+const WEIGHTED_SESSION_ADMISSION_REJECTED: &str =
+    PreSpawnFailureCode::WeightedSessionAdmissionRejected.as_str();
+
 fn root_admission_work(
     prior_bytes: u64,
     current_bytes: u64,
@@ -6620,7 +6623,7 @@ impl AgenticRunLifecycleService {
                 error_response_coded(
                     StatusCode::TOO_MANY_REQUESTS,
                     format!("weighted session admission rejected this turn: {error}"),
-                    "weighted_session_admission_rejected",
+                    WEIGHTED_SESSION_ADMISSION_REJECTED,
                 )
             })?;
         Ok(CanonicalTurnAdmission {
@@ -16623,7 +16626,7 @@ impl AgenticRunLifecycleService {
                             error_response_coded(
                                 StatusCode::TOO_MANY_REQUESTS,
                                 format!("weighted session admission rejected retained context: {error}"),
-                                "weighted_session_admission_rejected",
+                                WEIGHTED_SESSION_ADMISSION_REJECTED,
                             )
                         })?,
                 );
@@ -16670,7 +16673,7 @@ impl AgenticRunLifecycleService {
                                     format!(
                                         "weighted session admission rejected input recovery: {error}"
                                     ),
-                                    "weighted_session_admission_rejected",
+                                    WEIGHTED_SESSION_ADMISSION_REJECTED,
                                 )
                             })?,
                     );
@@ -17397,6 +17400,8 @@ impl AgenticRunLifecycleService {
                 let repair_code = PreSpawnFailureCode::SessionContextNeedsRepair;
                 let needs_context_repair =
                     error.1.0.error_code.as_deref() == Some(repair_code.as_str());
+                let weighted_admission_rejected =
+                    error.1.0.error_code.as_deref() == Some(WEIGHTED_SESSION_ADMISSION_REJECTED);
                 // A heartbeat can lose ownership before preparation reaches
                 // final activation. That producer must not settle the run;
                 // leave its durable row and workspace to fenced recovery.
@@ -17408,6 +17413,8 @@ impl AgenticRunLifecycleService {
                             &error.1.0.detail,
                             if needs_context_repair {
                                 repair_code
+                            } else if weighted_admission_rejected {
+                                PreSpawnFailureCode::WeightedSessionAdmissionRejected
                             } else {
                                 PreSpawnFailureCode::PreSpawnFailure
                             },
@@ -17458,7 +17465,26 @@ impl AgenticRunLifecycleService {
                     )
                     .await;
                 }
-                if committed && streaming && attached && needs_context_repair {
+                if committed && weighted_admission_rejected {
+                    // Preparation rejected the Run before any executor launched.
+                    // The terminal event commit leaves its opening lease in
+                    // place, so explicitly release this exact generation
+                    // before allowing the caller to resume the conversation.
+                    drop(owner_lease_heartbeat.take());
+                    if let Err(error) = self
+                        .run_engine
+                        .store()
+                        .release_owner_lease(&user_id, &session_id, &run_id, generation)
+                        .await
+                    {
+                        tracing::warn!(target: "astra_runtime::run_lifecycle", %run_id,
+                            error = %error, "failed to release lease after weighted admission rejection");
+                    }
+                }
+                if committed
+                    && streaming
+                    && (weighted_admission_rejected || (attached && needs_context_repair))
+                {
                     // This was an admitted Run. Replay its exact durable terminal
                     // instead of returning a pre-admission-shaped SSE error.
                     return Ok(NewRunPreparation::Existing { run_id });

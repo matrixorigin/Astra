@@ -20,6 +20,8 @@ pub(crate) struct ClipboardImageReadEvent {
     pub(crate) attachment_epoch: u64,
     pub(crate) draft_text: String,
     pub(crate) original_parts: Vec<serde_json::Value>,
+    pub(crate) model_name: Option<String>,
+    pub(crate) offering_id: Option<String>,
     pub(crate) result: Result<(Vec<serde_json::Value>, String), String>,
 }
 
@@ -385,6 +387,8 @@ mod clipboard_image_event_tests {
             attachment_epoch: 1,
             draft_text: "describe this".into(),
             original_parts: Vec::new(),
+            model_name: None,
+            offering_id: None,
             result: Ok((Vec::new(), "attached".into())),
         }
     }

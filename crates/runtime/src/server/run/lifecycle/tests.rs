@@ -13793,6 +13793,152 @@ fn gated_chat_request(
     request
 }
 
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn retained_context_capacity_failure_replays_the_admitted_stream_terminal() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let user = format!("capacity-owner-{}", Uuid::new_v4());
+    let session = format!("capacity-session-{}", Uuid::new_v4());
+    crate::server::run::insert_active_run_session_fixture(&pool, &user, &session).await;
+    let key = astra_turn_types::SessionKeyV1::owner_session(
+        "server",
+        &user,
+        &session,
+        astra_turn_types::DEFAULT_CONVERSATION_BRANCH_ID,
+    );
+    let actor = astra_turn_types::ActorContextV1::owner_user(
+        &user,
+        "history-fixture",
+        astra_turn_types::ActorKindV1::Server,
+        astra_turn_types::SessionSurfaceV1::Server,
+        None,
+        astra_turn_types::AuthorityEpochsV1::default(),
+    );
+    let history = vec![json!({"role":"user","content":"This prior message consumes context."})];
+    let coordinator = astra_services::DatabaseSessionContextCoordinator::new(pool.clone());
+    let astra_services::AcquireWriterAndReserveTurnOutcome::Ready { reservation, .. } = coordinator
+        .acquire_writer_and_reserve_turn(
+            &key,
+            None,
+            &actor,
+            Duration::from_secs(60),
+            "history-writer",
+            "history-turn",
+            None,
+        )
+        .await
+        .expect("reserve fixture history")
+    else {
+        panic!("must obtain the initial history reservation");
+    };
+    let delta = astra_turn_types::CanonicalTurnDeltaV1 {
+        schema_version: astra_turn_types::CANONICAL_TURN_DELTA_SCHEMA_VERSION,
+        completed_turn: 1,
+        journal_event_seq: 1,
+        conversation_seq: 1,
+        compaction_generation: 0,
+        config_version_id: None,
+        mode: astra_turn_types::CanonicalDeltaModeV1::Append,
+        logical_segments: pack_canonical_turn_segments(history),
+    };
+    assert!(matches!(
+        coordinator
+            .commit_turn_and_release_writer(&reservation, delta, "history-commit")
+            .await
+            .unwrap(),
+        astra_turn_types::CoordinatorMutationV1::Applied { .. }
+    ));
+
+    let mut service = db_backed_test_service(&pool, "capacity-pod");
+    let llm = spawn_gated_terminal_test_llm().await;
+    let first_input = "Recover this accepted input.";
+    let request = gated_chat_request(&llm, first_input, &session);
+    let mut limits = super::canonical_session_admission_limits();
+    let current_bytes = super::fresh_request_admission_bytes(&request).unwrap();
+    limits.per_owner.context_tokens =
+        super::root_admission_work(0, current_bytes, 0).context_tokens;
+    service.weighted_admission = astra_services::WeightedAdmissionController::new(limits).unwrap();
+
+    let attached = ok(service.stream_chat(user.clone(), request).await);
+    assert_eq!(attached.session_id, session);
+    let events = crate::server::run::handlers::transform_stream_run_events_for_client(
+        &attached.run_id,
+        attached.events,
+    );
+    let terminal = events
+        .iter()
+        .find(|event| event["type"] == "run_finished")
+        .expect("the stream must carry the rejected run's durable terminal");
+    assert_eq!(terminal["run_id"], attached.run_id);
+    assert_eq!(terminal["status"], "failed");
+    assert_eq!(
+        terminal["error_code"],
+        "weighted_session_admission_rejected"
+    );
+
+    let stored = service
+        .run_engine
+        .load_run(&user, &attached.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.session_id, session);
+    assert_eq!(stored.status, "failed");
+    assert_eq!(
+        llm.requests.load(Ordering::SeqCst),
+        0,
+        "capacity rejection precedes provider I/O"
+    );
+
+    service.weighted_admission = astra_services::WeightedAdmissionController::new(
+        super::canonical_session_admission_limits(),
+    )
+    .unwrap();
+    let follow_up_text = "Continue with the preserved input.";
+    let follow_up = ok(service
+        .stream_chat(
+            user.clone(),
+            gated_chat_request(&llm, follow_up_text, &session),
+        )
+        .await);
+    llm.release_blocked.notify_one();
+    let follow_up_id = follow_up.run_id.clone();
+    let follow_up_events =
+        tokio::time::timeout(Duration::from_secs(15), collect_chat_stream(follow_up))
+            .await
+            .expect("follow-up must reach its durable terminal");
+    let projected = crate::server::run::handlers::transform_stream_run_events_for_client(
+        &follow_up_id,
+        follow_up_events,
+    );
+    assert!(
+        projected
+            .iter()
+            .any(|event| event["type"] == "run_finished" && event["status"] == "completed"),
+        "{projected:?}"
+    );
+    let head = coordinator.load_head(&key).await.unwrap().unwrap();
+    let materialized = coordinator.materialize(&head).await.unwrap();
+    let recovered: Vec<_> = materialized
+        .messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| message["content"].clone())
+        .collect();
+    let expected = [json!(first_input), json!(follow_up_text)];
+    assert!(
+        recovered
+            .iter()
+            .filter(|content| expected.contains(content))
+            .eq(expected.iter()),
+        "{recovered:?}"
+    );
+    cleanup_lifecycle_run_fixture(&pool, &user, &follow_up_id).await;
+    cleanup_lifecycle_run_fixture(&pool, &user, &attached.run_id).await;
+    cleanup_lifecycle_execution_binding(&pool, &key).await;
+    crate::server::run::cleanup_run_session_fixture(&pool, &user, &session).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
 async fn chat_action_admits_once_and_observes_the_canonical_result_after_disconnect() {
