@@ -335,7 +335,7 @@ impl PipelineStats {
         }
     }
 
-    /// Record a compaction event for cascade detection.
+    /// Record a compaction against the preceding completed feedback snapshot.
     /// Old events beyond `MAX_COMPACT_EVENTS` are evicted (ring semantics).
     pub fn record_compaction(&mut self, tokens_freed: u64) {
         if self.compact_events.len() >= Self::MAX_COMPACT_EVENTS {
@@ -355,7 +355,15 @@ impl PipelineStats {
     /// than optimization can stabilize it.
     #[must_use]
     pub fn has_compaction_cascade(&self) -> bool {
-        self.has_compaction_cascade_at(self.turns_executed, None)
+        // A compaction recorded since the last feedback belongs to the next
+        // turn, including when the optimizer checks before that feedback.
+        let turn = self
+            .compact_events
+            .last()
+            .map_or(self.turns_executed, |last| {
+                self.turns_executed.max(last.turn.saturating_add(1))
+            });
+        self.has_compaction_cascade_at(turn, None)
     }
 
     /// Report the onset once, using existing compaction history rather than a
@@ -377,7 +385,7 @@ impl PipelineStats {
         let tight_recent = self
             .compact_events
             .iter()
-            .filter(|e| e.turn > tight_window_start && before_turn.is_none_or(|end| e.turn < end))
+            .filter(|e| e.turn >= tight_window_start && before_turn.is_none_or(|end| e.turn < end))
             .count();
         if tight_recent >= 2 {
             return true;
@@ -388,7 +396,7 @@ impl PipelineStats {
             .compact_events
             .iter()
             .filter(|e| {
-                e.turn > sustained_window_start && before_turn.is_none_or(|end| e.turn < end)
+                e.turn >= sustained_window_start && before_turn.is_none_or(|end| e.turn < end)
             })
             .count();
         sustained_recent >= 3

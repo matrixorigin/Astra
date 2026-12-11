@@ -163,9 +163,10 @@ older unscoped records remain unattributed.
 
 Long turns retain a bounded window of early and recent diagnostics. Events in
 the middle may be omitted; the first retained event after the gap records the
-number omitted. The latest retained trace also marks `turn_events_omitted` so
-remote observers can report known incomplete coverage without extra trace writes
-or queries. This count includes all turn event types, not just trace spans.
+number omitted. The first and latest retained traces also mark
+`turn_events_omitted` so remote observers can report known incomplete coverage
+without extra trace writes or queries, even if later traces are shed under
+pressure. This count includes all turn event types, not just trace spans.
 The window is flushed at the existing terminal boundary; an unexpected process
 exit can lose diagnostics that have not yet been flushed.
 Compaction-cascade alerts describe the onset of sustained pressure; repeated

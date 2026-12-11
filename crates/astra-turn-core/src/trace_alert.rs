@@ -238,6 +238,58 @@ mod tests {
     }
 
     #[test]
+    fn spaced_feedback_compactions_use_the_same_turn_window_as_the_responder() {
+        use crate::pipeline::{config::PipelineConfig, session::PipelineSession};
+
+        for (compactions, expected_onset) in [
+            (&[2, 4][..], Some(4)),
+            (&[2, 5][..], None),
+            (&[2, 6, 11][..], Some(11)),
+            (&[2, 6, 12][..], None),
+        ] {
+            let mut session = PipelineSession::new(PipelineConfig::default());
+            session.recovery.record_ptl_error();
+            let mut alerts = Vec::new();
+            for turn in 1..=*compactions.last().unwrap() {
+                let cache_creation = if compactions.contains(&turn) { 500 } else { 0 };
+                let mut feedback = ContextFeedback::from_usage(100, 0, cache_creation, 10, true);
+                session.record_feedback("model", "test", &mut feedback, None);
+                if evaluate_alerts(turn, &feedback, &session.stats, &session.recovery)
+                    .iter()
+                    .any(|alert| alert.rule == "compaction_cascade")
+                {
+                    alerts.push(turn);
+                }
+            }
+            assert_eq!(alerts, expected_onset.into_iter().collect::<Vec<_>>());
+            assert_eq!(
+                session
+                    .cascade_aware_limits(200_000)
+                    .allow_tool_result_clearing,
+                expected_onset.is_none(),
+                "compactions at {compactions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compaction_since_last_feedback_is_visible_to_the_next_optimizer() {
+        let mut stats = PipelineStats {
+            turns_executed: 1,
+            ..Default::default()
+        };
+        stats.record_compaction(1000);
+        stats.turns_executed = 3;
+        stats.record_compaction(1000);
+        assert!(stats.has_compaction_cascade());
+        stats.turns_executed = 4;
+        assert!(stats.has_new_compaction_cascade());
+        stats.turns_executed = 5;
+        assert!(!stats.has_compaction_cascade());
+        assert!(!stats.has_new_compaction_cascade());
+    }
+
+    #[test]
     fn recovery_loop_alert_on_ptl_gte_2() {
         let f = make_feedback(1000, 0);
         let stats = PipelineStats::default();
