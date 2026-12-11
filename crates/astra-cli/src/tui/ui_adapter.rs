@@ -77,32 +77,25 @@ impl ReplUiAdapter for TuiUiAdapter {
             session_id: session_id.map(str::to_string),
             submission_id: self.submission_id.clone(),
         };
-        let queued = match self.restore_input_queue.lock() {
-            Ok(mut queue) => {
-                if !queue
-                    .iter()
-                    .any(|pending| pending.submission_id == request.submission_id)
-                {
-                    queue.push_back(request.clone());
-                }
-                true
+        {
+            let mut queue = astra_core::sync_poison::recover_mutex_lock(&self.restore_input_queue);
+            if !queue
+                .iter()
+                .any(|pending| pending.submission_id == request.submission_id)
+            {
+                queue.push_back(request.clone());
             }
-            Err(error) => {
-                tracing::warn!(%error, "TUI restore-input fallback queue unavailable");
-                false
-            }
-        };
+        }
         let submission_id = request.submission_id.clone();
         match self.tx.try_send(TuiAppEvent::RestoreInput(request)) {
             Ok(()) => true,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => queued,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                // The event loop owns both the channel and the fallback drain.
+                // The event loop owns both the channel and the draft queue.
                 // A closed channel means that loop is gone, so a queued restore
                 // would never be applied.
-                if let Ok(mut queue) = self.restore_input_queue.lock() {
-                    queue.retain(|pending| pending.submission_id != submission_id);
-                }
+                astra_core::sync_poison::recover_mutex_lock(&self.restore_input_queue)
+                    .retain(|pending| pending.submission_id != submission_id);
                 tracing::warn!(
                     "TUI application event queue closed before restoring rejected input"
                 );

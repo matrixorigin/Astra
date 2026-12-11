@@ -3394,7 +3394,11 @@ async fn disconnected_session_sends_a_busy_followup_after_the_run_finishes() {
     astra.write(b"\r");
     let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
     while mock.received_requests().len() < 3 {
-        assert!(Instant::now() < deadline, "follow-up was not resent");
+        assert!(
+            Instant::now() < deadline,
+            "follow-up was not resent after the restored draft was submitted\n{}",
+            astra.screen_diagnostic()
+        );
         astra.receive(Duration::from_millis(25));
         tokio::task::yield_now().await;
     }

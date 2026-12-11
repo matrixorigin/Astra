@@ -182,16 +182,22 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
 #[tokio::test]
 #[serial_test::serial]
 async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
-    check_recovered_turn(false).await;
+    check_recovered_turn(false, astra_core::ErrorKind::StreamTransport).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn idle_stream_recovers_same_run_and_commits_the_reply_once() {
+    check_recovered_turn(false, astra_core::ErrorKind::StreamIdle).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn stop_after_server_completion_recovers_the_answer() {
-    check_recovered_turn(true).await;
+    check_recovered_turn(true, astra_core::ErrorKind::StreamTransport).await;
 }
 
-async fn check_recovered_turn(stop_after_completion: bool) {
+async fn check_recovered_turn(stop_after_completion: bool, failure_kind: astra_core::ErrorKind) {
     use astra_turn_core::active_conversation::ActiveConversation;
     use serde_json::json;
     use wiremock::{
@@ -337,8 +343,8 @@ async fn check_recovered_turn(stop_after_completion: bool) {
             session_id: Some(session_id.into()),
             run_id: Some(run_id.into()),
             remote_cancel_required: true,
-            failure_kind: Some(astra_core::ErrorKind::StreamTransport),
-            interruption: Some(json!({"kind":"stream_transport"})),
+            failure_kind: Some(failure_kind),
+            interruption: Some(json!({"kind":failure_kind.as_str()})),
             ..Default::default()
         },
     })));

@@ -9483,7 +9483,7 @@ fn turn_counter_delta(current: u64, baseline: u64) -> u64 {
 }
 
 fn take_restore_input_request(queue: &RestoreInputQueue) -> Option<RestoreInputRequest> {
-    queue.lock().ok()?.pop_front()
+    astra_core::sync_poison::recover_mutex_lock(queue).pop_front()
 }
 
 fn discard_restore_input_request(queue: &RestoreInputQueue, request: &RestoreInputRequest) {
@@ -12090,20 +12090,6 @@ pub(crate) async fn run_tui_session(
                                             crate::cli::turn::turn_entry::InteractiveTurnOutcome,
                                             String,
                                         > = loop {
-                                            if let Some(request) =
-                                                take_restore_input_request(&restore_input_queue)
-                                            {
-                                                if apply_restore_input_request(
-                                                    &request,
-                                                    turn_session_id.as_deref(),
-                                                    Some(&turn_submission_id),
-                                                    &mut bottom_pane,
-                                                    &mut restored_input_submission_ids,
-                                                ) {
-                                                    frame_requester.schedule_frame();
-                                                }
-                                                continue;
-                                            }
                                             if !terminal_mode_closure_started
                                                 && let Err(e) = guard.ensure_tui_modes()
                                             {
@@ -13193,24 +13179,9 @@ pub(crate) async fn run_tui_session(
                                                         }
                                                         continue;
                                                     }
-                                                    if let TuiAppEvent::RestoreInput(request) = &ae {
-                                                        // A queue-full fallback may contain the
-                                                        // same request if a retry raced the normal
-                                                        // lane. Remove it before applying the event
-                                                        // so the draft is restored exactly once.
-                                                        discard_restore_input_request(
-                                                            &restore_input_queue,
-                                                            request,
-                                                        );
-                                                        if apply_restore_input_request(
-                                                            request,
-                                                            turn_session_id.as_deref(),
-                                                            Some(&turn_submission_id),
-                                                            &mut bottom_pane,
-                                                            &mut restored_input_submission_ids,
-                                                        ) {
-                                                            frame_requester.schedule_frame();
-                                                        }
+                                                    if matches!(&ae, TuiAppEvent::RestoreInput(_)) {
+                                                        // The adapter already queued this draft. Restore it
+                                                        // in the outer loop after Enter can submit a new turn.
                                                         continue;
                                                     }
                                                     if let TuiAppEvent::SessionBound(session_id) = &ae {
