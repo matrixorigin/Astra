@@ -752,11 +752,29 @@ fn load_prepared_workspace_restore(
     prepared_workspace_restore_from_workspace(workspace, state)
 }
 
-fn apply_prepared_workspace_restore(state: &mut SessionState, prepared: &PreparedWorkspaceRestore) {
-    state.session_name = prepared
-        .workspace
-        .as_ref()
-        .and_then(|workspace| workspace.session_name.clone());
+fn apply_prepared_workspace_restore(
+    state: &mut SessionState,
+    prepared: &PreparedWorkspaceRestore,
+    session_id: &str,
+    projection_owner: Option<&astra_services::OwnerScope>,
+) {
+    // The prepared workspace can predate a rename in another terminal. Read
+    // the saved label after the restore write and rebind have completed.
+    let saved = match projection_owner {
+        Some(owner) => session_workspace::read_workspace_optional_for_owner(owner, session_id),
+        None => session_workspace::read_workspace_optional(session_id),
+    };
+    state.session_name = match saved {
+        Ok(Some(workspace)) => workspace.session_name,
+        Ok(None) => prepared
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.session_name.clone()),
+        Err(error) => {
+            tracing::warn!(%error, "could not read saved session name after resume");
+            None
+        }
+    };
     state.session_persistence_error = prepared.session_persistence_error.clone();
     session_startup::apply_session_runtime_config(
         state,
@@ -1457,7 +1475,12 @@ async fn apply_restored_session(
                 .map(|model| model.to_string().into());
         }
     }
-    apply_prepared_workspace_restore(state, &prepared_workspace);
+    apply_prepared_workspace_restore(
+        state,
+        &prepared_workspace,
+        &restored.session_id,
+        use_server_canonical.then_some(&restored_owner.owner_scope),
+    );
 
     if let Some(step_restored) = step_restored {
         let summary = astra_pipeline::step_restore::restore_summary(&step_restored);
@@ -3675,6 +3698,26 @@ mod resume_tests {
                 .as_deref(),
             Some("renamed 模型")
         );
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn restore_publishes_name_saved_after_preparation() {
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let sid = "concurrent-resume-rename";
+        let mut state = crate::cli::session::session_state::SessionState::default();
+        let mut workspace = session_workspace::WorkspaceMetadata::new(sid, "default");
+        workspace.session_name = Some("Before rename".into());
+        session_workspace::write_workspace(&workspace).unwrap();
+        let prepared =
+            super::prepared_workspace_restore_from_workspace(Some(workspace), &state).unwrap();
+        session_workspace::update_existing_workspace(sid, |workspace| {
+            workspace.session_name = Some("Current name".into());
+        })
+        .unwrap();
+
+        super::apply_prepared_workspace_restore(&mut state, &prepared, sid, None);
+        assert_eq!(state.session_name.as_deref(), Some("Current name"));
     }
 
     #[serial_test::serial]

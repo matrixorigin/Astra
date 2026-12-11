@@ -23,6 +23,7 @@ pub(crate) struct SessionEntry {
     pub cost_usd: Option<f64>,
     pub name: Option<String>,
     pub summary: Option<String>,
+    pub persistence_warning: Option<String>,
     pub status: String,
     pub model: String,
     pub updated_at: String,
@@ -82,10 +83,13 @@ impl SessionSource for FsSessionSource {
                         tokens_out: ws.total_tokens_out,
                         cost_usd: None,
                         name: ws.session_name,
-                        summary: decorate_picker_summary(
-                            ws.summary,
-                            ws.last_persistence_error.as_deref(),
-                        ),
+                        summary: ws.summary,
+                        persistence_warning: ws
+                            .last_persistence_error
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|error| !error.is_empty())
+                            .map(summarize_picker_error),
                         status: ws.status,
                         model: ws.model.unwrap_or_else(|| "default".to_string()),
                         updated_at: ws.updated_at,
@@ -103,6 +107,7 @@ impl SessionSource for FsSessionSource {
                             cost_usd: None,
                             name: None,
                             summary: peek.first_prompt,
+                            persistence_warning: None,
                             status: "journal_only".to_string(),
                             model: peek.model.unwrap_or_else(|| "default".to_string()),
                             updated_at: peek.created_at.unwrap_or_default(),
@@ -111,27 +116,6 @@ impl SessionSource for FsSessionSource {
                     })
             })
             .collect()
-    }
-}
-
-fn decorate_picker_summary(
-    summary: Option<String>,
-    persistence_error: Option<&str>,
-) -> Option<String> {
-    let persistence_error = persistence_error
-        .map(str::trim)
-        .filter(|error| !error.is_empty());
-    match (summary, persistence_error) {
-        (Some(summary), Some(error)) => Some(format!(
-            "persistence degraded: {} · {}",
-            summarize_picker_error(error),
-            summary
-        )),
-        (None, Some(error)) => Some(format!(
-            "persistence degraded: {}",
-            summarize_picker_error(error)
-        )),
-        (summary, None) => summary,
     }
 }
 
@@ -325,6 +309,10 @@ fn haystack(e: &SessionEntry) -> String {
         s.push(' ');
         s.push_str(sum);
     }
+    if let Some(warning) = e.persistence_warning.as_deref() {
+        s.push_str(" persistence degraded ");
+        s.push_str(warning);
+    }
     s
 }
 
@@ -492,22 +480,28 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn fs_source_surfaces_persistence_degradation_in_summary() {
+    fn fs_source_retains_persistence_warning_alongside_name_and_summary() {
         with_tmp_sessions_dir(|sessions_dir| {
             let _guard = JournalDirGuard::new(sessions_dir);
             let sid = "sessmeta-degraded";
-            let mut ws = write_picker_session(sessions_dir, sid);
-            ws.last_persistence_error = Some("failed to append turn event".into());
-            session_workspace::write_workspace(&ws).expect("rewrite workspace yaml");
+            write_picker_session(sessions_dir, sid);
+            session_workspace::update_existing_workspace(sid, |workspace| {
+                workspace.session_name = Some("Named task".into());
+                workspace.last_persistence_error = Some("failed to append turn event".into());
+            })
+            .expect("update workspace yaml");
 
             let entries = FsSessionSource::new().list(10);
             let entry = entries
                 .iter()
                 .find(|entry| entry.id == sid)
                 .expect("session listed");
-            let summary = entry.summary.as_deref().expect("summary should be present");
-            assert!(summary.contains("persistence degraded"), "{summary}");
-            assert!(summary.contains("rich metadata"), "{summary}");
+            assert_eq!(entry.name.as_deref(), Some("Named task"));
+            assert_eq!(entry.summary.as_deref(), Some("rich metadata"));
+            assert_eq!(
+                entry.persistence_warning.as_deref(),
+                Some("failed to append turn event")
+            );
         });
     }
 }

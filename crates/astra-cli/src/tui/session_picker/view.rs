@@ -139,6 +139,12 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane
             .to_string();
 
         let mut header_spans: Vec<Span<'static>> = vec![gutter];
+        if entry.persistence_warning.is_some() {
+            header_spans.push(Span::styled(
+                "Persistence degraded · ",
+                Style::default().fg(Color::Yellow),
+            ));
+        }
         header_spans.push(Span::styled(summary, summary_style));
         let mut meta_spans: Vec<Span<'static>> = vec![Span::raw("    ")];
         meta_spans.push(Span::styled(
@@ -212,6 +218,12 @@ fn render_detail(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer) {
     }
     lines.push(Line::from(tail));
 
+    if let Some(warning) = entry.persistence_warning.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("Persistence degraded: {warning}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
     if let Some(sum) = entry.summary.as_deref() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(sum.to_string(), dim)));
@@ -329,6 +341,7 @@ mod tests {
             cost_usd: cost,
             name: None,
             summary: Some(sum.into()),
+            persistence_warning: None,
             status: "completed".into(),
             model: "sonnet-4.6".into(),
             updated_at: iso.into(),
@@ -387,6 +400,34 @@ mod tests {
     fn render_picker(d: &SessionDiscovery, w: u16, h: u16) -> String {
         let buf = draw_widget(PickerWidget(d), w, h);
         buffer_to_string(&buf)
+    }
+
+    #[test]
+    fn named_session_shows_persistence_warning_even_without_details_pane() {
+        let mut entry = mk(
+            "s",
+            "~/astra",
+            "main",
+            1,
+            0,
+            0,
+            None,
+            "task summary",
+            "2024-01-15T10:00:00Z",
+        );
+        entry.name = Some("Named task".into());
+        entry.persistence_warning = Some("failed to append turn event".into());
+        let picker = SessionDiscovery::new(StaticSessionSource::new(vec![entry]), 10);
+        let narrow = render_picker(&picker, 60, 10);
+        assert!(
+            narrow.contains("Persistence degraded") && narrow.contains("Named task"),
+            "{narrow}"
+        );
+        let wide = render_picker(&picker, 160, 14);
+        assert!(
+            wide.contains("failed to append turn event") && wide.contains("task summary"),
+            "{wide}"
+        );
     }
 
     #[test]

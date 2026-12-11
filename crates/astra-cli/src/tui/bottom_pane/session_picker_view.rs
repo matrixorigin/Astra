@@ -171,6 +171,7 @@ mod tests {
             cost_usd: None,
             name: None,
             summary: Some(summary.into()),
+            persistence_warning: None,
             status: "completed".into(),
             model: "s".into(),
             updated_at: "2024-01-01T00:00:00Z".into(),
