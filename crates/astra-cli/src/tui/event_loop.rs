@@ -704,6 +704,7 @@ enum SlashBackgroundReadEffect {
     Reflection(Result<crate::cli::slash::slash_state::ReflectSurface, String>),
     Memory(MemoryReadEffect),
     MemoryForget {
+        owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
         memory_id: String,
         result: Result<String, String>,
     },
@@ -1933,6 +1934,7 @@ impl SlashBackgroundReads {
         } else if let slash_dispatch::SlashBackgroundRead::MemoryForget {
             api,
             auth,
+            owner,
             memory_id,
             reason,
         } = action
@@ -1943,7 +1945,11 @@ impl SlashBackgroundReads {
                 let _ = effect_tx
                     .send(SlashBackgroundReadCompletion {
                         generation,
-                        effect: SlashBackgroundReadEffect::MemoryForget { memory_id, result },
+                        effect: SlashBackgroundReadEffect::MemoryForget {
+                            owner,
+                            memory_id,
+                            result,
+                        },
                     })
                     .await;
             });
@@ -2775,11 +2781,21 @@ fn apply_slash_background_read_effect(
         SlashBackgroundReadEffect::Memory(effect) => {
             apply_memory_read_effect(effect, bottom_pane, chat_widget);
         }
-        SlashBackgroundReadEffect::MemoryForget { memory_id, result } => {
-            let cell = match result {
-                Ok(message) => history_cell::system::SystemCell::response(message),
-                Err(error) => {
-                    history_cell::system::SystemCell::error(format!("Memory {memory_id}: {error}"))
+        SlashBackgroundReadEffect::MemoryForget {
+            owner,
+            memory_id,
+            result,
+        } => {
+            let cell = if !owner.can_view_presentation() {
+                history_cell::system::SystemCell::warning(
+                    "A memory deletion requested under another account has settled. Check that account's memory before retrying.",
+                )
+            } else {
+                match result {
+                    Ok(message) => history_cell::system::SystemCell::response(message),
+                    Err(error) => history_cell::system::SystemCell::error(format!(
+                        "Memory {memory_id}: {error}"
+                    )),
                 }
             };
             chat_widget.commit_concurrent_system(cell);
@@ -5881,7 +5897,7 @@ impl AgentGuideTarget {
     pub(crate) fn bind_initial_session(&self, session_id: &str, epoch: u64) {
         if self.0.session_id.is_some()
             || self.0.attachment_epoch.checked_add(1) != Some(epoch)
-            || !self.0.owner.can_view_local_draft()
+            || !self.0.owner.can_view_presentation()
         {
             return;
         }
@@ -5946,11 +5962,11 @@ impl AgentGuideTarget {
     pub(crate) fn can_view_draft(&self, session_id: Option<&str>, attachment_epoch: u64) -> bool {
         self.presentation_session() == session_id
             && (session_id.is_some() || self.0.attachment_epoch == attachment_epoch)
-            && self.0.owner.can_view_local_draft()
+            && self.0.owner.can_view_presentation()
     }
 
     pub(crate) fn owner_can_view_draft(&self) -> bool {
-        self.0.owner.can_view_local_draft()
+        self.0.owner.can_view_presentation()
     }
 
     pub(crate) fn retire_observation(&self) {
@@ -19289,7 +19305,7 @@ mod tests {
             session_b,
         ));
         assert!(!owner_a.is_current());
-        assert!(owner_a.can_view_local_draft());
+        assert!(owner_a.can_view_presentation());
         assert!(scope.recovery_context().is_some());
         for (id, returned) in [("detached-applied", false), ("detached-returned", true)] {
             pane.accept_turn_user_intent("turn", id.into(), "private".into())
@@ -31179,6 +31195,7 @@ mod tests {
         ));
     }
 
+    #[serial_test::serial]
     #[tokio::test]
     async fn memory_forget_survives_session_switch_and_reports_the_receipt() {
         use crate::cli::session::session_runtime::AdmittedAuth;
@@ -31205,6 +31222,7 @@ mod tests {
             slash_dispatch::SlashBackgroundRead::MemoryForget {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth: Box::new(AdmittedAuth::new("selected-owner", None)),
+                owner: Box::new(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()),
                 memory_id: "record-1".into(),
                 reason: Some("outdated".into()),
             },
@@ -31218,11 +31236,98 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let effect = completion.accept(&mut reads, &mut BTreeMap::new(), &mut BTreeSet::new());
-        assert!(
-            matches!(effect, Some(SlashBackgroundReadEffect::MemoryForget { memory_id, result: Ok(message) })
-            if memory_id == "record-1" && message.contains("Forgot memory record-1"))
+        let effect = completion
+            .accept(&mut reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+            .unwrap();
+        let mut next_widget = chat_widget::ChatWidget::new("session-2");
+        apply_slash_background_read_effect(
+            true,
+            0,
+            effect,
+            &mut BottomPane::new(),
+            &mut next_widget,
         );
+        let shown = rendered_transcript_overlay(&next_widget, 100);
+        assert!(shown.contains("Forgot memory record-1"), "{shown}");
+        actions.join_next().await.unwrap().unwrap();
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn memory_forget_receipt_does_not_cross_account_changes() {
+        use crate::cli::session::session_runtime::AdmittedAuth;
+        use wiremock::matchers::header;
+        let _home = crate::test_utils::HomeGuard::temp();
+        let _credentials = crate::tests::isolate_credentials();
+        let _first = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default",
+            Some("account-a"),
+        )
+        .unwrap();
+        let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .and(header("authorization", "Bearer account-a"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(20))
+                .set_body_json(serde_json::json!({"status":"completed", "deleted_count":1, "unresolved_count":0})))
+            .expect(1).mount(&server).await;
+        let (effect_tx, mut effect_rx) = tokio::sync::mpsc::channel(4);
+        let (progress_tx, _progress_rx) = tokio::sync::mpsc::channel(4);
+        let mut actions = tokio::task::JoinSet::new();
+        let mut reads = SlashBackgroundReads::default();
+        let mut widget = chat_widget::ChatWidget::new("account-a-session");
+        reads.dispatch(
+            slash_dispatch::SlashBackgroundRead::MemoryForget {
+                api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
+                auth: Box::new(AdmittedAuth::new("account-a", None)),
+                owner: Box::new(owner.clone()),
+                memory_id: "private-record".into(),
+                reason: Some("outdated".into()),
+            },
+            effect_tx,
+            progress_tx,
+            &mut actions,
+            &mut widget,
+        );
+        reads.invalidate();
+        let _second = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default",
+            Some("account-b"),
+        )
+        .unwrap();
+        let completion = tokio::time::timeout(Duration::from_secs(2), effect_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let effect = completion
+            .accept(&mut reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+            .unwrap();
+        let mut next_widget = chat_widget::ChatWidget::new("account-b-session");
+        apply_slash_background_read_effect(
+            true,
+            0,
+            effect,
+            &mut BottomPane::new(),
+            &mut next_widget,
+        );
+        let shown = rendered_transcript_overlay(&next_widget, 120);
+        assert!(shown.contains("another account"), "{shown}");
+        assert!(!shown.contains("private-record"), "{shown}");
+        assert!(!shown.contains("Forgot memory"), "{shown}");
+        apply_slash_background_read_effect(
+            true,
+            0,
+            SlashBackgroundReadEffect::MemoryForget {
+                owner: Box::new(owner),
+                memory_id: "private-record".into(),
+                result: Err("private failure details".into()),
+            },
+            &mut BottomPane::new(),
+            &mut next_widget,
+        );
+        let shown = rendered_transcript_overlay(&next_widget, 120);
+        assert!(!shown.contains("private failure details"), "{shown}");
         actions.join_next().await.unwrap().unwrap();
     }
 

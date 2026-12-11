@@ -595,12 +595,7 @@ fn parse_strict_retrieved_memories(
     data: &Value,
     scope: &astra_memoria::MemoryScope,
 ) -> Result<Vec<MemoriaMemory>, String> {
-    astra_memoria::validate_strict_recall_payload(data, scope)?;
-    let entries = data
-        .as_array()
-        .or_else(|| data.get("memories").and_then(Value::as_array))
-        .or_else(|| data.get("items").and_then(Value::as_array))
-        .expect("strict payload validation guarantees a supported memory collection");
+    let entries = astra_memoria::validate_strict_recall_payload(data, scope)?;
     let memories = entries
         .iter()
         .enumerate()
@@ -1149,6 +1144,7 @@ mod tests {
                 "user_id": "user-1",
                 "session_id": "session-1"
             }]}),
+            json!({"results": {"invalid": "collection"}}),
         ] {
             let error = parse_strict_retrieved_memories(&data, &scope)
                 .expect_err("strict retrieve must fail as one atomic response");
@@ -2100,55 +2096,59 @@ mod tests {
         let captured = Arc::new(std::sync::Mutex::new(String::new()));
         let captured_cl = captured.clone();
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            loop {
-                let n = sock.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = std::str::from_utf8(&buf[..idx]).unwrap_or("");
-                    let cl: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            l.strip_prefix("content-length: ")
-                                .or_else(|| l.strip_prefix("Content-Length: "))
-                        })
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
-                    let body_so_far = buf.len() - idx - 4;
-                    if body_so_far >= cl {
+            for key in ["items", "results"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
                         break;
                     }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = std::str::from_utf8(&buf[..idx]).unwrap_or("");
+                        let cl: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length: ")
+                                    .or_else(|| l.strip_prefix("Content-Length: "))
+                            })
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        let body_so_far = buf.len() - idx - 4;
+                        if body_so_far >= cl {
+                            break;
+                        }
+                    }
                 }
+                *captured_cl.lock().unwrap() = String::from_utf8(buf).unwrap();
+                let payload = json!({key:[{"memory_id":"working-1","content":"snapshot","memory_type":"working","user_id":"user-7","session_id":"8ae95566-f123-4abc-9def-0123456789ab"}],"next_cursor":null}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.write_all(payload.as_bytes()).await;
+                let _ = sock.shutdown().await;
             }
-            *captured_cl.lock().unwrap() = String::from_utf8(buf).unwrap();
-            let payload = br#"{"items":[{"memory_id":"working-1","content":"snapshot","memory_type":"working","user_id":"user-7","session_id":"8ae95566-f123-4abc-9def-0123456789ab"}],"next_cursor":null}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            );
-            let _ = sock.write_all(response.as_bytes()).await;
-            let _ = sock.write_all(payload).await;
-            let _ = sock.shutdown().await;
         });
 
         let client = HttpMemoriaPort::new(format!("http://{addr}"), "test-key".to_string())
             .with_owner_user_id("user-7");
-        let memories = client
-            .retrieve_scoped_typed(
-                "session memory",
-                "8ae95566-f123-4abc-9def-0123456789ab",
-                7,
-                &["working"],
-            )
-            .await
-            .expect("typed retrieve ok");
-        assert_eq!(memories.len(), 1);
-        assert_eq!(memories[0].memory_id, "working-1");
+        for _ in 0..2 {
+            let memories = client
+                .retrieve_scoped_typed(
+                    "session memory",
+                    "8ae95566-f123-4abc-9def-0123456789ab",
+                    7,
+                    &["working"],
+                )
+                .await
+                .expect("typed retrieve ok");
+            assert_eq!(memories.len(), 1);
+            assert_eq!(memories[0].memory_id, "working-1");
+        }
         server.await.unwrap();
 
         let raw = captured.lock().unwrap().clone();

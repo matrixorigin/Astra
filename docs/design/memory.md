@@ -122,7 +122,10 @@ Responses carry a fresh `memory_scope` attestation identifying the Astra user,
 Memoria owner and Session. The Server checks the owner and Session on every row;
 the CLI additionally checks the Session identity. General recall preserves
 relevance ranking, so a full result need not include a just-written working
-memory. A confirmed write receipt includes its ID, which can be expanded directly.
+memory. The response identifies bounded, unranked working-memory candidates
+that did not fit, and reports when the working-memory check was unavailable;
+neither establishes that a candidate matches the query. A confirmed write
+receipt includes its ID, which can be expanded directly.
 Ordinary recall keeps its query and filters; query text does not select a
 different operation.
 

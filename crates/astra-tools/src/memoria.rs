@@ -446,24 +446,6 @@ fn exact_memory_ids_from_args(args: &Value) -> Vec<String> {
     ids
 }
 
-/// Borrow the collection carried by a successful Memoria recall response.
-/// Memoria v1 has emitted both a bare array and object envelopes over time;
-/// keeping this projection structural lets decoration preserve either wire
-/// shape without interpreting prose or error messages.
-fn recall_entries_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
-    match value {
-        Value::Array(entries) => Some(entries),
-        Value::Object(object) => {
-            if object.contains_key("memories") {
-                object.get_mut("memories").and_then(Value::as_array_mut)
-            } else {
-                object.get_mut("items").and_then(Value::as_array_mut)
-            }
-        }
-        _ => None,
-    }
-}
-
 fn confirmed_purge_count(output: &str) -> Option<u64> {
     let response = serde_json::from_str::<Value>(output).ok()?;
     if response["status"] != "completed" {
@@ -861,9 +843,7 @@ fn format_memory_http_error(
 }
 
 fn validate_strict_recall_response(raw_text: &str, args: &Value) -> Result<(), String> {
-    if args.get("scope").and_then(Value::as_str) != Some("session")
-        || memoria_output_is_error(raw_text)
-    {
+    if args.get("scope").and_then(Value::as_str) != Some("session") {
         return Ok(());
     }
     let session_id = args
@@ -875,7 +855,7 @@ fn validate_strict_recall_response(raw_text: &str, args: &Value) -> Result<(), S
     })?;
     if let Some(user_id) = args.get("user_id").and_then(Value::as_str) {
         let scope = astra_memoria::MemoryScope::new(user_id, session_id)?;
-        astra_memoria::validate_strict_recall_payload(&payload, &scope)
+        astra_memoria::validate_strict_recall_payload(&payload, &scope).map(|_| ())
     } else {
         // Edge callers do not own the bearer identity. The authenticated
         // server validates the full pair; retain a local session assertion.
@@ -894,7 +874,7 @@ fn merge_strict_recall_working_memory(raw_text: &str, working_text: &str, args: 
         .get("top_k")
         .and_then(Value::as_u64)
         .unwrap_or(10)
-        .clamp(1, 50) as usize;
+        .clamp(1, astra_memoria::MAX_STRICT_RECALL_RESULTS as u64) as usize;
     astra_memoria::merge_strict_recall_working_memory(&mut original, &working, limit);
     serde_json::to_string(&original).unwrap_or_else(|_| raw_text.to_string())
 }
@@ -1145,7 +1125,7 @@ impl MemoriaToolGateway {
     ///
     /// Input `raw_text` is the HTTP body from Memoria's retrieve
     /// endpoint — expected to be a top-level array or a `{memories: [...]}` /
-    /// `{items: [...]}` envelope. Unsupported bodies (error envelopes, etc.)
+    /// `{items: [...]}` / `{results: [...]}` envelope. Unsupported bodies (error envelopes, etc.)
     /// pass through unchanged so the LLM still sees the original error.
     ///
     /// Pure so the wiring + the decoration logic stay testable in
@@ -1174,7 +1154,7 @@ impl MemoriaToolGateway {
         let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
             return raw_text.to_string();
         };
-        let Some(arr) = recall_entries_mut(&mut parsed) else {
+        let Some(arr) = astra_memoria::strict_recall_entries_mut(&mut parsed) else {
             return raw_text.to_string();
         };
         // Deduplicate only within this one backend response. Historical
@@ -1551,12 +1531,36 @@ impl MemoriaToolGateway {
             Err(e) => json!({"error": format!("build client: {e}")}).to_string(),
         };
 
+        // Validate the complete response before reconciliation can deduplicate
+        // or bound it. Otherwise an out-of-scope row might be discarded first.
+        let strict_recall =
+            op == "recall" && args.get("scope").and_then(Value::as_str) == Some("session");
+        let recall_failed = strict_recall && memoria_output_is_error(&raw_text);
+        if strict_recall
+            && !recall_failed
+            && let Err(error) = validate_strict_recall_response(&raw_text, args)
+        {
+            tracing::error!(
+                target: "astra::memory::scope",
+                session_id = args.get("session_id").and_then(serde_json::Value::as_str).unwrap_or(""),
+                error = %error,
+                "strict memory recall response failed identity validation"
+            );
+            return json!({
+                "error": {
+                    "code": "memory_scope_violation",
+                    "message": "memory backend violated the requested session scope"
+                }
+            })
+            .to_string();
+        }
+
         // Refresh same-ID results from the owner/session list and include
         // additional working rows when the ranked result has room. The server
         // proxy performs the same reconciliation for edge callers.
-        if op == "recall"
-            && args.get("scope").and_then(Value::as_str) == Some("session")
+        if strict_recall
             && (tool_transport.is_some() || self.cloud_token.is_none())
+            && !recall_failed
         {
             match self
                 .direct_session_working_list(args, timeout, tool_transport.as_ref())
@@ -1582,6 +1586,10 @@ impl MemoriaToolGateway {
                             .unwrap_or(""),
                         "strict session working list unavailable"
                     );
+                    if let Ok(mut response) = serde_json::from_str::<Value>(&raw_text) {
+                        astra_memoria::note_strict_recall_working_unavailable(&mut response);
+                        raw_text = response.to_string();
+                    }
                 }
             }
         }
@@ -1592,21 +1600,6 @@ impl MemoriaToolGateway {
         // later explicit read.
         if op == "recall" {
             let session_id = args.get("session_id").and_then(Value::as_str).unwrap_or("");
-            if let Err(error) = validate_strict_recall_response(&raw_text, args) {
-                tracing::error!(
-                    target: "astra::memory::scope",
-                    session_id,
-                    error = %error,
-                    "strict memory recall response failed identity validation"
-                );
-                return json!({
-                    "error": {
-                        "code": "memory_scope_violation",
-                        "message": "memory backend violated the requested session scope"
-                    }
-                })
-                .to_string();
-            }
             let mut returned_memory_ids = Vec::new();
             let decorated = Self::decorate_recall_response_with_view(
                 &raw_text,
@@ -1670,7 +1663,7 @@ impl MemoriaToolGateway {
             .get("top_k")
             .and_then(Value::as_u64)
             .unwrap_or(10)
-            .clamp(1, 50);
+            .clamp(1, astra_memoria::MAX_STRICT_RECALL_WORKING_ITEMS as u64);
         let limit_text = limit.to_string();
         let url = format!("{}/v1/memories", base_url.trim_end_matches('/'));
         let client = astra_core::net::client_builder_for_target(&url)
@@ -1693,8 +1686,7 @@ impl MemoriaToolGateway {
             return None;
         }
         let text = response.text().await.ok()?;
-        let validation = validate_strict_recall_response(&text, args);
-        if validation.is_err() {
+        if memoria_output_is_error(&text) || validate_strict_recall_response(&text, args).is_err() {
             return None;
         }
         Some(text)
@@ -2988,8 +2980,9 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/v1/memories/retrieve"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
-                {"memory_id":"old", "memory_type":"working", "content":"old", "user_id":"u", "session_id":"s"},
-                {"memory_id":"latest", "memory_type":"working", "content":"stale", "user_id":"u", "session_id":"s"}
+                {"memory_id":"old", "memory_type":"working", "content":"old", "user_id":"u", "session_id":"s", "retrieval_score":0.8},
+                {"memory_id":"latest", "memory_type":"working", "content":"stale", "user_id":"u", "session_id":"s", "retrieval_score":0.9},
+                {"memory_id":"semantic", "memory_type":"episodic", "content":"relevant", "user_id":"u", "session_id":"s"}
             ]})))
             .expect(1)
             .mount(&server)
@@ -2998,7 +2991,8 @@ mod tests {
             .and(path("/v1/memories"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
                 {"memory_id":"other", "memory_type":"working", "content":"other", "user_id":"u", "session_id":"s"},
-                {"memory_id":"latest", "memory_type":"working", "content":"current", "user_id":"u", "session_id":"s"}
+                {"memory_id":"old", "memory_type":"working", "content":"old", "user_id":"u", "session_id":"s", "retrieval_score":null},
+                {"memory_id":"latest", "memory_type":"working", "content":"current", "user_id":"u", "session_id":"s", "retrieval_score":null}
             ]})))
             .expect(1)
             .mount(&server)
@@ -3017,13 +3011,167 @@ mod tests {
         });
         let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
         let output = gateway
-            .call("recall", &json!({"query":"context", "scope":"session", "session_id":"s", "user_id":"u", "top_k":2}))
+            .call("recall", &json!({"query":"context", "scope":"session", "session_id":"s", "user_id":"u", "top_k":3}))
             .await;
         let output: Value = serde_json::from_str(&output).unwrap();
         let items = output["items"].as_array().unwrap();
-        assert_eq!(items.len(), 2);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["retrieval_score"], 0.8);
         assert_eq!(items[1]["memory_id"], "latest");
         assert_eq!(items[1]["content"], "current");
+        assert!(items[1]["retrieval_score"].is_null());
+        assert_eq!(
+            output["astra_memory_reconciliation"]["omitted_ids"],
+            json!(["other"])
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn strict_recall_preserves_scope_and_limit_and_reports_degraded_reads() {
+        use wiremock::matchers::{body_partial_json, query_param};
+        let server = MockServer::start().await;
+        let ranked: Vec<_> = (0..80).map(|n| json!({
+            "memory_id": format!("m{n}"), "memory_type": "working", "content": format!("item {n}"),
+            "user_id": "u", "session_id": "large", "retrieval_score": 0.9
+        })).collect();
+        Mock::given(method("POST"))
+            .and(path("/v1/memories/retrieve"))
+            .and(body_partial_json(json!({"query":"large", "top_k":100})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":ranked})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/memories"))
+            .and(query_param("session_id", "large"))
+            .and(query_param("limit", "50"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[{
+                "memory_id":"m0", "memory_type":"working", "content":"item 0",
+                "user_id":"u", "session_id":"large", "retrieval_score":null
+            }]})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/memories/retrieve"))
+            .and(body_partial_json(json!({"query":"degraded"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/memories"))
+            .and(query_param("session_id", "degraded"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/memories/retrieve"))
+            .and(body_partial_json(json!({"query":"degraded-body"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/memories"))
+            .and(query_param("session_id", "degraded-body"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"error":"backend failure", "items":[]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/memories/retrieve"))
+            .and(body_partial_json(json!({"query":"foreign"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+                {"memory_id":"own", "memory_type":"working", "user_id":"u", "session_id":"foreign"},
+                {"memory_id":"foreign", "memory_type":"working", "user_id":"other", "session_id":"foreign", "content":"private-content"}
+            ]})))
+            .expect(1).mount(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/memories"))
+            .and(query_param("session_id", "foreign"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+                {"memory_id":"own", "memory_type":"working", "user_id":"u", "session_id":"foreign"}
+            ]})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/memories/retrieve"))
+            .and(body_partial_json(json!({"query":"backend-error"})))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/memories"))
+            .and(query_param("session_id", "backend-error"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let port = Arc::new(ToolTransportPort {
+            transport: astra_memoria::MemoriaToolTransport {
+                base_url: server.uri(),
+                credential: "scoped-key".into(),
+                owner_user_id: "u".into(),
+                owner_scoped_master: false,
+            },
+            admission: Arc::new(std::sync::Mutex::new(Vec::new())),
+            denied: None,
+            write_owner: None,
+            after_snapshot: None,
+        });
+        let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
+        let large = gateway.call("recall", &json!({
+            "query":"large", "scope":"session", "session_id":"large", "user_id":"u", "top_k":100
+        })).await;
+        let large: Value = serde_json::from_str(&large).unwrap();
+        assert_eq!(large["items"].as_array().unwrap().len(), 80);
+        assert_eq!(large["items"][0]["retrieval_score"], 0.9);
+        let degraded = gateway
+            .call(
+                "recall",
+                &json!({
+                    "query":"degraded", "scope":"session", "session_id":"degraded", "user_id":"u"
+                }),
+            )
+            .await;
+        let degraded: Value = serde_json::from_str(&degraded).unwrap();
+        assert_eq!(degraded["memories"], json!([]));
+        assert!(
+            degraded["astra_memory_reconciliation"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be checked")
+        );
+        let degraded_body = gateway.call("recall", &json!({
+            "query":"degraded-body", "scope":"session", "session_id":"degraded-body", "user_id":"u"
+        })).await;
+        let degraded_body: Value = serde_json::from_str(&degraded_body).unwrap();
+        assert!(
+            degraded_body["astra_memory_reconciliation"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be checked")
+        );
+        let foreign = gateway.call("recall", &json!({
+            "query":"foreign", "scope":"session", "session_id":"foreign", "user_id":"u", "top_k":1
+        })).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&foreign).unwrap()["error"]["code"],
+            "memory_scope_violation"
+        );
+        assert!(!foreign.contains("private-content"));
+        let error = gateway.call("recall", &json!({
+            "query":"backend-error", "scope":"session", "session_id":"backend-error", "user_id":"u"
+        })).await;
+        assert!(memoria_output_is_error(&error), "{error}");
         server.verify().await;
     }
 
@@ -4611,7 +4759,7 @@ mod memoria_http_client_tests {
     #[test]
     fn decorate_recall_preserves_supported_object_envelopes() {
         use super::*;
-        for key in ["memories", "items"] {
+        for key in ["memories", "items", "results"] {
             let raw = serde_json::json!({
                 key: [{"memory_id": "m-envelope", "content": "same fact"}],
                 "total": 1,
@@ -4623,6 +4771,13 @@ mod memoria_http_client_tests {
             assert_eq!(parsed[key].as_array().map(Vec::len), Some(1));
             assert_eq!(returned, vec!["m-envelope"]);
         }
+        let ambiguous = r#"{"items":[],"results":[{"memory_id":"m"}]}"#;
+        let mut returned = Vec::new();
+        assert_eq!(
+            MemoriaToolGateway::decorate_recall_response(ambiguous, &mut returned),
+            ambiguous
+        );
+        assert!(returned.is_empty());
     }
 
     #[test]

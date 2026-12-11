@@ -317,6 +317,12 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
     .await;
     assert_eq!(status, StatusCode::OK, "{result}");
     assert!(!result.to_string().contains("foreign-"));
+    assert!(
+        result["astra_memory_reconciliation"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not be checked")
+    );
     let before = list_calls.load(Ordering::SeqCst);
     let (status, _) = request(
         app.clone(),

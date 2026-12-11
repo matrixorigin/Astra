@@ -14,6 +14,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Maximum semantic results exposed by a strict recall.
+pub const MAX_STRICT_RECALL_RESULTS: usize = 100;
+/// Maximum working-memory rows read for strict recall reconciliation.
+pub const MAX_STRICT_RECALL_WORKING_ITEMS: usize = 50;
+const MAX_RECALL_NOTICE_ID_BYTES: usize = 256;
+
 /// Per-operation HTTP authority resolved by the composition-owned memory port.
 ///
 /// The credential is intentionally short-lived at the call site: user-scoped
@@ -117,7 +123,7 @@ pub fn validate_attested_strict_recall_payload(
     }
     let scope = MemoryScope::new(authority.memoria_owner_id, authority.session_id)
         .map_err(|error| format!("memory_scope_violation: {error}"))?;
-    validate_strict_recall_payload(payload, &scope)
+    validate_strict_recall_payload(payload, &scope).map(|_| ())
 }
 
 fn exact_scope_component(field: &str, value: String) -> Result<String, String> {
@@ -135,16 +141,16 @@ fn exact_scope_component(field: &str, value: String) -> Result<String, String> {
 /// Every item must echo both owner and session identity. A missing identity is
 /// treated as a boundary violation rather than as a legacy response: callers
 /// cannot safely surface content whose ownership was not proven.
-pub fn validate_strict_recall_payload(
-    payload: &Value,
+pub fn validate_strict_recall_payload<'a>(
+    payload: &'a Value,
     expected: &MemoryScope,
-) -> Result<(), String> {
+) -> Result<&'a [Value], String> {
     let entries = strict_recall_entries(payload)?;
 
     for (index, entry) in entries.iter().enumerate() {
         validate_recall_entry_identity(entry, expected, index)?;
     }
-    Ok(())
+    Ok(entries)
 }
 
 /// Validate the session half of a strict recall at an edge that does not own
@@ -175,8 +181,9 @@ pub fn validate_strict_recall_session_payload(
 /// Merge owner/session-validated `working` memories into a strict recall
 /// response without introducing a second memory store. Listed working entries
 /// replace semantic results with the same `memory_id` without changing their
-/// relevance order. Other working entries fill remaining slots. Non-working
-/// list entries are ignored.
+/// relevance order. Other working entries fill remaining slots without a
+/// relevance score. A bounded notice identifies listed entries which did not
+/// fit; they are not claimed to match the query. Non-working entries are ignored.
 ///
 /// Identity validation intentionally remains outside this projection helper:
 /// transports must validate the fallback payload against the authenticated
@@ -192,6 +199,14 @@ pub fn merge_strict_recall_working_memory(
     let Some(candidates) = strict_recall_entries(working_payload).ok() else {
         return false;
     };
+    let list_limit = limit.min(MAX_STRICT_RECALL_WORKING_ITEMS);
+    let mut more_may_exist = candidates.len() > list_limit
+        || match working_payload.get("next_cursor") {
+            Some(Value::Null) => false,
+            Some(_) => true,
+            None => list_limit > 0 && candidates.len() >= list_limit,
+        };
+    let candidates = &candidates[..candidates.len().min(list_limit)];
 
     let mut listed = HashMap::new();
     for entry in candidates {
@@ -199,45 +214,149 @@ pub fn merge_strict_recall_working_memory(
             continue;
         }
         let Some(id) = entry.get("memory_id").and_then(Value::as_str) else {
+            more_may_exist = true;
             continue;
         };
+        if validate_memory_id(id).is_err() {
+            more_may_exist = true;
+            continue;
+        }
         listed.entry(id).or_insert(entry);
     }
     if listed.is_empty() {
-        return false;
+        return more_may_exist
+            && set_strict_recall_notice(
+                payload,
+                serde_json::json!({
+                    "message": "Current session working-memory results may be incomplete.",
+                    "more_working_memories_may_exist": true,
+                }),
+            );
     }
 
     let mut ids = HashSet::new();
     let mut merged = Vec::new();
+    let mut added = false;
+    let mut omitted = Vec::new();
+    let mut updated_ranked = false;
     for entry in destination.iter() {
         if merged.len() >= limit {
             break;
         }
         match entry.get("memory_id").and_then(Value::as_str) {
             Some(id) if ids.insert(id) => {
-                merged.push(listed.get(id).copied().unwrap_or(entry).clone());
+                merged.push(match listed.get(id) {
+                    Some(current) => {
+                        let (fresh, same) = refreshed_working_memory(entry, current);
+                        updated_ranked |= !same;
+                        fresh
+                    }
+                    None => entry.clone(),
+                });
             }
             None => merged.push(entry.clone()),
             _ => {}
         }
     }
     for entry in candidates {
-        if merged.len() >= limit {
-            break;
-        }
         if entry.get("memory_type").and_then(Value::as_str) != Some("working") {
             continue;
         }
         if let Some(id) = entry.get("memory_id").and_then(Value::as_str)
+            && listed.contains_key(id)
             && ids.insert(id)
         {
-            merged.push(entry.clone());
+            if merged.len() < limit {
+                added = true;
+                let mut unranked = entry.clone();
+                if let Some(row) = unranked.as_object_mut() {
+                    row.insert("retrieval_score".into(), Value::Null);
+                }
+                merged.push(unranked);
+            } else if id.len() <= MAX_RECALL_NOTICE_ID_BYTES {
+                omitted.push(id.to_owned());
+            } else {
+                more_may_exist = true;
+            }
         }
     }
-    if *destination == merged {
+    let changed = *destination != merged;
+    if changed {
+        *destination = merged;
+    }
+    if !added && omitted.is_empty() && !more_may_exist && !updated_ranked {
+        return changed;
+    }
+    let message = if omitted.is_empty() {
+        "Session working memories may be unranked or differ from their ranked versions, and may not match the query."
+    } else {
+        "Session working memories may be unranked or differ from their ranked versions, and may not match the query. Expand an omitted ID if needed."
+    };
+    let notice = serde_json::json!({
+        "message": message,
+        "omitted_ids": omitted,
+        "more_working_memories_may_exist": more_may_exist,
+    });
+    set_strict_recall_notice(payload, notice) || changed
+}
+
+fn refreshed_working_memory(ranked: &Value, listed: &Value) -> (Value, bool) {
+    let mut current = listed.clone();
+    let (Some(old), Some(new)) = (ranked.as_object(), current.as_object_mut()) else {
+        return (current, false);
+    };
+    // A relevance score describes the retrieved version, not a later edit.
+    // Preserve it only when the complete stored row is otherwise identical.
+    let same = old.get("content").and_then(Value::as_str).is_some()
+        && old
+            .iter()
+            .filter(|(key, _)| *key != "retrieval_score")
+            .count()
+            == new
+                .iter()
+                .filter(|(key, _)| *key != "retrieval_score")
+                .count()
+        && old
+            .iter()
+            .filter(|(key, _)| *key != "retrieval_score")
+            .all(|(key, value)| new.get(key) == Some(value));
+    if old.contains_key("retrieval_score") || new.contains_key("retrieval_score") {
+        new.insert(
+            "retrieval_score".to_string(),
+            if same {
+                old.get("retrieval_score").cloned().unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
+        );
+    }
+    (current, same)
+}
+
+/// Report that the optional current-working-memory read did not complete.
+/// The ranked response remains usable, but may be stale or incomplete.
+pub fn note_strict_recall_working_unavailable(payload: &mut Value) {
+    if strict_recall_entries(payload).is_ok() {
+        set_strict_recall_notice(
+            payload,
+            serde_json::json!({
+                "message": "Current session working memories could not be checked; ranked results may be stale or incomplete."
+            }),
+        );
+    }
+}
+
+fn set_strict_recall_notice(payload: &mut Value, notice: Value) -> bool {
+    if payload.is_array() {
+        *payload = serde_json::json!({"memories": payload.take()});
+    }
+    let Some(object) = payload.as_object_mut() else {
+        return false;
+    };
+    if object.get("astra_memory_reconciliation") == Some(&notice) {
         return false;
     }
-    *destination = merged;
+    object.insert("astra_memory_reconciliation".into(), notice);
     true
 }
 
@@ -260,7 +379,8 @@ fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
     })
 }
 
-fn strict_recall_entries_mut(payload: &mut Value) -> Option<&mut Vec<Value>> {
+/// Select the single supported collection without validating its contents.
+pub fn strict_recall_entries_mut(payload: &mut Value) -> Option<&mut Vec<Value>> {
     match payload {
         Value::Array(entries) => Some(entries),
         Value::Object(object) => {
@@ -1118,7 +1238,7 @@ mod tests {
         assert!(merge_strict_recall_working_memory(
             &mut response,
             &working,
-            3
+            4
         ));
         let items = response["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
@@ -1151,6 +1271,62 @@ mod tests {
             &working,
             2
         ));
+    }
+
+    #[test]
+    fn strict_recall_reports_unranked_and_incomplete_working_results() {
+        let mut response = json!([{"memory_id":"ranked", "memory_type":"episodic"}]);
+        let working = json!({"items":[
+            {"memory_id":"recent", "memory_type":"working"},
+            {"memory_id":"out-of-bound", "memory_type":"working"}
+        ], "next_cursor":null});
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            1
+        ));
+        assert_eq!(response["memories"][0]["memory_id"], "ranked");
+        assert_eq!(
+            response["astra_memory_reconciliation"]["omitted_ids"],
+            json!(["recent"])
+        );
+        assert_eq!(
+            response["astra_memory_reconciliation"]["more_working_memories_may_exist"].as_bool(),
+            Some(true)
+        );
+        assert!(!response.to_string().contains("out-of-bound"));
+
+        let mut response =
+            json!({"items":[{"memory_id":"ranked", "memory_type":"working", "content":"same"}]});
+        let working = json!({"items":[{"memory_id":"ranked", "memory_type":"working", "content":"same"}], "next_cursor":"a".repeat(32)});
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            1
+        ));
+        assert_eq!(
+            response["astra_memory_reconciliation"]["more_working_memories_may_exist"].as_bool(),
+            Some(true)
+        );
+
+        let mut response = json!({"items":[{"memory_id":"ranked"}]});
+        let working = json!({"items":[{
+            "memory_id":"x".repeat(MAX_RECALL_NOTICE_ID_BYTES + 1), "memory_type":"working"
+        }], "next_cursor":null});
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            1
+        ));
+        assert_eq!(
+            response["astra_memory_reconciliation"]["omitted_ids"],
+            json!([])
+        );
+        assert_eq!(
+            response["astra_memory_reconciliation"]["more_working_memories_may_exist"].as_bool(),
+            Some(true)
+        );
+        assert!(response.to_string().len() < 1024);
     }
 
     #[test]

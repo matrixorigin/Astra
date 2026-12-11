@@ -196,6 +196,7 @@ pub(crate) enum SlashBackgroundRead {
     MemoryForget {
         api: astra_thin_client::ThinClient,
         auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
+        owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
         memory_id: String,
         reason: Option<String>,
     },
@@ -1458,6 +1459,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                     SlashResult::background_read(SlashBackgroundRead::MemoryForget {
                         api: ctx.api.clone().without_bearer_provider(),
                         auth: Box::new(auth),
+                        owner: Box::new(owner),
                         memory_id,
                         reason,
                     })

@@ -1134,7 +1134,7 @@ mod tests {
             .collect();
         assert_eq!(
             memory_subcommands,
-            vec!["search", "show", "forget", "health", "session"]
+            vec!["search", "show", "forget", "health"]
         );
 
         let skill = resolve_command_meta("/skill").expect("skill command");

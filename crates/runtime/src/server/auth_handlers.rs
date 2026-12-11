@@ -432,7 +432,9 @@ async fn memory_proxy_call_for_user(
             .await
             {
                 Ok((_, working)) => {
-                    if let Err(error) =
+                    if working.get("error").is_some_and(|error| !error.is_null()) {
+                        astra_memoria::note_strict_recall_working_unavailable(&mut response);
+                    } else if let Err(error) =
                         astra_memoria::validate_strict_recall_payload(&working, scope)
                     {
                         tracing::error!(
@@ -442,6 +444,7 @@ async fn memory_proxy_call_for_user(
                             error = %error,
                             "Memoria working-memory reconciliation violated session scope"
                         );
+                        astra_memoria::note_strict_recall_working_unavailable(&mut response);
                     } else {
                         astra_memoria::merge_strict_recall_working_memory(
                             &mut response,
@@ -461,26 +464,27 @@ async fn memory_proxy_call_for_user(
                         error = %error,
                         "Memoria working-memory reconciliation unavailable"
                     );
+                    astra_memoria::note_strict_recall_working_unavailable(&mut response);
                 }
             }
         }
 
-        if let Err(error) = astra_memoria::validate_strict_recall_payload(&response, scope) {
-            tracing::error!(
-                target: "astra_runtime::auth",
-                user_id = %scope.user_id,
-                session_id = %scope.session_id,
-                endpoint,
-                error = %error,
-                "Memoria returned content outside the authenticated session scope"
-            );
-            return Err(error_response(
-                StatusCode::BAD_GATEWAY,
-                "memory backend violated the requested session scope",
-            ));
-        }
-        astra_memoria::attest_strict_recall_payload(&mut response, user_id, scope)
-            .map_err(|error| error_response(StatusCode::BAD_GATEWAY, error))?;
+        astra_memoria::attest_strict_recall_payload(&mut response, user_id, scope).map_err(
+            |error| {
+                tracing::error!(
+                    target: "astra_runtime::auth",
+                    user_id = %scope.user_id,
+                    session_id = %scope.session_id,
+                    endpoint,
+                    error = %error,
+                    "Memoria returned content outside the authenticated session scope"
+                );
+                error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "memory backend violated the requested session scope",
+                )
+            },
+        )?;
     }
 
     Ok(Json(response))
@@ -760,13 +764,11 @@ fn map_memoria_forward_error(error: MemoriaForwardError) -> (StatusCode, Json<Er
     }
 }
 
-const MAX_RECALL_WORKING_LIST_ITEMS: usize = 50;
-
 fn strict_session_recall_limit(body: &serde_json::Value) -> usize {
     body.get("top_k")
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(5)
-        .clamp(1, 100) as usize
+        .clamp(1, astra_memoria::MAX_STRICT_RECALL_RESULTS as i64) as usize
 }
 
 fn is_strict_session_recall(endpoint: &str, body: &serde_json::Value) -> bool {
@@ -807,7 +809,7 @@ fn strict_working_list_request(
         "user_id": user_id,
         "session_id": session_id,
         "memory_type": "working",
-        "limit": limit.min(MAX_RECALL_WORKING_LIST_ITEMS),
+        "limit": limit.min(astra_memoria::MAX_STRICT_RECALL_WORKING_ITEMS),
     });
     for key in ["subject_id", "branch"] {
         if let Some(value) = body.get(key).filter(|value| !value.is_null()) {
