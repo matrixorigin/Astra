@@ -398,6 +398,8 @@ impl Client {
 
     /// Final local publication is serialized with platform logout. A browser
     /// completing after logout cannot recreate this user's device connection.
+    /// The caller keeps the registration's provider guard through publication
+    /// and cleanup for reauthorizations.
     pub async fn publish_native(
         &self,
         grant: AuthorizedGrant,
@@ -427,8 +429,8 @@ impl Client {
             // I/O error can be an already-committed rename; never revoke a
             // possibly committed connection based on ambiguous persistence.
             match result {
-                // Another reauthorization won. Its provider registration may
-                // share the token family; do not revoke the winner as cleanup.
+                // An authorization can still own this registration and share
+                // its token family. Keep generic revision conflicts conservative.
                 Err(chatgpt::Error::Changed) if revision.is_some() => (
                     Err(Error::GrantRejected {
                         revocation_confirmed: false,
@@ -437,6 +439,7 @@ impl Client {
                 ),
                 Err(
                     chatgpt::Error::Changed
+                    | chatgpt::Error::AuthorizationRetired
                     | chatgpt::Error::Capacity
                     | chatgpt::Error::InvalidCredentials,
                 ) => (
@@ -1015,6 +1018,129 @@ mod tests {
         assert_eq!(form["refresh_token"], "synthetic-old-refresh");
         assert_eq!(form["resource"], chatgpt::API_BASE);
         assert!(!form.contains_key("scope"));
+    }
+
+    #[tokio::test]
+    async fn disconnect_between_exchange_and_publication_revokes_the_abandoned_grant() {
+        use astra_credentials::native::{Environment, NativeSession, NativeStore};
+        use astra_credentials::native_device::NativeDeviceAttachment;
+
+        let directory = tempfile::tempdir().unwrap();
+        let _guard =
+            astra_credentials::set_test_credentials_dir(directory.path().join("credentials"));
+        let server = MockServer::start().await;
+        let client = client(&server, Duration::from_secs(2)).await;
+        let native = NativeStore::with_directory(directory.path().join("native"));
+        let origin = server.uri();
+        let session = native
+            .publish(NativeSession {
+                environment: Environment {
+                    issuer: origin.clone(),
+                    astra_url: origin.clone(),
+                    moi_url: format!("{origin}/newmoi"),
+                    authorization_endpoint: format!("{origin}/protocol/openid-connect/auth"),
+                    token_endpoint: format!("{origin}/protocol/openid-connect/token"),
+                    revocation_endpoint: format!("{origin}/protocol/openid-connect/revoke"),
+                    jwks_uri: format!("{origin}/protocol/openid-connect/certs"),
+                },
+                generation: String::new(),
+                subject: "fixture-principal".into(),
+                session_id: "fixture-uc-session".into(),
+                astra_user_id: "fixture-user".into(),
+                moi_principal_id: "fixture-moi-user".into(),
+                catalog_user_id: "fixture-catalog-user".into(),
+                access_token: "synthetic-platform-access".into(),
+                refresh_token: "synthetic-platform-refresh".into(),
+                expires_at: astra_credentials::native::unix_now().unwrap() + 3600,
+                workspace_id: Some("fixture-workspace".into()),
+                role_id: None,
+                refresh_pending: false,
+            })
+            .unwrap()
+            .0;
+        native
+            .select_workspace(&session, Some("fixture-workspace"))
+            .unwrap();
+        let session = native.current().unwrap();
+        let scope = astra_credentials::LocalModelScope::for_native_session(&session).unwrap();
+        let store = Store::new(&scope);
+        let id = Uuid::new_v4();
+        let previous = store
+            .authorize(
+                id,
+                None,
+                "Synthetic".into(),
+                Registration {
+                    client_id: "issued-client".into(),
+                    subject: "synthetic-provider-user".into(),
+                    host_id: store.host_id().unwrap(),
+                },
+                Tokens::new(
+                    "old-access".into(),
+                    "old-refresh".into(),
+                    now().unwrap() + 3600,
+                )
+                .unwrap(),
+                true,
+            )
+            .unwrap();
+        let revision = previous.authorization_revision;
+        let _provider_guard = store.reauthorization_guard(id, revision).unwrap();
+        let request = client
+            .begin(
+                store.host_id().unwrap(),
+                Some(&previous.registration),
+                "http://127.0.0.1:41001/auth/callback".into(),
+            )
+            .unwrap();
+        let mut response = rotated();
+        response["id_token"] = json!(id_token(&server.uri(), "issued-client", &request.nonce));
+        response["scope"] = json!(chatgpt::PLAN_SCOPE);
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/revoke"))
+            .and(wiremock::matchers::body_string_contains(
+                "token=synthetic-new-refresh&",
+            ))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let callback = format!(
+            "state={}&code=synthetic-code&client_id=issued-client",
+            request.state
+        );
+        let grant = client
+            .exchange(&request, &callback, Some(&previous.registration))
+            .await
+            .unwrap();
+        // Local disconnect clears the existing credential before waiting for
+        // the provider guard. Finish the exchange with that guard still held.
+        let (disconnected, old, _) = store.disconnect(id).unwrap();
+        assert_eq!(old.unwrap().refresh_token(), "old-refresh");
+        let reference = NativeDeviceAttachment::new(&native, &session).unwrap();
+        assert!(matches!(
+            client
+                .publish_native(grant, reference, scope, id, Some(revision), previous.label)
+                .await,
+            Err(Error::GrantRejected {
+                revocation_confirmed: true
+            }),
+        ));
+        let current = store.list().unwrap().pop().unwrap();
+        assert_eq!(current.connection_ref, disconnected.connection_ref);
+        assert_eq!(
+            current.authorization_revision,
+            disconnected.authorization_revision
+        );
+        assert_eq!(current.credential_state, CredentialState::Disconnected);
+        assert!(!current.enabled);
+        assert!(store.token_snapshot(id).is_err());
     }
 
     #[tokio::test]

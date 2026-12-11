@@ -5412,23 +5412,27 @@ impl ToolExecutor {
             );
         }
         let mut facts = ToolExecutionFacts::default();
-        let mut output = self
-            .execute_raw(
-                name,
-                args,
-                invocation,
-                cancel_token,
-                &mut facts,
-                mcp_prepared,
-                &execution_root,
-                native_gate,
-                execution_ceiling,
-                native_protocol,
-                native_read_only,
-                runtime_approval,
-                input_rx,
-            )
-            .await;
+        // Keep the large dispatch future out of the caller's async state.
+        // Redact after its poll returns so first-use regex setup does not run
+        // inside the dispatch stack frame.
+        let raw_output = Box::pin(self.execute_raw(
+            name,
+            args,
+            invocation,
+            cancel_token,
+            &mut facts,
+            mcp_prepared,
+            &execution_root,
+            native_gate,
+            execution_ceiling,
+            native_protocol,
+            native_read_only,
+            runtime_approval,
+            input_rx,
+        ))
+        .await;
+        let mut output = self.finalize_tool_output(raw_output, name);
+
         let ToolExecutionFacts {
             fields: mut tool_result_fields,
             is_error: source_is_error,
@@ -5651,7 +5655,7 @@ impl ToolExecutor {
             is_error: source_is_error,
             sandbox_approval_scope,
         } = facts;
-        let output = if let Some(protocol) = native_protocol {
+        if let Some(protocol) = native_protocol {
             let result = match protocol {
                 astra_turn_core::provider_resolution::NativeCollaboratorProtocol::CodexAppServer => {
                     self.execute_native_codex(
@@ -6244,9 +6248,7 @@ impl ToolExecutor {
                 }
                 _ => format!("Error: Tool '{name}' is not implemented by the CLI executor"),
             }
-        };
-        // Normalize empty output, then apply global safety net
-        self.finalize_tool_output(output, name)
+        }
     }
 
     #[cfg(test)]

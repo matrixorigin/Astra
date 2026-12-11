@@ -36,6 +36,8 @@ pub enum Error {
     NotFound,
     #[error("Device ChatGPT connection changed; repeat the requested operation")]
     Changed,
+    #[error("The ChatGPT connection was disconnected during authorization")]
+    AuthorizationRetired,
     #[error("Device ChatGPT credentials or registration are invalid")]
     InvalidCredentials,
     #[error("Device ChatGPT refresh is already running")]
@@ -358,6 +360,15 @@ impl Store {
                 {
                     expected.checked_add(1).ok_or(Error::Changed)?
                 }
+                // A disconnected record, or one reclaimed after disconnect,
+                // has no winning authorization whose token family needs protection.
+                (Some(record), Some(expected))
+                    if record.connection.authorization_revision != expected
+                        && record.connection.credential_state == CredentialState::Disconnected =>
+                {
+                    return Err(Error::AuthorizationRetired);
+                }
+                (None, Some(_)) => return Err(Error::AuthorizationRetired),
                 _ => return Err(Error::Changed),
             };
             let connection = Connection {
