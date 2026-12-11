@@ -76,7 +76,9 @@ fn sse_error_kind(status: StatusCode, _domain_code: Option<&str>) -> astra_core:
     // codes are descriptive and may contain words such as "authority" or
     // "token" that do not mean authentication or rate limiting.
     match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => astra_core::ErrorKind::Auth,
+        StatusCode::UNAUTHORIZED => astra_core::ErrorKind::Auth,
+        // A denial does not establish that the caller's credentials are invalid.
+        StatusCode::FORBIDDEN => astra_core::ErrorKind::Unknown,
         StatusCode::TOO_MANY_REQUESTS => astra_core::ErrorKind::RateLimit,
         status if status.is_client_error() => astra_core::ErrorKind::InvalidRequest,
         status if status.is_server_error() => astra_core::ErrorKind::ServerError,
@@ -532,7 +534,8 @@ fn sse_stream_event_bool_field(event: &serde_json::Value, field: &str) -> Option
 
 pub(super) fn status_to_sse_error_code(status: StatusCode) -> &'static str {
     match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "AUTH_ERROR",
+        StatusCode::UNAUTHORIZED => "AUTH_ERROR",
+        StatusCode::FORBIDDEN => "FORBIDDEN",
         StatusCode::NOT_FOUND => "NOT_FOUND",
         StatusCode::CONFLICT => "CONFLICT",
         StatusCode::UNPROCESSABLE_ENTITY => "VALIDATION_ERROR",
@@ -545,7 +548,8 @@ pub(super) fn status_to_sse_error_code(status: StatusCode) -> &'static str {
 /// cannot silently change the established WebSocket protocol.
 fn status_to_chat_sse_error_code(status: StatusCode) -> &'static str {
     match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => "AUTH_ERROR",
+        StatusCode::UNAUTHORIZED => "AUTH_ERROR",
+        StatusCode::FORBIDDEN => "FORBIDDEN",
         StatusCode::NOT_FOUND => "NOT_FOUND",
         StatusCode::CONFLICT => "CONFLICT",
         StatusCode::TOO_MANY_REQUESTS => "RATE_LIMITED",
@@ -620,9 +624,10 @@ mod tests {
 
     #[test]
     fn sse_code_forbidden() {
+        assert_eq!(status_to_sse_error_code(StatusCode::FORBIDDEN), "FORBIDDEN");
         assert_eq!(
-            status_to_sse_error_code(StatusCode::FORBIDDEN),
-            "AUTH_ERROR"
+            status_to_chat_sse_error_code(StatusCode::FORBIDDEN),
+            "FORBIDDEN"
         );
     }
 
@@ -737,7 +742,7 @@ mod tests {
         );
         assert_eq!(
             sse_error_kind(StatusCode::FORBIDDEN, Some("token_budget_exceeded")),
-            astra_core::ErrorKind::Auth
+            astra_core::ErrorKind::Unknown
         );
         assert_eq!(
             sse_error_kind(
@@ -758,6 +763,24 @@ mod tests {
                 "domain code {code} must not be mistaken for authentication"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn forbidden_response_preserves_the_denial_without_guessing_credentials() {
+        let status = StatusCode::FORBIDDEN;
+        let error =
+            ErrorResponse::new("Session access denied").with_error_code("permission_denied");
+        let response =
+            sse_error_response_from_error_with_context(status, error, SseErrorContext::default());
+        let body = body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let event = first_sse_json(std::str::from_utf8(&body).unwrap());
+        assert_eq!(event["code"], "FORBIDDEN");
+        assert_eq!(event["error_code"], "permission_denied");
+        assert_eq!(event["error_kind"], "unknown");
+        assert_eq!(event["http_status"], 403);
+        assert_eq!(event["retryable"], false);
     }
 
     #[tokio::test]

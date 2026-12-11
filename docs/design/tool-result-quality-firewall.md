@@ -61,6 +61,11 @@ trace_event_id
 
 The model should see the visible summary and quality annotation, not arbitrary unclassified bytes.
 
+HTTP status alone must not classify an ambiguous forbidden response as invalid
+credentials. Preserve its status and bounded origin response, and leave the
+cause unknown unless the protocol supplies stronger evidence. Text extraction
+retains image descriptions and web links without embedding inline data URLs.
+
 ## Actions
 
 | Quality status | Action |
@@ -126,6 +131,11 @@ Only full authoritative arguments establish matching operations. Restored
 redacted arguments or display previews cannot merge failures or prove recovery.
 Recovery evidence advises the model without authorizing hidden retries,
 automatic path substitution, tool suppression, or a separate recovery lifecycle.
+
+An incomplete provider tool group is reported as an unknown tool outcome, not
+an invalid user request. Its bounded diagnostic may identify tools in the
+group, without claiming which call failed or exposing arguments. Reconcile
+potential effects before retrying an uncertain operation.
 
 Historical failure counts and exact-command matching do not determine whether
 a user's objective is complete. Failed attempts remain diagnostic evidence for

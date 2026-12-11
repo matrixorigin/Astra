@@ -393,10 +393,11 @@ pub(crate) async fn create_session_handler(
             "session_request_invalid",
         )
     })?;
+    let metadata = request.metadata;
     let data = SessionCreateRequestData {
         agent_id: request.agent_id,
         title: request.title,
-        metadata: request.metadata,
+        metadata,
     };
     if matches!(
         &principal.origin,
@@ -430,7 +431,7 @@ pub(crate) async fn create_session_handler(
     }
     let (session, _) = super::session::session_quota::create_session_with_resource_quota(
         &state,
-        principal.user.user_id,
+        principal.user.user_id.clone(),
         data,
     )
     .await?;
@@ -1308,8 +1309,7 @@ pub(crate) async fn update_session_handler(
 ) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
     let principal = state.auth_service.current_principal(&headers).await?;
     let finalizing = request.status.as_deref() == Some("closed");
-    // This existing update route uses legacy bearer authentication. Its
-    // close transition can schedule memory maintenance, just like /close.
+    // Preserve provider ownership checks for the close transition.
     let provider_owner = match principal.origin {
         astra_services::AuthPrincipalOrigin::ProviderAuthorizedRequest(context)
             if context.provider_id == "moi" && finalizing =>
@@ -1335,9 +1335,6 @@ pub(crate) async fn update_session_handler(
             provider_owner.as_ref(),
         )
         .await?;
-    if finalizing {
-        state.session_memory_wakeup.notify_one();
-    }
     Ok(Json(SessionResponse::from(session)))
 }
 
@@ -1816,109 +1813,6 @@ pub(crate) async fn delete_session_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SessionMemoryRequest {
-    Status,
-    Finalize,
-}
-
-/// Lifecycle requests use the same verified principal and retained provider
-/// scope as conversation admission. An edge token keeps its own namespace;
-/// it cannot close a request-signed Session merely by sharing the IAM subject.
-async fn session_lifecycle_user(
-    state: &AppState,
-    session_id: &str,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    operation: SessionMemoryRequest,
-    body: &Bytes,
-) -> Result<astra_services::AuthUserRecord, (StatusCode, Json<ErrorResponse>)> {
-    let route = match operation {
-        SessionMemoryRequest::Status => "/sessions/{session_id}/memory/status",
-        SessionMemoryRequest::Finalize => "/sessions/{session_id}/memory/finalize",
-    };
-    let auth = state
-        .auth_service
-        .current_principal_for_request_with_provenance(
-            headers,
-            external_request_descriptor(method, uri, headers, route, body),
-        )
-        .await?;
-    let user = &auth.principal.user;
-    if let Some(owner) = fork_provider_scope(&auth, true)? {
-        let pool = state.shared_pool.as_ref().ok_or_else(|| {
-            error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "provider session authority is unavailable",
-            )
-        })?;
-        if operation == SessionMemoryRequest::Finalize && owner.provider_id == "moi" {
-            astra_services::session_fork_coordinator::authorize_existing_provider_memory_session(
-                pool.get(),
-                &user.user_id,
-                session_id,
-                &owner,
-                &state.fernet_encryptor,
-            )
-            .await
-        } else {
-            astra_services::session_fork_coordinator::authorize_existing_provider_session(
-                pool.get(),
-                &user.user_id,
-                session_id,
-                &owner,
-                Some(&state.fernet_encryptor),
-            )
-            .await
-        }
-        .map_err(|error| match error {
-            astra_services::SessionForkCoordinatorError::NotFound => error_response(
-                StatusCode::NOT_FOUND,
-                format!("Session {session_id} 不存在"),
-            ),
-            error => session_fork_http_error(error),
-        })?;
-    } else {
-        state
-            .session_service
-            .get_session(session_id.to_owned(), user.user_id.clone())
-            .await?;
-    }
-    if operation == SessionMemoryRequest::Finalize {
-        let resolver = state.auth_service.memoria_credentials().ok_or_else(|| {
-            error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "memory authority is unavailable",
-            )
-        })?;
-        let resolution = resolver
-            .resolve_runtime_for_proxy(&auth.principal, None)
-            .await
-            .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, error))?;
-        use crate::turn::cloud::memoria_compact::{
-            MemoriaAuthoritySelection, select_memoria_authority,
-        };
-        let allowed = match select_memoria_authority(
-            resolution,
-            state.memoria_self_hosted_fallback_enabled && state.memoria_master_key.is_some(),
-        ) {
-            MemoriaAuthoritySelection::Scoped(credential) => {
-                credential.access.allows(false) && credential.access.allows(true)
-            }
-            MemoriaAuthoritySelection::SelfHosted => true,
-            MemoriaAuthoritySelection::Disabled => false,
-        };
-        if !allowed {
-            return Err(error_response(
-                StatusCode::FORBIDDEN,
-                "memory finalization requires read and write access",
-            ));
-        }
-    }
-    Ok(auth.principal.user)
-}
-
 pub(crate) async fn close_session_handler(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -1956,74 +1850,7 @@ pub(crate) async fn close_session_handler(
         )
         .await?;
     astra_tools::memoria::MemoriaToolGateway::reset_session_process_state(&session_id);
-    state.session_memory_wakeup.notify_one();
     Ok(Json(SessionResponse::from(session)))
-}
-
-pub(crate) async fn session_memory_status_handler(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let user = session_lifecycle_user(
-        &state,
-        &session_id,
-        &method,
-        &uri,
-        &headers,
-        SessionMemoryRequest::Status,
-        &body,
-    )
-    .await?;
-    let pool = state.shared_pool.clone().ok_or_else(|| {
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "durable memory storage is unavailable",
-        )
-    })?;
-    astra_services::session_memory_lifecycle::SessionMemoryLifecycleStore::new(pool)
-        .status(&user.user_id, &session_id)
-        .await
-        .map(Json)
-        .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, error))
-}
-
-/// Queue maintenance while preserving the CLI's resumable Session.
-pub(crate) async fn finalize_session_memory_handler(
-    State(state): State<AppState>,
-    Path(session_id): Path<String>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let user = session_lifecycle_user(
-        &state,
-        &session_id,
-        &method,
-        &uri,
-        &headers,
-        SessionMemoryRequest::Finalize,
-        &body,
-    )
-    .await?;
-    let pool = state.shared_pool.clone().ok_or_else(|| {
-        error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "durable memory storage is unavailable",
-        )
-    })?;
-    astra_services::session_memory_lifecycle::SessionMemoryLifecycleStore::new(pool)
-        .request_finalization(&user.user_id, &session_id)
-        .await
-        .map_err(|error| error_response(StatusCode::CONFLICT, error))?;
-    state.session_memory_wakeup.notify_one();
-    Ok(Json(
-        serde_json::json!({"accepted":true, "session_id":session_id, "status":"queued"}),
-    ))
 }
 
 #[derive(Deserialize)]

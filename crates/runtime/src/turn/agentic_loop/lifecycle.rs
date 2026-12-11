@@ -26,7 +26,8 @@ use astra_config::user_profile::{TurnIntent, WorkLifecycleIntent};
 use astra_services::SessionArtifactStore;
 use astra_turn_core::compaction_types::{CompactionEvent, CompactionKind, CompactionTier};
 use astra_turn_core::interruption::{
-    InterruptionKind, InterruptionRecord, InterruptionStateSummary, ResumeAction,
+    InterruptionKind, InterruptionReason, InterruptionRecord, InterruptionStateSummary,
+    ResumeAction,
 };
 use astra_turn_core::stall::CLI_AGENTIC_TURN_BUDGET_STALL_ABORT_MSG;
 
@@ -1731,7 +1732,7 @@ pub(crate) fn interruption_state_summary(
     InterruptionStateSummary {
         has_checkpoint: state.stall.last_heavy_checkpoint.is_some(),
         tool_calls_completed: completed_tool_calls(state),
-        turns_completed: current_agentic_step(state),
+        turns_completed: Some(current_agentic_step(state)),
         remaining_turns: state.remaining_turns as u32,
         error_detail,
         stall_signal: exploration_stall(state)
@@ -1752,14 +1753,17 @@ pub(crate) fn mark_work_settlement_incomplete(state: &mut AgenticLoopState) {
         state.final_text = super::host::WORK_SETTLEMENT_CONTRACT_FAILURE_TEXT.to_string();
     }
     state.final_text_streamed = false;
-    state.interruption = Some(InterruptionRecord::new(
-        InterruptionKind::ExecutionIncomplete,
-        ResumeAction::ContinueImmediately,
-        interruption_state_summary(
-            state,
-            Some("canonical Work still had an unsettled item at the terminal boundary".into()),
-        ),
-    ));
+    state.interruption = Some(
+        InterruptionRecord::new(
+            InterruptionKind::ExecutionIncomplete,
+            ResumeAction::ContinueImmediately,
+            interruption_state_summary(
+                state,
+                Some("canonical Work still had an unsettled item at the terminal boundary".into()),
+            ),
+        )
+        .with_reason(InterruptionReason::RequiredActionIncomplete),
+    );
 }
 
 pub(crate) async fn run_loop_preamble(state: &mut AgenticLoopState) {
@@ -2247,7 +2251,7 @@ async fn enforce_preparation_deadline<H: AgenticLoopHost>(
                             state,
                             Some("safe settlement could not fit within the remaining execution deadline".into()),
                         ),
-                    ));
+                    ).with_reason(InterruptionReason::ExecutionSliceEnded));
                 }
                 try_write_heavy_checkpoint(state);
                 return Some(PreparedTurnIteration::Finished(
@@ -2445,6 +2449,14 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 session_turn_number(state),
             ),
         );
+    }
+
+    if let (Some(buffer), Some(session)) = (
+        state.turn_event_buffer.as_mut(),
+        state.current_session_id.as_deref(),
+    ) && let Err(error) = buffer.bind_journal_owner(state.owner_user_id.as_deref(), session)
+    {
+        tracing::warn!(error, "turn journal owner binding rejected");
     }
 
     if let (Some(buffer), Some(sender), Some(owner), Some(session), Some(generation)) = (

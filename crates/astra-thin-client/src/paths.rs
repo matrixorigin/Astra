@@ -166,11 +166,6 @@ pub fn session(id: &str) -> String {
     format!("/sessions/{id}")
 }
 
-#[inline]
-pub fn session_memory_finalize(id: &str) -> String {
-    format!("/sessions/{}/memory/finalize", model_segment(id))
-}
-
 pub fn session_run_activity(session_id: &str, run_id: &str) -> String {
     format!(
         "/sessions/{}/runs/{}/activity",

@@ -36,6 +36,7 @@ astra-credentials.workspace = true
 astra-harness = { workspace = true, optional = true }
 astra-logging.workspace = true
 astra-mcp.workspace = true
+astra-memoria.workspace = true
 astra-prompts.workspace = true
 astra-services.workspace = true
 astra-runtime-env.workspace = true

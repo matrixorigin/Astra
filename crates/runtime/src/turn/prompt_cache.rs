@@ -377,6 +377,7 @@ mod tests {
         }
         for name in [
             "agent_fanout",
+            "memory",
             "inspect_work_plan",
             "propose_work_plan",
             "lsp",

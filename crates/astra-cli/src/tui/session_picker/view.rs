@@ -92,7 +92,7 @@ fn title_line(disco: &SessionDiscovery) -> Line<'static> {
     Line::from(spans)
 }
 
-fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane: bool) {
+fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, two_pane: bool) {
     let dim = Style::default().fg(Color::DarkGray);
     let matches = disco.matches();
     let selected = disco.selected().unwrap_or(0);
@@ -155,6 +155,12 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane
         meta_spans.push(Span::styled(turns, primary_style));
         meta_spans.push(Span::styled(" · ", dim));
         meta_spans.push(Span::styled(cwd, primary_style));
+        if !two_pane && let Some(warning) = &entry.persistence_warning {
+            meta_spans = vec![
+                Span::raw("    "),
+                Span::styled(warning.clone(), Style::default().fg(Color::Yellow)),
+            ];
+        }
         let mut header_line = Line::from(header_spans);
         let mut summary_line = Line::from(meta_spans);
         if is_selected {
@@ -166,9 +172,8 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane
         lines.push(summary_line);
     }
 
-    Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .render(area, buf);
+    // The navigation window allocates exactly two rows to each entry.
+    Paragraph::new(lines).render(area, buf);
 }
 
 fn render_detail(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer) {
@@ -420,13 +425,32 @@ mod tests {
         let picker = SessionDiscovery::new(StaticSessionSource::new(vec![entry]), 10);
         let narrow = render_picker(&picker, 60, 10);
         assert!(
-            narrow.contains("Persistence degraded") && narrow.contains("Named task"),
+            narrow.contains("Persistence degraded")
+                && narrow.contains("Named task")
+                && narrow.contains("failed to append turn event"),
             "{narrow}"
         );
         let wide = render_picker(&picker, 160, 14);
         assert!(
             wide.contains("failed to append turn event") && wide.contains("task summary"),
             "{wide}"
+        );
+    }
+
+    #[test]
+    fn long_names_keep_the_selected_session_visible() {
+        let mut entries: Vec<_> = fixture().matches().into_iter().cloned().collect();
+        entries[0].name = Some("名前 long session ".repeat(15));
+        let mut picker = SessionDiscovery::new(StaticSessionSource::new(entries), 10);
+        picker.move_down();
+        picker.move_down();
+        let selected = picker.selected_entry().unwrap().summary.as_deref().unwrap();
+        let screen = render_picker(&picker, 80, 8);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains('▌') && line.contains(selected)),
+            "{screen}"
         );
     }
 

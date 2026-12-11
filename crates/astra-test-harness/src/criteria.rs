@@ -3532,23 +3532,6 @@ fn evaluate_one_with_primary_cache(
                     event.raw.get("turn").and_then(|value| value.as_u64()) == Some(latest_turn)
                 })
                 .find_map(|event| match event.event_type.as_str() {
-                    "session_memory_extraction" => {
-                        let metadata = event.raw.get("metadata");
-                        match metadata
-                            .and_then(|value| value.get("outcome"))
-                            .and_then(|value| value.as_str())
-                        {
-                            Some("extracted" | "skipped") => None,
-                            Some("errored") => Some(format!(
-                                "session_memory.extraction: {}",
-                                metadata
-                                    .and_then(|value| value.get("reason"))
-                                    .and_then(|value| value.as_str())
-                                    .unwrap_or("invalid_event")
-                            )),
-                            _ => Some("session_memory.extraction: invalid_event".into()),
-                        }
-                    }
                     "subsystem_diagnostic" => {
                         let metadata = event.raw.get("metadata");
                         Some(format!(
@@ -10428,10 +10411,6 @@ all_consumers: true
     fn session_subsystem_health_uses_typed_durable_evidence() {
         let healthy = mk_session(&[
             (
-                "session_memory_extraction",
-                serde_json::json!({"turn": 4, "metadata": {"outcome": "extracted", "source": "llm"}}),
-            ),
-            (
                 "turn",
                 serde_json::json!({"turn": 4, "text": "Error words in user-visible content are irrelevant"}),
             ),
@@ -10448,10 +10427,15 @@ all_consumers: true
                 }),
             ),
         ]);
-        let errored = mk_session(&[(
-            "session_memory_extraction",
-            serde_json::json!({"turn": 4, "metadata": {"outcome": "errored", "reason": "write_failed"}}),
-        )]);
+        let errored = mk_session(&[
+            ("turn", serde_json::json!({"turn": 4})),
+            (
+                "subsystem_diagnostic",
+                serde_json::json!({"turn": 4, "metadata": {
+                    "severity": "error", "subsystem": "artifact_flush", "operation": "write", "code": "failed"
+                }}),
+            ),
+        ]);
         let degraded = mk_session(&[
             ("turn", serde_json::json!({"turn": 4})),
             (
@@ -10460,9 +10444,9 @@ all_consumers: true
                     "turn": 4,
                     "metadata": {
                         "severity": "warning",
-                        "subsystem": "session_memory",
-                        "operation": "stale_snapshot_cleanup",
-                        "code": "purge_failed"
+                        "subsystem": "artifact_flush",
+                        "operation": "write",
+                        "code": "unavailable"
                     }
                 }),
             ),

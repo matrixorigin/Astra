@@ -311,6 +311,10 @@ async fn memory_proxy_call_for_user(
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let user_id = &principal.user.user_id;
+    if operation == MemoryAction::Recall {
+        astra_memoria::validate_recall_filters(&body)
+            .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
+    }
     // The authenticated route owns the operation. Record IDs are opaque.
     let requires_write = astra_tools::memoria::memory_operation_requires_write(operation.as_str());
     let requires_read = !requires_write || operation == MemoryAction::Reflect;
@@ -362,9 +366,9 @@ async fn memory_proxy_call_for_user(
     };
     let body = apply_memory_proxy_identity(body, user_id, endpoint)
         .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
-    let strict_recall_limit = strict_recall_scope
+    let strict_recall_list = strict_recall_scope
         .as_ref()
-        .map(|_| strict_session_recall_limit(&body));
+        .and_then(|scope| strict_working_list_request(&body, user_id, &scope.session_id));
 
     let write_only = authority.write_only();
     let receipt_args = write_only.then(|| body.clone());
@@ -418,22 +422,10 @@ async fn memory_proxy_call_for_user(
             ));
         }
 
-        // Semantic retrieval is not the authority for strict session memory:
-        // its vector/index path may lag a just-written `working` row. Reconcile
-        // every strict session recall from Memoria's owner/session/type list;
-        // this keeps read-your-write behavior correct even when an older
-        // working row is already present in the semantic result. No local
-        // overlay or cross-session recall is introduced. The list is bounded
-        // by the caller's top_k and validated against the same owner/session
-        // scope before it can reach the client.
-        {
-            let limit = strict_recall_limit.unwrap_or(10);
-            let list_request = serde_json::json!({
-                "user_id": user_id,
-                "session_id": scope.session_id,
-                "memory_type": "working",
-                "limit": limit,
-            });
+        // Refresh indexed working rows from the validated owner/session list
+        // and append additional working rows within the caller's result bound.
+        // A full ranked result may still omit a newly written row.
+        if let Some((limit, list_request)) = strict_recall_list {
             match forward_memoria_with_authority(
                 state,
                 &authority,
@@ -444,7 +436,9 @@ async fn memory_proxy_call_for_user(
             .await
             {
                 Ok((_, working)) => {
-                    if let Err(error) =
+                    if working.get("error").is_some_and(|error| !error.is_null()) {
+                        astra_memoria::note_strict_recall_working_unavailable(&mut response);
+                    } else if let Err(error) =
                         astra_memoria::validate_strict_recall_payload(&working, scope)
                     {
                         tracing::error!(
@@ -454,6 +448,7 @@ async fn memory_proxy_call_for_user(
                             error = %error,
                             "Memoria working-memory reconciliation violated session scope"
                         );
+                        astra_memoria::note_strict_recall_working_unavailable(&mut response);
                     } else {
                         astra_memoria::merge_strict_recall_working_memory(
                             &mut response,
@@ -473,26 +468,27 @@ async fn memory_proxy_call_for_user(
                         error = %error,
                         "Memoria working-memory reconciliation unavailable"
                     );
+                    astra_memoria::note_strict_recall_working_unavailable(&mut response);
                 }
             }
         }
 
-        if let Err(error) = astra_memoria::validate_strict_recall_payload(&response, scope) {
-            tracing::error!(
-                target: "astra_runtime::auth",
-                user_id = %scope.user_id,
-                session_id = %scope.session_id,
-                endpoint,
-                error = %error,
-                "Memoria returned content outside the authenticated session scope"
-            );
-            return Err(error_response(
-                StatusCode::BAD_GATEWAY,
-                "memory backend violated the requested session scope",
-            ));
-        }
-        astra_memoria::attest_strict_recall_payload(&mut response, user_id, scope)
-            .map_err(|error| error_response(StatusCode::BAD_GATEWAY, error))?;
+        astra_memoria::attest_strict_recall_payload(&mut response, user_id, scope).map_err(
+            |error| {
+                tracing::error!(
+                    target: "astra_runtime::auth",
+                    user_id = %scope.user_id,
+                    session_id = %scope.session_id,
+                    endpoint,
+                    error = %error,
+                    "Memoria returned content outside the authenticated session scope"
+                );
+                error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "memory backend violated the requested session scope",
+                )
+            },
+        )?;
     }
 
     Ok(Json(response))
@@ -707,7 +703,7 @@ async fn forward_memoria_with_authority(
     .await
     .map_err(|error| format!("Memoria request failed: {error}"))?;
     let status = response.status();
-    let text = crate::app_state::read_memoria_response(response, &method, endpoint, &body).await?;
+    let text = crate::app_state::read_memoria_response(response, &method, endpoint).await?;
     if !status.is_success() {
         let bounded: String = text.chars().take(4096).collect();
         return Err(format!("Memoria error {status}: {bounded}"));
@@ -772,13 +768,11 @@ fn map_memoria_forward_error(error: MemoriaForwardError) -> (StatusCode, Json<Er
     }
 }
 
-const MAX_STRICT_SESSION_RECALL_ITEMS: usize = 50;
-
 fn strict_session_recall_limit(body: &serde_json::Value) -> usize {
     body.get("top_k")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(10)
-        .clamp(1, MAX_STRICT_SESSION_RECALL_ITEMS as u64) as usize
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(5)
+        .clamp(1, astra_memoria::MAX_STRICT_RECALL_RESULTS as i64) as usize
 }
 
 fn is_strict_session_recall(endpoint: &str, body: &serde_json::Value) -> bool {
@@ -787,6 +781,46 @@ fn is_strict_session_recall(endpoint: &str, body: &serde_json::Value) -> bool {
             .get("session_scope")
             .and_then(serde_json::Value::as_str)
             == Some("only")
+}
+
+fn strict_working_list_request(
+    body: &Value,
+    user_id: &str,
+    session_id: &str,
+) -> Option<(usize, Value)> {
+    // An explain response describes the semantic results. Appending or
+    // replacing rows would make that explanation describe a different set.
+    if body.get("explain").is_some_and(|value| {
+        !value.is_null() && value != false && value != "none" && value != "false"
+    }) {
+        return None;
+    }
+    if let Some(types) = body.get("memory_types").filter(|types| !types.is_null()) {
+        let types = types.as_array()?;
+        let mut has_type = false;
+        let mut has_working = false;
+        for kind in types {
+            let kind = kind.as_str()?.trim();
+            has_type |= !kind.is_empty();
+            has_working |= kind == "working";
+        }
+        if has_type && !has_working {
+            return None;
+        }
+    }
+    let limit = strict_session_recall_limit(body);
+    let mut request = serde_json::json!({
+        "user_id": user_id,
+        "session_id": session_id,
+        "memory_type": "working",
+        "limit": limit.min(astra_memoria::MAX_STRICT_RECALL_WORKING_ITEMS),
+    });
+    for key in ["subject_id", "branch"] {
+        if let Some(value) = body.get(key).filter(|value| !value.is_null()) {
+            request[key] = Value::String(value.as_str()?.to_owned());
+        }
+    }
+    Some((limit, request))
 }
 
 fn memory_proxy_scope(
@@ -1605,6 +1639,37 @@ mod tests {
     }
 
     #[test]
+    fn strict_recall_reconciliation_preserves_filters() {
+        let mut request = json!({
+            "query": "[@session/active]", "top_k": 3, "memory_types": ["working"],
+            "subject_id": "subject-a", "branch": "draft"
+        });
+        let (limit, list) =
+            super::strict_working_list_request(&request, "owner", "session-7").unwrap();
+        assert_eq!(limit, 3);
+        assert_eq!(list["subject_id"], "subject-a");
+        assert_eq!(list["branch"], "draft");
+        request["memory_types"] = json!(["semantic"]);
+        assert!(super::strict_working_list_request(&request, "owner", "session-7").is_none());
+        request["memory_types"] = json!([" working "]);
+        request["top_k"] = json!(100);
+        let (limit, list) =
+            super::strict_working_list_request(&request, "owner", "session-7").unwrap();
+        assert_eq!(limit, 100);
+        assert_eq!(list["limit"], 50);
+        let mut ranked = json!({"items": (0..80).map(|id| json!({"memory_id":format!("ranked-{id}")})).collect::<Vec<_>>()});
+        let working = json!({"items":[{"memory_id":"new-working", "memory_type":"working", "content":"new fact"}]});
+        assert!(astra_memoria::merge_strict_recall_working_memory(
+            &mut ranked,
+            &working,
+            limit
+        ));
+        assert_eq!(ranked["items"].as_array().unwrap().len(), 81);
+        request["explain"] = json!("basic");
+        assert!(super::strict_working_list_request(&request, "owner", "session-7").is_none());
+    }
+
+    #[test]
     fn strict_recall_reconciliation_appends_only_bounded_working_items() {
         let mut response = json!({
             "items": [{
@@ -1616,10 +1681,10 @@ mod tests {
         });
         let working = json!({
             "items": [
-                {"memory_id": "existing", "memory_type": "working", "user_id": "user-3", "session_id": "session-7"},
-                {"memory_id": "working-1", "memory_type": "working", "user_id": "user-3", "session_id": "session-7"},
+                {"memory_id": "existing", "memory_type": "working", "content":"existing", "user_id": "user-3", "session_id": "session-7"},
+                {"memory_id": "working-1", "memory_type": "working", "content":"first", "user_id": "user-3", "session_id": "session-7"},
                 {"memory_id": "not-working", "memory_type": "episodic", "user_id": "user-3", "session_id": "session-7"},
-                {"memory_id": "working-2", "memory_type": "working", "user_id": "user-3", "session_id": "session-7"}
+                {"memory_id": "working-2", "memory_type": "working", "content":"second", "user_id": "user-3", "session_id": "session-7"}
             ]
         });
 
@@ -1630,9 +1695,10 @@ mod tests {
         ));
         let items = response["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["memory_id"], "working-1");
-        assert_eq!(items[1]["memory_id"], "working-2");
-        assert_eq!(items[2]["memory_id"], "existing");
+        assert_eq!(items[0]["memory_id"], "existing");
+        assert_eq!(items[0]["memory_type"], "working");
+        assert_eq!(items[1]["memory_id"], "working-1");
+        assert_eq!(items[2]["memory_id"], "working-2");
         assert!(!items.iter().any(|item| item["memory_id"] == "not-working"));
     }
 

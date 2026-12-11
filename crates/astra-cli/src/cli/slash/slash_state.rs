@@ -10,8 +10,12 @@ pub(crate) async fn create_server_session_identity(
     api: &astra_thin_client::ThinClient,
     token: &str,
 ) -> Result<String, String> {
+    let request = astra_thin_client::SessionCreateRequest::default();
     let body = api
-        .post_sessions_json(token, &serde_json::json!({}))
+        .post_sessions_json(
+            token,
+            &serde_json::to_value(request).map_err(|error| error.to_string())?,
+        )
         .await
         .map_err(map_thin_err)?;
     let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
@@ -58,7 +62,6 @@ pub(crate) async fn bind_initial_session(
 
 pub(crate) async fn start_fresh_session(
     api: &astra_thin_client::ThinClient,
-    _profile: Option<&str>,
     token: &str,
     state: &mut SessionState,
 ) -> Result<String, String> {
@@ -432,6 +435,31 @@ pub(crate) fn parse_reflection_report(
 #[cfg(test)]
 mod tests {
     use super::{parse_reflect_args, parse_reflection_report, render_reflect_diff};
+
+    #[tokio::test]
+    async fn session_creation_uses_a_plain_request() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .and(body_json(serde_json::json!({})))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({"session_id":"new"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        assert_eq!(
+            super::create_server_session_identity(&api, "token")
+                .await
+                .unwrap(),
+            "new"
+        );
+    }
 
     #[test]
     fn parse_reflect_args_recognises_diff_branch() {

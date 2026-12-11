@@ -243,24 +243,58 @@ fn event_with_non_string_type_no_panic() {
 
 // ─── Error message defensive parsing ─────────────────────────────────────
 
-/// Contract: `error` with a non-string `message` (e.g., object) — the
-/// current dispatch reads `.as_str()` and falls back to "unknown error".
-/// This is the latent-bug regression anchor: if someone makes the
-/// handler lenient to accept Value::Object messages, both the
-/// producer side (build_runtime_error_event passes Value::Object
-/// through) and this reader must update together.
+/// Structured error envelopes retain a useful, bounded message without
+/// exposing unrelated object fields.
 #[test]
-fn error_with_non_string_message_falls_back_regression_anchor() {
+fn structured_error_message_reaches_the_caller() {
     let ev = json!({
         "type": "error",
         "message": {"detail": "db down", "code": "SERVICE_UNAVAILABLE"},
     });
     let a = drive_all(&[ev]);
+    assert_eq!(a.error_message.as_deref(), Some("Error: db down"));
+    let nested = drive_all(&[
+        json!({"type":"error", "message":{"error":{"message":"service unavailable"}}}),
+    ]);
     assert_eq!(
-        a.error_message.as_deref(),
-        Some("Error: unknown error"),
-        "if dispatch is ever taught to serialize object messages, the \
-         user-facing error goes from generic to specific — a GOOD \
-         change that should be reviewed alongside build_runtime_error_event"
+        nested.error_message.as_deref(),
+        Some("Error: service unavailable")
+    );
+    let list =
+        drive_all(&[json!({"type":"error", "message":{"detail":[{"msg":"invalid input"}]}})]);
+    assert_eq!(list.error_message.as_deref(), Some("Error: invalid input"));
+    let top_level = drive_all(&[json!({"type":"error", "error":{"message":"connection lost"}})]);
+    assert_eq!(
+        top_level.error_message.as_deref(),
+        Some("Error: connection lost")
+    );
+    for status in [None, Some(500)] {
+        let event = astra_turn_core::stream_events::build_runtime_error_event(
+            json!({"detail":"runtime unavailable"}),
+            Some("server_error"),
+            status,
+            None,
+        );
+        let received = drive_all(&[serde_json::Value::Object(event)]);
+        assert_eq!(
+            received.error_message.as_deref(),
+            Some("Error: runtime unavailable")
+        );
+    }
+    let opaque =
+        drive_all(&[json!({"type":"error", "message":{"secret":"fixture-private-value"}})]);
+    assert_eq!(
+        opaque.error_message.as_deref(),
+        Some("Error: unknown error")
+    );
+    let sensitive =
+        drive_all(&[json!({"type":"error", "message":{"detail":"failed password=abcdefghijkl"}})]);
+    let visible = sensitive.error_message.unwrap();
+    assert!(visible.contains("failed"));
+    assert!(!visible.contains("abcdefghijkl"));
+    let oversized = drive_all(&[json!({"type":"error", "message":{"detail":"x".repeat(4097)}})]);
+    assert_eq!(
+        oversized.error_message.as_deref(),
+        Some("Error: unknown error")
     );
 }

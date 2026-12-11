@@ -2,7 +2,7 @@ use crate::cli::cli_config::cli_utils::{
     CredentialStore, Profile, cli_profile_owner_scope, credential_store, load_credentials,
     map_thin_err, profile_name,
 };
-use crate::cli::session::session_cleanup::{SessionFinalizationError, SessionFinalizationOutcome};
+use crate::cli::session::session_cleanup::SessionFinalizationError;
 use crate::cli::session::session_state::SessionState;
 use serde::Deserialize;
 use std::time::Duration;
@@ -967,12 +967,10 @@ impl SessionAuthRetirement {
         }
     }
 
-    pub(crate) async fn run(
-        mut self,
-    ) -> Result<Option<SessionFinalizationOutcome>, SessionFinalizationError> {
+    pub(crate) async fn run(mut self) -> Result<(), SessionFinalizationError> {
         let result = match self.finalization.take() {
-            Some(finalization) => finalization.run(Duration::from_secs(5)).await.map(Some),
-            None => Ok(None),
+            Some(finalization) => finalization.run(),
+            None => Ok(()),
         };
         if !matches!(result, Err(SessionFinalizationError::BeforeEnd(_))) {
             self.retire_runtime().await;
@@ -1034,7 +1032,7 @@ impl SessionAuthRetirement {
             crate::cli::native_auth::bind_after_login(api)?;
         }
         let retirement_notice = if owner_changed && let Some(finalization) = self.finalization {
-            session_retirement_notice(finalization.run(Duration::from_secs(5)).await)
+            session_retirement_notice(finalization.run())
         } else {
             None
         };
@@ -1046,10 +1044,8 @@ impl SessionAuthRetirement {
     }
 }
 
-fn session_retirement_notice(
-    result: Result<SessionFinalizationOutcome, SessionFinalizationError>,
-) -> Option<String> {
-    if result.is_ok_and(|outcome| outcome.memory_maintenance.is_ok()) {
+fn session_retirement_notice(result: Result<(), SessionFinalizationError>) -> Option<String> {
+    if result.is_ok() {
         return None;
     }
     tracing::warn!(
@@ -1166,7 +1162,6 @@ pub(crate) fn prepare_browser_session_retirement(
             .is_some()
             .then(|| crate::cli::session::session_cleanup::SessionFinalization::capture(state)),
     };
-    state.session_memory_port = None;
     Ok(retirement)
 }
 
@@ -1205,10 +1200,10 @@ pub(crate) async fn prepare_browser_session_login(
     let token = crate::cli::session::session_runtime::fresh_access_token(&api, profile)
         .await
         .ok_or("Login completed but no usable session credential is available")?;
-    let user_id = crate::cli::cli_config::cli_utils::cli_account_id()
+    crate::cli::cli_config::cli_utils::cli_account_id()
         .ok_or("Login completed but no authenticated account identity is available")?;
     let registration = crate::cli::edge_lifecycle::register_after_login(&api, &token).await;
-    let services = build_identity_services(&api, profile, &user_id).await;
+    let services = build_identity_services(&api, profile).await;
     Ok(PreparedBrowserLogin {
         api,
         token,
@@ -1290,7 +1285,6 @@ async fn finish_browser_session_login(
 /// Publishing credentials retires identity-owned caches even if completing
 /// local execution later fails. No subsequent lazy runtime may inherit them.
 pub(crate) fn invalidate_identity_services(state: &mut SessionState) {
-    state.session_memory_port = None;
     state.unified_skill_registry =
         std::sync::Arc::new(astra_runtime::skills::UnifiedSkillRegistry::new());
     state.mcp_manager = std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -1300,7 +1294,6 @@ pub(crate) fn invalidate_identity_services(state: &mut SessionState) {
 
 pub(crate) struct IdentityServices {
     modules: crate::cli::session::session_runtime::PipelineModules,
-    memory: Option<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>>,
 }
 
 impl IdentityServices {
@@ -1310,7 +1303,6 @@ impl IdentityServices {
     ) -> crate::cli::session::session_runtime::PipelineModules {
         state.unified_skill_registry = self.modules.unified_skill_registry.clone();
         state.mcp_manager = self.modules.mcp_manager.clone();
-        state.session_memory_port = self.memory;
         self.modules
     }
 }
@@ -1320,7 +1312,6 @@ impl IdentityServices {
 pub(crate) async fn build_identity_services(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
-    authenticated_user_id: &str,
 ) -> IdentityServices {
     let modules = crate::cli::session::session_runtime::create_tui_pipeline_modules(
         api,
@@ -1328,15 +1319,7 @@ pub(crate) async fn build_identity_services(
         crate::cli::session::session_runtime::resolved_session_project_root().as_deref(),
     )
     .await;
-    let memory = Some(
-        crate::cli::session::session_startup::session_memory_port_for_authenticated_user(
-            api,
-            profile,
-            authenticated_user_id,
-        )
-        .await,
-    );
-    IdentityServices { modules, memory }
+    IdentityServices { modules }
 }
 
 pub(crate) struct PasswordAuthentication {
@@ -1348,14 +1331,13 @@ pub(crate) struct PreparedPasswordLogin {
     pub(crate) user_id: String,
     pub(crate) token: String,
     pub(crate) owner_changed: bool,
-    pub(crate) retirement_notice: Option<String>,
     initialize_runtime: bool,
 }
 
 pub(crate) struct PreparedPasswordPublication {
     authentication: PasswordAuthentication,
     transition: PreparedAuthTransition,
-    retirement: Result<Option<SessionFinalizationOutcome>, SessionFinalizationError>,
+    retirement: Result<(), SessionFinalizationError>,
 }
 
 /// Network-only authentication phase, owned by the TUI's existing login task.
@@ -1440,8 +1422,8 @@ pub(crate) fn publish_password_session_login(
         runtime_needs_initialization = transition.runtime_needs_initialization,
         "prepared authenticated session transition"
     );
-    let retirement = match retirement {
-        Ok(outcome) => outcome,
+    match retirement {
+        Ok(()) => (),
         Err(SessionFinalizationError::BeforeEnd(error)) => {
             return Err(format!(
                 "Previous session could not be finalized: {error}. Your current session is still open. Correct the journal problem and retry sign-in."
@@ -1465,7 +1447,6 @@ pub(crate) fn publish_password_session_login(
             error
         });
     }
-    let retirement_notice = retirement.and_then(|outcome| session_retirement_notice(Ok(outcome)));
     invalidate_identity_services(state);
     let owner_changed = transition.owner_changed;
     let initialize_runtime =
@@ -1474,7 +1455,6 @@ pub(crate) fn publish_password_session_login(
         user_id: authentication.tokens.user_id,
         token: authentication.execution_token,
         owner_changed,
-        retirement_notice,
         initialize_runtime,
     })
 }
@@ -1777,7 +1757,6 @@ mod tests {
         let _env_token = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
         let server = MockServer::start().await;
         let mut state = crate::cli::session::session_state::SessionState::default();
-        assert!(state.session_memory_port.is_none());
         let mut previous_registry = None;
         // First login, same-account re-login, then account switch.
         for (generation, owner) in [("g1", "alice"), ("g2", "alice"), ("g3", "bob")] {
@@ -1824,7 +1803,6 @@ mod tests {
             super::begin_browser_session_login(&mut state)
                 .await
                 .unwrap();
-            assert!(state.session_memory_port.is_none());
             assert_eq!(state.runtime_config.memory.retrieval_top_k, 42);
             super::commit_browser_session_identity(&mut state, true, owner).unwrap();
             assert_eq!(
@@ -1832,28 +1810,9 @@ mod tests {
                 astra_config::RuntimeConfig::load().memory.retrieval_top_k
             );
             assert!(state.config_version_id.is_some());
-            let _modules = super::build_identity_services(&api, None, owner)
+            let _modules = super::build_identity_services(&api, None)
                 .await
                 .apply(&mut state);
-            let memory = state.session_memory_port.as_ref().unwrap();
-            Mock::given(method("POST"))
-                .and(path("/sessions/identity-test-session/memory/finalize"))
-                .and(header("authorization", bearer.as_str()))
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(
-                        json!({"accepted":true,"session_id":"identity-test-session"}),
-                    ),
-                )
-                .expect(1)
-                .mount(&server)
-                .await;
-            astra_runtime::turn::cloud::session_end_governance::run_session_end_governance(
-                &Default::default(),
-                "identity-test-session",
-                memory.as_ref(),
-            )
-            .await
-            .unwrap();
             let registry = state.unified_skill_registry.clone();
             if let Some(old) = previous_registry.take() {
                 assert!(!Arc::ptr_eq(&old, &registry));
@@ -3246,13 +3205,6 @@ mod tests {
             state.set_session_id(sid);
             state.journal = Some(astra_services::session_journal::JournalWriter::new(sid).unwrap());
             let journal_path = state.journal.as_ref().unwrap().path().clone();
-            state.session_memory_port = Some(
-                crate::cli::session::session_startup::session_memory_port_for_authenticated_user(
-                    &api, None, "alice",
-                )
-                .await,
-            );
-            assert!(state.session_memory_port.is_some());
             let retirement = super::prepare_browser_session_retirement(&mut state).unwrap();
             if broken_journal {
                 std::fs::create_dir_all(&journal_path).unwrap();
@@ -3273,14 +3225,18 @@ mod tests {
                 .await
                 .unwrap();
             assert!(identity.owner_changed);
-            let notice = identity
-                .retirement_notice
-                .as_deref()
-                .expect("unconfirmed old finalization must be visible");
-            assert!(
-                notice.contains("previous account") && notice.contains("resume"),
-                "{notice}"
-            );
+            if broken_journal {
+                let notice = identity
+                    .retirement_notice
+                    .as_deref()
+                    .expect("failed session journal must be visible");
+                assert!(
+                    notice.contains("previous account") && notice.contains("resume"),
+                    "{notice}"
+                );
+            } else {
+                assert!(identity.retirement_notice.is_none());
+            }
             assert!(
                 journal_path.exists(),
                 "old session data must remain recoverable"
@@ -3301,7 +3257,6 @@ mod tests {
                 Some("bob")
             );
             assert_eq!(state.ingestion_user_id.as_deref(), Some("bob"));
-            assert!(state.session_memory_port.is_some());
             assert!(state.agent_spawner.is_some());
             assert!(
                 server
@@ -3485,7 +3440,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        crate::cli::slash::slash_state::start_fresh_session(&api, None, &token, &mut state)
+        crate::cli::slash::slash_state::start_fresh_session(&api, &token, &mut state)
             .await
             .unwrap();
         let expected = serde_json::to_value(&state.runtime_config).unwrap();

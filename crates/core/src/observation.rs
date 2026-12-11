@@ -81,8 +81,6 @@ pub enum ObservationFacet {
     Overview,
     /// CLI/Edge-local prompt-cache captures and cache diagnosis.
     Cache,
-    /// CLI/Edge-local session-memory extraction and injection artifacts.
-    SessionMemory,
 }
 
 /// Error type for facet parsing failures.
@@ -113,7 +111,6 @@ impl std::str::FromStr for ObservationFacet {
             "trace" | "history" => Ok(Self::Trace),
             "overview" | "all" => Ok(Self::Overview),
             "cache" => Ok(Self::Cache),
-            "session_memory" => Ok(Self::SessionMemory),
             unknown => Err(ObservationFacetError {
                 unknown: unknown.to_string(),
             }),
@@ -134,7 +131,6 @@ impl ObservationFacet {
             Self::Trace => "trace",
             Self::Overview => "overview",
             Self::Cache => "cache",
-            Self::SessionMemory => "session_memory",
         }
     }
 }
@@ -902,12 +898,7 @@ mod tests {
             "cache".parse::<ObservationFacet>().unwrap(),
             ObservationFacet::Cache
         );
-        assert_eq!(
-            "session-memory".parse::<ObservationFacet>().unwrap(),
-            ObservationFacet::SessionMemory
-        );
         assert_eq!(ObservationFacet::Cache.as_str(), "cache");
-        assert_eq!(ObservationFacet::SessionMemory.as_str(), "session_memory");
     }
 
     #[test]

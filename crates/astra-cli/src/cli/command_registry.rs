@@ -298,9 +298,6 @@ const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
         "Lower retrieval score for matching memories (needs query)",
     ),
     ("help", "Show the full /memory help surface"),
-    // ── Session ──
-    ("session", "Show current session memory"),
-    ("edit", "Edit a session memory section (needs section)"),
     // ── Manage ──
     ("forget", "Delete a memory (needs id)"),
     ("snapshot", "Create a memory checkpoint"),
@@ -321,9 +318,9 @@ const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
 // the other distinct actions with a complete workbench interaction.
 const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("search", "Search remembered facts (needs a query)"),
-    ("stats", "Open memory statistics"),
-    ("health", "Open memory health"),
-    ("session", "Show memory for this session"),
+    ("show", "Show a memory by its full ID"),
+    ("forget", "Delete a memory by its full ID"),
+    ("health", "Open memory statistics"),
 ];
 
 // `/session list` is a native alias for the resume picker. Keep it accepted
@@ -546,7 +543,7 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Tools and durable work ────────────────────────────────────────────
     CommandMeta::new(
         "/memory",
-        "Browse and search saved memories",
+        "Browse and manage saved memories",
         CommandGroup::Tools,
     )
     .with_subcommands(MEMORY_SUBCOMMANDS)
@@ -1145,7 +1142,7 @@ mod tests {
             .collect();
         assert_eq!(
             memory_subcommands,
-            vec!["search", "stats", "health", "session"]
+            vec!["search", "show", "forget", "health"]
         );
 
         let skill = resolve_command_meta("/skill").expect("skill command");

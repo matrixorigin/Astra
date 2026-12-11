@@ -35,9 +35,8 @@ pub(super) async fn build_runtime_wiring(
     ));
     let matrix_rt = Arc::new(
         crate::matrix_cloud_runtime::MatrixCloudRuntime::attach(shared_pool.clone(), "default")
-            .with_encryptor(Arc::clone(run_encryptor), memoria_port),
+            .with_encryptor(Arc::clone(run_encryptor)),
     );
-    let memory_extraction_service = matrix_rt.clone_memory_extraction_service();
     let workspace_record_store = Arc::new(astra_services::DatabaseWorkspaceRecordStore::new(
         shared_pool.clone(),
     ));
@@ -61,8 +60,8 @@ pub(super) async fn build_runtime_wiring(
         .with_edge_connection_pool(state.edge_connection_pool.clone())
         .with_skill_service(state.skill_service.clone())
         .with_reflect_service(state.reflect_service.clone());
-        if let Some(svc) = memory_extraction_service.as_ref() {
-            exec = exec.with_memory_extraction_service(Arc::clone(svc));
+        if let Some(svc) = memoria_port.as_ref() {
+            exec = exec.with_memoria_client(Arc::clone(svc));
         }
         Arc::new(exec)
     };
@@ -109,14 +108,12 @@ pub(super) async fn build_runtime_wiring(
     .with_model_catalog_cache(state.model_catalog_cache.clone())
     .with_agent_binding_service(state.agent_binding_service.clone())
     .with_reflect_service(state.reflect_service.clone())
-    .with_observer_worker(state.turn_persistence.observer_worker.clone())
-    .with_observer_tasks(state.turn_persistence.observer_tasks.clone())
     .with_auxiliary_event_writer(state.turn_persistence.auxiliary_event_writer.clone())
     .with_run_concurrency_limit(run_concurrency_limit)
     .with_metrics_registry(state.metrics_registry())
     .with_tool_execution_service(state.tool_execution_service.clone());
-    if let Some(svc) = memory_extraction_service.as_ref() {
-        run_lifecycle = run_lifecycle.with_memory_extraction_service(Arc::clone(svc));
+    if let Some(svc) = memoria_port.as_ref() {
+        run_lifecycle = run_lifecycle.with_memoria_client(Arc::clone(svc));
     }
 
     #[cfg(feature = "harness")]

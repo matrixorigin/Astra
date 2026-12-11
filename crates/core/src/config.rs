@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, error::Error, ffi::OsStr, fmt, path::Path};
+use std::{collections::HashMap, env, error::Error, ffi::OsStr, fmt, path::Path, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
@@ -971,7 +971,6 @@ pub struct AppSettings {
     pub jwt: JwtSettings,
     pub api: ApiSettings,
     pub memoria: MemoriaSettings,
-    memoria_base_url_explicit: bool,
     /// Optional UC native-client integration. Absent for Memoria/self-hosting.
     pub uc_native: Option<UcNativeSettings>,
     pub runtime_root_secret: String,
@@ -1006,23 +1005,6 @@ impl fmt::Debug for AppSettings {
 }
 
 impl AppSettings {
-    /// Automatic observation requires a deployed integration. The implicit
-    /// local endpoint still serves explicit credential and tool workflows.
-    pub fn has_memoria_observation_config(&self) -> bool {
-        let endpoint = self.memoria.base_url.trim();
-        let explicit_endpoint = !endpoint.is_empty()
-            && (self.memoria_base_url_explicit || endpoint != DEFAULT_MEMORIA_URL);
-        explicit_endpoint
-            || [
-                self.memoria.master_key.as_deref(),
-                self.memoria.web_url.as_deref(),
-                self.memoria.issuer.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|value| !value.trim().is_empty())
-    }
-
     pub fn from_env() -> Result<Self, ConfigError> {
         if !explicit_env_config_requested()? && std::env::var_os("ASTRA_SERVER_CONFIG").is_none() {
             dotenvy::dotenv().ok();
@@ -1164,8 +1146,6 @@ impl AppSettings {
                 issuer: lookup("MEMORIA_ISSUER"),
                 web_url: lookup("MEMORIA_WEB_URL"),
             },
-            memoria_base_url_explicit: lookup("MEMORIA_BASE_URL")
-                .is_some_and(|url| !url.trim().is_empty()),
             uc_native: UcNativeSettings::from_lookup(&lookup)?,
             runtime_root_secret: required_value(
                 &lookup,
@@ -1194,11 +1174,53 @@ pub struct UcNativeSettings {
     pub client_secret: String,
     pub moi_api_url: String,
     pub genesis_url: String,
+    pub genesis_catalog_timeouts: GenesisCatalogTimeouts,
     /// Optional dedicated server key for Genesis usage provenance.
     pub genesis_usage_signing_key: Option<String>,
     /// Explicit server-side access to the product's built-in memory service.
     /// Independent of the local-password self-hosted fallback.
     pub builtin_memory: bool,
+}
+
+/// Outbound budgets for resolving the authorized MOI/Genesis model catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenesisCatalogTimeouts {
+    /// Per-request limit for fetching the runtime PAT and the MOI product policy.
+    pub preparation_request: Duration,
+    /// Shared deadline for preparation and all pages of Genesis Offerings.
+    pub total: Duration,
+}
+
+impl Default for GenesisCatalogTimeouts {
+    fn default() -> Self {
+        Self {
+            preparation_request: Duration::from_secs(10),
+            total: Duration::from_secs(20),
+        }
+    }
+}
+
+impl GenesisCatalogTimeouts {
+    fn from_lookup(lookup: &impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        const REQUEST_KEY: &str = "ASTRA_GENESIS_CATALOG_REQUEST_TIMEOUT_SECS";
+        const TOTAL_KEY: &str = "ASTRA_GENESIS_CATALOG_TIMEOUT_SECS";
+        let defaults = Self::default();
+        let request: u32 = parse_or_default(
+            lookup,
+            REQUEST_KEY,
+            defaults.preparation_request.as_secs() as u32,
+        )?;
+        let total: u32 = parse_or_default(lookup, TOTAL_KEY, defaults.total.as_secs() as u32)?;
+        if request == 0 || total == 0 || request > total {
+            return Err(ConfigError::Validation(format!(
+                "{REQUEST_KEY} and {TOTAL_KEY} must be positive, with {REQUEST_KEY} at most {TOTAL_KEY}"
+            )));
+        }
+        Ok(Self {
+            preparation_request: Duration::from_secs(request.into()),
+            total: Duration::from_secs(total.into()),
+        })
+    }
 }
 
 impl fmt::Debug for UcNativeSettings {
@@ -1231,6 +1253,7 @@ impl UcNativeSettings {
             client_secret: required("ASTRA_UC_CLIENT_SECRET")?,
             moi_api_url: required("ASTRA_MOI_API_URL")?,
             genesis_url: required("ASTRA_GENESIS_URL")?,
+            genesis_catalog_timeouts: GenesisCatalogTimeouts::from_lookup(lookup)?,
             genesis_usage_signing_key: lookup("ASTRA_GENESIS_USAGE_SIGNING_KEY")
                 .map(|key| {
                     if key.len() < 32 || key.trim() != key || key.contains(['\r', '\n']) {
@@ -1776,6 +1799,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn genesis_catalog_timeouts_are_configurable_and_validated() {
+        let mut values = HashMap::from([
+            ("ASTRA_UC_ISSUER", "https://uc.example.test/realms/moi"),
+            ("ASTRA_UC_ADAPTER_URL", "https://uc.example.test"),
+            ("ASTRA_UC_CLIENT_SECRET", "synthetic-secret"),
+            ("ASTRA_MOI_API_URL", "https://moi.example.test/newmoi"),
+            ("ASTRA_GENESIS_URL", "https://genesis.example.test"),
+        ]);
+        let read = |values: &HashMap<&str, &str>| {
+            UcNativeSettings::from_lookup(&|key| values.get(key).map(|v| (*v).into()))
+                .map(|settings| settings.unwrap().genesis_catalog_timeouts)
+        };
+        assert_eq!(
+            read(&values).unwrap(),
+            GenesisCatalogTimeouts {
+                preparation_request: Duration::from_secs(10),
+                total: Duration::from_secs(20),
+            }
+        );
+        let request_key = "ASTRA_GENESIS_CATALOG_REQUEST_TIMEOUT_SECS";
+        let total_key = "ASTRA_GENESIS_CATALOG_TIMEOUT_SECS";
+        values.insert(request_key, "20");
+        values.insert(total_key, "28");
+        assert_eq!(
+            read(&values).unwrap(),
+            GenesisCatalogTimeouts {
+                preparation_request: Duration::from_secs(20),
+                total: Duration::from_secs(28),
+            }
+        );
+        for (key, bad_value) in [(request_key, "0"), (request_key, "29"), (total_key, "bad")] {
+            let previous = values.insert(key, bad_value).unwrap();
+            assert!(read(&values).is_err());
+            values.insert(key, previous);
+        }
+    }
+
+    #[test]
     fn uc_native_configuration_has_no_independent_model_policy() {
         let mut values = HashMap::from([
             ("ASTRA_UC_ISSUER", "https://uc.example.test/realms/moi"),
@@ -1841,33 +1902,6 @@ mod tests {
         settings.web_url = None;
         settings.master_key = None;
         assert!(!settings.allows_self_hosted_master_fallback());
-    }
-
-    #[test]
-    fn implicit_memoria_endpoint_does_not_enable_automatic_observation() {
-        let mut values = HashMap::from([("ASTRA_ALLOW_INSECURE_DEFAULTS".into(), "1".into())]);
-        let settings = AppSettings::from_map(&values).unwrap();
-        assert!(!settings.has_memoria_observation_config());
-
-        values.insert("MEMORIA_BASE_URL".into(), DEFAULT_MEMORIA_URL.into());
-        let settings = AppSettings::from_map(&values).unwrap();
-        assert_eq!(settings.memoria.base_url, DEFAULT_MEMORIA_URL);
-        assert!(settings.has_memoria_observation_config());
-    }
-
-    #[test]
-    fn blank_memoria_configuration_leaves_automatic_observation_idle() {
-        let mut values = HashMap::from([("ASTRA_ALLOW_INSECURE_DEFAULTS".into(), "1".into())]);
-        for variable in [
-            "MEMORIA_BASE_URL",
-            "MEMORIA_MASTER_KEY",
-            "MEMORIA_WEB_URL",
-            "MEMORIA_ISSUER",
-        ] {
-            values.insert(variable.into(), "  ".into());
-            let settings = AppSettings::from_map(&values).unwrap();
-            assert!(!settings.has_memoria_observation_config(), "{variable}");
-        }
     }
 
     #[test]

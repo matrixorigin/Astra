@@ -96,10 +96,7 @@ pub fn build_introspect_report(
         report.summary = format!("{warning}. {}", report.summary);
         return report;
     }
-    if matches!(
-        request.facet,
-        ObservationFacet::Cache | ObservationFacet::SessionMemory
-    ) {
+    if matches!(request.facet, ObservationFacet::Cache) {
         return build_edge_local_unavailable_report(request);
     }
 
@@ -312,7 +309,6 @@ fn build_edge_local_unavailable_report(request: &IntrospectRequest) -> Introspec
     };
     let provider_name = match request.facet {
         ObservationFacet::Cache => "local_cache_captures",
-        ObservationFacet::SessionMemory => "local_journal",
         _ => "edge_local_artifacts",
     };
 
@@ -585,10 +581,7 @@ pub(crate) fn delivered_covered_facets(
 /// conservative so a front-loaded boundary cannot claim every nested facet
 /// after the body was cut.
 pub(crate) fn text_covered_facets(request: &IntrospectRequest) -> Vec<String> {
-    if matches!(
-        request.facet,
-        ObservationFacet::Cache | ObservationFacet::SessionMemory
-    ) {
+    if matches!(request.facet, ObservationFacet::Cache) {
         return Vec::new();
     }
     match request.facet {

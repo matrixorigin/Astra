@@ -1968,6 +1968,13 @@ fn deferred_entries_are_name_plus_short_desc_capped() {
             entry.short_desc.chars().count()
         );
     }
+    let memory = surface
+        .deferred()
+        .iter()
+        .find(|entry| entry.name == "memory")
+        .unwrap();
+    assert!(memory.short_desc.contains("preferences"));
+    assert!(memory.short_desc.contains("secrets"));
 }
 
 #[test]

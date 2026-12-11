@@ -1049,6 +1049,13 @@ fn completed_run_is_failed_before_commit_when_tool_ledger_is_open() {
         state.interruption.as_ref().map(|record| record.kind),
         Some(InterruptionKind::ExecutionIncomplete)
     );
+    assert_eq!(
+        state
+            .interruption
+            .as_ref()
+            .and_then(|record| record.reason.as_deref()),
+        Some("evidence_unavailable")
+    );
     let allow_empty_delta = should_allow_empty_delta(&outcome, state.interruption.is_some());
     assert!(allow_empty_delta);
     let messages = vec![
@@ -9557,7 +9564,7 @@ fn server_subrun_immediately_resumable_interruption_is_partial_not_paused() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("provider returned an empty completion".to_string()),
             stall_signal: None,
@@ -9975,7 +9982,7 @@ fn server_subrun_automatic_intervention_hint_has_no_pause_authority() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("paused task needs direction".to_string()),
             stall_signal: None,
@@ -10023,7 +10030,7 @@ fn server_subrun_tool_only_empty_completion_is_terminal_partial() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("loop ended without final text".to_string()),
             stall_signal: None,
@@ -10060,7 +10067,7 @@ fn server_subrun_budget_exhaustion_preserves_reason_without_leaving_child_paused
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 4,
-            turns_completed: 13,
+            turns_completed: Some(13),
             remaining_turns: 0,
             error_detail: Some("adaptive hard turn limit reached".to_string()),
             stall_signal: None,
@@ -10270,7 +10277,7 @@ fn server_subrun_nonresumable_interruption_is_failed_not_completed() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: false,
             tool_calls_completed: 0,
-            turns_completed: 0,
+            turns_completed: Some(0),
             remaining_turns: 13,
             error_detail: Some("fatal invariant violation".to_string()),
             stall_signal: None,
@@ -10557,7 +10564,7 @@ fn build_run_turn_complete_event_marks_interrupted_turns() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 7,
-            turns_completed: 15,
+            turns_completed: Some(15),
             remaining_turns: 0,
             error_detail: Some("Round budget hard-limit reached".to_string()),
             stall_signal: None,
@@ -23081,7 +23088,7 @@ fn finalize_run_events_interrupted_completed_outcome_is_partial_not_completed() 
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 5,
-            turns_completed: 15,
+            turns_completed: Some(15),
             remaining_turns: 0,
             error_detail: Some("Round budget hard-limit reached".to_string()),
             stall_signal: None,
@@ -23194,7 +23201,7 @@ fn finalize_run_events_provider_error_retains_typed_failure() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 5,
-            turns_completed: 4,
+            turns_completed: Some(4),
             remaining_turns: 0,
             error_detail: Some("LLM time budget exhausted".to_string()),
             stall_signal: None,
@@ -23384,7 +23391,7 @@ fn finalize_run_events_fails_empty_completion_without_resume_authority() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("agentic loop reached an empty terminal completion".to_string()),
             stall_signal: None,
@@ -23428,7 +23435,7 @@ fn finalize_run_events_debugger_pause_retains_its_wait_reason() {
         astra_turn_core::interruption::InterruptionStateSummary {
             has_checkpoint: true,
             tool_calls_completed: 1,
-            turns_completed: 1,
+            turns_completed: Some(1),
             remaining_turns: 3,
             error_detail: Some("external approval is required".to_string()),
             stall_signal: None,
@@ -36453,96 +36460,6 @@ async fn stream_chat_explain_mode_finishes_a_short_turn() {
             event["event_type"] == "run_finished" || event["type"] == "run_finished"
         }),
         "short Explain turn did not emit run_finished: {events:?}"
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial(history_work)]
-async fn ephemeral_observer_burst_delivers_terminal_and_releases_run_resources() {
-    use astra_turn_core::contracts::TurnObserverOutcome;
-    #[derive(Default)]
-    struct HeldObserver {
-        active: Arc<AtomicUsize>,
-        calls: AtomicUsize,
-    }
-    struct Active(Arc<AtomicUsize>);
-    impl Drop for Active {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    #[async_trait]
-    impl TurnObserverWorker for HeldObserver {
-        async fn run(&self, _: TurnObserverRequest) -> Result<TurnObserverOutcome, String> {
-            self.active.fetch_add(1, Ordering::SeqCst);
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let _active = Active(self.active.clone());
-            std::future::pending().await
-        }
-    }
-    let (service, _llm) = terminal_test_service().await;
-    assert!(service.shared_pool.is_none());
-    let observer = Arc::new(HeldObserver::default());
-    let metrics = Arc::new(astra_turn_core::pipeline_metrics::MetricsRegistry::new());
-    let service = service
-        .with_observer_worker(observer.clone())
-        .with_metrics_registry(metrics.clone());
-    // Independent Sessions all finish while the first four observers remain
-    // blocked. Exercise production lifecycle and its terminal event stream.
-    for _ in 0..8 {
-        let mut request = test_request("hello");
-        request.interactive_client = true;
-        let mut stream = ok(service.stream_chat("user-1".into(), request).await);
-        let mut events = stream.event_rx.take().unwrap();
-        let terminal = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut terminal = false;
-            while let Some(event) = events.recv().await {
-                terminal |= (event["event_type"] == "run_finished"
-                    || event["type"] == "run_finished")
-                    && chat_stream_event_status(&event) == Some(STATUS_COMPLETED);
-            }
-            terminal
-        })
-        .await
-        .expect("terminal stream cannot await optional observation");
-        assert!(terminal);
-    }
-    assert!(
-        service.drain_background_tasks(Duration::from_secs(5)).await,
-        "run-owned terminal projections and cleanup must drain with held observers"
-    );
-    assert!(service.approval_channels.lock().await.is_empty());
-    assert!(service.user_prompt_channels.lock().await.is_empty());
-    assert!(service.progress_channels.lock().await.is_empty());
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while observer.active.load(Ordering::SeqCst) != 4 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(observer.calls.load(Ordering::SeqCst), 4);
-    assert!(
-        metrics
-            .render_prometheus()
-            .contains("outcome=\"capacity_full\"} 4")
-    );
-    assert!(
-        service
-            .stop_background_tasks_for_shutdown_impl(Duration::from_secs(5))
-            .await
-    );
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while observer.active.load(Ordering::SeqCst) != 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("shutdown must cancel process-owned observations");
-    assert!(
-        metrics
-            .render_prometheus()
-            .contains("outcome=\"cancelled\"} 4")
     );
 }
 

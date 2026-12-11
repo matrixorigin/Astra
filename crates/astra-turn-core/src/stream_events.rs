@@ -129,6 +129,15 @@ const ERROR_KIND_TABLE: &[(&[&str], ErrorKindConfig)] = &[
             fixed_message: None,
         },
     ),
+    (
+        &["tool_outcome_unknown"],
+        ErrorKindConfig {
+            code: "tool_outcome_unknown",
+            retryable: false,
+            retry_after_ms: None,
+            fixed_message: None,
+        },
+    ),
 ];
 
 fn lookup_error_kind(kind: &str) -> ErrorKindConfig {
@@ -157,29 +166,26 @@ pub fn build_runtime_error_event(
     if let Some(status_code) = http_status_code {
         let code = match status_code {
             401 => "AUTH_ERROR",
-            403 => "AUTH_ERROR",
+            403 => "FORBIDDEN",
             404 => "NOT_FOUND",
             422 => "VALIDATION_ERROR",
             _ => "INTERNAL_ERROR",
         };
-        if let Some(detail) = http_detail {
-            // HTTP detail overrides the message with the full response body
-            // so clients can surface structured error information.
-            Map::from_iter([
-                ("type".to_string(), Value::String("error".to_string())),
-                ("message".to_string(), detail),
-                ("code".to_string(), Value::String(code.to_string())),
-                ("retryable".to_string(), Value::Bool(false)),
-            ])
-        } else {
-            build_stream_error_event(message.as_str().unwrap_or_default(), code, false)
-        }
+        // HTTP detail overrides the message with the full response body.
+        // Preserve structured values for the receiving error projection.
+        let message = http_detail.unwrap_or(message);
+        let mut ev = build_stream_error_event(message.as_str().unwrap_or_default(), code, false);
+        ev.insert("message".to_string(), message);
+        ev
     } else {
         let cfg = lookup_error_kind(error_kind.unwrap_or("internal"));
         let msg = cfg
             .fixed_message
-            .unwrap_or_else(|| message.as_str().unwrap_or_default());
-        let mut ev = build_stream_error_event(msg, cfg.code, cfg.retryable);
+            .map(|text| Value::String(text.to_string()))
+            .unwrap_or(message);
+        let mut ev =
+            build_stream_error_event(msg.as_str().unwrap_or_default(), cfg.code, cfg.retryable);
+        ev.insert("message".to_string(), msg);
         if let Some(retry_after) = cfg.retry_after_ms {
             ev.insert("retry_after_ms".to_string(), Value::from(retry_after));
         }
@@ -841,10 +847,22 @@ mod tests {
     }
 
     #[test]
-    fn runtime_error_http_403_auth() {
+    fn runtime_error_http_403_does_not_infer_authentication_failure() {
         let ev =
             build_runtime_error_event(Value::String("forbidden".into()), None, Some(403), None);
-        assert_eq!(ev.get("code").and_then(Value::as_str), Some("AUTH_ERROR"));
+        assert_eq!(ev.get("code").and_then(Value::as_str), Some("FORBIDDEN"));
+    }
+
+    #[test]
+    fn runtime_error_preserves_unknown_tool_outcome() {
+        let ev = build_runtime_error_event(
+            Value::String("inspect the prior call".into()),
+            Some("tool_outcome_unknown"),
+            None,
+            None,
+        );
+        assert_eq!(ev["error_kind"], "tool_outcome_unknown");
+        assert_eq!(ev["retryable"], false);
     }
 
     #[test]

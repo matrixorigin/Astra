@@ -243,7 +243,8 @@ memory is a server-managed capability, not another end-user login.
 disablement.
 
 All configuration below belongs to the deployed Astra Server, **not the user's
-local CLI**. Enabling `ASTRA_UC_ISSUER` requires all remaining settings:
+local CLI**. Setting `ASTRA_UC_ISSUER` enables UC integration and requires
+the adapter URL, client secret, MOI API URL, and Genesis URL listed below.
 
 | Setting | Meaning |
 | --- | --- |
@@ -253,7 +254,16 @@ local CLI**. Enabling `ASTRA_UC_ISSUER` requires all remaining settings:
 | `ASTRA_MOI_API_URL` | Product API base advertised to native clients |
 | `ASTRA_GENESIS_URL` | Genesis service origin |
 | `ASTRA_GENESIS_USAGE_SIGNING_KEY` | Optional dedicated server-only key (at least 32 bytes) for Genesis runtime usage provenance; enable after the TaaS verifier is deployed. Never ship it to CLI profiles or reuse the UC client secret. |
-| `ASTRA_UC_MEMORY_ENABLED=1` | Explicitly enable MOI built-in memory for UC users; otherwise disabled |
+| `ASTRA_UC_MEMORY_ENABLED=1` | Optional opt-in to MOI built-in memory for UC users |
+| `ASTRA_GENESIS_CATALOG_REQUEST_TIMEOUT_SECS` | Optional per-request timeout for retrieving the runtime PAT from UC and fetching MOI's model policy. Default: 10 seconds. |
+| `ASTRA_GENESIS_CATALOG_TIMEOUT_SECS` | Optional overall budget for Genesis model catalog resolution, including preparation and all Offerings pages. Default: 20 seconds. |
+
+The two catalog values are positive integer seconds. Set the overall budget
+at least as high as the per-request timeout, and leave time for the remaining
+stages when raising a request limit. The general UC client timeout still
+applies to login, token refresh, and service bearer acquisition. The CLI gives
+model catalog requests 30 seconds, including other request work and transit.
+Check ingress and client deadlines before raising the Server budget.
 
 ### Built-in memory
 
@@ -270,24 +280,18 @@ scoped Memoria consent takes precedence. The memory namespace is `uc_` followed
 by the base64url SHA-256 of issuer, a NUL separator and subject; it fits Memoria's
 64-byte owner contract without truncation or cross-issuer account merging.
 
-Recall, explicit tools, HTTP memory routes and background writes use that same
-resolver. Requests use `Authorization: Memoria-Owner ...` and the resolved owner,
+Recall, explicit tools and HTTP memory routes use that same resolver. Requests use `Authorization: Memoria-Owner ...` and the resolved owner,
 never an unrestricted Bearer master credential. The deployment key remains on
 the Server; clients do not receive or configure it. Memoria must support this
 owner-scoped scheme (0.5.2 or a verified compatible image). Old images fail
 closed; do not silently retry with the Bearer master scheme.
-Durable session-memory extraction and finalization additionally require Memoria's
-`POST /v1/memories/idempotent` endpoint. Upgrade Memoria before enabling the matched
-Astra image; an older backend preserves working memory and reports failed
-maintenance instead of falling back to an ordinary write.
 This Astra build also requires fresh schema contract `2026-10-14-v102` for its
 recovery journal. The repository rejects older schema markers instead of
 automatically migrating them; coordinate the database rollout before replacing
 an existing deployment image.
 
-Automatic prompt recall shares one 750 ms budget across authorization and
-retrieval. Failure contributes no memory evidence and does not prevent the model
-turn. Explicit writes still report their real failure; no success is fabricated.
+Models recall or save memory through the explicit tool when appropriate.
+Failures and pending writes are reported without claiming that storage succeeded.
 The UC extension does not authorize MOI-managed runtime grants as native users.
 
 The UC deployment must register the native public client, resource audiences,
@@ -318,18 +322,16 @@ unselected Genesis model with an invalid context size cannot block the product
 catalog. Selected models still require valid metadata; missing values are not
 replaced with defaults. Pagination and response decoding remain strict.
 
-The PAT, product policy and all Genesis pages share a 20-second catalog budget.
-The model-page request may use that budget rather than the UC client's general
-10-second request limit. CLI catalog requests wait up to 30 seconds, and native
-Astra bootstrap up to 40 seconds, so dependency failures can reach the client
-before its own HTTP deadline. Token refresh and unrelated UC requests retain
-their existing limits. Exceeding the catalog budget returns HTTP 504 with
-`genesis_timeout`; inference revalidation retains the server error code instead
-of reducing dependency failures to an unknown model-resolution error. These
-bounds do not introduce authorization caching or make a slow database healthy.
-The aggregate deadline is an end-to-end ceiling, not the sum of per-hop limits:
-slow preparation reduces the time remaining for model pages. The page timeout
-only overrides the shorter UC client default; the aggregate deadline wins.
+The PAT, product policy, and all Genesis pages share one catalog deadline,
+which defaults to 20 seconds. Time spent in preparation reduces the time left
+for the remaining pages. Genesis page requests can use the remaining catalog
+budget. The CLI catalog limit is 30 seconds, and native Astra bootstrap has a
+40-second limit. Expiry of the shared deadline returns HTTP 504 with
+`genesis_timeout`. The same code applies when the PAT, policy, or Offerings
+request times out while waiting for response headers. If a request deadline
+expires while reading the response body, the PAT and Offerings paths report
+`genesis_not_ready`, and the policy path reports `moi_model_policy_unavailable`.
+Inference revalidation preserves the server error code in the model-resolution error.
 Genesis HTTP 408/504 maps to `genesis_timeout`; 403 to `genesis_access_denied`;
 401 to 503 / `genesis_credential_rejected` because it concerns the server-held
 PAT, not the user's UC session. Other upstream failures remain `genesis_not_ready`.

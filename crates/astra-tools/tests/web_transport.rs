@@ -115,7 +115,7 @@ async fn proxy_worker() {
         }
         "http_error" => {
             assert!(result.is_error);
-            assert_eq!(result.metadata.unwrap()["error_kind"], "auth");
+            assert_eq!(result.metadata.unwrap()["error_kind"], "unknown");
             assert_eq!(output["response"]["status"], 403);
         }
         "redirect" => {

@@ -274,15 +274,10 @@ async fn trace_flush_worker_public_reflect_multi_owner_db() {
         let events = (0..3)
             .map(|i| trace(session, session, &format!("evaluation-{i}")))
             .collect::<Vec<_>>();
-        let mut state = state_for(owner, session, session, &events);
         // Journal timestamps are part of storage identity; use the exact
-        // same prepared batch for the replay, not newly produced facts.
-        let replay = state
-            .turn_event_buffer
-            .as_mut()
-            .unwrap()
-            .prepare_flush(true)
-            .to_vec();
+        // same batch for the replay, not newly produced facts.
+        let replay = events;
+        let mut state = state_for(owner, session, session, &replay);
         flush_turn_observability(&mut state, owner, session, true, Some(&sender), Some(7));
         let mut state = state_for(owner, session, session, &replay);
         flush_turn_observability(&mut state, owner, session, true, Some(&sender), Some(7));

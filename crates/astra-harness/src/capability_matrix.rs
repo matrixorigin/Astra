@@ -270,12 +270,12 @@ pub const CAPABILITY_CASES: &[CapabilityCase] = &[
         },
     },
     CapabilityCase {
-        id: "memory.cli_server.session_finalization",
+        id: "memory.server_only.model_directed",
         quadrant: CapabilityQuadrant::Memory,
-        topology: Topology::CliServer,
+        topology: Topology::ServerOnly,
         kind: CaseKind::Happy,
-        boundary: "ordinary turn completion does not schedule optional session extraction",
-        system_test: "finalize_and_render_does_not_extract_memory_on_turn_completion",
+        boundary: "session lifecycle schedules no memory work; explicit memory uses the authenticated owner",
+        system_test: "session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember",
         model_validation: ModelValidation::Probe {
             case: "memory_full_lifecycle",
         },

@@ -6783,20 +6783,6 @@ pub(crate) mod tests {
         {
             unreachable!()
         }
-
-        async fn store(
-            &self,
-            _content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            unreachable!()
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            unreachable!()
-        }
     }
 
     #[test]
@@ -17802,51 +17788,6 @@ for line in sys.stdin:
 
         assert!(result.is_error, "{}", result.output);
         assert!(result.output.contains("memory_service_misconfigured"));
-    }
-
-    #[tokio::test]
-    async fn memory_session_audit_is_structured_and_does_not_call_recall() {
-        let journal_dir = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(journal_dir.path());
-        let (exec, _dir) = test_executor();
-        let result = exec
-            .execute("memory", &json!({"action": "session_audit"}))
-            .await;
-        let inventory: Value = serde_json::from_str(&result).expect("structured session audit");
-        assert_eq!(inventory["schema_version"].as_u64(), Some(2));
-        assert_eq!(
-            inventory["report_type"].as_str(),
-            Some("session_memory_extraction_audit")
-        );
-        assert_eq!(inventory["scope"].as_str(), Some("session"));
-        assert_eq!(
-            inventory["contains_memory_identities"].as_bool(),
-            Some(false)
-        );
-        assert_eq!(
-            inventory["session_id"].as_str(),
-            Some(exec.session_id.as_str())
-        );
-        assert!(inventory["successful_extraction_versions"].is_u64());
-        assert!(inventory["distinct_successful_turns"].is_u64());
-        assert!(inventory["duplicate_successful_turns"].is_array());
-    }
-
-    #[tokio::test]
-    async fn memory_session_audit_surfaces_local_journal_corruption() {
-        let journal_dir = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(journal_dir.path());
-        let (exec, _dir) = test_executor();
-        let path = astra_services::session_journal::journal_file_path(&exec.session_id);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "{not-json}\n").unwrap();
-
-        let result = exec
-            .execute_with_metadata("memory", &json!({"action": "session_audit"}))
-            .await;
-
-        assert!(result.is_error, "{result:?}");
-        assert!(result.output.contains("cannot be exact"), "{result:?}");
     }
 
     #[tokio::test]
