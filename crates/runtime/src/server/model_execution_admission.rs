@@ -109,6 +109,38 @@ fn normalized_image_part(
     }))
 }
 
+fn image_parts(parts: &[serde_json::Value]) -> impl Iterator<Item = &serde_json::Value> + Clone {
+    parts.iter().filter(|part| part["type"] == "image_url")
+}
+
+pub(super) fn check_message_image_budget(
+    parts: &[serde_json::Value],
+) -> Result<usize, (StatusCode, Json<ErrorResponse>)> {
+    use astra_services::image_input::{
+        MAX_MESSAGE_IMAGE_BYTES, MESSAGE_IMAGE_LIMIT_NOTICE, decoded_payload_bytes,
+    };
+    let images = image_parts(parts);
+    let count = images.clone().count();
+    if count > MAX_IMAGE_PARTS {
+        return Err(image_part_error(
+            "At most 4 images are allowed per message.",
+            "too_many_images",
+        ));
+    }
+    let total = images
+        .clone()
+        .filter_map(|part| part["image_url"]["url"].as_str()?.split_once(','))
+        .map(|(_, payload)| decoded_payload_bytes(payload))
+        .fold(0usize, usize::saturating_add);
+    if total > MAX_MESSAGE_IMAGE_BYTES {
+        return Err(image_part_error(
+            MESSAGE_IMAGE_LIMIT_NOTICE,
+            "message_images_too_large",
+        ));
+    }
+    Ok(count)
+}
+
 /// Build the initial provider-compatible user content without changing the
 /// established behavior of non-image request parts.
 pub(crate) fn initial_user_content(
@@ -116,32 +148,24 @@ pub(crate) fn initial_user_content(
     parts: &[serde_json::Value],
     execution: Option<&AdmittedModelExecution>,
 ) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
-    let mut images = parts
-        .iter()
-        .filter(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("image_url"))
-        .map(|part| {
-            let max_image_bytes = astra_services::image_input::max_image_bytes().map_err(|_| {
-                image_part_error(
-                    "ASTRA_IMAGE_MAX_BYTES must be a positive integer number of bytes",
-                    "invalid_image_limit",
-                )
-            })?;
-            normalized_image_part(part, max_image_bytes)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    if images.is_empty() {
+    let count = check_message_image_budget(parts)?;
+    if count == 0 {
         return Ok(serde_json::Value::String(message.to_owned()));
     }
+    let images = image_parts(parts);
+    let max_bytes = astra_services::image_input::max_image_bytes().map_err(|_| {
+        image_part_error(
+            "ASTRA_IMAGE_MAX_BYTES must be a positive integer number of bytes",
+            "invalid_image_limit",
+        )
+    })?;
+    let mut images = images
+        .map(|part| normalized_image_part(part, max_bytes))
+        .collect::<Result<Vec<_>, _>>()?;
     if !execution.is_some_and(|execution| execution.supports_image_input) {
         return Err(image_part_error(
             "the selected model does not support image input",
             "model_input_modality_unsupported",
-        ));
-    }
-    if images.len() > MAX_IMAGE_PARTS {
-        return Err(image_part_error(
-            "at most 4 images are allowed",
-            "too_many_images",
         ));
     }
     let mut content = Vec::with_capacity(images.len() + usize::from(!message.is_empty()));
@@ -210,6 +234,19 @@ mod image_part_tests {
                 .as_str()
                 .unwrap()
                 .starts_with("data:image/png;base64,")
+        );
+    }
+
+    #[test]
+    fn multiple_images_cannot_exceed_the_message_budget() {
+        let bytes = vec![0u8; astra_services::image_input::MAX_MESSAGE_IMAGE_BYTES / 2 + 1];
+        let payload = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let part = json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{payload}")}});
+        let err =
+            initial_user_content("", &[part.clone(), part], Some(&execution(true))).unwrap_err();
+        assert_eq!(
+            err.1.0.error_code.as_deref(),
+            Some("message_images_too_large")
         );
     }
 

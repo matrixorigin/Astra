@@ -481,6 +481,7 @@ pub(crate) struct SessionState {
     /// When set, `run_chat_turn` uses this render policy instead of `Stream`.
     pub tui_render_policy: Option<crate::cli::stream::stream_render::RenderPolicy>,
     /// Image content parts attached to the next interactive user turn.
+    pub draft_image_marker: Option<String>,
     pub pending_image_parts: Vec<serde_json::Value>,
     /// Attachments bound to one exact submission and its same-input retries.
     pub image_submission: Option<ImageSubmission>,
@@ -658,6 +659,7 @@ impl Default for SessionState {
             },
             csl_manager: None,
             tui_render_policy: None,
+            draft_image_marker: None,
             pending_image_parts: Vec::new(),
             image_submission: None,
             turn_image_submission_id: None,
@@ -861,6 +863,7 @@ impl SessionState {
     pub fn reset_for_new_session(&mut self) {
         self.advance_session_attachment();
         self.session_name = None;
+        self.draft_image_marker = None;
         self.pending_image_parts.clear();
         self.image_submission = None;
         self.turn_image_submission_id = None;

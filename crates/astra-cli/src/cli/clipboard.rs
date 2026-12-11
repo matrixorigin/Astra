@@ -161,7 +161,8 @@ struct ClipboardImageCommand {
 /// bounded stdout and a hard deadline, and is killed/reaped on every early
 /// return that can leave a live child behind.
 pub(crate) async fn read_clipboard_image_async() -> Result<ClipboardImage, String> {
-    let max_image_bytes = astra_services::image_input::max_image_bytes()?;
+    let max_image_bytes = astra_services::image_input::max_image_bytes()?
+        .min(astra_services::image_input::MAX_MESSAGE_IMAGE_BYTES);
     let max_output_bytes = max_image_bytes.saturating_mul(2).saturating_add(64 * 1024);
     let mut attempts = Vec::new();
     for candidate in clipboard_image_commands() {
@@ -291,7 +292,10 @@ async fn run_clipboard_output_candidate(
                 break;
             }
             if output.len().saturating_add(read) > max_output {
-                return Err(format!("stdout exceeded {max_output} bytes"));
+                return Err(format!(
+                    "clipboard helper stdout exceeded {max_output} bytes. {}",
+                    astra_services::image_input::MESSAGE_IMAGE_LIMIT_NOTICE
+                ));
             }
             output.extend_from_slice(&buffer[..read]);
         }

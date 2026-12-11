@@ -3,17 +3,31 @@
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES_ENV: &str = "ASTRA_IMAGE_MAX_BYTES";
 pub const MAX_IMAGE_PARTS: usize = 4;
+/// Decoded bytes across all images in one message. Leave room for the
+/// encoded images and text in the durable 8 MiB message record.
+pub const MAX_MESSAGE_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const MESSAGE_IMAGE_LIMIT_NOTICE: &str =
+    "Images in one message can total at most 2 MiB. Resize the image or send fewer images.";
+
+/// Size of a padded Base64 payload. Admission separately checks its syntax.
+pub fn decoded_payload_bytes(payload: &str) -> usize {
+    (payload.len() / 4 * 3).saturating_sub(if payload.ends_with("==") {
+        2
+    } else {
+        usize::from(payload.ends_with('='))
+    })
+}
+
 pub const BASE_CHAT_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const IMAGE_JSON_OVERHEAD_BYTES: usize = 64 * 1024;
 
 /// HTTP budget for the existing text body plus Base64-encoded images and
-/// their JSON envelope. Four maximum-size images are therefore admissible.
+/// their JSON envelope, including separate padding for each image.
 pub fn chat_body_bytes_for_limit(max_image_bytes: usize) -> usize {
-    let encoded_image = max_image_bytes
-        .div_ceil(3)
-        .saturating_mul(4)
-        .saturating_add(4);
-    let encoded_images = encoded_image.saturating_mul(MAX_IMAGE_PARTS);
+    let decoded = max_image_bytes
+        .saturating_mul(MAX_IMAGE_PARTS)
+        .min(MAX_MESSAGE_IMAGE_BYTES);
+    let encoded_images = decoded.div_ceil(3) * 4 + 4 * MAX_IMAGE_PARTS;
     BASE_CHAT_BODY_BYTES
         .saturating_add(encoded_images)
         .saturating_add(IMAGE_JSON_OVERHEAD_BYTES)
@@ -93,14 +107,10 @@ mod body_budget_tests {
 
     #[test]
     fn route_budget_covers_default_single_and_multi_image_requests() {
-        let per_image = DEFAULT_MAX_IMAGE_BYTES;
-        let one_encoded = per_image.div_ceil(3) * 4 + 4;
-        let four_encoded = MAX_IMAGE_PARTS * one_encoded;
-        let budget = chat_body_bytes_for_limit(per_image);
-
-        assert_eq!(MAX_IMAGE_PARTS, 4);
-        assert!(budget >= BASE_CHAT_BODY_BYTES + one_encoded + IMAGE_JSON_OVERHEAD_BYTES);
-        assert!(budget >= BASE_CHAT_BODY_BYTES + four_encoded + IMAGE_JSON_OVERHEAD_BYTES);
+        let budget = chat_body_bytes_for_limit(DEFAULT_MAX_IMAGE_BYTES);
+        assert!(budget >= BASE_CHAT_BODY_BYTES + MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4);
+        assert!(budget < 8 * 1024 * 1024);
+        assert!(chat_body_bytes_for_limit(1024) < budget);
     }
 }
 

@@ -8,6 +8,26 @@ use crate::tui::task_status::TaskStatus;
 use ratatui::{buffer::Buffer, layout::Rect};
 use std::time::Instant;
 
+#[test]
+fn restored_image_draft_stays_separate_from_other_unsent_messages() {
+    let mut pane = BottomPane::new();
+    let marker = "[Images fixture]";
+    let image_draft = format!("Describe this {marker}");
+    pane.composer.set_text("A different draft");
+    pane.restore_separate_draft(image_draft.clone());
+    pane.restore_into_composer("A returned message");
+
+    assert_eq!(pane.composer.text(), "A different draft");
+    assert!(pane.has_parked_draft_containing(marker));
+    pane.composer.set_text("");
+    assert!(pane.restore_next_draft());
+    assert_eq!(pane.composer.text(), image_draft);
+    assert!(!pane.has_parked_draft_containing(marker));
+    pane.composer.set_text("");
+    assert!(pane.restore_next_draft());
+    assert_eq!(pane.composer.text(), "A returned message");
+}
+
 #[serial_test::serial]
 #[test]
 fn scoped_unsent_message_is_visible_only_to_its_original_account_and_session() {

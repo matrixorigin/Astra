@@ -2,6 +2,14 @@
 
 Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 
+## Clipboard images
+
+With an image-capable model selected, press Ctrl+V in the idle composer to attach
+a PNG, JPEG, WebP, or GIF. A terminal that forwards Cmd+V as a key event supports
+that shortcut as well. Each message accepts up to four images totaling 2 MiB
+before Base64 encoding. Delete the image marker to send only the text, or press
+Ctrl+C to discard the draft. Finish the current turn before attaching another image.
+
 ## Stdio app server
 
 `astra serve stdio` accepts JSON-RPC requests over piped stdin/stdout. A

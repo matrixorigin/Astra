@@ -14703,6 +14703,24 @@ async fn seed_lifecycle_run_for_pause_resume_it(
     heartbeat.expect("DB fixture heartbeat")
 }
 
+#[test]
+fn maximum_message_image_budget_fits_fresh_owner_admission() {
+    let mut request = test_request("inspect");
+    let n = astra_services::image_input::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4;
+    let url = format!("data:image/png;base64,{}", "A".repeat(n));
+    request
+        .parts
+        .push(serde_json::json!({"type":"image_url","image_url":{"url":url}}));
+    let bytes = super::fresh_request_admission_bytes(&request).unwrap();
+    let limiter = astra_services::WeightedAdmissionController::new(
+        super::canonical_session_admission_limits(),
+    )
+    .unwrap();
+    let _permit = limiter
+        .try_admit("owner", super::root_admission_work(0, bytes))
+        .unwrap();
+}
+
 fn test_request(message: &str) -> ChatRequestData {
     ChatRequestData {
         completion_checks: None,

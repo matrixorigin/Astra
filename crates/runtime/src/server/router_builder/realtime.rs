@@ -2,9 +2,49 @@ use axum::routing::{delete, put};
 
 use super::*;
 
+async fn limit_chat_upload(
+    axum::extract::State((permits, chat_body_limit)): axum::extract::State<(
+        std::sync::Arc<tokio::sync::Semaphore>,
+        usize,
+    )>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let bytes = request
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|len| len.to_str().ok()?.parse::<usize>().ok())
+        .unwrap_or(chat_body_limit);
+    if bytes > chat_body_limit {
+        return crate::error_response_coded(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "Chat request is too large. Shorten the message or reduce the images to 2 MiB total.",
+            "chat_request_too_large",
+        )
+        .into_response();
+    }
+    let weight = (2 * bytes.div_ceil(1024)).max(1) as u32;
+    let Ok(_permit) = permits.try_acquire_many_owned(weight) else {
+        return crate::error_response_coded(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "Too many chat uploads are in progress. Try again shortly.",
+            "chat_ingress_busy",
+        )
+        .into_response();
+    };
+    axum::extract::DefaultBodyLimit::max(bytes).apply(&mut request);
+    next.run(request).await
+}
+
 pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
     let chat_body_limit = astra_services::image_input::max_chat_body_bytes()
         .unwrap_or_else(|error| panic!("invalid image body limit configuration: {error}"));
+    // Both endpoints collect Bytes before normal run admission. Reserve body
+    // space first, and apply the same limit to chunked and sized bodies.
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(128 * 1024));
+    let chat_ingress =
+        axum::middleware::from_fn_with_state((permits, chat_body_limit), limit_chat_upload);
     router
         .route("/", get(meta_handlers::root_handler))
         .route("/live", get(meta_handlers::live_handler))
@@ -127,13 +167,11 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
         )
         .route(
             "/chat",
-            post(chat_handlers::chat_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(chat_body_limit)),
+            post(chat_handlers::chat_handler).layer(chat_ingress.clone()),
         )
         .route(
             "/chat/stream",
-            post(chat_handlers::chat_stream_handler)
-                .layer(axum::extract::DefaultBodyLimit::max(chat_body_limit)),
+            post(chat_handlers::chat_stream_handler).layer(chat_ingress),
         )
         .route(
             "/runtime/capabilities",
@@ -285,4 +323,73 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
             "/agents/edge",
             post(edge::edge_callback_handlers::post_agents_edge_register_handler),
         )
+}
+
+#[cfg(test)]
+mod image_ingress_tests {
+    use super::limit_chat_upload;
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, StatusCode},
+        middleware::from_fn_with_state,
+        routing::post,
+    };
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+    use tower::ServiceExt as _;
+
+    #[tokio::test]
+    async fn image_ingress_reserves_before_collection_and_releases_afterwards() {
+        let permits = Arc::new(Semaphore::new(2));
+        let layer = from_fn_with_state((permits.clone(), 1024usize), limit_chat_upload);
+        let app = Router::new()
+            .route(
+                "/chat",
+                post(|_: axum::body::Bytes| async { StatusCode::OK }).layer(layer.clone()),
+            )
+            .route(
+                "/chat/stream",
+                post(|_: axum::body::Bytes| async { StatusCode::OK }).layer(layer),
+            );
+        let call = |path, bytes| {
+            Request::post(path)
+                .header("content-length", bytes)
+                .body(Body::from("x"))
+                .unwrap()
+        };
+        let busy = permits.acquire().await.unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(call("/chat", "1"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        drop(busy);
+        assert_eq!(
+            app.clone()
+                .oneshot(call("/chat", "1"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(call("/chat/stream", "1"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.oneshot(call("/chat/stream", "1025"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+    }
 }

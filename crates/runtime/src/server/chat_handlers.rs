@@ -7,13 +7,15 @@ use crate::server::{
 use axum::Extension;
 
 fn parse_chat_request_body(body: &Bytes) -> Result<ChatRequest, (StatusCode, Json<ErrorResponse>)> {
-    serde_json::from_slice(body).map_err(|error| {
+    let request: ChatRequest = serde_json::from_slice(body).map_err(|error| {
         error_response_coded(
             StatusCode::BAD_REQUEST,
             format!("invalid chat request JSON: {error}"),
             "chat_request_invalid",
         )
-    })
+    })?;
+    super::model_execution_admission::check_message_image_budget(&request.parts)?;
+    Ok(request)
 }
 
 #[cfg(test)]

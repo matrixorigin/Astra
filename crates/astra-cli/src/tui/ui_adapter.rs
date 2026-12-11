@@ -8,6 +8,7 @@ pub(crate) struct TuiUiAdapter {
     tx: crate::tui::stream_bridge::TuiAppEventTx,
     restore_input_queue: RestoreInputQueue,
     submission_id: String,
+    pub(crate) restore_image_draft_on_settlement: bool,
     continuation: Option<crate::tui::event_loop::SessionContinuationTarget>,
     scope: Option<std::sync::Arc<crate::tui::bottom_pane::RootIntentScope>>,
 }
@@ -24,6 +25,7 @@ impl TuiUiAdapter {
             tx,
             restore_input_queue,
             submission_id: submission_id.into(),
+            restore_image_draft_on_settlement: false,
             continuation,
             scope,
         }
@@ -66,6 +68,10 @@ impl ReplUiAdapter for TuiUiAdapter {
     }
 
     fn restore_input(&mut self, text: &str, session_id: Option<&str>) -> bool {
+        if self.restore_image_draft_on_settlement {
+            // The event loop owns the complete original draft, including image handles.
+            return true;
+        }
         let request = RestoreInputRequest {
             text: if self.continuation.is_some() {
                 text.to_string()

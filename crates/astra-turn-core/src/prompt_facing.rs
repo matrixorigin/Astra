@@ -509,6 +509,24 @@ fn canonical_text_message(
     });
     let content =
         extract_text_content(message).and_then(|raw| prompt_facing_content_for_role(role, &raw));
+    let images = message["content"]
+        .as_array()
+        .filter(|_| role == "user")
+        .into_iter()
+        .flatten()
+        .filter(|part| astra_core::model_wire::token_estimate::inline_image_url(part).is_some());
+    let mut images = images.peekable();
+    let content = if images.peek().is_some() {
+        Some(Value::Array(
+            content
+                .map(|text| json!({"type":"text","text":text}))
+                .into_iter()
+                .chain(images.cloned())
+                .collect(),
+        ))
+    } else {
+        content.map(Value::String)
+    };
     // A completed Responses item can carry replayable reasoning without
     // visible text. Preserve only validated provider state at this canonical
     // boundary; display projections still omit reasoning-only messages.
@@ -517,7 +535,7 @@ fn canonical_text_message(
     }
     let mut projected = json!({
         "role": role,
-        "content": content.unwrap_or_default(),
+        "content": content.unwrap_or_else(|| Value::String(String::new())),
     });
     if let Some(saved) = saved {
         projected[astra_core::model_wire::responses::CONTINUATION_KEY] = saved;
@@ -1016,6 +1034,32 @@ mod tests {
         }
         json!({"connection_id":connection,
             "model":astra_core::model_wire::responses::model_binding("model"), "items":items})
+    }
+
+    #[test]
+    fn replay_preserves_user_images_and_excludes_external_urls() {
+        let image =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        let external = json!({"type":"image_url","image_url":{"url":"https://example.org/image"}});
+        for (parts, expected) in [
+            (vec![image.clone(), external.clone()], vec![image.clone()]),
+            (
+                vec![json!({"type":"text","text":"inspect"}), image.clone()],
+                vec![json!({"type":"text","text":"inspect"}), image],
+            ),
+        ] {
+            let message = json!({"role":"user","content":parts});
+            let answer = json!({"role":"assistant","content":"answer"});
+            let projected = super::sanitize_canonical_turn_delta_with_turn_semantics(
+                vec![message, answer.clone()],
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                projected,
+                vec![json!({"role":"user","content":expected}), answer]
+            );
+        }
     }
 
     #[test]

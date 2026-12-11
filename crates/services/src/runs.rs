@@ -2118,7 +2118,24 @@ pub struct DurableRunOpening {
 #[serde(deny_unknown_fields)]
 pub struct RunInputOpening {
     pub original_input: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_parts: Vec<serde_json::Value>,
     pub context_authority: Option<crate::session_context_coordinator::RunContextAuthority>,
+}
+
+impl RunInputOpening {
+    pub fn user_content(&self) -> serde_json::Value {
+        if self.image_parts.is_empty() {
+            return serde_json::Value::String(self.original_input.clone());
+        }
+        let text = (!self.original_input.is_empty())
+            .then(|| serde_json::json!({"type":"text","text":self.original_input}));
+        serde_json::Value::Array(
+            text.into_iter()
+                .chain(self.image_parts.iter().cloned())
+                .collect(),
+        )
+    }
 }
 
 fn is_run_opening_fact(event: &serde_json::Value) -> bool {
@@ -2190,10 +2207,19 @@ impl DurableRunOpening {
 
     /// Data only: creation normalizes this input before any authority is bound.
     pub fn bind_input(&mut self, original_input: String) -> Result<(), String> {
+        self.bind_input_with_images(original_input, Vec::new())
+    }
+
+    pub fn bind_input_with_images(
+        &mut self,
+        original_input: String,
+        image_parts: Vec<serde_json::Value>,
+    ) -> Result<(), String> {
         if self.input.is_some() {
             return Err("Run opening input has already been captured".into());
         }
         self.input = Some(RunInputOpening {
+            image_parts,
             original_input,
             context_authority: None,
         });
@@ -2333,7 +2359,7 @@ fn normalize_run_opening(record: &mut DurableRunRecord) -> Result<(), String> {
             .opening
             .loaded_mut()?
             .ok_or("Run input requires an immutable opening")?
-            .bind_input(input.original_input)?;
+            .bind_input_with_images(input.original_input, input.image_parts)?;
     }
     Ok(())
 }
@@ -14968,6 +14994,8 @@ impl DatabaseRunStateStore {
             .map_err(sqlx::Error::Protocol)?
             .and_then(DurableRunOpening::input)
             .filter(|input| input.context_authority.is_some())
+            // Encoded images already count toward recovery_bytes and its I/O and memory limits.
+            // The input budget measures textual context tokens.
             .map(|input| astra_turn_types::json_serialized_len(&input.original_input))
             .transpose()
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
@@ -30971,6 +30999,7 @@ mod tests {
                 binding: crate::session_context_coordinator::RunContextBinding::Absent,
             }),
             original_input: input,
+            image_parts: Vec::new(),
         }
     }
 
@@ -31035,6 +31064,31 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn immutable_opening_recovers_image_only_and_mixed_input() {
+        let part =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        for text in ["", "describe"] {
+            let mut opening =
+                DurableRunOpening::new(vec![make_event("run_started", json!({}))]).unwrap();
+            opening
+                .bind_input_with_images(text.to_owned(), vec![part.clone()])
+                .unwrap();
+            let encoded = opening.encode().unwrap().context_json.unwrap();
+            let loaded: RunInputOpening = serde_json::from_str(&encoded).unwrap();
+            let expected = if text.is_empty() {
+                json!([part])
+            } else {
+                json!([{"type":"text","text":text},part])
+            };
+            assert_eq!(loaded.user_content(), expected);
+        }
+        let legacy: RunInputOpening =
+            serde_json::from_value(json!({"original_input":"old","context_authority":null}))
+                .unwrap();
+        assert_eq!(legacy.user_content(), json!("old"));
     }
 
     #[test]

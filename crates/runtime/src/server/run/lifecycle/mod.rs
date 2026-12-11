@@ -6042,6 +6042,19 @@ fn fresh_request_admission_bytes(request: &ChatRequestData) -> Result<u64, serde
     Ok(total)
 }
 
+fn root_admission_work(prior_bytes: u64, current_bytes: u64) -> astra_services::AdmissionWork {
+    let projected_bytes = prior_bytes
+        .saturating_add(current_bytes)
+        .saturating_add(256 * 1024);
+    astra_services::AdmissionWork {
+        resident_bytes: projected_bytes.saturating_mul(2),
+        context_tokens: projected_bytes.saturating_add(3) / 4,
+        provider_slots: 1,
+        cpu_units: projected_bytes,
+        io_bytes: prior_bytes.saturating_add(current_bytes),
+    }
+}
+
 struct CanonicalTurnAdmission {
     coordinator: Arc<astra_services::DatabaseSessionContextCoordinator>,
     authority: astra_services::session_context_coordinator::RunContextAuthority,
@@ -6172,12 +6185,19 @@ impl astra_services::runs::RunStartTransactionParticipant for RootTurnStartParti
                 return Err("canonical turn admission rejected this run".into());
             }
         };
-        opening
-            .ok_or("root Run is missing its immutable opening")?
-            .bind_context_authority(
-                admission.authority.clone(),
-                run_opening_user_input(self.request),
-            )?;
+        let opening = opening.ok_or("root Run is missing its immutable opening")?;
+        if opening.input().is_none_or(|input| {
+            !input
+                .image_parts
+                .iter()
+                .eq(super::binding_resolution::run_opening_images(self.request))
+        }) {
+            return Err("Root opening images conflict with admitted input".into());
+        }
+        opening.bind_context_authority(
+            admission.authority.clone(),
+            run_opening_user_input(self.request),
+        )?;
         self.full_llm_capture = run_admission
             .session_capture_override()
             .map(crate::turn::llm::exchange_capture::session_full_llm_capture_override_enabled);
@@ -6560,21 +6580,9 @@ impl AgenticRunLifecycleService {
             .base_head
             .as_ref()
             .map_or(0, |head| head.total_canonical_bytes);
-        let projected_bytes = prior_bytes
-            .saturating_add(current_bytes)
-            .saturating_add(256 * 1024);
         let weighted_permit = self
             .weighted_admission
-            .try_admit(
-                user_id,
-                astra_services::AdmissionWork {
-                    resident_bytes: projected_bytes.saturating_mul(2),
-                    context_tokens: projected_bytes.saturating_add(3) / 4,
-                    provider_slots: 1,
-                    cpu_units: projected_bytes,
-                    io_bytes: prior_bytes.saturating_add(current_bytes),
-                },
-            )
+            .try_admit(user_id, root_admission_work(prior_bytes, current_bytes))
             .map_err(|error| {
                 error_response_coded(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -11468,7 +11476,13 @@ impl AgenticRunLifecycleService {
             "runtime_profile": Self::runtime_profile_manifest_label(request),
             "turn": {
                 "message": &request.message,
-                "parts": &request.parts,
+                "parts": request.parts.iter().map(|part| {
+                    if part["type"] == "image_url" {
+                        json!({"type": "image_url"})
+                    } else {
+                        part.clone()
+                    }
+                }).collect::<Vec<_>>(),
                 "attachments": &request.attachments,
                 "edge_executor_id": &request.edge_executor_id,
                 "capabilities": &request.capabilities,

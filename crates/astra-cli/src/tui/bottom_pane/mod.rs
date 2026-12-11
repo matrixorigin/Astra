@@ -82,18 +82,19 @@ enum UnsentDraft {
         scope: Option<Arc<RootIntentScope>>,
     },
     Parked(String),
+    Image(String),
 }
 
 impl UnsentDraft {
     fn text(&self) -> &str {
         match self {
-            Self::Returned { text, .. } | Self::Parked(text) => text,
+            Self::Returned { text, .. } | Self::Parked(text) | Self::Image(text) => text,
         }
     }
 
     fn into_text(self) -> String {
         match self {
-            Self::Returned { text, .. } | Self::Parked(text) => text,
+            Self::Returned { text, .. } | Self::Parked(text) | Self::Image(text) => text,
         }
     }
 }
@@ -1715,6 +1716,21 @@ impl BottomPane {
         self.restore_next_draft();
     }
 
+    pub(crate) fn restore_separate_draft(&mut self, text: String) {
+        // This draft carries an attachment marker and must never merge with another prompt.
+        if self.composer.is_empty() {
+            self.replace_composer_text(&text);
+        } else {
+            self.restored_drafts.push_front(UnsentDraft::Image(text));
+        }
+    }
+
+    pub(crate) fn has_parked_draft_containing(&self, marker: &str) -> bool {
+        self.restored_drafts
+            .iter()
+            .any(|draft| draft.text().contains(marker))
+    }
+
     pub(crate) fn restore_scoped_input(&mut self, text: String, scope: Arc<RootIntentScope>) {
         if !text.trim().is_empty() {
             self.restored_drafts.push_back(UnsentDraft::Returned {
@@ -1730,7 +1746,9 @@ impl BottomPane {
             UnsentDraft::Returned {
                 scope: Some(scope), ..
             } => self.root_scope_visible(scope),
-            UnsentDraft::Returned { scope: None, .. } | UnsentDraft::Parked(_) => true,
+            UnsentDraft::Returned { scope: None, .. }
+            | UnsentDraft::Parked(_)
+            | UnsentDraft::Image(_) => true,
         }
     }
 
@@ -1758,12 +1776,11 @@ impl BottomPane {
         let had_visible_draft = !raw.is_empty();
         let mut changed = false;
         let compatible = if !had_visible_draft {
-            raw = visible_suffix
-                .pop_front()
-                .expect("visible draft")
-                .into_text();
+            let first = visible_suffix.pop_front().expect("visible draft");
+            let mergeable = !matches!(first, UnsentDraft::Image(_));
+            raw = first.into_text();
             changed = true;
-            conversation(&raw)
+            mergeable && conversation(&raw)
         } else {
             conversation(&self.composer.expanded_raw_text())
         };
@@ -1773,6 +1790,7 @@ impl BottomPane {
             // longer occupy a command boundary in the combined conversation.
             while let Some(draft) = visible_suffix.front() {
                 if !self.draft_is_visible(draft)
+                    || matches!(draft, UnsentDraft::Image(_))
                     || (had_visible_draft && matches!(draft, UnsentDraft::Parked(_)))
                     || !conversation(draft.text())
                 {
@@ -2002,9 +2020,13 @@ impl BottomPane {
     }
 
     pub(crate) fn current_model_catalog(&self) -> &[astra_services::ModelListItemResponse] {
+        self.loaded_model_catalog().unwrap_or_default()
+    }
+
+    pub(crate) fn loaded_model_catalog(&self) -> Option<&[astra_services::ModelListItemResponse]> {
         match &self.model_catalog {
-            Some(ModelCatalogState::Ready(rows)) => rows,
-            _ => &[],
+            Some(ModelCatalogState::Ready(rows)) => Some(rows),
+            _ => None,
         }
     }
 
