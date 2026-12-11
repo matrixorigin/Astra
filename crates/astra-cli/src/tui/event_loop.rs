@@ -637,10 +637,28 @@ fn reset_auth_chat_projection(
     state: &crate::SessionState,
     chat_widget: &mut chat_widget::ChatWidget,
 ) {
+    reset_auth_chat_projection_with_title(
+        changed,
+        state,
+        chat_widget,
+        super::terminal::set_session_title,
+    );
+}
+
+fn reset_auth_chat_projection_with_title(
+    changed: bool,
+    state: &crate::SessionState,
+    chat_widget: &mut chat_widget::ChatWidget,
+    set_title: impl FnOnce(Option<&str>),
+) {
     if changed {
         *chat_widget = chat_widget::ChatWidget::new(String::new());
         sync_explain_presentation(chat_widget, state);
     }
+    // Browser and password login both reach this after the identity commit.
+    // Same-account login reasserts the saved name; an owner change clears only
+    // a title that Astra owns.
+    set_title(state.session_name.as_deref());
 }
 
 fn restore_login_identity_services(
@@ -9796,6 +9814,7 @@ pub(crate) async fn run_tui_session(
             return Err(format!("TUI init failed: {error}"));
         }
     };
+    super::terminal::set_session_title(state.session_name.as_deref());
     startup_terminal.handoff();
     let session_shutdown_token = tokio_util::sync::CancellationToken::new();
     let shutdown_monitor_token = session_shutdown_token.clone();
@@ -14514,6 +14533,8 @@ pub(crate) async fn run_tui_session(
                                                     "Could not resume session: {error}"
                                                 )),
                                             );
+                                        } else {
+                                            super::terminal::set_session_title(state.session_name.as_deref());
                                         }
                                         bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
                                         let session_rebound = state.session_id != pre_sid
@@ -32757,6 +32778,26 @@ mod tests {
         commit_submission_projection(&mut widget, "retained prompt");
         reset_auth_chat_projection(false, &state, &mut widget);
         assert_eq!(widget.last_user_text().as_deref(), Some("retained prompt"));
+    }
+
+    #[test]
+    fn authentication_projection_refreshes_title_for_same_owner_and_owner_change() {
+        let mut state = crate::SessionState::default();
+        state.session_name = Some("same-account".into());
+        let mut widget = chat_widget::ChatWidget::new("same-owner-session");
+        let mut titles = Vec::new();
+
+        reset_auth_chat_projection_with_title(false, &state, &mut widget, |name| {
+            titles.push(name.map(str::to_owned));
+        });
+
+        // The committed owner change resets the session name before this hook.
+        state.session_name = None;
+        reset_auth_chat_projection_with_title(true, &state, &mut widget, |name| {
+            titles.push(name.map(str::to_owned));
+        });
+
+        assert_eq!(titles, vec![Some("same-account".to_string()), None]);
     }
 
     #[serial_test::serial]

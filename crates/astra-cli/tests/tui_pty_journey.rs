@@ -1768,8 +1768,17 @@ async fn deferred_plan_keeps_later_guidance_behind_earlier_messages() {
         assert!(sent_rx.try_recv().is_err());
         astra.paste_and_submit("/plan inspect first");
         astra.wait_for("Plan queued behind earlier input", UI_TRANSITION_TIMEOUT);
-        astra.paste_and_submit("later question");
+        astra.write(b"\x1b[200~later question\x1b[201~");
         astra.wait_for("later question", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\r");
+        // The pending preview can fold this message behind earlier input.
+        // Wait for the composer to acknowledge submission and then verify the
+        // exact message and ordering using the requests and applied events.
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+        assert!(
+            sent_rx.try_recv().is_err(),
+            "later question overtook earlier guidance"
+        );
         assert!(
             permission_rx.try_recv().is_err(),
             "plan mode cannot overtake earlier guidance"

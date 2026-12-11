@@ -92,7 +92,7 @@ fn title_line(disco: &SessionDiscovery) -> Line<'static> {
     Line::from(spans)
 }
 
-fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane: bool) {
+fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, two_pane: bool) {
     let dim = Style::default().fg(Color::DarkGray);
     let matches = disco.matches();
     let selected = disco.selected().unwrap_or(0);
@@ -132,12 +132,19 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane
         let turns = format!("{} turns", entry.turn_count);
         let cwd = shorten_path(&entry.cwd, 30);
         let summary = entry
-            .summary
+            .name
             .as_deref()
+            .or(entry.summary.as_deref())
             .unwrap_or("(no summary)")
             .to_string();
 
         let mut header_spans: Vec<Span<'static>> = vec![gutter];
+        if entry.persistence_warning.is_some() {
+            header_spans.push(Span::styled(
+                "Persistence degraded · ",
+                Style::default().fg(Color::Yellow),
+            ));
+        }
         header_spans.push(Span::styled(summary, summary_style));
         let mut meta_spans: Vec<Span<'static>> = vec![Span::raw("    ")];
         meta_spans.push(Span::styled(
@@ -148,6 +155,12 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane
         meta_spans.push(Span::styled(turns, primary_style));
         meta_spans.push(Span::styled(" · ", dim));
         meta_spans.push(Span::styled(cwd, primary_style));
+        if !two_pane && let Some(warning) = &entry.persistence_warning {
+            meta_spans = vec![
+                Span::raw("    "),
+                Span::styled(warning.clone(), Style::default().fg(Color::Yellow)),
+            ];
+        }
         let mut header_line = Line::from(header_spans);
         let mut summary_line = Line::from(meta_spans);
         if is_selected {
@@ -159,9 +172,8 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, _two_pane
         lines.push(summary_line);
     }
 
-    Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .render(area, buf);
+    // The navigation window allocates exactly two rows to each entry.
+    Paragraph::new(lines).render(area, buf);
 }
 
 fn render_detail(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer) {
@@ -211,6 +223,12 @@ fn render_detail(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer) {
     }
     lines.push(Line::from(tail));
 
+    if let Some(warning) = entry.persistence_warning.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("Persistence degraded: {warning}"),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
     if let Some(sum) = entry.summary.as_deref() {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(sum.to_string(), dim)));
@@ -326,7 +344,9 @@ mod tests {
             tokens_in: tin,
             tokens_out: tout,
             cost_usd: cost,
+            name: None,
             summary: Some(sum.into()),
+            persistence_warning: None,
             status: "completed".into(),
             model: "sonnet-4.6".into(),
             updated_at: iso.into(),
@@ -385,6 +405,53 @@ mod tests {
     fn render_picker(d: &SessionDiscovery, w: u16, h: u16) -> String {
         let buf = draw_widget(PickerWidget(d), w, h);
         buffer_to_string(&buf)
+    }
+
+    #[test]
+    fn named_session_shows_persistence_warning_even_without_details_pane() {
+        let mut entry = mk(
+            "s",
+            "~/astra",
+            "main",
+            1,
+            0,
+            0,
+            None,
+            "task summary",
+            "2024-01-15T10:00:00Z",
+        );
+        entry.name = Some("Named task".into());
+        entry.persistence_warning = Some("failed to append turn event".into());
+        let picker = SessionDiscovery::new(StaticSessionSource::new(vec![entry]), 10);
+        let narrow = render_picker(&picker, 60, 10);
+        assert!(
+            narrow.contains("Persistence degraded")
+                && narrow.contains("Named task")
+                && narrow.contains("failed to append turn event"),
+            "{narrow}"
+        );
+        let wide = render_picker(&picker, 160, 14);
+        assert!(
+            wide.contains("failed to append turn event") && wide.contains("task summary"),
+            "{wide}"
+        );
+    }
+
+    #[test]
+    fn long_names_keep_the_selected_session_visible() {
+        let mut entries: Vec<_> = fixture().matches().into_iter().cloned().collect();
+        entries[0].name = Some("名前 long session ".repeat(15));
+        let mut picker = SessionDiscovery::new(StaticSessionSource::new(entries), 10);
+        picker.move_down();
+        picker.move_down();
+        let selected = picker.selected_entry().unwrap().summary.as_deref().unwrap();
+        let screen = render_picker(&picker, 80, 8);
+        assert!(
+            screen
+                .lines()
+                .any(|line| line.contains('▌') && line.contains(selected)),
+            "{screen}"
+        );
     }
 
     #[test]

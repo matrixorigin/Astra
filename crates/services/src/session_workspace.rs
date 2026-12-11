@@ -302,6 +302,9 @@ pub struct WorkspaceMetadata {
     /// predates mode persistence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// User-assigned local display name for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     /// ISO 8601 creation timestamp.
     pub created_at: String,
     /// ISO 8601 last-updated timestamp.
@@ -470,6 +473,7 @@ impl WorkspaceMetadata {
             model: astra_core::model_override::normalize_model_override(Some(model))
                 .map(str::to_string),
             permission_mode: None,
+            session_name: None,
             created_at: now.clone(),
             updated_at: now,
             turn_count: 0,
@@ -514,6 +518,7 @@ impl WorkspaceMetadata {
             model: astra_core::model_override::normalize_model_override(Some(model))
                 .map(str::to_string),
             permission_mode: None,
+            session_name: None,
             created_at: now.clone(),
             updated_at: now,
             turn_count: 0,
@@ -649,9 +654,11 @@ pub fn write_workspace(metadata: &WorkspaceMetadata) -> std::io::Result<()> {
     let _lock = lock_workspace(&dir)?;
     let mut candidate = metadata.clone();
     if let Some(current) = read_workspace_optional(&metadata.session_id)? {
-        // Worktree selection is changed atomically by its owner. A stale
-        // whole-session snapshot must not overwrite that selection.
+        // Worktree selection and display names are changed atomically by their
+        // explicit writers. A stale whole-session snapshot must not overwrite
+        // either field after another runtime has committed an update.
         candidate.selected_worktree = current.selected_worktree;
+        candidate.session_name = current.session_name;
         candidate.cwd = current.cwd;
         candidate.tuned_config_json = current.tuned_config_json;
         candidate.config_mutation_revision = current.config_mutation_revision;
@@ -2383,6 +2390,40 @@ mod tests {
         assert_eq!(workspace.status, "completed");
         assert_eq!(workspace.tuned_config_json.as_deref(), Some("owned"));
         assert_eq!(workspace.config_mutation_revision, 1);
+    }
+
+    #[test]
+    #[serial_test::serial(process_journal_dir_guard)]
+    fn stale_snapshot_preserves_concurrently_renamed_session_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let sessions_dir = temp.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let _guard = ProcessJournalDirGuard::new(&sessions_dir);
+        let session_id = "workspace-stale-session-name";
+        let mut initial = WorkspaceMetadata::new(session_id, "gpt-5");
+        initial.session_name = Some("before".into());
+        write_workspace(&initial).unwrap();
+
+        // Window A reads the old snapshot before window B commits a rename.
+        let mut stale_snapshot = read_workspace(session_id).unwrap();
+        update_existing_workspace(session_id, |workspace| {
+            workspace.session_name = Some("after".into());
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            read_workspace(session_id).unwrap().session_name.as_deref(),
+            Some("after")
+        );
+
+        // Window A subsequently writes its stale snapshot for an unrelated
+        // field. The committed rename must survive that write.
+        stale_snapshot.turn_count = 7;
+        write_workspace(&stale_snapshot).unwrap();
+
+        let current = read_workspace(session_id).unwrap();
+        assert_eq!(current.session_name.as_deref(), Some("after"));
+        assert_eq!(current.turn_count, 7);
     }
 
     #[test]

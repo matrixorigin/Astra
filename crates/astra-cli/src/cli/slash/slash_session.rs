@@ -752,13 +752,61 @@ fn load_prepared_workspace_restore(
     prepared_workspace_restore_from_workspace(workspace, state)
 }
 
-fn apply_prepared_workspace_restore(state: &mut SessionState, prepared: &PreparedWorkspaceRestore) {
+fn apply_prepared_workspace_restore(
+    state: &mut SessionState,
+    prepared: &PreparedWorkspaceRestore,
+    session_id: &str,
+    projection_owner: Option<&astra_services::OwnerScope>,
+) {
+    // The prepared workspace can predate a rename in another terminal. Read
+    // the saved label after the restore write and rebind have completed.
+    let saved = match projection_owner {
+        Some(owner) => session_workspace::read_workspace_optional_for_owner(owner, session_id),
+        None => session_workspace::read_workspace_optional(session_id),
+    };
+    state.session_name = match saved {
+        Ok(Some(workspace)) => workspace.session_name,
+        Ok(None) => prepared
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.session_name.clone()),
+        Err(error) => {
+            tracing::warn!(%error, "could not read saved session name after resume");
+            None
+        }
+    };
     state.session_persistence_error = prepared.session_persistence_error.clone();
     session_startup::apply_session_runtime_config(
         state,
         prepared.runtime_config.clone(),
         prepared.config_version_id.clone(),
     );
+}
+
+/// Persist a display-name change before exposing it to the active session.
+/// Older sessions without workspace metadata remain resumable, but cannot be
+/// renamed until their local metadata has been rebuilt.
+pub(crate) fn rename_session(
+    state: &mut SessionState,
+    requested_name: &str,
+) -> Result<String, String> {
+    let name = requested_name.trim();
+    if name.is_empty() {
+        return Err("Usage: /rename <name>".to_string());
+    }
+    let session_id = state
+        .session_id
+        .clone()
+        .ok_or_else(|| "No active session to rename".to_string())?;
+    let updated = session_workspace::update_existing_workspace(&session_id, |workspace| {
+        workspace.session_name = Some(name.to_string());
+    })
+    .map_err(|error| format!("could not save session name: {error}"))?;
+    if updated.is_none() {
+        return Err("Local session metadata is unavailable; resume the session to rebuild it before renaming".to_string());
+    }
+    state.session_name = Some(name.to_string());
+    Ok(name.to_string())
 }
 
 fn persist_resumed_workspace_metadata(
@@ -1420,7 +1468,12 @@ async fn apply_restored_session(
                 .map(|model| model.to_string().into());
         }
     }
-    apply_prepared_workspace_restore(state, &prepared_workspace);
+    apply_prepared_workspace_restore(
+        state,
+        &prepared_workspace,
+        &restored.session_id,
+        use_server_canonical.then_some(&restored_owner.owner_scope),
+    );
 
     if let Some(step_restored) = step_restored {
         let summary = astra_pipeline::step_restore::restore_summary(&step_restored);
@@ -1616,7 +1669,7 @@ mod resume_tests {
     use super::{
         apply_heavy_checkpoint_fallback, apply_restored_session, apply_resume_recovery_state,
         build_step_resume_guidance, restore_session_into_state, resume_persistence_warning,
-        session_restore_client,
+        session_restore_client, session_startup,
     };
     use crate::cli::permission_manager::PermissionMode;
     use crate::cli::session::session_state::SessionState;
@@ -3555,6 +3608,11 @@ mod resume_tests {
         ws.discovered_skills = vec!["session-recovery".to_string()];
         ws.last_persistence_error = Some("failed to append turn event".to_string());
         session_workspace::write_workspace(&ws).unwrap();
+        session_workspace::update_existing_workspace(&session_id, |workspace| {
+            workspace.session_name = Some("模型-catalog-debug".to_string());
+        })
+        .unwrap()
+        .unwrap();
 
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let mut state = SessionState {
@@ -3601,6 +3659,91 @@ mod resume_tests {
         assert!(
             state.journal.is_some(),
             "switch should initialize a journal"
+        );
+        assert_eq!(state.session_name.as_deref(), Some("模型-catalog-debug"));
+
+        let renamed = super::rename_session(&mut state, "renamed 模型").unwrap();
+        assert_eq!(renamed, "renamed 模型");
+        assert_eq!(state.session_name.as_deref(), Some("renamed 模型"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("renamed 模型")
+        );
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn restore_publishes_name_saved_after_preparation() {
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let sid = "concurrent-resume-rename";
+        let mut state = crate::cli::session::session_state::SessionState::default();
+        let mut workspace = session_workspace::WorkspaceMetadata::new(sid, "default");
+        workspace.session_name = Some("Before rename".into());
+        session_workspace::write_workspace(&workspace).unwrap();
+        let prepared =
+            super::prepared_workspace_restore_from_workspace(Some(workspace), &state).unwrap();
+        session_workspace::update_existing_workspace(sid, |workspace| {
+            workspace.session_name = Some("Current name".into());
+        })
+        .unwrap();
+
+        super::apply_prepared_workspace_restore(&mut state, &prepared, sid, None);
+        assert_eq!(state.session_name.as_deref(), Some("Current name"));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn explicit_launch_name_overrides_restored_workspace_name() {
+        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default", None,
+        )
+        .unwrap();
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let _creds_guard = crate::tests::isolate_credentials();
+        let _token_guard = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let session_id = format!("launch-name-override-{}", uuid::Uuid::new_v4());
+        write_local_resumable_session(&session_id, 2);
+
+        session_workspace::update_existing_workspace(&session_id, |workspace| {
+            workspace.session_name = Some("saved-label".to_string());
+        })
+        .unwrap()
+        .unwrap();
+
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
+        let mut state = SessionState {
+            session_name: Some("new-label".into()),
+            ..Default::default()
+        };
+        restore_session_into_state(&session_id, None, &api, &mut state)
+            .await
+            .expect("local resume should restore the saved workspace");
+
+        // Restore remains authoritative until startup applies the explicit
+        // launch override. Interactive resume stops at this saved label.
+        assert_eq!(state.session_name.as_deref(), Some("saved-label"));
+        session_startup::apply_launch_name_after_restore(&mut state, Some("new-label")).unwrap();
+        assert_eq!(state.session_name.as_deref(), Some("new-label"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("new-label")
+        );
+
+        // An unnamed launch must not erase the override on a later restore.
+        session_startup::apply_launch_name_after_restore(&mut state, None).unwrap();
+        assert_eq!(state.session_name.as_deref(), Some("new-label"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("new-label")
         );
     }
 

@@ -1119,6 +1119,18 @@ fn prepare_session_auth_transition(
     ))
 }
 
+fn reset_session_for_login(state: &mut SessionState) {
+    let initial_name = (state.ingestion_user_id.is_none()
+        && state.session_id.is_none()
+        && state.turn == 0
+        && state.session_name == state.cli_context.session_name)
+        .then(|| state.session_name.take())
+        .flatten();
+    state.reset_for_new_session();
+    state.clear_session_id();
+    state.session_name = initial_name;
+}
+
 fn commit_session_auth_transition(
     prepared: PreparedAuthTransition,
     account_id: &str,
@@ -1129,8 +1141,7 @@ fn commit_session_auth_transition(
         // Discard the old Offering and reload interactive preferences for the new owner.
         state.model = state.model.as_deref().map(|name| name.to_string().into());
         state.agent_spawner = None;
-        state.reset_for_new_session();
-        state.clear_session_id();
+        reset_session_for_login(state);
         state.reset_account_model_preference();
         state.ingestion_user_id = Some(account_id.to_owned());
         crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
@@ -1223,8 +1234,7 @@ pub(crate) fn commit_browser_session_identity(
     user_id: &str,
 ) -> Result<(), String> {
     if owner_changed {
-        state.reset_for_new_session();
-        state.clear_session_id();
+        reset_session_for_login(state);
         state.model = None;
         state.reset_account_model_preference();
     }
@@ -1568,6 +1578,18 @@ mod tests {
     use crate::cli::session::session_state::SessionState;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn first_sign_in_keeps_only_an_unbound_launch_name() {
+        let mut state = SessionState::default();
+        state.cli_context.session_name = Some("incident".into());
+        state.session_name = state.cli_context.session_name.clone();
+        super::reset_session_for_login(&mut state);
+        assert_eq!(state.session_name.as_deref(), Some("incident"));
+        state.set_session_id("previous");
+        super::reset_session_for_login(&mut state);
+        assert!(state.session_name.is_none());
+    }
 
     #[serial_test::serial]
     #[tokio::test]
