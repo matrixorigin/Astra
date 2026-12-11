@@ -2361,13 +2361,29 @@ fn apply_one_event(
                                     | DurableRunTerminalStatus::Cancelled
                             )
                         {
-                            let same_root_failure = !accum.pending_attempt_error
-                                && accum.has_final_error()
-                                && terminal.status == DurableRunTerminalStatus::Failed
-                                && terminal.error_kind == accum.error_kind
-                                && terminal.error.as_deref() == accum.error_message.as_deref()
-                                && event.get("error_code").and_then(Value::as_str)
-                                    == accum.error_code.as_deref();
+                            let prior_error_kind = accum.error_kind.or_else(|| {
+                                accum
+                                    .error_code
+                                    .as_deref()
+                                    .and_then(astra_core::ErrorKind::parse_tag)
+                            });
+                            let terminal_error_code =
+                                event.get("error_code").and_then(Value::as_str);
+                            // A typed owner terminal can confirm an earlier attempt-shaped
+                            // error as the root failure; do not discard its metadata merely
+                            // because the pre-terminal error was still marked pending.
+                            let same_root_failure = accum.error_message.is_some()
+                                && terminal
+                                    .error_kind
+                                    .is_none_or(|kind| Some(kind) == prior_error_kind)
+                                && terminal.error.as_deref().is_none_or(|message| {
+                                    Some(message) == accum.error_message.as_deref()
+                                })
+                                && terminal_error_code
+                                    .is_none_or(|code| Some(code) == accum.error_code.as_deref())
+                                && (terminal.error_kind.is_some()
+                                    || terminal.error.is_some()
+                                    || terminal_error_code.is_some());
                             let metadata = event_error_metadata(event);
                             if metadata.is_some() || !same_root_failure {
                                 accum.error_metadata = metadata;
