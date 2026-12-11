@@ -11335,7 +11335,7 @@ pub(crate) mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 2,
-                turns_completed: 3,
+                turns_completed: Some(3),
                 remaining_turns: 0,
                 error_detail: None,
                 stall_signal: None,

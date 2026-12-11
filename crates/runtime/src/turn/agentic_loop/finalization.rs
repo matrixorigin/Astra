@@ -1494,7 +1494,7 @@ mod tests {
             astra_turn_core::interruption::InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 8,
-                turns_completed: 12,
+                turns_completed: Some(12),
                 remaining_turns: 0,
                 error_detail: Some("prompt budget remained above the configured rail".into()),
                 stall_signal: None,
@@ -1547,7 +1547,7 @@ mod tests {
             astra_turn_core::interruption::InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 2,
-                turns_completed: 3,
+                turns_completed: Some(3),
                 remaining_turns: 0,
                 error_detail: Some("typed completion action was not satisfied".into()),
                 stall_signal: None,
@@ -1608,7 +1608,7 @@ mod tests {
             astra_turn_core::interruption::InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 2,
-                turns_completed: 3,
+                turns_completed: Some(3),
                 remaining_turns: 0,
                 error_detail: Some("completion action ran but remains unverified".into()),
                 stall_signal: None,
@@ -1718,7 +1718,7 @@ mod tests {
             astra_turn_core::interruption::InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 2,
-                turns_completed: 4,
+                turns_completed: Some(4),
                 remaining_turns: 0,
                 error_detail: None,
                 stall_signal: None,
@@ -1775,7 +1775,7 @@ mod tests {
             astra_turn_core::interruption::InterruptionStateSummary {
                 has_checkpoint: false,
                 tool_calls_completed: 2,
-                turns_completed: 3,
+                turns_completed: Some(3),
                 remaining_turns: 0,
                 error_detail: Some("forced for test".to_string()),
                 stall_signal: None,
@@ -1895,7 +1895,7 @@ mod tests {
             astra_turn_core::interruption::InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 1,
-                turns_completed: 1,
+                turns_completed: Some(1),
                 remaining_turns: 3,
                 error_detail: Some("credential refresh required".to_string()),
                 stall_signal: None,
@@ -2264,7 +2264,7 @@ mod tests {
             astra_turn_core::interruption::InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 5,
-                turns_completed: 7,
+                turns_completed: Some(7),
                 remaining_turns: 0,
                 error_detail: Some("Infrastructure round limit reached: 240/240 rounds".into()),
                 stall_signal: Some("single_tool_streak=9".to_string()),
@@ -2310,7 +2310,7 @@ mod tests {
                 astra_turn_core::interruption::InterruptionStateSummary {
                     has_checkpoint: true,
                     tool_calls_completed: 2,
-                    turns_completed: 3,
+                    turns_completed: Some(3),
                     remaining_turns: 4,
                     error_detail: Some("typed completion action was not satisfied".into()),
                     stall_signal: None,

@@ -1048,7 +1048,10 @@ async fn stream_chat_sse_inner(
             .as_mut()
             .map(|b| b.drain())
             .unwrap_or_default(),
-        llm_rounds: Some(state.llm_rounds_completed),
+        llm_rounds: state
+            .remote_summary
+            .as_ref()
+            .map(|summary| summary.llm_rounds),
         token_usage_coverage,
         interruption: state.interruption.as_ref().map(|i| i.to_json()),
         server_terminal_unverified: state.stall.server_terminal_unverified,

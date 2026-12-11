@@ -266,7 +266,7 @@ pub(crate) fn build_stream_result(ctx: StreamResultBuild<'_>) -> StreamResult {
                 "user_message": "Tool execution did not produce a complete canonical terminal aggregate.",
                 "has_checkpoint": false,
                 "tool_calls_completed": tool_ledger_aggregate.terminal,
-                "turns_completed": 0,
+                "turns_completed": llm_rounds,
                 "remaining_turns": 0,
                 "error_detail": "canonical tool result classes do not close against the logical tool-call count",
             }));

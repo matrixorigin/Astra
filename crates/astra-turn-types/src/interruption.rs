@@ -189,6 +189,54 @@ impl InterruptionKind {
     }
 }
 
+/// Public, bounded reasons for an incomplete execution. These are facts, not
+/// additional lifecycle states; raw provider/runtime diagnostics remain private.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterruptionReason {
+    OutputLimit,
+    ExecutionSliceEnded,
+    VerificationIncomplete,
+    RequiredActionIncomplete,
+    EvidenceUnavailable,
+}
+
+impl InterruptionReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OutputLimit => "output_limit",
+            Self::ExecutionSliceEnded => "execution_slice_ended",
+            Self::VerificationIncomplete => "verification_incomplete",
+            Self::RequiredActionIncomplete => "required_action_incomplete",
+            Self::EvidenceUnavailable => "evidence_unavailable",
+        }
+    }
+
+    fn user_description(self) -> &'static str {
+        match self {
+            Self::OutputLimit => "The model response reached its output limit before completing.",
+            Self::ExecutionSliceEnded => "The execution slice ended before the work completed.",
+            Self::VerificationIncomplete => "A required verification did not complete.",
+            Self::RequiredActionIncomplete => "A required action or result remains incomplete.",
+            Self::EvidenceUnavailable => "The execution evidence could not be confirmed.",
+        }
+    }
+}
+
+fn safe_reason_tag(reason: &str) -> bool {
+    !reason.is_empty()
+        && reason.len() <= 128
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn deserialize_reason<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|reason| safe_reason_tag(reason)))
+}
+
 /// What the caller should do after an interruption.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -265,6 +313,13 @@ impl ResumeMode {
 pub struct InterruptionRecord {
     /// Classification of the interruption.
     pub kind: InterruptionKind,
+    /// Safe, machine-readable detail when the interruption kind is broad.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_reason"
+    )]
+    pub reason: Option<String>,
     /// Recommended next action for the caller.
     pub resume_action: ResumeAction,
     /// Runtime execution mode for the next resumed turn.
@@ -274,8 +329,8 @@ pub struct InterruptionRecord {
     pub has_checkpoint: bool,
     /// Number of tool calls completed before the interruption.
     pub tool_calls_completed: u32,
-    /// Agentic turns completed before the interruption.
-    pub turns_completed: u32,
+    /// Agentic turns completed before the interruption, when observed.
+    pub turns_completed: Option<u32>,
     /// Remaining turns in the budget (0 for budget exhaustion).
     pub remaining_turns: u32,
     /// Optional error message from the provider/runtime.
@@ -308,6 +363,7 @@ impl InterruptionRecord {
         let mut public = self.clone();
         public.error_detail = None;
         public.stall_signal = None;
+        public.reason = public.reason.filter(|reason| safe_reason_tag(reason));
         public
     }
 
@@ -321,6 +377,7 @@ impl InterruptionRecord {
         let resume_mode = ResumeMode::default_for_interruption(kind);
         Self {
             kind,
+            reason: None,
             resume_action,
             resume_mode,
             has_checkpoint: state_summary.has_checkpoint,
@@ -334,6 +391,17 @@ impl InterruptionRecord {
                 &state_summary.resume_restricted_tools,
             ),
         }
+    }
+
+    /// Attach a public reason without exposing the private diagnostic text.
+    #[must_use]
+    pub fn with_reason(mut self, reason: InterruptionReason) -> Self {
+        self.reason = Some(reason.label().to_string());
+        self.user_message = match self.user_message.strip_prefix(self.kind.user_description()) {
+            Some(rest) => format!("{}{rest}", reason.user_description()),
+            None => format!("{} {}", reason.user_description(), self.user_message),
+        };
+        self
     }
 
     /// Attach a stall-signal breadcrumb (builder style). Typically
@@ -360,6 +428,9 @@ impl InterruptionRecord {
             "error_detail": self.error_detail,
             "user_message": self.user_message,
         });
+        if let Some(reason) = self.reason.as_ref() {
+            v["reason"] = serde_json::json!(reason);
+        }
         if let Some(ref sig) = self.stall_signal
             && let Some(obj) = v.as_object_mut()
         {
@@ -478,7 +549,7 @@ impl InterruptionRecord {
 pub struct InterruptionStateSummary {
     pub has_checkpoint: bool,
     pub tool_calls_completed: u32,
-    pub turns_completed: u32,
+    pub turns_completed: Option<u32>,
     pub remaining_turns: u32,
     pub error_detail: Option<String>,
     /// Optional stall-signal breadcrumb. See
@@ -608,7 +679,7 @@ fn summarize_stall_signal_for_user(signal: &str) -> Option<StallSummary> {
 struct ResumeInput<'j> {
     kind: &'j str,
     resume_mode: ResumeMode,
-    turns: u64,
+    turns: Option<u64>,
     tool_calls: u64,
     has_checkpoint: bool,
     user_msg: &'j str,
@@ -621,10 +692,7 @@ impl<'j> ResumeInput<'j> {
     fn from_json(v: &'j serde_json::Value) -> Option<Self> {
         let kind = v.get("kind")?.as_str()?;
         let resume_mode = ResumeMode::from_json_value(v.get("resume_mode"), kind);
-        let turns = v
-            .get("turns_completed")
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0);
+        let turns = v.get("turns_completed").and_then(|x| x.as_u64());
         let tool_calls = v
             .get("tool_calls_completed")
             .and_then(|x| x.as_u64())
@@ -687,12 +755,21 @@ pub fn build_resume_guidance_with_context(
     );
     use std::fmt::Write;
     writeln!(g, "  Reason: {}", inp.kind).ok();
-    writeln!(
-        g,
-        "  Progress: {} turn(s), {} tool call(s) completed",
-        inp.turns, inp.tool_calls
-    )
-    .ok();
+    if let Some(turns) = inp.turns {
+        writeln!(
+            g,
+            "  Progress: {turns} turn(s), {} tool call(s) completed",
+            inp.tool_calls
+        )
+        .ok();
+    } else {
+        writeln!(
+            g,
+            "  Progress: turn count unknown, {} tool call(s) completed",
+            inp.tool_calls
+        )
+        .ok();
+    }
     if inp.has_checkpoint {
         g.push_str("  Checkpoint: saved — prior tool results are preserved in context\n");
     }
@@ -1061,7 +1138,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 5,
-                turns_completed: 15,
+                turns_completed: Some(15),
                 remaining_turns: 0,
                 error_detail: None,
                 stall_signal: None,
@@ -1133,7 +1210,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 5,
-                turns_completed: 3,
+                turns_completed: Some(3),
                 remaining_turns: 4,
                 error_detail: Some("agentic loop completed without final text".to_string()),
                 stall_signal: None,
@@ -1164,7 +1241,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 3,
-                turns_completed: 2,
+                turns_completed: Some(2),
                 remaining_turns: 8,
                 error_detail: Some("429 Too Many Requests".to_string()),
                 stall_signal: None,
@@ -1187,7 +1264,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 10,
-                turns_completed: 5,
+                turns_completed: Some(5),
                 remaining_turns: 5,
                 error_detail: Some("context_length_exceeded".to_string()),
                 stall_signal: None,
@@ -1204,7 +1281,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 20,
-                turns_completed: 14,
+                turns_completed: Some(14),
                 remaining_turns: 0,
                 error_detail: None,
                 stall_signal: Some("exploration_family=read;streak=5".to_string()),
@@ -1226,7 +1303,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 28,
-                turns_completed: 16,
+                turns_completed: Some(16),
                 remaining_turns: 134,
                 error_detail: None,
                 stall_signal: Some("exploration_family=read;streak=6".to_string()),
@@ -1251,7 +1328,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: false,
                 tool_calls_completed: 43,
-                turns_completed: 37,
+                turns_completed: Some(37),
                 remaining_turns: 2,
                 error_detail: Some(
                     "persistent unresolved tool outcome; internal detail must stay private".into(),
@@ -1278,6 +1355,93 @@ mod tests {
     }
 
     #[test]
+    fn public_incomplete_reason_survives_resume_without_private_diagnostics() {
+        for (reason, code, description) in [
+            (
+                InterruptionReason::OutputLimit,
+                "output_limit",
+                "output limit",
+            ),
+            (
+                InterruptionReason::ExecutionSliceEnded,
+                "execution_slice_ended",
+                "execution slice",
+            ),
+            (
+                InterruptionReason::VerificationIncomplete,
+                "verification_incomplete",
+                "verification",
+            ),
+            (
+                InterruptionReason::RequiredActionIncomplete,
+                "required_action_incomplete",
+                "required action",
+            ),
+            (
+                InterruptionReason::EvidenceUnavailable,
+                "evidence_unavailable",
+                "evidence",
+            ),
+        ] {
+            let record = InterruptionRecord::new(
+                InterruptionKind::ExecutionIncomplete,
+                ResumeAction::ContinueImmediately,
+                InterruptionStateSummary {
+                    error_detail: Some("private provider diagnostic".into()),
+                    ..Default::default()
+                },
+            )
+            .with_reason(reason)
+            .public_projection();
+            let wire = record.to_json();
+            assert_eq!(wire["reason"], code);
+            assert!(wire["error_detail"].is_null());
+            assert!(record.user_message.contains(description));
+            assert!(!record.user_message.contains("private provider diagnostic"));
+            let restored: InterruptionRecord = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(restored.reason.as_deref(), Some(code));
+            let guidance = build_resume_guidance(&wire).unwrap();
+            assert!(guidance.contains(description));
+            assert!(!guidance.contains("private provider diagnostic"));
+        }
+
+        let record = InterruptionRecord::new(
+            InterruptionKind::ExecutionIncomplete,
+            ResumeAction::ContinueImmediately,
+            InterruptionStateSummary::default(),
+        );
+        let mut wire = record.to_json();
+        wire["reason"] = serde_json::json!("remote_tool_receipt_unresolved");
+        let restored: InterruptionRecord = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(restored.to_json()["reason"], wire["reason"]);
+        wire["reason"] = serde_json::json!("private diagnostic with spaces");
+        let restored: InterruptionRecord = serde_json::from_value(wire).unwrap();
+        assert!(restored.reason.is_none());
+    }
+
+    #[test]
+    fn unknown_progress_remains_unknown_in_recovery_guidance() {
+        for turns in [None, Some(0), Some(3)] {
+            let record = InterruptionRecord::new(
+                InterruptionKind::StreamTransport,
+                ResumeAction::ContinueImmediately,
+                InterruptionStateSummary {
+                    turns_completed: turns,
+                    ..Default::default()
+                },
+            );
+            let wire = record.to_json();
+            let restored: InterruptionRecord = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(restored.turns_completed, turns);
+            let guidance = build_resume_guidance(&wire).unwrap();
+            match turns {
+                None => assert!(guidance.contains("turn count unknown")),
+                Some(turns) => assert!(guidance.contains(&format!("{turns} turn(s)"))),
+            }
+        }
+    }
+
+    #[test]
     fn executor_dropped_message_does_not_claim_unsaved_progress() {
         let without_checkpoint = InterruptionRecord::new(
             InterruptionKind::ExecutorDropped,
@@ -1285,7 +1449,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: false,
                 tool_calls_completed: 2,
-                turns_completed: 1,
+                turns_completed: Some(1),
                 remaining_turns: 1,
                 error_detail: Some("worker exited unexpectedly".into()),
                 stall_signal: None,
@@ -1310,7 +1474,7 @@ mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 2,
-                turns_completed: 1,
+                turns_completed: Some(1),
                 remaining_turns: 1,
                 error_detail: None,
                 stall_signal: None,

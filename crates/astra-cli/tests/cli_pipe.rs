@@ -2094,6 +2094,128 @@ fn pipe_model_catalog() -> axum::Json<serde_json::Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_turn_reports_interruption_reason_and_observed_rounds() {
+    use astra_turn_types::interruption::{
+        InterruptionKind, InterruptionReason, InterruptionRecord, InterruptionStateSummary,
+        ResumeAction,
+    };
+    use axum::{
+        Router,
+        routing::{get, post},
+    };
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+
+    const SESSION: &str = "395d819b-81a7-4cc0-9aa8-3666ec1ac194";
+    const RUN: &str = "interrupted-run";
+    for include_summary in [false, true] {
+        let app = Router::new()
+            .route("/sessions", post(|| async { axum::Json(json!({"session_id": SESSION})) }))
+            .route("/agents/edge", post(|| async { axum::Json(json!({"ok": true})) }))
+            .route("/skills", get(|| async { axum::Json(json!({"skills": [], "total": 0, "limit": 100, "next_cursor": null})) }))
+            .route("/models", get(|| async { pipe_model_catalog() }))
+            .route("/chat/stream", post(move || async move {
+                let mut events = vec![
+                    json!({"type":"session_info", "session_id":SESSION, "run_id":RUN}),
+                    json!({"type":"text_delta", "content":"partial answer"}),
+                ];
+                if include_summary {
+                    events.push(json!({"type":"text_done", "full_text":"partial answer"}));
+                    events.push(json!({"type":"run_finished", "run_id":RUN, "owner_generation":1, "status":"completed"}));
+                    events.push(json!({
+                        "type":"turn_complete", "continuation_owner":"server", "has_tool_calls":false,
+                        "tool_calls_count":0, "observation_tool_calls_count":0,
+                        "tools_used":[], "llm_rounds":3,
+                        "tool_ledger_receipt":astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::empty(RUN, 1),
+                    }));
+                } else {
+                    let interruption = InterruptionRecord::new(
+                        InterruptionKind::ExecutionIncomplete,
+                        ResumeAction::ContinueImmediately,
+                        InterruptionStateSummary { turns_completed: Some(2), ..Default::default() },
+                    ).with_reason(InterruptionReason::OutputLimit).public_projection();
+                    events.push(json!({"type":"run_finished", "run_id":RUN, "owner_generation":1,
+                        "status":"failed", "error_code":"execution_incomplete",
+                        "error":interruption.user_message.clone(), "interruption":interruption.to_json()}));
+                }
+                let body = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+                ([
+                    ("content-type", "text/event-stream"),
+                    (astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER, astra_server_types::AGENT_INTERACTION_API_MAJOR),
+                ], body)
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let home = tempfile::tempdir().unwrap();
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"))
+            .args([
+                "--api-url",
+                &base,
+                "--profile",
+                "pipe-e2e",
+                "--model",
+                "mock-model",
+                "--no-instructions",
+                "chat",
+                "--no-resume",
+                "--permission-mode",
+                "bypass",
+                "--json",
+                "-m",
+                "continue",
+            ])
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .env("XDG_CACHE_HOME", home.path().join(".cache"))
+            .env("XDG_DATA_HOME", home.path().join(".local/share"))
+            .env("ASTRA_LOCAL_STATE_ROOT", home.path().join("state"))
+            .env("ASTRA_ACCESS_TOKEN", "offline-fixture-token")
+            .env("ASTRA_API_URL", &base)
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .unwrap();
+        server.abort();
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "invalid output: {error}; stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        assert_eq!(
+            result["final_state"],
+            if include_summary {
+                "completed"
+            } else {
+                "interrupted"
+            },
+            "{result}"
+        );
+        assert_eq!(
+            result["interruption_reason"],
+            if include_summary {
+                Value::Null
+            } else {
+                json!("output_limit")
+            },
+            "{result}"
+        );
+        assert_eq!(
+            result["llm_rounds"],
+            if include_summary {
+                json!(3)
+            } else {
+                Value::Null
+            },
+            "{result}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn headless_hard_failure_preserves_only_the_admitted_root_identity() {
     use axum::{
         Router,
@@ -2291,7 +2413,7 @@ async fn headless_hard_failure_preserves_only_the_admitted_root_identity() {
                         String::from_utf8_lossy(&output.stderr)
                     );
                 }
-                assert_no_completed_turn(home.path().join(".astra/sessions"), SESSION);
+                assert_no_completed_turn(home.path().join(".astra"), SESSION);
                 continue;
             }
             assert_eq!(
@@ -2393,32 +2515,49 @@ async fn headless_hard_failure_preserves_only_the_admitted_root_identity() {
                 assert_eq!(result["llm_rounds"], Value::Null);
                 assert_eq!(result["fresh_prompt_tokens"], 10);
                 assert_eq!(result["completion_tokens"], 5);
-                assert_no_completed_turn(home.path().join(".astra/sessions"), SESSION);
+                assert_no_completed_turn(home.path().join(".astra"), SESSION);
+                if !closed && mode == "chat-json" {
+                    let events = session_journal_events(&home.path().join(".astra"), SESSION);
+                    let interruption = events
+                        .iter()
+                        .find(|event| event["type"] == "interruption_recorded")
+                        .expect("client-side interruption must be recorded");
+                    assert!(interruption["metadata"]["interruption"]["turns_completed"].is_null());
+                }
             }
         }
         server.abort();
     }
 }
 
-fn assert_no_completed_turn(directory: std::path::PathBuf, session_id: &str) {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return;
-    };
-    for entry in entries {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            assert_no_completed_turn(path, session_id);
-        } else if path.file_name().and_then(|name| name.to_str())
-            == Some(&format!("{session_id}.jsonl"))
-        {
-            for line in std::fs::read_to_string(path).unwrap().lines() {
-                let event: serde_json::Value = serde_json::from_str(line).unwrap();
-                assert_ne!(
-                    event["type"], "turn",
-                    "a hard failure must not commit a completed turn"
+fn session_journal_events(directory: &std::path::Path, session_id: &str) -> Vec<serde_json::Value> {
+    let mut events = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                events.extend(session_journal_events(&path, session_id));
+            } else if path.file_name().and_then(|name| name.to_str())
+                == Some(&format!("{session_id}.jsonl"))
+            {
+                events.extend(
+                    std::fs::read_to_string(path)
+                        .unwrap()
+                        .lines()
+                        .map(|line| serde_json::from_str(line).expect("journal event")),
                 );
             }
         }
+    }
+    events
+}
+
+fn assert_no_completed_turn(directory: std::path::PathBuf, session_id: &str) {
+    for event in session_journal_events(&directory, session_id) {
+        assert_ne!(
+            event["type"], "turn",
+            "a hard failure must not commit a completed turn"
+        );
     }
 }
 

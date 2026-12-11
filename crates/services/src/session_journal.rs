@@ -515,20 +515,30 @@ fn prepend_session_start_for_known_state(
     events: &[JournalEvent],
     needs_session_start: bool,
 ) -> Cow<'_, [JournalEvent]> {
+    let Some(session_start) = session_start_for_known_state(events, needs_session_start) else {
+        return Cow::Borrowed(events);
+    };
+    let mut prefixed = Vec::with_capacity(events.len() + 1);
+    prefixed.push(session_start);
+    prefixed.extend(events.iter().cloned());
+    Cow::Owned(prefixed)
+}
+
+fn session_start_for_known_state(
+    events: &[JournalEvent],
+    needs_session_start: bool,
+) -> Option<JournalEvent> {
     if events.is_empty()
         || events
             .iter()
             .any(|event| event.event_type == JournalEventType::SessionStart)
         || !needs_session_start
     {
-        return Cow::Borrowed(events);
+        return None;
     }
-    let Some(seed) = events
+    let seed = events
         .iter()
-        .find(|event| event.event_type != JournalEventType::SessionStart)
-    else {
-        return Cow::Borrowed(events);
-    };
+        .find(|event| event.event_type != JournalEventType::SessionStart)?;
     let mut session_start =
         JournalEvent::session_start(seed.session_id.as_deref(), seed.model.as_deref());
     // Set ts to 1µs before the seed event so SessionStart is guaranteed
@@ -540,10 +550,7 @@ fn prepend_session_start_for_known_state(
     } else {
         session_start.ts = seed.ts.clone();
     }
-    let mut prefixed = Vec::with_capacity(events.len() + 1);
-    prefixed.push(session_start);
-    prefixed.extend(events.iter().cloned());
-    Cow::Owned(prefixed)
+    Some(session_start)
 }
 
 /// Opens a journal file with an exclusive file lock.
@@ -648,7 +655,9 @@ fn open_unlocked_journal_file_with_creation(path: &Path) -> std::io::Result<Open
     })
 }
 
-fn serialize_journal_events(events: &[JournalEvent]) -> std::io::Result<Vec<u8>> {
+fn serialize_journal_events<'a>(
+    events: impl IntoIterator<Item = &'a JournalEvent>,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     for event in events {
         let redacted_event = if matches!(&event.event_type, JournalEventType::AgentTerminated)
@@ -3063,13 +3072,22 @@ impl JournalWriter {
             return Ok(());
         }
         let mut file = open_locked_journal_file(&self.path)?;
-        let events = prepend_session_start_if_needed(&self.path, events)?;
-        let buf = serialize_journal_events(events.as_ref())?;
+        let start = session_start_for_known_state(
+            events,
+            journal_needs_session_start_for_path(&self.path)?,
+        );
+        let buf = serialize_journal_events(start.iter().chain(events.iter()))?;
         file.write_all(&buf)?;
         if sync {
             file.sync_data()?;
         }
-        update_cached_session_start_state_from_events(&self.path, events.as_ref());
+        if start.is_some() {
+            update_cached_session_start_state_from_event(
+                &self.path,
+                &JournalEventType::SessionStart,
+            );
+        }
+        update_cached_session_start_state_from_events(&self.path, events);
         Ok(())
     }
 }
@@ -3129,16 +3147,18 @@ impl LlmRoundRecord {
 
 /// In-memory collector for fine-grained turn events.
 ///
-/// Events are accumulated during a turn and flushed to the journal in a single
-/// IO operation when the turn completes. On interruption, `flush_interrupted`
-/// writes partial data without fsync.
-/// Max events before oldest are evicted (ring-buffer semantics).
-const TURN_EVENT_BUFFER_CAP: usize = 1000;
+/// Keep the beginning and the most recent events in a bounded turn window.
+pub(crate) const TURN_EVENT_BUFFER_CAP: usize = 1000;
+const TURN_EVENT_EARLY_CAP: usize = TURN_EVENT_BUFFER_CAP / 2;
 const TURN_EVENT_DROPPED_META_KEY: &str = "dropped_events_before";
+const TURN_EVENTS_OMITTED_META_KEY: &str = "turn_events_omitted";
 
 pub struct TurnEventBuffer {
     trace_ingestion: Option<(String, String, u64, crate::event_ingestion::IngestionSender)>,
+    early_events: Vec<JournalEvent>,
     events: std::collections::VecDeque<JournalEvent>,
+    journal_owner: Option<OwnerScope>,
+    scope_rejected: bool,
     dropped_events: u64,
     turn_start: std::time::Instant,
     turn_started_at: chrono::DateTime<chrono::Utc>,
@@ -3161,6 +3181,24 @@ pub struct TurnEventBuffer {
     visible_tool_names: Option<Vec<String>>,
 }
 
+struct PreparedTurnEvents {
+    events: Vec<JournalEvent>,
+    original_metadata: Vec<(usize, Option<serde_json::Value>)>,
+}
+
+impl PreparedTurnEvents {
+    fn restore(mut self, buffer: &mut TurnEventBuffer) {
+        for (index, metadata) in self.original_metadata {
+            self.events[index].metadata = metadata;
+        }
+        let tail = self
+            .events
+            .split_off(self.events.len().min(TURN_EVENT_EARLY_CAP));
+        buffer.early_events = self.events;
+        buffer.events = tail.into();
+    }
+}
+
 impl TurnEventBuffer {
     /// Start collecting events for a new turn.
     pub fn begin_turn(session_id: Option<&str>, turn: u32) -> Self {
@@ -3171,7 +3209,10 @@ impl TurnEventBuffer {
     pub fn begin_turn_with_round(session_id: Option<&str>, turn: u32, round: u32) -> Self {
         Self {
             trace_ingestion: None,
+            early_events: Vec::new(),
             events: std::collections::VecDeque::new(),
+            journal_owner: None,
+            scope_rejected: false,
             dropped_events: 0,
             turn_start: std::time::Instant::now(),
             turn_started_at: chrono::Utc::now(),
@@ -3192,7 +3233,10 @@ impl TurnEventBuffer {
     pub fn begin_producer_turn(session_id: Option<&str>, producer_turn: u32) -> Self {
         Self {
             trace_ingestion: None,
+            early_events: Vec::new(),
             events: std::collections::VecDeque::new(),
+            journal_owner: None,
+            scope_rejected: false,
             dropped_events: 0,
             turn_start: std::time::Instant::now(),
             turn_started_at: chrono::Utc::now(),
@@ -3216,22 +3260,29 @@ impl TurnEventBuffer {
         if let Some(existing) = self.session_id.as_deref()
             && existing != session_id
         {
+            self.scope_rejected |= self.journal_owner.is_some();
             return Err(format!(
                 "turn event buffer session mismatch: existing={existing}, incoming={session_id}"
             ));
         }
-        if let Some(conflicting) = self.events.iter().find_map(|event| {
-            event
-                .session_id
-                .as_deref()
-                .filter(|existing| *existing != session_id)
-        }) {
+        if let Some(conflicting) = self
+            .early_events
+            .iter()
+            .chain(&self.events)
+            .find_map(|event| {
+                event
+                    .session_id
+                    .as_deref()
+                    .filter(|existing| *existing != session_id)
+            })
+        {
+            self.scope_rejected |= self.journal_owner.is_some();
             return Err(format!(
                 "buffered event session mismatch: existing={conflicting}, incoming={session_id}"
             ));
         }
         self.session_id = Some(session_id.to_string());
-        for event in &mut self.events {
+        for event in self.early_events.iter_mut().chain(&mut self.events) {
             if event.session_id.is_none() {
                 event.session_id = Some(session_id.to_string());
             }
@@ -3239,12 +3290,61 @@ impl TurnEventBuffer {
         Ok(())
     }
 
-    /// Push event, evicting oldest if buffer is full (ring-buffer semantics).
-    fn push_event(&mut self, event: JournalEvent) {
-        self.events.push_back(event);
-        while self.events.len() > TURN_EVENT_BUFFER_CAP {
-            self.events.pop_front();
-            self.dropped_events = self.dropped_events.saturating_add(1);
+    /// Bind the owner used by the terminal journal flush.
+    pub fn bind_journal_owner(&mut self, user: Option<&str>, session: &str) -> Result<(), String> {
+        if self.journal_owner.is_none()
+            && let Err(error) = self.bind_session_id(session)
+        {
+            self.scope_rejected = true;
+            return Err(error);
+        }
+        let owner = match user {
+            Some(user) => match OwnerScope::user(user) {
+                Ok(owner) => owner,
+                Err(error) => {
+                    self.scope_rejected = true;
+                    return Err(error);
+                }
+            },
+            None => OwnerScope::local_user(),
+        };
+        if self.session_id.as_deref() != Some(session)
+            || self
+                .journal_owner
+                .as_ref()
+                .is_some_and(|bound| bound != &owner)
+            || self
+                .trace_ingestion
+                .as_ref()
+                .is_some_and(|(bound, sid, _, _)| user != Some(bound.as_str()) || sid != session)
+        {
+            self.scope_rejected = true;
+            return Err("turn event journal owner/session mismatch".into());
+        }
+        if self.scope_rejected {
+            return Err("turn event journal binding was rejected".into());
+        }
+        self.journal_owner = Some(owner);
+        Ok(())
+    }
+
+    /// Retain a bounded beginning and tail without performing I/O in the loop.
+    fn push_event(&mut self, mut event: JournalEvent) {
+        if self.journal_owner.is_some() {
+            match (event.session_id.as_deref(), self.session_id.as_deref()) {
+                (None, Some(session)) => event.session_id = Some(session.to_string()),
+                (Some(event_session), Some(session)) if event_session == session => {}
+                _ => self.scope_rejected = true,
+            }
+        }
+        if self.early_events.len() < TURN_EVENT_EARLY_CAP {
+            self.early_events.push(event);
+        } else {
+            if self.events.len() == TURN_EVENT_BUFFER_CAP - TURN_EVENT_EARLY_CAP {
+                self.events.pop_front();
+                self.dropped_events = self.dropped_events.saturating_add(1);
+            }
+            self.events.push_back(event);
         }
     }
 
@@ -3395,37 +3495,41 @@ impl TurnEventBuffer {
 
     /// Number of events collected so far.
     pub fn len(&self) -> usize {
-        self.events.len()
+        self.early_events.len() + self.events.len()
     }
 
-    /// Number of oldest events evicted from the in-memory ring buffer for the
-    /// current turn. When non-zero, any flush/drain result is necessarily
-    /// partial and the first surviving event is annotated with the count.
+    /// Number of events omitted from the bounded window.
     pub fn dropped_events(&self) -> u64 {
         self.dropped_events
     }
 
     /// Whether no events have been collected.
     pub fn is_empty(&self) -> bool {
-        self.events.is_empty()
+        self.early_events.is_empty() && self.events.is_empty()
     }
 
     /// Flush all collected events to the journal (one IO, with fsync).
     pub fn flush(&mut self, writer: &JournalWriter) -> std::io::Result<()> {
-        if self.events.is_empty() {
+        if self.is_empty() {
             return Ok(());
         }
-        self.enqueue_traces(false);
-        self.append_prepared(writer, false)
+        self.require_journal_owner(writer)?;
+        let batch = self.take_prepared(false);
+        self.enqueue_traces(&batch.events);
+        let result = writer.append_bulk(&batch.events);
+        self.finish_flush(batch, result)
     }
 
     /// Best-effort flush on interruption: no fsync, marks events as partial.
     pub fn flush_interrupted(&mut self, writer: &JournalWriter) -> std::io::Result<()> {
-        if self.events.is_empty() {
+        if self.is_empty() {
             return Ok(());
         }
-        self.enqueue_traces(true);
-        self.append_prepared(writer, true)
+        self.require_journal_owner(writer)?;
+        let batch = self.take_prepared(true);
+        self.enqueue_traces(&batch.events);
+        let result = writer.append_bulk_no_sync(&batch.events);
+        self.finish_flush(batch, result)
     }
 
     /// Bind a trusted runtime execution once; never reattribute a retained batch.
@@ -3439,6 +3543,13 @@ impl TurnEventBuffer {
         if user.is_empty() || self.session_id.as_deref() != Some(session) {
             return Err("trace ingestion owner/session mismatch");
         }
+        if self
+            .journal_owner
+            .as_ref()
+            .is_some_and(|owner| owner.id() != user)
+        {
+            return Err("trace ingestion owner/session mismatch");
+        }
         if let Some((owner, bound_session, bound_generation, _)) = &self.trace_ingestion {
             return if owner == user && bound_session == session && *bound_generation == generation {
                 Ok(())
@@ -3450,16 +3561,14 @@ impl TurnEventBuffer {
         Ok(())
     }
 
-    fn enqueue_traces(&mut self, interrupted: bool) {
-        let sink = self.trace_ingestion.clone();
-        let batch = self.prepare_flush(interrupted);
-        if let Some((user, session, _, sender)) = sink {
+    fn enqueue_traces(&self, batch: &[JournalEvent]) {
+        if let Some((user, session, _, sender)) = &self.trace_ingestion {
             for event in batch {
                 if event.event_type == JournalEventType::TraceSpan
                     && event.session_id.as_deref() == Some(session.as_str())
                     && let Ok(event) =
                         crate::event_ingestion::IngestionEvent::from_journal_event_with_redact(
-                            event, &user, true,
+                            event, user, true,
                         )
                 {
                     sender.enqueue(event);
@@ -3478,82 +3587,151 @@ impl TurnEventBuffer {
         if self.is_empty() {
             return Ok(());
         }
-        if self.session_id.as_deref() != Some(session)
+        if self.scope_rejected
+            || self.session_id.as_deref() != Some(session)
             || self
                 .trace_ingestion
                 .as_ref()
                 .is_some_and(|(owner, sid, _, _)| user != Some(owner.as_str()) || sid != session)
+            || self.journal_owner.as_ref().is_some_and(|bound| match user {
+                Some(user) => bound.id() != user,
+                None => bound != &OwnerScope::local_user(),
+            })
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "trace flush scope mismatch",
             ));
         }
-        self.enqueue_traces(interrupted);
-        let writer = match user {
-            Some(user) => JournalWriter::for_user(user, session)?,
-            None => JournalWriter::new(session)?,
-        };
-        self.append_prepared(&writer, interrupted)
+        let batch = self.take_prepared(interrupted);
+        self.enqueue_traces(&batch.events);
+        let result = match user {
+            Some(user) => JournalWriter::for_user(user, session),
+            None => JournalWriter::new(session),
+        }
+        .and_then(|writer| {
+            if interrupted {
+                writer.append_bulk_no_sync(&batch.events)
+            } else {
+                writer.append_bulk(&batch.events)
+            }
+        });
+        self.finish_flush(batch, result)
     }
 
-    fn append_prepared(
+    fn finish_flush(
         &mut self,
-        writer: &JournalWriter,
-        interrupted: bool,
+        batch: PreparedTurnEvents,
+        result: std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let batch = self.events.make_contiguous();
-        if interrupted {
-            writer.append_bulk_no_sync(batch)?;
-        } else {
-            writer.append_bulk(batch)?;
+        match result {
+            Ok(()) => {
+                self.clear();
+                Ok(())
+            }
+            Err(error) => {
+                batch.restore(self);
+                Err(error)
+            }
         }
-        self.events.clear();
-        self.dropped_events = 0;
+    }
+
+    fn require_journal_owner(&self, writer: &JournalWriter) -> std::io::Result<()> {
+        if self.scope_rejected
+            || self.journal_owner.as_ref().is_some_and(|owner| {
+                owner != writer.owner_scope()
+                    || self.session_id.as_deref() != Some(writer.session_id())
+            })
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "turn event journal owner/session mismatch",
+            ));
+        }
         Ok(())
     }
 
-    /// Prepare one canonical batch for local and remote sinks without consuming it.
-    /// Repeated preparation is idempotent; a failed local write retains the batch.
-    pub fn prepare_flush(&mut self, interrupted: bool) -> &[JournalEvent] {
-        for event in self.events.iter_mut().filter(|_| interrupted) {
-            let meta = event.metadata.get_or_insert_with(|| serde_json::json!({}));
-            if !meta.is_object() {
-                *meta = serde_json::json!({ "previous_metadata": meta.clone() });
+    /// Move the retained events into one batch; failed writes restore the batch.
+    fn take_prepared(&mut self, interrupted: bool) -> PreparedTurnEvents {
+        if interrupted {
+            mark_partial_turn_events(&mut self.early_events);
+            mark_partial_turn_events(self.events.make_contiguous());
+        }
+        let mut events = std::mem::take(&mut self.early_events);
+        let tail_start = events.len();
+        events.extend(self.events.drain(..));
+        let mut original_metadata = Vec::new();
+        if self.dropped_events > 0 {
+            let trace_matches = |event: &JournalEvent| {
+                event.event_type == JournalEventType::TraceSpan
+                    && event.session_id == self.session_id
+            };
+            let first_trace = events.iter().position(trace_matches);
+            let last_trace = events.iter().rposition(trace_matches);
+            let has_tail = tail_start < events.len();
+            let mut annotate = |index: usize, key: &str| {
+                if !original_metadata
+                    .iter()
+                    .any(|(existing, _)| *existing == index)
+                {
+                    original_metadata.push((index, events[index].metadata.clone()));
+                }
+                annotate_turn_event(&mut events[index], key, self.dropped_events);
+            };
+            if has_tail {
+                annotate(tail_start, TURN_EVENT_DROPPED_META_KEY);
             }
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("partial".into(), serde_json::json!(true));
+            if let Some(index) = first_trace {
+                annotate(index, TURN_EVENTS_OMITTED_META_KEY);
+            }
+            if let Some(index) = last_trace.filter(|index| Some(*index) != first_trace) {
+                annotate(index, TURN_EVENTS_OMITTED_META_KEY);
             }
         }
-        let events = self.events.make_contiguous();
-        annotate_dropped_turn_events(events, self.dropped_events);
-        events
+        PreparedTurnEvents {
+            events,
+            original_metadata,
+        }
     }
 
     /// Drain collected events (for callers that persist elsewhere, e.g. DB).
     pub fn drain(&mut self) -> Vec<JournalEvent> {
-        let mut events: Vec<JournalEvent> = std::mem::take(&mut self.events).into();
-        annotate_dropped_turn_events(&mut events, self.dropped_events);
-        self.dropped_events = 0;
+        if self.scope_rejected {
+            tracing::warn!("discarding turn events after journal owner mismatch");
+            self.clear();
+            return Vec::new();
+        }
+        let events = self.take_prepared(false).events;
+        self.clear();
         events
+    }
+
+    fn clear(&mut self) {
+        self.early_events.clear();
+        self.events.clear();
+        self.dropped_events = 0;
     }
 }
 
-fn annotate_dropped_turn_events(events: &mut [JournalEvent], dropped_events: u64) {
-    if dropped_events == 0 || events.is_empty() {
-        return;
+fn mark_partial_turn_events(events: &mut [JournalEvent]) {
+    for event in events {
+        let meta = event.metadata.get_or_insert_with(|| serde_json::json!({}));
+        if !meta.is_object() {
+            *meta = serde_json::json!({ "previous_metadata": meta.clone() });
+        }
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("partial".into(), serde_json::json!(true));
+        }
     }
-    let meta = events[0]
-        .metadata
-        .get_or_insert_with(|| serde_json::json!({}));
+}
+
+fn annotate_turn_event(event: &mut JournalEvent, key: &str, dropped_events: u64) {
+    let meta = event.metadata.get_or_insert_with(|| serde_json::json!({}));
     if !meta.is_object() {
         *meta = serde_json::json!({ "previous_metadata": meta.clone() });
     }
     if let Some(obj) = meta.as_object_mut() {
-        obj.insert(
-            TURN_EVENT_DROPPED_META_KEY.into(),
-            serde_json::json!(dropped_events),
-        );
+        obj.insert(key.into(), serde_json::json!(dropped_events));
     }
 }
 
@@ -12335,7 +12513,7 @@ mod turn_event_buffer_tests {
         let drained = buf.drain();
         assert_eq!(drained.len(), TURN_EVENT_BUFFER_CAP);
         assert_eq!(
-            drained[0]
+            drained[TURN_EVENT_EARLY_CAP]
                 .metadata
                 .as_ref()
                 .and_then(|meta| meta.get(TURN_EVENT_DROPPED_META_KEY))
@@ -12346,14 +12524,332 @@ mod turn_event_buffer_tests {
     }
 
     #[test]
+    fn bounded_window_keeps_early_and_recent_events_and_reports_the_gap() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let session = "bounded-turn-window";
+        let writer = JournalWriter::new(session).unwrap();
+        let mut buf = TurnEventBuffer::begin_turn(Some(session), 1);
+        buf.bind_journal_owner(None, session).unwrap();
+        let total = TURN_EVENT_BUFFER_CAP * 3 + 17;
+        for index in 0..total {
+            let mut event = JournalEvent::base_public(JournalEventType::LlmRound, Some(session));
+            event.metadata = Some(serde_json::json!({"index": index}));
+            buf.record(event);
+            assert!(buf.len() <= TURN_EVENT_BUFFER_CAP);
+        }
+        assert!(
+            !writer.path().exists(),
+            "recording events must not perform journal I/O"
+        );
+        assert_eq!(buf.dropped_events(), (total - TURN_EVENT_BUFFER_CAP) as u64);
+        buf.flush(&writer).unwrap();
+        let local: Vec<JournalEvent> = std::fs::read_to_string(writer.path())
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|event: &JournalEvent| event.event_type == JournalEventType::LlmRound)
+            .collect();
+        let indices: Vec<_> = local
+            .iter()
+            .map(|event| event.metadata.as_ref().unwrap()["index"].as_u64().unwrap() as usize)
+            .collect();
+        let expected: Vec<_> = (0..TURN_EVENT_EARLY_CAP)
+            .chain(total - (TURN_EVENT_BUFFER_CAP - TURN_EVENT_EARLY_CAP)..total)
+            .collect();
+        assert_eq!(indices, expected);
+        assert_eq!(
+            local[TURN_EVENT_EARLY_CAP].metadata.as_ref().unwrap()[TURN_EVENT_DROPPED_META_KEY],
+            total - TURN_EVENT_BUFFER_CAP
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn remote_projection_observes_window_loss_without_extra_trace_writes() {
+        use crate::semantic_judgment_observation::{
+            SemanticJudgmentCaptureGap, SemanticJudgmentTraceRow,
+            project_semantic_judgment_observations,
+        };
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let session = "bounded-trace-window";
+        let owner = "trace-owner";
+        let (sender, mut receiver) =
+            crate::event_ingestion::IngestionSender::for_tests(TURN_EVENT_BUFFER_CAP * 2);
+        let mut buf = TurnEventBuffer::begin_turn(Some(session), 1);
+        buf.bind_journal_owner(Some(owner), session).unwrap();
+        buf.bind_trace_ingestion(owner, session, 1, sender).unwrap();
+        let total = TURN_EVENT_BUFFER_CAP + 71;
+        for index in 0..total {
+            buf.record_trace_span_v2(
+                TraceSpanBuilder::default()
+                    .span_id(format!("span-{index}"))
+                    .name("other".into())
+                    .start_us(index as u64)
+                    .end_us(index as u64 + 1),
+            );
+        }
+        buf.flush_for_owner(Some(owner), session, false).unwrap();
+        let mut remote = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            remote.push(event);
+        }
+        assert_eq!(remote.len(), TURN_EVENT_BUFFER_CAP);
+        let newest = remote.last().unwrap();
+        assert_eq!(
+            newest.metadata.as_ref().unwrap()[TURN_EVENTS_OMITTED_META_KEY],
+            71
+        );
+        let row = SemanticJudgmentTraceRow {
+            user_id: owner.into(),
+            session_id: session.into(),
+            metadata_json: Some(newest.metadata.as_ref().unwrap().to_string()),
+            metadata_oversized: false,
+        };
+        let report = project_semantic_judgment_observations([row], owner, session, 10, 10);
+        assert!(
+            report
+                .gaps
+                .contains(&SemanticJudgmentCaptureGap::JournalEvictionObserved)
+        );
+        let local: Vec<JournalEvent> =
+            std::fs::read_to_string(JournalWriter::for_user(owner, session).unwrap().path())
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .filter(|event: &JournalEvent| event.event_type == JournalEventType::TraceSpan)
+                .collect();
+        let expected = crate::event_ingestion::IngestionEvent::from_journal_event_with_redact(
+            local.last().unwrap(),
+            owner,
+            true,
+        )
+        .unwrap();
+        assert_eq!(newest.event_id, expected.event_id);
+    }
+
+    #[test]
+    fn remote_projection_keeps_the_loss_marker_when_telemetry_is_shed() {
+        use crate::semantic_judgment_observation::{
+            SemanticJudgmentCaptureGap, SemanticJudgmentTraceRow,
+            project_semantic_judgment_observations,
+        };
+
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let session = "bounded-trace-under-pressure";
+        let owner = "trace-owner";
+        let (sender, mut receiver) = crate::event_ingestion::IngestionSender::for_tests(20);
+        let mut buf = TurnEventBuffer::begin_turn(Some(session), 1);
+        buf.bind_journal_owner(Some(owner), session).unwrap();
+        buf.bind_trace_ingestion(owner, session, 1, sender).unwrap();
+        for index in 0..TURN_EVENT_BUFFER_CAP + 64 {
+            buf.record_trace_span_v2(
+                TraceSpanBuilder::default()
+                    .span_id(format!("span-{index}"))
+                    .name("other".into())
+                    .start_us(index as u64)
+                    .end_us(index as u64 + 1),
+            );
+        }
+        buf.flush_for_owner(Some(owner), session, false).unwrap();
+        let mut rows = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            rows.push(SemanticJudgmentTraceRow {
+                user_id: owner.into(),
+                session_id: session.into(),
+                metadata_json: event.metadata.map(|metadata| metadata.to_string()),
+                metadata_oversized: false,
+            });
+        }
+        assert!(rows.len() < TURN_EVENT_EARLY_CAP);
+        let report = project_semantic_judgment_observations(rows, owner, session, 512, 32);
+        assert!(
+            report
+                .gaps
+                .contains(&SemanticJudgmentCaptureGap::JournalEvictionObserved)
+        );
+    }
+
+    #[test]
+    fn early_trace_reports_omissions_without_claiming_they_preceded_it() {
+        let mut buf = TurnEventBuffer::begin_turn(Some("s"), 1);
+        buf.record(JournalEvent::base_public(
+            JournalEventType::TraceSpan,
+            Some("s"),
+        ));
+        for _ in 0..TURN_EVENT_BUFFER_CAP {
+            buf.record(JournalEvent::base_public(
+                JournalEventType::LlmRound,
+                Some("s"),
+            ));
+        }
+        let events = buf.drain();
+        let metadata = events[0].metadata.as_ref().unwrap();
+        assert_eq!(metadata[TURN_EVENTS_OMITTED_META_KEY], 1);
+        assert!(metadata.get(TURN_EVENT_DROPPED_META_KEY).is_none());
+        assert_eq!(
+            events[TURN_EVENT_EARLY_CAP].metadata.as_ref().unwrap()[TURN_EVENT_DROPPED_META_KEY],
+            1
+        );
+    }
+
+    #[test]
+    fn owner_mismatch_disables_future_flush() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let session = "owner-bound-spill";
+        let writer = JournalWriter::for_user("owner-a", session).unwrap();
+        let mut buf = TurnEventBuffer::begin_turn(Some(session), 1);
+        buf.bind_journal_owner(Some("owner-a"), session).unwrap();
+        assert!(buf.bind_journal_owner(Some("owner-b"), session).is_err());
+        for _ in 0..(TURN_EVENT_BUFFER_CAP + 64) {
+            buf.record(JournalEvent::base_public(
+                JournalEventType::LlmRound,
+                Some(session),
+            ));
+        }
+        assert!(buf.flush(&writer).is_err());
+        assert!(!writer.path().exists());
+        assert!(buf.drain().is_empty());
+    }
+
+    #[test]
+    fn owner_bound_buffer_rejects_a_later_foreign_session() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let writer = JournalWriter::for_user("owner", "session-a").unwrap();
+        let mut buf = TurnEventBuffer::begin_turn(None, 1);
+        buf.bind_journal_owner(Some("owner"), "session-a").unwrap();
+        buf.record(JournalEvent::base_public(JournalEventType::LlmRound, None));
+        assert_eq!(buf.early_events[0].session_id.as_deref(), Some("session-a"));
+        buf.record(JournalEvent::base_public(
+            JournalEventType::LlmRound,
+            Some("session-b"),
+        ));
+        assert!(buf.bind_journal_owner(Some("owner"), "session-a").is_err());
+        assert!(buf.flush(&writer).is_err());
+        assert!(!writer.path().exists());
+    }
+
+    #[test]
+    fn failed_flush_retains_the_bounded_batch_for_retry() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let session = "failed-window-flush";
+        let writer = JournalWriter::new(session).unwrap();
+        std::fs::create_dir(writer.path()).unwrap();
+        let mut buf = TurnEventBuffer::begin_turn(Some(session), 1);
+        buf.bind_journal_owner(None, session).unwrap();
+        for _ in 0..(TURN_EVENT_BUFFER_CAP + 64) {
+            buf.record(JournalEvent::base_public(
+                JournalEventType::LlmRound,
+                Some(session),
+            ));
+        }
+        assert_eq!(buf.dropped_events(), 64);
+        assert!(buf.flush_interrupted(&writer).is_err());
+        assert_eq!(buf.len(), TURN_EVENT_BUFFER_CAP);
+        buf.record(JournalEvent::base_public(
+            JournalEventType::LlmRound,
+            Some(session),
+        ));
+        std::fs::remove_dir(writer.path()).unwrap();
+        buf.flush_interrupted(&writer).unwrap();
+        let events: Vec<JournalEvent> = std::fs::read_to_string(writer.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            events[1 + TURN_EVENT_EARLY_CAP].metadata.as_ref().unwrap()
+                [TURN_EVENT_DROPPED_META_KEY],
+            65
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get(TURN_EVENT_DROPPED_META_KEY))
+                    .is_some())
+                .count(),
+            1,
+            "the failed batch must not leave a stale gap marker"
+        );
+        assert!(
+            events[1..]
+                .iter()
+                .all(|event| event.metadata.as_ref().unwrap()["partial"] == true)
+        );
+    }
+
+    #[test]
+    fn failed_flush_then_new_trace_recomputes_omission_markers() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let session = "failed-trace-window-flush";
+        let writer = JournalWriter::new(session).unwrap();
+        std::fs::create_dir(writer.path()).unwrap();
+        let mut buf = TurnEventBuffer::begin_turn(Some(session), 1);
+        for index in 0..=TURN_EVENT_BUFFER_CAP {
+            buf.record_trace_span_v2(
+                TraceSpanBuilder::default()
+                    .span_id(format!("span-{index}"))
+                    .name("other".into())
+                    .start_us(index as u64)
+                    .end_us(index as u64 + 1),
+            );
+        }
+        assert!(buf.flush(&writer).is_err());
+        buf.record_trace_span_v2(
+            TraceSpanBuilder::default()
+                .span_id("last".into())
+                .name("other".into())
+                .start_us(2000)
+                .end_us(2001),
+        );
+        std::fs::remove_dir(writer.path()).unwrap();
+        buf.flush(&writer).unwrap();
+        let events: Vec<JournalEvent> = std::fs::read_to_string(writer.path())
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|event: &JournalEvent| event.event_type == JournalEventType::TraceSpan)
+            .collect();
+        let markers: Vec<_> = events
+            .iter()
+            .filter_map(|event| {
+                event
+                    .metadata
+                    .as_ref()?
+                    .get(TURN_EVENTS_OMITTED_META_KEY)?
+                    .as_u64()
+            })
+            .collect();
+        assert_eq!(markers, [2, 2]);
+    }
+
+    #[test]
     fn interrupted_flush_preserves_non_object_metadata_and_retention_loss() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let writer = JournalWriter::new("s").unwrap();
         let mut buf = TurnEventBuffer::begin_turn(Some("s"), 1);
         for _ in 0..=TURN_EVENT_BUFFER_CAP {
             let mut event = JournalEvent::base_public(JournalEventType::LlmRound, Some("s"));
             event.metadata = Some(serde_json::json!("original"));
             buf.record(event);
         }
-        let events = buf.prepare_flush(true);
+        buf.flush_interrupted(&writer).unwrap();
+        let events: Vec<JournalEvent> = std::fs::read_to_string(writer.path())
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .filter(|event: &JournalEvent| event.event_type == JournalEventType::LlmRound)
+            .collect();
         assert_eq!(events.len(), TURN_EVENT_BUFFER_CAP);
         assert_eq!(
             events[0].metadata.as_ref().unwrap()["previous_metadata"],
@@ -12361,13 +12857,31 @@ mod turn_event_buffer_tests {
         );
         assert_eq!(events[0].metadata.as_ref().unwrap()["partial"], true);
         assert_eq!(
-            events[0].metadata.as_ref().unwrap()[TURN_EVENT_DROPPED_META_KEY],
+            events[TURN_EVENT_EARLY_CAP].metadata.as_ref().unwrap()[TURN_EVENT_DROPPED_META_KEY],
             1
         );
-        assert_eq!(
-            buf.prepare_flush(true)[0].metadata.as_ref().unwrap()["previous_metadata"],
-            "original"
+    }
+
+    #[test]
+    fn drain_moves_live_only_tool_data_without_copying_it() {
+        let mut buf = TurnEventBuffer::begin_turn(Some("s"), 1);
+        let args = "x".repeat(64 * 1024);
+        let allocation = args.as_ptr();
+        let record = ToolCallRecord {
+            name: "read_file".into(),
+            runtime_args_full: Some(args),
+            ..Default::default()
+        };
+        buf.record(
+            JournalEvent::base_public(JournalEventType::LlmRound, Some("s"))
+                .with_tool_calls(vec![record]),
         );
+        let events = buf.drain();
+        let retained = events[0].tool_calls.as_ref().unwrap()[0]
+            .runtime_args_full
+            .as_ref()
+            .unwrap();
+        assert_eq!(retained.as_ptr(), allocation);
     }
 
     #[test]
