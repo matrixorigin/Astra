@@ -16,7 +16,6 @@ pub mod headless_tool_pipeline;
 pub mod inspection_service;
 pub(crate) mod llm;
 pub mod local_provider;
-pub mod memory_prefetch;
 pub mod permission_gate;
 pub(crate) mod plan_mode_guard;
 pub mod prompt_cache;
@@ -24,7 +23,6 @@ pub mod providers;
 pub mod run_control;
 pub mod runtime_policy;
 pub mod session_current_date;
-pub mod session_end_debounce;
 /// Re-exported from astra-turn-types
 pub mod result_quality {
     pub use astra_turn_types::{ResultQuality, classify_result, quality_feedback};

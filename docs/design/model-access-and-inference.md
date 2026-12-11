@@ -655,7 +655,6 @@ upgrade execution workers before assigning them runs written by the new version.
 Primary agent       120k tokens   Personal Cloud
 3 subagents          84k tokens   Personal Cloud
 Compaction            8k tokens   Personal Cloud
-Memory extraction     skipped     no eligible route
 Reflection            3k tokens   Workspace
 ```
 
@@ -1079,7 +1078,7 @@ enum InferenceOwnerScope {
 
 Primary agent, subagent, summary and classification calls within a Run reuse
 that Run's execution authority. Work outside an active Run, including standalone
-completion calls and post-turn extraction, retains its session-owned accounting
+completion calls, retains its session-owned accounting
 boundary. Offering admission and authenticated ownership precede provider I/O. Producers must never invent a run ID to
 make auxiliary work billable, and consumers must never infer ownership from an
 operation label or prompt text.

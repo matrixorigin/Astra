@@ -656,6 +656,7 @@ fn char_literal() { let slash = '/'; }
 
     def test_retired_session_projection_tables_are_absent_from_production_schema(self) -> None:
         retired = {
+            "agent_session_memory_work",
             "config_versions",
             "plan_step_runs",
             "session_state_revisions",
@@ -801,7 +802,7 @@ fn char_literal() { let slash = '/'; }
             "work_proposals",
         }
         self.assertTrue(retired.isdisjoint(self.tables))
-        self.assertEqual(self.summary["unique_table_count"], 71)
+        self.assertEqual(self.summary["unique_table_count"], 70)
 
     def test_global_inventory_has_no_duplicate_table_names(self) -> None:
         self.assertEqual({}, self.summary["duplicate_table_names"])

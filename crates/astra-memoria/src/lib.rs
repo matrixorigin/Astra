@@ -14,6 +14,26 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Maximum semantic results exposed by a strict recall.
+pub const MAX_STRICT_RECALL_RESULTS: usize = 100;
+/// Maximum working-memory rows read for strict recall reconciliation.
+pub const MAX_STRICT_RECALL_WORKING_ITEMS: usize = 50;
+const MAX_RECALL_NOTICE_ID_BYTES: usize = 256;
+
+/// Memoria's retrieve and search APIs do not support confidence filtering.
+pub fn validate_recall_filters(request: &Value) -> Result<(), &'static str> {
+    if request
+        .get("min_confidence")
+        .is_some_and(|value| !value.is_null())
+    {
+        Err(
+            "Memory recall does not support min_confidence; omit it and assess the returned evidence.",
+        )
+    } else {
+        Ok(())
+    }
+}
+
 /// Per-operation HTTP authority resolved by the composition-owned memory port.
 ///
 /// The credential is intentionally short-lived at the call site: user-scoped
@@ -117,7 +137,7 @@ pub fn validate_attested_strict_recall_payload(
     }
     let scope = MemoryScope::new(authority.memoria_owner_id, authority.session_id)
         .map_err(|error| format!("memory_scope_violation: {error}"))?;
-    validate_strict_recall_payload(payload, &scope)
+    validate_strict_recall_payload(payload, &scope).map(|_| ())
 }
 
 fn exact_scope_component(field: &str, value: String) -> Result<String, String> {
@@ -131,20 +151,20 @@ fn exact_scope_component(field: &str, value: String) -> Result<String, String> {
 
 /// Fail-closed validation for a strict session recall response.
 ///
-/// Memoria may return either a top-level array or `{ "memories": [...] }`.
+/// Memoria may return an array or an envelope with a single memory collection.
 /// Every item must echo both owner and session identity. A missing identity is
 /// treated as a boundary violation rather than as a legacy response: callers
 /// cannot safely surface content whose ownership was not proven.
-pub fn validate_strict_recall_payload(
-    payload: &Value,
+pub fn validate_strict_recall_payload<'a>(
+    payload: &'a Value,
     expected: &MemoryScope,
-) -> Result<(), String> {
+) -> Result<&'a [Value], String> {
     let entries = strict_recall_entries(payload)?;
 
     for (index, entry) in entries.iter().enumerate() {
         validate_recall_entry_identity(entry, expected, index)?;
     }
-    Ok(())
+    Ok(entries)
 }
 
 /// Validate the session half of a strict recall at an edge that does not own
@@ -173,12 +193,11 @@ pub fn validate_strict_recall_session_payload(
 }
 
 /// Merge owner/session-validated `working` memories into a strict recall
-/// response without introducing a second memory store. Existing identities
-/// are preserved, duplicate `memory_id`s are ignored, non-working entries are
-/// ignored, and the caller-provided result bound is enforced. New working
-/// entries are placed first so a strict session recall visibly honors
-/// read-your-write semantics even when semantic retrieval returned unrelated
-/// episodic results.
+/// response without introducing a second memory store. Listed working entries
+/// replace semantic results with the same `memory_id` without changing their
+/// relevance order. Other working entries fill remaining slots without a
+/// relevance score. A bounded notice identifies listed entries which did not
+/// fit; they are not claimed to match the query. Non-working entries are ignored.
 ///
 /// Identity validation intentionally remains outside this projection helper:
 /// transports must validate the fallback payload against the authenticated
@@ -194,62 +213,212 @@ pub fn merge_strict_recall_working_memory(
     let Some(candidates) = strict_recall_entries(working_payload).ok() else {
         return false;
     };
+    let list_limit = limit.min(MAX_STRICT_RECALL_WORKING_ITEMS);
+    let mut more_may_exist = candidates.len() > list_limit
+        || match working_payload.get("next_cursor") {
+            Some(Value::Null) => false,
+            Some(_) => true,
+            None => list_limit > 0 && candidates.len() >= list_limit,
+        };
+    // The backend can return more than requested. Consider the bounded page
+    // we actually received; the output itself remains limited by `limit`.
+    let candidates = &candidates[..candidates.len().min(MAX_STRICT_RECALL_WORKING_ITEMS)];
 
-    let mut ids = HashSet::new();
-    for entry in destination.iter() {
-        if let Some(id) = entry.get("memory_id").and_then(Value::as_str) {
-            ids.insert(id.to_string());
+    let mut listed = HashMap::new();
+    for entry in candidates {
+        match entry.get("memory_type").and_then(Value::as_str) {
+            Some("working") => {}
+            Some(_) => continue,
+            None => return note_strict_recall_working_unavailable(payload),
+        }
+        let Some(id) = entry
+            .get("memory_id")
+            .and_then(Value::as_str)
+            .filter(|id| validate_memory_id(id).is_ok())
+        else {
+            return note_strict_recall_working_unavailable(payload);
+        };
+        if !entry
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|content| !content.trim().is_empty())
+        {
+            return note_strict_recall_working_unavailable(payload);
+        }
+        if let Some(previous) = listed.insert(id, entry)
+            && previous != entry
+        {
+            return note_strict_recall_working_unavailable(payload);
         }
     }
+    if listed.is_empty() {
+        return more_may_exist
+            && set_strict_recall_notice(
+                payload,
+                serde_json::json!({
+                    "message": "Current session working-memory results may be incomplete.",
+                    "more_working_memories_may_exist": true,
+                }),
+            );
+    }
 
-    let mut additions = Vec::new();
-    for entry in candidates {
-        if additions.len() >= limit {
+    let mut ids = HashSet::new();
+    let mut merged = Vec::new();
+    let mut added = false;
+    let mut omitted = Vec::new();
+    let mut updated_ranked = false;
+    for entry in destination.iter() {
+        if merged.len() >= limit {
             break;
         }
+        match entry.get("memory_id").and_then(Value::as_str) {
+            Some(id) if ids.insert(id) => {
+                merged.push(match listed.get(id) {
+                    Some(current) => {
+                        let (fresh, same) = refreshed_working_memory(entry, current);
+                        updated_ranked |= !same;
+                        fresh
+                    }
+                    None => entry.clone(),
+                });
+            }
+            None => merged.push(entry.clone()),
+            _ => {}
+        }
+    }
+    for entry in candidates {
         if entry.get("memory_type").and_then(Value::as_str) != Some("working") {
             continue;
         }
-        let Some(id) = entry.get("memory_id").and_then(Value::as_str) else {
-            continue;
-        };
-        if ids.insert(id.to_string()) {
-            additions.push(entry.clone());
+        if let Some(id) = entry.get("memory_id").and_then(Value::as_str)
+            && listed.contains_key(id)
+            && ids.insert(id)
+        {
+            if merged.len() < limit {
+                added = true;
+                let mut unranked = entry.clone();
+                if let Some(row) = unranked.as_object_mut() {
+                    row.insert("retrieval_score".into(), Value::Null);
+                }
+                merged.push(unranked);
+            } else if id.len() <= MAX_RECALL_NOTICE_ID_BYTES {
+                omitted.push(id.to_owned());
+            } else {
+                more_may_exist = true;
+            }
         }
     }
-    if additions.is_empty() {
+    let changed = *destination != merged;
+    if changed {
+        *destination = merged;
+    }
+    if !added && omitted.is_empty() && !more_may_exist && !updated_ranked {
+        return changed;
+    }
+    let message = if omitted.is_empty() {
+        "Session working memories may be unranked or differ from their ranked versions, and may not match the query."
+    } else {
+        "Session working memories may be unranked or differ from their ranked versions, and may not match the query. Expand an omitted ID if needed."
+    };
+    let notice = serde_json::json!({
+        "message": message,
+        "omitted_ids": omitted,
+        "more_working_memories_may_exist": more_may_exist,
+    });
+    set_strict_recall_notice(payload, notice) || changed
+}
+
+fn refreshed_working_memory(ranked: &Value, listed: &Value) -> (Value, bool) {
+    let mut current = listed.clone();
+    let (Some(old), Some(new)) = (ranked.as_object(), current.as_object_mut()) else {
+        return (current, false);
+    };
+    // A relevance score describes the retrieved version, not a later edit.
+    // Preserve it only when the complete stored row is otherwise identical.
+    let same = old.get("content").and_then(Value::as_str).is_some()
+        && old
+            .iter()
+            .filter(|(key, _)| *key != "retrieval_score")
+            .count()
+            == new
+                .iter()
+                .filter(|(key, _)| *key != "retrieval_score")
+                .count()
+        && old
+            .iter()
+            .filter(|(key, _)| *key != "retrieval_score")
+            .all(|(key, value)| new.get(key) == Some(value));
+    if old.contains_key("retrieval_score") || new.contains_key("retrieval_score") {
+        new.insert(
+            "retrieval_score".to_string(),
+            if same {
+                old.get("retrieval_score").cloned().unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
+        );
+    }
+    (current, same)
+}
+
+/// Report that the optional current-working-memory read did not complete.
+/// The ranked response remains usable, but may be stale or incomplete.
+pub fn note_strict_recall_working_unavailable(payload: &mut Value) -> bool {
+    strict_recall_entries(payload).is_ok()
+        && set_strict_recall_notice(
+            payload,
+            serde_json::json!({
+                "message": "Current session working memories could not be checked; ranked results may be stale or incomplete."
+            }),
+        )
+}
+
+fn set_strict_recall_notice(payload: &mut Value, notice: Value) -> bool {
+    if payload.is_array() {
+        *payload = serde_json::json!({"memories": payload.take()});
+    }
+    let Some(object) = payload.as_object_mut() else {
+        return false;
+    };
+    if object.get("astra_memory_reconciliation") == Some(&notice) {
         return false;
     }
-
-    let keep_existing = limit.saturating_sub(additions.len());
-    destination.truncate(keep_existing);
-    for entry in additions.into_iter().rev() {
-        destination.insert(0, entry);
-    }
+    object.insert("astra_memory_reconciliation".into(), notice);
     true
 }
 
 fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
-    payload
-        .as_array()
-        .or_else(|| payload.get("memories").and_then(Value::as_array))
-        .or_else(|| payload.get("items").and_then(Value::as_array))
-        .map(Vec::as_slice)
-        .ok_or_else(|| {
-            "memory_scope_violation: strict recall response has no supported memory collection"
-                .to_string()
-        })
+    let entries = match payload {
+        Value::Array(entries) => Some(entries),
+        Value::Object(object) => {
+            let mut collections = ["memories", "items", "results"]
+                .into_iter()
+                .filter_map(|key| object.get(key));
+            match (collections.next(), collections.next()) {
+                (Some(Value::Array(entries)), None) => Some(entries),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    entries.map(Vec::as_slice).ok_or_else(|| {
+        "memory_scope_violation: strict recall response has no single supported memory collection".to_string()
+    })
 }
 
-fn strict_recall_entries_mut(payload: &mut Value) -> Option<&mut Vec<Value>> {
+/// Select the single supported collection without validating its contents.
+pub fn strict_recall_entries_mut(payload: &mut Value) -> Option<&mut Vec<Value>> {
     match payload {
         Value::Array(entries) => Some(entries),
         Value::Object(object) => {
-            if object.contains_key("memories") {
-                object.get_mut("memories").and_then(Value::as_array_mut)
-            } else {
-                object.get_mut("items").and_then(Value::as_array_mut)
+            let mut keys = ["memories", "items", "results"]
+                .into_iter()
+                .filter(|key| object.contains_key(*key));
+            let key = keys.next()?;
+            if keys.next().is_some() {
+                return None;
             }
+            object.get_mut(key).and_then(Value::as_array_mut)
         }
         _ => None,
     }
@@ -427,23 +596,6 @@ pub fn validate_snapshot_name(name: &str) -> Result<(), &'static str> {
 /// not need a discarded read admission preflight.
 #[async_trait::async_trait]
 pub trait MemoriaPort: Send + Sync {
-    /// Write admission precedes expensive extraction, inference, reflection and
-    /// cleanup work. Final writes still resolve fresh authority after that work.
-    /// Explicit transports default to admitted; user-bound transports resolve
-    /// current consent without contacting the external memory service.
-    /// Authenticated remote adapters enqueue maintenance at the Server owner.
-    /// Direct providers return false and execute canonical governance locally.
-    async fn schedule_session_finalization(&self, _session_id: &str) -> Result<bool, String> {
-        Ok(false)
-    }
-
-    /// Cheap admission before model work, snapshot reads and destructive cleanup.
-    /// Final writes resolve fresh authority. User-bound transports check current
-    /// consent without contacting the memory backend.
-    async fn admits_operation(&self, _write: bool) -> Result<bool, String> {
-        Ok(true)
-    }
-
     /// Return a transport bound to an authenticated owner.
     ///
     /// Server runtimes are multi-tenant and must scope the port before placing
@@ -493,34 +645,6 @@ pub trait MemoriaPort: Send + Sync {
         Ok(Some(write))
     }
 
-    /// Resolve observer write authority at dispatch. Implementations may
-    /// combine admission and transport resolution when the same fresh check
-    /// enforces both; the default preserves separate checks for custom ports.
-    async fn resolve_observer_transport(&self) -> Result<Option<MemoriaToolTransport>, String> {
-        if !self.admits_operation(true).await? {
-            return Ok(None);
-        }
-        self.resolve_tool_transport(true)
-            .await?
-            .map(Some)
-            .ok_or_else(|| "Memoria observer requires an authorized HTTP transport".to_string())
-    }
-
-    async fn retrieve_for_prompt(
-        &self,
-        query: &str,
-        _user_id: &str,
-        session_id: &str,
-        top_k: usize,
-    ) -> Result<Vec<MemoriaMemory>, MemoriaOperationError> {
-        self.retrieve(
-            query,
-            (!session_id.trim().is_empty()).then_some(session_id),
-            top_k,
-        )
-        .await
-    }
-
     async fn retrieve(
         &self,
         query: &str,
@@ -563,128 +687,6 @@ pub trait MemoriaPort: Send + Sync {
             .into_iter()
             .filter(|memory| memory_types.contains(&memory.memory_type.as_str()))
             .collect())
-    }
-
-    async fn store(
-        &self,
-        content: &str,
-        memory_type: &str,
-        session_id: Option<&str>,
-        trust_tier: Option<&str>,
-    ) -> Result<String, String>;
-
-    async fn purge_working(&self, session_id: &str) -> Result<u64, String>;
-
-    async fn purge_memory_types(
-        &self,
-        _session_id: &str,
-        _memory_types: &[&str],
-    ) -> Result<u64, String> {
-        Ok(0)
-    }
-
-    async fn delete(&self, _memory_id: &str) -> Result<(), String> {
-        Ok(())
-    }
-
-    async fn store_episode(&self, _session_id: &str, _overview: &str) -> Result<String, String> {
-        Err("Memoria transport does not support episode persistence".into())
-    }
-
-    async fn store_scene(
-        &self,
-        _session_id: &str,
-        _signal: &str,
-        _summary: &str,
-    ) -> Result<String, String> {
-        Err("Memoria transport does not support scene persistence".into())
-    }
-
-    async fn reflect_session(
-        &self,
-        _session_id: &str,
-        _force: bool,
-    ) -> Result<ReflectSummary, String> {
-        Ok(ReflectSummary::default())
-    }
-
-    async fn feedback(
-        &self,
-        _memory_id: &str,
-        _signal: &str,
-        _context: Option<&str>,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ReflectSummary {
-    pub synthesized: bool,
-    pub candidates: u64,
-    pub candidate_payloads: Vec<ReflectCandidate>,
-    pub diagnostics: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ReflectCandidate {
-    pub signal: String,
-    pub importance: f64,
-    pub summary: String,
-}
-
-pub fn parse_reflect_candidates(data: &Value) -> Vec<ReflectCandidate> {
-    let Some(candidates) = data.get("candidates").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    candidates
-        .iter()
-        .filter_map(|entry| {
-            let signal = entry
-                .get("signal")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let importance = entry
-                .get("importance")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let summary = entry
-                .get("memories")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|memory| memory.get("content").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|content| !content.is_empty())
-                .map(|content| format!("- {content}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            (!summary.is_empty() || !signal.is_empty()).then_some(ReflectCandidate {
-                signal,
-                importance,
-                summary,
-            })
-        })
-        .collect()
-}
-
-/// Decode the same reflection response for direct and Server-proxied transports.
-/// A successful cooldown skip is an empty best-effort result, not a failure.
-pub fn parse_reflect_summary(data: &Value) -> ReflectSummary {
-    let candidate_payloads = parse_reflect_candidates(data);
-    ReflectSummary {
-        synthesized: data
-            .get("synthesized")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        candidates: (candidate_payloads.len() as u64).max(
-            data.get("scenes_created")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        ),
-        candidate_payloads,
-        diagnostics: data.to_string().chars().take(200).collect(),
     }
 }
 
@@ -1126,61 +1128,6 @@ mod tests {
         }
     }
 
-    struct UnsupportedPersistence;
-    #[async_trait::async_trait]
-    impl MemoriaPort for UnsupportedPersistence {
-        async fn retrieve_ext(
-            &self,
-            _: &str,
-            _: Option<&str>,
-            _: usize,
-            _: bool,
-        ) -> Result<Vec<MemoriaMemory>, MemoriaOperationError> {
-            Ok(Vec::new())
-        }
-        async fn store(
-            &self,
-            _: &str,
-            _: &str,
-            _: Option<&str>,
-            _: Option<&str>,
-        ) -> Result<String, String> {
-            unreachable!("unsupported persistence must not fabricate a write")
-        }
-        async fn purge_working(&self, _: &str) -> Result<u64, String> {
-            Ok(0)
-        }
-    }
-
-    #[test]
-    fn unsupported_episode_and_scene_persistence_fail_explicitly() {
-        use std::task::{Context, Poll, Waker};
-        let mut context = Context::from_waker(Waker::noop());
-        assert!(matches!(
-            UnsupportedPersistence
-                .store_episode("session", "overview")
-                .as_mut()
-                .poll(&mut context),
-            Poll::Ready(Err(_))
-        ));
-        assert!(matches!(
-            UnsupportedPersistence
-                .store_scene("session", "signal", "summary")
-                .as_mut()
-                .poll(&mut context),
-            Poll::Ready(Err(_))
-        ));
-    }
-
-    #[test]
-    fn reflect_cooldown_skip_is_a_successful_empty_optional_result() {
-        let summary =
-            parse_reflect_summary(&json!({"skipped": true, "cooldown_remaining_s": 3600}));
-        assert_eq!(summary.candidates, 0);
-        assert!(!summary.synthesized);
-        assert!(summary.candidate_payloads.is_empty());
-    }
-
     #[test]
     fn write_receipts_require_an_exact_nonempty_memory_id() {
         for response in [
@@ -1306,10 +1253,10 @@ mod tests {
         });
         let working = json!({
             "items": [
-                {"memory_id": "working-1", "memory_type": "working", "user_id": "user-1", "session_id": "session-1"},
-                {"memory_id": "working-1", "memory_type": "working", "user_id": "user-1", "session_id": "session-1"},
+                {"memory_id": "working-1", "memory_type": "working", "content": "first", "user_id": "user-1", "session_id": "session-1"},
+                {"memory_id": "working-1", "memory_type": "working", "content": "first", "user_id": "user-1", "session_id": "session-1"},
                 {"memory_id": "episodic-2", "memory_type": "episodic", "user_id": "user-1", "session_id": "session-1"},
-                {"memory_id": "working-2", "memory_type": "working", "user_id": "user-1", "session_id": "session-1"}
+                {"memory_id": "working-2", "memory_type": "working", "content": "second", "user_id": "user-1", "session_id": "session-1"}
             ]
         });
 
@@ -1318,13 +1265,141 @@ mod tests {
         assert!(merge_strict_recall_working_memory(
             &mut response,
             &working,
-            3
+            4
         ));
         let items = response["items"].as_array().unwrap();
         assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["memory_id"], "working-1");
-        assert_eq!(items[1]["memory_id"], "working-2");
-        assert_eq!(items[2]["memory_id"], "episodic-1");
+        assert_eq!(items[0]["memory_id"], "episodic-1");
+        assert_eq!(items[1]["memory_id"], "working-1");
+        assert_eq!(items[2]["memory_id"], "working-2");
+    }
+
+    #[test]
+    fn strict_recall_retains_relevance_and_refreshes_listed_working_rows() {
+        let mut response = json!({"items": [
+            {"memory_id": "relevant", "memory_type": "episodic", "content": "relevant fact"},
+            {"memory_id": "latest", "memory_type": "working", "content": "stale index"}
+        ]});
+        let working = json!({"items": [
+            {"memory_id": "other", "memory_type": "working", "content": "other"},
+            {"memory_id": "latest", "memory_type": "working", "content": "current snapshot"}
+        ]});
+
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            2
+        ));
+        assert_eq!(response["items"][0]["memory_id"], "relevant");
+        assert_eq!(response["items"][1]["memory_id"], "latest");
+        assert_eq!(response["items"][1]["content"], "current snapshot");
+        assert!(!merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            2
+        ));
+    }
+
+    #[test]
+    fn strict_recall_reports_unranked_and_incomplete_working_results() {
+        let mut response = json!([{"memory_id":"ranked", "memory_type":"episodic"}]);
+        let working = json!({"items":[
+            {"memory_id":"recent", "memory_type":"working", "content":"recent fact"},
+            {"memory_id":"extra", "memory_type":"working", "content":"extra fact"}
+        ], "next_cursor":null});
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            1
+        ));
+        assert_eq!(response["memories"][0]["memory_id"], "ranked");
+        assert_eq!(response["memories"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            response["astra_memory_reconciliation"]["omitted_ids"],
+            json!(["recent", "extra"])
+        );
+        assert_eq!(
+            response["astra_memory_reconciliation"]["more_working_memories_may_exist"].as_bool(),
+            Some(true)
+        );
+
+        let mut response = json!({"items":[{"memory_id":"ranked"}]});
+        let working = json!({"items": (0..=MAX_STRICT_RECALL_WORKING_ITEMS)
+            .map(|index| json!({"memory_id":format!("m{index}"), "memory_type":"working", "content":"fact"}))
+            .collect::<Vec<_>>(), "next_cursor":null});
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            1
+        ));
+        assert_eq!(
+            response["astra_memory_reconciliation"]["omitted_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            MAX_STRICT_RECALL_WORKING_ITEMS
+        );
+        assert!(!response.to_string().contains("m50"));
+
+        let mut response =
+            json!({"items":[{"memory_id":"ranked", "memory_type":"working", "content":"same"}]});
+        let working = json!({"items":[{"memory_id":"ranked", "memory_type":"working", "content":"same"}], "next_cursor":"a".repeat(32)});
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            1
+        ));
+        assert_eq!(
+            response["astra_memory_reconciliation"]["more_working_memories_may_exist"].as_bool(),
+            Some(true)
+        );
+
+        let mut response = json!({"items":[{"memory_id":"ranked"}]});
+        let working = json!({"items":[{
+            "memory_id":"x".repeat(MAX_RECALL_NOTICE_ID_BYTES + 1), "memory_type":"working", "content":"fact"
+        }], "next_cursor":null});
+        assert!(merge_strict_recall_working_memory(
+            &mut response,
+            &working,
+            1
+        ));
+        assert_eq!(
+            response["astra_memory_reconciliation"]["omitted_ids"],
+            json!([])
+        );
+        assert_eq!(
+            response["astra_memory_reconciliation"]["more_working_memories_may_exist"].as_bool(),
+            Some(true)
+        );
+        assert!(response.to_string().len() < 1024);
+    }
+
+    #[test]
+    fn malformed_working_pages_do_not_replace_valid_ranked_results() {
+        let ranked = json!({"items":[{"memory_id":"m1", "content":"ranked fact"}]});
+        for items in [
+            json!([{"memory_id":"m1", "memory_type":"working", "content":null}]),
+            json!([{"memory_id":"m1", "memory_type":"working"}]),
+            json!([{"memory_id":"m1", "memory_type":"working", "content":"  "}]),
+            json!([
+                {"memory_id":"m1", "memory_type":"working", "content":"first"},
+                {"memory_id":"m1", "memory_type":"working", "content":"conflicting"}
+            ]),
+        ] {
+            let mut response = ranked.clone();
+            assert!(merge_strict_recall_working_memory(
+                &mut response,
+                &json!({"items":items, "next_cursor":null}),
+                5
+            ));
+            assert_eq!(response["items"], ranked["items"]);
+            assert!(
+                response["astra_memory_reconciliation"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not be checked")
+            );
+        }
     }
 
     #[test]
@@ -1333,6 +1408,16 @@ mod tests {
         validate_strict_recall_payload(&json!([]), &scope).unwrap();
         validate_strict_recall_payload(&json!({"memories": []}), &scope).unwrap();
         assert!(validate_strict_recall_payload(&json!({"items": []}), &scope).is_ok());
+        let mut explained = json!({"results":[{"memory_id":"m", "user_id":"user-1", "session_id":"session-1"}], "explain":{"reason":"ranked"}});
+        attest_strict_recall_payload(&mut explained, "user-1", &scope).unwrap();
+        assert_eq!(explained["explain"]["reason"], "ranked");
+        assert!(
+            validate_strict_recall_payload(
+                &json!({"items":[], "results":[{"user_id":"other"}]}),
+                &scope
+            )
+            .is_err()
+        );
     }
 
     #[test]

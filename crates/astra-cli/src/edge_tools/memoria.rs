@@ -10,47 +10,6 @@ use serde_json::{Value, json};
 
 use super::ToolExecutor;
 
-fn current_memoria_proxy_target() -> Result<(String, String), String> {
-    let base = crate::cli::config_manager::resolve_api_url(None)?;
-    let token =
-        crate::cli::session::session_runtime::current_access_token(None).ok_or_else(|| {
-            "not logged in; memory operations must go through the Astra server".to_string()
-        })?;
-    Ok((base, token))
-}
-
-pub async fn memoria_health() -> Result<String, String> {
-    // Capture destination and credential authority together before awaiting a
-    // refresh. A workspace .env must not redirect the native account's bearer,
-    // and an in-flight request must not adopt a later login generation.
-    let binding = crate::cli::native_auth::active();
-    let (base, token) = if let Some(binding) = &binding {
-        (binding.endpoint().to_owned(), binding.access_token().await?)
-    } else {
-        current_memoria_proxy_target()?
-    };
-    let builder = astra_core::net::client_builder_for_target(&base).timeout(Duration::from_secs(5));
-    let builder = if binding.is_some() {
-        builder.redirect(reqwest::redirect::Policy::none())
-    } else {
-        builder
-    };
-    let client = builder.build().map_err(|e| format!("build client: {e}"))?;
-    let response = client
-        .get(format!("{}/memory/health", base.trim_end_matches('/')))
-        .header("Authorization", format!("Bearer {token}"))
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-    let status = response.status();
-    let text = response.text().await.unwrap_or_default();
-    if status.is_success() {
-        Ok(text)
-    } else {
-        Err(format!("({status}) {text}"))
-    }
-}
-
 impl ToolExecutor {
     fn memoria_record_service_failure(&self) {
         self.memoria_circuit.record_service_failure();

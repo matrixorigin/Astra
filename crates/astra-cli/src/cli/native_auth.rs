@@ -795,13 +795,20 @@ mod tests {
             .expect(2)
             .mount(&selected)
             .await;
+        let memory_api = astra_thin_client::ThinClient::new(&selected.uri(), None).unwrap();
+        let memory_auth =
+            crate::cli::session::session_runtime::AdmittedAuth::Owner(snapshot.clone());
         assert_eq!(
-            crate::edge_tools::memoria::memoria_health().await.unwrap(),
+            crate::cli::slash::slash_memory::load_memory_health(&memory_api, &memory_auth)
+                .await
+                .unwrap(),
             "memory ready"
         );
         let _no_env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_API_URL");
         assert_eq!(
-            crate::edge_tools::memoria::memoria_health().await.unwrap(),
+            crate::cli::slash::slash_memory::load_memory_health(&memory_api, &memory_auth)
+                .await
+                .unwrap(),
             "memory ready"
         );
         // Native memory requests must not follow even a same-origin redirect.
@@ -814,7 +821,11 @@ mod tests {
             .expect(1)
             .mount(&selected)
             .await;
-        assert!(crate::edge_tools::memoria::memoria_health().await.is_err());
+        assert!(
+            crate::cli::slash::slash_memory::load_memory_health(&memory_api, &memory_auth)
+                .await
+                .is_err()
+        );
         assert!(
             !selected
                 .received_requests()
@@ -837,7 +848,11 @@ mod tests {
             .is_err()
         );
         store.logout().unwrap();
-        assert!(crate::edge_tools::memoria::memoria_health().await.is_err());
+        assert!(
+            crate::cli::slash::slash_memory::load_memory_health(&memory_api, &memory_auth)
+                .await
+                .is_err()
+        );
         assert!(
             snapshot
                 .native_binding

@@ -99,92 +99,6 @@ fn summarize_event_anchor_artifacts(event: Option<&session_journal::JournalEvent
     lines
 }
 
-fn extract_session_memory_section(md: &str, section_name: &str) -> Option<String> {
-    let header = format!("## {section_name}");
-    let start = md.find(&header)?;
-    let content_start = md[start..].find('\n').map(|i| start + i + 1)?;
-    let rest = &md[content_start..];
-    let next_section = rest
-        .find("\n## ")
-        .map(|i| content_start + i)
-        .unwrap_or(md.len());
-    Some(md[content_start..next_section].to_string())
-}
-
-fn session_memory_recap(memory_md: &str) -> Option<String> {
-    const SECTIONS: &[(&str, &str, usize)] = &[
-        ("Active Goals", "Session goals", 2),
-        ("Pending Todos", "Session pending", 3),
-        ("Current State", "Session state", 2),
-        ("Errors & Corrections", "Session corrections", 2),
-        ("Completed", "Session completed", 2),
-    ];
-    let mut blocks = Vec::new();
-    let mut total_chars = 0usize;
-    for (section, label, max_lines) in SECTIONS {
-        let Some(content) = extract_session_memory_section(memory_md, section) else {
-            continue;
-        };
-        let lines: Vec<String> = content
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("<!--"))
-            .map(|line| line.trim_start_matches("- ").to_string())
-            .take(*max_lines)
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-        let block = format!("{label}:\n- {}", lines.join("\n- "));
-        total_chars += block.len();
-        if total_chars > 700 {
-            break;
-        }
-        blocks.push(block);
-    }
-    if blocks.is_empty() {
-        None
-    } else {
-        Some(blocks.join("\n"))
-    }
-}
-
-pub(crate) fn merge_continuation_anchor_with_session_memory(
-    anchor: Option<ContinuationAnchor>,
-    session_memory_markdown: Option<&str>,
-) -> Option<ContinuationAnchor> {
-    let Some(recap) = session_memory_markdown.and_then(session_memory_recap) else {
-        return anchor;
-    };
-    if anchor
-        .as_ref()
-        .is_some_and(|existing| existing.has_session_memory_recap)
-    {
-        return anchor;
-    }
-    let merged = match anchor {
-        Some(anchor) if !anchor.trim().is_empty() => {
-            return Some(
-                ContinuationAnchor::from_parts(
-                    truncate_str(
-                        &format!("{}\n\n[Session memory recap]\n{recap}", anchor.text),
-                        900,
-                    ),
-                    anchor.recent_user_input,
-                    anchor.objective_context,
-                    anchor.assistant_direction,
-                )
-                .with_session_memory_recap(),
-            );
-        }
-        _ => format!("[Session memory recap]\n{recap}"),
-    };
-    Some(
-        ContinuationAnchor::from_parts(truncate_str(&merged, 900), None, Vec::new(), None)
-            .with_session_memory_recap(),
-    )
-}
-
 fn objective_context_for_anchor(state: &SessionState, result: &StreamResult) -> Vec<String> {
     let projected = match astra_turn_core::resume_hydration::objective_context_from_messages(
         &result.final_messages,
@@ -452,8 +366,8 @@ pub(crate) fn build_full_session_state_compact(
 mod tests {
     use super::{
         build_continuation_anchor, build_full_session_state_compact, history_as_messages,
-        merge_continuation_anchor_with_session_memory, rebuild_continuation_anchor_from_live_state,
-        rebuild_continuation_anchor_from_state, seed_continuation_objective_from_messages,
+        rebuild_continuation_anchor_from_live_state, rebuild_continuation_anchor_from_state,
+        seed_continuation_objective_from_messages,
     };
     use crate::cli::session::session_input::prepare_input;
     use crate::cli::session::session_state::{ContinuationAnchor, SessionState};
@@ -656,38 +570,6 @@ mod tests {
         assert!(anchor.contains("canonical Work execution"), "{anchor}");
         assert!(!anchor.contains("Active task board"), "{anchor}");
         assert!(!anchor.contains("task-1: stale"), "{anchor}");
-    }
-
-    #[test]
-    fn merge_continuation_anchor_with_session_memory_adds_recap() {
-        let memory = "# Session Memory
-
-## Active Goals
-- Improve prompt cache
-
-## Pending Todos
-- Add shutdown flush
-
-## Current State
-- Investigating resume behavior
-
-## Errors & Corrections
-- Fixed model override poisoning
-
-## Completed
-- Removed legacy extractor
-";
-        let merged = merge_continuation_anchor_with_session_memory(
-            Some(ContinuationAnchor::rendered_for_test(
-                "Latest user input: tighten session memory".to_string(),
-            )),
-            Some(memory),
-        )
-        .expect("merged anchor");
-        assert!(merged.contains("Latest user input: tighten session memory"));
-        assert!(merged.contains("[Session memory recap]"));
-        assert!(merged.contains("Session pending"));
-        assert!(merged.contains("Add shutdown flush"));
     }
 
     #[test]

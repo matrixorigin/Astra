@@ -9,6 +9,5 @@
 pub mod compaction;
 pub mod compaction_engine;
 pub mod memoria_compact;
-pub mod session_end_governance;
 
 pub use compaction_engine::CompactionEngine;

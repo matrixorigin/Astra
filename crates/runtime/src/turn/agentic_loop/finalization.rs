@@ -458,9 +458,8 @@ pub async fn run_agentic_loop_with_host<H: AgenticLoopHost>(
 
     host.on_turn_usage_settlement(state).await;
 
-    // One loop exit owns turn facts and settlement. Round trace callbacks are
-    // observations: they must not append the same cumulative tool facts again.
-    // Waiting/delegated/rejected control does not settle an unfinished turn.
+    // One loop exit owns turn settlement. Waiting, delegation, and rejected
+    // control do not settle an unfinished turn.
     if !host.is_pre_admission_rejection()
         && !matches!(
             &result,
@@ -469,7 +468,6 @@ pub async fn run_agentic_loop_with_host<H: AgenticLoopHost>(
                 | AgenticLoopOutcome::ControlRejected(_))
         )
     {
-        update_session_facts_from_turn(state);
         // An error must retain already-produced provider text for terminal
         // persistence without entering the successful render/checkpoint path.
         if result.is_err() || cancellation_exit {
@@ -1003,45 +1001,6 @@ fn reset_per_turn_advisory_state(state: &mut AgenticLoopState) {
     // in execution_phase.rs, but resetting here prevents stale leakage if a
     // future early-exit path reads it before the next LLM invocation.
     state.last_finish_reason = None;
-}
-
-/// Build a synthetic JournalEvent from the current turn's tool_call_records
-/// and feed it into SessionFacts. This keeps L1a ground truth up to date
-/// every turn without requiring the full journal write path.
-fn update_session_facts_from_turn(state: &mut super::host::AgenticLoopState) {
-    use astra_services::session_journal::{JournalEvent, JournalEventType};
-
-    // saturating_sub: max_turns=0 → immediate completion, turn_number is irrelevant
-    let turn_number = session_turn_number(state);
-    let mut event = JournalEvent::base_public(JournalEventType::Turn, None);
-    event.turn = Some(turn_number);
-    event.tokens_in = Some(
-        state
-            .total_prompt
-            .saturating_sub(state.session_facts.estimated_tokens),
-    );
-
-    // Copy tool_call_records from this turn
-    if !state.stall.tool_call_records.is_empty() {
-        event.tool_calls = Some(state.stall.tool_call_records.clone());
-    }
-
-    // Check for errors this turn
-    let had_error = state.error_recovery.consecutive_same_error > 0;
-    if had_error {
-        event.error = Some("turn had errors".to_string());
-    }
-
-    astra_turn_core::cloud_session_facts::update_from_journal_event(
-        &mut state.session_facts,
-        &event,
-    );
-
-    // Sync blocked tools from state
-    state
-        .session_facts
-        .set_blocked_tools(state.restricted_tools.iter().cloned().collect());
-    let _ = had_error;
 }
 
 #[cfg(test)]
@@ -2777,245 +2736,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_facts_updated_from_tool_call_records() {
-        let mut state = make_state();
-        state.max_turns = 5;
-        state.remaining_turns = 4; // turn 1
-        state.session_turn = 7;
-
-        // Simulate tool_call_records from a turn
-        state.stall.tool_call_records = vec![
-            astra_services::session_journal::ToolCallRecord {
-                name: "read_file".to_string(),
-                ok: true,
-                ms: 50,
-                error: None,
-                input_bytes: None,
-                output_bytes: None,
-                args_preview: None,
-                result_preview: None,
-                file_path: Some("src/main.rs".to_string()),
-                surgically_removed: None,
-                original_tool_name: None,
-                ..Default::default()
-            },
-            astra_services::session_journal::ToolCallRecord {
-                name: "str_replace".to_string(),
-                ok: true,
-                ms: 30,
-                error: None,
-                input_bytes: None,
-                output_bytes: None,
-                args_preview: None,
-                result_preview: None,
-                file_path: Some("src/lib.rs".to_string()),
-                surgically_removed: None,
-                original_tool_name: None,
-                ..Default::default()
-            },
-        ];
-        state.total_prompt = 5000;
-
-        // Before finalization, facts should be empty
-        assert!(state.session_facts.active_files.is_empty());
-
-        // Turn settlement updates facts independently of optional round traces.
-        update_session_facts_from_turn(&mut state);
-
-        // After finalization, facts should be populated
-        assert_eq!(state.session_facts.turn, 7);
-        assert_eq!(state.session_facts.active_files.len(), 2);
-        assert_eq!(state.session_facts.active_files[0].path, "src/main.rs");
-        assert_eq!(state.session_facts.active_files[0].last_action, "read");
-        assert_eq!(state.session_facts.active_files[1].path, "src/lib.rs");
-        assert_eq!(state.session_facts.active_files[1].last_action, "write");
-        assert_eq!(state.session_facts.estimated_tokens, 5000);
-        assert_eq!(state.session_facts.recent_tool_calls.len(), 2);
-    }
-
-    // Turn completion must not schedule optional extraction or duplicate its
-    // canonical input, even with an extraction service attached.
-    #[derive(Default)]
-    struct CapturingMemoriaForFinalize {
-        stored: std::sync::Mutex<Vec<(String, String, Option<String>)>>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::turn::cloud::memoria_compact::MemoriaPort for CapturingMemoriaForFinalize {
-        async fn retrieve_ext(
-            &self,
-            _q: &str,
-            _sid: Option<&str>,
-            _k: usize,
-            _f: bool,
-        ) -> Result<
-            Vec<crate::turn::cloud::memoria_compact::MemoriaMemory>,
-            astra_memoria::MemoriaOperationError,
-        > {
-            Ok(Vec::new())
-        }
-        async fn store(
-            &self,
-            content: &str,
-            ty: &str,
-            sid: Option<&str>,
-            _t: Option<&str>,
-        ) -> Result<String, String> {
-            self.stored.lock().unwrap().push((
-                content.to_string(),
-                ty.to_string(),
-                sid.map(str::to_string),
-            ));
-            Ok("mem".to_string())
-        }
-        async fn purge_working(&self, _sid: &str) -> Result<u64, String> {
-            Ok(0)
-        }
-    }
-
-    fn attach_memory_extraction_service(
-        state: &mut AgenticLoopState,
-    ) -> (
-        tokio::sync::mpsc::Receiver<astra_services::event_ingestion::IngestionEvent>,
-        std::sync::Arc<CapturingMemoriaForFinalize>,
-    ) {
-        use std::sync::Arc;
-        let (ingestion, rx) = astra_services::event_ingestion::IngestionSender::for_tests(256);
-        let memoria = Arc::new(CapturingMemoriaForFinalize::default());
-        let svc = Arc::new(
-            crate::session_memory::MemoryExtractionService::new(
-                Arc::new(crate::session_memory::ConstMemoryInferenceResolver(None)),
-                Arc::clone(&memoria) as Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>,
-                ingestion,
-                state.owner_user_id.as_deref().unwrap_or("test-user"),
-                Arc::new(crate::session_memory::BackgroundActivityBroker::new()),
-            )
-            .with_local_current_snapshot(),
-        );
-        state.memory_extraction_service = Some(svc);
-        (rx, memoria)
-    }
-
-    #[tokio::test]
     async fn finalize_and_render_without_session_id_does_not_panic() {
         let mut host = MockHost::new(Vec::new());
         let mut state = make_state();
         state.current_session_id = None;
-        state.error_recovery.consecutive_same_error = 1;
         state
             .messages
             .push(serde_json::json!({"role": "user", "content": "no sid"}));
-        let (_rx, _memoria) = attach_memory_extraction_service(&mut state);
-
         finalize_and_render(&mut host, &mut state).await;
-        // assertion: we got here without panicking.
-    }
-
-    #[tokio::test]
-    async fn finalize_and_render_does_not_extract_memory_on_turn_completion() {
-        let sid = format!(
-            "finalize-skips-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-
-        let mut host = MockHost::new(Vec::new());
-        let mut state = make_state();
-        state.current_session_id = Some(sid.clone());
-        state.owner_user_id = Some("test-user".into());
-        state.error_recovery.consecutive_same_error = 0;
-        state
-            .messages
-            .push(serde_json::json!({"role": "user", "content": "clean turn"}));
-        let (_rx, memoria) = attach_memory_extraction_service(&mut state);
-
-        finalize_and_render(&mut host, &mut state).await;
-
-        let pending = state
-            .memory_extraction_service
-            .as_ref()
-            .expect("memory extraction service")
-            .wait_for_pending(std::time::Duration::from_secs(2))
-            .await;
-        assert_eq!(pending, 0);
-        assert!(
-            memoria.stored.lock().unwrap().is_empty(),
-            "turn completion must not dispatch optional session-finalization work"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
-    async fn turn_completion_does_not_duplicate_canonical_input_in_memory_journal() {
-        let settings = astra_core::MatrixOneSettings::from_env();
-        crate::isolated_database::require_isolated_database(&settings.database);
-        astra_services::storage::ensure_core_schema(&settings, "mysql")
-            .await
-            .unwrap();
-        let pool = astra_core::SharedPool::new(&settings).await.unwrap();
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let user = format!("handoff-owner-{nonce}");
-        let session = format!("handoff-session-{nonce}");
-        sqlx::query(
-            "INSERT INTO agent_sessions (user_id, session_id, status) VALUES (?, ?, 'active')",
-        )
-        .bind(&user)
-        .bind(&session)
-        .execute(pool.get())
-        .await
-        .unwrap();
-        let mut state = make_state();
-        state.current_session_id = Some(session.clone());
-        state.owner_user_id = Some(user.clone());
-        state.session_turn = 1;
-        state.session_facts.turn = 1;
-        state
-            .messages
-            .push(serde_json::json!({"role":"user","content":"durable handoff"}));
-        let (_rx, memoria) = attach_memory_extraction_service(&mut state);
-        let svc = std::sync::Arc::try_unwrap(state.memory_extraction_service.take().unwrap())
-            .unwrap_or_else(|_| panic!("fixture owns its service"));
-        state.memory_extraction_service =
-            Some(std::sync::Arc::new(svc.with_durable_store(pool.clone())));
-        let mut host = MockHost::new(Vec::new());
-
-        finalize_and_render(&mut host, &mut state).await;
-
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM agent_session_memory_work WHERE user_id = ? AND session_id = ?",
-        )
-        .bind(&user)
-        .bind(&session)
-        .fetch_one(pool.get())
-        .await
-        .unwrap();
-        assert_eq!(
-            count, 0,
-            "the Context owner already holds this turn's input"
-        );
-        assert_eq!(
-            state
-                .memory_extraction_service
-                .as_ref()
-                .unwrap()
-                .wait_for_pending(std::time::Duration::from_millis(20))
-                .await,
-            0
-        );
-        assert!(memoria.stored.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn finalize_and_render_without_service_is_silent_noop() {
-        let mut host = MockHost::new(Vec::new());
-        let mut state = make_state();
-        state.current_session_id = Some("no-svc".to_string());
-        state.total_prompt = 50_000; // would normally trigger
-        assert!(state.memory_extraction_service.is_none());
-        finalize_and_render(&mut host, &mut state).await;
-        // Implicit: no panic, no file, no events.
     }
 
     #[tokio::test]
@@ -3120,50 +2848,6 @@ mod tests {
             "runtime cancellation must not record a user interruption"
         );
     }
-
-    #[tokio::test]
-    async fn error_triggered_l1_sets_error_state_and_builds_l1() {
-        let mut state = make_state();
-        state.max_turns = 5;
-        state.remaining_turns = 4;
-        state.current_session_id = Some("test-error-trigger".to_string());
-        state
-            .messages
-            .push(serde_json::json!({"role": "user", "content": "fix the bug"}));
-        state
-            .messages
-            .push(serde_json::json!({"role": "assistant", "content": "working on it"}));
-        state.error_recovery.consecutive_same_error = 1;
-        state.stall.tool_call_records = vec![astra_services::session_journal::ToolCallRecord {
-            name: "bash".to_string(),
-            ok: false,
-            ms: 50,
-            error: Some("compile error".to_string()),
-            input_bytes: None,
-            output_bytes: None,
-            args_preview: None,
-            result_preview: None,
-            file_path: None,
-            surgically_removed: None,
-            original_tool_name: None,
-            ..Default::default()
-        }];
-        state.total_prompt = 15000;
-
-        // Error facts belong to turn settlement, independently of tracing or
-        // optional memory extraction.
-        update_session_facts_from_turn(&mut state);
-
-        // Error tracked in facts
-        assert_eq!(state.session_facts.error_state.total_errors, 1);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // E2E: tool round guidance injection
-    // Verifies that the agentic loop injects tool round warning/limit
-    // messages into state.messages at the correct round thresholds.
-    // Regression: CLI path was missing this entirely (found in session analysis).
-    // ═══════════════════════════════════════════════════════════════════════
 
     #[tokio::test]
     async fn tool_round_guidance_not_reintroduced_at_threshold() {

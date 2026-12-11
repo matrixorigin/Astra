@@ -14,7 +14,6 @@ use std::{
 #[derive(Clone, Copy)]
 enum Fault {
     None,
-    MissingCursor,
     MalformedCursor,
     RepeatedCursor,
     DuplicateRow,
@@ -38,7 +37,6 @@ async fn list(
     assert_eq!(headers["x-user-id"], "owner-1");
     assert_eq!(query["session_id"], "session-1");
     assert_eq!(query["memory_type"], "working");
-    assert_eq!(query["branch"], "main");
     let limit = query["limit"].parse::<usize>().unwrap();
     assert!((1..=500).contains(&limit));
     let offset = query
@@ -80,10 +78,7 @@ async fn list(
         Fault::MalformedCursor => next = json!({"invalid": true}),
         _ => {}
     }
-    let mut body = json!({"items": rows, "next_cursor": next});
-    if matches!(backend.fault, Fault::MissingCursor) {
-        body.as_object_mut().unwrap().remove("next_cursor");
-    }
+    let body = json!({"items": rows, "next_cursor": next});
     (StatusCode::OK, Json(body))
 }
 
@@ -110,8 +105,7 @@ async fn fixture(count: usize, fault: Fault) -> Fixture {
         format!("http://{}", listener.local_addr().unwrap()),
         "test-key".into(),
     )
-    .with_owner_user_id("owner-1")
-    .for_durable_session();
+    .with_owner_user_id("owner-1");
     let app = Router::new()
         .route("/v1/memories", get(list))
         .with_state(backend.clone());
@@ -126,11 +120,11 @@ async fn fixture(count: usize, fault: Fault) -> Fixture {
 }
 
 #[tokio::test]
-async fn complete_inventory_follows_cursor_past_500() {
+async fn typed_recall_follows_cursor_past_500() {
     let f = fixture(501, Fault::None).await;
     let rows = f
         .client
-        .retrieve_scoped_inventory("session-1", 4096, &["working"])
+        .retrieve_scoped_typed("query", "session-1", 4096, &["working"])
         .await
         .unwrap();
     assert_eq!(rows.len(), 501);
@@ -145,31 +139,30 @@ async fn complete_inventory_follows_cursor_past_500() {
 }
 
 #[tokio::test]
-async fn complete_inventory_accepts_exact_bound_only_with_end_of_pagination() {
+async fn typed_recall_respects_its_bound() {
     for count in [0, 500, 4096] {
         let f = fixture(count, Fault::None).await;
         let rows = f
             .client
-            .retrieve_scoped_inventory("session-1", 4096, &["working"])
+            .retrieve_scoped_typed("query", "session-1", 4096, &["working"])
             .await
             .unwrap();
         assert_eq!(rows.len(), count);
         assert!(f.backend.lock().unwrap().queries.len() <= 9);
     }
     let f = fixture(4097, Fault::None).await;
-    let error = f
+    let rows = f
         .client
-        .retrieve_scoped_inventory("session-1", 4096, &["working"])
+        .retrieve_scoped_typed("query", "session-1", 4096, &["working"])
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("exceeds bounded inventory"));
+        .unwrap();
+    assert_eq!(rows.len(), 4096);
     assert_eq!(f.backend.lock().unwrap().queries.len(), 9);
 }
 
 #[tokio::test]
-async fn complete_inventory_rejects_incomplete_or_untrustworthy_pages() {
+async fn typed_recall_rejects_untrustworthy_pages() {
     for fault in [
-        Fault::MissingCursor,
         Fault::MalformedCursor,
         Fault::RepeatedCursor,
         Fault::DuplicateRow,
@@ -180,7 +173,7 @@ async fn complete_inventory_rejects_incomplete_or_untrustworthy_pages() {
         let f = fixture(501, fault).await;
         assert!(
             f.client
-                .retrieve_scoped_inventory("session-1", 4096, &["working"])
+                .retrieve_scoped_typed("query", "session-1", 4096, &["working"])
                 .await
                 .is_err()
         );
@@ -198,4 +191,42 @@ async fn ordinary_typed_recall_preserves_top_k_limit() {
         .unwrap();
     assert_eq!(rows.len(), 500);
     assert_eq!(f.backend.lock().unwrap().queries.len(), 1);
+}
+
+#[tokio::test]
+async fn compaction_reports_possible_omission_without_another_list_request() {
+    for (count, expect_notice) in [(3, true), (2, true), (1, false)] {
+        let f = fixture(count, Fault::None).await;
+        let result = compact_with_memoria(
+            &[json!({"role":"user", "content":"Continue the work"})],
+            Some("session-1"),
+            &MemoriaCompactConfig {
+                min_tokens_for_retrieval: 1,
+                max_memories: 2,
+                max_memory_tokens: 1_000,
+            },
+            &MemoriaCompactParams {
+                budget_chars: 10_000,
+                keep_chars: 2_000,
+                tier: CompactionTier::TrimSchemas,
+                keep_recent_turns: 1,
+                current_tokens: 1_000,
+            },
+            Some(&f.client),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(f.backend.lock().unwrap().queries.len(), 1);
+        let notice = result
+            .retrieved_memory_entries
+            .iter()
+            .find(|entry| entry.source.as_deref() == Some("memoria.compaction_inventory_notice"));
+        assert_eq!(notice.is_some(), expect_notice);
+        if let Some(notice) = notice {
+            assert!(notice.memory_id.is_none());
+            assert!(notice.content.contains("may be missing"));
+            assert!(notice.content.contains("memory tool"));
+        }
+    }
 }

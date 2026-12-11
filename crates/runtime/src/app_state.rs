@@ -1,6 +1,6 @@
 use super::server::tool_transport::ToolExecutionService;
 use super::*;
-use crate::turn::services::{NoopTurnAuxiliaryEventWriter, NoopTurnObserverWorker};
+use crate::turn::services::NoopTurnAuxiliaryEventWriter;
 use astra_services::auth;
 
 const DEFAULT_NAME: &str = "Agent Engine API";
@@ -108,16 +108,12 @@ impl MemoriaHealth {
 
 #[derive(Clone)]
 pub(crate) struct TurnPersistenceState {
-    pub(crate) observer_worker: Arc<dyn TurnObserverWorker>,
-    pub(crate) observer_tasks: Arc<crate::server::run::lifecycle::TurnObserverTasks>,
     pub(crate) auxiliary_event_writer: Arc<dyn TurnAuxiliaryEventWriter>,
 }
 
 impl Default for TurnPersistenceState {
     fn default() -> Self {
         Self {
-            observer_worker: Arc::new(NoopTurnObserverWorker),
-            observer_tasks: Default::default(),
             auxiliary_event_writer: Arc::new(NoopTurnAuxiliaryEventWriter),
         }
     }
@@ -208,7 +204,6 @@ pub struct AppState {
     pub(crate) memoria_self_hosted_fallback_enabled: bool,
     memoria_health_cache: Arc<std::sync::RwLock<CachedMemoriaHealth>>,
     memoria_health_refresh: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) session_memory_wakeup: Arc<tokio::sync::Notify>,
     pub shared_pool: Option<SharedPool>,
     /// Auxiliary database pools owned by the application lifecycle, such as
     /// the bounded control-plane reservation used by auth and health checks.
@@ -316,7 +311,6 @@ impl AppState {
                 MemoriaHealth::Disabled,
             ))),
             memoria_health_refresh: Arc::new(tokio::sync::Mutex::new(())),
-            session_memory_wakeup: Arc::new(tokio::sync::Notify::new()),
             shared_pool: None,
             auxiliary_pools: Vec::new(),
             matrix_cloud_runtime: None,
@@ -567,14 +561,6 @@ impl AppState {
         self
     }
 
-    pub fn with_turn_observer_worker(
-        mut self,
-        turn_observer_worker: Arc<dyn TurnObserverWorker>,
-    ) -> Self {
-        self.turn_persistence.observer_worker = turn_observer_worker;
-        self
-    }
-
     pub fn with_run_lifecycle_service(
         mut self,
         run_lifecycle_service: Arc<dyn RunLifecycleService>,
@@ -792,17 +778,13 @@ impl Default for ServiceInfo {
     }
 }
 
-/// Bound the user-facing browse path without changing strict-session recall.
+/// Bound memory inventory responses before allocating the full body.
 pub(crate) async fn read_memoria_response(
     mut response: reqwest::Response,
     method: &reqwest::Method,
     endpoint: &str,
-    request_body: &serde_json::Value,
 ) -> Result<String, String> {
-    if *method != reqwest::Method::GET
-        || endpoint != "/v1/memories"
-        || request_body.get("session_id").is_some()
-    {
+    if *method != reqwest::Method::GET || endpoint != "/v1/memories" {
         return response
             .text()
             .await
@@ -971,7 +953,7 @@ impl MemoriaForwarder for ReqwestMemoriaForwarder {
             let text = Self::bounded_error_body(resp, 4096).await;
             return Err(Self::owner_scoped_error(status, &text));
         }
-        let text = read_memoria_response(resp, &method, endpoint, &body).await?;
+        let text = read_memoria_response(resp, &method, endpoint).await?;
         if text.trim().is_empty() {
             return Ok((status, serde_json::json!({})));
         }
@@ -1112,7 +1094,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memoria_forwarder_bounds_browsing_without_limiting_session_recall() {
+    async fn memoria_forwarder_bounds_unscoped_and_session_scoped_lists() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1138,16 +1120,11 @@ mod tests {
             drop(socket);
             let (mut socket, _) = listener.accept().await.unwrap();
             let _ = socket.read(&mut request).await;
-            let body = format!(
-                "{{\"content\":\"{}\"}}",
-                "x".repeat(astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES + 1)
-            );
             let headers = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
+                astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES + 1
             );
             socket.write_all(headers.as_bytes()).await.unwrap();
-            socket.write_all(body.as_bytes()).await.unwrap();
         });
         let forwarder = ReqwestMemoriaForwarder::new_with_timeouts(
             format!("http://{addr}"),
@@ -1164,18 +1141,15 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("smaller --limit"), "{error}");
-        let (_, scoped) = forwarder
+        let error = forwarder
             .forward_with_status(
                 reqwest::Method::GET,
                 "/v1/memories",
                 serde_json::json!({"user_id":"fixture","session_id":"session","limit":1}),
             )
             .await
-            .unwrap();
-        assert_eq!(
-            scoped["content"].as_str().unwrap().len(),
-            astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES + 1
-        );
+            .unwrap_err();
+        assert!(error.contains("smaller --limit"), "{error}");
         server.await.unwrap();
     }
 

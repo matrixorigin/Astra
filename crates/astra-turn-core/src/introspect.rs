@@ -897,9 +897,7 @@ pub fn render_introspect_request(
         ObservationFacet::Noise => render_injection_freshness(snapshot),
         ObservationFacet::Errors => render_errors(snapshot),
         ObservationFacet::Overview => render_all(snapshot),
-        ObservationFacet::Cache | ObservationFacet::SessionMemory => {
-            render_edge_local_unavailable(&live_request)
-        }
+        ObservationFacet::Cache => render_edge_local_unavailable(&live_request),
     };
     let body = if let Some(usage) = judgment_usage_view(snapshot, request) {
         format!("{body}\n\n{}", usage.render_for_depth(request.depth))
@@ -2889,13 +2887,13 @@ mod tests {
     #[test]
     fn render_json_edge_only_facet_reports_unavailable_without_unrelated_runtime_noise() {
         let req = IntrospectRequest::from_args(&serde_json::json!({
-            "facet": "session_memory",
+            "facet": "cache",
             "format": "json"
         }));
         let out = render_introspect_request(&sample_snapshot(), &req);
         let report: IntrospectReport = serde_json::from_str(&out).expect("json report");
 
-        assert_eq!(report.view.facet, "session_memory");
+        assert_eq!(report.view.facet, "cache");
         assert_eq!(
             report.view.data_coverage.source,
             "edge_local_artifacts_unavailable"
@@ -2917,7 +2915,7 @@ mod tests {
         assert!(report.evidence.is_empty());
         assert!(report.action_hints.is_empty());
         assert_eq!(
-            report.view.data_coverage.providers["local_journal"].status,
+            report.view.data_coverage.providers["local_cache_captures"].status,
             "missing"
         );
         assert_report_refs_are_valid(&report);
@@ -3050,11 +3048,11 @@ mod tests {
     #[test]
     fn unavailable_message_explains_missing_edge_provider() {
         let req = IntrospectRequest::from_args(&serde_json::json!({
-            "facet": "session_memory"
+            "facet": "cache"
         }));
         let out = render_introspect_request(&IntrospectSnapshot::default(), &req);
         assert!(out.contains("Introspect Unavailable"), "{out}");
-        assert!(out.contains("facet=session_memory"), "{out}");
+        assert!(out.contains("facet=cache"), "{out}");
         assert!(out.contains("CLI/Edge-local session artifacts"), "{out}");
         assert!(
             out.contains("no CLI/Edge-local artifact provider is attached"),
@@ -3065,7 +3063,7 @@ mod tests {
     #[test]
     fn unavailable_message_explains_source_policy_exclusion() {
         let req = IntrospectRequest::from_args(&serde_json::json!({
-            "facet": "session_memory",
+            "facet": "cache",
             "source_policy": "cloud_only"
         }));
         let out = render_introspect_request(&IntrospectSnapshot::default(), &req);

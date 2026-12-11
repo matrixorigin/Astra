@@ -72,8 +72,7 @@ pub(crate) struct MemoryFocus {
     pub candidates_considered: u32,
     pub retrieval_latency_ms: u64,
     pub rejected: Vec<MemoryRejectionItem>,
-    pub repository_injected: Vec<InjectedMemoryItem>,
-    pub session_injected: Option<InjectedMemoryItem>,
+    pub prompt_injected: Vec<InjectedMemoryItem>,
 }
 
 impl MemoryFocus {
@@ -86,7 +85,7 @@ impl MemoryFocus {
     }
 
     pub fn has_prompt_injections(&self) -> bool {
-        !self.repository_injected.is_empty() || self.session_injected.is_some()
+        !self.prompt_injected.is_empty()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,17 +103,11 @@ pub(crate) struct MemoryRejectionItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InjectedMemoryItem {
-    pub source_label: String,
     pub memory_id: String,
     pub memory_type: String,
     pub tokens: u32,
     pub relevance: f64,
     pub preview: String,
-}
-
-impl InjectedMemoryItem {
-    pub(crate) const LABEL_REPOSITORY: &'static str = "Repository memory";
-    pub(crate) const LABEL_SESSION: &'static str = "Session memory";
 }
 
 /// A single bit from `PromptContextSignals` or `PromptGuidanceSignals`
@@ -919,13 +912,12 @@ fn build_memory_focus(trace: &ContextAssemblyTrace) -> MemoryFocus {
             reason: render_rejection_reason(&r.rejection_reason),
         })
         .collect();
-    let repository_injected: Vec<InjectedMemoryItem> = trace
+    let prompt_injected: Vec<InjectedMemoryItem> = trace
         .system_prompt
         .repository_memories
         .iter()
         .filter(|mi: &&MemoryInjection| mi.tokens > 0)
         .map(|mi| InjectedMemoryItem {
-            source_label: InjectedMemoryItem::LABEL_REPOSITORY.to_string(),
             memory_id: mi.memory_id.clone(),
             memory_type: mi.memory_type.clone(),
             tokens: mi.tokens,
@@ -933,27 +925,13 @@ fn build_memory_focus(trace: &ContextAssemblyTrace) -> MemoryFocus {
             preview: mi.content_preview.clone(),
         })
         .collect();
-    let session_injected = trace
-        .system_prompt
-        .session_memory_injected
-        .as_ref()
-        .filter(|mi| mi.tokens > 0)
-        .map(|mi| InjectedMemoryItem {
-            source_label: InjectedMemoryItem::LABEL_SESSION.to_string(),
-            memory_id: mi.memory_id.clone(),
-            memory_type: mi.memory_type.clone(),
-            tokens: mi.tokens,
-            relevance: mi.relevance_score,
-            preview: mi.content_preview.clone(),
-        });
     MemoryFocus {
         outcome: m.outcome,
         query: m.query.clone(),
         candidates_considered: m.candidates_considered,
         retrieval_latency_ms: m.retrieval_latency_ms,
         rejected,
-        repository_injected,
-        session_injected,
+        prompt_injected,
     }
 }
 

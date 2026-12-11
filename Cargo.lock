@@ -150,6 +150,7 @@ dependencies = [
  "astra-harness",
  "astra-logging",
  "astra-mcp",
+ "astra-memoria",
  "astra-messaging",
  "astra-pipeline",
  "astra-prompts",

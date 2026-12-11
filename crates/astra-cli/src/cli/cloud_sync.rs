@@ -1789,9 +1789,6 @@ fn apply_cloud_preferences(state: &mut SessionState, prefs: &[(String, String)])
                     }
                 }
             }
-            pref_keys::AUTO_MEMORY_ENABLED => {
-                state.auto_memory_enabled = parse_bool_pref(value, true);
-            }
             pref_keys::NOTIFICATIONS_ENABLED => {
                 state.notifications_enabled = parse_bool_pref(value, true);
             }
@@ -3343,10 +3340,6 @@ pub(crate) struct CloudPreferenceSnapshot {
 pub(crate) fn cloud_preference_snapshot(state: &SessionState) -> CloudPreferenceSnapshot {
     let values = [
         (pref_keys::EXPLAIN_MODE, format!("{:?}", state.explain)),
-        (
-            pref_keys::AUTO_MEMORY_ENABLED,
-            state.auto_memory_enabled.to_string(),
-        ),
         (
             pref_keys::NOTIFICATIONS_ENABLED,
             state.notifications_enabled.to_string(),
