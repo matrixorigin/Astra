@@ -9,9 +9,11 @@ Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 uses the same permission manager as the terminal. When a tool needs approval,
 `approval/requested` carries its approval ID; answer with `approval/respond`
 using `approvalId` and `decision` (`allow_once`, `always`, or `deny`).
-If the approval has already closed, `approval/respond` returns an error with
-`data.code: "approval_closed"` rather than confirming a decision that was not received.
-When an unanswered approval closes, `approval/closed` identifies it with
+For a Server-owned approval, `approval/respond` succeeds after the Server
+confirms the decision, including a matching resolution for a queued response.
+If the approval has already closed, the error has `data.code: "approval_closed"`.
+`approval_unconfirmed` means the Server outcome is unknown; check the run before
+acting again. When a prompt closes, `approval/closed` identifies it with
 `threadId`, `turnId`, and `approvalId`; clients should remove that prompt.
 `turn/interrupt` closes pending approvals without authorizing execution.
 For a turn without a chat action identity, `turn_stop_unconfirmed` means the
@@ -36,7 +38,9 @@ guidance for that turn is rejected until the earlier intent is reconciled;
 this prevents later instructions from overtaking it. A successful RPC means
 the Server durably accepted the intent. The existing `turn/userIntentApplied`
 and `turn/userIntentReturned` events report the eventual decision and resolve
-the corresponding unconfirmed request.
+the corresponding unconfirmed request. Buffered events are drained before turn
+completion; if output cannot be drained and the transport permits, a warning
+reports that live output or guidance outcomes may be unavailable.
 
 `turn/observe` restores that same Run and owner binding after process recovery,
 so a recovered active turn can accept `turn/guide`. The observation stream also

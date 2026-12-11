@@ -20,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::{Mutex, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::cli::chat_stream::{ApprovalRequest, ApprovalResponse, StreamEvent};
+use crate::cli::chat_stream::{ApprovalOutcome, ApprovalRequest, ApprovalResponse, StreamEvent};
 use crate::cli::cli_config::cli_utils::{CliOwnerAuthSnapshot, get_profile_and_token};
 use crate::cli::permission_manager::{PermissionLoadPolicy, PermissionManager, PermissionMode};
 use crate::cli::session::session_continuation::try_load_session_continuation_for_recovery;
@@ -142,9 +142,11 @@ struct ActiveTurn {
 }
 
 struct PendingApproval {
+    thread_id: String,
     turn_id: String,
     response_tx: oneshot::Sender<PendingApprovalResponse>,
     delivered: oneshot::Receiver<bool>,
+    outcome: Option<oneshot::Receiver<ApprovalOutcome>>,
 }
 
 #[derive(Debug)]
@@ -169,6 +171,8 @@ const EDGE_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RPC_ID_BYTES: usize = 512;
 // Leave headroom for gateway clients with a 30-second app-server RPC deadline.
 const SESSION_BIND_TIMEOUT: Duration = Duration::from_secs(25);
+const APPROVAL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(25);
+const EVENT_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct AppServerFailure {
@@ -190,6 +194,16 @@ impl AppServerFailure {
         Self {
             code: "approval_closed",
             ..Self::turn_failed(message)
+        }
+    }
+
+    fn approval_unconfirmed() -> Self {
+        Self {
+            code: "approval_unconfirmed",
+            commit_unknown: true,
+            ..Self::turn_failed(
+                "The Server did not confirm the approval decision. Check the run before acting again.",
+            )
         }
     }
 
@@ -793,7 +807,52 @@ async fn run_app_server_lines(
                     .await?;
                     continue;
                 }
-                write_response(&writer, id, serde_json::json!({"ok": true})).await?;
+                if let Some(outcome) = pending.outcome {
+                    let writer = writer.clone();
+                    tokio::spawn(async move {
+                        let outcome =
+                            match tokio::time::timeout(APPROVAL_CONFIRM_TIMEOUT, outcome).await {
+                                Ok(Ok(outcome)) => outcome,
+                                Ok(Err(_)) | Err(_) => ApprovalOutcome::Unconfirmed,
+                            };
+                        if outcome != ApprovalOutcome::Confirmed {
+                            let _ = write_notification(
+                                &writer,
+                                "approval/closed",
+                                serde_json::json!({"threadId": pending.thread_id, "turnId": pending.turn_id, "approvalId": approval_id}),
+                            )
+                            .await;
+                        }
+                        let response = match outcome {
+                            ApprovalOutcome::Confirmed => {
+                                write_response(&writer, id, serde_json::json!({"ok": true})).await
+                            }
+                            ApprovalOutcome::Closed => {
+                                write_response_failure(
+                                    &writer,
+                                    id,
+                                    &AppServerFailure::approval_closed(
+                                        "approval is no longer pending",
+                                    ),
+                                )
+                                .await
+                            }
+                            ApprovalOutcome::Unconfirmed => {
+                                write_response_failure(
+                                    &writer,
+                                    id,
+                                    &AppServerFailure::approval_unconfirmed(),
+                                )
+                                .await
+                            }
+                        };
+                        if let Err(error) = response {
+                            eprintln!("app-server approval response unavailable: {error}");
+                        }
+                    });
+                } else {
+                    write_response(&writer, id, serde_json::json!({"ok": true})).await?;
+                }
             }
             _ => {
                 write_response_error(&writer, id, &format!("unknown method `{method}`")).await?;
@@ -1124,9 +1183,25 @@ async fn run_turn(
     let event_state = state.clone();
     let event_thread_id = thread_id.clone();
     let event_turn_id = turn_id.clone();
+    let (drain_events, mut drain_requested) = oneshot::channel::<()>();
     let event_task = tokio::spawn(async move {
         let mut bound_run = None;
-        while let Some(event) = stream_rx.recv().await {
+        let mut draining = false;
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = &mut drain_requested, if !draining => {
+                    // Stop accepting new events, but deliver the already queued
+                    // control facts before publishing turn completion.
+                    draining = true;
+                    stream_rx.close();
+                    continue;
+                }
+                event = stream_rx.recv() => match event {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
             let result = if action_id.is_some() && matches!(event, StreamEvent::ChatActionAdmitted)
             {
                 write_admitted(&event_writer, &event_thread_id, &event_turn_id).await
@@ -1150,11 +1225,9 @@ async fn run_turn(
             } else {
                 write_stream_notification(&event_writer, event).await
             };
-            if let Err(error) = result {
-                eprintln!("app-server stream observer unavailable: {error}");
-                break;
-            }
+            result?;
         }
+        Ok::<(), String>(())
     });
     let (approval_tx, mut approval_rx) =
         tokio::sync::mpsc::channel(crate::cli::chat_stream::INTERACTIVE_REQUEST_CHANNEL_CAPACITY);
@@ -1172,6 +1245,7 @@ async fn run_turn(
                 reason,
                 args,
                 response_tx,
+                outcome_rx,
                 metadata: _,
             } = approval;
             let Some(delivery) = register_pending_approval(
@@ -1179,6 +1253,7 @@ async fn run_turn(
                 &approval_id,
                 &approval_turn_id,
                 response_tx,
+                outcome_rx,
             )
             .await
             else {
@@ -1282,7 +1357,17 @@ async fn run_turn(
     .await;
     drop(chat_ctx);
     drop(approval_tx);
-    join_or_abort_app_server_task(event_task, Duration::from_millis(250)).await;
+    let _ = drain_events.send(());
+    if let Err(error) = drain_app_server_events(event_task).await {
+        eprintln!("app-server stream observer unavailable: {error}");
+        let _ = write_notification(
+            &writer,
+            "warning",
+            serde_json::json!({"threadId": thread_id, "turnId": turn_id,
+                "message": "Some live output or guidance outcomes could not be delivered. Check the run before retrying."}),
+        )
+        .await;
+    }
     join_or_abort_app_server_task(approval_task, Duration::from_millis(250)).await;
     deny_pending_approvals_for_turn(&state, &turn_id).await;
     let mut sr = match result {
@@ -1754,6 +1839,20 @@ async fn join_or_abort_app_server_task<T>(mut task: tokio::task::JoinHandle<T>, 
     }
 }
 
+async fn drain_app_server_events(
+    mut task: tokio::task::JoinHandle<Result<(), String>>,
+) -> Result<(), String> {
+    match tokio::time::timeout(EVENT_DRAIN_TIMEOUT, &mut task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(format!("stream observer task failed: {error}")),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            Err("stream observer drain timed out".to_string())
+        }
+    }
+}
+
 fn extract_turn_message(params: &Value) -> Option<String> {
     let input = params.get("input")?.as_array()?;
     let mut parts = Vec::new();
@@ -1881,24 +1980,28 @@ async fn register_pending_approval(
     approval_id: &str,
     turn_id: &str,
     target: oneshot::Sender<ApprovalResponse>,
+    outcome: Option<oneshot::Receiver<ApprovalOutcome>>,
 ) -> Option<ApprovalDelivery> {
     let mut guard = state.lock().await;
-    let active_matches = guard
+    let thread_id = guard
         .active_turn
         .as_ref()
-        .is_some_and(|active| active.turn_id == turn_id);
-    if !active_matches {
+        .filter(|active| active.turn_id == turn_id)
+        .map(|active| active.thread_id.clone());
+    let Some(thread_id) = thread_id else {
         let _ = target.send(ApprovalResponse::Deny);
         return None;
-    }
+    };
     let (response_tx, response) = oneshot::channel();
     let (delivered, receipt) = oneshot::channel();
     guard.pending_approvals.insert(
         approval_id.to_string(),
         PendingApproval {
+            thread_id,
             turn_id: turn_id.to_string(),
             response_tx,
             delivered: receipt,
+            outcome,
         },
     );
     Some(ApprovalDelivery {
@@ -2448,7 +2551,7 @@ mod tests {
         drop(closed_rx);
         let (live_tx, live_rx) = oneshot::channel();
         for (id, target) in [("closed", closed_tx), ("live", live_tx)] {
-            let delivery = register_pending_approval(&state, id, "turn", target)
+            let delivery = register_pending_approval(&state, id, "turn", target, None)
                 .await
                 .unwrap();
             let (notification_done, notified) = oneshot::channel();
@@ -2518,7 +2621,7 @@ mod tests {
             .unwrap();
         }
         let (target, response) = oneshot::channel();
-        let delivery = register_pending_approval(&state, "approval", "turn", target)
+        let delivery = register_pending_approval(&state, "approval", "turn", target, None)
             .await
             .unwrap();
         let (notification_done, notified) = oneshot::channel();
@@ -3737,7 +3840,7 @@ mod tests {
 
         let (approval_tx, approval_rx) = oneshot::channel();
         let delivery =
-            register_pending_approval(&state, "approval-first", "turn-first", approval_tx)
+            register_pending_approval(&state, "approval-first", "turn-first", approval_tx, None)
                 .await
                 .unwrap();
         let (notification_done, notified) = oneshot::channel();

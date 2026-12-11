@@ -140,6 +140,250 @@ fn spawn_stdio(mock: &MockLlmServer, home: &tempfile::TempDir) -> tokio::process
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_response_waits_for_server_without_blocking_guidance() {
+    use axum::{Json, http::StatusCode, routing::post};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    for case in ["confirmed", "superseded", "unconfirmed"] {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let routes = common_routes()
+            .route(
+                "/approval/respond",
+                post({
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    move || {
+                        let entered = entered.clone();
+                        let release = release.clone();
+                        async move {
+                            entered.notify_one();
+                            release.notified().await;
+                            match case {
+                                "confirmed" => (StatusCode::OK, Json(json!({"ok":true}))),
+                                "superseded" => (
+                                    StatusCode::CONFLICT,
+                                    Json(json!({"error_code":"run_interaction_superseded"})),
+                                ),
+                                _ => (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    Json(json!({"error":"unavailable"})),
+                                ),
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/chat/runs/mock-run-agent-root/intents",
+                post(|Json(body): Json<Value>| async move {
+                    Json(
+                        json!({"run_id":"mock-run-agent-root", "intent_id":body["intent_id"],
+                    "status":"accepted_remote", "duplicate":false, "event_index":7}),
+                    )
+                }),
+            );
+        let mock = MockLlmServer::start_with_held_orchestration_and_routes(
+            MockScenario::AgentThenComplete,
+            false,
+            routes,
+        )
+        .await
+        .unwrap();
+        let home = isolated_home();
+        let mut child = spawn_stdio(&mock, &home);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        send(&mut stdin, 1, "initialize", json!({})).await;
+        until(&mut lines, |event| event["id"] == 1).await;
+        send(&mut stdin, 2, "thread/start", json!({})).await;
+        let thread =
+            until(&mut lines, |event| event["id"] == 2).await["result"]["thread"]["id"].clone();
+        send(
+            &mut stdin,
+            3,
+            "turn/start",
+            json!({"threadId":thread, "permissionMode":"prompt",
+            "input":[{"type":"text","text":"Do the work."}]}),
+        )
+        .await;
+        let turn =
+            until(&mut lines, |event| event["id"] == 3).await["result"]["turn"]["id"].clone();
+        until(&mut lines, |event| event["method"] == "turn/runBound").await;
+        mock.send_held_stream_event(json!({"type":"approval_required", "session_id":"mock-session",
+            "run_id":"mock-run-agent-root", "request_id":"approval-test", "tool":"write_file", "detail":"src/file.rs"}));
+        let approval = until(&mut lines, |event| event["method"] == "approval/requested").await;
+        let approval_id = approval["params"]["approval"]["id"].clone();
+        send(
+            &mut stdin,
+            4,
+            "approval/respond",
+            json!({"approvalId":approval_id,"decision":"allow_once"}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .unwrap();
+
+        // An in-flight Server callback must not prevent another RPC from progressing,
+        // and it must not have produced a success response yet.
+        send(
+            &mut stdin,
+            5,
+            "turn/guide",
+            json!({"threadId":thread,"turnId":turn,
+            "intentId":uuid::Uuid::new_v4().to_string(),"text":"Continue carefully."}),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_ne!(
+                    event["id"], 4,
+                    "approval was acknowledged before the Server: {event}"
+                );
+                if event["id"] == 5 {
+                    assert_eq!(event["result"]["status"], "accepted_remote");
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        release.notify_one();
+        let (response, closed) = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut closed = false;
+            loop {
+                let event: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                closed |= event["method"] == "approval/closed"
+                    && event["params"]["approvalId"] == approval_id;
+                if event["id"] == 4 {
+                    break (event, closed);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        match case {
+            "confirmed" => {
+                assert_eq!(response["result"]["ok"], true);
+                assert!(!closed);
+            }
+            "superseded" => {
+                assert_eq!(response["error"]["data"]["code"], "approval_closed");
+                assert!(closed);
+            }
+            _ => {
+                assert_eq!(response["error"]["data"]["code"], "approval_unconfirmed");
+                assert_eq!(response["error"]["data"]["commitUnknown"], true);
+                assert!(closed);
+            }
+        }
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guidance_disposition_is_drained_before_turn_completion_under_backpressure() {
+    use axum::{Json, routing::post};
+
+    for block_stdout in [false, true] {
+        let routes = common_routes().route(
+            "/chat/runs/mock-run-agent-root/intents",
+            post(|Json(body): Json<Value>| async move {
+                Json(
+                    json!({"run_id":"mock-run-agent-root", "intent_id":body["intent_id"],
+                "status":"accepted_remote", "duplicate":false, "event_index":7}),
+                )
+            }),
+        );
+        let mock = MockLlmServer::start_with_held_orchestration_and_routes(
+            MockScenario::AgentThenComplete,
+            false,
+            routes,
+        )
+        .await
+        .unwrap();
+        let home = isolated_home();
+        let mut child = spawn_stdio(&mock, &home);
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        send(&mut stdin, 1, "initialize", json!({})).await;
+        until(&mut lines, |event| event["id"] == 1).await;
+        send(&mut stdin, 2, "thread/start", json!({})).await;
+        let thread =
+            until(&mut lines, |event| event["id"] == 2).await["result"]["thread"]["id"].clone();
+        send(
+            &mut stdin,
+            3,
+            "turn/start",
+            json!({"threadId":thread,
+            "input":[{"type":"text","text":"Do the work."}]}),
+        )
+        .await;
+        let turn =
+            until(&mut lines, |event| event["id"] == 3).await["result"]["turn"]["id"].clone();
+        until(&mut lines, |event| event["method"] == "turn/runBound").await;
+        let intent = uuid::Uuid::new_v4().to_string();
+        send(
+            &mut stdin,
+            4,
+            "turn/guide",
+            json!({"threadId":thread,"turnId":turn,"intentId":intent,"text":"first"}),
+        )
+        .await;
+        until(&mut lines, |event| event["id"] == 4).await;
+        if block_stdout {
+            mock.send_held_stream_event(json!({"type":"text_delta","run_id":"mock-run-agent-root","content":"x".repeat(512*1024)}));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        mock.send_held_stream_event(json!({"type":"user_intent_returned","run_id":"mock-run-agent-root",
+            "intent_id":intent,"delivery":"guide_current_run","status":"returned","event_index":7,"content":"first"}));
+        let mut saw_disposition = false;
+        if !block_stdout {
+            let event = until(&mut lines, |event| {
+                event["method"] == "turn/userIntentReturned"
+            })
+            .await;
+            saw_disposition = event["params"]["intentId"] == intent;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        mock.release_held_response();
+        if block_stdout {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+        let mut saw_large_output = false;
+        let completed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                saw_large_output |= line.len() > 65_536;
+                let event: Value = serde_json::from_str(&line).unwrap();
+                saw_disposition |= event["method"] == "turn/userIntentReturned"
+                    && event["params"]["intentId"] == intent;
+                if event["method"] == "turn/completed" {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(completed["params"]["status"], "completed");
+        assert!(
+            saw_disposition,
+            "guidance result must precede turn completion"
+        );
+        assert!(
+            !block_stdout || saw_large_output,
+            "fixture must exercise blocked stdout"
+        );
+        child.kill().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_guidance_is_admitted_to_the_exact_run_without_interrupting_approval() {
     use axum::{
         Json,

@@ -1715,6 +1715,7 @@ impl ApprovalAcknowledgement {
 struct CloudApproval {
     decision: astra_thin_client::ApprovalDecision,
     effect: Option<CloudApprovalEffect>,
+    outcome: Option<tokio::sync::oneshot::Sender<chat_stream::ApprovalOutcome>>,
 }
 
 impl From<astra_thin_client::ApprovalDecision> for CloudApproval {
@@ -1722,6 +1723,7 @@ impl From<astra_thin_client::ApprovalDecision> for CloudApproval {
         Self {
             decision,
             effect: None,
+            outcome: None,
         }
     }
 }
@@ -1743,6 +1745,19 @@ struct QueuedCloudApproval {
     session_id: String,
     tool: String,
     approval: CloudApproval,
+}
+
+fn approval_decision_matches(
+    decision: &astra_thin_client::ApprovalDecision,
+    recorded: &str,
+) -> bool {
+    use astra_thin_client::ApprovalDecision;
+    matches!(
+        (decision, recorded),
+        (ApprovalDecision::Allow, "allow")
+            | (ApprovalDecision::AllowSession, "allow_session")
+            | (ApprovalDecision::Deny, "deny")
+    )
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3660,9 +3675,19 @@ impl CliSseEdgeHost<'_> {
     }
 
     async fn reconcile_queued_approval(&mut self, receipt: CloudApprovalResolution) {
-        use astra_thin_client::ApprovalDecision;
         let key = (receipt.run_id, receipt.request_id);
-        let queued = self.queued_approvals.remove(&key);
+        let mut queued = self.queued_approvals.remove(&key);
+        if let Some(queued) = queued.as_mut() {
+            let matches = approval_decision_matches(&queued.approval.decision, &receipt.decision);
+            let outcome = match receipt.disposition.as_str() {
+                "resumed" if matches => chat_stream::ApprovalOutcome::Confirmed,
+                "resumed" | "superseded" => chat_stream::ApprovalOutcome::Closed,
+                _ => chat_stream::ApprovalOutcome::Unconfirmed,
+            };
+            if let Some(sender) = queued.approval.outcome.take() {
+                let _ = sender.send(outcome);
+            }
+        }
         if receipt.disposition == "superseded" {
             self.record_superseded_approval(&key.0, &key.1);
             self.shared
@@ -3670,14 +3695,9 @@ impl CliSseEdgeHost<'_> {
                 .send_if_modified(|pending| pending.remove(&key));
         } else if let Some(queued) = queued
             && receipt.disposition == "resumed"
-            && matches!(
-                (&queued.approval.decision, receipt.decision.as_str()),
-                (ApprovalDecision::Allow, "allow")
-                    | (ApprovalDecision::AllowSession, "allow_session")
-                    | (ApprovalDecision::Deny, "deny")
-            )
+            && approval_decision_matches(&queued.approval.decision, &receipt.decision)
         {
-            if queued.approval.decision != ApprovalDecision::Deny {
+            if queued.approval.decision != astra_thin_client::ApprovalDecision::Deny {
                 self.cloud_pre_approved.insert(key);
             }
             self.apply_confirmed_approval(&queued.session_id, &queued.tool, queued.approval.effect)
@@ -4513,6 +4533,7 @@ impl CliSseEdgeHost<'_> {
                             ApprovalDecision::Deny
                         },
                         effect: Some(CloudApprovalEffect::PlanReview { approved, mode }),
+                        outcome: None,
                     },
                     Err(error) => {
                         astra_core::agent_warn!(
@@ -4616,6 +4637,7 @@ impl CliSseEdgeHost<'_> {
         } else {
             display_label.or(detail).map(ToString::to_string)
         };
+        let (outcome, outcome_rx) = tokio::sync::oneshot::channel();
         let mut request = chat_stream::ApprovalRequest::bare(
             tool.to_string(),
             header,
@@ -4624,6 +4646,7 @@ impl CliSseEdgeHost<'_> {
             approval_args.clone(),
             resp_tx,
         );
+        request.outcome_rx = Some(outcome_rx);
         request.metadata = Some(Box::new(metadata));
         if let Err(error) = chat_stream::enqueue_interactive_request(tx, request) {
             astra_core::agent_warn!(
@@ -4637,7 +4660,7 @@ impl CliSseEdgeHost<'_> {
             .wait_for_approval_response(resp_rx, self.effective_tool_cancel_token().as_ref())
             .await?;
 
-        let approval = match response {
+        let mut approval: CloudApproval = match response {
             ApprovalResponse::AllowOnce => ApprovalDecision::Allow.into(),
             ApprovalResponse::Deny => ApprovalDecision::Deny.into(),
             ApprovalResponse::AlwaysAllow if protected_write => ApprovalDecision::Deny.into(),
@@ -4656,9 +4679,11 @@ impl CliSseEdgeHost<'_> {
                         args: approval_args,
                         match_target: response.match_target().cloned(),
                     }),
+                    outcome: None,
                 }
             }
         };
+        approval.outcome = Some(outcome);
         Ok(approval)
     }
 
@@ -6005,6 +6030,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                             reason,
                             args: args.clone(),
                             response_tx: resp_tx,
+                            outcome_rx: None,
                             metadata: Some(Box::new(metadata)),
                         },
                     ) {
@@ -6428,7 +6454,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 }
             } => choice,
         };
-        let (approval, observer_reason) = match decision {
+        let (mut approval, observer_reason) = match decision {
             Ok(decision) => (decision, None),
             Err(ApprovalWaitError::PermissionModePending) => {
                 return EdgeApprovalResult {
@@ -6464,6 +6490,24 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             approval_kind: Some(approval_kind),
         };
         let post_result = self.post_approval_with_auth_retry(&body).await;
+        let outcome = match &post_result {
+            Ok(ApprovalAcknowledgement::Final) => Some(chat_stream::ApprovalOutcome::Confirmed),
+            Ok(ApprovalAcknowledgement::Queued) => None,
+            Err(PostApprovalError::Superseded) => Some(chat_stream::ApprovalOutcome::Closed),
+            Err(PostApprovalError::AlreadyRecorded(recorded, true)) => Some(
+                if approval_decision_matches(&approval.decision, recorded.as_str()) {
+                    chat_stream::ApprovalOutcome::Confirmed
+                } else {
+                    chat_stream::ApprovalOutcome::Closed
+                },
+            ),
+            Err(_) => Some(chat_stream::ApprovalOutcome::Unconfirmed),
+        };
+        if let Some(outcome) = outcome
+            && let Some(sender) = approval.outcome.take()
+        {
+            let _ = sender.send(outcome);
+        }
         let acknowledged_allow = durable_allow_was_acknowledged(&post_result);
         if allowed && acknowledged_allow {
             // A previously recorded allow can cover this invocation only.
@@ -12835,7 +12879,7 @@ mod tests {
                     }),
                 ),
             );
-            let (stream, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (stream, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 tokio::join!(
                     super::consume_sse_stream_cancellable(
                         &mut chunks,
@@ -12845,7 +12889,8 @@ mod tests {
                         None,
                     ),
                     async {
-                        let obsolete = approval_rx.recv().await.unwrap();
+                        let mut obsolete = approval_rx.recv().await.unwrap();
+                        let outcome = obsolete.outcome_rx.take().unwrap();
                         // Fill the observer queue after the run binding and
                         // before the HTTP callback can emit its notice.
                         while backlog_tx
@@ -12865,11 +12910,19 @@ mod tests {
                                 .send(chat_stream::ApprovalResponse::AllowOnce)
                                 .unwrap();
                         }
+                        outcome
                     }
                 )
             })
             .await
             .unwrap();
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), reply)
+                    .await
+                    .expect("approval outcome must settle")
+                    .unwrap(),
+                chat_stream::ApprovalOutcome::Closed
+            );
             drop(chunks);
             let (outcome, abort) = stream;
             assert_eq!(abort, None);
@@ -19356,7 +19409,8 @@ mod tests {
                     None,
                 );
                 let responder = async {
-                    let request = approval_rx.recv().await.expect("approval request");
+                    let mut request = approval_rx.recv().await.expect("approval request");
+                    let outcome = request.outcome_rx.take().unwrap();
                     assert_eq!(
                         request.args[if tool == "bash" { "command" } else { "path" }].as_str(),
                         Some(detail),
@@ -19366,9 +19420,14 @@ mod tests {
                         .response_tx
                         .send(chat_stream::ApprovalResponse::AlwaysAllow)
                         .expect("send response");
+                    outcome
                 };
-                let (decision, ()) = tokio::join!(decision_fut, responder);
+                let (decision, mut outcome) = tokio::join!(decision_fut, responder);
                 if queued {
+                    assert!(matches!(
+                        outcome.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ));
                     assert!(host.cloud_pre_approved.is_empty());
                     assert!(!temp.path().join(".astra/permissions.json").exists());
                     host.on_accepted_sse_event(&serde_json::json!({
@@ -19378,6 +19437,13 @@ mod tests {
                     .await
                     .unwrap();
                 }
+                assert_eq!(
+                    tokio::time::timeout(std::time::Duration::from_secs(1), outcome)
+                        .await
+                        .expect("approval outcome must settle")
+                        .unwrap(),
+                    chat_stream::ApprovalOutcome::Confirmed
+                );
                 let second = tokio::time::timeout(
                     std::time::Duration::from_secs(1),
                     host.resolve_cloud_approval_via_tui(tool, Some(&later_detail), None, kind),
