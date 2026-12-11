@@ -215,13 +215,16 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
         ("authentication_error", astra_core::ErrorKind::Auth),
         ("private-unknown-code", astra_core::ErrorKind::Unknown),
     ] {
-        for shape in ["error-code", "failed-code", "error-type"] {
+        for shape in ["error-code", "failed-code", "error-type", "incomplete-code"] {
             let event = match shape {
                 "error-code" => {
                     json!({"type":"error","error":{"code":code,"message":"private-provider-text"}})
                 }
                 "failed-code" => {
                     json!({"type":"response.failed","response":{"error":{"code":code,"message":"private-provider-text"}}})
+                }
+                "incomplete-code" => {
+                    json!({"type":"response.incomplete","response":{"status":"incomplete","error":{"code":code,"message":"private-provider-text"}}})
                 }
                 _ => {
                     json!({"type":"error","error":{"code":null,"type":code,"message":"private-provider-text"}})
@@ -294,6 +297,24 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                 };
                 assert_eq!(error.kind, expected, "{code} {shape} {gateway}");
                 assert!(rejected);
+                let details: Value =
+                    serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+                assert_eq!(
+                    details["stream_failure_reason"],
+                    match shape {
+                        "failed-code" => "provider_failed_event",
+                        "incomplete-code" => "provider_incomplete_event",
+                        _ => "provider_error_event",
+                    }
+                );
+                if expected == astra_core::ErrorKind::Unknown {
+                    assert!(error.message.contains(if shape == "incomplete-code" {
+                        "incomplete response"
+                    } else {
+                        "response failure"
+                    }));
+                    assert!(!error.message.contains("rejected the request"));
+                }
                 assert!(!error.message.contains("private"));
                 assert!(
                     !error

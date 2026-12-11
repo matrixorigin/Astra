@@ -1103,11 +1103,11 @@ pub fn is_safe_moi_model_gateway_error_code(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// Bounded recovery facts already sanitized by the negotiated model gateway.
+/// Bounded provider response evidence and negotiated gateway recovery facts.
 /// Provider bodies and arbitrary classified-error details never enter this value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ModelGatewayErrorMetadata {
+pub struct ModelErrorMetadata {
     source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     retryable: Option<bool>,
@@ -1115,39 +1115,89 @@ pub struct ModelGatewayErrorMetadata {
     action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_failure_reason: Option<String>,
 }
 
-impl ModelGatewayErrorMetadata {
+impl ModelErrorMetadata {
+    const PROVIDER_RESPONSE_SOURCE: &'static str = "provider_response";
+
     pub fn from_error(error: &astra_core::ClassifiedError) -> Option<Self> {
         let details: serde_json::Value =
             serde_json::from_str(error.details_json.as_deref()?).ok()?;
+        if details["source"].as_str() != Some(MOI_MODEL_GATEWAY_ERROR_SOURCE)
+            && details["provider_response_observed"].as_bool() != Some(true)
+        {
+            return None;
+        }
         Self::from_details(details.as_object()?)
     }
 
     pub fn from_details(details: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
         use serde_json::Value;
-        if details.get("source").and_then(Value::as_str) != Some(MOI_MODEL_GATEWAY_ERROR_SOURCE) {
+        let source = details.get("source").and_then(Value::as_str);
+        let gateway = source == Some(MOI_MODEL_GATEWAY_ERROR_SOURCE);
+        let observed = details
+            .get("provider_response_observed")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !gateway && !observed && source != Some(Self::PROVIDER_RESPONSE_SOURCE) {
             return None;
         }
+        let provider_value = |public_key: &str, internal_key: &str| {
+            details.get(public_key).or(if observed {
+                details.get(internal_key)
+            } else {
+                None
+            })
+        };
         Some(Self {
-            source: MOI_MODEL_GATEWAY_ERROR_SOURCE.into(),
-            retryable: details.get("retryable").and_then(Value::as_bool),
+            source: if gateway {
+                MOI_MODEL_GATEWAY_ERROR_SOURCE
+            } else {
+                Self::PROVIDER_RESPONSE_SOURCE
+            }
+            .into(),
+            retryable: details
+                .get("retryable")
+                .and_then(Value::as_bool)
+                .filter(|_| gateway),
             action: details
                 .get("action")
                 .and_then(Value::as_str)
-                .filter(|value| is_safe_moi_model_gateway_error_code(value))
+                .filter(|value| gateway && is_safe_moi_model_gateway_error_code(value))
                 .map(str::to_owned),
             http_status: details
                 .get("http_status")
                 .and_then(Value::as_u64)
-                .filter(|status| (400..=599).contains(status))
+                .filter(|status| gateway && (400..=599).contains(status))
                 .map(|status| status as u16),
+            provider_http_status: provider_value("provider_http_status", "http_status")
+                .and_then(Value::as_u64)
+                .filter(|status| (100..=599).contains(status))
+                .map(|status| status as u16),
+            provider_request_id: provider_value("provider_request_id", "request_id")
+                .and_then(Value::as_str)
+                .and_then(astra_core::validated_llm_provider_request_id),
+            stream_failure_reason: details
+                .get("stream_failure_reason")
+                .and_then(Value::as_str)
+                .and_then(astra_core::error_kind::validated_stream_failure_reason)
+                .map(str::to_owned),
         })
     }
 
     /// Stored receipts must validate rather than sanitize corrupt recovery facts.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.source != MOI_MODEL_GATEWAY_ERROR_SOURCE
+        if !matches!(
+            self.source.as_str(),
+            MOI_MODEL_GATEWAY_ERROR_SOURCE | Self::PROVIDER_RESPONSE_SOURCE
+        ) || (self.source != MOI_MODEL_GATEWAY_ERROR_SOURCE
+            && (self.retryable.is_some() || self.action.is_some() || self.http_status.is_some()))
             || self
                 .action
                 .as_deref()
@@ -1155,8 +1205,17 @@ impl ModelGatewayErrorMetadata {
             || self
                 .http_status
                 .is_some_and(|status| !(400..=599).contains(&status))
+            || self
+                .provider_http_status
+                .is_some_and(|status| !(100..=599).contains(&status))
+            || self.provider_request_id.as_deref().is_some_and(|id| {
+                astra_core::validated_llm_provider_request_id(id).as_deref() != Some(id)
+            })
+            || self.stream_failure_reason.as_deref().is_some_and(|reason| {
+                astra_core::error_kind::validated_stream_failure_reason(reason).is_none()
+            })
         {
-            return Err("invalid model gateway error metadata");
+            return Err("invalid model error metadata");
         }
         Ok(())
     }
@@ -1173,6 +1232,15 @@ impl ModelGatewayErrorMetadata {
         }
         if let Some(status) = self.http_status {
             fields.insert("http_status".into(), status.into());
+        }
+        if let Some(status) = self.provider_http_status {
+            fields.insert("provider_http_status".into(), status.into());
+        }
+        if let Some(request_id) = &self.provider_request_id {
+            fields.insert("provider_request_id".into(), request_id.clone().into());
+        }
+        if let Some(reason) = &self.stream_failure_reason {
+            fields.insert("stream_failure_reason".into(), reason.clone().into());
         }
         fields
     }

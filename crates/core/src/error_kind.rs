@@ -954,6 +954,8 @@ pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
             | "broken_pipe"
             | "unexpected_eof"
             | "provider_error_event"
+            | "provider_failed_event"
+            | "provider_incomplete_event"
     )
     .then_some(value)
 }

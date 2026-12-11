@@ -14603,9 +14603,17 @@ print(json.dumps({'context': 'user said: ' + msg}))
         state.step_recorder =
             astra_pipeline::step_recorder::StepRecorder::new("user", "session", "task")
                 .with_invocation_run_id("run-1");
-        for (turn, reason) in [
-            (1, "invalid_sse_frame_json_eof"),
-            (2, "invalid_sse_tail_json_eof"),
+        for (turn, kind, reason) in [
+            (
+                1,
+                astra_core::ErrorKind::StreamTransport,
+                "invalid_sse_frame_json_eof",
+            ),
+            (
+                2,
+                astra_core::ErrorKind::Unknown,
+                "provider_incomplete_event",
+            ),
         ] {
             state.step_recorder.begin_turn(turn);
             state.step_recorder.begin_llm_round(
@@ -14614,7 +14622,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 "invocation",
                 0,
             );
-            let error = astra_core::ClassifiedError::new(astra_core::ErrorKind::StreamTransport, "private error")
+            let error = astra_core::ClassifiedError::new(kind, "private error")
                 .with_details_json(serde_json::json!({"stream_failure_reason": reason, "request_id":"req_0123456789abcdef", "partial_reasoning":"private reasoning"}).to_string());
             state.step_recorder.fail_llm_round(
                 "model",
@@ -14695,7 +14703,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
             ),
         );
         assert!(report.contains("invalid_sse_frame_json_eof"));
-        assert!(report.contains("invalid_sse_tail_json_eof"));
+        assert!(report.contains("provider_incomplete_event"));
         assert!(report.contains("req_0123456789abcdef"));
         assert!(!report.contains("private reasoning"));
         let local_reflect = crate::turn::inspection_service::local_reflect_from_snapshot(

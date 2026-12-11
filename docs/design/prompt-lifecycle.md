@@ -112,7 +112,7 @@ behavioral field explicitly.
 strict-history caches, including Responses. A selected runtime control is
 appended as a typed, runtime-owned `role=user` frame so the next request
 strictly extends the complete prior request. With `all` delivery, optional
-context is retained in an advisory snapshot using the same
+context and decision feedback are retained in separate advisory snapshots using the same
 canonical history, lifetime, retry and compaction owners. Replacing even a
 trailing context message can invalidate the whole conversation cache on a
 strict-history deployment; an unchanged system header alone is insufficient.
@@ -132,8 +132,9 @@ policy used by main inference; all other summary/learning projections exclude
 runtime-owned frames.
 
 Advisory snapshots remain current within their human turn until superseded.
-Unchanged snapshots are deduplicated across tool rounds; a changed or empty
-snapshot supersedes the previous facts, and a new human turn expires them.
+Each snapshot is deduplicated independently across tool rounds, so changing
+feedback does not repeatedly copy unchanged context. A changed or empty
+snapshot supersedes its previous facts, and a new human turn expires them.
 Their historical bytes remain cacheable evidence, with no instruction or execution authority.
 This preserves the full selected context without a separate cache history or
 additional database admission query. When context pressure requires a rewrite,

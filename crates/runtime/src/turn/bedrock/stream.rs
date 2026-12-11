@@ -479,11 +479,9 @@ impl BedrockStreamAccumulator {
         // If an exception killed the stream and no stopReason arrived, tag
         // the finish_reason so the finalization layer doesn't think the
         // turn completed normally.
-        let finish_reason = self.finish_reason.or_else(|| {
-            self.exception
-                .as_ref()
-                .map(|(kind, _)| format!("exception:{kind}"))
-        });
+        let finish_reason = self
+            .finish_reason
+            .or_else(|| self.exception.as_ref().map(|_| "exception".to_string()));
 
         LlmCallResult {
             provider_continuation: None,
@@ -958,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn exception_frame_sets_exception_and_fakes_finish_reason() {
+    fn exception_frame_sets_bounded_finish_reason() {
         let mut acc = BedrockStreamAccumulator::new();
         let evs = acc
             .push_frame(&exception_frame(
@@ -975,10 +973,7 @@ mod tests {
         );
         assert!(acc.has_exception());
         let r = acc.into_result("claude");
-        assert_eq!(
-            r.finish_reason.as_deref(),
-            Some("exception:throttlingException")
-        );
+        assert_eq!(r.finish_reason.as_deref(), Some("exception"));
     }
 
     #[test]

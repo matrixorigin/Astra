@@ -145,12 +145,11 @@ pub(super) fn classified_terminal_error_code(error: &astra_core::ClassifiedError
     error.kind.as_str().to_string()
 }
 
-/// Return the bounded, non-message fields that the trusted MOI model gateway
-/// explicitly declared safe for the external run_error contract.
+/// Return bounded provider response evidence and negotiated gateway facts.
 pub(super) fn classified_terminal_error_metadata(
     error: &astra_core::ClassifiedError,
 ) -> Map<String, Value> {
-    astra_services::models::ModelGatewayErrorMetadata::from_error(error)
+    astra_services::models::ModelErrorMetadata::from_error(error)
         .map_or_else(Map::new, |metadata| metadata.wire_fields())
 }
 

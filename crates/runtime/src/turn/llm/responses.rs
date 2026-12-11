@@ -37,7 +37,10 @@ pub(super) fn error(kind: astra_core::ErrorKind, code: &str) -> astra_core::Clas
         "provider_quota_exhausted" => {
             "The model provider account balance or quota is exhausted.".to_string()
         }
-        "provider_rejected" => "The model provider rejected the request.".to_string(),
+        "provider_incomplete" => {
+            "The model provider reported an incomplete response.".to_string()
+        }
+        "provider_failed" => "The model provider reported a response failure.".to_string(),
         _ => format!("Model request failed: {code}"),
     };
     astra_core::ClassifiedError::new(kind, message)
@@ -578,13 +581,19 @@ pub(super) async fn collect(
                         usage_observer,
                     )
                     .map_err(|failure| {
+                        let stream_reason = match event["type"].as_str() {
+                            Some("response.incomplete") => Some("provider_incomplete_event"),
+                            Some("response.failed") => Some("provider_failed_event"),
+                            Some("error") => Some("provider_error_event"),
+                            _ => None,
+                        };
                         if matches!(
                             event["type"].as_str(),
                             Some("response.failed" | "response.incomplete" | "error")
                         ) {
                             rejected = true;
                         }
-                        match failure.mapped() {
+                        let classified = match failure.mapped() {
                             Some(("provider_rate_limited", _)) if direct_provider => {
                                 rate_limit_error(&event)
                             }
@@ -597,14 +606,23 @@ pub(super) async fn collect(
                                     .flatten()
                                 {
                                     Some(kind) => error(kind, kind.as_str()),
-                                    None => {
-                                        error(astra_core::ErrorKind::Unknown, "provider_rejected")
-                                    }
+                                    None => error(
+                                        astra_core::ErrorKind::Unknown,
+                                        if stream_reason == Some("provider_incomplete_event") {
+                                            "provider_incomplete"
+                                        } else {
+                                            "provider_failed"
+                                        },
+                                    ),
                                 },
                                 ResponsesStreamError::Codec(reason) => {
                                     error(astra_core::ErrorKind::StreamTransport, reason)
                                 }
                             },
+                        };
+                        match stream_reason {
+                            Some(reason) => attach_provider_stream_event(classified, reason),
+                            None => classified,
                         }
                     })?;
                     if event["type"] == "response.reasoning_text.delta"

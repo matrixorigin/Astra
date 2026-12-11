@@ -120,6 +120,18 @@ export type RunResumedEvent = {
   reason?: string;
 };
 
+/** Bounded model-error facts; absent values are unknown. */
+export type ModelErrorEvidence = {
+  source?: string;
+  retryable?: boolean;
+  action?: string;
+  http_status?: number;
+  /** HTTP 2xx does not establish that the response stream completed. */
+  provider_http_status?: number;
+  provider_request_id?: string;
+  stream_failure_reason?: string;
+};
+
 export type RunFinishedEvent = {
   type: "run_finished";
   llm_rounds?: number;
@@ -129,13 +141,15 @@ export type RunFinishedEvent = {
   turn_diagnostics?: Record<string, unknown> | null;
   status?: string;
   error?: string | null;
+  error_kind?: string | null;
+  error_code?: string | null;
   cancellation_origin?: "user" | "runtime" | "unverified";
   /** true: Context lost; false: saved/unchanged; absent: unconfirmed. */
   context_not_saved?: boolean;
   interrupted?: boolean;
   resumable?: boolean;
   waiting_for?: string | null;
-};
+} & ModelErrorEvidence;
 
 export type RunCancellationResult = {
   runId: string;
@@ -164,9 +178,9 @@ export type RunErrorEvent = {
   message?: string;
   error?: string;
   code?: string;
-  error_kind?: string;
+  error_kind?: string | null;
   error_code?: string;
-};
+} & ModelErrorEvidence;
 
 export type RunInterruptedEvent = {
   type: "run_interrupted";

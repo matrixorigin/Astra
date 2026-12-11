@@ -347,9 +347,26 @@ fn attach_provider_response_details(
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     details["http_status"] = Value::from(status);
+    details["provider_response_observed"] = Value::Bool(true);
     if let Some(request_id) = request_id {
         details["request_id"] = Value::String(request_id.to_owned());
     }
+    error.with_details_json(details.to_string())
+}
+
+fn attach_provider_stream_event(
+    error: astra_core::ClassifiedError,
+    reason: &'static str,
+) -> astra_core::ClassifiedError {
+    debug_assert!(astra_core::error_kind::validated_stream_failure_reason(reason).is_some());
+    crate::server::run_trace::note_attempt_reason(reason);
+    let mut details = error
+        .details_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    details["stream_failure_reason"] = json!(reason);
     error.with_details_json(details.to_string())
 }
 
@@ -6611,7 +6628,7 @@ async fn call_prepared_llm_attempts(
                     }),
                     Err(BedrockStreamError::Exception {
                         kind,
-                        message,
+                        message: _,
                         partial,
                     }) => {
                         use crate::turn::bedrock::stream::{RetryKind, is_retryable_exception};
@@ -6620,19 +6637,23 @@ async fn call_prepared_llm_attempts(
                         let (kind, message) = match retry {
                             RetryKind::RateLimit => (
                                 astra_core::ErrorKind::RateLimit,
-                                format!("bedrock throttle: {message}"),
+                                "The model provider reported a rate limit.",
                             ),
                             RetryKind::Transient => (
                                 astra_core::ErrorKind::ServerError,
-                                format!("bedrock transient {kind}: {message}"),
+                                "The model provider reported a temporary response failure.",
                             ),
                             RetryKind::Terminal => (
                                 astra_core::ErrorKind::Unknown,
-                                format!("bedrock {kind}: {message}"),
+                                "The model provider reported a response failure.",
                             ),
                         };
-                        let error =
-                            with_response_evidence(astra_core::ClassifiedError::new(kind, message));
+                        llm_attempt.reason = Some("provider_error_event");
+                        let error = attach_provider_stream_event(
+                            astra_core::ClassifiedError::new(kind, message),
+                            "provider_error_event",
+                        );
+                        let error = attach_provider_request_id(error, status, request_id);
                         let error = attach_llm_result_details(error, &partial);
                         finish_observed_provider_error_with_partial(
                             attempt_observer,
@@ -6837,10 +6858,20 @@ async fn call_prepared_llm_attempts(
                     (error, partial, false)
                 }
             };
+            if rejected {
+                llm_attempt.reason = crate::server::run_trace::attempt_reason().filter(|reason| {
+                    matches!(
+                        *reason,
+                        "provider_error_event"
+                            | "provider_failed_event"
+                            | "provider_incomplete_event"
+                    )
+                });
+            }
             let error = if error.kind == astra_core::ErrorKind::StreamTransport {
                 attach_stream_diagnostics(error, status, request_id)
             } else {
-                with_response_evidence(error)
+                attach_provider_request_id(error, status, request_id)
             };
             let error = attach_llm_result_details(error, &partial);
             let settlement = if rejected {
@@ -8498,9 +8529,15 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                 break;
             }
             Some("error") => {
-                crate::server::run_trace::note_attempt_reason("provider_error_event");
-                return Err(StreamCollectError::Transport {
-                    error: event.to_string(),
+                return Err(StreamCollectError::Provider {
+                    error: attach_provider_stream_event(
+                        astra_core::ClassifiedError::new(
+                            astra_core::ErrorKind::Unknown,
+                            "The model provider reported a response failure.",
+                        ),
+                        "provider_error_event",
+                    ),
+                    rejected: true,
                     partial: partial_result(
                         &response_id,
                         &full_text,
@@ -13665,7 +13702,7 @@ mod tests {
                 "anthropic",
                 Bytes::from_static(b"data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"private provider error\"}}\n\n"),
                 "provider_error_event",
-                "private provider error",
+                "response failure",
             ),
             (
                 "anthropic",
@@ -13695,11 +13732,19 @@ mod tests {
                 call_trace_fixture(trace_fixture_call(&messages, &base, provider), true, None)
                     .await
                     .unwrap_err();
-            assert_eq!(error.kind, astra_core::ErrorKind::StreamTransport);
+            assert_eq!(
+                error.kind,
+                if reason == "provider_error_event" {
+                    astra_core::ErrorKind::Unknown
+                } else {
+                    astra_core::ErrorKind::StreamTransport
+                }
+            );
             assert_eq!(error.kind, without_subscriber.kind);
             assert_eq!(error.message, without_subscriber.message);
             assert_eq!(error.details_json, without_subscriber.details_json);
             assert!(error.message.contains(message));
+            assert!(!format!("{error:?}").contains("private provider error"));
             let spans = capture.0.lock().unwrap();
             assert_eq!(spans.len(), 1);
             let fields = spans.values().next().unwrap();
@@ -14744,6 +14789,88 @@ mod tests {
                 assert!(!diagnostic.contains("sk-private-credential"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn responses_terminal_failure_retains_safe_http_evidence() {
+        let app = Router::new().route(
+            "/responses",
+            post(|| async {
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .header("x-request-id", "req_0123456789abcdef")
+                    .body(Body::from(
+                        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"private-provider-detail\"}}}\n\n",
+                    ))
+                    .unwrap()
+            }),
+        );
+        let base = spawn_local_http_server(app).await;
+        let messages = [json!({"role":"user", "content":"fixture"})];
+        let mut call = trace_fixture_call(&messages, &base, "openai");
+        call.route.inference_protocol = Some(LlmProviderProtocol::OpenAiResponses);
+        call.route.response_scope = Some("scope");
+        call.thinking = &ThinkingConfig::ModelDefault;
+        let error = call_trace_fixture(call, true, None).await.unwrap_err();
+        assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+        assert!(error.message.contains("incomplete response"));
+        assert!(!error.message.contains("rejected the request"));
+        assert!(!format!("{error:?}").contains("private-provider-detail"));
+        let facts = astra_services::models::ModelErrorMetadata::from_error(&error)
+            .unwrap()
+            .wire_fields();
+        assert_eq!(facts["provider_http_status"], 200);
+        assert_eq!(facts["provider_request_id"], "req_0123456789abcdef");
+        assert_eq!(facts["stream_failure_reason"], "provider_incomplete_event");
+    }
+
+    #[tokio::test]
+    async fn bedrock_exception_does_not_expose_provider_payload() {
+        let mut headers = Vec::new();
+        for (name, value) in [
+            (":message-type", "exception"),
+            (":exception-type", "validationException"),
+        ] {
+            headers.push(name.len() as u8);
+            headers.extend_from_slice(name.as_bytes());
+            headers.push(7);
+            headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            headers.extend_from_slice(value.as_bytes());
+        }
+        let payload = br#"{"message":"private-provider-detail"}"#;
+        let total = 12 + headers.len() + payload.len() + 4;
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(total as u32).to_be_bytes());
+        frame.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&crc32fast::hash(&frame).to_be_bytes());
+        frame.extend_from_slice(&headers);
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&crc32fast::hash(&frame).to_be_bytes());
+        let app = Router::new().fallback(move || {
+            let frame = frame.clone();
+            async move {
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/vnd.amazon.eventstream")
+                    .header("x-request-id", "req_0123456789abcdef")
+                    .body(Body::from(frame))
+                    .unwrap()
+            }
+        });
+        let base = spawn_local_http_server(app).await;
+        let messages = [json!({"role":"user", "content":"fixture"})];
+        let error = call_trace_fixture(trace_fixture_call(&messages, &base, "bedrock"), true, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+        assert!(!format!("{error:?}").contains("private-provider-detail"));
+        assert!(!format!("{error:?}").contains("validationException"));
+        let facts = astra_services::models::ModelErrorMetadata::from_error(&error)
+            .unwrap()
+            .wire_fields();
+        assert_eq!(facts["provider_http_status"], 200);
+        assert_eq!(facts["stream_failure_reason"], "provider_error_event");
     }
 
     #[tokio::test]
@@ -19279,10 +19406,17 @@ mod tests {
             None,
         )
         .await;
-        assert!(
-            matches!(r, Err(StreamCollectError::Transport { .. })),
-            "error event should produce transport error, got: {r:?}"
-        );
+        let Err(StreamCollectError::Provider {
+            error, rejected, ..
+        }) = r
+        else {
+            panic!("error event should produce a provider error");
+        };
+        assert!(rejected);
+        assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+        assert!(!format!("{error:?}").contains("overloaded"));
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stream_failure_reason"], "provider_error_event");
     }
 
     #[tokio::test]
@@ -22626,7 +22760,10 @@ mod tests {
         assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
         assert_eq!(error.message, "LLM request rejected: 402");
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
-        assert_eq!(details, json!({"http_status": 402}));
+        assert_eq!(
+            details,
+            json!({"http_status": 402, "provider_response_observed": true})
+        );
         assert!(!error.message.contains("insufficient_credit"));
         assert!(!error.message.contains("provider secret"));
     }
@@ -22642,7 +22779,10 @@ mod tests {
         assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
         assert_eq!(error.message, "LLM request rejected: 402");
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
-        assert_eq!(details, json!({"http_status": 402}));
+        assert_eq!(
+            details,
+            json!({"http_status": 402, "provider_response_observed": true})
+        );
         assert!(!error.message.contains("insufficient_credit"));
         assert!(!error.message.contains("provider secret"));
     }

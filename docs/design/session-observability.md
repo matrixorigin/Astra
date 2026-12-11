@@ -28,6 +28,13 @@ A session should be explainable from durable projections and structured facts.
 Only the run owner publishes a settled run outcome. A root-scoped
 `run_error` is diagnostic evidence while the lifecycle owner settles the
 run; it must not release a Work controller or overwrite a later owner outcome.
+When an inference response was observed, its terminal error can carry bounded
+`provider_http_status`, `provider_request_id`, and `stream_failure_reason`
+facts through live delivery, durable replay, and the ordinary previous-run
+durable event projection.
+These facts describe the observed response, not its cause; an HTTP 200 does not
+prove a streaming response completed. Arbitrary provider messages and response
+bodies are not part of this diagnostic contract.
 If the event channel closes, or the owner's terminal publication grace expires,
 the SSE adapter emits an existing error frame with code
 `stream_observation_interrupted`, kind `stream_transport` and
@@ -264,6 +271,12 @@ Repeated tool requests can be normal monitoring or verification, including
 when their results change. The existing repetition observation remains
 advisory evidence, subject to the model's configured delivery policy. The
 threshold observation itself does not produce a user warning or pause the run.
+Automatic policy feedback presents bounded heuristic observations and their
+limits, rather than instructing the model to stop searching or synthesize.
+If that auxiliary observation cannot be continued, the runtime discards its
+stale state, records the reason in trace, and exposes an unavailable observation
+through the existing advisory and introspection channels. Tool, permission,
+verification, and run outcome authority remain with their respective owners.
 Tool activity continues on its existing progress path.
 Loop observation counts are not bridge failures: an introspection snapshot
 must not present them as a bridge circuit breaker. Bridge diagnostics are

@@ -160,7 +160,7 @@ impl PostLoopPersistContext {
         error_message: Option<&str>,
         error_code: Option<&str>,
         error_kind: Option<astra_core::ErrorKind>,
-        error_metadata: Option<&astra_services::models::ModelGatewayErrorMetadata>,
+        error_metadata: Option<&astra_services::models::ModelErrorMetadata>,
         cancellation_origin: Option<astra_turn_core::orchestration_types::CancellationOrigin>,
         context_commit: Option<&PreparedSessionContextCommit>,
         context_not_saved: bool,
@@ -253,7 +253,7 @@ pub(crate) struct CanonicalTerminalSettlement<'a> {
     pub(crate) error_message: Option<&'a str>,
     pub(crate) error_code: Option<&'a str>,
     pub(crate) error_kind: Option<astra_core::ErrorKind>,
-    pub(crate) error_metadata: Option<&'a astra_services::models::ModelGatewayErrorMetadata>,
+    pub(crate) error_metadata: Option<&'a astra_services::models::ModelErrorMetadata>,
     pub(crate) cancellation_origin:
         Option<astra_turn_core::orchestration_types::CancellationOrigin>,
     pub(crate) prompt_tokens: u64,
