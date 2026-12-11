@@ -12064,6 +12064,8 @@ pub(crate) async fn run_tui_session(
                                     state.tui_stream_event_tx = Some(turn_tx);
                                     state.tui_agent_live_event_sink = Some(stream_bridge::create_scoped_agent_live_sink(tui_tx.clone(), turn_scope.clone()));
                                     bottom_pane.set_root_intent_scope(turn_scope.clone());
+                                    let image_draft_not_sent = original_image_draft.as_ref()
+                                        .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
                                     let turn_result = {
                                         let agent_spawner_for_cancel = state.agent_spawner.clone();
                                         let active_turn_local_run_control =
@@ -12114,7 +12116,7 @@ pub(crate) async fn run_tui_session(
                                             continuation.clone(),
                                             Some(turn_scope.clone()),
                                         );
-                                        tui_ui.restore_image_draft_on_settlement = original_image_draft.is_some();
+                                        tui_ui.image_draft_not_sent = image_draft_not_sent.clone();
                                         // Authentication is part of the polled turn future, not
                                         // an await in the UI event handler. Slow refreshes therefore
                                         // leave transcript, composer, resize, and interrupt input
@@ -14021,7 +14023,9 @@ pub(crate) async fn run_tui_session(
                                         Ok(crate::cli::turn::turn_entry::InteractiveTurnOutcome::NotStarted)
                                     );
                                     if let Some(text) = original_image_draft {
-                                        if same_turn_scope && turn_not_started &&
+                                        let not_sent = turn_not_started || image_draft_not_sent.as_ref()
+                                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+                                        if same_turn_scope && not_sent &&
                                             crate::tui::multimodal::restore_unstarted_image_draft(&mut state, &mut bottom_pane, &turn_submission_id, text) {
                                             chat_widget.commit_system(history_cell::system::SystemCell::info(
                                                 "Message was not sent. Your draft and its images have been kept for retry."));
@@ -16319,6 +16323,25 @@ mod tests {
         assert!(
             matches!(pane.handle_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE)), BottomPaneAction::ViewAction(BottomPaneViewAction::SubmitSessionContinuation { target: returned, content }) if returned == target && content == "! literal")
         );
+    }
+
+    #[test]
+    fn rejected_image_input_preserves_not_sent_evidence_without_a_text_only_restore() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let queue: RestoreInputQueue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let not_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut adapter =
+            ui_adapter::TuiUiAdapter::new(tx, queue.clone(), "image-submission", None, None);
+        adapter.image_draft_not_sent = Some(not_sent.clone());
+        assert!(!not_sent.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(ui_adapter::ReplUiAdapter::restore_input(
+            &mut adapter,
+            "inspect",
+            Some("session")
+        ));
+        assert!(not_sent.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(take_restore_input_request(&queue).is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     use super::*;

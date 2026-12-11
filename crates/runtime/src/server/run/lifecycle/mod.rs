@@ -6042,13 +6042,40 @@ fn fresh_request_admission_bytes(request: &ChatRequestData) -> Result<u64, serde
     Ok(total)
 }
 
-fn root_admission_work(prior_bytes: u64, current_bytes: u64) -> astra_services::AdmissionWork {
+fn encoded_image_bytes(parts: &[Value]) -> u64 {
+    parts
+        .iter()
+        .filter_map(astra_core::model_wire::token_estimate::inline_image_url)
+        .map(|url| url.len() as u64)
+        .fold(0, u64::saturating_add)
+}
+
+fn retained_context_tokens(canonical_bytes: u64, messages: &[Value]) -> u64 {
+    let encoded_images = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_array())
+        .map(|parts| encoded_image_bytes(parts))
+        .fold(0, u64::saturating_add);
+    canonical_bytes.saturating_sub(encoded_images).div_ceil(4)
+}
+
+fn root_admission_work(
+    prior_bytes: u64,
+    current_bytes: u64,
+    current_image_bytes: u64,
+) -> astra_services::AdmissionWork {
     let projected_bytes = prior_bytes
         .saturating_add(current_bytes)
         .saturating_add(256 * 1024);
     astra_services::AdmissionWork {
         resident_bytes: projected_bytes.saturating_mul(2),
-        context_tokens: projected_bytes.saturating_add(3) / 4,
+        // History is counted after hydration, once its image parts have
+        // been distinguished from text. Reserve all storage costs up front.
+        context_tokens: current_bytes
+            .saturating_sub(current_image_bytes)
+            .saturating_add(256 * 1024)
+            .div_ceil(4),
         provider_slots: 1,
         cpu_units: projected_bytes,
         io_bytes: prior_bytes.saturating_add(current_bytes),
@@ -6066,7 +6093,7 @@ struct CanonicalTurnAdmission {
     _input_recovery_permit: Option<astra_services::WeightedAdmissionPermit>,
     authorized_session_ids: Option<HashSet<String>>,
     had_canonical_head: bool,
-    _weighted_permit: astra_services::WeightedAdmissionPermit,
+    weighted_permits: Vec<astra_services::WeightedAdmissionPermit>,
 }
 
 fn canonical_turn_admission_error(
@@ -6112,6 +6139,7 @@ struct PreparedRootContextAdmission {
     coordinator: Arc<astra_services::DatabaseSessionContextCoordinator>,
     key: astra_turn_types::SessionKeyV1,
     current_bytes: u64,
+    current_image_bytes: u64,
 }
 
 /// Prepare under the Run opening fence. The immutable snapshot and this
@@ -6528,6 +6556,7 @@ impl AgenticRunLifecycleService {
                 astra_turn_types::DEFAULT_CONVERSATION_BRANCH_ID,
             ),
             current_bytes,
+            current_image_bytes: encoded_image_bytes(&request.parts),
         })
     }
 
@@ -6545,6 +6574,7 @@ impl AgenticRunLifecycleService {
             coordinator,
             key,
             current_bytes,
+            current_image_bytes,
         } = prepared;
         let expected_binding = Some(request.execution_binding_generation.unwrap_or(0));
         let authority = coordinator
@@ -6582,7 +6612,10 @@ impl AgenticRunLifecycleService {
             .map_or(0, |head| head.total_canonical_bytes);
         let weighted_permit = self
             .weighted_admission
-            .try_admit(user_id, root_admission_work(prior_bytes, current_bytes))
+            .try_admit(
+                user_id,
+                root_admission_work(prior_bytes, current_bytes, current_image_bytes),
+            )
             .map_err(|error| {
                 error_response_coded(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -6601,7 +6634,7 @@ impl AgenticRunLifecycleService {
             omitted_inputs: false,
             _input_recovery_permit: None,
             authorized_session_ids: None,
-            _weighted_permit: weighted_permit,
+            weighted_permits: vec![weighted_permit],
         })
     }
 
@@ -16578,6 +16611,22 @@ impl AgenticRunLifecycleService {
                                 PreSpawnFailureCode::SessionContextNeedsRepair.as_str(),
                             )
                         })?;
+                admission.weighted_permits.push(
+                    self.weighted_admission
+                        .try_admit(&user_id, astra_services::AdmissionWork {
+                            context_tokens: retained_context_tokens(
+                                head.total_canonical_bytes, &materialized.messages,
+                            ),
+                            ..Default::default()
+                        })
+                        .map_err(|error| {
+                            error_response_coded(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                format!("weighted session admission rejected retained context: {error}"),
+                                "weighted_session_admission_rejected",
+                            )
+                        })?,
+                );
                 if attached {
                     crate::server::session::session_handlers::ensure_private_continuation_is_sealed(
                         &materialized.messages,

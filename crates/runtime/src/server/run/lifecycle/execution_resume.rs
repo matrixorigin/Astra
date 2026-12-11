@@ -334,7 +334,7 @@ impl AgenticRunLifecycleService {
             _input_recovery_permit: None,
             authorized_session_ids: None,
             had_canonical_head: proof.receipt().authority.base_head.is_some(),
-            _weighted_permit: weighted,
+            weighted_permits: vec![weighted],
         };
         let mut heartbeat = None;
         let preparation = async {

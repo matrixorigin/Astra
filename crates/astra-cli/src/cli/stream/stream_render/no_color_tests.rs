@@ -121,6 +121,9 @@ fn render_tool_progress(case: &str) {
         drop(raw);
     }
     crate::cli::stream::output_sink::write_stdout_line("tool-output-protocol-sentinel").unwrap();
+    // Test subprocesses bypass main, which normally drains the diagnostic writer
+    // before exit. Use the same shutdown path before asserting captured stderr.
+    crate::cli::stream::output_sink::finish_stderr_diagnostics();
 }
 
 fn wait_for_parent() {

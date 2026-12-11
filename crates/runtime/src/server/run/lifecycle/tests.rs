@@ -14717,7 +14717,53 @@ fn maximum_message_image_budget_fits_fresh_owner_admission() {
     )
     .unwrap();
     let _permit = limiter
-        .try_admit("owner", super::root_admission_work(0, bytes))
+        .try_admit(
+            "owner",
+            super::root_admission_work(0, bytes, super::encoded_image_bytes(&request.parts)),
+        )
+        .unwrap();
+}
+
+#[test]
+fn retained_image_payload_competes_for_memory_but_not_text_capacity() {
+    let payload = "A".repeat(4096);
+    let image = serde_json::json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{payload}")}});
+    let image_history = [serde_json::json!({"role":"user","content":[image]})];
+    let text_history = [serde_json::json!({"role":"user","content":payload})];
+    let history_bytes =
+        |messages: &[Value]| astra_turn_types::json_serialized_len(messages).unwrap();
+    let bytes = history_bytes(&image_history);
+    let first = super::root_admission_work(bytes, 64, 0);
+    assert!(first.resident_bytes >= bytes);
+    assert!(first.io_bytes >= bytes);
+    let as_image = super::retained_context_tokens(bytes, &image_history);
+    let as_text = super::retained_context_tokens(history_bytes(&text_history), &text_history);
+    assert!(as_image < 100);
+    assert!(as_text >= 1024);
+
+    let mut limits = super::canonical_session_admission_limits();
+    limits.per_owner.context_tokens = first.context_tokens + as_image;
+    let limiter = astra_services::WeightedAdmissionController::new(limits).unwrap();
+    let _opening = limiter.try_admit("owner", first).unwrap();
+    assert!(
+        limiter
+            .try_admit(
+                "owner",
+                astra_services::AdmissionWork {
+                    context_tokens: as_text,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    let _history = limiter
+        .try_admit(
+            "owner",
+            astra_services::AdmissionWork {
+                context_tokens: as_image,
+                ..Default::default()
+            },
+        )
         .unwrap();
 }
 

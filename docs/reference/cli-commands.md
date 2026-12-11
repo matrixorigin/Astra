@@ -10,6 +10,10 @@ that shortcut as well. Each message accepts up to four images totaling 2 MiB
 before Base64 encoding. Delete the image marker to send only the text, or press
 Ctrl+C to discard the draft. Finish the current turn before attaching another image.
 
+A text-only model can continue the conversation using its text history and a
+marker where an earlier image appeared. Select an image-capable model to use the
+saved images again while they remain in the conversation context.
+
 ## Stdio app server
 
 `astra serve stdio` accepts JSON-RPC requests over piped stdin/stdout. A
