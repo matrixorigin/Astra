@@ -69,10 +69,6 @@ pub struct MemoriaCompactParams {
     pub keep_recent_turns: usize,
     /// Current token count before compaction.
     pub current_tokens: usize,
-    /// Optional session facts for facts-first compaction (L1a ground truth).
-    /// When present, `build_facts_first_injection()` is used as the primary
-    /// memory context, with Memoria narrative as supplement.
-    pub session_facts: Option<astra_turn_types::session_facts::SessionFacts>,
 }
 
 impl Default for MemoriaCompactParams {
@@ -83,7 +79,6 @@ impl Default for MemoriaCompactParams {
             tier: CompactionTier::Normal,
             keep_recent_turns: 0,
             current_tokens: 0,
-            session_facts: None,
         }
     }
 }
@@ -150,7 +145,7 @@ impl HttpMemoriaPort {
                     query.push(("cursor", cursor));
                 }
                 let resp = self
-                    .request(reqwest::Method::GET, &url, None)?
+                    .request(reqwest::Method::GET, &url)?
                     .query(&query)
                     .send()
                     .await
@@ -257,25 +252,14 @@ impl HttpMemoriaPort {
         &self,
         method: reqwest::Method,
         url: &str,
-        requested_owner: Option<&str>,
     ) -> Result<reqwest::RequestBuilder, String> {
-        let requested_owner = requested_owner
-            .filter(|owner| !owner.is_empty())
-            .map(|owner| astra_memoria::MemoryScope::new(owner, "transport-owner"))
-            .transpose()?
-            .map(|scope| scope.user_id);
         let bound_owner = self
             .owner_user_id
             .as_deref()
             .map(|owner| astra_memoria::MemoryScope::new(owner, "transport-owner"))
             .transpose()?
             .map(|scope| scope.user_id);
-        if let (Some(bound), Some(requested)) = (bound_owner.as_deref(), requested_owner.as_deref())
-            && bound != requested
-        {
-            return Err("memory_scope_violation: requested owner differs from bound owner".into());
-        }
-        let owner = requested_owner.as_deref().or(bound_owner.as_deref());
+        let owner = bound_owner.as_deref();
         if self.owner_binding_required && owner.is_none() {
             return Err(
                 "Memoria master-key data request requires an authenticated owner binding".into(),
@@ -474,15 +458,10 @@ impl UserScopedMemoriaPort {
         }
     }
 
-    async fn client(
-        &self,
-        write: bool,
-    ) -> Result<(HttpMemoriaPort, String), MemoriaOperationError> {
-        let transport = self.transport(write).await?;
-        let owner_user_id = transport.owner_user_id.clone();
-        // This client is always owner-bound; unbound self-hosted templates
-        // continue to use HttpMemoriaPort::self_hosted and require bind_owner.
-        Ok((HttpMemoriaPort::from_transport(transport), owner_user_id))
+    async fn read_client(&self) -> Result<HttpMemoriaPort, MemoriaOperationError> {
+        Ok(HttpMemoriaPort::from_transport(
+            self.transport(false).await?,
+        ))
     }
 }
 
@@ -547,22 +526,6 @@ impl MemoriaPort for UserScopedMemoriaPort {
             .map_err(|error| error.to_string())
     }
 
-    async fn retrieve_for_prompt(
-        &self,
-        query: &str,
-        user_id: &str,
-        session_id: &str,
-        top_k: usize,
-    ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        if user_id != self.owner_user_id()? {
-            return Err("memory_scope_violation: requested owner differs from bound owner".into());
-        }
-        let (client, memoria_user_id) = self.client(false).await?;
-        client
-            .retrieve_for_prompt(query, &memoria_user_id, session_id, top_k)
-            .await
-    }
-
     async fn retrieve_ext(
         &self,
         query: &str,
@@ -570,9 +533,8 @@ impl MemoriaPort for UserScopedMemoriaPort {
         top_k: usize,
         filter_session: bool,
     ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        self.client(false)
+        self.read_client()
             .await?
-            .0
             .retrieve_ext(query, session_id, top_k, filter_session)
             .await
     }
@@ -584,9 +546,8 @@ impl MemoriaPort for UserScopedMemoriaPort {
         top_k: usize,
         memory_types: &[&str],
     ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        self.client(false)
+        self.read_client()
             .await?
-            .0
             .retrieve_scoped_typed(query, session_id, top_k, memory_types)
             .await
     }
@@ -685,43 +646,6 @@ impl MemoriaPort for HttpMemoriaPort {
         }))
     }
 
-    async fn retrieve_for_prompt(
-        &self,
-        query: &str,
-        user_id: &str,
-        session_id: &str,
-        top_k: usize,
-    ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        let url = format!(
-            "{}/v1/memories/retrieve",
-            self.base_url.trim_end_matches('/')
-        );
-        let mut body = json!({
-            "query": query,
-            "top_k": top_k,
-        });
-        if !session_id.trim().is_empty() {
-            body["session_id"] = json!(session_id);
-        }
-
-        let resp = self
-            .request(reqwest::Method::POST, &url, Some(user_id))?
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| format!("Memoria prompt retrieve failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(self.status_error("prompt retrieve", resp.status()).into());
-        }
-
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Memoria prompt retrieve parse failed: {e}"))?;
-        Ok(parse_retrieved_memories(&data))
-    }
-
     async fn retrieve_ext(
         &self,
         query: &str,
@@ -757,7 +681,7 @@ impl MemoriaPort for HttpMemoriaPort {
             }
         }
         let resp = self
-            .request(reqwest::Method::POST, &url, None)?
+            .request(reqwest::Method::POST, &url)?
             .json(&body)
             .send()
             .await
@@ -794,30 +718,10 @@ impl MemoriaPort for HttpMemoriaPort {
 // Compaction Logic
 // ---------------------------------------------------------------------------
 
-fn build_session_memory_context(
-    memories: &[MemoriaMemory],
-    session_id: &str,
-    tier: CompactionTier,
-    facts_override: Option<&astra_turn_types::session_facts::SessionFacts>,
-) -> Option<String> {
-    let include_overview = matches!(tier, CompactionTier::AggressivePrune);
-    memories.iter().find_map(|memory| {
-        crate::session_memory::snapshot::decode_session_memory_prompt(
-            &memory.content,
-            session_id,
-            facts_override,
-            include_overview,
-        )
-    })
-}
-
-/// Preserve query-relevant current-session working memories that are not the
-/// canonical session snapshot. The snapshot has a dedicated lane; tool-written
-/// task notes, intermediate state, and session lessons still belong in the
-/// shared typed Memory lane after compaction.
+/// Preserve session working memories without treating frozen historical
+/// snapshots as current state.
 fn build_retrieved_working_memory_entries(
     memories: &[MemoriaMemory],
-    session_id: &str,
     max_tokens: usize,
 ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
     if max_tokens == 0 {
@@ -833,9 +737,7 @@ fn build_retrieved_working_memory_entries(
         if memory.memory_type != "working" {
             continue;
         }
-        if crate::session_memory::snapshot::decode_session_memory_entry(&memory.content, session_id)
-            .is_some()
-        {
+        if astra_prompts::memory_proto::is_session_namespace_memory(&memory.content) {
             continue;
         }
 
@@ -1051,25 +953,16 @@ pub async fn compact_with_memoria(
     } else {
         Vec::new()
     };
-    let session_memory_context = session_id.and_then(|sid| {
-        build_session_memory_context(&memories, sid, params.tier, params.session_facts.as_ref())
-    });
-    let retrieved_memory_entries = session_id
-        .map(|sid| build_retrieved_working_memory_entries(&memories, sid, config.max_memory_tokens))
-        .unwrap_or_default();
-    let memory_chars = session_memory_context
-        .as_ref()
-        .map_or(0, |text| text.chars().count())
-        .saturating_add(
-            retrieved_memory_entries
-                .iter()
-                .map(|entry| {
-                    usize::try_from(entry.token_estimate)
-                        .unwrap_or(usize::MAX)
-                        .saturating_mul(4)
-                })
-                .fold(0_usize, usize::saturating_add),
-        );
+    let retrieved_memory_entries =
+        build_retrieved_working_memory_entries(&memories, config.max_memory_tokens);
+    let memory_chars = retrieved_memory_entries
+        .iter()
+        .map(|entry| {
+            usize::try_from(entry.token_estimate)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(4)
+        })
+        .fold(0_usize, usize::saturating_add);
     let budget_chars = adjusted_message_budget_chars(params.budget_chars, memory_chars, 0);
     let mut result = compact_tiered_impl(
         messages,
@@ -1078,7 +971,6 @@ pub async fn compact_with_memoria(
         params.tier,
         params.keep_recent_turns,
     );
-    result.session_memory_context = session_memory_context;
     result.retrieved_memory_entries = retrieved_memory_entries;
     let count = messages
         .len()
@@ -1354,95 +1246,6 @@ mod tests {
     }
 
     #[test]
-    fn build_session_memory_context_decodes_typed_session_entry() {
-        let memories = vec![MemoriaMemory {
-            memory_id: "m1".to_string(),
-            content: crate::session_memory::snapshot::fixture_session_memory_entry(
-                "sess-1",
-                "## Active Goals\n- Fix memory\n",
-            ),
-            memory_type: "working".to_string(),
-            session_id: Some("sess-1".to_string()),
-            ..Default::default()
-        }];
-        let session_ctx =
-            build_session_memory_context(&memories, "sess-1", CompactionTier::CompactHistory, None)
-                .expect("session memory context");
-        assert!(session_ctx.contains("## Session State"));
-        assert!(session_ctx.contains("Fix memory"));
-        assert!(!session_ctx.contains(crate::session_memory::snapshot::SESSION_MEMORY_PREFIX));
-    }
-
-    #[test]
-    fn build_session_memory_context_uses_first_ranked_snapshot() {
-        let memories = vec![
-            MemoriaMemory {
-                memory_id: "m1".to_string(),
-                content: crate::session_memory::snapshot::fixture_session_memory_entry(
-                    "sess-1",
-                    "## Active Goals\n- Fix memory\n",
-                ),
-                memory_type: "working".to_string(),
-                session_id: Some("sess-1".to_string()),
-                user_id: None,
-                retrieval_score: Some(0.9),
-                ..Default::default()
-            },
-            MemoriaMemory {
-                memory_id: "m2".to_string(),
-                content: crate::session_memory::snapshot::fixture_session_memory_entry(
-                    "sess-1",
-                    "## Active Goals\n- Stale duplicate\n",
-                ),
-                memory_type: "working".to_string(),
-                session_id: Some("sess-1".to_string()),
-                retrieval_score: Some(0.8),
-                ..Default::default()
-            },
-        ];
-        let session_ctx =
-            build_session_memory_context(&memories, "sess-1", CompactionTier::CompactHistory, None)
-                .expect("session memory context");
-        assert!(session_ctx.contains("Fix memory"));
-        assert!(!session_ctx.contains("Stale duplicate"));
-    }
-
-    #[test]
-    fn build_session_memory_context_uses_overview_only_for_aggressive_prune() {
-        let memories = vec![MemoriaMemory {
-            memory_id: "m1".to_string(),
-            content: crate::session_memory::snapshot::fixture_session_memory_entry(
-                "sess-1",
-                "## Current State\n- implementing pipeline source\n\n## Pending Todos\n- rerun binder\n",
-            ),
-            memory_type: "working".to_string(),
-            session_id: Some("sess-1".to_string()),
-            ..Default::default()
-        }];
-
-        let compact =
-            build_session_memory_context(&memories, "sess-1", CompactionTier::CompactHistory, None)
-                .expect("compact session memory");
-        assert!(compact.contains("Latest state"));
-        assert!(
-            !compact.contains("Open loops:"),
-            "compact mode should avoid overview text"
-        );
-
-        let overview = build_session_memory_context(
-            &memories,
-            "sess-1",
-            CompactionTier::AggressivePrune,
-            None,
-        )
-        .expect("overview session memory");
-        assert!(
-            overview.contains("Open loops:"),
-            "aggressive prune should carry overview"
-        );
-    }
-
-    #[test]
     fn retrieved_working_memory_entries_exclude_snapshot_and_preserve_identity() {
         let memories = vec![
             MemoriaMemory {
@@ -1466,7 +1269,7 @@ mod tests {
             },
         ];
 
-        let entries = build_retrieved_working_memory_entries(&memories, "sess-1", 1_000);
+        let entries = build_retrieved_working_memory_entries(&memories, 1_000);
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].memory_id.as_deref(), Some("working-2"));
@@ -1489,7 +1292,6 @@ mod tests {
             tier: CompactionTier::Normal,
             keep_recent_turns: 4,
             current_tokens: 1000,
-            session_facts: None,
         };
         let result = compact_with_memoria(
             &msgs,
@@ -1519,7 +1321,6 @@ mod tests {
             tier: CompactionTier::TrimSchemas,
             keep_recent_turns: 4,
             current_tokens: 1000, // Below threshold
-            session_facts: None,
         };
 
         for (tokens, tier, session) in [
@@ -1541,88 +1342,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_returns_session_memory_as_typed_context_without_mutating_history() {
-        let msgs = vec![
-            user("implement OAuth"),
-            assistant("I'll help with OAuth"),
-            user("use JWT"),
-        ];
-        let config = MemoriaCompactConfig {
-            min_tokens_for_retrieval: 100,
-            ..Default::default()
-        };
-        let mock = MockMemoriaPort::new(vec![MemoriaMemory {
-            memory_id: "m1".to_string(),
-            content: crate::session_memory::snapshot::fixture_session_memory_entry(
-                "sess1",
-                "## Current State\n- Working on auth module\n",
-            ),
-            memory_type: "working".to_string(),
-            session_id: Some("sess1".to_string()),
-            retrieval_score: Some(0.8),
-            ..Default::default()
-        }]);
-        let params = MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
-            tier: CompactionTier::CompactHistory,
-            keep_recent_turns: 4,
-            current_tokens: 6000, // Above threshold
-            session_facts: None,
-        };
-
-        let result = compact_with_memoria(
-            &msgs,
-            Some("sess1"),
-            &config,
-            &params,
-            Some(&mock),
-            None,
-            None,
-        )
-        .await;
-
-        assert_eq!(
-            result.messages, msgs,
-            "history must remain real messages only"
-        );
-        assert_eq!(
-            mock.admissions.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        let ctx_content = result
-            .session_memory_context
-            .as_deref()
-            .expect("typed session context");
-        assert!(
-            ctx_content.contains("Working on auth module"),
-            "typed context should carry the snapshot, got: {ctx_content}"
-        );
-        assert!(result.retrieved_memory_entries.is_empty());
-    }
-
-    #[tokio::test]
-    async fn compact_preserves_non_snapshot_working_memory_in_typed_dynamic_lane() {
+    async fn compact_preserves_working_memory_without_injecting_historical_snapshots() {
         let msgs = vec![user("finish the migration"), assistant("continuing")];
         let config = MemoriaCompactConfig {
             min_tokens_for_retrieval: 100,
             ..Default::default()
         };
-        let mock = MockMemoriaPort::new(vec![MemoriaMemory {
-            memory_id: "working-1".to_string(),
-            content: "CLI route is complete; server route still needs verification.".to_string(),
-            memory_type: "working".to_string(),
-            session_id: Some("sess1".to_string()),
-            retrieval_score: Some(0.9),
-            ..Default::default()
-        }]);
+        let mock = MockMemoriaPort::new(vec![
+            MemoriaMemory {
+                memory_id: "snapshot-1".to_string(),
+                content: crate::session_memory::snapshot::fixture_session_memory_entry(
+                    "sess1",
+                    "## Current State\n- Obsolete state\n",
+                ),
+                memory_type: "working".to_string(),
+                session_id: Some("sess1".to_string()),
+                ..Default::default()
+            },
+            MemoriaMemory {
+                memory_id: "snapshot-2".to_string(),
+                content: "[@session/active] malformed historical snapshot".to_string(),
+                memory_type: "working".to_string(),
+                session_id: Some("sess1".to_string()),
+                ..Default::default()
+            },
+            MemoriaMemory {
+                memory_id: "working-1".to_string(),
+                content: "CLI route is complete; server route still needs verification."
+                    .to_string(),
+                memory_type: "working".to_string(),
+                session_id: Some("sess1".to_string()),
+                retrieval_score: Some(0.9),
+                ..Default::default()
+            },
+        ]);
         let params = MemoriaCompactParams {
             budget_chars: 10_000,
             keep_chars: 2_000,
             tier: CompactionTier::CompactHistory,
             keep_recent_turns: 4,
             current_tokens: 6_000,
-            session_facts: None,
         };
 
         let result = compact_with_memoria(
@@ -1637,7 +1396,6 @@ mod tests {
         .await;
 
         assert_eq!(result.messages, msgs);
-        assert!(result.session_memory_context.is_none());
         assert_eq!(result.retrieved_memory_entries.len(), 1);
         assert_eq!(
             result.retrieved_memory_entries[0].memory_id.as_deref(),
@@ -1764,7 +1522,6 @@ mod tests {
                 tier: CompactionTier::AggressivePrune,
                 keep_recent_turns: 4,
                 current_tokens: 6000,
-                session_facts: None,
             },
             Some(&MockMemoriaPort::new(vec![])),
             Some(&CompactConfig {
@@ -1828,7 +1585,6 @@ mod tests {
                 tier: CompactionTier::CompactHistory,
                 keep_recent_turns: 1,
                 current_tokens: 5000,
-                session_facts: None,
             },
             Some(&memory),
             Some(&CompactConfig::default()),
@@ -1862,7 +1618,6 @@ mod tests {
                 tier: CompactionTier::AggressivePrune,
                 keep_recent_turns: 4,
                 current_tokens: 6000,
-                session_facts: None,
             };
             let result = compact_with_memoria(
                 &history_requiring_compaction(),
@@ -1969,7 +1724,6 @@ mod tests {
                 tier,
                 keep_recent_turns: 4,
                 current_tokens: 6000,
-                session_facts: None,
             };
 
             let compact_config = CompactConfig {
@@ -2026,10 +1780,6 @@ mod tests {
                         .contains("Switched from OAuth to JWT auth")),
                     "summary stays out of history"
                 );
-                assert!(
-                    result.session_memory_context.is_none(),
-                    "raw working text is not canonical session memory"
-                );
             }
         }
     }
@@ -2052,7 +1802,6 @@ mod tests {
             tier: CompactionTier::AggressivePrune,
             keep_recent_turns: 4,
             current_tokens: 6000,
-            session_facts: None,
         };
         let result = compact_with_memoria(
             &messages,
@@ -2084,7 +1833,6 @@ mod tests {
             tier: CompactionTier::AggressivePrune,
             keep_recent_turns: 4,
             current_tokens: 6000,
-            session_facts: None,
         };
 
         let compact_config = CompactConfig {
@@ -2280,7 +2028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prompt_retrieve_preserves_distinct_user_and_session_identity_on_wire() {
+    async fn retrieve_preserves_distinct_user_and_session_identity_on_wire() {
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2325,11 +2073,12 @@ mod tests {
             socket.write_all(payload).await.unwrap();
         });
 
-        let client = HttpMemoriaPort::new(format!("http://{addr}"), "test-key".into());
+        let client = HttpMemoriaPort::new(format!("http://{addr}"), "test-key".into())
+            .with_owner_user_id("user-7");
         let memories = client
-            .retrieve_for_prompt("typed recall", "user-7", "session-9", 6)
+            .retrieve("typed recall", Some("session-9"), 6)
             .await
-            .expect("prompt retrieve");
+            .expect("retrieve");
         assert!(memories.is_empty());
         server.await.unwrap();
 
@@ -2447,10 +2196,10 @@ mod tests {
 
         let bound = unbound.with_owner_user_id("owner-a");
         let error = bound
-            .retrieve_for_prompt("query", "owner-b", "session-1", 1)
-            .await
-            .expect_err("call-site owner must not override a bound owner");
-        assert!(error.to_string().starts_with("memory_scope_violation:"));
+            .bind_owner("owner-b")
+            .err()
+            .expect("call-site owner must not override a bound owner");
+        assert!(error.starts_with("memory_scope_violation:"));
     }
 
     #[tokio::test]

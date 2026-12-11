@@ -544,7 +544,7 @@ pub fn compact_tool_results_adaptive_with_persistence_protected_prefix(
 pub fn compact_tool_results_state_aware(
     messages: &mut [Value],
     pressure: f64,
-    facts: &crate::cloud::session_facts::SessionFacts,
+    facts: &astra_turn_types::session_facts::SessionFacts,
     pin_turns: u32,
     strategy: CompactStrategy,
 ) -> CompactStats {
@@ -557,7 +557,7 @@ pub fn compact_tool_results_state_aware(
 pub fn compact_tool_results_state_aware_with_persistence(
     messages: &mut [Value],
     pressure: f64,
-    facts: &crate::cloud::session_facts::SessionFacts,
+    facts: &astra_turn_types::session_facts::SessionFacts,
     pin_turns: u32,
     strategy: CompactStrategy,
     session_dir: Option<&std::path::Path>,
@@ -576,7 +576,7 @@ pub fn compact_tool_results_state_aware_with_persistence(
 pub fn compact_tool_results_state_aware_with_persistence_protected_prefix(
     messages: &mut [Value],
     pressure: f64,
-    facts: &crate::cloud::session_facts::SessionFacts,
+    facts: &astra_turn_types::session_facts::SessionFacts,
     pin_turns: u32,
     strategy: CompactStrategy,
     session_dir: Option<&std::path::Path>,
@@ -598,7 +598,7 @@ pub fn compact_tool_results_state_aware_with_persistence_protected_prefix(
 fn compact_tool_results_with_pin_list(
     messages: &mut [Value],
     config: &AdaptiveCompactConfig,
-    facts: &crate::cloud::session_facts::SessionFacts,
+    facts: &astra_turn_types::session_facts::SessionFacts,
     pin_turns: u32,
     strategy: CompactStrategy,
     session_dir: Option<&std::path::Path>,
@@ -2258,7 +2258,7 @@ mod tests {
 
     #[test]
     fn state_aware_pins_active_files() {
-        use crate::cloud::session_facts::{FileEntry, SessionFacts};
+        use astra_turn_types::session_facts::{FileEntry, SessionFacts};
         let mut facts = SessionFacts {
             turn: 10,
             ..Default::default()
@@ -2351,7 +2351,7 @@ mod tests {
 
     #[test]
     fn state_aware_with_empty_facts_behaves_like_normal() {
-        use crate::cloud::session_facts::SessionFacts;
+        use astra_turn_types::session_facts::SessionFacts;
         let facts = SessionFacts::default(); // no active files
 
         let mut msgs: Vec<Value> = Vec::new();
@@ -2531,7 +2531,7 @@ mod tests {
             tool_result("c2", &big),
         ];
 
-        let facts = crate::cloud::session_facts::SessionFacts::default();
+        let facts = astra_turn_types::session_facts::SessionFacts::default();
         // pressure 0.95 → keep=1, so c1 gets compacted
         compact_tool_results_state_aware(&mut messages, 0.95, &facts, 5, Default::default());
 

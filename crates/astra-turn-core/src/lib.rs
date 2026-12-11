@@ -124,7 +124,6 @@ pub mod llm_request_dump;
 pub use cloud::approval_policy as cloud_approval_policy;
 pub use cloud::attachments as cloud_attachments;
 pub use cloud::cache_diagnostics as cloud_cache_diagnostics;
-pub use cloud::session_facts as cloud_session_facts;
 pub use cloud::summary as cloud_summary;
 pub use cloud::tool_delivery as cloud_tool_delivery;
 pub use tool::args::hints as tool_argument_hints;

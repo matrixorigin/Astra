@@ -38,31 +38,6 @@ pub struct SessionMemorySnapshot {
 }
 
 impl SessionMemorySnapshot {
-    fn overview_without_facts(&self) -> String {
-        let mut sections = Vec::new();
-        if !self.narrative.task_spec.is_empty() {
-            sections.push(format!(
-                "Task specification: {}",
-                single_line(&self.narrative.task_spec)
-            ));
-        }
-        push_capped_section(
-            &mut sections,
-            "Current state",
-            &self.narrative.current_state,
-            3,
-        );
-        push_capped_section(
-            &mut sections,
-            "Open loops",
-            &self.narrative.pending_todos,
-            4,
-        );
-        push_capped_section(&mut sections, "Corrections", &self.narrative.corrections, 4);
-        push_capped_section(&mut sections, "Learnings", &self.narrative.learnings, 3);
-        sections.join("\n")
-    }
-
     pub fn to_markdown(&self) -> String {
         let files_from_facts = self
             .facts
@@ -113,10 +88,6 @@ impl SessionMemorySnapshot {
     }
 }
 
-pub fn decode_session_memory_entry(raw: &str, session_id: &str) -> Option<String> {
-    decode_session_memory_snapshot(raw, session_id).map(|snapshot| snapshot.to_markdown())
-}
-
 pub fn select_latest_session_memory_snapshot<'a>(
     memories: &'a [MemoriaMemory],
     session_id: &str,
@@ -153,33 +124,6 @@ pub fn select_latest_session_memory_snapshot<'a>(
     Ok(latest_active)
 }
 
-pub fn decode_session_memory_prompt(
-    raw: &str,
-    session_id: &str,
-    facts_override: Option<&SessionFacts>,
-    include_overview: bool,
-) -> Option<String> {
-    let snapshot = decode_session_memory_snapshot(raw, session_id)?;
-    let entry = MemoryEntry::parse(raw.trim())?;
-    let facts = facts_override.unwrap_or(&snapshot.facts);
-    let mut parts = vec![format!(
-        "## Session State\nSnapshot provenance: updated through session turn {}.\nLatest state: {}",
-        snapshot.updated_turn,
-        entry.compact_view(),
-    )];
-    let facts_text = facts.to_injection();
-    if !facts_text.trim().is_empty() {
-        parts.push(facts_text.trim().to_string());
-    }
-    if include_overview {
-        let overview = snapshot.overview_without_facts();
-        if !overview.is_empty() {
-            parts.push(overview);
-        }
-    }
-    Some(parts.join("\n"))
-}
-
 pub(crate) fn decode_session_memory_snapshot(
     raw: &str,
     session_id: &str,
@@ -192,24 +136,6 @@ pub(crate) fn decode_session_memory_snapshot(
     let snapshot: SessionMemorySnapshot = serde_json::from_str(detail).ok()?;
     (snapshot.schema_version == SESSION_MEMORY_SCHEMA_VERSION && snapshot.session_id == session_id)
         .then_some(snapshot)
-}
-
-fn push_capped_section(out: &mut Vec<String>, label: &str, items: &[String], cap: usize) {
-    if items.is_empty() {
-        return;
-    }
-    let rendered = items
-        .iter()
-        .take(cap)
-        .map(|item| single_line(item))
-        .collect::<Vec<_>>()
-        .join("; ");
-    let suffix = if items.len() > cap {
-        format!(" (+{} more)", items.len() - cap)
-    } else {
-        String::new()
-    };
-    out.push(format!("{label}: {rendered}{suffix}"));
 }
 
 fn push_scalar_markdown_section(out: &mut Vec<String>, name: &str, value: &str) {
@@ -229,10 +155,6 @@ fn push_list_markdown_section(out: &mut Vec<String>, name: &str, items: &[String
         .collect::<Vec<_>>()
         .join("\n");
     out.push(format!("## {name}\n{body}"));
-}
-
-fn single_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -292,11 +214,12 @@ mod tests {
         let encoded =
             fixture_session_memory_entry("session-a", "## Current State\n- Continue the task");
         assert!(
-            decode_session_memory_entry(&encoded, "session-a")
+            decode_session_memory_snapshot(&encoded, "session-a")
                 .unwrap()
+                .to_markdown()
                 .contains("Continue the task")
         );
-        assert!(decode_session_memory_entry(&encoded, "session-b").is_none());
+        assert!(decode_session_memory_snapshot(&encoded, "session-b").is_none());
     }
 
     #[test]

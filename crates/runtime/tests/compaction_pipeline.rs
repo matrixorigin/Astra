@@ -633,7 +633,6 @@ async fn canonical_commit_and_restore_keep_duplicate_evidence_for_later_compacti
             tier: CompactionTier::TrimSchemas,
             keep_recent_turns: 4,
             current_tokens: 30_000,
-            session_facts: None,
         },
         None,
         None,

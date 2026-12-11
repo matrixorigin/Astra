@@ -3083,7 +3083,6 @@ impl SessionContextCoordinator for DatabaseSessionContextCoordinator {
         self.load_manifest_contents_through(
             &head.key,
             head.cursor.compaction_generation,
-            0,
             head.cursor.conversation_seq,
             &mut nodes,
         )
@@ -3104,7 +3103,6 @@ impl SessionContextCoordinator for DatabaseSessionContextCoordinator {
             self.load_manifest_contents_through(
                 &prefix.parent_key,
                 prefix.parent_cursor.compaction_generation,
-                0,
                 through,
                 &mut nodes,
             )
@@ -3114,9 +3112,8 @@ impl SessionContextCoordinator for DatabaseSessionContextCoordinator {
         let authorized_session_ids = visited.into_iter().map(|key| key.session_id).collect();
         materialize_nodes(
             head,
-            order_manifest_chain(head, nodes, None)?,
+            order_manifest_chain(head, nodes)?,
             authorized_session_ids,
-            None,
         )
     }
 
@@ -4523,49 +4520,10 @@ impl DatabaseSessionContextCoordinator {
             .transpose()
     }
 
-    /// Materialize only an appended suffix when the caller already owns the
-    /// validated base. Replacements and divergent history require a full read.
-    pub async fn materialize_append_after(
-        &self,
-        head: &SessionContextHeadV1,
-        base: &SessionContextHeadV1,
-    ) -> Result<Option<Vec<Value>>, SessionContextCoordinatorError> {
-        validate_head(head)?;
-        validate_head(base)?;
-        if head.key != base.key
-            || head.cursor.compaction_generation != base.cursor.compaction_generation
-            || base.cursor.conversation_seq >= head.cursor.conversation_seq
-        {
-            return Ok(None);
-        }
-        let mut nodes = std::collections::HashMap::new();
-        self.load_manifest_contents_through(
-            &head.key,
-            head.cursor.compaction_generation,
-            base.cursor.conversation_seq,
-            head.cursor.conversation_seq,
-            &mut nodes,
-        )
-        .await?;
-        let ordered = match order_manifest_chain(head, nodes, Some(&base.latest_manifest_root)) {
-            Ok(nodes) => nodes,
-            Err(SessionContextCoordinatorError::DivergentManifest) => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let result = materialize_nodes(
-            head,
-            ordered,
-            HashSet::from([head.key.session_id.clone()]),
-            Some(base),
-        )?;
-        Ok(Some(result.messages))
-    }
-
     async fn load_manifest_contents_through(
         &self,
         key: &SessionKeyV1,
         generation: u64,
-        after: u64,
         through: u64,
         nodes: &mut std::collections::HashMap<String, StoredManifestContent>,
     ) -> Result<(), SessionContextCoordinatorError> {
@@ -4573,7 +4531,7 @@ impl DatabaseSessionContextCoordinator {
             "SELECT {MANIFEST_CONTENT_COLUMNS} FROM conversation_manifest_nodes
              WHERE isolation_domain = ? AND owner_user_id = ? AND session_id = ?
                AND branch_id = ? AND compaction_generation = ? AND reachable = 1
-               AND conversation_seq > ? AND conversation_seq <= ?"
+               AND conversation_seq <= ?"
         );
         let query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&key.isolation_domain)
@@ -4581,7 +4539,6 @@ impl DatabaseSessionContextCoordinator {
             .bind(&key.session_id)
             .bind(&key.branch_id)
             .bind(i64_from_u64("head compaction generation", generation)?)
-            .bind(i64_from_u64("base conversation sequence", after)?)
             .bind(i64_from_u64("head conversation sequence", through)?);
         // Consume each bounded body once rather than retaining every SQL row
         // and then allocating a second global segment-hash projection.
@@ -4728,28 +4685,19 @@ fn validate_history_manifest(
 fn order_manifest_chain(
     head: &SessionContextHeadV1,
     mut nodes: std::collections::HashMap<String, StoredManifestContent>,
-    after_manifest_root: Option<&str>,
 ) -> Result<Vec<StoredManifestContent>, SessionContextCoordinatorError> {
     let mut root = Some(head.latest_manifest_root.clone());
     let mut seen = HashSet::new();
     let mut reverse = Vec::new();
-    while root.as_deref() != after_manifest_root {
-        let current = root.ok_or(SessionContextCoordinatorError::DivergentManifest)?;
+    while let Some(current) = root {
         if !seen.insert(current.clone()) {
             return Err(SessionContextCoordinatorError::NeedsRepair(
                 "manifest cycle detected".into(),
             ));
         }
         let node = nodes.remove(&current).ok_or_else(|| {
-            if after_manifest_root.is_some() {
-                SessionContextCoordinatorError::DivergentManifest
-            } else {
-                SessionContextCoordinatorError::NeedsRepair(format!("missing manifest {current}"))
-            }
+            SessionContextCoordinatorError::NeedsRepair(format!("missing manifest {current}"))
         })?;
-        if node.node.replaces_history && after_manifest_root.is_some() {
-            return Err(SessionContextCoordinatorError::DivergentManifest);
-        }
         root = if node.node.replaces_history {
             None
         } else {
@@ -4874,13 +4822,11 @@ fn materialize_nodes(
     head: &SessionContextHeadV1,
     nodes: Vec<StoredManifestContent>,
     authorized_session_ids: HashSet<String>,
-    base: Option<&SessionContextHeadV1>,
 ) -> Result<MaterializedConversationV1, SessionContextCoordinatorError> {
     let mut messages = Vec::new();
     let mut logical_segment_count = 0_u64;
-    let mut canonical_segment_bytes = base.map_or(0, |head| head.total_canonical_bytes);
-    let mut total_message_count = base.map_or(0, |head| head.total_message_count);
-    let mut prior_cursor = base.map(|head| head.cursor.clone());
+    let mut canonical_segment_bytes = 0_u64;
+    let mut prior_cursor = None;
     for content in nodes {
         validate_manifest_advance(prior_cursor.as_ref(), &content.node)?;
         for segment in content.segments {
@@ -4896,17 +4842,10 @@ fn materialize_nodes(
                     "materialized segment count overflow".into(),
                 )
             })?;
-            total_message_count = total_message_count
-                .checked_add(u64::try_from(segment.messages.len()).unwrap_or(u64::MAX))
-                .ok_or_else(|| {
-                    SessionContextCoordinatorError::NeedsRepair(
-                        "materialized message count overflow".into(),
-                    )
-                })?;
             messages.extend(segment.messages);
         }
         if content.total_canonical_bytes != canonical_segment_bytes
-            || content.total_message_count != total_message_count
+            || content.total_message_count != u64::try_from(messages.len()).unwrap_or(u64::MAX)
         {
             return Err(SessionContextCoordinatorError::NeedsRepair(
                 "manifest totals do not match its content".into(),
@@ -4915,7 +4854,7 @@ fn materialize_nodes(
         prior_cursor = Some(content.node.cursor());
     }
     if canonical_segment_bytes != head.total_canonical_bytes
-        || total_message_count != head.total_message_count
+        || u64::try_from(messages.len()).ok() != Some(head.total_message_count)
     {
         return Err(SessionContextCoordinatorError::NeedsRepair(
             "materialized totals do not match the canonical head".into(),

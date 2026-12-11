@@ -177,10 +177,8 @@ pub const NS_SESSION: &str = "session";
 
 /// Returns `true` when `content` is a `[@session/…]` tagged memory entry.
 ///
-/// Session-namespace entries are injected through a dedicated session-memory
-/// lane rather than generic cross-session recall. Both the memory prefetch
-/// filter and the assembly-trace builder use this check so entries don't
-/// leak into the prompt through the wrong channel.
+/// Session-namespace entries are historical snapshots, not ordinary working
+/// memory. Compaction uses this check to avoid presenting them as current.
 ///
 /// Uses `MemoryEntry::parse` as the sole schema boundary. Malformed rows are
 /// not granted namespace semantics by a textual prefix.

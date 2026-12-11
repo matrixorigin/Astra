@@ -1152,9 +1152,6 @@ pub struct CompactResult {
     pub boundary: Option<CompactBoundary>,
     /// The tier that was applied.
     pub tier: CompactionTier,
-    /// Structured current-session memory routed separately through the
-    /// context pipeline instead of being injected as a synthetic history blob.
-    pub session_memory_context: Option<String>,
     /// Additional current-session working memories retrieved during
     /// compaction. These stay structured so callers can re-run the shared
     /// Memory binder and preserve identity, ranking, budgeting, and
@@ -1338,7 +1335,6 @@ pub(crate) fn compact_tiered_impl_with_protection(
         messages: compacted,
         boundary,
         tier,
-        session_memory_context: None,
         retrieved_memory_entries: Vec::new(),
         history_summary: None,
     }
@@ -1408,7 +1404,6 @@ mod tests {
             )),
             messages: candidate.messages,
             tier: CompactionTier::AggressivePrune,
-            session_memory_context: None,
             retrieved_memory_entries: Vec::new(),
             history_summary: None,
         };

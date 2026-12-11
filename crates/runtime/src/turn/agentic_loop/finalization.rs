@@ -458,9 +458,8 @@ pub async fn run_agentic_loop_with_host<H: AgenticLoopHost>(
 
     host.on_turn_usage_settlement(state).await;
 
-    // One loop exit owns turn facts and settlement. Round trace callbacks are
-    // observations: they must not append the same cumulative tool facts again.
-    // Waiting/delegated/rejected control does not settle an unfinished turn.
+    // One loop exit owns turn settlement. Waiting, delegation, and rejected
+    // control do not settle an unfinished turn.
     if !host.is_pre_admission_rejection()
         && !matches!(
             &result,
@@ -469,7 +468,6 @@ pub async fn run_agentic_loop_with_host<H: AgenticLoopHost>(
                 | AgenticLoopOutcome::ControlRejected(_))
         )
     {
-        update_session_facts_from_turn(state);
         // An error must retain already-produced provider text for terminal
         // persistence without entering the successful render/checkpoint path.
         if result.is_err() || cancellation_exit {
@@ -1003,45 +1001,6 @@ fn reset_per_turn_advisory_state(state: &mut AgenticLoopState) {
     // in execution_phase.rs, but resetting here prevents stale leakage if a
     // future early-exit path reads it before the next LLM invocation.
     state.last_finish_reason = None;
-}
-
-/// Build a synthetic JournalEvent from the current turn's tool_call_records
-/// and feed it into SessionFacts. This keeps L1a ground truth up to date
-/// every turn without requiring the full journal write path.
-fn update_session_facts_from_turn(state: &mut super::host::AgenticLoopState) {
-    use astra_services::session_journal::{JournalEvent, JournalEventType};
-
-    // saturating_sub: max_turns=0 → immediate completion, turn_number is irrelevant
-    let turn_number = session_turn_number(state);
-    let mut event = JournalEvent::base_public(JournalEventType::Turn, None);
-    event.turn = Some(turn_number);
-    event.tokens_in = Some(
-        state
-            .total_prompt
-            .saturating_sub(state.session_facts.estimated_tokens),
-    );
-
-    // Copy tool_call_records from this turn
-    if !state.stall.tool_call_records.is_empty() {
-        event.tool_calls = Some(state.stall.tool_call_records.clone());
-    }
-
-    // Check for errors this turn
-    let had_error = state.error_recovery.consecutive_same_error > 0;
-    if had_error {
-        event.error = Some("turn had errors".to_string());
-    }
-
-    astra_turn_core::cloud_session_facts::update_from_journal_event(
-        &mut state.session_facts,
-        &event,
-    );
-
-    // Sync blocked tools from state
-    state
-        .session_facts
-        .set_blocked_tools(state.restricted_tools.iter().cloned().collect());
-    let _ = had_error;
 }
 
 #[cfg(test)]
@@ -2777,63 +2736,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_facts_updated_from_tool_call_records() {
-        let mut state = make_state();
-        state.max_turns = 5;
-        state.remaining_turns = 4; // turn 1
-        state.session_turn = 7;
-
-        // Simulate tool_call_records from a turn
-        state.stall.tool_call_records = vec![
-            astra_services::session_journal::ToolCallRecord {
-                name: "read_file".to_string(),
-                ok: true,
-                ms: 50,
-                error: None,
-                input_bytes: None,
-                output_bytes: None,
-                args_preview: None,
-                result_preview: None,
-                file_path: Some("src/main.rs".to_string()),
-                surgically_removed: None,
-                original_tool_name: None,
-                ..Default::default()
-            },
-            astra_services::session_journal::ToolCallRecord {
-                name: "str_replace".to_string(),
-                ok: true,
-                ms: 30,
-                error: None,
-                input_bytes: None,
-                output_bytes: None,
-                args_preview: None,
-                result_preview: None,
-                file_path: Some("src/lib.rs".to_string()),
-                surgically_removed: None,
-                original_tool_name: None,
-                ..Default::default()
-            },
-        ];
-        state.total_prompt = 5000;
-
-        // Before finalization, facts should be empty
-        assert!(state.session_facts.active_files.is_empty());
-
-        // Turn settlement updates facts independently of optional round traces.
-        update_session_facts_from_turn(&mut state);
-
-        // After finalization, facts should be populated
-        assert_eq!(state.session_facts.turn, 7);
-        assert_eq!(state.session_facts.active_files.len(), 2);
-        assert_eq!(state.session_facts.active_files[0].path, "src/main.rs");
-        assert_eq!(state.session_facts.active_files[0].last_action, "read");
-        assert_eq!(state.session_facts.active_files[1].path, "src/lib.rs");
-        assert_eq!(state.session_facts.active_files[1].last_action, "write");
-        assert_eq!(state.session_facts.estimated_tokens, 5000);
-        assert_eq!(state.session_facts.recent_tool_calls.len(), 2);
-    }
-
-    #[tokio::test]
     async fn finalize_and_render_without_session_id_does_not_panic() {
         let mut host = MockHost::new(Vec::new());
         let mut state = make_state();
@@ -2946,49 +2848,6 @@ mod tests {
             "runtime cancellation must not record a user interruption"
         );
     }
-
-    #[tokio::test]
-    async fn error_triggered_l1_sets_error_state_and_builds_l1() {
-        let mut state = make_state();
-        state.max_turns = 5;
-        state.remaining_turns = 4;
-        state.current_session_id = Some("test-error-trigger".to_string());
-        state
-            .messages
-            .push(serde_json::json!({"role": "user", "content": "fix the bug"}));
-        state
-            .messages
-            .push(serde_json::json!({"role": "assistant", "content": "working on it"}));
-        state.error_recovery.consecutive_same_error = 1;
-        state.stall.tool_call_records = vec![astra_services::session_journal::ToolCallRecord {
-            name: "bash".to_string(),
-            ok: false,
-            ms: 50,
-            error: Some("compile error".to_string()),
-            input_bytes: None,
-            output_bytes: None,
-            args_preview: None,
-            result_preview: None,
-            file_path: None,
-            surgically_removed: None,
-            original_tool_name: None,
-            ..Default::default()
-        }];
-        state.total_prompt = 15000;
-
-        // Error facts belong to turn settlement independently of tracing.
-        update_session_facts_from_turn(&mut state);
-
-        // Error tracked in facts
-        assert_eq!(state.session_facts.error_state.total_errors, 1);
-    }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // E2E: tool round guidance injection
-    // Verifies that the agentic loop injects tool round warning/limit
-    // messages into state.messages at the correct round thresholds.
-    // Regression: CLI path was missing this entirely (found in session analysis).
-    // ═══════════════════════════════════════════════════════════════════════
 
     #[tokio::test]
     async fn tool_round_guidance_not_reintroduced_at_threshold() {

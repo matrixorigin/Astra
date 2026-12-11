@@ -4020,11 +4020,6 @@ pub struct AgenticLoopState {
     /// interruption context for structured resumption.
     pub interruption: Option<astra_turn_core::interruption::InterruptionRecord>,
 
-    // ── Session Facts (L1a ground truth) ──
-    /// System-tracked session state updated every turn from tool call records.
-    /// Used for facts-first anchor, injection, compaction, and microcompact pin list.
-    pub session_facts: astra_turn_types::session_facts::SessionFacts,
-
     // ── Approval checkpoint persistence ──
     /// Approval overrides synchronized from CLI's PermissionManager before each turn.
     /// Written to HeavyCheckpoint so approval decisions survive session restarts.
@@ -4206,7 +4201,6 @@ impl AgenticLoopState {
             permission_handler: None,
             runtime_tool_executor: None,
             interruption: None,
-            session_facts: Default::default(),
             approval_overrides: None,
             session_turn: 0,
             canonical_turn_chain_id: None,
@@ -8732,14 +8726,6 @@ pub(crate) mod tests {
         assert!(outcome.is_ok(), "expected Ok but got: {:?}", outcome);
 
         assert_eq!(host.final_output_ready, vec!["done"]);
-        assert_eq!(
-            state.session_facts.recent_tool_calls.len(),
-            1,
-            "one executed tool must contribute one fact at the shared loop exit"
-        );
-        assert_eq!(state.session_facts.recent_tool_calls[0].name, "bash");
-        assert!(state.session_facts.recent_tool_calls[0].ok);
-
         let mut terminal_counts = std::collections::BTreeMap::new();
         for event in state.step_recorder.events() {
             if matches!(

@@ -488,21 +488,6 @@ pub trait MemoriaPort: Send + Sync {
         Ok(Some(write))
     }
 
-    async fn retrieve_for_prompt(
-        &self,
-        query: &str,
-        _user_id: &str,
-        session_id: &str,
-        top_k: usize,
-    ) -> Result<Vec<MemoriaMemory>, MemoriaOperationError> {
-        self.retrieve(
-            query,
-            (!session_id.trim().is_empty()).then_some(session_id),
-            top_k,
-        )
-        .await
-    }
-
     async fn retrieve(
         &self,
         query: &str,

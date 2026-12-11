@@ -29,6 +29,7 @@ const FALLBACK_SECTION_DISPLAY_NAMES: &[(&str, &str)] = &[
 pub(crate) struct SessionMemoryRecord {
     pub(crate) summary: Option<String>,
     pub(crate) body: String,
+    pub(crate) updated_turn: u32,
 }
 
 fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, String> {
@@ -186,7 +187,7 @@ pub(crate) fn format_session_memory_response(
     summary: Option<&str>,
     body: &str,
     session_id: Option<&str>,
-    has_snapshot: bool,
+    updated_turn: Option<u32>,
 ) -> String {
     let mut out = String::new();
     let headline = summary
@@ -201,17 +202,14 @@ pub(crate) fn format_session_memory_response(
         out.push_str(&format!("\nsession: {sid}"));
     }
 
-    let snapshot = if has_snapshot {
-        "remote Memoria session memory"
-    } else {
-        "not available"
-    };
-    out.push_str(&format!(
-        "\n\nMemory Status\n- Current Session Snapshot: {snapshot}"
-    ));
+    if let Some(turn) = updated_turn {
+        out.push_str(&format!(
+            "\n\nHistorical session snapshot through turn {turn}; it is not automatically refreshed."
+        ));
+    }
 
     if body.trim().is_empty() {
-        out.push_str("\n\nNo current-session snapshot is available. It may not have been created or may have been cleaned up; use /memory search to find saved memories.");
+        out.push_str("\n\nNo historical session snapshot is available. Use /memory search to find saved memories.");
         return out;
     }
 
@@ -257,6 +255,7 @@ fn select_session_memory_record(
     Ok(Some(SessionMemoryRecord {
         summary,
         body: snapshot.to_markdown(),
+        updated_turn: snapshot.updated_turn,
     }))
 }
 
@@ -361,24 +360,6 @@ fn append_section_block(
             }
         }
     }
-}
-
-pub(crate) async fn load_current_session_memory_body_with_profile(
-    api: &astra_thin_client::ThinClient,
-    profile: Option<&str>,
-    session_id: &str,
-) -> Option<String> {
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        let token = session_runtime::fresh_access_token(api, profile).await?;
-        load_remote_session_memory(api, &token, session_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|record| record.body)
-    })
-    .await
-    .ok()
-    .flatten()
 }
 
 /// Extract a `## SectionName` block from a markdown string.
@@ -746,9 +727,13 @@ mod tests {
             record.summary.as_deref(),
             &record.body,
             Some("session-1"),
-            true,
+            Some(record.updated_turn),
         );
         assert!(displayed.contains("Current corrected state"), "{displayed}");
+        assert!(
+            displayed.contains("Historical session snapshot through turn 0"),
+            "{displayed}"
+        );
     }
 
     #[tokio::test]
@@ -817,7 +802,7 @@ mod tests {
         let cases = [
             (
                 "",
-                vec!["No current-session snapshot is available."],
+                vec!["No historical session snapshot is available."],
                 vec![],
             ),
             (
@@ -858,7 +843,8 @@ mod tests {
             ),
         ];
         for (body, present, absent) in cases {
-            let result = format_session_memory_response(None, body, None, true);
+            let result =
+                format_session_memory_response(None, body, None, (!body.is_empty()).then_some(4));
             for text in present {
                 assert!(result.contains(text), "missing {text:?}: {result:?}");
             }
@@ -873,7 +859,7 @@ mod tests {
         let body =
             "## Active Goals\n- Ship the fix\n\n## Completed\n- Root-caused the regression\n";
         let result =
-            format_session_memory_response(Some("Task complete"), body, Some("sess-1"), true);
+            format_session_memory_response(Some("Task complete"), body, Some("sess-1"), Some(4));
         assert!(result.starts_with("Task complete"));
         assert!(result.contains("session: sess-1"));
         assert!(result.contains("🎯 Active Goals"));

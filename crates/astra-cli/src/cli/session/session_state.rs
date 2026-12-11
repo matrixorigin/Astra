@@ -173,7 +173,6 @@ pub(crate) struct ContinuationAnchor {
     pub recent_user_input: Option<String>,
     pub objective_context: Vec<String>,
     pub assistant_direction: Option<String>,
-    pub has_session_memory_recap: bool,
 }
 
 impl ContinuationAnchor {
@@ -188,13 +187,7 @@ impl ContinuationAnchor {
             recent_user_input,
             objective_context,
             assistant_direction,
-            has_session_memory_recap: false,
         }
-    }
-
-    pub(crate) fn with_session_memory_recap(mut self) -> Self {
-        self.has_session_memory_recap = true;
-        self
     }
 
     #[cfg(test)]

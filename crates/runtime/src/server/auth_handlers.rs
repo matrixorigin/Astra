@@ -1,5 +1,6 @@
 use astra_tools::memory_tool_contract::MemoryAction;
 use axum::extract::Extension;
+use serde::Deserialize;
 use serde_json::Value;
 
 use super::*;
@@ -842,8 +843,7 @@ fn session_snapshot_from_working_list(
     }
     let memories = items
         .iter()
-        .cloned()
-        .map(serde_json::from_value::<astra_memoria::MemoriaMemory>)
+        .map(astra_memoria::MemoriaMemory::deserialize)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "invalid session memory inventory".to_string())?;
     if memories

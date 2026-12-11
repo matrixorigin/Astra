@@ -1030,7 +1030,7 @@ mod tests {
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
-    async fn execute_turn_refreshes_memory_only_during_real_compaction() {
+    async fn execute_turn_keeps_working_memory_but_not_frozen_snapshots_after_compaction() {
         use crate::session_memory::snapshot::{
             SESSION_MEMORY_PREFIX, fixture_session_memory_entry,
         };
@@ -1039,26 +1039,14 @@ mod tests {
         use astra_turn_core::cloud::compact_prompt::COMPACT_SYSTEM_PROMPT;
         use astra_turn_core::compaction_types::CompactionTier;
 
-        struct RefreshingSessionMemory {
+        struct CompactionMemoryFixture {
             session_id: String,
-            refreshed: String,
-            snapshot_reads: Mutex<Vec<bool>>,
+            historical_snapshot: String,
+            reads: std::sync::atomic::AtomicUsize,
         }
 
         #[async_trait::async_trait]
-        impl MemoriaPort for RefreshingSessionMemory {
-            async fn retrieve_for_prompt(
-                &self,
-                _query: &str,
-                user_id: &str,
-                session_id: &str,
-                _top_k: usize,
-            ) -> Result<Vec<MemoriaMemory>, MemoriaOperationError> {
-                assert_eq!(user_id, "provider-fixture-user");
-                assert_eq!(session_id, self.session_id);
-                Ok(Vec::new())
-            }
-
+        impl MemoriaPort for CompactionMemoryFixture {
             async fn retrieve_ext(
                 &self,
                 query: &str,
@@ -1072,14 +1060,24 @@ mod tests {
                     !query.starts_with(SESSION_MEMORY_PREFIX),
                     "ordinary preparation must not load an implicit memory snapshot"
                 );
-                self.snapshot_reads.lock().unwrap().push(false);
-                Ok(vec![MemoriaMemory {
-                    memory_id: "session-snapshot".into(),
-                    session_id: Some(self.session_id.clone()),
-                    memory_type: "working".into(),
-                    content: self.refreshed.clone(),
-                    ..Default::default()
-                }])
+                self.reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(vec![
+                    MemoriaMemory {
+                        memory_id: "session-snapshot".into(),
+                        session_id: Some(self.session_id.clone()),
+                        memory_type: "working".into(),
+                        content: self.historical_snapshot.clone(),
+                        ..Default::default()
+                    },
+                    MemoriaMemory {
+                        memory_id: "working-note".into(),
+                        session_id: Some(self.session_id.clone()),
+                        memory_type: "working".into(),
+                        content: "A saved note about this review.".into(),
+                        ..Default::default()
+                    },
+                ])
             }
         }
 
@@ -1112,13 +1110,13 @@ mod tests {
         .await;
         let ledger = ProviderObservationsFixture::default();
         let session = format!("memory-refresh-{}", uuid::Uuid::new_v4());
-        let memory = Arc::new(RefreshingSessionMemory {
+        let memory = Arc::new(CompactionMemoryFixture {
             session_id: session.clone(),
-            refreshed: fixture_session_memory_entry(
+            historical_snapshot: fixture_session_memory_entry(
                 &session,
                 "## Current State\n- Refreshed snapshot: review remains active.",
             ),
-            snapshot_reads: Mutex::new(Vec::new()),
+            reads: std::sync::atomic::AtomicUsize::new(0),
         });
         let mut host =
             server_host_builder(&gateway, &ledger, &session, "openai", "fixture-model", None)
@@ -1145,7 +1143,7 @@ mod tests {
 
         // A real history compaction owns the only memory read; ordinary
         // preparation does not fetch a session snapshot before it.
-        assert_eq!(*memory.snapshot_reads.lock().unwrap(), [false]);
+        assert_eq!(memory.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(state.compact_tier_applied, CompactionTier::AggressivePrune);
         assert_eq!(result.accum.full_text, "Review complete.");
         assert_eq!(result.accum.finish_reason.as_deref(), Some("stop"));
@@ -1159,8 +1157,8 @@ mod tests {
         let requests = gateway.requests.lock().await;
         assert_eq!(requests.len(), 2);
         let messages = serde_json::to_string(&requests[1].body["messages"]).unwrap();
-        assert!(messages.contains("Refreshed snapshot"));
-        assert!(!messages.contains("Initial snapshot"));
+        assert!(!messages.contains("Refreshed snapshot"));
+        assert!(messages.contains("A saved note about this review."));
         assert!(messages.contains("Summarize the review evidence."));
     }
 

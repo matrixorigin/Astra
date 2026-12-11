@@ -69,6 +69,10 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
         .await
         .unwrap();
     let pool = SharedPool::new(&settings).await.unwrap();
+    astra_services::resource_governor::DatabaseResourceGovernor::new(pool.clone())
+        .ensure_tables()
+        .await
+        .unwrap();
     let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
     let captured = calls.clone();
     let listed: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));

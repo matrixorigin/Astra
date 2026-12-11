@@ -211,7 +211,6 @@ pub(crate) fn build_external_sources(
 
     ExternalSources {
         memory_entries,
-        session_memory_entry: None,
         effort_hint,
         system_override,
         plan_context,

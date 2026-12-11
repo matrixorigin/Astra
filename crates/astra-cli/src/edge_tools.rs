@@ -4184,13 +4184,11 @@ impl ToolExecutor {
                         &api, &token, &session,
                     )
                     .await
-                    .map(|record| {
-                        if record.is_some() {
-                            "present"
-                        } else {
-                            "not returned"
+                    .map(|record| match record {
+                        Some(record) => {
+                            format!("present (historical, through turn {})", record.updated_turn)
                         }
-                        .to_owned()
+                        None => "not returned".to_string(),
                     }),
                     Err(error) => Err(error.to_string()),
                 }
@@ -11850,7 +11848,11 @@ pub(crate) mod tests {
             if status == 200 {
                 assert_eq!(
                     remote["reason"],
-                    if present { "present" } else { "not returned" }
+                    if present {
+                        "present (historical, through turn 0)"
+                    } else {
+                        "not returned"
+                    }
                 );
                 assert_eq!(report["data_coverage"]["overall"], "partial");
             } else {

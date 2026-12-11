@@ -2340,7 +2340,7 @@ fn apply_memory_read_effect(
                         summary,
                         body,
                         Some(&session_id),
-                        record.is_some(),
+                        record.as_ref().map(|memory| memory.updated_turn),
                     ),
                 ));
             }
@@ -15449,19 +15449,67 @@ pub(crate) async fn run_tui_session(
     }
     background_reads.tasks.abort_all();
     while background_reads.tasks.join_next().await.is_some() {}
-    // Mutating actions are not aborted with read-only requests. Give Work
-    // streams and explicit memory deletions a short graceful window to settle. If the remote
-    // stream is genuinely unavailable, the canonical Run/attachment TTL
-    // remains the recovery authority rather than pretending the turn ended.
-    if tokio::time::timeout(Duration::from_secs(2), async {
-        while durable_action_tasks.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        durable_action_tasks.abort_all();
-        while durable_action_tasks.join_next().await.is_some() {}
-        tracing::warn!("background actions did not settle before TUI shutdown");
+    // Mutations can finish while the event loop is exiting. Drain their existing
+    // completion channel while joining so receipts are rendered and a full
+    // channel cannot keep a finished action alive until the shutdown timeout.
+    let (timed_out, action_failed) = {
+        let mut action_failed = false;
+        let mut apply_action_completion = |completion: SlashBackgroundReadCompletion| {
+            if matches!(
+                &completion.effect,
+                SlashBackgroundReadEffect::WorkContinue(_)
+                    | SlashBackgroundReadEffect::MemoryForget { .. }
+            ) && let Some(effect) = completion.accept(
+                &mut background_reads,
+                &mut pending_work_retries,
+                &mut settled_work_continue_requests,
+            ) {
+                apply_slash_background_read_effect(
+                    true,
+                    state.session_attachment_epoch,
+                    effect,
+                    &mut bottom_pane,
+                    &mut chat_widget,
+                );
+            }
+        };
+        let drain = tokio::time::timeout(Duration::from_secs(2), async {
+            while !durable_action_tasks.is_empty() {
+                tokio::select! {
+                    Some(result) = durable_action_tasks.join_next() => {
+                        if result.is_err() {
+                            action_failed = true;
+                        }
+                    }
+                    Some(completion) = slash_background_read_rx.recv() => {
+                        apply_action_completion(completion);
+                    }
+                }
+            }
+            while let Ok(completion) = slash_background_read_rx.try_recv() {
+                apply_action_completion(completion);
+            }
+        })
+        .await;
+        let timed_out = drain.is_err();
+        if timed_out {
+            durable_action_tasks.abort_all();
+            while durable_action_tasks.join_next().await.is_some() {}
+            while let Ok(completion) = slash_background_read_rx.try_recv() {
+                apply_action_completion(completion);
+            }
+        }
+        (timed_out, action_failed)
+    };
+    if timed_out || action_failed {
+        tracing::warn!(
+            timed_out,
+            action_failed,
+            "background action settlement incomplete at TUI shutdown"
+        );
+        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::warning(
+            "A pending action did not settle before exit. Its outcome may be unknown; check memory or Work before retrying.",
+        ));
     }
     work_start_tasks.abort_all();
     while work_start_tasks.join_next().await.is_some() {}
@@ -31322,6 +31370,7 @@ mod tests {
         let record = Some(crate::cli::slash::slash_memory::SessionMemoryRecord {
             summary: Some("Review branch state".into()),
             body: "## Active Goals\n- Finish the review".into(),
+            updated_turn: 7,
         });
 
         apply_slash_background_read_effect(
@@ -31344,7 +31393,7 @@ mod tests {
                 ..
             }) if text.contains("Review branch state")
                 && text.contains("Finish the review")
-                && text.contains("Current Session Snapshot: remote Memoria session memory")
+                && text.contains("Historical session snapshot through turn 7")
         ));
     }
 

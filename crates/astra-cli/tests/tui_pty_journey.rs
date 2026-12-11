@@ -2873,6 +2873,46 @@ async fn memory_commands_show_exact_details_and_report_unconfirmed_deletion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exit_reports_a_settled_or_unconfirmed_memory_deletion() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let _journey = pty_journey_lock().lock().await;
+    for (delay, expected) in [
+        (Duration::from_millis(1_000), "Forgot memory record-1"),
+        (Duration::from_secs(4), "outcome may be unknown"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        seed_trusted_workspace(home.path());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .respond_with(ResponseTemplate::new(200).set_delay(delay).set_body_json(
+                serde_json::json!({
+                    "status": "completed", "deleted_count": 1, "unresolved_count": 0
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut astra = PtyAstra::spawn(home.path(), &server.uri());
+        astra.wait_for("Message Astra", Duration::from_secs(15));
+        astra.paste_and_submit("/memory forget record-1 --reason outdated");
+        astra.wait_for("Deleting memory record-1", UI_TRANSITION_TIMEOUT);
+        astra.paste_and_submit("/exit");
+        assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+        server.verify().await;
+        let output = String::from_utf8_lossy(&astra.output);
+        assert!(output.contains(expected), "missing {expected:?}: {output}");
+        if delay > Duration::from_secs(2) {
+            assert!(!output.contains("Forgot memory record-1"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_o_round_trip_preserves_composer_draft_in_a_real_pty() {
     let _journey = pty_journey_lock().lock().await;
     let home = tempfile::tempdir().expect("temporary isolated Astra home");
