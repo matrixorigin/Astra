@@ -900,13 +900,12 @@ mod tests {
                 tui_cancel_token: Some(token.clone()),
                 ..SessionState::default()
             };
-            if line.is_empty() {
-                state
-                    .pending_image_parts
-                    .push(serde_json::json!({"type":"image_url"}));
-                if !background {
-                    state.bind_image_submission_for_turn(Some("image-only"));
-                }
+            if line.is_empty() && !background {
+                state.image_submission =
+                    Some(crate::cli::session::session_state::ImageSubmission {
+                        submission_id: "image-only".into(),
+                        parts: vec![serde_json::json!({"type":"image_url"})],
+                    });
             }
             let mut ui = crate::tests::TestUi::default();
             let mut dispatch = TurnDispatch {

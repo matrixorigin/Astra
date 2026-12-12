@@ -136,8 +136,6 @@ async fn run_clipboard_candidate(
     }
 }
 
-const IMAGE_CLIPBOARD_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClipboardImage {
     pub(crate) mime: &'static str,
@@ -164,33 +162,36 @@ pub(crate) async fn read_clipboard_image_async() -> Result<ClipboardImage, Strin
     let max_image_bytes = astra_services::image_input::max_image_bytes()?
         .min(astra_services::image_input::MAX_MESSAGE_IMAGE_BYTES);
     let max_output_bytes = max_image_bytes.saturating_mul(2).saturating_add(64 * 1024);
-    let mut attempts = Vec::new();
-    for candidate in clipboard_image_commands() {
-        let result = run_clipboard_output_candidate(
+    read_image_candidates(clipboard_image_commands(), max_output_bytes).await
+}
+
+async fn read_image_candidates(
+    candidates: Vec<ClipboardImageCommand>,
+    max_output_bytes: usize,
+) -> Result<ClipboardImage, String> {
+    if candidates.is_empty() {
+        return Err("Clipboard image reading is unsupported on this platform.".into());
+    }
+    for candidate in candidates {
+        let Some(output) = run_clipboard_output_candidate(
             candidate.program,
             &candidate.args,
-            IMAGE_CLIPBOARD_ATTEMPT_TIMEOUT,
+            CLIPBOARD_ATTEMPT_TIMEOUT,
             max_output_bytes,
         )
-        .await
-        .and_then(|output| match candidate.output_kind {
+        .await?
+        else {
+            continue;
+        };
+        // Once a helper delivered bytes, a failed validation belongs to
+        // this paste. Never silently substitute another clipboard payload.
+        return match candidate.output_kind {
             ClipboardOutputKind::Raw => decode_supported_image(output),
             ClipboardOutputKind::MacOsHex => parse_macos_image_output(&output),
             ClipboardOutputKind::Base64 => parse_base64_image_output(&output),
-        });
-        match result {
-            Ok(image) => return Ok(image),
-            Err(error) => attempts.push(format!("{}: {error}", candidate.program)),
-        }
+        };
     }
-    if attempts.is_empty() {
-        Err("clipboard image reading is unsupported on this platform".to_string())
-    } else {
-        Err(format!(
-            "no supported clipboard image found ({})",
-            attempts.join("; ")
-        ))
-    }
+    Err("No supported clipboard image found. Copy a PNG, JPEG, WebP or GIF and try again.".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -222,23 +223,25 @@ return clipboardImage()"#;
 
 #[cfg(target_os = "linux")]
 fn clipboard_image_commands() -> Vec<ClipboardImageCommand> {
-    let mut commands = Vec::new();
-    // Prefer Wayland, including on XWayland desktops where it is available.
-    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
-        commands.push(ClipboardImageCommand {
-            program: "wl-paste",
-            args: vec!["--no-newline", "--type", mime],
+    linux_image_commands(std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_image_commands(wayland: bool) -> Vec<ClipboardImageCommand> {
+    // XWayland may hold a different selection. Only negotiate formats
+    // within the desktop clipboard selected for this paste.
+    ["image/png", "image/jpeg", "image/webp", "image/gif"]
+        .into_iter()
+        .map(|mime| ClipboardImageCommand {
+            program: if wayland { "wl-paste" } else { "xclip" },
+            args: if wayland {
+                vec!["--no-newline", "--type", mime]
+            } else {
+                vec!["-selection", "clipboard", "-t", mime, "-o"]
+            },
             output_kind: ClipboardOutputKind::Raw,
-        });
-    }
-    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
-        commands.push(ClipboardImageCommand {
-            program: "xclip",
-            args: vec!["-selection", "clipboard", "-t", mime, "-o"],
-            output_kind: ClipboardOutputKind::Raw,
-        });
-    }
-    commands
+        })
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
@@ -264,17 +267,24 @@ async fn run_clipboard_output_candidate(
     args: &[&str],
     timeout: std::time::Duration,
     max_output: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     use tokio::io::AsyncReadExt;
 
-    let mut child = tokio::process::Command::new(command)
+    let mut child = match tokio::process::Command::new(command)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|error| format!("failed to start: {error}"))?;
+    {
+        Ok(child) => child,
+        #[cfg(target_os = "windows")]
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && command == "pwsh" => {
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("Could not start {command}: {error}")),
+    };
 
     let attempt = async {
         let mut stdout = child
@@ -292,10 +302,7 @@ async fn run_clipboard_output_candidate(
                 break;
             }
             if output.len().saturating_add(read) > max_output {
-                return Err(format!(
-                    "clipboard helper stdout exceeded {max_output} bytes. {}",
-                    astra_services::image_input::MESSAGE_IMAGE_LIMIT_NOTICE
-                ));
+                return Err(astra_services::image_input::MESSAGE_IMAGE_LIMIT_NOTICE.into());
             }
             output.extend_from_slice(&buffer[..read]);
         }
@@ -303,10 +310,14 @@ async fn run_clipboard_output_candidate(
             .wait()
             .await
             .map_err(|error| format!("failed to wait: {error}"))?;
-        if status.success() {
-            Ok(output)
+        if output.is_empty() {
+            Ok(None)
+        } else if status.success() {
+            Ok(Some(output))
         } else {
-            Err(format!("exited with status {status}"))
+            Err(format!(
+                "{command} could not read the complete clipboard image ({status})."
+            ))
         }
     };
 
@@ -320,7 +331,9 @@ async fn run_clipboard_output_candidate(
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            Err(format!("timed out after {}ms", timeout.as_millis()))
+            Err(format!(
+                "Reading the clipboard with {command} timed out. Try pasting again."
+            ))
         }
     }
 }
@@ -482,6 +495,44 @@ mod tests {
         assert!(error.contains("maximum"), "{error}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clipboard_formats_stay_on_one_desktop() {
+        for (wayland, program) in [(true, "wl-paste"), (false, "xclip")] {
+            let candidates = super::linux_image_commands(wayland);
+            assert_eq!(candidates.len(), 4);
+            assert!(
+                candidates
+                    .iter()
+                    .all(|candidate| candidate.program == program)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_missing_format_allows_another_clipboard_read() {
+        let read = |first| {
+            super::read_image_candidates(
+                [first, "printf GIF89a"]
+                    .map(|script| super::ClipboardImageCommand {
+                        program: "sh",
+                        args: vec!["-c", script],
+                        output_kind: super::ClipboardOutputKind::Raw,
+                    })
+                    .into(),
+                8,
+            )
+        };
+        assert_eq!(read("exit 1").await.unwrap().mime, "image/gif");
+        assert!(read("printf bad").await.is_err());
+        assert_eq!(
+            read("printf 123456789").await.unwrap_err(),
+            astra_services::image_input::MESSAGE_IMAGE_LIMIT_NOTICE
+        );
+        assert!(read("printf GIF89a && exit 1").await.is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn output_candidate_enforces_stdout_limit_and_process_deadline() {
@@ -492,7 +543,10 @@ mod tests {
             4,
         )
         .await;
-        assert!(limited.unwrap_err().contains("stdout exceeded"));
+        assert_eq!(
+            limited.unwrap_err(),
+            astra_services::image_input::MESSAGE_IMAGE_LIMIT_NOTICE
+        );
 
         let started = std::time::Instant::now();
         let timed_out = run_clipboard_output_candidate(

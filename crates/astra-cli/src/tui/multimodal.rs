@@ -89,25 +89,34 @@ pub(crate) async fn read_clipboard_image(
     Ok((image_part(&image), image_label(image_count, &image)))
 }
 
-/// Deleting the visible marker removes the attachments. A parked draft still
-/// owns its images until the user restores or discards that draft.
-pub(crate) fn clear_removed_images(
+/// A marker and its payload stay together until that exact draft is submitted.
+#[derive(Debug)]
+pub(crate) struct DraftImages {
+    pub(crate) marker: String,
+    pub(crate) parts: Vec<Value>,
+}
+
+pub(crate) fn bind_images(
     state: &mut crate::SessionState,
     pane: &mut crate::tui::bottom_pane::BottomPane,
-) -> bool {
-    if let Some(marker) = &pane.composer.draft_image_marker
-        && !pane.composer.has_visible_images()
-        && !pane.has_parked_draft_containing(marker)
-    {
-        pane.composer.draft_image_marker = None;
-        state.pending_image_parts.clear();
-        return true;
-    }
-    false
+    submission_id: &str,
+    draft: Option<String>,
+) -> Option<(String, String)> {
+    state.image_submission = None;
+    let text = draft?;
+    let images = pane
+        .composer
+        .draft_images
+        .take_if(|images| text.contains(&images.marker))?;
+    state.image_submission = Some(crate::cli::session::session_state::ImageSubmission {
+        submission_id: submission_id.to_owned(),
+        parts: images.parts,
+    });
+    Some((text, images.marker))
 }
 
 pub(crate) fn apply_clipboard_image_read(
-    state: &mut crate::SessionState,
+    state: &crate::SessionState,
     pane: &mut crate::tui::bottom_pane::BottomPane,
     event: ClipboardImageReadEvent,
 ) -> Option<crate::tui::history_cell::system::SystemCell> {
@@ -124,7 +133,6 @@ pub(crate) fn apply_clipboard_image_read(
             != state.model.as_ref().and_then(|model| model.offering_id())
         || pane.has_active_view()
         || pane.composer.is_history_search_active()
-        || clear_removed_images(state, pane)
     {
         return Some(SystemCell::info(
             "The model, session, or draft changed. Paste again to attach the image.",
@@ -134,15 +142,19 @@ pub(crate) fn apply_clipboard_image_read(
         Ok(image) => image,
         Err(error) => return Some(SystemCell::error(error)),
     };
-    if pane.composer.draft_image_marker.is_none() {
+    if let Some(images) = &mut pane.composer.draft_images {
+        images.parts.push(part);
+    } else {
         let marker = format!(
             "[Images {:012x}]",
             event.request_id.as_u128() & 0xffff_ffff_ffff
         );
         pane.handle_session_paste(&marker, &[]);
-        pane.composer.draft_image_marker = Some(marker);
+        pane.composer.draft_images = Some(DraftImages {
+            marker,
+            parts: vec![part],
+        });
     }
-    state.pending_image_parts.push(part);
     Some(SystemCell::info(format!(
         "{label} attached. Press Ctrl+C to discard the draft."
     )))
@@ -152,7 +164,7 @@ pub(crate) fn restore_unstarted_image_draft(
     state: &mut crate::cli::session::session_state::SessionState,
     pane: &mut crate::tui::bottom_pane::BottomPane,
     submission_id: &str,
-    text: String,
+    (text, marker): (String, String),
 ) -> bool {
     let Some(submission) = state
         .image_submission
@@ -160,7 +172,10 @@ pub(crate) fn restore_unstarted_image_draft(
     else {
         return false;
     };
-    state.pending_image_parts = submission.parts;
+    pane.composer.draft_images = Some(DraftImages {
+        marker,
+        parts: submission.parts,
+    });
     pane.restore_separate_draft(text);
     true
 }
@@ -265,21 +280,18 @@ mod tests {
     #[test]
     fn browsing_history_keeps_the_suspended_draft_and_its_images_together() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut state = crate::SessionState::default();
+        let state = crate::SessionState::default();
         let mut pane = test_pane();
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         pane.composer.set_text("earlier history");
         pane.handle_key(key(KeyCode::Enter));
         pane.composer.set_text("describe ");
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event);
         let original = pane.composer.text();
         pane.handle_key(key(KeyCode::Up));
         assert_eq!(pane.composer.text(), "earlier history");
-        assert!(
-            pane.has_parked_draft_containing(pane.composer.draft_image_marker.as_deref().unwrap())
-        );
-        assert!(!clear_removed_images(&mut state, &mut pane));
+        assert!(pane.has_parked_draft_containing(pane.composer.image_marker().unwrap()));
         for code in [KeyCode::Down, KeyCode::Esc, KeyCode::Enter] {
             let action = pane.handle_key(key(code));
             if code == KeyCode::Enter {
@@ -289,9 +301,110 @@ mod tests {
             }
             assert_eq!(pane.composer.text(), original, "{code:?}");
             assert!(pane.composer.has_visible_images());
-            assert_eq!(state.pending_image_parts, [image_part(&image())]);
+            for submit in [
+                key(KeyCode::Enter),
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+            ] {
+                assert!(
+                    matches!(pane.handle_key(submit), crate::tui::bottom_pane::BottomPaneAction::SubmitImage(text) if text == original)
+                );
+                assert_eq!(pane.composer.text(), original);
+            }
+            assert_eq!(
+                pane.composer.draft_images.as_ref().unwrap().parts,
+                [image_part(&image())]
+            );
             pane.handle_key(key(KeyCode::Up));
         }
+    }
+
+    #[test]
+    fn image_draft_leaves_approval_shortcuts_and_replacement_edits_intact() {
+        use crate::tui::bottom_pane::BottomPaneAction;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let event = read_event(&mut pane);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        pane.enqueue_approval(
+            "bash".into(),
+            "Need approval".into(),
+            None,
+            "testing".into(),
+            Value::Null,
+            tx,
+        );
+        assert!(matches!(
+            pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            BottomPaneAction::ApprovalResolved { .. }
+        ));
+        assert!(pane.composer.has_visible_images());
+        pane.replace_composer_text("replacement");
+        assert!(pane.composer.draft_images.is_none());
+        assert_eq!(pane.composer.text(), "replacement");
+    }
+
+    #[test]
+    fn history_search_restores_a_parked_image_separately_from_edited_text() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        pane.composer.set_text("previous prompt");
+        pane.handle_key(key(KeyCode::Enter));
+        pane.composer.set_text("describe ");
+        let event = read_event(&mut pane);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let original = pane.composer.text();
+        pane.handle_key(key(KeyCode::Up));
+        pane.handle_paste(" with edits");
+        pane.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        pane.handle_paste("previous");
+        pane.handle_key(key(KeyCode::Enter));
+        assert_eq!(pane.composer.text(), "previous prompt");
+        pane.handle_key(key(KeyCode::Enter));
+        assert_eq!(pane.composer.text(), "previous prompt with edits");
+        assert!(!pane.composer.has_visible_images());
+        pane.handle_key(key(KeyCode::Esc));
+        assert_eq!(pane.composer.text(), original);
+        assert!(pane.composer.has_visible_images());
+    }
+
+    #[tokio::test]
+    async fn replacing_a_draft_cancels_its_reader_and_a_new_paste_can_start() {
+        let mut pane = test_pane();
+        let (_, cancel) = pane.composer.begin_image_read().unwrap();
+        let read = tokio::spawn(cancel.run_until_cancelled_owned(std::future::pending::<()>()));
+        pane.composer.clear_draft();
+        let (_, next) = pane.composer.begin_image_read().unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), read)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert!(!next.is_cancelled());
+        pane.composer.set_text("new draft");
+        assert!(next.is_cancelled());
+    }
+
+    #[test]
+    fn changing_session_discards_the_parked_image_and_marker() {
+        let state = crate::SessionState::default();
+        let mut pane = test_pane();
+        pane.set_session_attachment(Some("first"), 1);
+        let event = read_event(&mut pane);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        pane.start_composer_draft("other text");
+        pane.set_session_attachment(Some("second"), 2);
+        pane.composer.clear_draft();
+        pane.pre_draw_tick(std::time::Instant::now());
+        assert!(pane.composer.is_empty());
+        assert!(pane.composer.draft_images.is_none());
     }
 
     #[test]
@@ -344,7 +457,7 @@ mod tests {
 
     fn read_event(pane: &mut crate::tui::bottom_pane::BottomPane) -> ClipboardImageReadEvent {
         ClipboardImageReadEvent {
-            request_id: pane.composer.begin_image_read().unwrap(),
+            request_id: pane.composer.begin_image_read().unwrap().0,
             session_id: None,
             attachment_epoch: 0,
             model_name: None,
@@ -358,10 +471,12 @@ mod tests {
         let mut state = crate::SessionState::default();
         let mut pane = test_pane();
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event);
         let draft = pane.composer.clear_and_submit();
-        assert_eq!(Some(&draft), pane.composer.draft_image_marker.as_ref());
-        state.bind_image_submission_for_turn(Some("first"));
+        assert_eq!(Some(draft.as_str()), pane.composer.image_marker());
+        assert!(bind_images(&mut state, &mut pane, "background", None).is_none());
+        assert!(state.image_parts_for_turn().is_empty());
+        let original = bind_images(&mut state, &mut pane, "first", Some(draft.clone())).unwrap();
         let parts = state.image_parts_for_turn().to_vec();
         assert_eq!(
             parts,
@@ -373,16 +488,13 @@ mod tests {
             &mut state,
             &mut pane,
             "unrelated",
-            draft.clone()
+            original.clone()
         ));
         assert!(restore_unstarted_image_draft(
-            &mut state,
-            &mut pane,
-            "first",
-            draft.clone()
+            &mut state, &mut pane, "first", original
         ));
         assert_eq!(pane.composer.text(), draft);
-        state.bind_image_submission_for_turn(Some("retry"));
+        bind_images(&mut state, &mut pane, "retry", Some(draft)).unwrap();
         assert_eq!(state.image_parts_for_turn(), parts);
     }
 
@@ -390,7 +502,7 @@ mod tests {
     fn pending_paste_allows_edits_and_holds_both_submit_actions_until_attached() {
         use crate::tui::bottom_pane::BottomPaneAction;
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut state = crate::SessionState::default();
+        let state = crate::SessionState::default();
         let mut pane = test_pane();
         pane.composer.set_text("Describe");
         let event = read_event(&mut pane);
@@ -407,15 +519,16 @@ mod tests {
             ));
             assert_eq!(pane.composer.text(), "Describe this");
         }
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, event);
-        let BottomPaneAction::SubmitInput(text) =
+        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let BottomPaneAction::SubmitImage(text) =
             pane.handle_key_at(enter, std::time::Instant::now())
         else {
             panic!("completed paste must unblock submission");
         };
+        assert_eq!(pane.composer.clear_and_submit(), text);
         assert!(text.contains("Describe this"));
-        assert!(text.contains(pane.composer.draft_image_marker.as_deref().unwrap()));
-        assert_eq!(state.pending_image_parts.len(), 1);
+        assert!(text.contains(pane.composer.image_marker().unwrap()));
+        assert_eq!(pane.composer.draft_images.as_ref().unwrap().parts.len(), 1);
         pane.handle_key_at(
             KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
             std::time::Instant::now(),
@@ -426,19 +539,21 @@ mod tests {
     #[test]
     fn deleting_the_marker_while_pasting_does_not_reattach_images() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        let mut state = crate::SessionState::default();
+        let state = crate::SessionState::default();
         let mut pane = test_pane();
+        pane.composer.set_text("keep this text");
         let first = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, first);
+        let _ = apply_clipboard_image_read(&state, &mut pane, first);
         let second = read_event(&mut pane);
         pane.handle_key_at(
             KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
             std::time::Instant::now(),
         );
-        assert!(pane.composer.image_read_pending());
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, second);
-        assert!(state.pending_image_parts.is_empty());
-        assert!(pane.composer.draft_image_marker.is_none());
+        assert_eq!(pane.composer.text(), "keep this text");
+        assert!(pane.composer.draft_images.is_none());
+        assert!(!pane.composer.image_read_pending());
+        let _ = apply_clipboard_image_read(&state, &mut pane, second);
+        assert!(pane.composer.draft_images.is_none());
         assert!(!pane.composer.image_read_pending());
     }
 
@@ -449,18 +564,17 @@ mod tests {
         let stale = read_event(&mut pane);
         pane.composer.set_text("new draft");
         let current = read_event(&mut pane);
-        assert!(apply_clipboard_image_read(&mut state, &mut pane, stale).is_none());
+        assert!(apply_clipboard_image_read(&state, &mut pane, stale).is_none());
         assert!(pane.composer.image_read_pending());
         assert_eq!(pane.composer.text(), "new draft");
         state.model = Some("different".into());
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, current);
+        let _ = apply_clipboard_image_read(&state, &mut pane, current);
         assert!(!pane.composer.image_read_pending());
         state.model = None;
         let old_session = read_event(&mut pane);
         state.reset_for_new_session();
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, old_session);
-        assert!(state.pending_image_parts.is_empty());
-        assert!(pane.composer.draft_image_marker.is_none());
+        let _ = apply_clipboard_image_read(&state, &mut pane, old_session);
+        assert!(pane.composer.draft_images.is_none());
     }
 
     #[test]

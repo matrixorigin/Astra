@@ -139,9 +139,8 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
             *control = None;
         }
     }
-    if result.is_ok() && state.turn_image_submission_id.is_some() {
+    if result.is_ok() {
         state.image_submission = None;
-        state.turn_image_submission_id = None;
     }
 
     match result {
@@ -1732,57 +1731,5 @@ mod tests {
             Some(canonical_messages),
             "the model boundary must consume canonical typed history, never the display pairs"
         );
-    }
-}
-
-#[cfg(test)]
-mod image_submission_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn image_part(payload: &str) -> serde_json::Value {
-        json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{payload}")}})
-    }
-
-    fn payload(state: &SessionState) -> String {
-        state.image_parts_for_turn()[0]["image_url"]["url"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    }
-
-    #[test]
-    fn background_wake_does_not_consume_or_send_draft_images() {
-        let mut state = SessionState::default();
-        state.pending_image_parts = vec![image_part("QQ==")];
-
-        state.bind_image_submission_for_turn(None);
-        assert!(state.image_parts_for_turn().is_empty());
-        assert_eq!(state.pending_image_parts.len(), 1);
-
-        state.bind_image_submission_for_turn(Some("turn-a"));
-        assert!(state.pending_image_parts.is_empty());
-        assert_eq!(payload(&state), "data:image/png;base64,QQ==");
-
-        state.bind_image_submission_for_turn(None);
-        assert!(state.image_parts_for_turn().is_empty());
-        assert!(state.image_submission.is_some());
-    }
-
-    #[test]
-    fn only_the_same_submission_retry_reuses_the_original_image() {
-        let mut state = SessionState::default();
-        state.pending_image_parts = vec![image_part("QQ==")];
-        state.bind_image_submission_for_turn(Some("turn-a"));
-        assert_eq!(payload(&state), "data:image/png;base64,QQ==");
-
-        state.pending_image_parts = vec![image_part("Qg==")];
-        state.bind_image_submission_for_turn(Some("turn-a"));
-        assert_eq!(payload(&state), "data:image/png;base64,QQ==");
-        assert_eq!(state.pending_image_parts.len(), 1);
-
-        state.bind_image_submission_for_turn(Some("turn-b"));
-        assert_eq!(payload(&state), "data:image/png;base64,Qg==");
-        assert!(state.pending_image_parts.is_empty());
     }
 }

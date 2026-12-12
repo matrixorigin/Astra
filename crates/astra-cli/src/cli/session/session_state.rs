@@ -480,11 +480,8 @@ pub(crate) struct SessionState {
     // ── TUI mode overrides ──
     /// When set, `run_chat_turn` uses this render policy instead of `Stream`.
     pub tui_render_policy: Option<crate::cli::stream::stream_render::RenderPolicy>,
-    /// Image content parts attached to the next interactive user turn.
-    pub pending_image_parts: Vec<serde_json::Value>,
     /// Attachments bound to one exact submission and its same-input retries.
     pub image_submission: Option<ImageSubmission>,
-    pub turn_image_submission_id: Option<String>,
     /// When set, `run_chat_turn` injects this channel into ChatTurnParams.
     pub tui_stream_event_tx: Option<crate::cli::chat_stream::StreamEventTx>,
     /// Live child-agent event lane; does not gate parent TurnComplete.
@@ -657,9 +654,7 @@ impl Default for SessionState {
             },
             csl_manager: None,
             tui_render_policy: None,
-            pending_image_parts: Vec::new(),
             image_submission: None,
-            turn_image_submission_id: None,
             tui_stream_event_tx: None,
             tui_agent_live_event_sink: None,
             tui_cancel_token: None,
@@ -747,12 +742,6 @@ impl SessionState {
         self.runtime_config.explain.report_format = Some(format);
     }
 
-    fn clear_image_input(&mut self) {
-        self.pending_image_parts.clear();
-        self.image_submission = None;
-        self.turn_image_submission_id = None;
-    }
-
     fn advance_session_attachment(&mut self) {
         self.native_delivery_refresh.clear();
         if let Some(handle) = self.native_delivery.as_ref() {
@@ -791,7 +780,7 @@ impl SessionState {
         if self.session_id.as_deref() != Some(sid.as_str()) {
             // The first server-assigned id still belongs to the opening draft.
             if self.session_id.is_some() {
-                self.clear_image_input();
+                self.image_submission = None;
             }
             self.advance_session_attachment();
             // Attaching an identity does not establish historical billing coverage.
@@ -808,7 +797,7 @@ impl SessionState {
 
     /// Clear the current session id and its session-scoped runtime state.
     pub fn clear_session_id(&mut self) {
-        self.clear_image_input();
+        self.image_submission = None;
         if self.session_id.is_some() {
             self.advance_session_attachment();
         } else {
@@ -827,33 +816,9 @@ impl SessionState {
         self.background_persistence_errors.clear();
     }
 
-    /// Bind draft images to one explicit user submission. Background wake turns
-    /// pass `None` and neither consume nor send the current draft attachments.
-    pub(crate) fn bind_image_submission_for_turn(&mut self, submission_id: Option<&str>) {
-        self.turn_image_submission_id = submission_id.map(str::to_owned);
-        let Some(submission_id) = submission_id else {
-            return;
-        };
-        if self
-            .image_submission
-            .as_ref()
-            .is_some_and(|submission| submission.submission_id == submission_id)
-        {
-            return;
-        }
-        let parts = std::mem::take(&mut self.pending_image_parts);
-        self.image_submission = Some(ImageSubmission {
-            submission_id: submission_id.to_string(),
-            parts,
-        });
-    }
-
     pub(crate) fn image_parts_for_turn(&self) -> &[serde_json::Value] {
         self.image_submission
             .as_ref()
-            .filter(|submission| {
-                self.turn_image_submission_id.as_ref() == Some(&submission.submission_id)
-            })
             .map_or(&[], |submission| submission.parts.as_slice())
     }
 
@@ -872,7 +837,7 @@ impl SessionState {
     /// Call `prepare_for_session_rebind().await` before using this at a
     /// session boundary to clear the asynchronously shared background-task view.
     pub fn reset_for_new_session(&mut self) {
-        self.clear_image_input();
+        self.image_submission = None;
         self.advance_session_attachment();
         self.session_name = None;
         // A registry generation belongs to exactly one session. Old producers
@@ -1424,29 +1389,19 @@ mod image_submission_reset_tests {
     use super::*;
 
     #[test]
-    fn session_reset_clears_image_drafts_and_submissions() {
+    fn only_the_first_session_binding_preserves_the_opening_submission() {
         let mut state = SessionState::default();
-        state.pending_image_parts = vec![serde_json::json!({"type": "image_url"})];
-        state.image_submission = Some(ImageSubmission {
+        let submission = || ImageSubmission {
             submission_id: "turn-a".into(),
-            parts: vec![serde_json::json!({"type": "image_url"})],
-        });
-        state.turn_image_submission_id = Some("turn-a".into());
+            parts: vec![serde_json::json!({"type":"image_url"})],
+        };
+        state.image_submission = Some(submission());
         state.set_session_id("opening");
-        assert_eq!(state.pending_image_parts.len(), 1);
         assert_eq!(state.image_parts_for_turn().len(), 1);
         state.set_session_id("another");
-        assert!(state.pending_image_parts.is_empty());
-        assert!(state.image_submission.is_none());
-        assert!(state.turn_image_submission_id.is_none());
-
-        state
-            .pending_image_parts
-            .push(serde_json::json!({"type": "image_url"}));
-        state.bind_image_submission_for_turn(Some("turn-b"));
+        assert!(state.image_parts_for_turn().is_empty());
+        state.image_submission = Some(submission());
         state.reset_for_new_session();
-        assert!(state.pending_image_parts.is_empty());
-        assert!(state.image_submission.is_none());
-        assert!(state.turn_image_submission_id.is_none());
+        assert!(state.image_parts_for_turn().is_empty());
     }
 }

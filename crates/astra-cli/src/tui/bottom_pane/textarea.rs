@@ -399,10 +399,7 @@ impl TextArea {
             return;
         }
         let prev = self.prev_grapheme_boundary(self.cursor_pos);
-        self.text.drain(prev..self.cursor_pos);
-        self.cursor_pos = prev;
-        self.preferred_col = None;
-        self.invalidate_wrap();
+        self.delete_range(prev..self.cursor_pos);
     }
 
     fn delete_forward(&mut self) {
@@ -410,7 +407,12 @@ impl TextArea {
             return;
         }
         let next = self.next_grapheme_boundary(self.cursor_pos);
-        self.text.drain(self.cursor_pos..next);
+        self.delete_range(self.cursor_pos..next);
+    }
+
+    pub(super) fn delete_range(&mut self, range: Range<usize>) {
+        self.cursor_pos = range.start;
+        self.text.drain(range);
         self.preferred_col = None;
         self.invalidate_wrap();
     }

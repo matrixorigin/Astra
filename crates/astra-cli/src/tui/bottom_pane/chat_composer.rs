@@ -78,9 +78,8 @@ pub(crate) struct ChatComposer {
     /// was accepted.
     last_submit_at: Option<Instant>,
     /// Ordinary edits keep the in-flight paste. Replacing a draft drops it.
-    pending_image_read: Option<uuid::Uuid>,
-    /// UI-only reference to the session's attached images, including a parked draft.
-    pub(crate) draft_image_marker: Option<String>,
+    pending_image_read: Option<(uuid::Uuid, tokio_util::sync::DropGuard)>,
+    pub(crate) draft_images: Option<crate::tui::multimodal::DraftImages>,
     /// On-disk history file. `None` when the home dir is undetermined
     /// (keeps the struct usable in tests without touching the FS).
     history_path: Option<PathBuf>,
@@ -121,7 +120,7 @@ impl ChatComposer {
             paste_counter: 0,
             last_submit_at: None,
             pending_image_read: None,
-            draft_image_marker: None,
+            draft_images: None,
             history_path,
             file_writer: None,
         }
@@ -197,10 +196,29 @@ impl ChatComposer {
             .is_some_and(|search| search.query.is_some())
     }
 
+    pub(crate) fn image_marker(&self) -> Option<&str> {
+        self.draft_images
+            .as_ref()
+            .map(|images| images.marker.as_str())
+    }
+
     pub(crate) fn has_visible_images(&self) -> bool {
-        self.draft_image_marker
-            .as_deref()
+        self.image_marker()
             .is_some_and(|marker| self.textarea.text().contains(marker))
+    }
+
+    pub(crate) fn discard_images(&mut self) {
+        self.pending_image_read = None;
+        let Some(images) = self.draft_images.take() else {
+            return;
+        };
+        if self.textarea.text().contains(&images.marker) {
+            self.textarea
+                .set_text(&self.textarea.text().replace(&images.marker, ""));
+        }
+        if let Some(draft) = self.draft.as_mut() {
+            *draft = draft.replace(&images.marker, "");
+        }
     }
 
     pub(super) fn suspended_draft_contains(&self, marker: &str) -> bool {
@@ -209,18 +227,21 @@ impl ChatComposer {
             .is_some_and(|draft| draft.contains(marker))
     }
 
-    pub(crate) fn begin_image_read(&mut self) -> Option<uuid::Uuid> {
+    pub(crate) fn begin_image_read(
+        &mut self,
+    ) -> Option<(uuid::Uuid, tokio_util::sync::CancellationToken)> {
         if self.pending_image_read.is_some() {
             return None;
         }
         let id = uuid::Uuid::now_v7();
-        self.pending_image_read = Some(id);
-        Some(id)
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.pending_image_read = Some((id, cancel.clone().drop_guard()));
+        Some((id, cancel))
     }
 
     pub(crate) fn finish_image_read(&mut self, id: uuid::Uuid) -> bool {
         self.pending_image_read
-            .take_if(|pending| *pending == id)
+            .take_if(|(pending, _)| *pending == id)
             .is_some()
     }
 
@@ -229,8 +250,7 @@ impl ChatComposer {
     }
 
     pub fn clear_and_submit(&mut self) -> String {
-        let raw = self.textarea.text().to_string();
-        let expanded = self.expand_pastes(&raw).into_owned();
+        let expanded = self.expanded_raw_text().into_owned();
         // Submission is a semantic boundary, not just a key event. Keep
         // whitespace-only drafts out of the event loop and preserve them so
         // an accidental Enter cannot erase what the user typed.
@@ -239,25 +259,21 @@ impl ChatComposer {
         }
         // History can recall the text, but it cannot restore an attachment.
         let text = self
-            .draft_image_marker
-            .as_deref()
+            .image_marker()
             .filter(|marker| expanded.contains(marker))
             .map(|marker| expanded.replace(marker, ""));
-        let entry = text.as_deref().unwrap_or(&expanded);
+        self.finish_submission(text.as_deref().unwrap_or(&expanded));
+        expanded
+    }
+
+    pub(crate) fn finish_submission(&mut self, entry: &str) {
         if !entry.trim().is_empty() && self.history.last().map(String::as_str) != Some(entry) {
             self.history.push(entry.to_owned());
             self.persist_entry(entry);
         }
         self.history_search = None;
         self.finish_visible_draft();
-        // Non-empty submits trigger a brief prefix flash. Empty submits
-        // should be no-ops visually — BottomPane already blocks them at
-        // the ComposerAction layer, but guard here too so future
-        // callers don't accidentally flash on nothing.
-        if !expanded.is_empty() {
-            self.last_submit_at = Some(Instant::now());
-        }
-        expanded
+        self.last_submit_at = Some(Instant::now());
     }
 
     /// Transfer all unsent editing content before clearing its history/paste
@@ -299,8 +315,7 @@ impl ChatComposer {
         // image draft intact, including any collapsed text pastes it owns.
         if let Some(draft) = self.draft.take()
             && self
-                .draft_image_marker
-                .as_ref()
+                .image_marker()
                 .is_some_and(|marker| draft.contains(marker))
         {
             self.textarea.set_text(&draft);
@@ -1011,6 +1026,26 @@ impl ChatComposer {
         {
             self.textarea.flush_pending_paste_at(now);
             return ComposerAction::OpenExternalEditor;
+        }
+        // Delete an attachment as a unit so no internal marker fragment
+        // becomes part of the user's next message.
+        if matches!(key.code, KeyCode::Backspace | KeyCode::Delete)
+            && let Some(images) = &self.draft_images
+        {
+            self.textarea.flush_pending_paste_at(now);
+            let cursor = self.textarea.cursor_byte();
+            if let Some(start) = self.textarea.text().find(&images.marker) {
+                let end = start + images.marker.len();
+                let touches = if key.code == KeyCode::Backspace {
+                    start < cursor && cursor <= end
+                } else {
+                    start <= cursor && cursor < end
+                };
+                if touches {
+                    self.textarea.delete_range(start..end);
+                    return ComposerAction::Edited;
+                }
+            }
         }
         let before = (self.textarea.text().len(), self.textarea.cursor_byte());
         match self.textarea.handle_key_at(key, now) {

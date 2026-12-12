@@ -561,7 +561,9 @@ impl BottomPane {
                 self.footer.recovered_request_context = false;
             }
             if id.is_some() || session_id.is_none() {
-                self.composer.draft_image_marker = None;
+                self.composer.discard_images();
+                self.restored_drafts
+                    .retain(|draft| !matches!(draft, UnsentDraft::Image(_)));
             }
         }
         let mut count = 0usize;
@@ -841,6 +843,7 @@ impl BottomPane {
             return;
         }
         self.composer.handle_paste(text);
+        self.release_removed_images();
         self.sync_popups();
         self.refresh_history_suggestions(history);
     }
@@ -1721,6 +1724,15 @@ impl BottomPane {
             self.replace_composer_text(&text);
         } else {
             self.restored_drafts.push_front(UnsentDraft::Image(text));
+        }
+    }
+
+    fn release_removed_images(&mut self) {
+        if let Some(marker) = self.composer.image_marker()
+            && !self.composer.has_visible_images()
+            && !self.has_parked_draft_containing(marker)
+        {
+            self.composer.discard_images();
         }
     }
 
@@ -3236,6 +3248,7 @@ impl BottomPane {
             self.refresh_history_suggestions(history);
         }
         let action = self.handle_key_inner(key, now, history);
+        self.release_removed_images();
         if self.composer.is_empty() {
             self.restore_next_draft();
         }
@@ -3341,7 +3354,9 @@ impl BottomPane {
             }
             return BottomPaneAction::Consumed;
         }
-        if let Some(a) = self.handle_slash_menu_key(key, now) {
+        if !self.composer.has_visible_images()
+            && let Some(a) = self.handle_slash_menu_key(key, now)
+        {
             return a;
         }
         if let Some(a) = self.handle_skill_popup_key(key) {
@@ -3745,6 +3760,11 @@ impl BottomPane {
                 self.park_drafts(drafts);
                 BottomPaneAction::Consumed
             }
+            ComposerAction::Submit | ComposerAction::QueueFollowUp
+                if self.composer.has_visible_images() =>
+            {
+                BottomPaneAction::SubmitImage(self.composer.expanded_raw_text().into_owned())
+            }
             ComposerAction::Submit | ComposerAction::QueueFollowUp => {
                 let text = self.composer.clear_and_submit();
                 self.slash_menu = None;
@@ -3885,6 +3905,7 @@ impl BottomPane {
         // Flush paste burst buffer when idle timeout expires.
         let paste_flushed = self.composer.flush_paste_burst_at(now);
         if paste_flushed {
+            self.release_removed_images();
             self.sync_popups();
         }
         // A returned draft can become visible after the account binding
@@ -3914,12 +3935,22 @@ impl BottomPane {
 
     fn park_drafts(&mut self, drafts: Vec<String>) {
         for draft in drafts.into_iter().rev() {
-            self.restored_drafts.push_front(UnsentDraft::Parked(draft));
+            let parked = if self
+                .composer
+                .image_marker()
+                .is_some_and(|marker| draft.contains(marker))
+            {
+                UnsentDraft::Image(draft)
+            } else {
+                UnsentDraft::Parked(draft)
+            };
+            self.restored_drafts.push_front(parked);
         }
     }
 
     pub fn replace_composer_text(&mut self, text: &str) {
         self.composer.set_text(text);
+        self.release_removed_images();
         self.sync_popups();
     }
 
@@ -4384,6 +4415,8 @@ pub(crate) enum ApprovalActivation {
 #[derive(Debug)]
 pub(crate) enum BottomPaneAction {
     SubmitInput(String),
+    /// The composer retains this draft until the turn accepts image input.
+    SubmitImage(String),
     /// A composer-only delivery choice. The active loop retains conversational
     /// input in its existing local FIFO; idle input and local controls use the
     /// ordinary dispatcher. This does not transfer custody to the Server.

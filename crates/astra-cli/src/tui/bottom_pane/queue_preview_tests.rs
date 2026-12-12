@@ -13,7 +13,10 @@ fn restored_image_draft_stays_separate_from_other_unsent_messages() {
     let mut pane = BottomPane::new();
     let marker = "[Images fixture]";
     let image_draft = format!("Describe this {marker}");
-    pane.composer.draft_image_marker = Some(marker.to_owned());
+    pane.composer.draft_images = Some(crate::tui::multimodal::DraftImages {
+        marker: marker.to_owned(),
+        parts: vec![serde_json::json!({"type":"image_url"})],
+    });
     pane.composer.set_text("A different draft");
     pane.restore_separate_draft(image_draft.clone());
     pane.restore_into_composer("A returned message");

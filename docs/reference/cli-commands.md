@@ -9,15 +9,21 @@ a PNG, JPEG, WebP, or GIF. A terminal that forwards Cmd+V as a key event support
 that shortcut as well. Each message accepts up to four images totaling 2 MiB
 before Base64 encoding. You can edit your draft while the clipboard is read.
 While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
-the attachment confirmation before sending or pasting another image. Delete the
-image marker to send only the text, or press Ctrl+C to discard the draft.
+the attachment confirmation before sending or pasting another image. Backspace
+or Delete on the image marker removes all attached images and keeps your text.
+Ctrl+C discards the draft and cancels any pending clipboard read.
+
+On Linux, Astra uses `wl-paste` in a Wayland session and `xclip` on X11.
+If the selected clipboard has an invalid or oversized image, Astra reports
+the problem and leaves the draft unchanged.
+
 Browsing history keeps your unsent images with the draft. Press Down to return
 to it. Sent messages recall only their text. Paste images again to resend them.
 
 You can send an image without text. If the session is busy, it waits like any
 other message. If the server confirms it rejected the upload before execution,
-the composer restores the draft with its images. Finish the current turn before
-attaching another image.
+the composer restores the draft with its images. During a running turn, Enter
+and Ctrl+Q keep image drafts in place. Send them once the turn finishes.
 
 A text-only model can continue the conversation using its text history and a
 marker where an earlier image appeared. Select an image-capable model to use the
