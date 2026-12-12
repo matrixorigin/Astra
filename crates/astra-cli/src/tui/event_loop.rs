@@ -20901,6 +20901,7 @@ mod tests {
         assert!(pane.next_unsent_guidance("turn").is_none());
     }
 
+    #[serial_test::serial]
     #[test]
     fn undelivered_plan_stays_with_its_original_session() {
         let _credentials = crate::tests::isolate_credentials();
