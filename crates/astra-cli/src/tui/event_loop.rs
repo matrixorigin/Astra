@@ -2095,20 +2095,46 @@ async fn save_session_continuation(
 }
 
 fn compact_outcome_may_be_unconfirmed(error: &astra_thin_client::ThinClientError) -> bool {
+    use reqwest::StatusCode;
+
     match error {
         // The request may have reached the Server even when the response could
         // not be read. Replaying the same action id is the only safe retry.
         astra_thin_client::ThinClientError::Http(_)
         | astra_thin_client::ThinClientError::Json(_)
         | astra_thin_client::ThinClientError::ResponseTooLarge { .. } => true,
-        astra_thin_client::ThinClientError::Api { body, .. } => {
+        astra_thin_client::ThinClientError::Api { status, body } => {
+            let code = api_error_code(body);
             matches!(
-                api_error_code(body).as_deref(),
+                code.as_deref(),
                 Some("context_compaction_unconfirmed" | "chat_admission_unconfirmed")
-            )
+            ) || code.is_none()
+                && matches!(
+                    *status,
+                    StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
+                )
         }
         _ => false,
     }
+}
+
+fn compact_write_blocks_input(pending: bool, text: &str, continuation: bool) -> bool {
+    // Keep the same projection used by the submit path: `/plan` is a
+    // provider-facing conversation despite its slash spelling, while native
+    // slash actions and local shell commands do not consume the Session cursor.
+    pending
+        && (continuation
+            || active_plan_command(text).is_some()
+            || (crate::cli::turn::turn_entry::shell_input_body(text).is_none()
+                && matches!(
+                    submission_projection(text),
+                    SubmissionProjection::Conversation(_)
+                )))
+}
+
+fn compact_unknown_outcome_error() -> String {
+    "Compaction outcome is unknown. Run `/resume` to refresh the session before retrying."
+        .to_string()
 }
 
 fn compact_session_error(error: astra_thin_client::ThinClientError) -> String {
@@ -2116,7 +2142,7 @@ fn compact_session_error(error: astra_thin_client::ThinClientError) -> String {
     use reqwest::StatusCode;
 
     if compact_outcome_may_be_unconfirmed(&error) {
-        return "Compaction outcome is unknown. Run `/resume` to refresh the session before retrying.".into();
+        return compact_unknown_outcome_error();
     }
     let ThinClientError::Api { status, body } = error else {
         return "Could not send the compaction request. Check the Server connection.".into();
@@ -2179,14 +2205,18 @@ async fn compact_session_action(
     slash_dispatch::resolve_compact_model(api, &token, &mut request).await?;
 
     // The Server may already have committed. Replay only the identical action.
-    let mut result = api.compact_session(&token, session_id, &request).await;
-    if result
-        .as_ref()
-        .is_err_and(compact_outcome_may_be_unconfirmed)
-    {
-        result = api.compact_session(&token, session_id, &request).await;
-    }
-    let response = result.map_err(compact_session_error)?;
+    let response = match api.compact_session(&token, session_id, &request).await {
+        Ok(response) => response,
+        Err(error) if compact_outcome_may_be_unconfirmed(&error) => {
+            // The first request may already have committed. Replay the exact
+            // action id once; any second failure keeps the commitment unknown,
+            // even when the replay returned a typed rejection.
+            api.compact_session(&token, session_id, &request)
+                .await
+                .map_err(|_| compact_unknown_outcome_error())?
+        }
+        Err(error) => return Err(compact_session_error(error)),
+    };
     if matches!(
         response.status,
         astra_server_types::CompactSessionStatus::Applied
@@ -3031,10 +3061,22 @@ fn apply_slash_background_read_effect(
             attachment_epoch,
             result,
         } => {
+            let current_attachment = attachment_epoch == current_attachment_epoch
+                && state
+                    .as_ref()
+                    .is_some_and(|state| state.session_id.as_deref() == Some(session_id.as_str()))
+                && chat_widget.session_id() == session_id.as_str();
+            if !current_attachment {
+                tracing::debug!(
+                    session_id = %session_id,
+                    receipt_attachment_epoch = attachment_epoch,
+                    current_attachment_epoch,
+                    "discarding stale context compaction receipt"
+                );
+                return;
+            }
             let mut attached = false;
             if let Some(state) = state
-                && attachment_epoch == current_attachment_epoch
-                && state.session_id.as_deref() == Some(session_id.as_str())
                 && let Ok(response) = &result
                 && let Some(cursor) = response.canonical_context_cursor.as_ref()
             {
@@ -11637,11 +11679,16 @@ pub(crate) async fn run_tui_session(
                                 frame_requester.schedule_frame();
                             }
                             BottomPaneAction::SubmitInput(text) | BottomPaneAction::QueueFollowUp(text) | BottomPaneAction::SubmitImage(text) => {
-                                if runtime_notification_turn_pending
-                                    && !background_reads.compact_write_pending(
+                                let compaction_blocks_input = compact_write_blocks_input(
+                                    background_reads.compact_write_pending(
                                         state.session_id.as_deref(),
                                         state.session_attachment_epoch,
-                                    )
+                                    ),
+                                    &text,
+                                    continuation.is_some(),
+                                );
+                                if runtime_notification_turn_pending
+                                    && !compaction_blocks_input
                                 {
                                     // The scheduled wake is consumed either by its
                                     // typed event or by a real user submission that
@@ -11670,11 +11717,7 @@ pub(crate) async fn run_tui_session(
                                 // with the old cursor while that write is in
                                 // flight; retain the exact typed input in the
                                 // composer for an explicit retry.
-                                if background_reads.compact_write_pending(
-                                        state.session_id.as_deref(),
-                                        state.session_attachment_epoch,
-                                    )
-                                {
+                                if compaction_blocks_input {
                                     if runtime_notification_submission {
                                         release_runtime_notification_turn(
                                             &mut runtime_notification_turn_pending,
@@ -16316,6 +16359,61 @@ mod tests {
         assert!(error.contains("/resume"));
     }
 
+    #[test]
+    fn compact_proxy_failures_are_unknown_without_hiding_typed_rejections() {
+        for status in [
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let error = super::compact_session_error(astra_thin_client::ThinClientError::Api {
+                status,
+                body: "upstream response was unavailable".into(),
+            });
+            assert!(error.contains("outcome is unknown"), "{status}: {error}");
+            assert!(error.contains("/resume"), "{status}: {error}");
+        }
+
+        let error = super::compact_session_error(astra_thin_client::ThinClientError::Api {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            body: serde_json::json!({
+                "error_code": "session_execution_slot_occupied",
+                "detail": "the session is busy"
+            })
+            .to_string(),
+        });
+        assert!(error.contains("session is busy"));
+        assert!(!error.contains("outcome is unknown"));
+    }
+
+    #[test]
+    fn compact_write_fences_messages_but_keeps_slash_routes_available() {
+        for command in ["/help", "/exit", "/resume", "/compact"] {
+            assert!(
+                !super::compact_write_blocks_input(true, command, false),
+                "{command} must reach its local slash route"
+            );
+        }
+        assert!(!super::compact_write_blocks_input(true, "!pwd", false));
+        assert!(super::compact_write_blocks_input(true, "/plan", false));
+        assert!(super::compact_write_blocks_input(
+            true,
+            "/plan inspect",
+            false
+        ));
+        assert!(super::compact_write_blocks_input(true, "/help", true));
+        assert!(super::compact_write_blocks_input(true, "!pwd", true));
+        assert!(super::compact_write_blocks_input(
+            true,
+            "continue the discussion",
+            false
+        ));
+        assert!(!super::compact_write_blocks_input(
+            false,
+            "continue the discussion",
+            false
+        ));
+    }
+
     #[serial_test::serial]
     #[tokio::test]
     async fn compact_write_survives_read_invalidation_and_recovers_the_same_receipt() {
@@ -16330,7 +16428,7 @@ mod tests {
         let server = MockServer::start().await;
         let endpoint = "/sessions/session-1/context:compact";
         Mock::given(path(endpoint))
-            .respond_with(ResponseTemplate::new(200).set_body_string("{"))
+            .respond_with(ResponseTemplate::new(504).set_body_string("upstream timeout"))
             .up_to_n_times(1)
             .expect(1)
             .mount(&server)
@@ -16404,6 +16502,87 @@ mod tests {
         assert_eq!(attachment, epoch);
         assert_eq!(cursor.compaction_generation, 1);
         assert!(rendered_transcript_overlay(&widget, 120).contains("Context compacted"));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn compact_replay_rejection_keeps_the_first_outcome_unknown() {
+        use crate::cli::session::session_runtime::AdmittedAuth;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let server = MockServer::start().await;
+        let endpoint = "/sessions/session-1/context:compact";
+        Mock::given(path(endpoint))
+            .respond_with(ResponseTemplate::new(502).set_body_string("upstream unavailable"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(endpoint))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error_code": "session_continuation_stale"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let auth = AdmittedAuth::new("selected-owner", None);
+        let result = super::compact_session_action(
+            &astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
+            &auth,
+            &owner,
+            "session-1",
+            astra_server_types::CompactSessionRequest {
+                client_action_id: uuid::Uuid::new_v4(),
+                model_selection: Some(astra_turn_types::ModelSelection {
+                    offering_id: "selected".into(),
+                }),
+                requested_model_policy: None,
+                attached_session_cursor: None,
+            },
+        )
+        .await;
+
+        let error = result.expect_err("a rejected replay must not claim success");
+        assert!(error.contains("outcome is unknown"), "{error}");
+        assert!(error.contains("/resume"), "{error}");
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[test]
+    fn stale_compact_receipt_is_not_visible_after_session_switch() {
+        let mut state = crate::cli::session::session_state::SessionState::default();
+        state.set_session_id("session-1");
+        let old_epoch = state.session_attachment_epoch;
+        state.set_session_id("session-2");
+        let current_epoch = state.session_attachment_epoch;
+        let mut widget = chat_widget::ChatWidget::new("session-2");
+
+        super::apply_slash_background_read_effect(
+            true,
+            current_epoch,
+            super::SlashBackgroundReadEffect::Compact {
+                session_id: "session-1".into(),
+                attachment_epoch: old_epoch,
+                result: Ok(astra_server_types::CompactSessionResponse {
+                    run_id: "old-run".into(),
+                    status: astra_server_types::CompactSessionStatus::Unchanged,
+                    tokens_before: 100,
+                    tokens_after: 100,
+                    messages_removed: 0,
+                    canonical_context_cursor: None,
+                }),
+            },
+            Some(&mut state),
+            &mut BottomPane::new(),
+            &mut widget,
+        );
+
+        assert!(widget.history().is_empty());
+        assert!(state.server_resume_attachment.is_none());
     }
 
     #[tokio::test]

@@ -1197,13 +1197,22 @@ fn runtime_control_tool_call_admission(
 }
 
 fn pre_turn_summary_spill_count(messages: &[Value]) -> usize {
+    use crate::turn::cloud::compaction::{conversation_summary_message, summary_spill_count};
+    use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
+
     let keep_recent = (messages.len() / 4).max(4);
-    crate::turn::cloud::compaction::summary_spill_count(messages, keep_recent)
+    summary_spill_count(messages, keep_recent, |count| {
+        crate::prompts::estimate_message_batch_tokens(&[conversation_summary_message(
+            count,
+            REQUIRED_SUMMARY_HEADINGS,
+        )])
+    })
 }
 
 fn apply_pre_turn_summary(
     state: &mut AgenticLoopState,
     pressure: f64,
+    kind: CompactionKind,
     summary_text: String,
     spill_count: usize,
 ) -> Option<CompactionEvent> {
@@ -1214,9 +1223,7 @@ fn apply_pre_turn_summary(
     let (candidate, sent_prefix) = crate::turn::cloud::compaction::prepare_conversation_summary(
         &state.messages,
         spill_count,
-        astra_turn_core::cloud::history_summary::history_summary_message(format!(
-            "[Conversation compacted — {spill_count} messages summarized]\n\n{summary_text}"
-        )),
+        crate::turn::cloud::compaction::conversation_summary_message(spill_count, &summary_text),
         state.pinned_tool_schema_tokens as usize,
         max_tokens,
         crate::prompts::measured_prompt_tokens_from_manifest(
@@ -1235,7 +1242,7 @@ fn apply_pre_turn_summary(
     state.context_compression_triggered = true;
 
     Some(CompactionEvent::new(
-        CompactionKind::PreTurnSummary,
+        kind,
         pressure,
         tokens_freed,
         tokens_before,
@@ -22907,6 +22914,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         &mut self,
         state: &mut crate::turn::agentic_loop::host::AgenticLoopState,
         pressure: f64,
+        kind: CompactionKind,
     ) -> Result<Option<CompactionEvent>, &'static str> {
         if !state
             .begin_canonical_rewrite()
@@ -23017,7 +23025,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         .await;
         accounted_client.settle(state);
         if let Some(summary_text) = summary_text {
-            let event = apply_pre_turn_summary(state, pressure, summary_text, spill_count);
+            let event = apply_pre_turn_summary(state, pressure, kind, summary_text, spill_count);
             if event.is_none() {
                 tracing::warn!(
                     target: "astra::pre_turn_compaction",
@@ -39880,8 +39888,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn manual_compaction_skips_protected_history_and_summarizes_a_short_low_pressure_prefix()
-    {
+    async fn manual_compaction_only_calls_the_model_for_a_potentially_smaller_history() {
         use crate::turn::agentic_loop::{host::AgenticLoopOutcome, lifecycle::compact_session};
         let mut host = test_host_builder("summary-owner", "summary-session")
             .with_admitted_model_execution(Some(test_gateway_execution(
@@ -39893,13 +39900,20 @@ mod tests {
         let mut state = create_test_state();
         state.max_turn_input_tokens = 128_000;
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        for protected in [true, false] {
+        for (prior_reply, should_summarize) in [
+            (None, false),
+            (Some("Checked the results."), false),
+            (None, true),
+        ] {
             state.messages.clear();
-            if protected {
+            if !should_summarize {
                 for i in 0..12 {
                     state
                         .messages
                         .push(json!({"role":"user","content":format!("Constraint {i}")}));
+                }
+                if let Some(reply) = prior_reply {
+                    state.messages[1] = json!({"role":"assistant","content":reply});
                 }
             } else {
                 state
@@ -39932,11 +39946,21 @@ mod tests {
                 matches!(result, Ok(AgenticLoopOutcome::Completed)),
                 "{result:?}"
             );
-            if protected {
+            if !should_summarize {
                 assert_eq!(state.messages, before);
                 assert!(requests.lock().unwrap().is_empty());
             } else {
                 assert_eq!(requests.lock().unwrap().len(), 1);
+                let event = state
+                    .step_recorder
+                    .events()
+                    .iter()
+                    .find(|event| {
+                        event.event_type
+                            == astra_pipeline::step_protocol::StepEventType::CompactionFired
+                    })
+                    .expect("manual summary must be observable");
+                assert_eq!(event.payload.as_ref().unwrap()["kind"], "manual");
                 assert!(state.messages.ends_with(&before[5..]));
                 assert!(state.messages.len() < before.len());
                 astra_turn_types::validate_canonical_tool_pairing(&state.messages).unwrap();
@@ -40627,7 +40651,7 @@ mod tests {
                     requests: requests.clone(),
                 }));
                 let event = host
-                    .maybe_pre_turn_compact(&mut state, 0.95)
+                    .maybe_pre_turn_compact(&mut state, 0.95, CompactionKind::PreTurnSummary)
                     .await
                     .unwrap()
                     .unwrap_or_else(|| panic!(
@@ -40750,6 +40774,7 @@ mod tests {
         let event = apply_pre_turn_summary(
             &mut state,
             0.82,
+            CompactionKind::PreTurnSummary,
             "Preserve the structured facts and continue.".to_string(),
             spill_count,
         )
@@ -40823,7 +40848,14 @@ mod tests {
         let old_prefix = state.last_request_message_count.unwrap();
         let spill = pre_turn_summary_spill_count(&state.messages);
         assert!(spill > 0 && spill < old_prefix);
-        apply_pre_turn_summary(&mut state, 0.9, "summary".into(), spill).unwrap();
+        apply_pre_turn_summary(
+            &mut state,
+            0.9,
+            CompactionKind::PreTurnSummary,
+            "summary".into(),
+            spill,
+        )
+        .unwrap();
         let new_prefix = state.last_request_message_count.unwrap();
         assert!(new_prefix < old_prefix);
 
@@ -40876,8 +40908,14 @@ mod tests {
         );
 
         let spill_count = pre_turn_summary_spill_count(&state.messages);
-        let event = apply_pre_turn_summary(&mut state, 0.95, "summary".to_string(), spill_count)
-            .expect("completed work within a long user turn can be summarized");
+        let event = apply_pre_turn_summary(
+            &mut state,
+            0.95,
+            CompactionKind::PreTurnSummary,
+            "summary".to_string(),
+            spill_count,
+        )
+        .expect("completed work within a long user turn can be summarized");
         assert!(event.messages_removed > 0);
         assert_eq!(
             state.messages.first().unwrap()["content"],
@@ -40898,7 +40936,7 @@ mod tests {
         for index in 0..12 {
             state.messages.push(json!({
                 "role": if index % 2 == 0 { "user" } else { "assistant" },
-                "content": format!("short {index}"),
+                "content": format!("completed work {index} ").repeat(8),
             }));
         }
         let before = state.messages.clone();
@@ -40911,8 +40949,14 @@ mod tests {
         assert!(spill_count > 0);
 
         assert!(
-            apply_pre_turn_summary(&mut state, 0.9, "oversized ".repeat(2_000), spill_count,)
-                .is_none()
+            apply_pre_turn_summary(
+                &mut state,
+                0.9,
+                CompactionKind::PreTurnSummary,
+                "oversized ".repeat(2_000),
+                spill_count,
+            )
+            .is_none()
         );
         assert_eq!(state.messages, before);
         assert_eq!(state.compact_tier_applied, CompactionTier::Normal);
@@ -55609,10 +55653,11 @@ mod tests {
             state
                 .messages
                 .push(json!({"role": "user", "content": format!("question {i}")}));
-            state
-                .messages
-                .push(json!({"role": "assistant", "content": format!("answer {i}")}));
+            state.messages.push(
+                json!({"role": "assistant", "content": format!("previous result {i} ").repeat(12)}),
+            );
         }
+        assert!(pre_turn_summary_spill_count(&state.messages) > 0);
         state.initialize_canonical_rewrite_proof(
             &state.messages.clone(),
             &astra_turn_types::canonical_conversation_root(&state.messages),
@@ -55623,6 +55668,7 @@ mod tests {
             &mut host,
             &mut state,
             0.95,
+            CompactionKind::PreTurnSummary,
         )
         .await;
         assert!(event.is_err());
@@ -55672,7 +55718,7 @@ mod tests {
             }
             let original = state.messages.clone();
             let event = <ServerAgenticLoopHost as crate::turn::agentic_loop::host::AgenticLoopHost>::maybe_pre_turn_compact(
-                &mut host, &mut state, 0.95,
+                &mut host, &mut state, 0.95, CompactionKind::PreTurnSummary,
             ).await;
             assert!(event.is_err());
             assert_eq!(state.messages, original);

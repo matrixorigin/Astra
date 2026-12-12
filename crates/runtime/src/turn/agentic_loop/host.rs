@@ -61,7 +61,7 @@ use astra_pipeline::step_recorder::StepRecorder;
 use astra_text_utils::semantic_dedup::SemanticDedup;
 use astra_turn_core::chat_turn_heuristics::TaskExecutionProfile;
 use astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum;
-use astra_turn_core::compaction_types::{CompactionEvent, CompactionTier};
+use astra_turn_core::compaction_types::{CompactionEvent, CompactionKind, CompactionTier};
 use astra_turn_core::guardrails::turn_guard::TurnGuard;
 use astra_turn_core::guardrails::verdict_audit::AgenticVerdictAuditEvent;
 use astra_turn_core::headless_tool_body_preview::HeadlessStderrStyle;
@@ -968,7 +968,7 @@ pub trait AgenticLoopHost: Send {
         None
     }
 
-    /// Optional host-specific pre-turn compaction hook.
+    /// Optional inline summarization for automatic and manual compaction.
     ///
     /// Hosts that can build the exact next-turn system prompt may override
     /// this to run cache-friendly inline summarization before the next LLM
@@ -984,6 +984,7 @@ pub trait AgenticLoopHost: Send {
         &mut self,
         _state: &mut AgenticLoopState,
         _pressure: f64,
+        _kind: CompactionKind,
     ) -> Result<Option<CompactionEvent>, &'static str> {
         Ok(None)
     }

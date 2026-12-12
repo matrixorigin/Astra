@@ -117,9 +117,11 @@ only when you intend to continue the existing session.
 bound to this TUI. It uses the selected model offering and attached Server
 cursor, then reports the committed result (`applied` or `unchanged`) with the
 estimated history token counts. If a turn is running, wait for it to finish.
-Input submitted during compaction stays in the composer for you to send once
-the result appears. If the response is lost, Astra retries the same action
-once. Use `/resume` to refresh the session if the outcome remains unknown.
+During compaction, you can still use local commands such as `/help` and
+`/exit`. A chat message for that session stays in the composer until you
+send it again. If the response is lost or a gateway times out, Astra retries
+the same action once. Use `/resume` to refresh the session if the outcome
+remains unknown. Switching sessions keeps the old result out of the new chat.
 Type `//compact` to send literal `/compact` text to the model.
 
 ## Work

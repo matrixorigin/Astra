@@ -17787,7 +17787,8 @@ pub(super) async fn spill_old_messages_to_artifact(
     }
     let keep =
         (state.messages.len() * SPILL_KEEP_NUMERATOR / SPILL_KEEP_DENOMINATOR).max(SPILL_MIN_KEEP);
-    let count = summary_spill_count(&state.messages, keep);
+    // The exact artifact reference is prepared and measured below, before I/O.
+    let count = summary_spill_count(&state.messages, keep, |_| 0);
     if count == 0 {
         return None;
     }

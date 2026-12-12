@@ -71,18 +71,21 @@ interrupted input must be resolved before a new action. The operation bypasses
 the automatic pressure threshold and skips the normal agent loop. It performs
 exact deduplication and can request one complete-input summary with tools
 disabled. The same dependency and pairing rules govern automatic and manual
-rewrites. A short history can qualify, and a prefix consisting solely of
-protected messages or a previous summary requires no inference. The existing
-artifact fallback requires an authorized reader. No cross-session memory is
-written.
+rewrites. A short history can qualify. Before inference, the runtime compares
+the cost of the removable messages with the mandatory summary headings and
+message envelope. It skips inference if even that minimum cannot save tokens
+or if only a previous summary could be replaced. The completed replacement
+must still reduce the actual history estimate. The existing artifact fallback
+requires an authorized reader. No cross-session memory is written.
 
 The terminal receipt carries `context_compaction` with comparable estimates
 for conversation history alone. An `applied` response includes the committed
 `canonical_context_cursor`, `run_id`, `tokens_before`, `tokens_after` and
 `messages_removed`. An `unchanged` result leaves the cursor and generation
 intact. Replacing one long message may save tokens without reducing the message
-count. The raw transcript stays available. Transient progress never confirms
-a commit. After a lost response, recover the same action before submitting a
+count. The raw transcript stays available. Progress, step events and pipeline
+audits use the same compaction kind, including `manual` for explicit requests.
+Only the terminal receipt confirms a commit. After a lost response, recover the same action before submitting a
 new one.
 
 ## Mechanical rewrite ownership
@@ -229,8 +232,10 @@ runtime-owned controls never qualify as historical summaries. Resume also
 recognizes the exact pre-marker compaction envelopes already persisted by Astra.
 Both summary prompts ask for verified findings with their supporting evidence,
 the revision or scope checked when known, open questions and the next useful
-step. The summarizer can return the structured handoff directly. Empty section
-headings alone cannot replace evidence. The local artifact synopsis lists file
+step. A handoff needs the required Markdown headings and body text with
+at least one letter or number in any language. Code examples count as body
+text. Headings, formatting and comments alone cannot replace evidence.
+The local artifact synopsis lists file
 operation targets. The paired result is the evidence of an actual change. Summary
 requests use the complete supported public history, without ordinary message
 excerpt caps. A context-limit rejection returns without retrying on a

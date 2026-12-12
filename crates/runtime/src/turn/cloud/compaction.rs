@@ -122,26 +122,42 @@ fn summary_keep_mask(messages: &[Value], spill_count: usize) -> Option<Vec<bool>
         .then_some(keep)
 }
 
-/// Skip inference and artifact creation when only a prior summary could move.
-/// An already prepared replacement is validated separately for safety and gain.
-pub(crate) fn summary_spill_count(messages: &[Value], preferred_keep: usize) -> usize {
+/// Skip work unless new evidence can move and the removable messages alone
+/// can pay for the replacement. Its actual size is checked again at install.
+pub(crate) fn summary_spill_count(
+    messages: &[Value],
+    preferred_keep: usize,
+    minimum_cost: impl FnOnce(usize) -> usize,
+) -> usize {
     let requested = messages.len().saturating_sub(preferred_keep);
     let count = adjust_spill_boundary_for_tool_pairs(messages, requested);
     let Some(keep) = summary_keep_mask(messages, count) else {
         return 0;
     };
-    if messages[..count]
-        .iter()
-        .zip(keep)
-        .any(|(message, retained)| {
-            !retained
-                && astra_turn_core::cloud::history_summary::history_summary_text(message).is_none()
-        })
-    {
-        count
-    } else {
-        0
+    let minimum = minimum_cost(count);
+    let mut removable = 0;
+    let mut new_evidence = false;
+    for (message, retained) in messages[..count].iter().zip(keep) {
+        if retained {
+            continue;
+        }
+        new_evidence |=
+            astra_turn_core::cloud::history_summary::history_summary_text(message).is_none();
+        if minimum > 0 && removable <= minimum {
+            removable +=
+                crate::prompts::estimate_message_batch_tokens(std::slice::from_ref(message));
+        }
+        if new_evidence && (minimum == 0 || removable > minimum) {
+            return count;
+        }
     }
+    0
+}
+
+pub(crate) fn conversation_summary_message(count: usize, summary: &str) -> Value {
+    astra_turn_core::cloud::history_summary::history_summary_message(format!(
+        "[Conversation compacted — {count} messages summarized]\n\n{summary}"
+    ))
 }
 
 pub(crate) fn adjust_spill_boundary_for_tool_pairs(
@@ -1189,7 +1205,7 @@ pub(crate) fn prepare_request_summary(
     source: &[Value],
     result: &CompactResult,
 ) -> Option<Vec<Value>> {
-    use astra_turn_core::cloud::history_summary::{history_summary_message, history_summary_text};
+    use astra_turn_core::cloud::history_summary::history_summary_text;
 
     result.boundary.as_ref()?;
     let summary = astra_turn_core::cloud::compact_prompt::validated_structured_summary(
@@ -1203,13 +1219,7 @@ pub(crate) fn prepare_request_summary(
     // Each new summary consumed the previous summaries as evidence (#1024).
     // Replace those generations instead of accumulating another summary lane.
     candidate.retain(|message| history_summary_text(message).is_none());
-    candidate.insert(
-        0,
-        history_summary_message(format!(
-            "[Conversation compacted — {} messages summarized]\n\n{summary}",
-            source.len(),
-        )),
-    );
+    candidate.insert(0, conversation_summary_message(source.len(), &summary));
     if crate::prompts::estimate_tokens(&candidate, 0, 0)
         >= crate::prompts::estimate_tokens(source, 0, 0)
     {
@@ -1457,8 +1467,8 @@ mod tests {
 
         // Nine messages are enough to safely remove a completed old pair. A
         // fixed minimum message/spill gate would incorrectly reject this.
-        assert_eq!(summary_spill_count(&messages, 6), 3);
-        assert_eq!(summary_spill_count(&messages, 8), 0);
+        assert_eq!(summary_spill_count(&messages, 6, |_| 0), 3);
+        assert_eq!(summary_spill_count(&messages, 8, |_| 0), 0);
     }
 
     #[test]
@@ -1470,7 +1480,7 @@ mod tests {
             user("continue the current task"),
         ];
 
-        assert_eq!(summary_spill_count(&messages, 1), 0);
+        assert_eq!(summary_spill_count(&messages, 1, |_| 0), 0);
     }
 
     #[test]

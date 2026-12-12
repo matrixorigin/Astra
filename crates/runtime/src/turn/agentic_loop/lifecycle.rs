@@ -1992,19 +1992,19 @@ fn record_context_compaction<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
     event: CompactionEvent,
-    audit_label: &str,
     layers: u32,
 ) {
     state.context_compression_triggered = true;
+    let kind = event.kind.to_string();
     state.step_recorder.record_compaction_with_kind(
-        &event.kind.to_string(),
+        &kind,
         event.messages_removed.min(u32::MAX as usize) as u32,
         event.tokens_freed,
         event.pressure,
     );
     if let Some(ref mut sess) = state.pipeline_session {
         sess.record_compaction_audit(
-            audit_label,
+            &kind,
             layers,
             event.tokens_freed.min(u64::from(u32::MAX)) as u32,
         );
@@ -2024,15 +2024,8 @@ pub(crate) async fn compact_session<H: AgenticLoopHost>(
         return Ok(outcome);
     }
     let (pressure, tokens) = estimate_context_pressure_for_state(state);
-    let result = run_proactive_compaction(
-        pressure,
-        tokens,
-        state,
-        host,
-        CompactionKind::Manual,
-        "manual",
-    )
-    .await;
+    let result =
+        run_proactive_compaction(pressure, tokens, state, host, CompactionKind::Manual).await;
     host.on_turn_usage_settlement(state).await;
     if let Some(PreparedTurnIteration::Finished(outcome)) =
         check_preparation_controls(host, state, false).await?
@@ -2050,7 +2043,6 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     state: &mut AgenticLoopState,
     host: &mut H,
     kind: CompactionKind,
-    audit_label: &str,
 ) -> Result<(), astra_core::ClassifiedError> {
     let manual = kind == CompactionKind::Manual;
     let max_tokens = state.max_turn_input_tokens;
@@ -2101,11 +2093,19 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     let (remaining_pressure, _) = estimate_context_pressure_with_measurement(state);
     let mut summary_error = None;
     if manual || remaining_pressure >= CompactionTier::pre_turn_trigger(max_tokens) {
-        match host.maybe_pre_turn_compact(state, remaining_pressure).await {
+        let summary_kind = if manual {
+            kind
+        } else {
+            CompactionKind::PreTurnSummary
+        };
+        match host
+            .maybe_pre_turn_compact(state, remaining_pressure, summary_kind)
+            .await
+        {
             Ok(Some(event)) => {
                 state.prompt_measurement_current = false;
                 summary_freed = event.tokens_freed;
-                record_context_compaction(host, state, event, "pre_turn_summary", 1);
+                record_context_compaction(host, state, event, 1);
             }
             Ok(None) => {}
             Err(error) => summary_error = Some(error),
@@ -2152,13 +2152,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
             state.messages.len(),
             descriptions,
         );
-        record_context_compaction(
-            host,
-            state,
-            event,
-            audit_label,
-            outcome.layer_results.len() as u32,
-        );
+        record_context_compaction(host, state, event, outcome.layer_results.len() as u32);
     }
     if total_freed > 0 && kind == CompactionKind::ReactiveBudget {
         if let Some(ref mut sess) = state.pipeline_session {
@@ -2688,20 +2682,20 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
             ));
         }
         if pressure >= CompactionTier::pre_turn_trigger(state.max_turn_input_tokens) {
-            let (kind, label) = if state.prompt_measurement_current
+            let kind = if state.prompt_measurement_current
                 && state
                     .last_measured_prompt_tokens
                     .is_some_and(|n| n > state.max_turn_input_tokens)
             {
-                (CompactionKind::ReactiveBudget, "reactive_budget")
+                CompactionKind::ReactiveBudget
             } else if turn_index == 0 {
-                (CompactionKind::Resume, "resume")
+                CompactionKind::Resume
             } else if pressure >= CompactionTier::aggressive_trigger(state.max_turn_input_tokens) {
-                (CompactionKind::ProactiveAggressive, "aggressive")
+                CompactionKind::ProactiveAggressive
             } else {
-                (CompactionKind::ProactiveDefault, "default")
+                CompactionKind::ProactiveDefault
             };
-            run_proactive_compaction(pressure, tokens, state, host, kind, label).await?;
+            run_proactive_compaction(pressure, tokens, state, host, kind).await?;
             // A process-local host may have no durable identity. Reuse the
             // local stop/deadline owners after I/O without another SQL poll.
             if let Some(finished) = check_preparation_controls(host, state, false).await? {
