@@ -459,7 +459,9 @@ image bytes. A background wake with neither text nor images produces no user row
 An image-only message still starts a human turn. Retrieval and background
 updates never borrow task text from an older turn. The primary model’s turn
 preview and the intent judge stop at the preceding human input even if it
-received no reply.
+received no reply. On resume, the CLI keeps image-only requests as separate
+history entries with empty text. The text summary identifies the image-only
+turn without copying image data into the hint or editable history.
 The handoff retains the loop's current input, which steering may replace,
 without another audit-input copy. Restore reads the original text from that
 verified opening. The payload has no compatibility path for retired Controller

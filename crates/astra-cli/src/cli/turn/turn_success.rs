@@ -422,6 +422,14 @@ fn apply_turn_success_primary_sync(
         state.continuation_anchor = build_continuation_anchor(state, latest_user_input, &result);
         state.pending_followup_suggestion =
             crate::cli::followup_suggestion::suggest_followup(latest_user_input, state, &result);
+    } else if result
+        .run_transcript_messages
+        .first()
+        .is_some_and(astra_turn_types::is_human_user_message)
+    {
+        // A textless human turn supersedes the previous hints. A background wake has no opening user row.
+        state.continuation_anchor = None;
+        state.pending_followup_suggestion = None;
     }
 
     let recent_tools = recent_tools_after_successful_turn(&state.recent_tools, &result);
@@ -561,6 +569,28 @@ mod tests {
                 .map(|suggestion| suggestion.text.as_str()),
             Some("run the tests")
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn image_only_success_clears_previous_hints_but_background_updates_do_not() {
+        let (_tmp, _g) = crate::tests::isolated_sessions_dir();
+        let mut state = SessionState::default();
+        let mut first = crate::tests::stub_stream_result("Updated the code.");
+        first.tools_used = vec!["str_replace".to_string()];
+        apply_turn_success(&mut state, None, "fix the bug", first, Instant::now());
+        let wake = crate::tests::stub_stream_result("background update");
+        apply_turn_success(&mut state, None, "", wake, Instant::now());
+        assert!(state.continuation_anchor.is_some());
+        assert!(state.pending_followup_suggestion.is_some());
+
+        let mut image = crate::tests::stub_stream_result("image reply");
+        image
+            .run_transcript_messages
+            .push(serde_json::json!({"role":"user","content":"","image_count":1}));
+        apply_turn_success(&mut state, None, "", image, Instant::now());
+        assert!(state.continuation_anchor.is_none());
+        assert!(state.pending_followup_suggestion.is_none());
     }
 
     #[test]
