@@ -63,7 +63,7 @@ fn scoped_unsent_message_is_visible_only_to_its_original_account_and_session() {
     let mut pane = BottomPane::new();
     pane.set_session_attachment(Some("session-a"), 1);
     login("other");
-    pane.restore_scoped_input("private queued message".into(), scope);
+    pane.restore_scoped_input("private queued message".into(), scope.clone());
     assert!(pane.composer.is_empty());
     assert!(!render_text(&pane, Rect::new(0, 0, 90, 10)).contains("private queued message"));
     login("owner");
@@ -71,6 +71,17 @@ fn scoped_unsent_message_is_visible_only_to_its_original_account_and_session() {
     assert!(!pane.restore_next_draft());
     pane.set_session_attachment(Some("session-a"), 3);
     assert_eq!(pane.composer.text(), "private queued message");
+
+    // Account replacement can briefly make the saved draft inaccessible
+    // without changing the attached session.
+    pane.replace_composer_text("");
+    login("other");
+    pane.restore_scoped_input("return after sign-in".into(), scope);
+    pane.pre_draw_session_tick(std::time::Instant::now(), &[]);
+    assert!(pane.composer.is_empty());
+    login("owner");
+    pane.pre_draw_session_tick(std::time::Instant::now(), &[]);
+    assert_eq!(pane.composer.text(), "return after sign-in");
 }
 
 fn accept_guidance(pane: &mut BottomPane, intent_id: &str, text: &str) {

@@ -3881,9 +3881,15 @@ impl BottomPane {
         }
         changed |= self.dismiss_closed_views_at(now);
         // Flush paste burst buffer when idle timeout expires.
-        if self.composer.flush_paste_burst_at(now) {
+        let paste_flushed = self.composer.flush_paste_burst_at(now);
+        if paste_flushed {
             self.sync_popups();
-            self.restore_next_draft();
+        }
+        // A returned draft can become visible after the account binding
+        // settles. Restore it in an empty composer without waiting for input.
+        let draft_restored =
+            (paste_flushed || self.composer.is_empty()) && self.restore_next_draft();
+        if paste_flushed || draft_restored {
             self.refresh_history_suggestions(history);
             changed = true;
         }
