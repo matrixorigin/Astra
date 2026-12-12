@@ -3831,7 +3831,7 @@ async fn attached_terminal_recovers_latest_context_without_provider_usage() {
         .unwrap()
         .unwrap();
     assert_eq!(accum.measured_request_input_tokens(), None);
-    let context = accum.last_request_context.unwrap();
+    let context = accum.run_terminal.unwrap().last_request_context.unwrap();
     let collector = TurnTraceCollector::new("turn-context", "session-context");
     collector.record_terminal_request_context(&context);
     collector.settle_token_budget(None, 10_000, false);

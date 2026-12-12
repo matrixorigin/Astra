@@ -90,8 +90,9 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
             .await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
         let auth = AdmittedAuth::new("test", None);
-        let mut checks = InteractionChecks::new(&auth, None, "session", "root");
-        checks.request(&api, "test", "root", Some("session"), Some(0));
+        let mut checks = InteractionChecks::new(&api, &auth, "session", "root");
+        checks.token = "test".into();
+        checks.request("root", Some("session"), Some(0));
         tokio::time::timeout(
             Duration::from_secs(5),
             checks.during(entered.notified(), "stop"),
@@ -99,7 +100,7 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
         .await
         .unwrap()
         .unwrap();
-        checks.request(&api, "test", "root", Some("session"), Some(2));
+        checks.request("root", Some("session"), Some(2));
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             checks.during(std::future::pending::<()>(), "stop"),
@@ -114,69 +115,45 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
 }
 
 #[tokio::test]
-async fn a_transient_interaction_read_retries_across_a_quiet_reattachment() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use wiremock::matchers::query_param;
+async fn transient_status_failure_keeps_the_prompt_across_a_cursor_advance() {
     let server = MockServer::start().await;
     let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
-    let hint = json!({"type":"approval_required","run_id":"root","index":0});
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/root/stream"))
-        .and(query_param("last_index", "0"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            format!("data: {binding}\n\ndata: {hint}\n\n"),
-            "text/event-stream",
-        ))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let attached = Arc::new(AtomicBool::new(false));
-    let reattached = attached.clone();
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/root/stream"))
-        .and(query_param("last_index", "1"))
-        .respond_with(move |_: &wiremock::Request| {
-            reattached.store(true, Ordering::SeqCst);
-            ResponseTemplate::new(200)
-                .set_body_raw(format!("data: {binding}\n\n"), "text/event-stream")
-        })
-        .expect(1..)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/root"))
-        .respond_with(ResponseTemplate::new(503))
-        .up_to_n_times(1)
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/root"))
-        .respond_with(move |_: &wiremock::Request| {
-            if attached.load(Ordering::SeqCst) {
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "session_id":"session","run_id":"root","status":"waiting",
-                    "waiting_for":"tool_approval","events_count":1
-                }))
-            } else {
-                ResponseTemplate::new(503)
-            }
-        })
-        .expect(1..)
-        .mount(&server)
-        .await;
+    let request = json!({"type":"approval_required","run_id":"root","index":0});
+    for (cursor, body, attachments) in [
+        ("0", format!("data: {binding}\n\ndata: {request}\n\n"), 1),
+        ("1", format!("data: {binding}\n\n"), 2),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/root/stream"))
+            .and(wiremock::matchers::query_param("last_index", cursor))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .expect(attachments)
+            .mount(&server)
+            .await;
+    }
+    for response in [
+        ResponseTemplate::new(503),
+        ResponseTemplate::new(200).set_body_raw(r#"{"status":"wait"#, "application/json"),
+        ResponseTemplate::new(200).set_body_json(json!({
+            "session_id":"session","run_id":"root","status":"waiting","waiting_for":"tool_approval","events_count":1
+        })),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/root"))
+            .respond_with(response)
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
     let api = ThinClient::new(&server.uri(), None).unwrap();
-    let auth = AdmittedAuth::new("test", None);
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        observe(&api, "session", "root", &auth),
+        observe(&api, "session", "root", &AdmittedAuth::new("test", None)),
     )
     .await
-    .expect("approved status should be retried");
-    assert!(matches!(result,Err(reason) if reason.contains("waiting for your approval")));
+    .expect("the cursor already passed the approval");
+    assert!(matches!(result, Err(reason) if reason.contains("your approval")));
 }
 
 #[tokio::test]
@@ -385,20 +362,9 @@ async fn failed_or_pending_status_read_cannot_block_root_recovery() {
         Mock::given(method("GET"))
             .and(path(format!("/chat/runs/{id}")))
             .respond_with(ResponseTemplate::new(503).set_delay(delay))
-            .up_to_n_times(1)
             .expect(1)
             .mount(&server)
             .await;
-        if delay.is_zero() {
-            // A retry of the fast failure can begin before the second
-            // attachment arrives. The blocked retry must also yield to replay.
-            Mock::given(method("GET"))
-                .and(path(format!("/chat/runs/{id}")))
-                .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(30)))
-                .expect(0..=1)
-                .mount(&server)
-                .await;
-        }
         let api = ThinClient::new(&server.uri(), None).unwrap();
         let run = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1434,7 +1400,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
                 "status":if failed {"failed"} else {"completed"},"owner_generation":1,
                 "error":if failed {Some("Execution failed")} else {None},
                 "canonical_context_cursor":conversation.cursor(),
-                "last_request_context":explain.then(|| json!({
+                "last_request_context":(explain || failed).then(|| json!({
                     "window":{"used_tokens":88000,"limit_tokens":160000,"source":"provider_reported"},
                     "request_identity":null
                 })),
@@ -1582,7 +1548,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     assert_eq!(report.confirmed_tool_count, has_ledger.then_some(1));
     assert_eq!(
         report.terminal_context.map(|context| context.used_tokens),
-        explain.then_some(88_000)
+        (explain || failed).then_some(88_000)
     );
     assert!(matches!(
         rendered.try_recv(),

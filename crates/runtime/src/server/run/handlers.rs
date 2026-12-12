@@ -2293,7 +2293,11 @@ mod tests {
                         );
                         assert_eq!(result.accum.accounted_usage(), Some(usage));
                         assert_eq!(
-                            result.accum.last_request_context,
+                            result
+                                .accum
+                                .observed_root_terminal()
+                                .unwrap()
+                                .last_request_context,
                             receipt.last_request_context
                         );
                         assert_eq!(result.accum.measured_request_input_tokens(), Some(0));

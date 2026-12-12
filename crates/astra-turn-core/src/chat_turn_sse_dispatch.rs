@@ -332,8 +332,6 @@ pub struct ChatTurnSseAccum {
     pub system_prompt_breakdown: Option<Value>,
     /// Lightweight manifest trace from the shared LLM context assembler.
     pub context_manifest_trace: Option<Value>,
-    /// Latest physical request evidence from the reliable root terminal.
-    pub last_request_context: Option<astra_turn_types::TerminalRequestContext>,
     /// Exact tool names attached to the first physical provider request by
     /// the runtime. Thin clients assemble only the Edge-owned portion of the
     /// request, so their preflight report is not authoritative after the
@@ -544,7 +542,7 @@ impl ChatTurnSseAccum {
 
     fn apply_terminal_request_context(
         &mut self,
-        context: astra_turn_types::TerminalRequestContext,
+        context: &astra_turn_types::TerminalRequestContext,
     ) {
         let measured = (context.window.source
             == astra_turn_types::ContextWindowUsageSource::ProviderReported)
@@ -563,7 +561,6 @@ impl ChatTurnSseAccum {
             self.current_request_usage = None;
         }
         self.current_request_input_tokens = measured;
-        self.last_request_context = Some(context);
     }
 
     /// Run snapshots need the existing summary/identity deduplication boundary.
@@ -634,8 +631,9 @@ impl DurableRunTerminalStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableRunTerminal {
-    pub canonical_context_cursor: Option<astra_turn_types::SessionCursorV1>,
+    /// Latest physical request evidence from the reliable root terminal.
     pub last_request_context: Option<astra_turn_types::TerminalRequestContext>,
+    pub canonical_context_cursor: Option<astra_turn_types::SessionCursorV1>,
     pub run_id: String,
     /// Exact execution generation that authored this terminal fact.
     pub owner_generation: Option<u64>,
@@ -707,15 +705,15 @@ pub fn durable_run_terminal_from_event(
         return Err("terminal interruption is inconsistent with the failed run".into());
     }
     Ok(Some(DurableRunTerminal {
+        last_request_context: event
+            .get("last_request_context")
+            .and_then(|value| serde::Deserialize::deserialize(value).ok())
+            .filter(astra_turn_types::TerminalRequestContext::is_valid),
         canonical_context_cursor: event
             .get("canonical_context_cursor")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|error| format!("Invalid terminal Context cursor: {error}"))?,
-        last_request_context: event
-            .get("last_request_context")
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .filter(astra_turn_types::TerminalRequestContext::is_valid),
         run_id: run_id.to_string(),
         owner_generation: event.get("owner_generation").and_then(Value::as_u64),
         status,
@@ -2454,7 +2452,7 @@ fn apply_one_event(
                                 DurableRunTerminalStatus::Completed
                                     | DurableRunTerminalStatus::Paused
                             );
-                        if let Some(context) = terminal.last_request_context.clone() {
+                        if let Some(context) = terminal.last_request_context.as_ref() {
                             accum.apply_terminal_request_context(context);
                         }
                         accum.run_terminal = Some(terminal);

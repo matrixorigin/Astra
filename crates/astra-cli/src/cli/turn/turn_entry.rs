@@ -219,7 +219,7 @@ pub(crate) struct TurnUsage {
     pub(crate) usage_observed: bool,
     /// Executions confirmed by the root Run ledger, including work missed during detach.
     pub(crate) confirmed_tool_count: Option<u32>,
-    /// Occupancy of the latest physical request recorded in the root terminal.
+    /// Last physical request, independent of cumulative billing coverage.
     pub(crate) terminal_context: Option<astra_turn_types::ContextWindowUsage>,
 }
 
@@ -233,26 +233,17 @@ impl TurnUsage {
             usage_attribution: result.usage_attribution.clone(),
             qualified_usage: result.qualified_usage,
             usage_observed: false,
+            terminal_context: None,
             confirmed_tool_count: result
                 .observed_run_terminal
                 .as_ref()
                 .and_then(|_| result.canonical_tool_outcomes())
                 .map(|outcomes| outcomes.executed),
-            terminal_context: result
-                .observed_run_terminal
-                .as_ref()
-                .and_then(|terminal| terminal.last_request_context.as_ref())
-                .map(|context| context.window),
         };
-        let usage_observed = result.token_usage_coverage.attempts > 0
-            || result.token_usage_coverage.unavailable > 0
-            || usage.has_values()
-            || usage.usage_attribution.has_observed_state();
-        (usage_observed || usage.confirmed_tool_count.is_some() || usage.terminal_context.is_some())
-            .then_some(Self {
-                usage_observed,
-                ..usage
-            })
+        usage.with_evidence(
+            &result.token_usage_coverage,
+            result.observed_run_terminal.as_deref(),
+        )
     }
 
     pub(crate) fn from_partial(partial: &crate::PartialTurnData) -> Option<Self> {
@@ -264,26 +255,35 @@ impl TurnUsage {
             usage_attribution: partial.usage_attribution.clone(),
             qualified_usage: partial.qualified_usage,
             usage_observed: false,
+            terminal_context: None,
             confirmed_tool_count: partial
                 .observed_run_terminal
                 .as_ref()
                 .and_then(|_| partial.canonical_tool_outcomes())
                 .map(|outcomes| outcomes.executed),
-            terminal_context: partial
-                .observed_run_terminal
-                .as_ref()
-                .and_then(|terminal| terminal.last_request_context.as_ref())
-                .map(|context| context.window),
         };
-        let usage_observed = partial.token_usage_coverage.attempts > 0
-            || partial.token_usage_coverage.unavailable > 0
-            || usage.has_values()
-            || usage.usage_attribution.has_observed_state();
-        (usage_observed || usage.confirmed_tool_count.is_some() || usage.terminal_context.is_some())
-            .then_some(Self {
-                usage_observed,
-                ..usage
-            })
+        usage.with_evidence(
+            &partial.token_usage_coverage,
+            partial.observed_run_terminal.as_ref(),
+        )
+    }
+
+    fn with_evidence(
+        mut self,
+        coverage: &astra_turn_core::chat_turn_sse_dispatch::TokenUsageCoverage,
+        terminal: Option<&astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal>,
+    ) -> Option<Self> {
+        self.terminal_context = terminal
+            .and_then(|run| run.last_request_context.as_ref())
+            .map(|context| context.window);
+        self.usage_observed = coverage.attempts > 0
+            || coverage.unavailable > 0
+            || self.has_values()
+            || self.usage_attribution.has_observed_state();
+        (self.usage_observed
+            || self.confirmed_tool_count.is_some()
+            || self.terminal_context.is_some())
+        .then_some(self)
     }
 
     pub(crate) fn has_values(&self) -> bool {

@@ -588,12 +588,13 @@ Automatic observation lasts up to ten minutes and backs off between failed
 connections. While reconnecting, Astra continues to check for child tasks
 that need input, even if the main task sends no further updates. If a task
 needs approval or an answer, Astra checks its current status while continuing to
-receive events from the original run. Temporary status errors leave the
-interaction pending for another check. A recorded final reply stays available
-if an interaction status check times out. Reconnection restores task board
-updates, tool results, the confirmed tool count, and the context measurement
-from the last request when the Server records it. It cannot grant approval
-or execute a local tool. A missing tool card alone does not interrupt recovery.
+receive events from the original run. If a status check fails temporarily,
+Astra checks again when the session view refreshes or the stream reconnects.
+A recorded final reply stays available if a status check times out.
+Reconnection restores task board updates, tool results, the confirmed tool
+count, and the last request's context usage when the Server records it.
+It cannot grant approval or execute a local tool. A missing tool card alone
+does not interrupt recovery.
 
 If a recorded tool result has an unknown outcome, verify its effects before
 repeating it. Astra preserves the reported token totals even when the run fails
