@@ -59,7 +59,13 @@ impl ReflectRequest {
                 reflect_topic_for_standalone_facet(facet_candidate).unwrap_or(topic)
             };
         }
-        let facet = normalize_reflect_facet(facet_tail.unwrap_or(facet_candidate));
+        let facet_name = facet_tail.unwrap_or(facet_candidate);
+        // Memory and context use the saved knowledge view. Its normalized
+        // Overview facet alone cannot distinguish it from runtime summaries.
+        if reflect_topic_for_standalone_facet(facet_name) == Some(ObservationTopic::Knowledge) {
+            topic = ObservationTopic::Knowledge;
+        }
+        let facet = normalize_reflect_facet(facet_name);
         let analysis_view = analysis_view_for_topic_facet(topic, facet);
 
         Self {

@@ -625,16 +625,11 @@ fn build_primary_turn_event(
     // post-commit worker enriches them after the primary turn is durable.
     let turn_observability_events = std::mem::take(&mut result.turn_observability_events);
 
-    let effective_user_input = if result.applied_user_intents.is_empty() {
-        result.effective_user_input(line)
-    } else {
-        line.to_string()
-    };
     let mut turn_event = session_journal::JournalEvent::turn(
         state.session_id.as_deref(),
         state.turn,
         astra_core::model_override::normalize_model_override(state.model.as_deref()),
-        &effective_user_input,
+        line,
         &result.full_text,
         result.tool_calls_count,
         result.prompt_tokens,

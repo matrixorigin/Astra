@@ -913,18 +913,23 @@ fn current_reflect_snapshot(
     context: &RuntimeToolExecutor,
     request: &astra_services::reflect::ReflectRequest,
 ) -> Option<String> {
-    if !matches!(
-        request.horizon,
-        astra_core::ObservationHorizon::Now | astra_core::ObservationHorizon::CurrentTurn
-    ) || !matches!(
-        request.facet,
-        astra_core::ObservationFacet::Session
-            | astra_core::ObservationFacet::Overview
-            | astra_core::ObservationFacet::Errors
-            | astra_core::ObservationFacet::Stall
-            | astra_core::ObservationFacet::Recent
-            | astra_core::ObservationFacet::Trace
-    ) {
+    use astra_core::{
+        ObservationFacet as Facet, ObservationHorizon as Horizon, ObservationTopic as Topic,
+    };
+    if !matches!(request.horizon, Horizon::Now | Horizon::CurrentTurn)
+        || !matches!(
+            (request.topic, request.facet),
+            (Topic::Overview, Facet::Overview | Facet::Session)
+                | (
+                    Topic::Runtime,
+                    Facet::Session | Facet::Errors | Facet::Stall | Facet::Trace
+                )
+                | (
+                    Topic::Execution,
+                    Facet::Errors | Facet::Recent | Facet::Trace
+                )
+        )
+    {
         return None;
     }
     let mut snapshot = context.introspect_snapshot.read().ok()?.clone()?;
@@ -935,12 +940,11 @@ fn current_reflect_snapshot(
     if snapshot.snapshot_age_turns > 0 {
         return None;
     }
-    let summary =
-        crate::turn::inspection_service::local_reflect_from_snapshot(&snapshot, request.facet);
-    let summary = summary
-        .strip_prefix("## Local Reflect Summary (snapshot fallback)")
-        .unwrap_or(&summary)
-        .trim_start();
+    let summary = crate::turn::inspection_service::local_reflect_from_snapshot(
+        &snapshot,
+        request.facet,
+        request.last_n as usize,
+    );
     let coverage = serde_json::json!({
         "overall": "partial",
         "source": "runtime_snapshot",
@@ -961,6 +965,7 @@ fn current_reflect_snapshot(
             "source_policy": request.source_policy.as_str(),
             "include_context": request.include_context,
             "data_coverage": coverage,
+            "last_n": request.last_n,
             "summary": summary,
         })
         .to_string(),
@@ -1024,21 +1029,35 @@ impl ToolHandler<RuntimeToolExecutor> for ReflectToolHandler {
                     "error_code": "reflect_source_unavailable",
                     "source_policy": request.source_policy,
                     "horizon": request.horizon,
-                    "error": "The requested source or historical range is not available to this runtime."
+                    "topic": request.topic,
+                    "facet": request.facet,
+                    "error": "No current runtime snapshot covers this source, topic, facet and time range."
                 })
                 .to_string(),
             );
         }
 
-        match context
-            .reflect_service
-            .build_evidence(&context.user_id, &context.session_id, request.clone())
-            .await
+        let evidence = if request.source_policy == astra_core::SourcePolicy::LiveFirst
+            && let Some(snapshot) = current_reflect_snapshot(context, &request)
         {
+            match context
+                .reflect_service
+                .check_session_access(&context.user_id, &context.session_id)
+                .await
+            {
+                Ok(()) => return astra_tools::ToolResult::text(snapshot),
+                Err(error) => Err(error),
+            }
+        } else {
+            context
+                .reflect_service
+                .build_evidence(&context.user_id, &context.session_id, request.clone())
+                .await
+        };
+        match evidence {
             Ok(mut report) => {
-                if (request.source_policy == astra_core::SourcePolicy::LiveFirst
-                    || (request.source_policy == astra_core::SourcePolicy::Auto
-                        && report.data_coverage.events == 0))
+                if request.source_policy == astra_core::SourcePolicy::Auto
+                    && report.data_coverage.events == 0
                     && let Some(snapshot) = current_reflect_snapshot(context, &request)
                 {
                     return astra_tools::ToolResult::text(snapshot);
@@ -1055,7 +1074,7 @@ impl ToolHandler<RuntimeToolExecutor> for ReflectToolHandler {
                 // A current runtime snapshot cannot replace a historical
                 // report or turn an ownership denial into a successful read.
                 if status.is_server_error()
-                    && request.source_policy.allows_edge_local_artifacts()
+                    && request.source_policy == astra_core::SourcePolicy::Auto
                     && let Some(summary) = current_reflect_snapshot(context, &request)
                 {
                     return astra_tools::ToolResult::text(summary);
@@ -1671,6 +1690,18 @@ mod tests {
                 true
             }
 
+            async fn check_session_access(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> astra_services::reflect::ServiceResult<()> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(astra_core::error_response(
+                    self.status,
+                    "session unavailable",
+                ))
+            }
+
             async fn build_evidence(
                 &self,
                 _: &str,
@@ -1703,6 +1734,11 @@ mod tests {
             serde_json::json!({"source_policy":"local_only", "horizon":"now"}),
             serde_json::json!({"source_policy":"live_only", "horizon":"session"}),
             serde_json::json!({"source_policy":"live_only", "horizon":"now", "facet":"cache"}),
+            serde_json::json!({"source_policy":"live_only", "horizon":"now", "topic":"knowledge", "facet":"memory"}),
+            serde_json::json!({"source_policy":"live_only", "horizon":"now", "facet":"context"}),
+            serde_json::json!({"source_policy":"live_only", "horizon":"now", "topic":"overview", "facet":"context"}),
+            serde_json::json!({"source_policy":"live_only", "horizon":"now", "topic":"overview", "facet":"memory"}),
+            serde_json::json!({"source_policy":"live_only", "horizon":"now", "topic":"execution","facet":"overview"}),
         ] {
             assert!(
                 ReflectToolHandler
@@ -1746,6 +1782,15 @@ mod tests {
         assert!(denied.is_error, "ownership denial must not use a snapshot");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
+        let denied = ReflectToolHandler
+            .execute(
+                &executor,
+                &serde_json::json!({"horizon":"now","source_policy":"live_first"}),
+                None,
+            )
+            .await;
+        assert!(denied.is_error);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         executor.reflect_service = Arc::new(FailingReflect {
             calls: calls.clone(),
             status: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -1758,7 +1803,7 @@ mod tests {
             .execute(&executor, &serde_json::json!({"horizon":"now"}), None)
             .await;
         assert!(!current.is_error, "{current:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         executor.update_introspect_snapshot(astra_turn_core::introspect::IntrospectSnapshot {
             snapshot_age_turns: 1,
@@ -1772,18 +1817,32 @@ mod tests {
 
     #[tokio::test]
     async fn reflect_uses_current_snapshot_when_authorized_saved_view_has_no_events() {
-        struct EmptyReflect;
+        #[derive(Default)]
+        struct EmptyReflect(
+            std::sync::atomic::AtomicUsize,
+            std::sync::atomic::AtomicUsize,
+        );
         #[async_trait]
         impl astra_services::ReflectService for EmptyReflect {
             fn is_configured(&self) -> bool {
                 true
             }
+            async fn check_session_access(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> astra_services::reflect::ServiceResult<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
             async fn build_evidence(
                 &self,
                 _: &str,
                 _: &str,
                 request: astra_services::reflect::ReflectRequest,
             ) -> astra_services::reflect::ServiceResult<astra_services::ReflectReport> {
+                self.1.fetch_add(1, Ordering::SeqCst);
                 Ok(astra_services::reflect::ReflectReport {
                     schema_version: 2,
                     tool: "reflect".into(),
@@ -1817,6 +1876,7 @@ mod tests {
             }
         }
         let root = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(EmptyReflect::default());
         let executor = RuntimeToolExecutor::new(
             root.path().to_path_buf(),
             "user".into(),
@@ -1824,8 +1884,27 @@ mod tests {
             None,
             None,
         )
-        .with_reflect_service(std::sync::Arc::new(EmptyReflect));
-        executor.update_introspect_snapshot(Default::default());
+        .with_reflect_service(service.clone());
+        executor.update_introspect_snapshot(astra_turn_core::introspect::IntrospectSnapshot {
+            recent_rounds: (1..=8)
+                .map(|round| astra_turn_core::introspect::RoundSnapshotEntry {
+                    round,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        let live = ReflectToolHandler.execute(&executor, &serde_json::json!({"source_policy":"live_first","facet":"trace","horizon":"now","last_n":1}), None).await;
+        assert!(
+            live.output.contains("round 8:") && !live.output.contains("round 7:"),
+            "{live:?}"
+        );
+        assert_eq!(service.0.load(Ordering::SeqCst), 1);
+        assert_eq!(service.1.load(Ordering::SeqCst), 0);
+        let saved = ReflectToolHandler.execute(&executor, &serde_json::json!({"source_policy":"live_first","topic":"knowledge","horizon":"now"}), None).await;
+        assert!(!saved.is_error && !saved.output.contains("runtime_snapshot"));
+        assert_eq!(service.0.load(Ordering::SeqCst), 1);
+        assert_eq!(service.1.load(Ordering::SeqCst), 1);
         let result = ReflectToolHandler
             .execute(&executor, &serde_json::json!({"horizon":"now"}), None)
             .await;

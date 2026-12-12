@@ -90,8 +90,14 @@ Ordinary text reads have an 8,000-character presentation budget; an explicit
 line range may use up to 24,000 characters. Source size, byte limits and
 context pressure can make either result smaller. When complete numbered lines
 are omitted, the result identifies the actual delivered boundary for a follow-up
-range. All-safe tool batches can execute concurrently; a CLI batch containing
-an operation that requires serial execution preserves the original call order.
+range. If the first line alone exceeds the budget, the reader preserves its
+head and tail around one omission notice. A partial line grants no full-read
+or overwrite authority.
+
+The CLI runs adjacent eligible reads concurrently and preserves order across
+writes and approvals. Every eligible attempt, including a single read or an
+approved retry, uses the same process-wide capacity. Waiting for approval
+and delivering callbacks do not occupy execution slots.
 Generic retained tool results also provide a larger initial preview within the
 existing inline budget; the artifact handle remains available when the full
 result does not fit.

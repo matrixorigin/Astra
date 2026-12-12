@@ -2917,7 +2917,7 @@ mod tests {
                 .join("step_events.jsonl");
             std::fs::create_dir_all(steps.parent().unwrap()).unwrap();
             let event = format!(
-                r#"{{"schema_version":2,"layout_version":"v1","artifact_kind":"step_event","user_id":"{}","session_id":"{}","payload":{{"event_id":"same-event","run_id":"run-1","event_type":"StepStarted","step_id":"step-1","caused_by":[],"created_at":1,"payload":{{}}}}}}"#,
+                r#"{{"schema_version":2,"layout_version":"v1","artifact_kind":"step_event","user_id":"{}","session_id":"{}","payload":{{"event_id":"same-event","run_id":"run-1","event_type":"LlmRoundStarted","step_id":"step-1","caused_by":[],"created_at":1,"payload":{{}}}}}}"#,
                 owner.id(),
                 session_id
             );
@@ -2925,7 +2925,7 @@ mod tests {
         }
 
         let capture = load_session_for_owners(session_id, &[owner_a, owner_b]).unwrap();
-        assert_eq!(capture.count_events("StepStarted"), 1);
+        assert_eq!(capture.count_events("LlmRoundStarted"), 1);
         assert_eq!(capture.skipped_lines, 0);
         let stats = load_step_event_stats_for_owners(
             session_id,
@@ -3173,7 +3173,7 @@ mod tests {
         .join("\n");
         std::fs::write(&path, &body).unwrap();
         let stats = super::load_step_event_stats_from_path(&path, 1024 * 1024).unwrap();
-        assert_eq!(stats.turn_rounds, 1);
+        assert_eq!(stats.turn_rounds, 0);
         assert_eq!(stats.total_tool_calls, 2);
         assert_eq!(stats.cache_hits, 1);
     }
@@ -3194,7 +3194,32 @@ mod tests {
     }
 
     #[test]
-    fn step_event_stats_prefers_provider_rounds_over_legacy_step_markers() {
+    fn incomplete_step_before_provider_dispatch_has_zero_rounds() {
+        let mut recorder = astra_pipeline::step_recorder::StepRecorder::new("test", "sid", "task");
+        recorder.bind_authoritative_run("sid", "run-1");
+        recorder.begin_turn_with_context(1, 0);
+        recorder.end_turn(false);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("step_events.jsonl");
+        let body = recorder
+            .events()
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, body).unwrap();
+        let stats = load_step_event_stats_from_path(&path, 1024 * 1024).unwrap();
+        assert_eq!(stats.turn_rounds, 0);
+        let mut outcome = crate::runner::RunOutcome::new("test").with_exit_code(124);
+        outcome.turn_rounds = stats.turn_rounds;
+        assert_eq!(
+            crate::classify::classify(&outcome, &[]),
+            crate::classify::FailureClass::InfraTimeout
+        );
+    }
+
+    #[test]
+    fn step_event_stats_counts_each_provider_request_once() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("step_events.jsonl");
         let body = [
@@ -3257,7 +3282,7 @@ mod tests {
         assert_eq!(capture.tools_invoked(), vec!["memory"]);
 
         let stats = super::load_step_event_stats_from_path(&path, 1024 * 1024).unwrap();
-        assert_eq!(stats.turn_rounds, 1);
+        assert_eq!(stats.turn_rounds, 0);
         assert_eq!(stats.total_tool_calls, 1);
         assert_eq!(stats.cache_hits, 1);
     }
@@ -3344,7 +3369,7 @@ mod tests {
         assert_eq!(capture.count_events("StepStarted"), 1);
         assert_eq!(capture.journal_path, account_journal);
         let stats = super::load_step_event_stats_for_owners(session_id, &owners).unwrap();
-        assert_eq!(stats.turn_rounds, 1);
+        assert_eq!(stats.turn_rounds, 0);
         assert!(super::load_session_for_owners("../escape", &owners).is_none());
     }
 
@@ -4000,8 +4025,6 @@ fn load_step_event_records_from_path(path: &Path, max_bytes: u64) -> Option<Vec<
 
 fn aggregate_step_event_records(records: Vec<StepEventRecord>) -> Option<StepEventStats> {
     let mut stats = StepEventStats::default();
-    let mut legacy_step_rounds = 0_u32;
-    let mut provider_rounds = 0_u32;
     let mut seen = std::collections::HashMap::<String, String>::new();
     for record in records {
         if let Some(existing) = seen.get(&record.event_id) {
@@ -4012,13 +4035,7 @@ fn aggregate_step_event_records(records: Vec<StepEventRecord>) -> Option<StepEve
         }
         seen.insert(record.event_id, record.fingerprint);
         match record.event_type.as_str() {
-            // Current producers emit one LlmRoundStarted per provider
-            // request, while older artifacts only exposed StepStarted. Use
-            // the precise provider-round signal whenever it exists and keep
-            // the legacy count as a fallback; counting both would inflate
-            // turn-round bounds on mixed-version journals.
-            "LlmRoundStarted" => provider_rounds = provider_rounds.saturating_add(1),
-            "StepStarted" => legacy_step_rounds = legacy_step_rounds.saturating_add(1),
+            "LlmRoundStarted" => stats.turn_rounds = stats.turn_rounds.saturating_add(1),
             "ToolCallCompleted" | "ToolCallFailed" => {
                 stats.total_tool_calls = stats.total_tool_calls.saturating_add(1);
                 if record.event_type == "ToolCallCompleted" && record.cached {
@@ -4028,10 +4045,5 @@ fn aggregate_step_event_records(records: Vec<StepEventRecord>) -> Option<StepEve
             _ => {}
         }
     }
-    stats.turn_rounds = if provider_rounds > 0 {
-        provider_rounds
-    } else {
-        legacy_step_rounds
-    };
     Some(stats)
 }

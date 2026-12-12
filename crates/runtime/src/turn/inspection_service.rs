@@ -120,9 +120,9 @@ impl InspectionService<'_> {
 pub fn local_reflect_from_snapshot(
     snapshot: &astra_turn_core::introspect::IntrospectSnapshot,
     facet: ObservationFacet,
+    limit: usize,
 ) -> String {
     let mut lines: Vec<String> = Vec::new();
-    lines.push("## Local Reflect Summary (snapshot fallback)".to_string());
     if snapshot.snapshot_age_turns > 0 {
         lines.push(format!(
             "snapshot_age_turns={}",
@@ -185,7 +185,7 @@ pub fn local_reflect_from_snapshot(
             if let Some(ref cb) = snapshot.circuit_breaker {
                 lines.push(format!("circuit_breaker: {}", cb.state));
             }
-            for decision in &snapshot.semantic_cache_decisions {
+            for decision in snapshot.semantic_cache_decisions.iter().rev().take(limit) {
                 lines.push(format!(
                     "semantic_read_cache: {}={}",
                     decision.tool_name, decision.state
@@ -198,7 +198,7 @@ pub fn local_reflect_from_snapshot(
                 "tool_errors={} (execution errors and pre-dispatch rejections; not a tool ban)",
                 snapshot.tool_errors.len(),
             ));
-            for err in &snapshot.tool_errors {
+            for err in snapshot.tool_errors.iter().take(limit) {
                 lines.push(format!(
                     "  {} [{}]: {}",
                     err.tool,
@@ -221,8 +221,12 @@ pub fn local_reflect_from_snapshot(
         }
 
         ObservationFacet::Recent | ObservationFacet::Trace => {
-            lines.push(format!("recent_rounds={}", snapshot.recent_rounds.len()));
-            for round in snapshot.recent_rounds.iter().rev().take(5) {
+            let available = snapshot.recent_rounds.len();
+            lines.push(format!(
+                "recent_rounds={available} shown={}",
+                available.min(limit)
+            ));
+            for round in snapshot.recent_rounds.iter().rev().take(limit) {
                 lines.push(format!(
                     "  round {}: {} tool_calls duration={}",
                     round.round,
@@ -248,7 +252,7 @@ pub fn local_reflect_from_snapshot(
     ) && !snapshot.provider_failures.is_empty()
     {
         lines.push(astra_turn_core::introspect::render_provider_failures(
-            snapshot,
+            snapshot, limit,
         ));
     }
     lines.join("\n")
@@ -394,8 +398,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Session);
-        assert!(summary.contains("Local Reflect Summary"));
+        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Session, 20);
         assert!(!summary.contains("tasks:"));
         assert!(summary.contains("pressure=42%"));
         assert!(summary.contains("prompt_cache_read_share=88%"));
@@ -434,12 +437,15 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let errors = local_reflect_from_snapshot(&snapshot, ObservationFacet::Errors);
+        let errors = local_reflect_from_snapshot(&snapshot, ObservationFacet::Errors, 20);
         assert!(errors.contains("admission_rejected"));
         assert!(!errors.contains("failed executions"));
-        let recent = local_reflect_from_snapshot(&snapshot, ObservationFacet::Recent);
+        let recent = local_reflect_from_snapshot(&snapshot, ObservationFacet::Recent, 1);
         assert!(recent.contains("round 7:"));
-        assert!(!recent.contains("round 1:"));
+        assert!(!recent.contains("round 6:"));
+        assert!(recent.contains("recent_rounds=7 shown=1"));
+        let trace = local_reflect_from_snapshot(&snapshot, ObservationFacet::Trace, 20);
+        assert!(trace.contains("recent_rounds=7 shown=7") && trace.contains("round 1:"));
     }
 
     #[test]
@@ -458,7 +464,7 @@ mod tests {
                 runtime_feedback: Some(frame.clone()),
                 ..Default::default()
             };
-            let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Session);
+            let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Session, 20);
             assert!(
                 summary.contains(&format!("prompt_cache_read_share={expected}")),
                 "{summary}"
@@ -474,7 +480,7 @@ mod tests {
             ..Default::default()
         };
 
-        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Session);
+        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Session, 20);
 
         assert!(
             summary.contains("remaining=0"),
@@ -497,12 +503,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Stall);
+        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Stall, 20);
         assert!(summary.contains("circuit_breaker: tripped"));
         assert!(summary.contains("consecutive_failures=5"));
         snapshot.circuit_breaker = None;
         snapshot.stall_state.loop_guard_state = Some("recovering".into());
-        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Stall);
+        let summary = local_reflect_from_snapshot(&snapshot, ObservationFacet::Stall, 20);
         assert!(summary.contains("loop_guard: recovering"));
         assert!(!summary.contains("failures"));
     }

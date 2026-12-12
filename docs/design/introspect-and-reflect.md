@@ -360,7 +360,10 @@ facets; a stale snapshot, unsupported facet, historical range, or device-local
 source is unavailable. The snapshot identifies its partial coverage and does
 not answer unsupported controls. Saved-event aggregates cover the session even
 when a narrower or wider horizon was requested. Ownership denials are not
-replaced by snapshot fallback.
+replaced by snapshot fallback. For an eligible current `live_first` request,
+the server verifies ownership and skips saved-event aggregation. Memory and
+knowledge context require saved evidence. Recent rounds and errors honor
+`last_n` within the snapshot's retained window.
 
 CLI reflection and introspection resolve the profile-local and attached
 authenticated-account journal owners from one CLI identity snapshot; a

@@ -770,14 +770,17 @@ async fn read_file_inner(
             1,
             total_lines,
         );
-        return ToolResult::text(bounded_numbered_source(
-            &content,
-            1,
-            total_lines,
-            total_lines,
-            astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
-            per_tool_output_limit("read_file"),
-        ));
+        return ToolResult::text(
+            bounded_numbered_source(
+                &content,
+                1,
+                total_lines,
+                total_lines,
+                astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
+                per_tool_output_limit("read_file"),
+            )
+            .output,
+        );
     }
 
     let range = normalize_read_file_line_range(start_line, end_line, total_lines);
@@ -811,14 +814,17 @@ async fn read_file_inner(
 
     let slice =
         astra_text_utils::credential_redaction::redact_line_window(&raw_content, start + 1, end);
-    ToolResult::text(bounded_numbered_source(
-        &slice,
-        start + 1,
-        end,
-        total_lines,
-        astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
-        per_tool_output_limit("read_file"),
-    ))
+    ToolResult::text(
+        bounded_numbered_source(
+            &slice,
+            start + 1,
+            end,
+            total_lines,
+            astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
+            per_tool_output_limit("read_file"),
+        )
+        .output,
+    )
 }
 
 pub fn read_to_string_lossy(path: &Path) -> std::io::Result<String> {
@@ -874,19 +880,6 @@ pub(crate) fn read_symbol_source(path: &Path) -> Result<String, ToolResult> {
         .map_err(|error| ToolResult::error(format!("Error: Cannot read file: {error}")))
 }
 
-pub fn add_line_numbers(content: &str, start_line: usize) -> String {
-    let lines: Vec<&str> = content.split('\n').collect();
-    let max_num = start_line + lines.len().saturating_sub(1);
-    let width = max_num.to_string().len().max(1);
-
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(idx, line)| format!("{:width$}\t{}", start_line + idx, line, width = width))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Numbered source lines actually delivered within both model and source budgets.
 pub struct NumberedReadDelivery {
     pub output: String,
@@ -911,100 +904,92 @@ pub fn bound_read_auxiliary(output: String, max_chars: usize, max_bytes: usize) 
     )
 }
 
-pub fn add_line_numbers_budgeted(
-    lines: &[&str],
-    start_line: usize,
-    max_chars: usize,
-    max_bytes: usize,
-) -> NumberedReadDelivery {
-    let max_num = start_line.saturating_add(lines.len().saturating_sub(1));
-    let width = max_num.to_string().len().max(1);
-    let mut output = String::new();
-    let mut output_chars = 0usize;
-    let mut complete_lines = 0usize;
-    for (index, line) in lines.iter().enumerate() {
-        let rendered = format!("{:>width$}\t{line}", start_line.saturating_add(index));
-        let separator = usize::from(!output.is_empty());
-        let rendered_chars = rendered.chars().count();
-        if output_chars + separator + rendered_chars > max_chars
-            || output.len() + separator + rendered.len() > max_bytes
-        {
-            if complete_lines == 0 && max_chars > 16 && max_bytes > 16 {
-                let char_end = rendered
-                    .char_indices()
-                    .nth(max_chars - 16)
-                    .map_or(rendered.len(), |(index, _)| index);
-                output.push_str(
-                    &astra_text_utils::credential_redaction::truncate_redacted_output(
-                        rendered,
-                        char_end.min(max_bytes - 16),
-                    ),
-                );
-            }
-            break;
-        }
-        if separator != 0 {
-            output.push('\n');
-            output_chars += 1;
-        }
-        output.push_str(&rendered);
-        output_chars += rendered_chars;
-        complete_lines += 1;
-    }
-    NumberedReadDelivery {
-        output,
-        complete_lines,
-    }
-}
-
-fn bounded_numbered_source(
+/// Render a redacted source window once. Only fully delivered source lines
+/// count toward overlap detection and the file overwrite guard.
+pub fn bounded_numbered_source(
     content: &str,
     start_line: usize,
     end_line: usize,
     total_lines: usize,
     max_chars: usize,
     max_bytes: usize,
-) -> String {
-    let (safe_chars, body_chars) =
-        astra_core::runtime_limits::read_file_presentation_limits(max_chars);
-    let (safe_bytes, body_bytes) =
-        astra_core::runtime_limits::read_file_presentation_limits(max_bytes);
-    let numbered = add_line_numbers(content, start_line);
-    if numbered.chars().count() <= safe_chars && numbered.len() <= safe_bytes {
-        if end_line < total_lines {
-            let suffix = format!("\n[showing lines {start_line}-{end_line} of {total_lines}]");
-            if numbered.chars().count() + suffix.chars().count() <= safe_chars
-                && numbered.len() + suffix.len() <= safe_bytes
-            {
-                return numbered + &suffix;
+) -> NumberedReadDelivery {
+    use astra_core::runtime_limits::read_file_presentation_limit;
+    let safe_chars = read_file_presentation_limit(max_chars);
+    let safe_bytes = read_file_presentation_limit(max_bytes);
+    let mut output = String::new();
+    let mut chars = 0;
+    let width = end_line.to_string().len();
+    let mut lines = content.split('\n');
+    let first = lines.next().unwrap_or_default();
+    for (idx, line) in std::iter::once(first).chain(lines).enumerate() {
+        let prefix = format!("{:>width$}\t", start_line + idx);
+        let overhead = prefix.len() + usize::from(idx > 0);
+        let next_chars = chars + overhead + line.chars().count();
+        if next_chars > safe_chars || output.len() + overhead + line.len() > safe_bytes {
+            // Only trim complete lines if the actual continuation needs space.
+            for complete_lines in (1..=idx).rev() {
+                let last = start_line + complete_lines - 1;
+                let suffix = format!(
+                    "\n[truncated — delivered through line {last}. Continue with start_line={}.]",
+                    last + 1
+                );
+                if output.len() + suffix.len() <= safe_bytes
+                    && chars + suffix.chars().count() <= safe_chars
+                {
+                    output.push_str(&suffix);
+                    return NumberedReadDelivery {
+                        output,
+                        complete_lines,
+                    };
+                }
+                let cut = output.rfind('\n').unwrap_or(0);
+                chars -= output[cut..].chars().count();
+                output.truncate(cut);
             }
+            // No complete line fits alongside a truthful continuation notice.
+            // Keep both ends within the *same* read budget, including the notice.
+            let prefix = format!("{start_line:>width$}\t");
+            let notice = if start_line < end_line {
+                format!(
+                    " … [middle omitted from oversized line {start_line}. Continue with start_line={}.] … ",
+                    start_line + 1
+                )
+            } else {
+                " … [middle omitted. Line exceeds the read budget] … ".to_owned()
+            };
+            let marker_chars = prefix.len() + notice.chars().count();
+            let marker_bytes = prefix.len() + notice.len();
+            if marker_chars <= safe_chars && marker_bytes <= safe_bytes {
+                let (head, tail) = astra_text_utils::credential_redaction::bounded_redacted_ends(
+                    first,
+                    safe_chars - marker_chars,
+                    safe_bytes - marker_bytes,
+                );
+                output = format!("{prefix}{head}{notice}{tail}");
+            }
+            return NumberedReadDelivery {
+                output,
+                complete_lines: 0,
+            };
         }
-        return numbered;
+        if idx > 0 {
+            output.push('\n');
+        }
+        output.push_str(&prefix);
+        output.push_str(line);
+        chars = next_chars;
     }
-
-    let lines = content.split('\n').collect::<Vec<_>>();
-    let delivery = add_line_numbers_budgeted(&lines, start_line, body_chars, body_bytes);
-    let line_mapping_known = content.split('\n').count() == end_line.saturating_sub(start_line) + 1;
-    let suffix = if line_mapping_known && delivery.complete_lines > 0 {
-        let delivered_end = start_line + delivery.complete_lines - 1;
-        format!(
-            "\n[truncated — delivered through line {delivered_end}; continue at line {}]",
-            delivered_end + 1
-        )
-    } else if line_mapping_known {
-        format!(
-            "\n[truncated — line {start_line} exceeds the read budget; request a narrower range]"
-        )
-    } else {
-        "\n[truncated — redaction changed the line mapping; request a narrower range]".to_string()
-    };
-    let mut output = delivery.output;
-    if output.chars().count() + suffix.chars().count() <= safe_chars
-        && output.len() + suffix.len() <= safe_bytes
-    {
-        output.push_str(&suffix);
+    if end_line < total_lines {
+        let suffix = format!("\n[showing lines {start_line}-{end_line} of {total_lines}]");
+        if chars + suffix.len() <= safe_chars && output.len() + suffix.len() <= safe_bytes {
+            output.push_str(&suffix);
+        }
     }
-    output
+    NumberedReadDelivery {
+        output,
+        complete_lines: end_line.saturating_add(1).saturating_sub(start_line),
+    }
 }
 
 /// Render AST signatures for display. Unsupported languages and files without
@@ -3800,7 +3785,7 @@ mod tests {
             .output
             .split("delivered through line ")
             .nth(1)
-            .and_then(|suffix| suffix.split(';').next())
+            .and_then(|suffix| suffix.split('.').next())
             .unwrap()
             .parse()
             .unwrap();
@@ -3830,7 +3815,7 @@ mod tests {
             .split("delivered through line ")
             .nth(1)
             .unwrap()
-            .split(';')
+            .split('.')
             .next()
             .unwrap()
             .parse()
@@ -3852,11 +3837,21 @@ mod tests {
     }
 
     #[test]
-    fn numbered_source_respects_a_smaller_byte_cap_for_unicode() {
-        let delivery = add_line_numbers_budgeted(&["界界", "界界"], 1, 100, 10);
-        assert_eq!(delivery.complete_lines, 1);
-        assert!(delivery.output.len() <= 10);
-        assert!(delivery.output.contains("界界"));
+    fn first_line_must_leave_room_for_the_next_line_hint() {
+        let source = format!("{}\n{}", "a".repeat(7300), "b".repeat(512));
+        let page = bounded_numbered_source(&source, 1, 2, 2, 8000, 32000);
+        assert_eq!(page.complete_lines, 1);
+        assert!(page.output.contains("start_line=2"));
+        assert!(!page.output.contains("middle omitted"));
+        for size in [7486, 27000] {
+            let source = format!("HEAD{}TAIL\nnext", "x".repeat(size - 8));
+            let page = bounded_numbered_source(&source, 1, 2, 2, 8000, 32000);
+            assert_eq!(page.complete_lines, 0);
+            assert!(page.output.starts_with("1\tHEAD") && page.output.ends_with("TAIL"));
+            assert!(page.output.contains("start_line=2"));
+            assert_eq!(page.output.matches("middle omitted").count(), 1);
+            assert!(page.output.chars().count() <= 7488);
+        }
     }
 
     #[test]
@@ -3865,9 +3860,33 @@ mod tests {
             .map(|line| format!("line-{line:03} {}", "x".repeat(25)))
             .collect::<Vec<_>>()
             .join("\n");
-        let output = bounded_numbered_source(&content, 1, 100, 100, 1_024, 1_024);
+        let output = bounded_numbered_source(&content, 1, 100, 100, 1_024, 1_024).output;
         assert!(output.len() <= 1_024);
-        assert!(output.contains("continue at line"), "{output}");
+        assert!(output.contains("Continue with start_line="), "{output}");
+    }
+
+    #[test]
+    fn partial_line_preserves_marker_boundaries_with_both_limits() {
+        let marker = "[REDACTED:PRIVATE_KEY]";
+        let text = format!(
+            "HEAD{}{}{}{}{}TAIL",
+            "界".repeat(40),
+            marker,
+            "a".repeat(2000),
+            marker,
+            "界".repeat(40)
+        );
+        for limit in 240..460 {
+            let delivery = bounded_numbered_source(&text, 9, 9, 9, 640, limit);
+            assert_eq!(delivery.complete_lines, 0);
+            assert!(delivery.output.len() <= limit && delivery.output.chars().count() <= 640);
+            assert!(delivery.output.starts_with("9\tHEAD") && delivery.output.ends_with("TAIL"));
+            let plain = delivery.output.replace(marker, "");
+            assert!(
+                !plain.contains("REDAC") && !plain.contains("KEY]"),
+                "{plain}"
+            );
+        }
     }
 
     #[test]

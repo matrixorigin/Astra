@@ -151,14 +151,14 @@ impl ProviderFailureEntry {
     }
 }
 
-pub fn render_provider_failures(snapshot: &IntrospectSnapshot) -> String {
+pub fn render_provider_failures(snapshot: &IntrospectSnapshot, limit: usize) -> String {
     if snapshot.provider_failures.is_empty() {
         return String::new();
     }
     let mut text = String::from(
         "## Recent Model Request Failures\nCurrent run; at most 10 failures from the last 512 step events. Earlier events may be absent.\n",
     );
-    for entry in &snapshot.provider_failures {
+    for entry in snapshot.provider_failures.iter().take(limit) {
         text.push_str(&format!("- {}\n", entry.summary()));
     }
     text
@@ -1721,7 +1721,7 @@ pub fn render_errors(s: &IntrospectSnapshot) -> String {
     if s.tool_errors.is_empty() {
         return format!(
             "## Recent Tool Errors\n(No tool failures in this live runtime projection. Admission rejections and durable session alerts may exist outside this recent-tool view; use reflect for session-wide evidence.)\n{}",
-            render_provider_failures(s)
+            render_provider_failures(s, s.provider_failures.len())
         );
     }
     let mut out = String::from(
@@ -1787,7 +1787,7 @@ pub fn render_errors(s: &IntrospectSnapshot) -> String {
             }
         }
     }
-    out.push_str(&render_provider_failures(s));
+    out.push_str(&render_provider_failures(s, s.provider_failures.len()));
     out
 }
 

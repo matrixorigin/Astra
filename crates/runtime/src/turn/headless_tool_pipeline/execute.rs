@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use super::super::agentic::headless_round::HeadlessStderrStyle;
 use super::*;
 use crate::turn::agentic_loop::tool_support::edge_tool_status_exit_code;
@@ -11,20 +9,6 @@ use astra_turn_core::headless_tool_postprocess::{
 };
 use astra_turn_core::headless_tool_stderr_lines::headless_stderr_resource_limit_observed;
 use astra_turn_core::hydrate_reflect::hydrate_reflect_placeholder_if_needed;
-
-// Observe the provider future itself, independently of sibling completion and
-// subsequent serial projection. Tokio's clock also permits deterministic tests.
-pub(super) async fn measure_execution<F: std::future::Future>(
-    future: F,
-) -> (F::Output, Instant, Instant) {
-    let started = tokio::time::Instant::now();
-    let value = future.await;
-    (
-        value,
-        started.into_std(),
-        tokio::time::Instant::now().into_std(),
-    )
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum HeadlessInvocationScope<'a> {
@@ -375,34 +359,6 @@ pub(super) use astra_tools::execution_outcome::{
 
 #[cfg(test)]
 mod tests {
-    #[tokio::test(start_paused = true)]
-    async fn parallel_call_timings_exclude_a_delayed_sibling() {
-        let (fast_done, completed) = tokio::sync::oneshot::channel();
-        let (release, delayed) = tokio::sync::oneshot::channel();
-        let fast = super::measure_execution(async {
-            fast_done.send(()).unwrap();
-        });
-        let slow = super::measure_execution(async {
-            delayed.await.unwrap();
-        });
-        let driver = async {
-            completed.await.unwrap();
-            tokio::time::advance(std::time::Duration::from_millis(400)).await;
-            release.send(()).unwrap();
-        };
-        let (((), fast_start, fast_end), ((), slow_start, slow_end), ()) =
-            tokio::join!(fast, slow, driver);
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        assert_eq!(
-            fast_end.duration_since(fast_start),
-            std::time::Duration::ZERO
-        );
-        assert_eq!(
-            slow_end.duration_since(slow_start),
-            std::time::Duration::from_millis(400)
-        );
-    }
-
     use super::*;
 
     use serde_json::{Map, Value, json};
@@ -670,7 +626,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .runtime_control_calls_by_id
             .get(&execution.id)
             .copied();
-        let (dispatch_control, tool_start, tool_finished) = measure_execution(execute_tool_pure(
+        let dispatch_control = execute_tool_pure(
             &mut execution,
             self.ctx.runtime_tool_executor,
             self.ctx.api,
@@ -686,11 +642,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             !self.ctx.edge_tool_round.is_empty(),
             runtime_control_kind,
             None,
-        ))
+        )
         .await;
 
-        let mut executed =
-            self.postprocess_execution(execution, idem_key, tool_start, tool_finished);
+        let mut executed = self.postprocess_execution(execution, idem_key);
         executed.pre_tool_context = pre_tool_context;
         (executed, dispatch_control)
     }
@@ -721,8 +676,6 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         &mut self,
         mut execution: super::HeadlessResolvedExecution,
         idem_key: Option<IdempotencyKey>,
-        tool_start: Instant,
-        tool_finished: Instant,
     ) -> ExecutedExecution {
         // TurnGuard/ToolHealth compute result fingerprints before the durable
         // record pass.  Feed them the same executor-boundary value that the
@@ -825,12 +778,18 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 .and_then(Value::as_i64)
                 .is_some_and(|code| code > 0);
 
+        let dispatch = execution
+            .pending_runtime_completion
+            .as_ref()
+            .and_then(|pending| pending.dispatch());
         let executed_ms = if execution.is_edge_tool {
             execution.edge_duration_ms
         } else {
-            tool_finished
-                .saturating_duration_since(tool_start)
-                .as_millis() as u64
+            execution
+                .pending_runtime_completion
+                .as_ref()
+                .and_then(|pending| pending.duration_ms())
+                .unwrap_or_default()
         };
 
         if !observed_shell_exit {
@@ -873,14 +832,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             );
         }
 
-        let start_offset_ms = if execution.is_edge_tool {
-            None
-        } else {
-            self.ctx
-                .turn_start
-                .and_then(|start| tool_start.checked_duration_since(start))
-                .map(|offset| offset.as_millis() as u64)
-        };
+        let start_offset_ms = dispatch
+            .zip(self.ctx.turn_start)
+            .and_then(|(timing, start)| timing.started_at.checked_duration_since(start))
+            .map(|offset| offset.as_millis() as u64);
         ExecutedExecution {
             start_offset_ms,
             batch_id: None,

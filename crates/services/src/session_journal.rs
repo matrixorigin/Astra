@@ -1476,6 +1476,49 @@ pub struct JournalProducerScope {
     pub local_turn: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AppliedStreamUserIntent {
+    pub intent_id: String,
+    pub delivery: astra_turn_types::UserIntentDelivery,
+    pub status: astra_turn_types::UserIntentStatus,
+    pub event_index: usize,
+    pub content: String,
+}
+
+pub fn ordered_applied_user_intents(
+    intents: &[AppliedStreamUserIntent],
+) -> Vec<&AppliedStreamUserIntent> {
+    let mut ordered = intents.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|intent| intent.event_index);
+    let mut seen = std::collections::HashSet::new();
+    ordered
+        .into_iter()
+        .filter(|intent| {
+            intent.status == astra_turn_types::UserIntentStatus::Applied
+                && intent.delivery == astra_turn_types::UserIntentDelivery::GuideCurrentRun
+                && !intent.intent_id.trim().is_empty()
+                && !intent.content.trim().is_empty()
+                && seen.insert(intent.intent_id.as_str())
+        })
+        .collect()
+}
+
+pub fn ordered_user_inputs(
+    opening: Option<&str>,
+    intents: &[AppliedStreamUserIntent],
+) -> Vec<String> {
+    opening
+        .into_iter()
+        .filter(|input| !input.trim().is_empty())
+        .chain(
+            ordered_applied_user_intents(intents)
+                .into_iter()
+                .map(|intent| intent.content.trim()),
+        )
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A single journal event (one line in the JSONL file).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalEvent {
@@ -6096,6 +6139,26 @@ impl JournalEvent {
             obj.insert("run_id".into(), serde_json::json!(run_id));
         }
         self
+    }
+
+    /// Opening input followed by applied guidance, in durable event order.
+    pub fn user_inputs(&self) -> Vec<String> {
+        let intents = self
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("user_intents"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match AppliedStreamUserIntent::deserialize(entry) {
+                Ok(intent) => Some(intent),
+                Err(error) => {
+                    tracing::warn!(%error, "ignored malformed session user intent");
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        ordered_user_inputs(self.user_input.as_deref(), &intents)
     }
 
     /// Attach typed user intents that were applied while the run was active.

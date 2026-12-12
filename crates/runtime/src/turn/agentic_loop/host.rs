@@ -3804,8 +3804,8 @@ pub struct AgenticLoopState {
     /// Used by the CLI to inject `round_index` into the bridge payload so the
     /// system prompt can include round budget directives.
     pub current_round_index: u32,
-    /// Actual number of LLM calls completed in this turn (not inflated by
-    /// progressive penalty).  Used for round budget guidance injection.
+    /// Logical host iterations used by the round budget. The recorder owns
+    /// observed provider requests, including retries within an iteration.
     pub llm_rounds_completed: u32,
     /// Number of history messages that were visible to the most recent LLM
     /// request. Microcompact uses this to avoid rewriting older, already-sent
@@ -4277,7 +4277,7 @@ impl AgenticLoopState {
                 .is_some()
     }
 
-    /// Count one provider round owned by this execution.
+    /// Charge one host iteration to the round budget.
     pub fn record_local_llm_round(&mut self) {
         self.llm_rounds_completed = self.llm_rounds_completed.saturating_add(1);
     }
@@ -14706,6 +14706,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
         let local_reflect = crate::turn::inspection_service::local_reflect_from_snapshot(
             &snapshot,
             astra_core::ObservationFacet::Errors,
+            10,
         );
         assert!(local_reflect.contains("invalid_sse_frame_json_eof"));
         assert!(local_reflect.contains("provider_http_status=200"));

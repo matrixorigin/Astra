@@ -32,8 +32,13 @@ impl BottomPaneView for TimelineView {
 
     fn handle_key(&mut self, key: KeyEvent) {
         if self.timeline.is_drilled() {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-                self.timeline.exit_drill();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.timeline.exit_drill(),
+                KeyCode::Down => self.timeline.scroll_drill(1),
+                KeyCode::Up => self.timeline.scroll_drill(-1),
+                KeyCode::PageDown => self.timeline.scroll_drill(5),
+                KeyCode::PageUp => self.timeline.scroll_drill(-5),
+                _ => {}
             }
             return;
         }
@@ -86,7 +91,7 @@ impl BottomPaneView for TimelineView {
 
     fn hint_keys(&self) -> Option<String> {
         if self.timeline.is_drilled() {
-            Some("Esc back".into())
+            Some("↑↓ scroll · PgUp/PgDn page · Esc back".into())
         } else {
             Some("↑↓ navigate · Enter trace · PgUp/PgDn page · Esc close".into())
         }
@@ -132,7 +137,7 @@ mod tests {
                 total_tool_ms: None,
                 total_llm_ms: None,
                 tool_calls: Vec::new(),
-                user_input: None,
+                user_inputs: Vec::new(),
                 assistant_output: None,
             },
             TimelineTurn {
@@ -156,7 +161,7 @@ mod tests {
                 total_tool_ms: None,
                 total_llm_ms: None,
                 tool_calls: Vec::new(),
-                user_input: None,
+                user_inputs: Vec::new(),
                 assistant_output: None,
             },
         ]);

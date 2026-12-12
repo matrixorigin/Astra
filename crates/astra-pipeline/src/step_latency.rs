@@ -88,6 +88,7 @@ struct StepLatencyBuilder {
     max_tool_execution_ms: u64,
     terminal_tool_count: u32,
     unknown_tool_duration: bool,
+    missing_dispatch: bool,
 }
 
 impl StepLatencyBuilder {
@@ -106,18 +107,18 @@ impl StepLatencyBuilder {
             }
             StepEventType::ToolCallStarted => {
                 self.tool_call_count = self.tool_call_count.saturating_add(1);
-                if self.first_tool_name.is_none() {
-                    self.first_tool_name = payload_string(event, "tool_name");
-                }
-                if payload_string(event, "timing_scope").as_deref() == Some("dispatch_observed")
-                    && self
-                        .first_tool_started_at_ms
-                        .is_none_or(|t| event.created_at < t)
-                {
-                    self.first_tool_started_at_ms = Some(event.created_at);
-                }
             }
             StepEventType::ToolCallCompleted | StepEventType::ToolCallFailed => {
+                let dispatch = payload_u64(event, "dispatch_started_at_ms");
+                self.missing_dispatch |= dispatch.is_none();
+                if let Some(dispatch) = dispatch
+                    && self
+                        .first_tool_started_at_ms
+                        .is_none_or(|first| dispatch < first)
+                {
+                    self.first_tool_started_at_ms = Some(dispatch);
+                    self.first_tool_name = payload_string(event, "tool_name");
+                }
                 self.terminal_tool_count = self.terminal_tool_count.saturating_add(1);
                 if payload_string(event, "execution_fact").as_deref() == Some("unknown") {
                     self.unknown_tool_duration = true;
@@ -148,14 +149,15 @@ impl StepLatencyBuilder {
         let started_at_ms = self.started_at_ms?;
         let ended_at_ms = self.ended_at_ms;
         let total_ms = ended_at_ms.map(|ended| ended.saturating_sub(started_at_ms));
+        let all_tools_settled = self
+            .terminal_tool_count
+            .saturating_add(self.skipped_tool_count)
+            == self.tool_call_count;
         let pre_tool_wait_ms = self
             .first_tool_started_at_ms
-            .map(|tool_start| tool_start.saturating_sub(started_at_ms));
-        let duration_complete = !self.unknown_tool_duration
-            && self
-                .terminal_tool_count
-                .saturating_add(self.skipped_tool_count)
-                >= self.tool_call_count;
+            .filter(|_| all_tools_settled && !self.missing_dispatch)
+            .and_then(|tool_start| tool_start.checked_sub(started_at_ms));
+        let duration_complete = all_tools_settled && !self.unknown_tool_duration;
         let dominant_phase = if self.tool_call_count == 0 && total_ms.is_some() {
             StepLatencyPhase::NoTool
         } else {
@@ -168,7 +170,7 @@ impl StepLatencyBuilder {
             ended_at_ms,
             total_ms,
             pre_tool_wait_ms,
-            first_tool_name: self.first_tool_name,
+            first_tool_name: self.first_tool_name.filter(|_| pre_tool_wait_ms.is_some()),
             tool_call_count: self.tool_call_count,
             skipped_tool_count: self.skipped_tool_count,
             tool_execution_ms: duration_complete.then_some(self.tool_execution_ms),
@@ -237,7 +239,7 @@ mod tests {
             9_000,
             None,
             &["e1"],
-            Some(serde_json::json!({"tool_name": "bash", "timing_scope": "dispatch_observed"})),
+            Some(serde_json::json!({"tool_name": "bash"})),
         ));
         events.push(make_step_event(
             "e3",
@@ -246,7 +248,7 @@ mod tests {
             9_010,
             None,
             &["e2"],
-            Some(serde_json::json!({"tool_name": "bash", "elapsed_ms": 8})),
+            Some(serde_json::json!({"tool_name": "bash", "dispatch_started_at_ms": 9000, "elapsed_ms": 8})),
         ));
         events.push(make_step_event(
             "e4",
@@ -327,7 +329,7 @@ mod tests {
                 1_010,
                 None,
                 &["e1"],
-                Some(serde_json::json!({"tool_name": "grep", "timing_scope": "dispatch_observed"})),
+                Some(serde_json::json!({"tool_name": "grep"})),
             ),
             make_step_event(
                 "e3",
@@ -336,7 +338,9 @@ mod tests {
                 1_240,
                 None,
                 &["e2"],
-                Some(serde_json::json!({"tool_name": "grep", "elapsed_ms": 220})),
+                Some(
+                    serde_json::json!({"tool_name": "grep", "dispatch_started_at_ms": 1010, "elapsed_ms": 220}),
+                ),
             ),
             make_step_event(
                 "e4",
@@ -380,7 +384,7 @@ mod tests {
                 1_000,
                 None,
                 &["e1"],
-                Some(serde_json::json!({"tool_name": "noop", "timing_scope": "dispatch_observed"})),
+                Some(serde_json::json!({"tool_name": "noop"})),
             ),
             make_step_event(
                 "e3",
@@ -389,7 +393,9 @@ mod tests {
                 1_000,
                 None,
                 &["e2"],
-                Some(serde_json::json!({"tool_name": "noop", "elapsed_ms": 0})),
+                Some(
+                    serde_json::json!({"tool_name": "noop", "dispatch_started_at_ms": 1000, "elapsed_ms": 0}),
+                ),
             ),
         ];
 
@@ -420,7 +426,7 @@ mod tests {
                 1_000,
                 None,
                 &["e1"],
-                Some(serde_json::json!({"tool_name": "noop", "timing_scope": "dispatch_observed"})),
+                Some(serde_json::json!({"tool_name": "noop"})),
             ),
             make_step_event(
                 "e3",
@@ -429,7 +435,9 @@ mod tests {
                 1_000,
                 None,
                 &["e2"],
-                Some(serde_json::json!({"tool_name": "noop", "elapsed_ms": 0})),
+                Some(
+                    serde_json::json!({"tool_name": "noop", "dispatch_started_at_ms": 1000, "elapsed_ms": 0}),
+                ),
             ),
             make_step_event(
                 "e4",
@@ -469,9 +477,7 @@ mod tests {
                 2_000,
                 None,
                 &[],
-                Some(
-                    serde_json::json!({"tool_name":"read_file", "timing_scope":"receipt_observed"}),
-                ),
+                Some(serde_json::json!({"tool_name":"read_file"})),
             ),
             make_step_event(
                 "b",
@@ -480,9 +486,7 @@ mod tests {
                 2_001,
                 None,
                 &[],
-                Some(
-                    serde_json::json!({"tool_name":"read_file", "timing_scope":"receipt_observed"}),
-                ),
+                Some(serde_json::json!({"tool_name":"read_file"})),
             ),
             make_step_event(
                 "a-done",
@@ -491,7 +495,9 @@ mod tests {
                 2_005,
                 None,
                 &[],
-                Some(serde_json::json!({"elapsed_ms":900})),
+                Some(
+                    serde_json::json!({"tool_name":"local","elapsed_ms":900, "dispatch_started_at_ms":1010}),
+                ),
             ),
             make_step_event(
                 "b-done",
@@ -512,6 +518,11 @@ mod tests {
                 None,
             ),
         ];
+        let open = step_latency_breakdown_from_events(&events[..4]);
+        assert_eq!(open[0].first_tool_name, None);
+        assert_eq!(open[0].pre_tool_wait_ms, None);
+        assert_eq!(open[0].tool_execution_ms, None);
+
         let result = step_latency_breakdown_from_events(&events);
         assert_eq!(result[0].total_ms, Some(1_010));
         assert_eq!(result[0].pre_tool_wait_ms, None);

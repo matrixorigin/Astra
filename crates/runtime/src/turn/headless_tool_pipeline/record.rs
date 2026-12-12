@@ -833,6 +833,12 @@ fn truncate_tool_error(result_str: &str) -> String {
 
 impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
     pub(super) async fn record_execution(&mut self, mut executed: ExecutedExecution) {
+        let dispatch_started_at_ms = executed
+            .execution
+            .pending_runtime_completion
+            .as_ref()
+            .and_then(|pending| pending.dispatch())
+            .map(|timing| timing.started_at_ms);
         // Preserve the accepted transport fact before presentation/governance
         // can rewrite or fail this tool's displayed result.
         self.observe_execution_terminal_owner(&mut executed.execution);
@@ -1433,14 +1439,22 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .map(|record| record.effective_disposition());
         if matches!(
             disposition,
-            Some(ToolCallDisposition::Rejected | ToolCallDisposition::Deferred)
+            Some(
+                ToolCallDisposition::Rejected
+                    | ToolCallDisposition::Deferred
+                    | ToolCallDisposition::Reused
+            )
         ) {
             self.ctx.step_recorder.skip_tool_with_reason_and_metadata(
                 &execution.name,
                 Some(&execution.id),
                 args_preview.as_deref(),
-                "not_executed",
-                false,
+                if disposition == Some(ToolCallDisposition::Reused) {
+                    "reused"
+                } else {
+                    "not_executed"
+                },
+                disposition == Some(ToolCallDisposition::Reused),
                 Some(&execution.result_str),
             );
         } else {
@@ -1465,6 +1479,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                             .and_then(|fields| fields.get("execution_fact"))
                             .and_then(Value::as_str)
                     },
+                    dispatch_started_at_ms,
                 );
         }
         if !execution.is_edge_tool {

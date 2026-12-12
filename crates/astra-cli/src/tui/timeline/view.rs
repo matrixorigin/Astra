@@ -443,14 +443,17 @@ fn render_drill(tl: &Timeline, area: Rect, buf: &mut Buffer) {
     }
 
     // User input / assistant output
-    if let Some(ref input) = t.user_input {
+    for (index, input) in t.user_inputs.iter().enumerate() {
         let preview: String = input.chars().take(200).collect();
         lines.push(Line::default());
-        lines.push(Line::from(Span::styled("  User", label)));
+        lines.push(Line::from(Span::styled(
+            if index == 0 { "  User" } else { "  Guidance" },
+            label,
+        )));
         for line in preview.lines().take(4) {
             lines.push(Line::from(Span::styled(format!("    {line}"), dim)));
         }
-        if input.lines().count() > 4 {
+        if input.len() > preview.len() || preview.lines().nth(4).is_some() {
             lines.push(Line::from(Span::styled("    …", dim)));
         }
     }
@@ -466,8 +469,13 @@ fn render_drill(tl: &Timeline, area: Rect, buf: &mut Buffer) {
         }
     }
 
-    Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let max = paragraph
+        .line_count(inner.width.max(1))
+        .saturating_sub(inner.height as usize)
+        .min(u16::MAX as usize);
+    paragraph
+        .scroll((tl.drill_offset(max as u16), 0))
         .render(inner, buf);
 }
 
@@ -510,7 +518,7 @@ mod tests {
             total_tool_ms: None,
             total_llm_ms: None,
             tool_calls: Vec::new(),
-            user_input: None,
+            user_inputs: Vec::new(),
             assistant_output: None,
         }
     }
@@ -617,6 +625,11 @@ mod tests {
         turn.duration_ms = Some(1_000);
         turn.llm_rounds = Some(2);
         turn.total_tool_ms = Some(1_400);
+        turn.user_inputs = vec![
+            "opening".repeat(60),
+            "check again".into(),
+            "check again".into(),
+        ];
         turn.tool_calls = [("read_file", Some(12)), ("grep", None)]
             .into_iter()
             .map(|(name, start_offset_ms)| ToolCallDetail {
@@ -643,5 +656,12 @@ mod tests {
         assert!(!grep_line.contains('['), "{grep_line}");
         assert!(!output.contains("bottleneck"), "{output}");
         assert!(!output.contains("LLM complete"), "{output}");
+        let height = desired_height(&timeline);
+        assert!(!render_tl(&timeline, 54, height).contains("check again"));
+        timeline.scroll_drill(100);
+        let tail = render_tl(&timeline, 54, height);
+        assert_eq!(tail.matches("check again").count(), 2, "{tail}");
+        timeline.scroll_drill(-100);
+        assert!(render_tl(&timeline, 54, height).contains("Total"));
     }
 }

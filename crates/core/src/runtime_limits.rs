@@ -29,15 +29,12 @@ pub const DEFAULT_READ_FILE_RESULT_CHARS: usize = 8_000;
 pub const MAX_READ_FILE_RESULT_CHARS: usize = 24_000;
 /// Space for the model-boundary safety note outside numbered source content.
 pub const READ_FILE_SAFETY_RESERVE: usize = 512;
-/// Reserve space for a continuation after the safety framing reserve.
-pub const READ_FILE_CONTINUATION_RESERVE: usize = 256;
 
-/// Maximum complete result and source-body sizes before model safety framing.
-pub fn read_file_presentation_limits(limit: usize) -> (usize, usize) {
-    let safe = limit.saturating_sub(READ_FILE_SAFETY_RESERVE.min(limit / 2));
-    let body = safe.saturating_sub(READ_FILE_CONTINUATION_RESERVE.min(safe / 2));
-    (safe, body)
+/// Maximum result size before model safety framing.
+pub fn read_file_presentation_limit(limit: usize) -> usize {
+    limit.saturating_sub(READ_FILE_SAFETY_RESERVE.min(limit / 2))
 }
+
 /// Maximum serialized size of one canonical conversation segment.
 pub const MAX_CANONICAL_CONTEXT_SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum encoded content in one canonical commit.

@@ -1853,6 +1853,9 @@ fn evidence_event_from_row(row: &impl ReflectRow) -> ServiceResult<EvidenceEvent
 pub trait ReflectService: Send + Sync {
     fn is_configured(&self) -> bool;
 
+    /// Check session ownership without aggregating saved event history.
+    async fn check_session_access(&self, user_id: &str, session_id: &str) -> ServiceResult<()>;
+
     async fn build_evidence(
         &self,
         user_id: &str,
@@ -2264,6 +2267,35 @@ impl DatabaseReflectService {
         )
     }
 
+    async fn owned_session_pool(
+        &self,
+        user_id: &str,
+        session_id: &str,
+    ) -> ServiceResult<sqlx::Pool<sqlx::MySql>> {
+        let pool = self
+            .get_pool()
+            .await
+            .map_err(|e| internal_error(format!("DB connect: {e}")))?;
+
+        // Verify session ownership
+        let owner_check =
+            query("SELECT 1 FROM agent_sessions WHERE session_id = ? AND user_id = ? LIMIT 1")
+                .bind(session_id)
+                .bind(user_id)
+                .fetch_optional(&pool)
+                .await
+                .map_err(|e| internal_error(format!("session check: {e}")))?;
+
+        if owner_check.is_none() {
+            return Err(error_response(
+                StatusCode::NOT_FOUND,
+                "Session not found or not owned by user",
+            ));
+        }
+
+        Ok(pool)
+    }
+
     async fn build_recent_evidence_graph(
         &self,
         pool: &sqlx::Pool<sqlx::MySql>,
@@ -2334,6 +2366,12 @@ impl ReflectService for DatabaseReflectService {
         self.pool.is_some()
     }
 
+    async fn check_session_access(&self, user_id: &str, session_id: &str) -> ServiceResult<()> {
+        self.owned_session_pool(user_id, session_id)
+            .await
+            .map(|_| ())
+    }
+
     async fn build_evidence(
         &self,
         user_id: &str,
@@ -2350,26 +2388,7 @@ impl ReflectService for DatabaseReflectService {
                 "reflect_source_unavailable",
             ));
         }
-        let pool = self
-            .get_pool()
-            .await
-            .map_err(|e| internal_error(format!("DB connect: {e}")))?;
-
-        // Verify session ownership
-        let owner_check =
-            query("SELECT 1 FROM agent_sessions WHERE session_id = ? AND user_id = ? LIMIT 1")
-                .bind(session_id)
-                .bind(user_id)
-                .fetch_optional(&pool)
-                .await
-                .map_err(|e| internal_error(format!("session check: {e}")))?;
-
-        if owner_check.is_none() {
-            return Err(error_response(
-                StatusCode::NOT_FOUND,
-                "Session not found or not owned by user",
-            ));
-        }
+        let pool = self.owned_session_pool(user_id, session_id).await?;
 
         // ── Aggregate queries (no raw row fetches) ───────────────────────
 
@@ -2944,6 +2963,10 @@ pub struct UnconfiguredReflectService;
 impl ReflectService for UnconfiguredReflectService {
     fn is_configured(&self) -> bool {
         false
+    }
+
+    async fn check_session_access(&self, _: &str, _: &str) -> ServiceResult<()> {
+        Err(internal_error("reflect service not configured"))
     }
 
     async fn build_evidence(

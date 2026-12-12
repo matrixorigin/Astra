@@ -4279,7 +4279,7 @@ fn build_runtime_turn_diagnostics_event(
             source: source.into(),
             run_status: settled_status.into(),
             execution_owner_generation: state.current_run_owner_generation,
-            llm_rounds: state.llm_rounds_completed,
+            llm_rounds: state.step_recorder.provider_requests(),
             unresolved_tool_outcomes: unresolved_tool_outcome_failure_counts(
                 records,
                 resolved_children,
@@ -15785,7 +15785,7 @@ impl AgenticRunLifecycleService {
                                 state.total_tool_calls,
                                 state.total_observation_tool_calls,
                                 &tools_used,
-                                state.llm_rounds_completed,
+                                state.step_recorder.provider_requests(),
                                 &tool_ledger_receipt,
                                 state.token_usage_coverage(),
                                 &state.final_text,

@@ -3777,10 +3777,8 @@ mod tests {
         let snapshot = build_introspect_snapshot(&state, "turn-start lifecycle".to_string(), None);
         assert_eq!(snapshot.lifecycle_summary, "turn-start lifecycle");
         assert_eq!(snapshot.step_latency.len(), 1);
-        assert_eq!(
-            snapshot.step_latency[0].first_tool_name.as_deref(),
-            Some("bash")
-        );
+        assert_eq!(snapshot.step_latency[0].first_tool_name, None);
+        assert_eq!(snapshot.step_latency[0].pre_tool_wait_ms, None);
         assert_eq!(snapshot.step_latency[0].tool_execution_ms, Some(8));
         assert_eq!(
             snapshot.step_latency[0].terminal_event_kind.as_deref(),

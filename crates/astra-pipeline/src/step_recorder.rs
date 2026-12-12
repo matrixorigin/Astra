@@ -35,13 +35,6 @@ use astra_turn_types::InferencePurpose;
 use regex::Regex;
 use std::sync::OnceLock;
 
-/// What the recorder observed when creating a tool lifecycle start event.
-#[derive(Clone, Copy)]
-pub enum ToolCallStartObservation {
-    Dispatch,
-    Terminal,
-}
-
 /// Bound persisted previews by Unicode scalar count without splitting UTF-8.
 fn clip_output_preview(text: &str) -> String {
     astra_text_utils::str_preview::truncate_str(text, 500)
@@ -324,6 +317,7 @@ pub struct SettledRecorderContinuation {
     step_sequence: u32,
     current_step_sequence: u32,
     slot_counter: u32,
+    provider_requests: u32,
     tail_event_id: String,
 }
 
@@ -343,6 +337,7 @@ pub struct StepRecorder {
     step_sequence: u32,
     current_step_sequence: Option<u32>,
     slot_counter: u32,
+    provider_requests: u32,
     /// Optional file-backed persistence (JSONL) for events
     file_store: Option<FileBackedEventStore>,
     /// A host explicitly requested persistence once an authoritative session
@@ -367,6 +362,7 @@ impl StepRecorder {
             step_sequence: 0,
             current_step_sequence: None,
             slot_counter: 0,
+            provider_requests: 0,
             file_store: None,
             attach_persistence_on_session_adoption: false,
             persistence_required: false,
@@ -454,6 +450,7 @@ impl StepRecorder {
                 .current_step_sequence
                 .ok_or("recorder has no step sequence")?,
             slot_counter: self.slot_counter,
+            provider_requests: self.provider_requests,
             tail_event_id: self
                 .events
                 .last()
@@ -560,6 +557,7 @@ impl StepRecorder {
         recorder.step_sequence = saved.step_sequence;
         recorder.current_step_sequence = Some(saved.current_step_sequence);
         recorder.slot_counter = saved.slot_counter;
+        recorder.provider_requests = saved.provider_requests;
         recorder.persisted_tail_event_id = Some(saved.tail_event_id);
         Ok(recorder)
     }
@@ -676,6 +674,7 @@ impl StepRecorder {
             return;
         }
         self.events.clear();
+        self.provider_requests = 0;
         self.current_step = None;
         self.current_step_sequence = None;
         self.invocation_run_id = None;
@@ -802,7 +801,12 @@ impl StepRecorder {
         }
     }
 
-    /// Transition to ACT phase (before LLM call).
+    /// Observed request starts, including retries across a settled continuation.
+    /// Logical loop iterations and pre-request failures do not contribute.
+    pub fn provider_requests(&self) -> u32 {
+        self.provider_requests
+    }
+
     /// Record the start of an LLM API call. Pairs with [`Self::end_llm_round`].
     pub fn begin_llm_round(
         &mut self,
@@ -811,6 +815,7 @@ impl StepRecorder {
         invocation_id: &str,
         attempt_index: u32,
     ) {
+        self.provider_requests = self.provider_requests.saturating_add(1);
         self.emit_with_payload(
             StepEventType::LlmRoundStarted,
             serde_json::json!({
@@ -988,24 +993,14 @@ impl StepRecorder {
         self.begin_tool_with_key_and_args_preview(tool_name, call_id, idempotency_key, None);
     }
 
-    /// Record start of a tool execution with idempotency key and argument preview.
+    /// Open a lifecycle slot. Admission, queueing and receipt replay can all
+    /// occur before a transport handoff, which only the route owner can time.
     pub fn begin_tool_with_key_and_args_preview(
         &mut self,
         tool_name: &str,
         call_id: &str,
         idempotency_key: Option<&str>,
         args_preview: Option<&str>,
-    ) {
-        self.begin_tool_with_observation(tool_name, call_id, idempotency_key, args_preview, None);
-    }
-
-    pub fn begin_tool_with_observation(
-        &mut self,
-        tool_name: &str,
-        call_id: &str,
-        idempotency_key: Option<&str>,
-        args_preview: Option<&str>,
-        observation: Option<ToolCallStartObservation>,
     ) {
         let (sanitized_args_preview, redactions) = sanitize_args_preview_for_storage(args_preview);
         let slot_idx = self.slot_counter;
@@ -1027,12 +1022,6 @@ impl StepRecorder {
             "call_id": call_id,
             "idempotency_key": idempotency_key,
         });
-        if let Some(observation) = observation {
-            payload["timing_scope"] = serde_json::json!(match observation {
-                ToolCallStartObservation::Dispatch => "dispatch_observed",
-                ToolCallStartObservation::Terminal => "terminal_observed",
-            });
-        }
         if let Some(args_preview) = sanitized_args_preview {
             payload["args_preview"] = serde_json::json!(args_preview);
         }
@@ -1257,7 +1246,15 @@ impl StepRecorder {
         was_cached: bool,
         output: &str,
         execution_fact: Option<&str>,
+        dispatch_started_at_ms: Option<u64>,
     ) {
+        let mut fields = serde_json::Map::new();
+        if let Some(fact) = execution_fact {
+            fields.insert("execution_fact".to_string(), fact.into());
+        }
+        if let Some(started) = dispatch_started_at_ms {
+            fields.insert("dispatch_started_at_ms".to_string(), started.into());
+        }
         self.complete_tool_inner(
             tool_name,
             is_error,
@@ -1267,11 +1264,7 @@ impl StepRecorder {
             Some(call_id),
             args_preview,
             None,
-            execution_fact.map(|fact| {
-                let mut fields = serde_json::Map::new();
-                fields.insert("execution_fact".to_string(), fact.into());
-                fields
-            }),
+            (!fields.is_empty()).then_some(fields),
         );
     }
 
@@ -1498,7 +1491,6 @@ impl StepRecorder {
             "tool_name": tool_name,
             "slot_index": slot_idx,
             "call_id": call_id,
-            "timing_scope": "terminal_observed",
         });
         if let Some(ap) = args_preview.as_deref() {
             started_payload["args_preview"] = serde_json::json!(ap);
@@ -2685,6 +2677,7 @@ mod tests {
             false,
             "file contents",
             None,
+            None,
         );
 
         let last = rec.events().last().unwrap();
@@ -2982,6 +2975,8 @@ mod tests {
         let mut original =
             StepRecorder::with_persistence_for_run(TEST_USER_ID, "restore-session", "task", "run");
         original.begin_turn_with_context(7, 3);
+        original.begin_llm_round("model", InferencePurpose::PrimaryAgent, "request", 0);
+        original.end_llm_round("model", InferencePurpose::PrimaryAgent, 1, 1, 0, 0, 1);
         original.begin_act_with_slots(vec![ExecutionSlotSpec {
             tool_name: "read_file".into(),
             call_id: "call-1".into(),
@@ -3077,6 +3072,7 @@ mod tests {
         )
         .unwrap();
         assert!(restored.events().is_empty());
+        assert_eq!(restored.provider_requests(), 1);
         assert_eq!(
             serde_json::to_value(restored.current_step()).unwrap(),
             expected_step
@@ -3287,6 +3283,7 @@ mod tests {
             false,
             "file contents here",
             None,
+            None,
         );
 
         let events = rec.events();
@@ -3344,6 +3341,7 @@ mod tests {
             false,
             "output",
             None,
+            None,
         );
 
         let started_count = rec
@@ -3375,6 +3373,7 @@ mod tests {
             false,
             "a",
             None,
+            None,
         );
         rec.complete_tool_with_result_and_metadata(
             "read_file",
@@ -3385,6 +3384,7 @@ mod tests {
             false,
             "b",
             None,
+            None,
         );
         rec.complete_tool_with_result_and_metadata(
             "read_file",
@@ -3394,6 +3394,7 @@ mod tests {
             5,
             false,
             "c",
+            None,
             None,
         );
 

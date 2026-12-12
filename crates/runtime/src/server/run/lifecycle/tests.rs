@@ -5557,7 +5557,7 @@ fn run_status_as_str_matches_durable_status_constants() {
 }
 
 #[test]
-fn build_run_turn_complete_event_carries_authoritative_assistant_text() {
+fn build_run_turn_complete_event_preserves_text_and_feedback_after_retry() {
     let runtime_feedback: astra_turn_core::context_feedback::RuntimeFeedbackFrame =
         serde_json::from_value(json!({
             "schema_version": astra_turn_core::context_feedback::RuntimeFeedbackFrame::SCHEMA_VERSION,
@@ -5587,8 +5587,8 @@ fn build_run_turn_complete_event_carries_authoritative_assistant_text() {
         0,
         0,
         &[],
-        1,
-        &complete_tool_ledger_receipt("run-test", 0),
+        2,
+        &complete_tool_ledger_receipt("run-1", 0),
         astra_turn_core::chat_turn_sse_dispatch::TokenUsageCoverage {
             attempts: 7,
             provider_reported: 5,
@@ -5606,7 +5606,7 @@ fn build_run_turn_complete_event_carries_authoritative_assistant_text() {
     assert_eq!(event["tool_calls_count"], 0);
     assert_eq!(event["observation_tool_calls_count"], 0);
     assert_eq!(event["tools_used"], json!([]));
-    assert_eq!(event["llm_rounds"], 1);
+    assert_eq!(event["llm_rounds"], 2);
     assert_eq!(event["token_usage_coverage"]["status"], "partial");
     assert_eq!(event["token_usage_coverage"]["attempts"], 7);
     assert_eq!(event["token_usage_coverage"]["provider_reported"], 5);
@@ -5615,9 +5615,24 @@ fn build_run_turn_complete_event_carries_authoritative_assistant_text() {
     let receipt: astra_turn_core::tool_ledger_receipt::ToolLedgerReceipt =
         serde_json::from_value(event["tool_ledger_receipt"].clone())
             .expect("terminal summary must carry a typed tool receipt");
-    assert_eq!(receipt.run_id, "run-test");
+    assert_eq!(receipt.run_id, "run-1");
     assert_eq!(receipt.owner_generation, 1);
     assert!(receipt.is_complete());
+
+    // One logical iteration made two requests. The CLI must keep both
+    // the attempt count and the server's authoritative progress frame.
+    let mut accum = astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum::default();
+    astra_turn_core::chat_turn_sse_dispatch::dispatch_chat_turn_sse_event_block(
+        &format!("data: {event}\n\n"),
+        &mut accum,
+        &mut Vec::new(),
+    );
+    let summary = accum.server_execution_summary.expect("valid terminal");
+    assert_eq!(summary.llm_rounds, 2);
+    assert_eq!(
+        summary.runtime_feedback_for(Some("session-1"), Some("run-1"), Some("deepseek-v4-flash")),
+        Some(&runtime_feedback)
+    );
 }
 
 #[test]
@@ -9491,6 +9506,31 @@ fn subrun_persona_default_is_a_renewable_initial_slice() {
 
     assert_eq!(budget.initial_turns, 12);
     assert_eq!(budget.hard_turn_limit, None);
+}
+
+#[test]
+fn terminal_diagnostics_count_provider_requests_independently_of_loop_iterations() {
+    let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+    state.llm_rounds_completed = 1;
+    state.step_recorder.begin_turn(1);
+    let report = |state: &AgenticLoopState| {
+        build_runtime_turn_diagnostics_event("session", "server_runtime", state, STATUS_FAILED)
+            .metadata
+            .unwrap()["llm_rounds"]
+            .clone()
+    };
+    assert_eq!(report(&state), 0);
+    for attempt in 0..2 {
+        let purpose = astra_turn_types::InferencePurpose::PrimaryAgent;
+        state
+            .step_recorder
+            .begin_llm_round("model", purpose, "request", attempt);
+        state
+            .step_recorder
+            .end_llm_round("model", purpose, 1, 1, 0, 0, 1);
+    }
+    assert_eq!(report(&state), 2);
+    assert_eq!(state.llm_rounds_completed, 1);
 }
 
 #[test]

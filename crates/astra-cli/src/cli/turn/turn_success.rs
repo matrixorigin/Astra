@@ -416,31 +416,19 @@ fn apply_turn_success_primary_sync(
     // Aggregate counters and the currently selected price do not attribute
     // primary, auxiliary, retry and delegated work to their actual rates.
     state.total_session_cost = None;
-    let effective_user_input = result.effective_user_input(line);
-    let latest_user_input = result.latest_user_input(line);
+    let inputs = session_journal::ordered_user_inputs(Some(line), &result.applied_user_intents);
+    let latest_user_input = inputs.last().map(String::as_str).unwrap_or_default();
     if !latest_user_input.trim().is_empty() {
-        state.continuation_anchor = build_continuation_anchor(state, &latest_user_input, &result);
+        state.continuation_anchor = build_continuation_anchor(state, latest_user_input, &result);
         state.pending_followup_suggestion =
-            crate::cli::followup_suggestion::suggest_followup(&latest_user_input, state, &result);
+            crate::cli::followup_suggestion::suggest_followup(latest_user_input, state, &result);
     }
 
     let recent_tools = recent_tools_after_successful_turn(&state.recent_tools, &result);
     state.last_response = Some(result.full_text.clone());
-    let applied_inputs = crate::cli::stream::streaming_types::ordered_applied_user_intents(
-        &result.applied_user_intents,
-    )
-    .into_iter()
-    .map(|intent| intent.content.clone())
-    .collect::<Vec<_>>();
-    let opening = if result.applied_user_intents.is_empty() {
-        effective_user_input
-    } else {
-        line.to_string()
-    };
     let history = crate::cli::session::session_runtime::successful_turn_history_pairs(
-        opening,
+        inputs,
         build_history_text(&result.full_text, &result.tool_call_records),
-        applied_inputs,
     );
     state.recent_tools = recent_tools;
     state.resume_restricted_tools = result
