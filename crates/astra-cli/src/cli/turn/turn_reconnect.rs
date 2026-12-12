@@ -260,6 +260,7 @@ impl WaitBoundary {
 pub(crate) struct RunWaitFilter {
     pub(crate) since: StdInstant,
     runs: HashMap<String, WaitBoundary>,
+    root_terminal: bool,
 }
 
 impl RunWaitFilter {
@@ -267,6 +268,7 @@ impl RunWaitFilter {
         Self {
             since,
             runs: HashMap::new(),
+            root_terminal: false,
         }
     }
 
@@ -279,36 +281,47 @@ impl RunWaitFilter {
         }
     }
 
-    // Run GETs and tree reads may finish in either order. A non-wait
-    // rules out older prompts even if the resume was lost with the stream.
+    // Tree and GET responses can arrive in either order. Only evidence
+    // from the Run itself can retire a wait at the same journal position.
     fn observe_status(
         &mut self,
         id: &str,
+        root: bool,
+        status: SessionRunLifecycleStatus,
         index: Option<i64>,
         waiting_for: Option<&str>,
         tree_started: Option<StdInstant>,
-        root: bool,
     ) -> Option<String> {
-        let action = waiting_action(waiting_for);
-        if let Some(run) = self.runs.get_mut(id) {
-            if action.is_none() {
+        if root && status.is_terminal() {
+            self.root_terminal = true;
+            return None;
+        }
+        let action = match (status, waiting_for) {
+            // The tree masks the child's own status without changing its journal.
+            (SessionRunLifecycleStatus::Paused, Some("ancestor_paused")) => return None,
+            (SessionRunLifecycleStatus::Waiting, reason) => waiting_action(reason),
+            _ => None,
+        };
+        let Some(action) = action else {
+            if let Some(run) = self.runs.get_mut(id) {
                 run.through = run.through.max(index);
-                return None;
             }
-            if index.is_some_and(|i| run.covers(i))
+            return None;
+        };
+        if let Some(run) = self.runs.get(id)
+            && (index.is_some_and(|i| run.covers(i))
                 || tree_started
                     .zip(run.unindexed_resume)
-                    .is_some_and(|(start, resume)| start < resume)
-            {
-                return None;
-            }
+                    .is_some_and(|(start, resume)| start < resume))
+        {
+            return None;
         }
         let task = if root {
             "The original task"
         } else {
             "A child task"
         };
-        Some(format!("{task} is waiting for {}.", action?))
+        Some(format!("{task} is waiting for {action}."))
     }
 
     pub(crate) fn waiting_task(
@@ -318,16 +331,13 @@ impl RunWaitFilter {
         started_at: StdInstant,
     ) -> Option<String> {
         let mut observe = |node: &SessionRunNode| {
-            let waiting_for = node
-                .waiting_for
-                .as_deref()
-                .filter(|_| node.status == SessionRunLifecycleStatus::Waiting);
             self.observe_status(
                 &node.run_id,
-                Some(node.run_event_high_watermark),
-                waiting_for,
-                Some(started_at),
                 node.run_id == root_id,
+                node.status,
+                Some(node.run_event_high_watermark),
+                node.waiting_for.as_deref(),
+                Some(started_at),
             )
         };
         if let Some(root) = tree.runs.iter().find(|node| node.run_id == root_id) {
@@ -558,6 +568,13 @@ impl<'a> InteractionChecks<'a> {
     ) -> Result<T, String> {
         tokio::pin!(future);
         let message = loop {
+            // A terminal snapshot ends interaction checks, including in-flight
+            // child GETs. Only the original stream can deliver the actual reply.
+            if self.waits.root_terminal {
+                self.pending.clear();
+                self.tree = None;
+                return Ok(future.await);
+            }
             let (index, read) = tokio::select! {
                 biased;
                 value = &mut future => return Ok(value),
@@ -569,7 +586,9 @@ impl<'a> InteractionChecks<'a> {
                     if let Some(message) = message {
                         break message;
                     }
-                    self.retry_unconfirmed();
+                    if !self.waits.root_terminal {
+                        self.retry_unconfirmed();
+                    }
                     continue;
                 }
                 result = std::future::poll_fn(|cx| {
@@ -630,12 +649,18 @@ impl<'a> InteractionChecks<'a> {
             self.pending.push_back(check);
             return Ok(None);
         }
-        let waiting_for = status["waiting_for"]
-            .as_str()
-            .filter(|_| status["status"] == "waiting");
-        Ok(self
-            .waits
-            .observe_status(&check.id, through, waiting_for, None, root))
+        let Ok(lifecycle) = serde::Deserialize::deserialize(&status["status"]) else {
+            self.pending.push_back(check);
+            return Ok(None);
+        };
+        Ok(self.waits.observe_status(
+            &check.id,
+            root,
+            lifecycle,
+            through,
+            status["waiting_for"].as_str(),
+            None,
+        ))
     }
 
     async fn backoff(
@@ -869,7 +894,7 @@ async fn observe(
                 if event["session_id"] != session_id || event["run_id"] != run_id {
                     return Err("The Server returned a different task while reconnecting.".into());
                 }
-                if !connected && projection.pending_explain.is_none() {
+                if !connected && !checks.waits.root_terminal {
                     checks.retry_unconfirmed();
                     if checks.tree.is_none()
                         && let Some(observer) = projection.observer
@@ -930,7 +955,7 @@ async fn observe(
                 return Err("The Server returned an event for a different session.".into());
             }
             let index = event["index"].as_u64().and_then(|i| u32::try_from(i).ok());
-            if projection.pending_explain.is_none()
+            if !checks.waits.root_terminal
                 && let Some(id) = event_run
                 && (child.is_some() || index.is_none_or(|i| i >= cursor))
             {
@@ -968,17 +993,14 @@ async fn observe(
             // predicting the outcome or dispatching a duplicate.
             if kind == Some("tool_request")
                 && !projection.shown_tool_scope
-                && projection.pending_explain.is_none()
+                && !checks.waits.root_terminal
             {
                 projection.shown_tool_scope = true;
                 projection.send(StreamEvent::SystemInfo(
                     "Reconnected in read-only mode. Local tools cannot run here. Press Ctrl+C to stop the original task.".into(),
                 )).await?;
             }
-            if kind == Some("stream_gap")
-                && event["repair"] == "refresh_run_snapshot"
-                && projection.pending_explain.is_none()
-            {
+            if kind == Some("stream_gap") && event["repair"] == "refresh_run_snapshot" {
                 checks.refresh();
             }
             match kind {
@@ -1083,8 +1105,7 @@ async fn observe(
                     {
                         return Ok(run);
                     }
-                    checks.pending.clear();
-                    checks.tree = None;
+                    checks.waits.root_terminal = true;
                     projection.pending_explain =
                         Some((Instant::now() + EXPLAIN_RECONNECT_GRACE, run));
                 }

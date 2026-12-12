@@ -562,9 +562,13 @@ After the first verified attachment, the CLI follows confirmed Session tree
 reads across reconnects and backoff. Ready root frames take priority over
 status checks, so a historical prompt cannot hold up a buffered answer.
 For each observed interaction the CLI compares the Run GET's event count
-minus one with the Session tree's journal watermark. A confirmed status
-that needs no input supersedes waits at or before that index, even if the
-stream missed the resume. A later wait or a sibling's wait remains visible.
+minus one with the Session tree's journal watermark. A Run's own status
+that needs no input supersedes waits through that index, even if the
+stream missed the resume. An inherited pause only masks the child's
+status and cannot retire its approval. Later and sibling waits remain visible.
+A confirmed terminal root ends interaction checks, including pending child
+reads, even in a truncated tree. The CLI continues reading the original
+stream for the reply and terminal receipt.
 A `run_resumed` event retires earlier checks for that Run. For child events
 without an index, tree reads that started before the resume are ignored
 for that child.
