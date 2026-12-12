@@ -45,7 +45,7 @@ mod slash_integration_tests;
 #[cfg(test)]
 mod update_notice_tests;
 
-use chat_composer::{ChatComposer, ComposerAction};
+use chat_composer::{ChatComposer, ComposerAction, ComposerDraft};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use footer::Footer;
 use ratatui::{
@@ -81,21 +81,19 @@ enum UnsentDraft {
         text: String,
         scope: Option<Arc<RootIntentScope>>,
     },
-    Parked(String),
-    Image(String),
+    Parked(ComposerDraft),
 }
 
 impl UnsentDraft {
     fn text(&self) -> &str {
         match self {
-            Self::Returned { text, .. } | Self::Parked(text) | Self::Image(text) => text,
+            Self::Returned { text, .. } => text,
+            Self::Parked(draft) => &draft.text,
         }
     }
 
-    fn into_text(self) -> String {
-        match self {
-            Self::Returned { text, .. } | Self::Parked(text) | Self::Image(text) => text,
-        }
+    fn has_images(&self) -> bool {
+        matches!(self, Self::Parked(draft) if !draft.images.is_empty())
     }
 }
 
@@ -562,8 +560,7 @@ impl BottomPane {
             }
             if id.is_some() || session_id.is_none() {
                 self.composer.discard_images();
-                self.restored_drafts
-                    .retain(|draft| !matches!(draft, UnsentDraft::Image(_)));
+                self.restored_drafts.retain(|draft| !draft.has_images());
             }
         }
         let mut count = 0usize;
@@ -843,7 +840,6 @@ impl BottomPane {
             return;
         }
         self.composer.handle_paste(text);
-        self.release_removed_images();
         self.sync_popups();
         self.refresh_history_suggestions(history);
     }
@@ -1705,7 +1701,10 @@ impl BottomPane {
             let text = input.as_ref();
             if !text.trim().is_empty() {
                 let draft = if self.composer.is_history_search_active() {
-                    UnsentDraft::Parked(text.to_owned())
+                    UnsentDraft::Parked(ComposerDraft {
+                        text: text.to_owned(),
+                        ..Default::default()
+                    })
                 } else {
                     UnsentDraft::Returned {
                         text: text.to_owned(),
@@ -1718,30 +1717,20 @@ impl BottomPane {
         self.restore_next_draft();
     }
 
-    pub(crate) fn restore_separate_draft(&mut self, text: String) {
-        // This draft carries an attachment marker and must never merge with another prompt.
-        if self.composer.is_empty() {
-            self.replace_composer_text(&text);
-        } else {
-            self.restored_drafts.push_front(UnsentDraft::Image(text));
-        }
+    pub(crate) fn restore_separate_draft(&mut self, draft: ComposerDraft) {
+        self.restored_drafts.push_front(UnsentDraft::Parked(draft));
+        self.restore_next_draft();
     }
 
-    fn release_removed_images(&mut self) {
-        if let Some(marker) = self.composer.image_marker()
-            && !self.composer.has_visible_images()
-            && !self.has_parked_draft_containing(marker)
-        {
-            self.composer.discard_images();
+    pub(crate) fn attach_image(&mut self, part: serde_json::Value) {
+        if let Some(draft) = self.composer.attach_image(part) {
+            self.restored_drafts.push_front(UnsentDraft::Parked(draft));
         }
+        self.sync_popups();
     }
 
-    pub(crate) fn has_parked_draft_containing(&self, marker: &str) -> bool {
-        self.composer.suspended_draft_contains(marker)
-            || self
-                .restored_drafts
-                .iter()
-                .any(|draft| draft.text().contains(marker))
+    pub(crate) fn has_parked_images(&self) -> bool {
+        self.composer.suspended_images() || self.restored_drafts.iter().any(UnsentDraft::has_images)
     }
 
     pub(crate) fn restore_scoped_input(&mut self, text: String, scope: Arc<RootIntentScope>) {
@@ -1759,9 +1748,7 @@ impl BottomPane {
             UnsentDraft::Returned {
                 scope: Some(scope), ..
             } => self.root_scope_visible(scope),
-            UnsentDraft::Returned { scope: None, .. }
-            | UnsentDraft::Parked(_)
-            | UnsentDraft::Image(_) => true,
+            UnsentDraft::Returned { scope: None, .. } | UnsentDraft::Parked(_) => true,
         }
     }
 
@@ -1795,8 +1782,14 @@ impl BottomPane {
         let mut changed = false;
         let compatible = if !had_visible_draft {
             let first = visible_suffix.pop_front().expect("visible draft");
-            let mergeable = !matches!(first, UnsentDraft::Image(_));
-            raw = first.into_text();
+            let mergeable = !first.has_images();
+            raw = match first {
+                UnsentDraft::Returned { text, .. } => text,
+                UnsentDraft::Parked(draft) => {
+                    self.composer.images = draft.images;
+                    draft.text
+                }
+            };
             changed = true;
             mergeable && conversation(&raw)
         } else {
@@ -1808,7 +1801,7 @@ impl BottomPane {
             // longer occupy a command boundary in the combined conversation.
             while let Some(draft) = visible_suffix.front() {
                 if !self.draft_is_visible(draft)
-                    || matches!(draft, UnsentDraft::Image(_))
+                    || draft.has_images()
                     || (had_visible_draft && matches!(draft, UnsentDraft::Parked(_)))
                     || !conversation(draft.text())
                 {
@@ -2712,7 +2705,7 @@ impl BottomPane {
         // Up/Down — otherwise a history entry starting with '/' or '@'
         // opens a menu that captures arrow keys and blocks further
         // history traversal.
-        if self.composer.is_browsing_history() {
+        if self.composer.is_browsing_history() || self.composer.has_visible_images() {
             self.slash_menu = None;
             self.close_mention();
             self.skill_popup = None;
@@ -3248,7 +3241,6 @@ impl BottomPane {
             self.refresh_history_suggestions(history);
         }
         let action = self.handle_key_inner(key, now, history);
-        self.release_removed_images();
         if self.composer.is_empty() {
             self.restore_next_draft();
         }
@@ -3354,16 +3346,18 @@ impl BottomPane {
             }
             return BottomPaneAction::Consumed;
         }
-        if !self.composer.has_visible_images()
-            && let Some(a) = self.handle_slash_menu_key(key, now)
-        {
-            return a;
-        }
-        if let Some(a) = self.handle_skill_popup_key(key) {
-            return a;
-        }
-        if let Some(a) = self.handle_mention_menu_key(key) {
-            return a;
+        // While a paste is pending, leave submission and editing with the
+        // composer. A popup must not commit or replace a partial draft.
+        if !self.composer.image_read_pending() {
+            if let Some(a) = self.handle_slash_menu_key(key, now) {
+                return a;
+            }
+            if let Some(a) = self.handle_skill_popup_key(key) {
+                return a;
+            }
+            if let Some(a) = self.handle_mention_menu_key(key) {
+                return a;
+            }
         }
         if key.code == KeyCode::BackTab {
             return BottomPaneAction::CyclePermissionMode;
@@ -3905,7 +3899,6 @@ impl BottomPane {
         // Flush paste burst buffer when idle timeout expires.
         let paste_flushed = self.composer.flush_paste_burst_at(now);
         if paste_flushed {
-            self.release_removed_images();
             self.sync_popups();
         }
         // A returned draft can become visible after the account binding
@@ -3933,24 +3926,14 @@ impl BottomPane {
         self.replace_composer_text(text);
     }
 
-    fn park_drafts(&mut self, drafts: Vec<String>) {
+    fn park_drafts(&mut self, drafts: Vec<ComposerDraft>) {
         for draft in drafts.into_iter().rev() {
-            let parked = if self
-                .composer
-                .image_marker()
-                .is_some_and(|marker| draft.contains(marker))
-            {
-                UnsentDraft::Image(draft)
-            } else {
-                UnsentDraft::Parked(draft)
-            };
-            self.restored_drafts.push_front(parked);
+            self.restored_drafts.push_front(UnsentDraft::Parked(draft));
         }
     }
 
     pub fn replace_composer_text(&mut self, text: &str) {
         self.composer.set_text(text);
-        self.release_removed_images();
         self.sync_popups();
     }
 
@@ -4061,6 +4044,15 @@ impl BottomPane {
         if self.composer.image_read_pending() {
             lines.push(Line::styled(
                 "Reading clipboard image… Send when attached.",
+                style,
+            ));
+        }
+        if self.composer.has_visible_images() {
+            lines.push(Line::styled(
+                format!(
+                    "Images attached: {} · Ctrl+X to remove",
+                    self.composer.images.len()
+                ),
                 style,
             ));
         }

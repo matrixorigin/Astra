@@ -410,7 +410,7 @@ impl TextArea {
         self.delete_range(self.cursor_pos..next);
     }
 
-    pub(super) fn delete_range(&mut self, range: Range<usize>) {
+    fn delete_range(&mut self, range: Range<usize>) {
         self.cursor_pos = range.start;
         self.text.drain(range);
         self.preferred_col = None;

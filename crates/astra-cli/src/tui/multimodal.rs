@@ -4,6 +4,7 @@ use astra_services::image_input::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
+use super::bottom_pane::chat_composer::ComposerDraft;
 use crate::cli::clipboard::ClipboardImage;
 
 #[derive(Debug)]
@@ -89,30 +90,21 @@ pub(crate) async fn read_clipboard_image(
     Ok((image_part(&image), image_label(image_count, &image)))
 }
 
-/// A marker and its payload stay together until that exact draft is submitted.
-#[derive(Debug)]
-pub(crate) struct DraftImages {
-    pub(crate) marker: String,
-    pub(crate) parts: Vec<Value>,
-}
-
 pub(crate) fn bind_images(
     state: &mut crate::SessionState,
-    pane: &mut crate::tui::bottom_pane::BottomPane,
     submission_id: &str,
-    draft: Option<String>,
-) -> Option<(String, String)> {
+    draft: Option<ComposerDraft>,
+) -> Option<String> {
     state.image_submission = None;
-    let text = draft?;
-    let images = pane
-        .composer
-        .draft_images
-        .take_if(|images| text.contains(&images.marker))?;
+    let ComposerDraft {
+        text,
+        images: parts,
+    } = draft?;
     state.image_submission = Some(crate::cli::session::session_state::ImageSubmission {
         submission_id: submission_id.to_owned(),
-        parts: images.parts,
+        parts,
     });
-    Some((text, images.marker))
+    Some(text)
 }
 
 pub(crate) fn apply_clipboard_image_read(
@@ -142,21 +134,9 @@ pub(crate) fn apply_clipboard_image_read(
         Ok(image) => image,
         Err(error) => return Some(SystemCell::error(error)),
     };
-    if let Some(images) = &mut pane.composer.draft_images {
-        images.parts.push(part);
-    } else {
-        let marker = format!(
-            "[Images {:012x}]",
-            event.request_id.as_u128() & 0xffff_ffff_ffff
-        );
-        pane.handle_session_paste(&marker, &[]);
-        pane.composer.draft_images = Some(DraftImages {
-            marker,
-            parts: vec![part],
-        });
-    }
+    pane.attach_image(part);
     Some(SystemCell::info(format!(
-        "{label} attached. Press Ctrl+C to discard the draft."
+        "{label} attached. Press Ctrl+X to remove images."
     )))
 }
 
@@ -164,7 +144,7 @@ pub(crate) fn restore_unstarted_image_draft(
     state: &mut crate::cli::session::session_state::SessionState,
     pane: &mut crate::tui::bottom_pane::BottomPane,
     submission_id: &str,
-    (text, marker): (String, String),
+    text: String,
 ) -> bool {
     let Some(submission) = state
         .image_submission
@@ -172,11 +152,10 @@ pub(crate) fn restore_unstarted_image_draft(
     else {
         return false;
     };
-    pane.composer.draft_images = Some(DraftImages {
-        marker,
-        parts: submission.parts,
+    pane.restore_separate_draft(ComposerDraft {
+        text,
+        images: submission.parts,
     });
-    pane.restore_separate_draft(text);
     true
 }
 
@@ -291,7 +270,7 @@ mod tests {
         let original = pane.composer.text();
         pane.handle_key(key(KeyCode::Up));
         assert_eq!(pane.composer.text(), "earlier history");
-        assert!(pane.has_parked_draft_containing(pane.composer.image_marker().unwrap()));
+        assert!(pane.has_parked_images());
         for code in [KeyCode::Down, KeyCode::Esc, KeyCode::Enter] {
             let action = pane.handle_key(key(code));
             if code == KeyCode::Enter {
@@ -311,12 +290,99 @@ mod tests {
                 );
                 assert_eq!(pane.composer.text(), original);
             }
-            assert_eq!(
-                pane.composer.draft_images.as_ref().unwrap().parts,
-                [image_part(&image())]
-            );
+            assert_eq!(pane.composer.images, [image_part(&image())]);
             pane.handle_key(key(KeyCode::Up));
         }
+    }
+
+    #[test]
+    fn image_on_a_recalled_message_survives_navigation_and_preserves_prior_work() {
+        use crate::tui::bottom_pane::BottomPaneAction;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut state = crate::SessionState::default();
+        let mut pane = test_pane();
+        pane.composer.set_text("previous");
+        pane.handle_key(key(KeyCode::Enter));
+        pane.composer.set_text("unfinished");
+        pane.handle_key(key(KeyCode::Up));
+        let event = read_event(&mut pane);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        pane.handle_key(key(KeyCode::Down));
+        assert_eq!(pane.composer.text(), "previous");
+        assert!(pane.composer.has_visible_images());
+        pane.handle_paste(" edited");
+        pane.handle_key(key(KeyCode::Up));
+        assert_eq!(pane.composer.text(), "previous");
+        assert!(!pane.composer.has_visible_images());
+        pane.handle_key(key(KeyCode::Down));
+        let BottomPaneAction::SubmitImage(text) = pane.handle_key(key(KeyCode::Enter)) else {
+            panic!("attachment lost")
+        };
+        assert_eq!(text, "previous edited");
+        bind_images(
+            &mut state,
+            "foreground",
+            Some(pane.composer.take_image_submission(text)),
+        )
+        .unwrap();
+        assert_eq!(state.image_parts_for_turn(), &[image_part(&image())]);
+        pane.pre_draw_tick(std::time::Instant::now());
+        assert_eq!(pane.composer.text(), "unfinished");
+        assert!(!pane.composer.has_visible_images());
+    }
+
+    #[test]
+    fn image_edits_never_put_attachment_metadata_in_text_or_the_kill_buffer() {
+        use crate::tui::bottom_pane::BottomPaneAction;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let mut pane = test_pane();
+        pane.composer.set_text("describe this");
+        let event = read_event(&mut pane);
+        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event);
+        for cut in ['u', 'w'] {
+            pane.handle_key(ctrl(cut));
+            assert!(pane.composer.has_visible_images());
+            pane.handle_key(ctrl('y'));
+            assert_eq!(pane.composer.text(), "describe this");
+        }
+        pane.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        pane.handle_paste("!");
+        assert!(
+            matches!(pane.handle_key(ctrl('q')), BottomPaneAction::SubmitImage(text) if text == "describe thi!s")
+        );
+        pane.handle_key(ctrl('x'));
+        assert!(
+            matches!(pane.handle_key(ctrl('q')), BottomPaneAction::QueueFollowUp(text) if text == "describe thi!s")
+        );
+    }
+
+    #[test]
+    fn pending_image_blocks_slash_submission_until_the_read_is_cancelled() {
+        use crate::tui::bottom_pane::BottomPaneAction;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut pane = test_pane();
+        pane.set_slash_items(vec![crate::tui::slash_menu::SlashItem::simple(
+            "/help", "help",
+        )]);
+        pane.replace_composer_text("/help");
+        assert!(pane.slash_menu_is_open());
+        let (_, cancel) = pane.composer.begin_image_read().unwrap();
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for key in [
+            enter,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        ] {
+            assert!(matches!(pane.handle_key(key), BottomPaneAction::Consumed));
+            assert_eq!(pane.composer.text(), "/help");
+            assert!(!cancel.is_cancelled());
+        }
+        pane.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        assert!(cancel.is_cancelled());
+        assert!(
+            matches!(pane.handle_key(enter), BottomPaneAction::SubmitInput(text) if text == "/help")
+        );
     }
 
     #[test]
@@ -343,7 +409,7 @@ mod tests {
         ));
         assert!(pane.composer.has_visible_images());
         pane.replace_composer_text("replacement");
-        assert!(pane.composer.draft_images.is_none());
+        assert!(pane.composer.has_visible_images());
         assert_eq!(pane.composer.text(), "replacement");
     }
 
@@ -393,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_session_discards_the_parked_image_and_marker() {
+    fn changing_session_discards_the_parked_image() {
         let state = crate::SessionState::default();
         let mut pane = test_pane();
         pane.set_session_attachment(Some("first"), 1);
@@ -404,7 +470,7 @@ mod tests {
         pane.composer.clear_draft();
         pane.pre_draw_tick(std::time::Instant::now());
         assert!(pane.composer.is_empty());
-        assert!(pane.composer.draft_images.is_none());
+        assert!(pane.composer.images.is_empty());
     }
 
     #[test]
@@ -472,11 +538,21 @@ mod tests {
         let mut pane = test_pane();
         let event = read_event(&mut pane);
         let _ = apply_clipboard_image_read(&state, &mut pane, event);
-        let draft = pane.composer.clear_and_submit();
-        assert_eq!(Some(draft.as_str()), pane.composer.image_marker());
-        assert!(bind_images(&mut state, &mut pane, "background", None).is_none());
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let crate::tui::bottom_pane::BottomPaneAction::SubmitImage(draft) =
+            pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("image-only submission")
+        };
+        assert!(draft.is_empty());
+        assert!(bind_images(&mut state, "background", None).is_none());
         assert!(state.image_parts_for_turn().is_empty());
-        let original = bind_images(&mut state, &mut pane, "first", Some(draft.clone())).unwrap();
+        let original = bind_images(
+            &mut state,
+            "first",
+            Some(pane.composer.take_image_submission(draft.clone())),
+        )
+        .unwrap();
         let parts = state.image_parts_for_turn().to_vec();
         assert_eq!(
             parts,
@@ -494,7 +570,12 @@ mod tests {
             &mut state, &mut pane, "first", original
         ));
         assert_eq!(pane.composer.text(), draft);
-        bind_images(&mut state, &mut pane, "retry", Some(draft)).unwrap();
+        bind_images(
+            &mut state,
+            "retry",
+            Some(pane.composer.take_image_submission(draft)),
+        )
+        .unwrap();
         assert_eq!(state.image_parts_for_turn(), parts);
     }
 
@@ -525,10 +606,10 @@ mod tests {
         else {
             panic!("completed paste must unblock submission");
         };
-        assert_eq!(pane.composer.clear_and_submit(), text);
-        assert!(text.contains("Describe this"));
-        assert!(text.contains(pane.composer.image_marker().unwrap()));
-        assert_eq!(pane.composer.draft_images.as_ref().unwrap().parts.len(), 1);
+        assert_eq!(text, "Describe this");
+        assert_eq!(pane.composer.images.len(), 1);
+        let sent = pane.composer.take_image_submission(text);
+        assert_eq!(sent.images, [image_part(&image())]);
         pane.handle_key_at(
             KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
             std::time::Instant::now(),
@@ -537,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_the_marker_while_pasting_does_not_reattach_images() {
+    fn removing_images_while_pasting_does_not_reattach_images() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let state = crate::SessionState::default();
         let mut pane = test_pane();
@@ -546,14 +627,14 @@ mod tests {
         let _ = apply_clipboard_image_read(&state, &mut pane, first);
         let second = read_event(&mut pane);
         pane.handle_key_at(
-            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
             std::time::Instant::now(),
         );
         assert_eq!(pane.composer.text(), "keep this text");
-        assert!(pane.composer.draft_images.is_none());
+        assert!(pane.composer.images.is_empty());
         assert!(!pane.composer.image_read_pending());
         let _ = apply_clipboard_image_read(&state, &mut pane, second);
-        assert!(pane.composer.draft_images.is_none());
+        assert!(pane.composer.images.is_empty());
         assert!(!pane.composer.image_read_pending());
     }
 
@@ -574,7 +655,7 @@ mod tests {
         let old_session = read_event(&mut pane);
         state.reset_for_new_session();
         let _ = apply_clipboard_image_read(&state, &mut pane, old_session);
-        assert!(pane.composer.draft_images.is_none());
+        assert!(pane.composer.images.is_empty());
     }
 
     #[test]

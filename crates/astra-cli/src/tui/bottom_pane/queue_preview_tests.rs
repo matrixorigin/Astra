@@ -11,25 +11,29 @@ use std::time::Instant;
 #[test]
 fn restored_image_draft_stays_separate_from_other_unsent_messages() {
     let mut pane = BottomPane::new();
-    let marker = "[Images fixture]";
-    let image_draft = format!("Describe this {marker}");
-    pane.composer.draft_images = Some(crate::tui::multimodal::DraftImages {
-        marker: marker.to_owned(),
-        parts: vec![serde_json::json!({"type":"image_url"})],
-    });
+    let image_draft = "Describe this";
     pane.composer.set_text("A different draft");
-    pane.restore_separate_draft(image_draft.clone());
+    pane.restore_separate_draft(super::ComposerDraft {
+        text: image_draft.to_owned(),
+        images: vec![serde_json::json!({"type":"image_url"})],
+    });
     pane.restore_into_composer("A returned message");
 
     assert_eq!(pane.composer.text(), "A different draft");
-    assert!(pane.has_parked_draft_containing(marker));
+    assert!(pane.has_parked_images());
+    let area = Rect::new(0, 0, 90, 12);
+    assert!(!render_text(&pane, area).contains("Images attached"));
     pane.composer.set_text("");
     assert!(pane.restore_next_draft());
     assert_eq!(pane.composer.text(), image_draft);
-    assert!(!pane.has_parked_draft_containing(marker));
+    assert!(!pane.has_parked_images());
     assert!(!pane.restore_next_draft());
     assert_eq!(pane.composer.text(), image_draft);
-    pane.composer.set_text("");
+    assert!(pane.composer.has_visible_images());
+    let screen = render_text(&pane, area);
+    assert!(screen.contains("Images attached: 1"), "{screen}");
+    assert!(screen.contains("Ctrl+X"));
+    pane.composer.clear_draft();
     assert!(pane.restore_next_draft());
     assert_eq!(pane.composer.text(), "A returned message");
 }

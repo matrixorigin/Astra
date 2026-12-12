@@ -11154,14 +11154,10 @@ pub(crate) async fn run_tui_session(
                             continue;
                         }
                         let draft_focused = !bottom_pane.has_active_view() && !bottom_pane.composer.is_history_search_active();
-                        let image_draft_parked = bottom_pane.composer.image_marker()
-                            .is_some_and(|marker| bottom_pane.has_parked_draft_containing(marker));
                         if draft_focused && (key.code == crossterm::event::KeyCode::Esc ||
                             (key.code == crossterm::event::KeyCode::Char('c') && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)))
-                            && !image_draft_parked
                             && (bottom_pane.composer.has_visible_images() || bottom_pane.composer.image_read_pending())
                         {
-                            bottom_pane.composer.discard_images();
                             bottom_pane.composer.clear_draft();
                             chat_widget.commit_system(history_cell::system::SystemCell::info("Draft and attached images discarded."));
                             let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
@@ -11175,7 +11171,7 @@ pub(crate) async fn run_tui_session(
                                     | crossterm::event::KeyModifiers::SUPER,
                             )
                         {
-                            if image_draft_parked {
+                            if bottom_pane.has_parked_images() {
                                 chat_widget.commit_system(history_cell::system::SystemCell::info(
                                     "Another draft has images. Return to it before pasting more. If browsing history, press Down.",
                                 ));
@@ -11189,9 +11185,7 @@ pub(crate) async fn run_tui_session(
                             };
                             let session_id = state.session_id.clone();
                             let attachment_epoch = state.session_attachment_epoch;
-                            let image_usage = bottom_pane.composer.draft_images.as_ref().map_or((0, 0), |images| {
-                                astra_services::image_input::message_image_usage(&images.parts)
-                            });
+                            let image_usage = astra_services::image_input::message_image_usage(&bottom_pane.composer.images);
                             let model_name = astra_core::model_override::normalize_model_override(
                                 state.model.as_deref(),
                             )
@@ -11345,6 +11339,7 @@ pub(crate) async fn run_tui_session(
                             }
                             _ => unreachable!("only submission events enter this branch"),
                         };
+                        let image_submission = matches!(bottom_pane_action, BottomPaneAction::SubmitImage(_));
                         match bottom_pane_action {
                             BottomPaneAction::CyclePermissionMode => {
                                 let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
@@ -11384,23 +11379,19 @@ pub(crate) async fn run_tui_session(
                                 };
                                 let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
 
-                                // Only a marker still present in the submitted draft authorizes its images.
-                                let image_marker = bottom_pane.composer.image_marker()
-                                    .filter(|marker| !runtime_notification_submission && !queued_replay && text.contains(*marker));
-                                let (text, original_image_draft) = if let Some(marker) = image_marker {
-                                    let prompt = text.replace(marker, "");
-                                    if work_start_in_flight || !queued_followup_submissions.is_empty()
-                                        || bottom_pane.queued_next_turn_submission_count() > 0
-                                        || slash_dispatch::parse_submission(&prompt).is_command() || prompt.trim_start().starts_with('!') {
-                                        chat_widget.commit_system(history_cell::system::SystemCell::info(
-                                            "Images need a chat message and a free turn. Edit the draft or wait for pending work."));
-                                        flush_chat_widget(&mut guard, &mut chat_widget, w);
-                                        frame_requester.schedule_frame();
-                                        continue;
-                                    }
-                                    bottom_pane.composer.finish_submission(&prompt);
-                                    (prompt, Some(text))
-                                } else { (text, None) };
+                                if image_submission && (work_start_in_flight
+                                    || !queued_followup_submissions.is_empty()
+                                    || bottom_pane.queued_next_turn_submission_count() > 0
+                                    || slash_dispatch::parse_submission(&text).is_command()
+                                    || text.trim_start().starts_with('!'))
+                                {
+                                    chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                        "Images need a chat message and a free turn. Edit the draft or wait for pending work."));
+                                    flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                    frame_requester.schedule_frame();
+                                    continue;
+                                }
+                                let image_draft = image_submission.then(|| bottom_pane.composer.take_image_submission(text.clone()));
                                 match if continuation.is_some() { LocalShellSubmission::NotShell } else { classify_local_shell_submission(&text) } {
                                     LocalShellSubmission::NotShell => {}
                                     LocalShellSubmission::Empty => {
@@ -12002,7 +11993,7 @@ pub(crate) async fn run_tui_session(
                                     let mut guidance_handoff_blocked = false;
                                     let turn_submission_id = uuid::Uuid::now_v7().to_string();
                                     let original_image_draft = crate::tui::multimodal::bind_images(
-                                        &mut state, &mut bottom_pane, &turn_submission_id, original_image_draft,
+                                        &mut state, &turn_submission_id, image_draft,
                                     );
                                     let turn_model_choice = state.model.clone();
                                     let turn_model_session = state.session_id.clone();
