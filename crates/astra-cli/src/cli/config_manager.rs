@@ -67,15 +67,10 @@ pub(crate) fn read_config_api_url_from(
 
 pub(crate) const DEFAULT_API_URL: &str = astra_core::DEFAULT_API_URL;
 
-/// Resolve API URL with priority: flag > env var > config file > default.
+/// A managed terminal owns its endpoint. Else use flag, environment, config, default.
 pub(crate) fn resolve_api_url(flag: Option<&str>) -> Result<String, String> {
-    if let Some(binding) = super::runner_terminal_auth::load_binding()? {
-        if flag.is_some_and(|value| {
-            value.trim_end_matches('/') != binding.api_url.trim_end_matches('/')
-        }) {
-            return Err("Runner terminal authentication is bound to its Astra endpoint".into());
-        }
-        return Ok(binding.api_url);
+    if let Some(endpoint) = super::runner_terminal_auth::bind_process(flag)? {
+        return Ok(endpoint);
     }
     resolve_api_url_with(
         flag,

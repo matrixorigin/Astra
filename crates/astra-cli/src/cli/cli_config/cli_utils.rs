@@ -295,6 +295,9 @@ where
 }
 
 pub(crate) fn profile_name(cli_profile: Option<&str>, data: &CredentialsFile) -> String {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return binding.profile_name();
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return binding.profile_name();
     }
@@ -697,6 +700,9 @@ pub(crate) fn configure_cli_profile_identity(
     cli_profile: Option<&str>,
     admission: CliProfileIdentityAdmission,
 ) -> Result<(), String> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return install_cli_profile_identity(binding.profile_name(), None);
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return install_cli_profile_identity(binding.profile_name(), Some(binding.account_id()?));
     }

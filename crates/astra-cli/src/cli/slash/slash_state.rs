@@ -2,19 +2,8 @@ use crate::cli::{
     cli_config::cli_utils::{map_thin_err, urlencoding},
     session::session_state::SessionState,
 };
-// Astra resolves MOI Bearer credentials as Provider requests. Generate a new
-// reference for each creation intent; the server still authorizes the credential.
-pub(crate) fn session_create_body(token: &str, mut body: serde_json::Value) -> serde_json::Value {
-    if (token.starts_with("moi-user-token-v1.")
-        || token.starts_with(crate::cli::runner_terminal_auth::TOKEN_PREFIX))
-        && let Some(fields) = body.as_object_mut()
-    {
-        fields
-            .entry("client_session_ref")
-            .or_insert_with(|| serde_json::Value::String(uuid::Uuid::new_v4().to_string()));
-    }
-    body
-}
+
+use astra_thin_client::SessionCreateRequest;
 
 /// Create a fresh server session without publishing it as the profile's
 /// resumable session yet. The identity is provisional until its first turn is
@@ -24,20 +13,32 @@ pub(crate) async fn create_server_session_identity(
     api: &astra_thin_client::ThinClient,
     token: &str,
 ) -> Result<String, String> {
-    let request = astra_thin_client::SessionCreateRequest::default();
-    let body = api
-        .post_sessions_json(
-            token,
-            &session_create_body(token, serde_json::to_value(request).map_err(|error| error.to_string())?),
-        )
+    create_server_session(api, token, SessionCreateRequest::default()).await
+}
+
+pub(crate) async fn create_server_session(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    mut request: SessionCreateRequest,
+) -> Result<String, String> {
+    // Known MOI providers require a per-creation reference. Ordinary Astra
+    // requests must omit it, since the Server owns provider authorization.
+    if token.starts_with("moi-user-token-v1.")
+        || crate::cli::runner_terminal_auth::is_terminal_token(token)
+    {
+        request
+            .client_session_ref
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    }
+    let value = api
+        .create_session(Some(token), &request)
         .await
         .map_err(map_thin_err)?;
-    let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let session_id = value
         .get("session_id")
         .or_else(|| value.get("id"))
         .and_then(|value| value.as_str())
-        .filter(|session_id| !session_id.is_empty())
+        .filter(|session_id| !session_id.trim().is_empty())
         .ok_or_else(|| "session service returned no session identity".to_string())?
         .to_string();
 
@@ -448,33 +449,51 @@ pub(crate) fn parse_reflection_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        parse_reflect_args, parse_reflection_report, render_reflect_diff, session_create_body,
-    };
+    use super::{parse_reflect_args, parse_reflection_report, render_reflect_diff};
 
-    #[test]
-    fn moi_session_create_adds_a_distinct_reference_and_preserves_the_payload() {
-        let token = "moi-user-token-v1.synthetic.signature";
-        let body =
-            serde_json::json!({"title": "Work", "metadata": {"created_by": "tui_work_start"}});
-        let first = session_create_body(token, body.clone());
-        let second = session_create_body(token, body);
-        let reference = first["client_session_ref"].as_str().unwrap();
-
-        assert!(uuid::Uuid::parse_str(reference).is_ok());
-        assert_ne!(first["client_session_ref"], second["client_session_ref"]);
-        assert_eq!(first["title"], "Work");
-        assert_eq!(first["metadata"]["created_by"], "tui_work_start");
-        assert_eq!(session_create_body(token, first.clone()), first);
-    }
-
-    #[test]
-    fn first_party_session_create_preserves_the_existing_request() {
-        let body = serde_json::json!({"title": "Work"});
-        assert_eq!(
-            session_create_body("synthetic-first-party", body.clone()),
-            body
-        );
+    #[tokio::test]
+    async fn moi_session_creation_sends_one_reference_and_preserves_work_fields() {
+        use serde_json::json;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"session_id":"new"})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        for token in [
+            "moi-user-token-v1.synthetic",
+            "moi-runner-terminal-v1.synthetic",
+        ] {
+            super::create_server_session(
+                &api,
+                token,
+                super::SessionCreateRequest {
+                    title: Some("Work".into()),
+                    metadata: Some(serde_json::Map::from_iter([(
+                        "created_by".into(),
+                        json!("tui_work_start"),
+                    )])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let mut refs = std::collections::HashSet::new();
+        for request in server.received_requests().await.unwrap() {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let reference =
+                uuid::Uuid::parse_str(body["client_session_ref"].as_str().unwrap()).unwrap();
+            assert!(refs.insert(reference));
+            assert_eq!(body["title"], "Work");
+            assert_eq!(body["metadata"]["created_by"], "tui_work_start");
+        }
     }
 
     #[tokio::test]

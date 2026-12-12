@@ -192,12 +192,18 @@ session
 
 ## Session
 
-An isolated MOI Runner terminal can supply an Astra endpoint and a
-session-scoped credential through its private startup file. The CLI sends the
-credential to that endpoint. Astra revalidates it through the MOI provider
-before model discovery or session creation and requests a new, role-bound
-runtime grant for each turn. The CLI uses model-only admission for this credential.
-Astra stores these sessions in a namespace scoped to the terminal authorization.
+A managed MOI Runner terminal sets `OPENSHELL_TERMINAL_STARTUP_FILE` to
+a private startup file. The CLI reads it once and binds the endpoint and
+terminal credential for the life of the process. Saved MOI logins and local
+profiles cannot replace that binding. A different credential gets a separate
+local history. Start a new terminal when the authorization expires.
+
+The CLI skips Edge registration and workspace preparation for these turns.
+Astra revalidates the credential through MOI for model discovery, session
+creation and chat. Each turn gets a new role-bound grant. The Server uses
+only the model gateway and keeps tool and skill selection empty, even when
+MOI returns additional workspace capabilities. Server sessions are scoped
+to the terminal authorization.
 
 A session is the continuity boundary for user-visible conversation, context, memory references, provider bindings, and task board projection.
 

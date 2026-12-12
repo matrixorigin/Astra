@@ -1086,6 +1086,7 @@ impl RenderPolicy {
 pub(crate) struct EdgeSseContext<'a> {
     pub api: &'a astra_thin_client::ThinClient,
     pub token: &'a str,
+    /// Empty for a model-only stream with no Edge callback target.
     pub executor_id: &'a str,
     pub executor: std::sync::Arc<crate::edge_tools::ToolExecutor>,
     pub render_policy: RenderPolicy,
@@ -3856,6 +3857,9 @@ impl CliSseEdgeHost<'_> {
     }
 
     fn register_tool_result_identity(&mut self, request: &ToolBatchRequest) -> Result<(), String> {
+        if self.executor_id.is_empty() {
+            return Err("This model-only stream has no Edge executor".into());
+        }
         if self.auth_failure || self.callback_failure.is_some() {
             return Err("Edge callback admission is closed".into());
         }

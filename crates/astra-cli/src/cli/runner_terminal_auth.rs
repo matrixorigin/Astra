@@ -1,7 +1,18 @@
 use std::io::Read;
+use std::sync::OnceLock;
+
+static STARTUP: OnceLock<RunnerTerminalAuth> = OnceLock::new();
+
+pub(crate) fn active() -> Option<&'static RunnerTerminalAuth> {
+    STARTUP.get()
+}
 
 const STARTUP_FILE_ENV: &str = "OPENSHELL_TERMINAL_STARTUP_FILE";
-pub(crate) const TOKEN_PREFIX: &str = "moi-runner-terminal-v1.";
+const TOKEN_PREFIX: &str = "moi-runner-terminal-v1.";
+
+pub(crate) fn is_terminal_token(token: &str) -> bool {
+    token.starts_with(TOKEN_PREFIX)
+}
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,7 +23,20 @@ pub(crate) struct RunnerTerminalAuth {
     pub(crate) access_token: String,
 }
 
-pub(crate) fn load_binding() -> Result<Option<RunnerTerminalAuth>, String> {
+impl RunnerTerminalAuth {
+    pub(crate) fn profile_name(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.api_url.as_bytes());
+        hash.update([0]);
+        hash.update(self.access_token.as_bytes());
+        format!("runner-terminal-{:x}", hash.finalize())
+    }
+}
+
+/// Read the supervisor's startup file once. A running CLI must keep its
+/// original endpoint, credential and local history owner together.
+pub(crate) fn bind_process(flag: Option<&str>) -> Result<Option<String>, String> {
     let Some(path) = std::env::var_os(STARTUP_FILE_ENV) else {
         return Ok(None);
     };
@@ -37,16 +61,36 @@ pub(crate) fn load_binding() -> Result<Option<RunnerTerminalAuth>, String> {
     if body.len() > 4096 {
         return Err("Invalid Runner terminal startup file".into());
     }
-    parse_binding(&body).map(Some)
+    let binding = parse_binding(&body)?;
+    if let Some(flag) = flag
+        && normalize_endpoint(flag)? != binding.api_url
+    {
+        return Err("Runner terminal authentication is bound to its Astra endpoint".into());
+    }
+    let endpoint = binding.api_url.clone();
+    STARTUP
+        .set(binding)
+        .map_err(|_| "Runner terminal is already bound")?;
+    Ok(Some(endpoint))
 }
 
 fn parse_binding(body: &[u8]) -> Result<RunnerTerminalAuth, String> {
     let mut binding: RunnerTerminalAuth =
         serde_json::from_slice(body).map_err(|_| "Invalid Runner terminal startup data")?;
-    if binding.kind != "moi_runner_astra_v1" || !binding.access_token.starts_with(TOKEN_PREFIX) {
+    if binding.kind != "moi_runner_astra_v1"
+        || !binding
+            .access_token
+            .strip_prefix(TOKEN_PREFIX)
+            .is_some_and(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic()))
+    {
         return Err("Invalid Runner terminal startup data".into());
     }
-    let url = reqwest::Url::parse(&binding.api_url).map_err(|_| "Invalid Runner Astra endpoint")?;
+    binding.api_url = normalize_endpoint(&binding.api_url)?;
+    Ok(binding)
+}
+
+fn normalize_endpoint(endpoint: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(endpoint).map_err(|_| "Invalid Runner Astra endpoint")?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
@@ -56,8 +100,7 @@ fn parse_binding(body: &[u8]) -> Result<RunnerTerminalAuth, String> {
     {
         return Err("Invalid Runner Astra endpoint".into());
     }
-    binding.api_url = format!("{}/", url.as_str().trim_end_matches('/'));
-    Ok(binding)
+    Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
 #[cfg(test)]
@@ -67,10 +110,14 @@ mod tests {
     #[test]
     fn runner_terminal_binding_requires_expected_purpose_and_endpoint() {
         let startup = br#"{"type":"moi_runner_astra_v1","api_url":"https://astra.example.test/","access_token":"moi-runner-terminal-v1.synthetic"}"#;
-        assert_eq!(
-            parse_binding(startup).unwrap().api_url,
-            "https://astra.example.test/"
-        );
+        let binding = parse_binding(startup).unwrap();
+        assert_eq!(binding.api_url, "https://astra.example.test");
+        let mut other = parse_binding(startup).unwrap();
+        assert_eq!(binding.profile_name(), other.profile_name());
+        other.access_token.push('2');
+        assert_ne!(binding.profile_name(), other.profile_name());
+        let empty = br#"{"type":"moi_runner_astra_v1","api_url":"https://astra.example.test","access_token":"moi-runner-terminal-v1."}"#;
+        assert!(parse_binding(empty).is_err());
         let edge = br#"{"type":"moi_runner_astra_v1","api_url":"https://astra.example.test","access_token":"moi-user-token-v1.synthetic"}"#;
         assert!(parse_binding(edge).is_err());
         let foreign = br#"{"type":"moi_runner_astra_v1","api_url":"file:///etc/hosts","access_token":"moi-runner-terminal-v1.synthetic"}"#;

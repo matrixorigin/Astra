@@ -19,6 +19,102 @@ const TEST_SSE_HEADERS: [(&str, &str); 2] = [
 ];
 
 #[tokio::test]
+async fn runner_terminal_startup_streams_without_an_edge_materialization() {
+    use crate::cli::{config_manager, native_auth, session::session_runtime};
+    use serde_json::{Value, json};
+
+    // Process bindings and the Edge materialization cache live for the
+    // process lifetime. Exercise startup in a fresh test process.
+    const CHILD: &str = "ASTRA_TEST_RUNNER_TERMINAL_CHILD";
+    let token = "moi-runner-terminal-v1.synthetic";
+    if std::env::var_os(CHILD).is_none() {
+        let app = Router::new().route(
+            "/chat/stream",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["session_id"], "terminal-session");
+                assert_eq!(body["message"], "hello");
+                assert_eq!(body["model_selection"]["offering_id"], "offer-test-model");
+                assert_eq!(body["allow_tools"], json!([]));
+                assert_eq!(body["allow_skills"], json!([]));
+                for key in [
+                    "edge_executor_id",
+                    "executor_binding",
+                    "workspace_binding",
+                    "agent_id",
+                    "context",
+                ] {
+                    assert!(body.get(key).is_none(), "unexpected {key}");
+                }
+                (
+                    TEST_SSE_HEADERS,
+                    sse_text_response("received", "terminal-session"),
+                )
+            }),
+        );
+        let base = spawn_mock(app).await;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        serde_json::to_writer(
+            file.as_file(),
+            &json!({
+                "type": "moi_runner_astra_v1", "api_url": base, "access_token": token
+            }),
+        )
+        .unwrap();
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::chat_stream_tests::runner_terminal_startup_streams_without_an_edge_materialization"])
+            .env(CHILD, "1")
+            .env("OPENSHELL_TERMINAL_STARTUP_FILE", file.path())
+            .env("ASTRA_EDGE_EXECUTOR_ID", "")
+            .env("ASTRA_NATIVE_COLLABORATORS", "true")
+            .kill_on_drop(true)
+            .output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
+    let _home = crate::test_utils::HomeGuard::temp();
+    let _credentials = crate::test_utils::isolate_credentials();
+    assert!(config_manager::resolve_api_url(Some("https://elsewhere.example")).is_err());
+    let mut endpoint = config_manager::resolve_api_url(None).unwrap();
+    assert!(
+        native_auth::bind_process(&mut endpoint, false, None, false)
+            .unwrap()
+            .is_none()
+    );
+    let api = astra_thin_client::ThinClient::new(&endpoint, None).unwrap();
+    let presented = session_runtime::presented_access_token(&api, None)
+        .await
+        .unwrap();
+    assert_eq!(presented, token);
+    let other = astra_thin_client::ThinClient::new("https://elsewhere.example", None).unwrap();
+    assert!(
+        session_runtime::presented_access_token(&other, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        !crate::cli::edge_lifecycle::native_delivery::native_collaborators_requested().unwrap()
+    );
+    let registry = astra_runtime::skills::empty_unified_registry();
+    let context = basic_chat_context(&api, &registry, "hello");
+    let mut permission = PermissionManager::new(true);
+    let params = ChatTurnParams::basic_cli(
+        &context,
+        &presented,
+        Some("terminal-session"),
+        &mut permission,
+    );
+    let result = stream_chat_sse(params).await.unwrap();
+    assert_eq!(result.full_text, "received");
+}
+
+#[tokio::test]
 #[serial_test::serial]
 async fn early_auth_sse_rejection_requires_explicit_attempt_evidence() {
     let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
