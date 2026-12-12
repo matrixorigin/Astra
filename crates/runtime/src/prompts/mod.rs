@@ -17,8 +17,9 @@ pub use context::{
     estimate_tokens_cache_aware, estimate_tokens_cache_aware_split,
 };
 pub(crate) use context::{
-    MODEL_FRAMING_TOKENS, PER_MESSAGE_OVERHEAD, estimate_single_message_tokens,
-    estimate_wire_input_tokens, measured_prompt_tokens_from_manifest,
+    MODEL_FRAMING_TOKENS, PER_MESSAGE_OVERHEAD, estimate_message_batch_tokens,
+    estimate_single_message_tokens, estimate_wire_input_tokens,
+    measured_prompt_tokens_from_manifest,
 };
 pub use system::{
     CacheScope, DeferredToolsPromptBlock, PARALLEL_BATCHING_NUDGE_THRESHOLD, PromptOverrides,

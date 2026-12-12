@@ -591,6 +591,12 @@ fn runtime_workspace_provider_declares_tool(
     platform: RuntimePlatform,
 ) -> bool {
     match tool_name {
+        // Publishing requires the server workspace adapter and artifact store.
+        // Neither local CLI nor CLI-backed Edge can implement that contract.
+        "publish_artifact" => !matches!(
+            provider_type,
+            CapacityProviderType::CliLocal | CapacityProviderType::EdgeCapacity
+        ),
         // Terminal rendering is an access-surface affordance, not generic
         // workspace executor capacity.
         "display_sixel" => matches!(provider_type, CapacityProviderType::CliLocal),
@@ -1049,6 +1055,7 @@ mod tests {
     #[test]
     fn non_cli_runtime_workspace_providers_hide_terminal_and_platform_local_tools() {
         let registry = ToolRegistry::builtins();
+        assert!(!cli_local_provider("local", &registry).declares_tool("publish_artifact"));
         for provider_type in [
             CapacityProviderType::EdgeCapacity,
             CapacityProviderType::Sandbox,
@@ -1061,6 +1068,10 @@ mod tests {
                 RuntimePlatform::Unknown,
             );
             assert!(provider.declares_tool("bash"));
+            assert_eq!(
+                provider.declares_tool("publish_artifact"),
+                provider_type != CapacityProviderType::EdgeCapacity
+            );
             assert!(provider.declares_tool("web_fetch"));
             assert!(provider.declares_tool("web_search"));
             assert!(provider.declares_tool("read_file"));

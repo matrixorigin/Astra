@@ -37,11 +37,7 @@ pub fn estimate_tokens(
         DEFAULT_SYSTEM_PROMPT_TOKENS
     };
 
-    let message_tokens: usize = messages
-        .iter()
-        .map(|m| estimate_single_message_tokens(m) + PER_MESSAGE_OVERHEAD)
-        .sum();
-    message_tokens + sys_tokens + schema_token_total + MODEL_FRAMING_TOKENS
+    estimate_message_batch_tokens(messages) + sys_tokens + schema_token_total + MODEL_FRAMING_TOKENS
 }
 
 /// Return the measured prompt overhead that can be added to canonical
@@ -77,17 +73,7 @@ pub(crate) fn measured_prompt_tokens_from_manifest(
 
 pub(crate) const PER_MESSAGE_OVERHEAD: usize = 4;
 
-/// Estimate an arbitrary JSON value without assuming a provider-specific
-/// message shape. This covers string content, block arrays, multimodal
-/// envelopes, tool calls, and future fields with one conservative rule.
-///
-/// This recursively walks the JSON tree with per-variant rules matched to
-/// provider tokenization behavior. The pipeline estimator in
-/// astra-turn-core/src/context/pipeline.rs uses a different method
-/// (serde_json::to_string → char count → token estimate), which is coarser
-/// but available at a lower layer without depending on this crate.
-/// Both are approximations; the provider tokenizer is authoritative.
-/// Estimate tokens for a single provider message in any JSON wire shape.
+/// Estimate visible message text without charging opaque replay data as prose.
 pub(crate) fn estimate_single_message_tokens(m: &serde_json::Value) -> usize {
     astra_core::model_wire::token_estimate::measure_message(m).text_tokens
 }
@@ -110,7 +96,7 @@ pub struct CacheAwareEstimate {
     pub volatile_tokens: usize,
 }
 
-fn estimate_message_batch_tokens(messages: &[serde_json::Value]) -> usize {
+pub(crate) fn estimate_message_batch_tokens(messages: &[serde_json::Value]) -> usize {
     messages
         .iter()
         .map(|m| estimate_single_message_tokens(m) + PER_MESSAGE_OVERHEAD)

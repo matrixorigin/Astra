@@ -113,7 +113,10 @@ strict-history caches, including Responses. A selected runtime control is
 appended as a typed, runtime-owned `role=user` frame so the next request
 strictly extends the complete prior request. With `all` delivery, optional
 context and decision feedback are retained in separate advisory snapshots using the same
-canonical history, lifetime, retry and compaction owners. Replacing even a
+canonical history, lifetime, retry and compaction owners. Policy revisions,
+observation rounds and activity volume stay in telemetry. A model advisory
+changes with the signal, stage, recommendation, subject, recovery evidence
+or counts of repeated operations and tool outcomes. Replacing even a
 trailing context message can invalidate the whole conversation cache on a
 strict-history deployment; an unchanged system header alone is insufficient.
 `required_only` suppresses new optional snapshots. Provider role is not

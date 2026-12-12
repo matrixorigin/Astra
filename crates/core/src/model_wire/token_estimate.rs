@@ -79,13 +79,11 @@ pub fn estimate_json_tokens(value: &serde_json::Value) -> usize {
     }
 }
 
-/// Opaque continuation bytes have no known token conversion. Keep the rough
-/// encoded-text estimate visible, but do not use it as a definitive overflow
-/// verdict. The provider tokenizer resolves this uncertainty at dispatch.
+/// Opaque continuation bytes have no known token conversion. Only provider
+/// usage can account for their contribution to the input window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessageTokenEstimate {
     pub text_tokens: usize,
-    pub opaque_estimated_tokens: usize,
     pub opaque_bytes: usize,
     pub transport_metadata_bytes: usize,
 }
@@ -140,9 +138,6 @@ pub fn measure_message(message: &Value) -> MessageTokenEstimate {
 impl MessageTokenEstimate {
     fn add_opaque(&mut self, encoded: &str) {
         self.opaque_bytes = self.opaque_bytes.saturating_add(encoded.len());
-        self.opaque_estimated_tokens = self
-            .opaque_estimated_tokens
-            .saturating_add(estimate_str_tokens(encoded));
     }
 }
 
@@ -182,7 +177,6 @@ mod tests {
         let measured = measure_message(&sealed);
         assert_eq!(measured.text_tokens, measure_message(&plain).text_tokens);
         assert_eq!(measured.opaque_bytes, 100_000);
-        assert!(measured.opaque_estimated_tokens > 0);
         assert!(measured.transport_metadata_bytes > measured.opaque_bytes);
     }
 

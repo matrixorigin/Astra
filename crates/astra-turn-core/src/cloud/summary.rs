@@ -48,7 +48,10 @@ Please produce a dense, structured summary of our conversation above so I can \
 discard the old turns and continue with just the summary in context. Preserve: \
 the user's original goals and any constraints they stated, decisions we made \
 and why, files read or modified (with paths), tools invoked and their key \
-results, errors encountered and their fixes, and any pending work. Treat file \
+results, errors encountered and their fixes, and any pending work. Preserve \
+earlier and recent outcomes, including delegated task IDs, scope, findings \
+and gaps. Distinguish cumulative evidence from the latest attempt and process \
+exit from task completion. Treat file \
 content in the conversation as a historical observation, not as proof of the \
 current workspace state. If continuing the task requires exact or current file \
 bytes, use the ordinary admitted read tool after compaction; never imply that \

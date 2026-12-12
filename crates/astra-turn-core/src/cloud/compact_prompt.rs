@@ -34,7 +34,7 @@ Think step by step:\n\
 ### Current State\nWhat was just completed. What the next step should be.\n\
 </summary>\n\n\
 ## Rules\n\
-- Be dense and factual. No filler.\n\
+- Carry forward earlier and recent task outcomes, including delegated work. Preserve relevant IDs, scope, findings and gaps. Distinguish cumulative evidence from the latest attempt and process exit from task completion.\n\
 - Summarize tool outputs densely, but preserve exact paths, identifiers, values, error text, and short code excerpts when they are necessary to continue correctly.\n\
 - Treat file content as a historical observation from the summarized conversation, never as a claim about the live workspace.\n\
 - If continuation needs exact or current workspace bytes that are not retained, use the ordinary admitted read tool; never imply that compaction refreshed a file.\n\

@@ -206,11 +206,10 @@ async fn compaction_reports_possible_omission_without_another_list_request() {
                 max_memory_tokens: 1_000,
             },
             &MemoriaCompactParams {
-                budget_chars: 10_000,
-                keep_chars: 2_000,
+                budget_tokens: 2500,
                 tier: CompactionTier::TrimSchemas,
                 keep_recent_turns: 1,
-                current_tokens: 1_000,
+                fixed_tokens: 1_000,
             },
             Some(&f.client),
             None,

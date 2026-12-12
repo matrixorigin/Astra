@@ -169,6 +169,16 @@ pub struct CompactionEvent {
 }
 
 impl CompactionEvent {
+    /// A wire observation measures request preparation. It cannot tell the
+    /// user whether a summary was committed to session history.
+    pub fn user_notice(&self) -> Option<&str> {
+        (!matches!(
+            self.kind,
+            CompactionKind::WireAssembly | CompactionKind::WireContextRetry
+        ))
+        .then_some(self.summary.as_str())
+    }
+
     /// Build a compaction event from the raw numbers.
     #[allow(clippy::too_many_arguments)]
     pub fn new(

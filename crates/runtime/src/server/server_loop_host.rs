@@ -17930,8 +17930,7 @@ impl ServerAgenticLoopHost {
         &self,
         state: &mut AgenticLoopState,
         messages: &[Value],
-        system_messages: &[Value],
-        visible_tools: &[Value],
+        fixed_tokens: usize,
         tier: CompactionTier,
         llm_cfg: &ResolvedTurnLlmConfig,
     ) -> crate::turn::cloud::compaction::CompactResult {
@@ -17960,11 +17959,12 @@ impl ServerAgenticLoopHost {
             session_id: &self.session_id,
             model_name: &llm_cfg.model_name,
             context_window: llm_cfg.context_window,
+            max_completion_tokens: llm_cfg.max_completion_tokens,
             memoria_client: self.memoria_client.as_deref(),
             summary_client,
             tier,
         };
-        let mut result = ctx.compact(messages, system_messages, visible_tools).await;
+        let mut result = ctx.compact(messages, fixed_tokens).await;
         if let Some(client) = accounted_client {
             client.settle(state);
         }
@@ -18005,15 +18005,14 @@ impl ServerAgenticLoopHost {
         &self,
         state: &mut AgenticLoopState,
         messages: &[Value],
-        system_messages: &[Value],
-        visible_tools: &[Value],
+        fixed_tokens: usize,
         tier: CompactionTier,
         llm_cfg: &ResolvedTurnLlmConfig,
     ) -> Result<crate::turn::cloud::compaction::CompactResult, astra_core::ClassifiedError> {
         let cancellation = state.cancellation.clone();
         tokio::select! {
             biased;
-            result = self.compact_messages_via_memoria(state, messages, system_messages, visible_tools, tier, llm_cfg) => Ok(result),
+            result = self.compact_messages_via_memoria(state, messages, fixed_tokens, tier, llm_cfg) => Ok(result),
             _ = crate::turn::llm::client::wait_llm_cancel(request_llm_cancel(&cancellation)) => {
                 Err(astra_core::ClassifiedError::new(
                     astra_core::ErrorKind::Cancelled,
@@ -18106,7 +18105,7 @@ impl ServerAgenticLoopHost {
             );
             let available_output_tokens = candidate_status
                 .model_limit
-                .saturating_sub(candidate_status.known_input_tokens())
+                .saturating_sub(candidate_status.estimated_input_tokens)
                 .saturating_sub(candidate_status.reserved_protocol_tokens);
             if !candidate_status.hard_limit_exceeded() {
                 // Keep the typed candidate for the caller.  The consolidated
@@ -20606,37 +20605,34 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             let _ = std::fs::write(&dump_path, &system_prompt_plain);
         }
 
-        // Phase 3: Memoria compaction is now a named async step, separate
-        // from the pure assembly step. `execute_turn` orchestrates both so
-        // the wire-building flow is readable and each phase is individually
-        // testable / replaceable.
-        astra_core::history_work::record_serialized_value(
-            astra_core::history_work::HistoryWorkSite::ServerCompactionFixedContextClone,
+        let fixed_tokens = crate::turn::wire_assembly::compaction_fixed_tokens(
             &final_system_messages,
+            &final_volatile_preamble,
+            &final_pipeline_tool_schemas,
         );
-        let mut compaction_fixed_context = final_system_messages.clone();
-        compaction_fixed_context.extend(final_volatile_preamble.iter().cloned());
-        let compact_result = self.compact_messages_for_request(
-                state,
-                &pipeline_messages,
-                &compaction_fixed_context,
-                context_tool_surface,
-                tier,
-                &llm_cfg,
-            ).await;
-        let compact_result = match compact_result {
+        let compact_result = match self
+            .compact_messages_for_request(state, &pipeline_messages, fixed_tokens, tier, &llm_cfg)
+            .await
+        {
             Ok(result) => result,
             Err(error) => {
-            self.complete_request_preparation_phase(
-                state,
-                request_preparation_started,
-                0,
-                &mut request_preparation_recorded_attempts,
-                TurnPhaseOutcome::Failed,
-            );
-            return Err(error);
+                self.complete_request_preparation_phase(
+                    state,
+                    request_preparation_started,
+                    0,
+                    &mut request_preparation_recorded_attempts,
+                    TurnPhaseOutcome::Failed,
+                );
+                return Err(error);
             }
         };
+        let summary_preamble = compact_result.history_summary.as_ref().and_then(|context| {
+            crate::turn::wire_assembly::required_runtime_preamble_message(
+                &format!("## Compacted Conversation Summary\n{context}"),
+                crate::turn::wire_assembly::RuntimeAuthorityKind::CompactedConversationSummary,
+                astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
+            )
+        });
         // One Server HTTP turn may execute multiple LLM rounds. Keep repeated
         // snapshots stable within a round without conflating later compactions.
         let context_compactions = crate::turn::wire_assembly::observe_context_compaction(
@@ -20644,8 +20640,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             CompactionKind::WireAssembly,
             &pipeline_messages,
             &compact_result,
-            &compaction_fixed_context,
-            context_tool_surface,
+            fixed_tokens,
+            summary_preamble.as_ref(),
             Some(
                 crate::prompts::budget_for_model_with_metadata(
                     Some(&llm_cfg.model_name),
@@ -20716,15 +20712,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         // provider-visible history that will be stitched below.  The
         // canonical state may retain frames that Memoria omitted here.
         let mut compacted_messages = compact_result.messages;
-        final_volatile_preamble.extend(compact_result.history_summary.iter().filter_map(
-            |context| {
-                crate::turn::wire_assembly::required_runtime_preamble_message(
-                    &format!("## Compacted Conversation Summary\n{context}"),
-                    crate::turn::wire_assembly::RuntimeAuthorityKind::CompactedConversationSummary,
-                    astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
-                )
-            },
-        ));
+        final_volatile_preamble.extend(summary_preamble);
         let compaction_boundary_hit = compact_result.boundary.is_some();
         if let Some(context) = self.active_work_attempt_start_context(
             state,
@@ -20985,7 +20973,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .map_err(|message| astra_core::ClassifiedError::new(astra_core::ErrorKind::InvalidRequest, message))?;
         let context_output_limit = final_wire_budget_status
             .model_limit
-            .saturating_sub(final_wire_budget_status.known_input_tokens())
+            .saturating_sub(final_wire_budget_status.estimated_input_tokens)
             .saturating_sub(final_wire_budget_status.reserved_protocol_tokens);
         let mut output_cap_retry_limit = output_cap_retry_limit(
             max_output_tokens,
@@ -26386,8 +26374,8 @@ mod tests {
             assert_eq!(output, 256);
             assert!(boundary.is_some());
             assert!(
-                crate::turn::cloud::compaction::serialized_message_chars(&candidate)
-                    < crate::turn::cloud::compaction::serialized_message_chars(&original)
+                crate::prompts::estimate_message_batch_tokens(&candidate)
+                    < crate::prompts::estimate_message_batch_tokens(&original)
             );
             assert_eq!(candidate.contains(&work), preserve_work);
             assert!(candidate.iter().any(|message| {
@@ -39238,7 +39226,6 @@ mod tests {
     #[test]
     fn explain_preparation_budget_uses_each_attempts_effective_output_cap() {
         let final_status = crate::turn::wire_assembly::WireBudgetStatus {
-            opaque_estimated_tokens: 0,
             opaque_reasoning_bytes: 0,
             transport_metadata_bytes: 0,
             estimated_input_tokens: 1_200,
@@ -39845,16 +39832,18 @@ mod tests {
                     if round == 0 {
                         first_tier = pipeline.tier;
                     }
-                    let mut fixed = pipeline.system_messages;
-                    fixed.extend(pipeline.volatile_preamble);
+                    let fixed_tokens = crate::turn::wire_assembly::compaction_fixed_tokens(
+                        &pipeline.system_messages,
+                        &pipeline.volatile_preamble,
+                        &pipeline.tool_schemas,
+                    );
                     let input_before = state.provider_input_tokens();
                     let calls_before = requests.lock().unwrap().len();
                     let result = host
                         .compact_messages_via_memoria(
                             &mut state,
                             &pipeline.messages,
-                            &fixed,
-                            &[],
+                            fixed_tokens,
                             pipeline.tier,
                             &config,
                         )
@@ -39869,8 +39858,8 @@ mod tests {
                             CompactionKind::WireAssembly,
                             &pipeline.messages,
                             &result,
-                            &fixed,
-                            &[],
+                            fixed_tokens,
+                            None,
                             None,
                         )
                         .into_iter()
@@ -40006,8 +39995,7 @@ mod tests {
                     .compact_messages_via_memoria(
                         &mut state,
                         &source,
-                        &[],
-                        &[],
+                        0,
                         CompactionTier::AggressivePrune,
                         &config,
                     )
@@ -40043,8 +40031,7 @@ mod tests {
                 .compact_messages_via_memoria(
                     &mut other_state,
                     &other_source,
-                    &[],
-                    &[],
+                    0,
                     CompactionTier::AggressivePrune,
                     &config,
                 )
@@ -40085,17 +40072,21 @@ mod tests {
                         "continue",
                     )
                     .unwrap();
-                let mut fixed = pipeline.system_messages;
-                fixed.extend(pipeline.volatile_preamble);
+                let fixed_tokens = crate::turn::wire_assembly::compaction_fixed_tokens(
+                    &pipeline.system_messages,
+                    &pipeline.volatile_preamble,
+                    &pipeline.tool_schemas,
+                );
                 let ctx = crate::turn::wire_assembly::MemoriaContext {
                     session_id: "reuse-session",
                     model_name: &config.model_name,
                     context_window: config.context_window,
+                    max_completion_tokens: config.max_completion_tokens,
                     memoria_client: Some(&memory),
                     summary_client: Some(&summary),
                     tier: pipeline.tier,
                 };
-                let result = ctx.compact(&pipeline.messages, &fixed, &[]).await;
+                let result = ctx.compact(&pipeline.messages, fixed_tokens).await;
                 assert!(result.history_summary.is_some());
                 // The old call chain used this result only for the provider
                 // wire. Match the new-path fixture's pipeline, budgets and tail.
@@ -40219,8 +40210,7 @@ mod tests {
                 .compact_messages_via_memoria(
                     &mut state,
                     &original,
-                    &[],
-                    &[],
+                    0,
                     CompactionTier::AggressivePrune,
                     &config,
                 )
@@ -40292,8 +40282,7 @@ mod tests {
             let mut call = Box::pin(host.compact_messages_via_memoria(
                 &mut state,
                 &original,
-                &[],
-                &[],
+                0,
                 CompactionTier::AggressivePrune,
                 &config,
             ));
@@ -40332,8 +40321,7 @@ mod tests {
             host.compact_messages_via_memoria(
                 &mut state,
                 &original,
-                &[],
-                &[],
+                0,
                 CompactionTier::AggressivePrune,
                 &config,
             )
@@ -40379,8 +40367,7 @@ mod tests {
             host.compact_messages_for_request(
                 &mut state,
                 &original,
-                &[],
-                &[],
+                0,
                 CompactionTier::AggressivePrune,
                 &config
             ),

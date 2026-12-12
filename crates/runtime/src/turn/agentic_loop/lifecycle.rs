@@ -6531,7 +6531,6 @@ mod tests {
             })
             .chain([json!({"role":"user", "content":"Current question"})])
             .collect::<Vec<_>>();
-        let baseline_chars = crate::turn::cloud::compaction::serialized_message_chars(&history);
         let baseline_tokens = crate::prompts::estimate_tokens(&history, 0, 3_900);
         for marked in [false, true] {
             let mut host = MockHost::new(Vec::new());
@@ -6566,11 +6565,6 @@ mod tests {
             assert_eq!(
                 crate::prompts::estimate_tokens(&state.messages, 0, 3_900),
                 baseline_tokens
-            );
-            assert_eq!(
-                crate::turn::cloud::compaction::serialized_message_chars(&state.messages),
-                baseline_chars,
-                "the secondary compaction budget must use the same visible history"
             );
             assert_eq!(state.messages, original, "keep canonical provenance intact");
         }

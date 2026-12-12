@@ -242,6 +242,21 @@ enum SsePending<C> {
     Control(C),
 }
 
+impl<C> SsePending<C> {
+    fn tool_run<'a>(&'a self, root: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Self::Work(ChatTurnEdgePending::ToolRequest { run_id, .. }) => {
+                if run_id.is_empty() {
+                    root
+                } else {
+                    Some(run_id)
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 fn pending_is_coalescible_tool_batch<C>(pending: &[SsePending<C>]) -> bool {
     let mut saw_tool = false;
     for item in pending {
@@ -399,6 +414,12 @@ pub trait SseEdgeWork: Send {
     /// Apply an already-validated control at its original work boundary.
     async fn apply_control(&mut self, control: Self::Control);
 
+    /// Release only retained foreground waits. The executor still owns the
+    /// task, the original callback and every subsequent admission decision.
+    fn foreground_wait_control(&self) -> Option<astra_tools::detach::ForegroundWaitControl> {
+        None
+    }
+
     /// Freeze the root identity for the next batch.
     fn prepare_stream(&mut self, _accum: &ChatTurnSseAccum) {}
 
@@ -548,6 +569,7 @@ pub async fn consume_sse_stream_cancellable<H: SseStreamHost>(
     use futures_util::StreamExt;
 
     let (host, edge) = host.split();
+    let foreground = edge.foreground_wait_control();
 
     // EOF can arrive while Edge work is settling; replaying buffered events
     // afterwards must not poll an already-terminated source again.
@@ -882,6 +904,15 @@ pub async fn consume_sse_stream_cancellable<H: SseStreamHost>(
             let session_id = accum.session_id.clone();
             let run_id = accum.run_id.clone();
             let mut current = std::mem::take(&mut pending);
+            // Only a single-owner batch can unambiguously yield to another
+            // run. Do not reorder dependent calls within a run or mixed batch.
+            let waiting_run = foreground.as_ref().and_then(|_| {
+                let mut owners = current
+                    .iter()
+                    .filter_map(|item| item.tool_run(run_id.as_deref()));
+                let owner = owners.next()?;
+                owners.all(|other| other == owner).then(|| owner.to_owned())
+            });
             let mut finished_reading = observation_ended;
             let mut done_deferred = false;
             let mut flush_done = false;
@@ -1030,6 +1061,15 @@ pub async fn consume_sse_stream_cancellable<H: SseStreamHost>(
                         }
                         if pending.len() > before {
                             pending_bytes = pending_bytes.saturating_add(block.len());
+                            if !flush_done
+                                && matches!(processed, Ok(true)) // independently executable tools
+                                && let (Some(control), Some(owner)) = (&foreground, &waiting_run)
+                                && pending[before..].iter()
+                                    .filter_map(|item| item.tool_run(run_id.as_deref()))
+                                    .any(|run| run != owner)
+                            {
+                                control.release_dispatched();
+                            }
                         }
                         if let Some(kind) = root_terminal_abort(&accum) {
                             abort = Some(kind);
@@ -2034,6 +2074,7 @@ struct RecordingObserver {
 }
 #[cfg(test)]
 struct RecordingEdge {
+    foreground: Option<astra_tools::detach::ForegroundWaitControl>,
     tool_outputs: std::collections::HashMap<String, String>,
     admitted_deadlines: Vec<(String, tokio::time::Instant, tokio::time::Instant)>,
     approval_kinds: Vec<ApprovalKind>,
@@ -2073,6 +2114,7 @@ impl RecordingSseStreamHost {
                 observer_failed: observer_failed.clone(),
             },
             edge: RecordingEdge {
+                foreground: None,
                 tool_outputs: std::collections::HashMap::new(),
                 admitted_deadlines: Vec::new(),
                 approval_kinds: Vec::new(),
@@ -2193,6 +2235,9 @@ impl SseStreamObserver for RecordingObserver {
 #[async_trait]
 impl SseEdgeWork for RecordingEdge {
     type Control = ();
+    fn foreground_wait_control(&self) -> Option<astra_tools::detach::ForegroundWaitControl> {
+        self.foreground.clone()
+    }
     async fn apply_control(&mut self, (): ()) {}
     fn stream_observer_error(&self) -> Option<&'static str> {
         self.observer_failed
@@ -2223,6 +2268,11 @@ impl SseEdgeWork for RecordingEdge {
         let request_id = request.request_id.as_str();
         let tool = request.tool.as_str();
         let args = &request.args;
+        if tool == "bash"
+            && let Some(control) = &self.foreground
+        {
+            control.begin_wait().released().await;
+        }
         if let Some((started, release)) = &self.tool_gate {
             started.notify_one();
             release.cancelled().await;
@@ -5030,6 +5080,37 @@ mod tests {
         assert_eq!(tool_name(&items[1]), "skill");
         assert_eq!(tool_name(&items[2]), "bash");
         assert_eq!(tool_name(&items[3]), "write_file");
+    }
+
+    #[tokio::test]
+    async fn queued_child_read_releases_retained_parent_wait_and_keeps_both_callbacks() {
+        let first = sse_event("session_info", r#","session_id":"s","run_id":"root""#)
+            + &sse_event(
+                "tool_request",
+                r#","session_id":"s","run_id":"root","request_id":"cmd","tool":"bash","args":{}"#,
+            );
+        let second = sse_event(
+            "tool_request",
+            r#","session_id":"s","run_id":"child","request_id":"read","tool":"read_file","args":{}"#,
+        ) + "data: [DONE]\n\n";
+        let mut source = stream::iter([Ok(first.into_bytes()), Ok(second.into_bytes())]);
+        let mut host = RecordingSseStreamHost::new();
+        host.edge.foreground = Some(Default::default());
+        let (result, abort) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            consume_sse_stream(&mut source, &mut host, stream_idle_timeout()),
+        )
+        .await
+        .expect("a child read must not wait for the parent process to exit");
+        assert!(abort.is_none());
+        assert_eq!(
+            result
+                .tool_results
+                .iter()
+                .map(|r| (r.run_id.as_str(), r.request_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("root", "cmd"), ("child", "read")]
+        );
     }
 
     #[tokio::test]

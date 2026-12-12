@@ -5,8 +5,7 @@
 //!
 //! Callers orchestrate three steps per turn:
 //!
-//!   1. [`MemoriaContext::compact`] (or [`MemoriaContext::compact_with_overrides`]
-//!      for the emergency retry path) — async HTTP I/O that returns the
+//!   1. [`MemoriaContext::compact`] — async HTTP I/O that returns the
 //!      full `CompactResult` (messages + boundary + tier).
 //!   2. [`maybe_append_continuation_prompt`] — pure, reads the boundary
 //!      signal and decides whether to append a neutral compaction note.
@@ -18,7 +17,7 @@ use astra_core::model_wire::LlmProviderProtocol;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::prompts::{CompactConfig, CompactionTier};
+use crate::prompts::CompactionTier;
 use crate::turn::cloud::compaction::CompactResult;
 use crate::turn::cloud::memoria_compact::{
     MemoriaCompactConfig, MemoriaCompactParams, MemoriaPort, compact_with_memoria,
@@ -226,19 +225,30 @@ fn focus_policy_text() -> String {
 const TOOL_RUNTIME_CONTEXT_PREFIX: &str = "<runtime-context-after-tool>";
 #[cfg(test)]
 const TOOL_RUNTIME_CONTEXT_SUFFIX: &str = "</runtime-context-after-tool>";
-const MAX_DERIVED_BUDGET_REFINEMENTS: usize = 8;
 
-/// Convert a Memoria boundary into a typed provider-wire observation.
-///
-/// The shared estimator covers the fixed prefix, compacted history, and
-/// visible tool schemas so server and ephemeral callers report the same facts.
+/// Count the selected prompt and schemas once without joining or cloning them.
+/// The framing allowance belongs to the input window, not memory eligibility.
+pub(crate) fn compaction_fixed_tokens(
+    system: &[Value],
+    volatile: &[Value],
+    tools: &[Value],
+) -> usize {
+    let schema_tokens = tools
+        .iter()
+        .map(crate::prompts::estimate_json_value_tokens)
+        .sum();
+    crate::prompts::estimate_tokens_cache_aware_split(system, volatile, schema_tokens).total_tokens
+}
+
+/// Compare history against the same reserved prefix on both sides. A summary
+/// delivered separately still consumes space in the resulting request.
 pub(crate) fn observe_context_compaction(
     id: impl Into<String>,
     kind: astra_turn_core::compaction_types::CompactionKind,
     history_before: &[Value],
     result: &CompactResult,
-    fixed_context: &[Value],
-    visible_tools: &[Value],
+    fixed_tokens: usize,
+    summary_preamble: Option<&Value>,
     window_policy: Option<crate::prompts::ContextWindowPolicy>,
 ) -> Option<astra_turn_core::chat_turn_sse_dispatch::ContextCompactionObservation> {
     result.boundary.as_ref()?;
@@ -246,17 +256,21 @@ pub(crate) fn observe_context_compaction(
         return None;
     }
 
-    let estimate = |history: &[Value]| -> u64 {
-        fixed_context
-            .iter()
-            .chain(history)
-            .chain(visible_tools)
-            .map(crate::prompts::estimate_json_value_tokens)
-            .map(|tokens| u64::try_from(tokens).unwrap_or(u64::MAX))
-            .fold(0_u64, u64::saturating_add)
+    let fixed_tokens = fixed_tokens
+        .saturating_add(crate::prompts::MODEL_FRAMING_TOKENS)
+        .saturating_add(
+            crate::turn::cloud::memoria_compact::retrieved_memory_tokens(
+                &result.retrieved_memory_entries,
+            ),
+        );
+    let estimate = |history: &[Value]| {
+        fixed_tokens.saturating_add(crate::prompts::estimate_message_batch_tokens(history)) as u64
     };
     let tokens_before = estimate(history_before);
-    let tokens_after = estimate(&result.messages);
+    let tokens_after =
+        estimate(&result.messages).saturating_add(summary_preamble.map_or(0, |summary| {
+            crate::prompts::estimate_message_batch_tokens(std::slice::from_ref(summary)) as u64
+        }));
     if tokens_after >= tokens_before {
         return None;
     }
@@ -278,7 +292,7 @@ pub(crate) fn observe_context_compaction(
             kind,
             tier: result.tier,
             messages_before: history_before.len().min(u64::MAX as usize) as u64,
-            messages_after: result.messages.len().min(u64::MAX as usize) as u64,
+            messages_after: result.messages.len() as u64 + u64::from(summary_preamble.is_some()),
             tokens_before,
             tokens_after,
             tokens_saved: tokens_before - tokens_after,
@@ -296,8 +310,6 @@ pub(crate) fn observe_context_compaction(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WireBudgetStatus {
     pub estimated_input_tokens: usize,
-    /// Encoded reasoning is an uncertain token estimate, never plaintext.
-    pub opaque_estimated_tokens: usize,
     pub opaque_reasoning_bytes: usize,
     pub transport_metadata_bytes: usize,
     /// Token cost of provider-visible system messages, including their
@@ -323,28 +335,21 @@ impl WireBudgetStatus {
 
     #[must_use]
     pub fn soft_target_exceeded(self) -> bool {
-        self.known_input_tokens() > self.effective_input_limit
+        self.estimated_input_tokens > self.effective_input_limit
     }
 
     #[must_use]
     pub fn hard_limit_exceeded(self) -> bool {
-        self.known_input_tokens()
+        self.estimated_input_tokens
             .saturating_add(self.requested_output_tokens)
             .saturating_add(self.reserved_protocol_tokens)
             > self.model_limit
-    }
-
-    pub fn known_input_tokens(self) -> usize {
-        self.estimated_input_tokens
-            .saturating_sub(self.opaque_estimated_tokens)
     }
 
     #[must_use]
     pub fn to_json(self) -> Value {
         serde_json::json!({
             "estimated_input_tokens": self.estimated_input_tokens,
-            "known_input_tokens": self.known_input_tokens(),
-            "opaque_estimated_tokens": self.opaque_estimated_tokens,
             "opaque_reasoning_bytes": self.opaque_reasoning_bytes,
             "transport_metadata_bytes": self.transport_metadata_bytes,
             "opaque_token_conversion": "unknown_provider_authoritative",
@@ -387,11 +392,10 @@ pub(crate) fn wire_budget_status_with_metadata(
     let system_tokens = messages
         .iter()
         .filter(|message| message.get("role").and_then(Value::as_str) == Some("system"))
-        .map(crate::prompts::estimate_json_value_tokens)
+        .map(crate::prompts::estimate_single_message_tokens)
         .map(|tokens| tokens.saturating_add(crate::prompts::PER_MESSAGE_OVERHEAD))
         .sum();
     let mut text_tokens = tool_tokens.saturating_add(crate::prompts::MODEL_FRAMING_TOKENS);
-    let mut opaque_estimated_tokens = 0_usize;
     let mut opaque_reasoning_bytes = 0_usize;
     let transport_metadata_bytes = messages
         .iter()
@@ -402,8 +406,6 @@ pub(crate) fn wire_budget_status_with_metadata(
         text_tokens = text_tokens
             .saturating_add(estimate.text_tokens)
             .saturating_add(crate::prompts::PER_MESSAGE_OVERHEAD);
-        opaque_estimated_tokens =
-            opaque_estimated_tokens.saturating_add(estimate.opaque_estimated_tokens);
         opaque_reasoning_bytes = opaque_reasoning_bytes.saturating_add(estimate.opaque_bytes);
     };
     if let Some((connection, wire_model)) = responses_scope {
@@ -420,13 +422,11 @@ pub(crate) fn wire_budget_status_with_metadata(
             // Invalid continuations are rejected at the inference boundary;
             // no token estimate can authorize or repair their binding.
             text_tokens = crate::prompts::estimate_wire_input_tokens(messages, tool_tokens);
-            opaque_estimated_tokens = 0;
             opaque_reasoning_bytes = 0;
         }
     } else {
         messages.iter().for_each(measure);
     }
-    let estimated_input_tokens = text_tokens.saturating_add(opaque_estimated_tokens);
     let budget = crate::prompts::budget_for_model_with_metadata(
         Some(model_name),
         context_window,
@@ -434,8 +434,7 @@ pub(crate) fn wire_budget_status_with_metadata(
     );
     let policy = budget.window_policy();
     WireBudgetStatus {
-        estimated_input_tokens,
-        opaque_estimated_tokens,
+        estimated_input_tokens: text_tokens,
         opaque_reasoning_bytes,
         transport_metadata_bytes,
         estimated_system_tokens: system_tokens,
@@ -469,40 +468,16 @@ pub(crate) fn compact_history_for_wire_budget(
     // Staged frames are supersession witnesses, not committed history. They
     // must participate in retention before the candidate is reassembled.
     let original_len = history.len();
-    let mut candidate = history.clone();
-    candidate.extend_from_slice(staged_authority);
-    let deficit = status
-        .known_input_tokens()
-        .saturating_add(status.requested_output_tokens)
-        .saturating_add(status.reserved_protocol_tokens)
-        .saturating_sub(status.model_limit);
-    let history_tokens = crate::prompts::estimate_wire_input_tokens(&candidate, 0);
-    // Translate only the measured provider-wire shortfall into a reduction of
-    // canonical history. The two representations need not have the same
-    // absolute size (Responses can replay saved items instead of content).
-    let available_history_tokens = history_tokens.saturating_sub(deficit);
-    let history_chars = candidate
-        .iter()
-        .map(|message| {
-            serde_json::to_string(message)
-                .map(|encoded| encoded.chars().count())
-                .unwrap_or(1)
-        })
-        .fold(0_usize, usize::saturating_add);
-    let budget_chars = if history_tokens == 0 {
-        0
-    } else {
-        history_chars
-            .saturating_mul(available_history_tokens)
-            .checked_div(history_tokens)
-            .unwrap_or(0)
-    };
-    let result = crate::turn::cloud::compaction::compact_tiered_impl_with_protection(
+    let mut candidate = std::borrow::Cow::Borrowed(history.as_slice());
+    if !staged_authority.is_empty() {
+        candidate.to_mut().extend_from_slice(staged_authority);
+    }
+    // The complete wire already exceeded its hard budget. Run the same
+    // mechanical pass without estimating or serializing canonical history again.
+    let result = crate::turn::cloud::compaction::compact_tiered_impl(
         &candidate,
-        budget_chars,
-        2_000,
+        0,
         CompactionTier::AggressivePrune,
-        4,
         protect,
     );
     let mut boundary = result.boundary?;
@@ -1379,7 +1354,7 @@ fn retain_latest_runtime_system_authority_by_kind(messages: &mut Vec<Value>) {
 pub(crate) struct MemoriaContext<'a> {
     /// Session id used for Memoria storage scope + cache-edit pin key.
     pub session_id: &'a str,
-    /// Model the main turn is calling — used to size char budgets. Auth
+    /// Model the main turn is calling — used to resolve input reserves. Auth
     /// (api_key / base_url / provider / headers) is not plumbed here because
     /// the summary client is constructed by the caller and injected below;
     /// this module stays decoupled from HTTP credentials.
@@ -1387,8 +1362,8 @@ pub(crate) struct MemoriaContext<'a> {
     /// Registry/model-config context window. `None` means use the generic
     /// 200K default; never infer this from the model name.
     pub context_window: Option<u32>,
-    /// Optional HTTP client for Memoria retrieval. `None` = skip retrieval,
-    /// fall back to pure truncation.
+    pub max_completion_tokens: Option<u32>,
+    /// Retrieval is optional and independent of summary inference.
     pub memoria_client: Option<&'a dyn MemoriaPort>,
     /// Optional summary LLM client. `None` = skip LLM summarization tier.
     pub summary_client: Option<&'a dyn astra_turn_core::cloud_summary::SummaryLlmClient>,
@@ -1396,232 +1371,33 @@ pub(crate) struct MemoriaContext<'a> {
     pub tier: CompactionTier,
 }
 
-/// Caller-side overrides for Memoria budget knobs that the context-window
-/// recovery path needs. The main turn path leaves every field `None` — the
-/// `MemoriaContext` then derives sensible defaults from the model budget and
-/// the `tier` on `MemoriaContext` itself. The emergency retry path (triggered
-/// by a prompt-too-long response) fills these in with tighter values.
-#[derive(Default)]
-pub(crate) struct BudgetOverrides {
-    pub budget_chars: Option<usize>,
-    pub keep_chars: Option<usize>,
-    pub keep_recent_turns: Option<usize>,
-    pub current_tokens: Option<usize>,
-    pub tier: Option<CompactionTier>,
-}
-
-/// Fully resolved budget values that Memoria needs. Produced either by
-/// deriving from the model or by applying caller overrides on top of the
-/// derived defaults.
-struct ResolvedBudget {
-    budget_chars: usize,
-    keep_chars: usize,
-    keep_recent_turns: usize,
-    current_tokens: usize,
-    tier: CompactionTier,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SerializedHistoryMeasurement {
-    chars: usize,
-    bytes: u64,
-}
-
-fn serialized_history_measurement(history: &[Value]) -> SerializedHistoryMeasurement {
-    history.iter().fold(
-        SerializedHistoryMeasurement { chars: 0, bytes: 0 },
-        |measurement, message| match serde_json::to_string(message) {
-            Ok(encoded) => SerializedHistoryMeasurement {
-                chars: measurement.chars.saturating_add(encoded.chars().count()),
-                bytes: measurement
-                    .bytes
-                    .saturating_add(u64::try_from(encoded.len()).unwrap_or(u64::MAX)),
-            },
-            Err(error) => {
-                astra_core::history_work::record_serialization_failure(
-                    astra_core::history_work::HistoryWorkSite::HistoryBudgetEstimationSerialization,
-                    &error,
-                );
-                SerializedHistoryMeasurement {
-                    chars: measurement.chars.saturating_add(1),
-                    ..measurement
-                }
-            }
-        },
-    )
-}
-
-fn history_budget_chars(
-    budget: &crate::prompts::ContextBudget,
-    fixed_context_tokens: usize,
-    history: &[Value],
-    history_tokens: usize,
-) -> usize {
-    let available_tokens = budget
-        .effective_input_limit()
-        .saturating_sub(fixed_context_tokens);
-    if available_tokens == 0 {
-        return 0;
-    }
-    if history_tokens == 0 {
-        return available_tokens.saturating_mul(4);
-    }
-
-    let measurement = serialized_history_measurement(history);
-    if astra_core::history_work::instrumentation_enabled() {
-        astra_core::history_work::record_operation(
-            astra_core::history_work::HistoryWorkSite::HistoryBudgetEstimationSerialization,
-            measurement.bytes,
-            u64::try_from(history.len()).unwrap_or(u64::MAX),
-            0,
+impl MemoriaContext<'_> {
+    pub async fn compact(&self, messages: &[Value], fixed_tokens: usize) -> CompactResult {
+        let budget = crate::prompts::budget_for_model_with_metadata(
+            Some(self.model_name),
+            self.context_window,
+            self.max_completion_tokens,
         );
-    }
-    let ascii_ceiling = history_tokens.saturating_mul(4);
-    available_tokens.saturating_mul(measurement.chars.min(ascii_ceiling)) / history_tokens
-}
-
-impl BudgetOverrides {
-    fn apply(self, base: ResolvedBudget) -> ResolvedBudget {
-        ResolvedBudget {
-            budget_chars: self.budget_chars.unwrap_or(base.budget_chars),
-            keep_chars: self.keep_chars.unwrap_or(base.keep_chars),
-            keep_recent_turns: self.keep_recent_turns.unwrap_or(base.keep_recent_turns),
-            current_tokens: self.current_tokens.unwrap_or(base.current_tokens),
-            tier: self.tier.unwrap_or(base.tier),
-        }
-    }
-}
-
-impl<'a> MemoriaContext<'a> {
-    fn context_budget(&self) -> crate::prompts::ContextBudget {
-        crate::prompts::budget_for_model_with_override(Some(self.model_name), self.context_window)
-    }
-
-    /// Run Memoria-based history compaction. Returns the full `CompactResult`
-    /// so callers can react to `boundary.is_some()` (e.g. for the P2
-    /// compaction context note).
-    pub async fn compact(
-        &self,
-        messages: &[Value],
-        system_messages: &[Value],
-        visible_tools: &[Value],
-    ) -> CompactResult {
-        self.compact_with_overrides(
-            messages,
-            system_messages,
-            visible_tools,
-            BudgetOverrides::default(),
-        )
-        .await
-    }
-
-    /// Same as [`Self::compact`] but accepts budget overrides for emergency
-    /// retry after a context-window error. Main-turn callers should prefer
-    /// [`Self::compact`] which uses model-derived defaults.
-    pub async fn compact_with_overrides(
-        &self,
-        messages: &[Value],
-        system_messages: &[Value],
-        visible_tools: &[Value],
-        overrides: BudgetOverrides,
-    ) -> CompactResult {
-        let uses_derived_history_budget = overrides.budget_chars.is_none();
-        let budget = self.context_budget();
-        // `current_tokens` is a pressure signal for Memoria retrieval; the
-        // authoritative compaction tier is `self.tier` (or the override). The
-        // cache-aware estimate just tunes retrieval aggressiveness, so we
-        // count tool schemas alongside messages for a single total.
-        let tool_schema_tokens: usize = visible_tools
-            .iter()
-            .map(crate::prompts::estimate_json_value_tokens)
-            .sum();
-        let cache_est = crate::prompts::estimate_tokens_cache_aware_split(
-            system_messages,
-            messages,
-            tool_schema_tokens,
-        );
-
-        let resolved = overrides.apply(ResolvedBudget {
-            // Memoria controls only the conversation working set. Stable
-            // system messages and tool schemas consume the same provider
-            // window, so reserve their concrete cost before deriving the
-            // history budget.
-            budget_chars: history_budget_chars(
-                &budget,
-                cache_est.cache_eligible_tokens,
-                messages,
-                cache_est.volatile_tokens,
-            ),
-            keep_chars: 2_000,
-            keep_recent_turns: budget.keep_recent_turns,
-            current_tokens: cache_est.total_tokens,
+        let config = MemoriaCompactConfig::default();
+        let params = MemoriaCompactParams {
+            budget_tokens: budget
+                .effective_input_limit()
+                .saturating_sub(fixed_tokens)
+                .saturating_sub(crate::prompts::MODEL_FRAMING_TOKENS),
             tier: self.tier,
-        });
-
-        let memoria_config = MemoriaCompactConfig::default();
-        let memoria_params = MemoriaCompactParams {
-            budget_chars: resolved.budget_chars,
-            keep_chars: resolved.keep_chars,
-            tier: resolved.tier,
-            keep_recent_turns: resolved.keep_recent_turns,
-            current_tokens: resolved.current_tokens,
+            keep_recent_turns: budget.keep_recent_turns,
+            fixed_tokens,
         };
-
-        let compact_config = CompactConfig::default();
-
-        let mut result = compact_with_memoria(
+        compact_with_memoria(
             messages,
             Some(self.session_id),
-            &memoria_config,
-            &memoria_params,
+            &config,
+            &params,
             self.memoria_client,
-            Some(&compact_config),
+            Some(&budget.compact_config),
             self.summary_client,
         )
-        .await;
-
-        // The char budget is derived from the observed chars/token density.
-        // Compaction itself can change that density (for example by replacing
-        // a large tool result with a short structured projection). Refine
-        // against the already-bounded output in the same operation so later
-        // turns do not repeatedly erode an unchanged conversation. The first
-        // pass is the only one over the original long history; refinements
-        // operate on the bounded working set and never repeat Memoria/LLM I/O.
-        if uses_derived_history_budget && result.boundary.is_some() {
-            for _ in 0..MAX_DERIVED_BUDGET_REFINEMENTS {
-                let refined_estimate = crate::prompts::estimate_tokens_cache_aware_split(
-                    system_messages,
-                    &result.messages,
-                    tool_schema_tokens,
-                );
-                let refined_budget_chars = history_budget_chars(
-                    &budget,
-                    refined_estimate.cache_eligible_tokens,
-                    &result.messages,
-                    refined_estimate.volatile_tokens,
-                );
-                if serialized_history_measurement(&result.messages).chars <= refined_budget_chars {
-                    break;
-                }
-
-                let refined = crate::turn::cloud::compaction::compact_tiered_impl(
-                    &result.messages,
-                    refined_budget_chars,
-                    resolved.keep_chars,
-                    resolved.tier,
-                    resolved.keep_recent_turns,
-                );
-                result.messages = refined.messages;
-                if refined.boundary.is_none() {
-                    break;
-                }
-                if let Some(boundary) = result.boundary.as_mut() {
-                    boundary.messages_after = result.messages.len();
-                }
-            }
-        }
-
-        result
+        .await
     }
 }
 
@@ -4171,13 +3947,18 @@ mod tests {
             history_summary: None,
         };
 
+        let fixed_tokens = compaction_fixed_tokens(
+            &[json!({"role": "system", "content": "fixed"})],
+            &[],
+            &[json!({"type": "function", "function": {"name": "lookup"}})],
+        );
         let observation = observe_context_compaction(
             "wire-1",
             CompactionKind::WireAssembly,
             &before,
             &result,
-            &[json!({"role": "system", "content": "fixed"})],
-            &[json!({"type": "function", "function": {"name": "lookup"}})],
+            fixed_tokens,
+            None,
             Some(
                 crate::prompts::budget_for_model_with_metadata(
                     Some("model"),
@@ -4204,6 +3985,23 @@ mod tests {
             astra_turn_core::chat_turn_sse_dispatch::ContextCompactionEffectiveness::Sufficient
         );
         assert!(observation.is_consistent());
+
+        // Without rewrite authority the exact same summary is a preamble.
+        // This must not inflate the reported savings or removed message count.
+        let mut local = result;
+        let summary = local.messages.remove(0);
+        let local_observation = observe_context_compaction(
+            "wire-1",
+            CompactionKind::WireAssembly,
+            &before,
+            &local,
+            fixed_tokens,
+            Some(&summary),
+            None,
+        )
+        .unwrap();
+        assert_eq!(local_observation.tokens_saved, observation.tokens_saved);
+        assert_eq!(local_observation.messages_after, observation.messages_after);
     }
 
     #[test]
@@ -4225,8 +4023,8 @@ mod tests {
                 CompactionKind::WireAssembly,
                 &messages,
                 &no_boundary,
-                &[],
-                &[],
+                0,
+                None,
                 None
             )
             .is_none()
@@ -4246,110 +4044,70 @@ mod tests {
                 CompactionKind::WireContextRetry,
                 &messages,
                 &unchanged,
-                &[],
-                &[],
+                0,
+                None,
                 None
             )
             .is_none()
         );
     }
 
-    #[test]
-    fn budget_overrides_default_is_all_none() {
-        // Default means "use the context's model-derived budget knobs" — the
-        // main path relies on this; a non-None default would silently change
-        // main-path behaviour.
-        let o = BudgetOverrides::default();
-        assert!(o.budget_chars.is_none());
-        assert!(o.keep_chars.is_none());
-        assert!(o.keep_recent_turns.is_none());
-        assert!(o.current_tokens.is_none());
-        assert!(o.tier.is_none());
-    }
-
-    #[test]
-    fn memoria_context_budget_uses_configured_context_window() {
+    #[tokio::test]
+    async fn sealed_history_keeps_the_same_budget_and_prefix_as_visible_history() {
+        use astra_core::model_wire::responses::CONTINUATION_KEY;
+        let mut history = vec![json!({"role":"user","content":"continue"})];
+        for text in ["earlier", "current"] {
+            history.push(
+                required_append_only_runtime_authority_message(
+                    text,
+                    RuntimeAuthorityKind::RuntimeContextSnapshot,
+                    astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
+                )
+                .unwrap()
+                .unwrap(),
+            );
+            history.push(json!({"role":"assistant","content":"acknowledged"}));
+        }
         let ctx = MemoriaContext {
-            session_id: "sid-1m",
-            model_name: "deepseek-v4-pro-official",
-            context_window: Some(1_000_000),
+            session_id: "budget",
+            model_name: "model",
+            context_window: Some(10_000),
+            max_completion_tokens: Some(1_000),
             memoria_client: None,
             summary_client: None,
-            tier: CompactionTier::Normal,
+            tier: CompactionTier::TrimSchemas,
         };
-
-        assert_eq!(ctx.context_budget().model_limit, 1_000_000);
-    }
-
-    #[test]
-    fn history_budget_reserves_system_and_tool_tokens_once() {
-        let budget = crate::prompts::budget_for_model_with_override(Some("model"), Some(10_000));
-        let ascii_history = vec![json!({"role": "user", "content": "a".repeat(39_970)})];
-        let policy = budget.window_policy();
-        assert_eq!(policy.reserved_output_tokens, 2_500);
-        assert_eq!(policy.reserved_summary_tokens, 1_800);
-        assert_eq!(policy.reserved_protocol_tokens, 300);
-        assert_eq!(budget.effective_input_limit(), 5_400);
-        let available = history_budget_chars(&budget, 1_500, &ascii_history, 10_000);
-        assert!(
-            (15_500..=15_600).contains(&available),
-            "fixed context must be subtracted once after resolving all policy reserves: {available}"
-        );
-        assert_eq!(
-            history_budget_chars(&budget, 20_000, &ascii_history, 10_000),
-            0,
-            "fixed context larger than the input window must not underflow"
-        );
-    }
-
-    #[test]
-    fn history_budget_uses_observed_token_density_without_language_special_cases() {
-        let budget = crate::prompts::budget_for_model_with_override(Some("model"), Some(10_000));
-        let dense_history = vec![json!({"role": "user", "content": "界".repeat(9_970)})];
-
-        let available = history_budget_chars(&budget, 1_500, &dense_history, 15_000);
-        assert!(
-            (2_550..=2_650).contains(&available),
-            "character budgets must reflect the estimator's observed density: {available}"
-        );
-    }
-
-    #[test]
-    fn history_budget_measurement_reuses_exact_nested_unicode_serialization() {
-        let history = vec![
-            json!({
-                "role": "user",
-                "content": {
-                    "text": "你好🚀",
-                    "parts": ["alpha", {"nested": true}]
-                }
-            }),
-            json!({"role": "assistant", "content": ["résumé", null, 42]}),
-        ];
-        let encoded = history
-            .iter()
-            .map(|message| serde_json::to_string(message).expect("serialize history value"))
-            .collect::<Vec<_>>();
-        let measurement = serialized_history_measurement(&history);
-
-        assert_eq!(
-            measurement.bytes,
-            encoded
-                .iter()
-                .map(|message| message.len() as u64)
-                .sum::<u64>()
-        );
-        assert_eq!(
-            measurement.chars,
-            encoded
-                .iter()
-                .map(|message| message.chars().count())
-                .sum::<usize>()
-        );
-        assert!(
-            measurement.bytes > measurement.chars as u64,
-            "UTF-8 byte accounting must not collapse to character count"
-        );
+        let fixed = [json!({"role":"system","content":"system"})];
+        let measure = |history: &[Value]| {
+            wire_budget_status_with_metadata(
+                history,
+                &[],
+                "model",
+                Some(10_000),
+                Some(1_000),
+                256,
+                None,
+            )
+        };
+        let plain = measure(&history);
+        history[2][CONTINUATION_KEY] = json!({"items":[{"type":"reasoning",
+            "_astra_sealed_item":{"ciphertext":"x".repeat(100_000)}}]});
+        let sealed = measure(&history);
+        assert_eq!(sealed.opaque_reasoning_bytes, 100_000);
+        assert_eq!(sealed.estimated_input_tokens, plain.estimated_input_tokens);
+        let result = ctx
+            .compact(&history, compaction_fixed_tokens(&fixed, &[], &[]))
+            .await;
+        assert!(result.boundary.is_none());
+        assert_eq!(result.messages, history);
+        let large = [json!({"role":"system","content":"x".repeat(40_000)})];
+        let result = ctx
+            .compact(&history, compaction_fixed_tokens(&large, &[], &[]))
+            .await;
+        assert!(result.boundary.is_some());
+        assert!(!result.messages.contains(&history[1]));
+        assert!(result.messages.contains(&history[2]));
+        assert!(result.messages.contains(&history[3]));
     }
 
     #[test]
@@ -4590,7 +4348,6 @@ mod tests {
             }));
         }
         let status = WireBudgetStatus {
-            opaque_estimated_tokens: 0,
             opaque_reasoning_bytes: 0,
             transport_metadata_bytes: 0,
             estimated_input_tokens: 4_000,
@@ -4625,7 +4382,6 @@ mod tests {
         }
         let history_tokens = crate::prompts::estimate_wire_input_tokens(&history, 0);
         let status = WireBudgetStatus {
-            opaque_estimated_tokens: 0,
             opaque_reasoning_bytes: 0,
             transport_metadata_bytes: 0,
             // The fixed portion includes a 500-token tool-schema surface.
@@ -4689,33 +4445,6 @@ mod tests {
             crate::prompts::estimate_json_value_tokens(&messages[0])
                 + crate::prompts::PER_MESSAGE_OVERHEAD
         );
-    }
-
-    #[test]
-    fn budget_overrides_merge_respects_caller_values() {
-        // The merge helper is the contract between context defaults and
-        // emergency-retry overrides. Each `Some(_)` must win; each `None`
-        // must fall through.
-        let base = ResolvedBudget {
-            budget_chars: 4000,
-            keep_chars: 2_000,
-            keep_recent_turns: 8,
-            current_tokens: 1_234,
-            tier: CompactionTier::CompactHistory,
-        };
-        let overrides = BudgetOverrides {
-            budget_chars: Some(3000),
-            keep_chars: None,
-            keep_recent_turns: Some(4),
-            current_tokens: Some(8_888),
-            tier: Some(CompactionTier::AggressivePrune),
-        };
-        let merged = overrides.apply(base);
-        assert_eq!(merged.budget_chars, 3000);
-        assert_eq!(merged.keep_chars, 2_000, "unset fields fall through");
-        assert_eq!(merged.keep_recent_turns, 4);
-        assert_eq!(merged.current_tokens, 8_888);
-        assert_eq!(merged.tier, CompactionTier::AggressivePrune);
     }
 
     #[test]

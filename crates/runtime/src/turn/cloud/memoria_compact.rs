@@ -5,10 +5,9 @@
 //!
 //! Architecture:
 //! ```text
-//! 1. Messages exceed budget threshold
-//! 2. Retrieve typed current-session memory as separate runtime context
-//! 3. Truncate old messages (keep recent turns)
-//! 4. Return a validated summary candidate; the existing canonical owner commits it
+//! 1. Retrieve eligible working memory as separate runtime context.
+//! 2. Reserve its token cost before reducing duplicate or superseded inputs.
+//! 3. If needed, return a summary candidate for the canonical owner.
 //! ```
 
 use serde_json::{Value, json};
@@ -58,26 +57,23 @@ impl Default for MemoriaCompactConfig {
 /// Parameters for a single compaction invocation.
 #[derive(Debug, Clone)]
 pub struct MemoriaCompactParams {
-    /// Total character budget for output messages.
-    pub budget_chars: usize,
-    /// Characters to keep from recent messages (high priority).
-    pub keep_chars: usize,
+    /// Input tokens available to history and retrieved working memory.
+    pub budget_tokens: usize,
     /// Compaction tier (affects aggressiveness).
     pub tier: CompactionTier,
     /// Number of recent turns to preserve.
     pub keep_recent_turns: usize,
-    /// Current token count before compaction.
-    pub current_tokens: usize,
+    /// Measured system and tool schema cost for retrieval eligibility.
+    pub fixed_tokens: usize,
 }
 
 impl Default for MemoriaCompactParams {
     fn default() -> Self {
         Self {
-            budget_chars: 0,
-            keep_chars: 0,
+            budget_tokens: 0,
             tier: CompactionTier::Normal,
             keep_recent_turns: 0,
-            current_tokens: 0,
+            fixed_tokens: 0,
         }
     }
 }
@@ -799,18 +795,6 @@ fn build_retrieved_working_memory_entries(
 }
 
 // ---------------------------------------------------------------------------
-// Unified budget for Memoria injection + LLM summary + truncated messages
-// ---------------------------------------------------------------------------
-
-#[must_use]
-fn adjusted_message_budget_chars(
-    budget_chars: usize,
-    memory_content_chars: usize,
-    summary_reserve_chars: usize,
-) -> usize {
-    budget_chars.saturating_sub(memory_content_chars.saturating_add(summary_reserve_chars))
-}
-
 /// Default retrieve query when the conversation yields no usable signals.
 const MEMORIA_RETRIEVE_QUERY_FALLBACK: &str = "current session state and open work";
 
@@ -915,13 +899,17 @@ pub fn memoria_compact_retrieve_query(messages: &[Value]) -> String {
     parts.join(". ") + "."
 }
 
+pub(crate) fn retrieved_memory_tokens(
+    entries: &[astra_turn_core::context_sources::MemoryEntry],
+) -> usize {
+    entries
+        .iter()
+        .map(|entry| entry.token_estimate as usize)
+        .fold(0, usize::saturating_add)
+}
+
 /// Compact messages using Memoria for session context.
-///
-/// Flow:
-/// 1. If below threshold, skip (return original)
-/// 2. Retrieve a bounded set of session working memories
-/// 3. Apply tier-based truncation
-/// 4. Optionally generate a typed runtime summary for this request
+/// Retrieval eligibility never gates mechanical reduction or summary generation.
 pub async fn compact_with_memoria(
     messages: &[Value],
     session_id: Option<&str>,
@@ -935,8 +923,10 @@ pub async fn compact_with_memoria(
     // compaction cannot retrieve memory; actual reads still recheck consent.
     let memory_source = match (client, session_id) {
         (Some(client), Some(sid))
-            if params.current_tokens >= config.min_tokens_for_retrieval
-                && params.tier != CompactionTier::Normal =>
+            if params.tier != CompactionTier::Normal
+                && (params.fixed_tokens >= config.min_tokens_for_retrieval
+                    || crate::prompts::estimate_message_batch_tokens(messages)
+                        >= config.min_tokens_for_retrieval - params.fixed_tokens) =>
         {
             Some((client, sid))
         }
@@ -969,22 +959,10 @@ pub async fn compact_with_memoria(
         config.max_memory_tokens,
         config.max_memories > 0 && memories.len() >= config.max_memories,
     );
-    let memory_chars = retrieved_memory_entries
-        .iter()
-        .map(|entry| {
-            usize::try_from(entry.token_estimate)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(4)
-        })
-        .fold(0_usize, usize::saturating_add);
-    let budget_chars = adjusted_message_budget_chars(params.budget_chars, memory_chars, 0);
-    let mut result = compact_tiered_impl(
-        messages,
-        budget_chars,
-        params.keep_chars,
-        params.tier,
-        params.keep_recent_turns,
-    );
+    let budget_tokens = params
+        .budget_tokens
+        .saturating_sub(retrieved_memory_tokens(&retrieved_memory_entries));
+    let mut result = compact_tiered_impl(messages, budget_tokens, params.tier, None);
     result.retrieved_memory_entries = retrieved_memory_entries;
     let count = messages
         .len()
@@ -992,13 +970,13 @@ pub async fn compact_with_memoria(
     if let Some(cfg) = compact_config
         && let Some(summary_client) = summary_client
         && cfg.should_summarize(params.tier)
-        && super::compaction::serialized_message_chars(&result.messages) > budget_chars
+        && crate::prompts::estimate_message_batch_tokens(&result.messages) > budget_tokens
         && super::compaction::prepare_conversation_summary(
             messages,
             count,
             astra_turn_core::cloud::history_summary::history_summary_message(String::new()),
             0,
-            (budget_chars / 4) as u64,
+            budget_tokens as u64,
             None,
             None,
         )
@@ -1009,16 +987,16 @@ pub async fn compact_with_memoria(
             summary_client,
         )
         .await
-        && summary.chars().count() <= cfg.summary_token_budget.saturating_mul(4).max(256)
+        && crate::prompts::estimate_str_tokens(&summary) <= cfg.summary_token_budget
     {
-        let count =
-            super::compaction::adjust_spill_boundary_for_tool_pairs(messages, messages.len());
+        // Install the same prefix that passed preflight. The summary must
+        // not consume the recent messages reserved by this invocation.
         if let Some((candidate, _)) = super::compaction::prepare_conversation_summary(
             messages,
             count,
             astra_turn_core::cloud::history_summary::history_summary_message(summary.clone()),
             0,
-            (budget_chars / 4) as u64,
+            budget_tokens as u64,
             None,
             None,
         ) {
@@ -1294,11 +1272,10 @@ mod tests {
         let msgs = vec![user("hello"), assistant("hi")];
         let config = MemoriaCompactConfig::default();
         let params = MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
+            budget_tokens: 2500,
             tier: CompactionTier::Normal,
             keep_recent_turns: 4,
-            current_tokens: 1000,
+            fixed_tokens: 1000,
         };
         let result = compact_with_memoria(
             &msgs,
@@ -1323,11 +1300,10 @@ mod tests {
         };
         let mock = MockMemoriaPort::new(vec![]);
         let mut params = MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
+            budget_tokens: 2500,
             tier: CompactionTier::TrimSchemas,
             keep_recent_turns: 4,
-            current_tokens: 1000, // Below threshold
+            fixed_tokens: 1000, // Below threshold
         };
 
         for (tokens, tier, session) in [
@@ -1335,7 +1311,7 @@ mod tests {
             (20_000, CompactionTier::Normal, Some("sess1")),
             (20_000, CompactionTier::TrimSchemas, None),
         ] {
-            params.current_tokens = tokens;
+            params.fixed_tokens = tokens;
             params.tier = tier;
             let result =
                 compact_with_memoria(&msgs, session, &config, &params, Some(&mock), None, None)
@@ -1364,11 +1340,10 @@ mod tests {
             ..Default::default()
         }]);
         let params = MemoriaCompactParams {
-            budget_chars: 10_000,
-            keep_chars: 2_000,
+            budget_tokens: 2500,
             tier: CompactionTier::CompactHistory,
             keep_recent_turns: 4,
-            current_tokens: 6_000,
+            fixed_tokens: 6_000,
         };
 
         let result = compact_with_memoria(
@@ -1398,11 +1373,10 @@ mod tests {
     #[tokio::test]
     async fn compaction_reports_budget_omissions_and_keeps_smaller_memories() {
         let params = MemoriaCompactParams {
-            budget_chars: 10_000,
-            keep_chars: 2_000,
+            budget_tokens: 2500,
             tier: CompactionTier::CompactHistory,
             keep_recent_turns: 4,
-            current_tokens: 6_000,
+            fixed_tokens: 6_000,
         };
         let working = |id: &str, content: String| MemoriaMemory {
             memory_id: id.into(),
@@ -1605,11 +1579,10 @@ mod tests {
                 ..Default::default()
             },
             &MemoriaCompactParams {
-                budget_chars: 10000,
-                keep_chars: 2000,
+                budget_tokens: 2500,
                 tier: CompactionTier::AggressivePrune,
                 keep_recent_turns: 4,
-                current_tokens: 6000,
+                fixed_tokens: 6000,
             },
             Some(&MockMemoriaPort::new(vec![])),
             Some(&CompactConfig {
@@ -1659,7 +1632,7 @@ mod tests {
             ..Default::default()
         }]);
         let summary = MockSummaryClient::failure();
-        let raw_budget = super::super::compaction::serialized_message_chars(&history) + 1;
+        let raw_budget = crate::prompts::estimate_message_batch_tokens(&history) + 1;
         let result = compact_with_memoria(
             &history,
             Some("session"),
@@ -1668,11 +1641,10 @@ mod tests {
                 ..Default::default()
             },
             &MemoriaCompactParams {
-                budget_chars: raw_budget,
-                keep_chars: 1000,
+                budget_tokens: raw_budget,
                 tier: CompactionTier::CompactHistory,
                 keep_recent_turns: 1,
-                current_tokens: 5000,
+                fixed_tokens: 5000,
             },
             Some(&memory),
             Some(&CompactConfig::default()),
@@ -1701,11 +1673,10 @@ mod tests {
             memoria.read_error = Some(error);
             let summary = MockSummaryClient::failure();
             let params = MemoriaCompactParams {
-                budget_chars: 10000,
-                keep_chars: 2000,
+                budget_tokens: 2500,
                 tier: CompactionTier::AggressivePrune,
                 keep_recent_turns: 4,
-                current_tokens: 6000,
+                fixed_tokens: 6000,
             };
             let result = compact_with_memoria(
                 &history_requiring_compaction(),
@@ -1807,11 +1778,10 @@ mod tests {
                 vec![]
             });
             let params = MemoriaCompactParams {
-                budget_chars: 10000,
-                keep_chars: 2000,
+                budget_tokens: 2500,
                 tier,
                 keep_recent_turns: 4,
-                current_tokens: 6000,
+                fixed_tokens: 6000,
             };
 
             let compact_config = CompactConfig {
@@ -1855,6 +1825,12 @@ mod tests {
             if summarized {
                 assert!(
                     result
+                        .messages
+                        .ends_with(&msgs[msgs.len() - params.keep_recent_turns * 2..]),
+                    "the accepted summary must preserve the reserved suffix"
+                );
+                assert!(
+                    result
                         .history_summary
                         .as_ref()
                         .unwrap()
@@ -1885,11 +1861,10 @@ mod tests {
             "### Primary Request\nContinue\n### Pending Tasks\nFinish\n### Current Work\nImplementation\n### Current State\nIn progress",
         );
         let params = MemoriaCompactParams {
-            budget_chars: super::super::compaction::serialized_message_chars(&messages) + 1,
-            keep_chars: 2000,
+            budget_tokens: crate::prompts::estimate_message_batch_tokens(&messages) + 1,
             tier: CompactionTier::AggressivePrune,
             keep_recent_turns: 4,
-            current_tokens: 6000,
+            fixed_tokens: 6000,
         };
         let result = compact_with_memoria(
             &messages,
@@ -1916,11 +1891,10 @@ mod tests {
         };
         let mock = MockMemoriaPort::new(vec![]);
         let params = MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
+            budget_tokens: 2500,
             tier: CompactionTier::AggressivePrune,
             keep_recent_turns: 4,
-            current_tokens: 6000,
+            fixed_tokens: 6000,
         };
 
         let compact_config = CompactConfig {
@@ -2046,28 +2020,6 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────────────────
-    // adjusted_message_budget_chars
-    // ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn adjusted_budget_basic() {
-        assert_eq!(adjusted_message_budget_chars(1000, 200, 100), 700);
-    }
-
-    #[test]
-    fn adjusted_budget_underflow_saturates() {
-        assert_eq!(adjusted_message_budget_chars(100, 500, 500), 0);
-    }
-
-    #[test]
-    fn adjusted_budget_zero_deductions() {
-        assert_eq!(adjusted_message_budget_chars(1000, 0, 0), 1000);
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // truncate_summary_for_budget
-    // ──────────────────────────────────────────────────────────
-
     #[tokio::test]
     async fn default_retrieve_scoped_typed_filters_memory_types_locally() {
         let client = MockMemoriaPort::new(vec![

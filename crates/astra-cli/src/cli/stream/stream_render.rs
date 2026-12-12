@@ -5683,6 +5683,9 @@ impl SseStreamObserver for CliSseObserver<'_> {
 #[async_trait::async_trait]
 impl SseEdgeWork for CliSseEdgeHost<'_> {
     type Control = CliSseControl;
+    fn foreground_wait_control(&self) -> Option<astra_tools::detach::ForegroundWaitControl> {
+        Some(self.executor.foreground_wait_control.clone())
+    }
     fn stream_observer_error(&self) -> Option<&'static str> {
         self.shared.stream_observer_error()
     }

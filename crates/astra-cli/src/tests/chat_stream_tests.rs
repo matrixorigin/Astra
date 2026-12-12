@@ -1750,6 +1750,7 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     }
     assert_eq!(observed_compactions.len(), 1);
     assert_eq!(observed_compactions[0].tokens_freed, 2000);
+    assert_eq!(observed_compactions[0].user_notice(), None);
     // A later physical exchange/recovery may repeat an already observed C1.
     // Conversion must deduplicate evidence, not ordinary equal-text messages.
     let replay = result

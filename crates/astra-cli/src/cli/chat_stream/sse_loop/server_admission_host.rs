@@ -1467,8 +1467,10 @@ impl CliServerAdmissionHost<'_> {
         &mut self,
         event: astra_turn_core::compaction_types::CompactionEvent,
     ) {
-        if !self.render_policy.is_silent() {
-            self.emit_headless_line(HeadlessStderrStyle::Dim, event.summary.clone());
+        if !self.render_policy.is_silent()
+            && let Some(notice) = event.user_notice()
+        {
+            self.emit_headless_line(HeadlessStderrStyle::Dim, notice.to_owned());
         }
         self.try_emit_stream_event(crate::cli::chat_stream::StreamEvent::Compaction(event));
     }

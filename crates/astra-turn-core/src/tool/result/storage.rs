@@ -1259,13 +1259,16 @@ fn build_replacement(
     let preview = if let Some(preview) = preview_override {
         preview
     } else {
-        default_preview = model_preview(persisted_content, TOOL_RESULT_PREVIEW_CHARS);
+        default_preview = model_preview(tool_name, persisted_content, TOOL_RESULT_PREVIEW_CHARS);
         &default_preview
     };
 
     // Try to cut at a newline for cleaner preview
     let preview = if let Some(nl_pos) = preview.rfind('\n') {
-        if preview_override.is_none() && nl_pos > TOOL_RESULT_PREVIEW_CHARS / 2 {
+        if preview_override.is_none()
+            && tool_name != "task_output"
+            && nl_pos > TOOL_RESULT_PREVIEW_CHARS / 2
+        {
             &preview[..nl_pos]
         } else {
             preview
@@ -1305,9 +1308,34 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
 /// taking the first bytes alone therefore turns a recoverable result into an
 /// avoidable extra `introspect` round. Keep this projection structural and
 /// bounded: it does not inspect user prose or infer a task-specific answer.
-fn model_preview(persisted: &str, budget: usize) -> String {
-    if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(persisted)
-        && object.get("content").and_then(Value::as_str).is_some()
+fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
+    let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
+        return truncate_preview(persisted, budget);
+    };
+    // Keep observation controls ahead of the unbounded log, regardless of
+    // the JSON map's key order. The artifact retains the original document.
+    if tool_name == "task_output"
+        && let Some(Value::String(output)) = object.remove("output")
+    {
+        // A delegated task title can itself be longer than the preview.
+        // The ID identifies the task and the title remains in the artifact.
+        object.remove("title");
+        let controls = Value::Object(object).to_string();
+        let header = format!("{controls}\nOutput preview:\n");
+        let remaining = budget.saturating_sub(header.chars().count());
+        // Reserve the omission marker. An indivisible edit anchor can still
+        // exceed the allowance, in which case retain only the controls.
+        let sample = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+            &output,
+            remaining.saturating_sub(64),
+        );
+        return if sample.chars().count() <= remaining {
+            format!("{header}{sample}")
+        } else {
+            truncate_preview(&controls, budget)
+        };
+    }
+    if object.get("content").and_then(Value::as_str).is_some()
         && object.get("links").and_then(Value::as_array).is_some()
     {
         let mut projection = serde_json::Map::new();
@@ -1928,6 +1956,34 @@ mod tests {
                 !projection.contains("introspect("),
                 "storage has no current reader authority; request assembly owns recovery instructions"
             );
+        }
+    }
+
+    #[test]
+    fn task_output_preview_keeps_control_fields_before_long_logs() {
+        let result = serde_json::json!({
+            "task_id": "build", "title": "long job ".repeat(TOOL_RESULT_PREVIEW_CHARS),
+            "output": format!("LOG_HEAD{}LOG_TAIL", "x".repeat(PERSIST_THRESHOLD_CHARS)),
+            "status": "running", "terminal": false, "output_revision": 771, "wait_result": "output"
+        });
+        let replacement = persist_tool_result_with_descriptor(
+            tempfile::tempdir().unwrap().path(),
+            "run",
+            "call",
+            "task_output",
+            &result.to_string(),
+        )
+        .unwrap()
+        .replacement;
+        for field in [
+            r#""status":"running""#,
+            r#""terminal":false"#,
+            r#""output_revision":771"#,
+            r#""wait_result":"output""#,
+            "LOG_HEAD",
+            "LOG_TAIL",
+        ] {
+            assert!(replacement.contains(field), "missing {field}");
         }
     }
 

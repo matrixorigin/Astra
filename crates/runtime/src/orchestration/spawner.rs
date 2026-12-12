@@ -1887,6 +1887,15 @@ fn applied_user_intents_from_payload(
     Some(intents)
 }
 
+// Run timestamps are UTC in storage. Reading an archived result or
+// refreshing its metrics must never restart its execution clock.
+fn durable_run_time(value: &str) -> Option<SystemTime> {
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+        .map(|time| time.and_utc().into())
+        .or_else(|_| chrono::DateTime::parse_from_rfc3339(value).map(SystemTime::from))
+        .ok()
+}
+
 fn durable_run_is_terminal(status: &str) -> bool {
     matches!(
         status,
@@ -2097,7 +2106,7 @@ fn durable_child_terminal_is_authoritative(status: &AgentStatus) -> bool {
 pub(crate) fn agent_status_to_progress_event(
     status: &AgentStatus,
     metrics: &SpawnedAgentMetrics,
-    started_at: SystemTime,
+    duration_ms: u64,
 ) -> Option<ProgressEventType> {
     match status {
         AgentStatus::Running { activity } => Some(ProgressEventType::Busy {
@@ -2108,10 +2117,6 @@ pub(crate) fn agent_status_to_progress_event(
             result,
             finish_reason,
         } => {
-            let duration_ms = started_at
-                .elapsed()
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
             // AgentStatus is the typed lifecycle authority. A non-empty
             // finish_reason may describe provenance (for example a durable
             // restore) rather than an interruption. Treat only canonical
@@ -2139,19 +2144,13 @@ pub(crate) fn agent_status_to_progress_event(
         AgentStatus::Interrupted {
             partial_result,
             finish_reason,
-        } => {
-            let duration_ms = started_at
-                .elapsed()
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            Some(ProgressEventType::Interrupted {
-                reason: finish_reason.clone(),
-                partial_summary: partial_result.clone(),
-                total_tool_calls: metrics.tool_calls,
-                total_tokens: (metrics.prompt_tokens, metrics.completion_tokens),
-                duration_ms,
-            })
-        }
+        } => Some(ProgressEventType::Interrupted {
+            reason: finish_reason.clone(),
+            partial_summary: partial_result.clone(),
+            total_tool_calls: metrics.tool_calls,
+            total_tokens: (metrics.prompt_tokens, metrics.completion_tokens),
+            duration_ms,
+        }),
         AgentStatus::Failed { error, .. } => Some(ProgressEventType::Failed {
             error: error.clone(),
         }),
@@ -2535,7 +2534,14 @@ pub struct SpawnedAgentState {
     pub prepared_execution: Option<PreparedSpawnIdentity>,
 }
 
-// SpawnedAgentInfo is re-exported from orchestration_types above.
+impl SpawnedAgentState {
+    pub(crate) fn duration_ms(&self) -> u64 {
+        self.ended_at
+            .unwrap_or_else(SystemTime::now)
+            .duration_since(self.started_at)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64)
+    }
+}
 
 impl From<&SpawnedAgentState> for SpawnedAgentInfo {
     fn from(state: &SpawnedAgentState) -> Self {
@@ -4012,7 +4018,16 @@ impl DynamicAgentSpawner {
                 state.applied_user_intents = applied_user_intents;
                 state.committed_frontier = Some(frontier);
                 state.work_revision = state.work_revision.saturating_add(1);
-                state.ended_at = durable_run_is_terminal(&run.status).then(SystemTime::now);
+                if durable_run_is_terminal(&run.status) {
+                    state.ended_at.get_or_insert_with(|| {
+                        run.terminal_at
+                            .as_deref()
+                            .and_then(durable_run_time)
+                            .unwrap_or_else(SystemTime::now)
+                    });
+                } else {
+                    state.ended_at = None;
+                }
                 // Same-run accounting is monotonic. A delayed observation
                 // may add evidence even when lifecycle and frontier agree.
                 state.metrics.tool_calls = state.metrics.tool_calls.max(run.total_tool_calls);
@@ -5055,8 +5070,13 @@ impl DynamicAgentSpawner {
                 status,
                 work_revision: run.run_generation.max(1),
                 messaging_address: None,
-                started_at: SystemTime::now(),
-                ended_at: durable_run_is_terminal(&run.status).then(SystemTime::now),
+                started_at: durable_run_time(&run.created_at).unwrap_or_else(SystemTime::now),
+                ended_at: durable_run_is_terminal(&run.status).then(|| {
+                    run.terminal_at
+                        .as_deref()
+                        .and_then(durable_run_time)
+                        .unwrap_or_else(SystemTime::now)
+                }),
                 metrics: SpawnedAgentMetrics {
                     tool_calls: run.total_tool_calls,
                     prompt_tokens: run.total_prompt_tokens,
@@ -6694,11 +6714,7 @@ impl DynamicAgentSpawner {
             return;
         };
         let event_type = agent_trace_terminal_event_type(status);
-        let duration_ms = state
-            .started_at
-            .elapsed()
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let duration_ms = state.duration_ms();
         let mut event = TraceEvent::new(
             Self::trace_event_id("agent_terminal", &[&state.run_id, event_type]),
             trace.session_id.clone(),
@@ -9429,7 +9445,7 @@ impl DynamicAgentSpawner {
         self.record_fanout_terminal_state(state).await;
         self.publish_background_agent_with_authority(state, authoritative);
         if let Some(event_type) =
-            agent_status_to_progress_event(&state.status, &state.metrics, state.started_at)
+            agent_status_to_progress_event(&state.status, &state.metrics, state.duration_ms())
         {
             let timestamp_epoch_ms = SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -9721,7 +9737,7 @@ impl DynamicAgentSpawner {
             }),
         );
         if let Some(event_type) =
-            agent_status_to_progress_event(&state.status, &state.metrics, state.started_at)
+            agent_status_to_progress_event(&state.status, &state.metrics, state.duration_ms())
         {
             let timestamp_epoch_ms = SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -9972,11 +9988,7 @@ impl DynamicAgentSpawner {
             .as_ref()
             .map(|trace| trace.user_id.clone());
         let mut event = {
-            let duration_ms = state
-                .started_at
-                .elapsed()
-                .map(|duration| duration.as_millis() as u64)
-                .unwrap_or(0);
+            let duration_ms = state.duration_ms();
             let metrics_completeness = Some(
                 if status == "cancelled" && state.metrics.coverage() == "unknown" {
                     "unknown_after_forced_cancellation"
@@ -10823,7 +10835,7 @@ impl DynamicAgentSpawner {
             self.publish_background_agent(state);
 
             let Some(event_type) =
-                agent_status_to_progress_event(&status, &state.metrics, state.started_at)
+                agent_status_to_progress_event(&status, &state.metrics, state.duration_ms())
             else {
                 return;
             };
@@ -12831,6 +12843,7 @@ pub(crate) mod tests {
         let other_parent = spawner.fanout_parent("unrelated-parent");
         let mut child = durable_run("child-run", 1, astra_core::STATUS_RUNNING);
         bind_durable_child_identity(&mut child, "reviewer".into());
+        child.created_at = "2026-01-01 01:00:00".into();
 
         assert_eq!(
             spawner.restore_durable_agent_runs(&[child.clone()]).await,
@@ -12845,6 +12858,7 @@ pub(crate) mod tests {
 
         child.status = astra_core::STATUS_FAILED.into();
         child.error_message = Some("review executor failed after restart".into());
+        child.terminal_at = Some("2026-01-01 01:00:30.500000".into());
         spawner
             .set_durable_agent_reconciler(Arc::new(StaticDurableReconciler {
                 runs: vec![child.clone()],
@@ -12865,6 +12879,8 @@ pub(crate) mod tests {
         // execution owner's consumed tombstone.
         spawner.completed_agents.write().await.clear();
         assert_eq!(spawner.restore_durable_agent_runs(&[child]).await, 1);
+        let restored = spawner.get_agent_state_any("reviewer").await.unwrap();
+        assert_eq!(restored.duration_ms(), 30_500);
         assert!(!parent.has_pending_direct_children());
         assert!(parent.take_completed_direct_children().is_empty());
         assert!(parent.has_direct_child_completion_history());
@@ -15625,7 +15641,7 @@ pub(crate) mod tests {
                 completion_tokens: 5,
                 ..Default::default()
             },
-            SystemTime::now(),
+            314,
         )
         .expect("interrupted status should emit progress");
 
@@ -15654,7 +15670,7 @@ pub(crate) mod tests {
                 completion_tokens: 5,
                 ..Default::default()
             },
-            SystemTime::now(),
+            314,
         )
         .expect("restored completed status should emit progress");
 
@@ -15677,7 +15693,7 @@ pub(crate) mod tests {
                 finish_reason: Some("budget_exhausted".to_string()),
             },
             &SpawnedAgentMetrics::default(),
-            SystemTime::now(),
+            314,
         )
         .expect("interrupted completion should emit progress");
 
@@ -16733,7 +16749,7 @@ pub(crate) mod tests {
             agent_status_to_progress_event(
                 &spawn_run_result_to_agent_status(&waiting),
                 &SpawnedAgentMetrics::default(),
-                SystemTime::now(),
+                314,
             ),
             Some(ProgressEventType::Waiting { reason }) if reason == "executor_offline"
         ));

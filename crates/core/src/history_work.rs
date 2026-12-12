@@ -68,14 +68,12 @@ pub enum HistoryWorkSite {
     RuntimeContextMaterialization,
     TurnTraceHistoryClone,
     PromptCacheHistoryScan,
-    HistoryBudgetEstimationSerialization,
     LlmWireTraceClone,
     LlmWireTraceHash,
     ProviderWireAssembly,
     ProviderBodySerialization,
     LlmCaptureArtifactClone,
     LlmCaptureArtifactSerialization,
-    ServerCompactionFixedContextClone,
     ServerToolPolicySchemaClone,
     ServerToolAdmissionSnapshotClone,
     DelegationContextClone,
@@ -117,7 +115,7 @@ pub enum HistoryWorkSite {
 }
 
 impl HistoryWorkSite {
-    const COUNT: usize = 97;
+    const COUNT: usize = 95;
 
     /// Current instrumented sites; retired producers do not retain zero-only entries.
     pub const ALL: [Self; Self::COUNT] = [
@@ -172,14 +170,12 @@ impl HistoryWorkSite {
         Self::RuntimeContextMaterialization,
         Self::TurnTraceHistoryClone,
         Self::PromptCacheHistoryScan,
-        Self::HistoryBudgetEstimationSerialization,
         Self::LlmWireTraceClone,
         Self::LlmWireTraceHash,
         Self::ProviderWireAssembly,
         Self::ProviderBodySerialization,
         Self::LlmCaptureArtifactClone,
         Self::LlmCaptureArtifactSerialization,
-        Self::ServerCompactionFixedContextClone,
         Self::ServerToolPolicySchemaClone,
         Self::ServerToolAdmissionSnapshotClone,
         Self::DelegationContextClone,
@@ -279,14 +275,12 @@ impl HistoryWorkSite {
             Self::RuntimeContextMaterialization => "runtime_context_materialization",
             Self::TurnTraceHistoryClone => "turn_trace_history_clone",
             Self::PromptCacheHistoryScan => "prompt_cache_history_scan",
-            Self::HistoryBudgetEstimationSerialization => "history_budget_estimation_serialization",
             Self::LlmWireTraceClone => "llm_wire_trace_clone",
             Self::LlmWireTraceHash => "llm_wire_trace_hash",
             Self::ProviderWireAssembly => "provider_wire_assembly",
             Self::ProviderBodySerialization => "provider_body_serialization",
             Self::LlmCaptureArtifactClone => "llm_capture_artifact_clone",
             Self::LlmCaptureArtifactSerialization => "llm_capture_artifact_serialization",
-            Self::ServerCompactionFixedContextClone => "server_compaction_fixed_context_clone",
             Self::ServerToolPolicySchemaClone => "server_tool_policy_schema_clone",
             Self::ServerToolAdmissionSnapshotClone => "server_tool_admission_snapshot_clone",
             Self::DelegationContextClone => "delegation_context_clone",
@@ -392,13 +386,11 @@ impl HistoryWorkSite {
             Self::RuntimeContextMaterialization => "runtime.context",
             Self::TurnTraceHistoryClone => "turn_core.turn_trace_collector",
             Self::PromptCacheHistoryScan => "turn_core.prompt_cache_diagnostics",
-            Self::HistoryBudgetEstimationSerialization => "runtime.turn.wire_assembly",
             Self::LlmWireTraceClone | Self::LlmWireTraceHash => "runtime.turn.llm_context",
             Self::ProviderWireAssembly | Self::ProviderBodySerialization => "runtime.turn.bridge",
             Self::LlmCaptureArtifactClone | Self::LlmCaptureArtifactSerialization => {
                 "runtime.turn.llm_capture"
             }
-            Self::ServerCompactionFixedContextClone => "runtime.server.compaction",
             Self::ServerToolPolicySchemaClone => "runtime.server.tool_policy",
             Self::ServerToolAdmissionSnapshotClone => "runtime.server.tool_admission_snapshot",
             Self::DelegationContextClone | Self::DelegationParentMessagesClone => {
@@ -476,7 +468,6 @@ impl HistoryWorkSite {
             | Self::DelegationParentMessagesClone => 5,
             Self::RuntimeContextMaterialization
             | Self::PromptCacheHistoryScan
-            | Self::HistoryBudgetEstimationSerialization
             | Self::CompactionHistoryClone
             | Self::CompactionHistorySerialization
             | Self::CloudHistoryGroupingClone
@@ -485,7 +476,6 @@ impl HistoryWorkSite {
             | Self::CliPromptContinuationSanitization
             | Self::CliPromptNormalizationClone
             | Self::CliPromptPayloadClone
-            | Self::ServerCompactionFixedContextClone
             | Self::ServerToolPolicySchemaClone
             | Self::ToolSchemaCacheStabilizationClone
             | Self::ToolSchemaWireSortSerialization => 6,
