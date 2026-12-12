@@ -153,13 +153,7 @@ pub(crate) fn initial_user_content(
             "model_input_modality_unsupported",
         ));
     }
-    let mut content = Vec::with_capacity(count + usize::from(!message.is_empty()));
-    if !message.is_empty() {
-        content.push(serde_json::json!({"type": "text", "text": message}));
-    }
-    // Exact shape, declared MIME and canonical Base64 were checked above.
-    content.extend(image_parts(parts).cloned());
-    Ok(serde_json::Value::Array(content))
+    Ok(astra_services::image_input::user_content(message, parts))
 }
 
 #[cfg(test)]

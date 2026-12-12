@@ -1,4 +1,4 @@
-//! Shared image-input limits for CLI clipboard reads and Server admission.
+//! Shared image input for CLI, Server admission and Run replay.
 
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_IMAGE_BYTES_ENV: &str = "ASTRA_IMAGE_MAX_BYTES";
@@ -20,6 +20,17 @@ fn decoded_payload_bytes(payload: &str) -> usize {
 
 pub fn image_parts(parts: &[serde_json::Value]) -> impl Iterator<Item = &serde_json::Value> {
     parts.iter().filter(|part| part["type"] == "image_url")
+}
+
+/// Build canonical user content from the submitted text and image parts.
+/// Admission owns validation. Other attachment types travel separately.
+pub fn user_content(text: &str, parts: &[serde_json::Value]) -> serde_json::Value {
+    let mut images = image_parts(parts).peekable();
+    if images.peek().is_none() {
+        return serde_json::Value::String(text.to_owned());
+    }
+    let text = (!text.is_empty()).then(|| serde_json::json!({"type":"text", "text":text}));
+    serde_json::Value::Array(text.into_iter().chain(images.cloned()).collect())
 }
 
 /// Count even malformed image parts. Admission validates their shape and Base64

@@ -23,8 +23,12 @@ Browsing history keeps your unsent images with the draft. Press Down to return
 to it. Adding an image to a recalled message creates a new draft. Any earlier
 unfinished draft returns after you send or discard the new one. Sent messages
 recall only their text. Paste images again to resend them. The message heading
-shows the image count, including for image-only messages. The local transcript
-records the count without copying clipboard image data into the message text.
+shows the image count, including for image-only messages. The transcript
+records the count. The timeline and journal digest label image-only messages
+so you can distinguish them from background activity.
+
+When local conversation history is saved, it includes the submitted images
+for session resume. Images stay separate from editable text and previews.
 
 You can send an image without text. If the session is busy, it waits like any
 other message. If the server confirms it rejected the upload before execution,

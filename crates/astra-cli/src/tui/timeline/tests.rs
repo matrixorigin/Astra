@@ -196,3 +196,42 @@ fn journal_views_preserve_guidance_identity_and_bound_previews() {
             .all(|turn| turn.user_input_preview.is_empty())
     );
 }
+
+#[test]
+#[serial_test::serial]
+fn journal_views_label_image_only_turns_but_leave_background_wakes_blank() {
+    use super::model::{JournalTurnSource, TurnSource};
+    use crate::cli::journal_digest::{DigestFocus, build_digest};
+    use astra_services::session_journal::{JournalEvent, JournalWriter};
+    let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let writer = JournalWriter::new(&sid).unwrap();
+    let image = serde_json::json!({"role":"user", "content":"", "image_count":1});
+    let turn = JournalEvent::turn(Some(&sid), 1, None, "", "ok", 0, 0, 0, 0)
+        .with_turn_inputs(&[image], &[]);
+    assert_eq!(turn.user_inputs(), [""]);
+    writer.append(&turn).unwrap();
+    writer
+        .append(&JournalEvent::turn(
+            Some(&sid),
+            2,
+            None,
+            "",
+            "wake",
+            0,
+            0,
+            0,
+            0,
+        ))
+        .unwrap();
+
+    let turns = JournalTurnSource::new().load(&sid).unwrap();
+    let label = "[Image-only message]";
+    assert_eq!(turns[0].user_inputs, [label]);
+    assert_eq!(turns[0].user_preview.as_deref(), Some(label));
+    assert!(turns[1].user_inputs.is_empty());
+    assert!(turns[1].user_preview.is_none());
+    let digest = build_digest(&sid, DigestFocus::All).unwrap();
+    assert_eq!(digest.turns[0].user_input_preview, label);
+    assert!(digest.turns[1].user_input_preview.is_empty());
+}

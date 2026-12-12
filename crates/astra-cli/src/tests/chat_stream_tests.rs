@@ -1700,15 +1700,16 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     let turn_start = std::time::Instant::now();
     let (event_tx, mut event_rx) = crate::cli::chat_stream::stream_event_channel();
 
+    let image = serde_json::json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
     let mut result = stream_chat_sse(ChatTurnParams {
         client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
         auth_owner: None,
-        message: "hi",
-        parts: vec![serde_json::json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}})],
-        user_intent: "hi",
+        message: "",
+        parts: vec![image.clone()],
+        user_intent: "",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
         input_work_unit_observations: &[],
@@ -1780,7 +1781,7 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     .unwrap();
 
     let opening = &result.run_transcript_messages[0];
-    assert_eq!(opening["content"], "hi");
+    assert_eq!(opening["content"], "");
     assert_eq!(opening["image_count"], 1);
     assert!(!opening.to_string().contains("base64"));
     assert!(
@@ -1824,7 +1825,7 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     let exit_code = crate::cli::command_router::finalize_one_shot_stream_result_with_request_lease(
         None,
         Some("test-model"),
-        "hi",
+        "",
         &mut result,
         turn_start,
         request_lease.as_ref(),
@@ -1836,7 +1837,11 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
             "sess-step-adopt",
         )
         .expect("late-bound canonical continuation");
-    assert_eq!(restored.last().unwrap()["content"], "Hello!");
+    assert_eq!(restored[0]["content"], serde_json::json!([image]));
+    assert_eq!(
+        crate::cli::session::session_continuation::history_pairs_from_messages(&restored),
+        [(String::new(), "Hello!".to_owned())]
+    );
     assert!(restored.iter().all(|message| message["role"] != "event"));
     let evidence = session_journal::read_journal("sess-step-adopt")
         .unwrap()

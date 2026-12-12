@@ -462,8 +462,10 @@ preview and the intent judge stop at the preceding human input even if it
 received no reply. On resume, the CLI keeps image-only requests as separate
 history entries with empty text, including failed turns and openings followed
 by guidance. A CLI journal turn omits `user_input` for a background wake and
-records an empty string for an image-only opening. The text summary identifies the image-only
-turn without copying image data into the hint or editable history.
+records an empty string for an image-only opening. The CLI canonical conversation
+commit preserves the same structured content as Server admission and Run replay.
+Text summaries identify image-only turns without copying image data into hints
+or editable history.
 The handoff retains the loop's current input, which steering may replace,
 without another audit-input copy. Restore reads the original text from that
 verified opening. The payload has no compatibility path for retired Controller

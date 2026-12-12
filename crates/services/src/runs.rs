@@ -2125,16 +2125,7 @@ pub struct RunInputOpening {
 
 impl RunInputOpening {
     pub fn user_content(&self) -> serde_json::Value {
-        if self.image_parts.is_empty() {
-            return serde_json::Value::String(self.original_input.clone());
-        }
-        let text = (!self.original_input.is_empty())
-            .then(|| serde_json::json!({"type":"text","text":self.original_input}));
-        serde_json::Value::Array(
-            text.into_iter()
-                .chain(self.image_parts.iter().cloned())
-                .collect(),
-        )
+        crate::image_input::user_content(&self.original_input, &self.image_parts)
     }
 }
 

@@ -416,7 +416,11 @@ async fn stream_chat_sse_inner(
                 ..Default::default()
             },
         })?;
-    if let Some(current) = messages.last_mut() {
+    // Only the new human input belongs in the run transcript. Project it
+    // before attaching images to the canonical conversation so the transcript
+    // never copies their bytes and the model never sees display metadata.
+    let root_initial_transcript_item = messages.last_mut().and_then(|current| {
+        astra_turn_types::mark_turn_message(current, &parent_turn_run_id);
         if agentic_loop_turn::is_runtime_reconciliation_turn(
             p.message,
             p.semantic_query_override,
@@ -426,25 +430,16 @@ async fn stream_chat_sse_inner(
                 current,
                 astra_turn_types::RuntimeMessageDelivery::EphemeralControl,
             );
+            return None;
         }
-        astra_turn_types::mark_turn_message(current, &parent_turn_run_id);
-    }
-    // Only the fresh user suffix starts this root execution transcript. The
-    // preceding prompt history is inherited context, not a new conversation
-    // item for this run.
-    let root_initial_transcript_item = messages
-        .last()
-        .filter(|message| astra_turn_types::is_human_user_message(message))
-        .map(|message| {
-            let mut item = message.clone();
-            // Only the transcript copy needs a count. Keep image bytes on
-            // the request and presentation metadata out of model history.
-            let count = astra_services::image_input::image_parts(&p.parts).count();
-            if count > 0 {
-                item["image_count"] = json!(count);
-            }
-            item
-        });
+        let mut item = current.clone();
+        let count = astra_services::image_input::image_parts(&p.parts).count();
+        if count > 0 {
+            item["image_count"] = json!(count);
+            current["content"] = astra_services::image_input::user_content(p.message, &p.parts);
+        }
+        Some(item)
+    });
 
     // ─── Context pre-fetch (disabled) ─────────────────────────────────────
     // Returns (all_schemas, mcp_runtime_schemas) so the edge executor can
