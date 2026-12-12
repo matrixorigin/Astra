@@ -849,6 +849,13 @@ pub(super) mod tests {
         .with_producer_scope(Some("server-run"))
     }
 
+    // Parallel account tests can rebind the process owner after the writer opens.
+    fn journal_events(state: &SessionState) -> Vec<session_journal::JournalEvent> {
+        let writer = state.journal.as_ref().expect("session journal");
+        session_journal::read_journal_for_owner(writer.owner_scope(), writer.session_id())
+            .expect("read the writer's journal")
+    }
+
     fn commit_primary_and_project_sidecars(
         state: &mut SessionState,
         line: &str,
@@ -1034,7 +1041,7 @@ pub(super) mod tests {
 
         let primary = commit_primary_turn(&mut state, "inspect", &mut result, Instant::now());
         assert!(primary.outcome.turn_persisted);
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         assert!(
             events
                 .iter()
@@ -1079,7 +1086,7 @@ pub(super) mod tests {
             .expect("durable turn should enqueue derived projections")
             .execute(false)
             .unwrap();
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         assert!(
             events
                 .iter()
@@ -1251,11 +1258,7 @@ pub(super) mod tests {
                 .contains("does not match")
         );
         assert!(commit.deferred_sidecars.is_none());
-        assert!(
-            session_journal::read_journal("writer-session")
-                .unwrap()
-                .is_empty()
-        );
+        assert!(journal_events(&state).is_empty());
     }
 
     #[test]
@@ -1417,7 +1420,7 @@ pub(super) mod tests {
         sidecars.execute(false).unwrap();
         sidecars.execute(true).unwrap();
 
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         assert_eq!(
             events
                 .iter()
@@ -1478,7 +1481,7 @@ pub(super) mod tests {
         let expected = serde_json::to_value(result.turn_diagnostics.as_ref().unwrap()).unwrap();
         commit_primary_and_project_sidecars(&mut state, "git status", &mut result, Instant::now());
 
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         let event = events
             .iter()
             .find(|event| event.event_type == session_journal::JournalEventType::TurnEvaluation)
@@ -1527,8 +1530,7 @@ pub(super) mod tests {
         );
         assert!(primary.outcome.turn_persisted);
 
-        let items = session_journal::read_journal(&sid)
-            .expect("journal should be readable")
+        let items = journal_events(&state)
             .into_iter()
             .filter_map(|event| event.transcript_item)
             .collect::<Vec<_>>();
@@ -1671,7 +1673,7 @@ pub(super) mod tests {
 
         commit_primary_and_project_sidecars(&mut state, "continue", &mut result, Instant::now());
 
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         let turn_event = events
             .iter()
             .find(|event| event.event_type == session_journal::JournalEventType::Turn)
@@ -1827,7 +1829,7 @@ pub(super) mod tests {
                 .is_empty(),
             "checkpoint index must not reference rolled-back checkpoint"
         );
-        let events = session_journal::read_journal(&sid).expect("journal should remain readable");
+        let events = journal_events(&state);
         assert!(
             !events.iter().any(|event| matches!(
                 event.event_type,
