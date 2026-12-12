@@ -10,9 +10,7 @@ use crate::cli::session::session_state::SessionState;
 use crate::cli::session::session_state::{ExplainMode, ExplainSlashCommand};
 use crate::tui::bottom_pane::BottomPane;
 use crate::tui::bottom_pane::list_selection_view::{ListSelectionView, SelectionItem};
-use crate::tui::bottom_pane::view::{
-    BottomPaneView, ProjectInstructionsAction, StatsPanel, ViewResult,
-};
+use crate::tui::bottom_pane::view::{ProjectInstructionsAction, StatsPanel, ViewResult};
 use crate::tui::history_cell::system::SystemCell;
 use crate::tui::terminal::TerminalGuard;
 
@@ -33,6 +31,8 @@ pub(crate) enum SlashResult {
     /// The event loop owns the registry so this route cannot accidentally
     /// create a second task model or lose session-bound local projections.
     OpenBackgroundTasks,
+    /// Reuse the supervised discovery task that also populates the `$` popup.
+    RefreshSkills,
     StartWork(Box<WorkStartRequest>),
     BackgroundRead(Box<SlashBackgroundRead>),
     Exit,
@@ -137,6 +137,19 @@ impl SlashResult {
 /// can complete after the user keeps composing without borrowing UI state
 /// across a network wait.
 pub(crate) enum SlashBackgroundRead {
+    Config,
+    ModelInfo {
+        api: astra_thin_client::ThinClient,
+        auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
+        owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
+        name: String,
+        current: Option<Box<crate::cli::session::session_state::SessionModelChoice>>,
+        attachment_epoch: u64,
+    },
+    Diff {
+        root: std::path::PathBuf,
+        args: String,
+    },
     Clipboard {
         text: String,
         success_message: String,
@@ -381,16 +394,6 @@ impl<'a> DispatchContext<'a> {
     fn show_error(&mut self, msg: String) {
         self.chat_widget.commit_system(SystemCell::error(msg));
     }
-
-    fn open_view(&mut self, msg: impl Into<String>, view: Box<dyn BottomPaneView>) {
-        self.show_response(msg.into());
-        self.bottom_pane.push_view(view);
-    }
-
-    fn open_deferred_view(&mut self, msg: impl Into<String>, view: Box<dyn BottomPaneView>) {
-        self.show_response(msg.into());
-        self.bottom_pane.push_view(view);
-    }
 }
 
 /// Parse and dispatch a slash command. Returns how the caller should proceed.
@@ -495,7 +498,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                     );
                     SlashResult::Handled
                 }
-                "info" => handle_model_info(ctx, rest).await,
+                "info" => handle_model_info(ctx, rest),
                 "clear" => handle_model_clear(ctx).await,
                 // Everything else is the `/model <name>` shorthand.
                 _ => {
@@ -509,20 +512,14 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
 
         "/work" => match work_command_route(args) {
             WorkCommandRoute::Catalog => {
-                ctx.show_response(
-                    "Loading Work… choose a task to view or continue, or use `/work start <goal>` to begin one."
-                        .to_string(),
-                );
+                ctx.show_response("Loading saved Work…".into());
                 SlashResult::background_read(SlashBackgroundRead::WorkCatalog {
                     api: ctx.api.clone(),
                     profile: ctx.profile.map(str::to_owned),
                     cursor: None,
                 })
             }
-            WorkCommandRoute::Tasks => {
-                ctx.show_response("Opened tasks for this conversation".to_string());
-                SlashResult::OpenWorkTasks
-            }
+            WorkCommandRoute::Tasks => SlashResult::OpenWorkTasks,
             WorkCommandRoute::Execution => {
                 let Some(session_id) = ctx
                     .state
@@ -532,7 +529,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                     .map(str::to_owned)
                 else {
                     ctx.show_error(
-                        "This conversation has no Work yet. Use `/work start <goal>` to track it, or `/work` to choose an existing task; execution becomes available after a Work is selected."
+                        "Select saved Work with /work or start tracking a goal with /work start <goal>."
                             .to_string(),
                     );
                     return SlashResult::Handled;
@@ -545,10 +542,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 })
             }
             WorkCommandRoute::MissingGoal => {
-                ctx.show_info(
-                    "Start a tracked task in this TUI. Example: `/work start Fix the flaky API test`"
-                        .to_string(),
-                );
+                ctx.show_error("Add a goal, e.g. /work start Fix the flaky API test".into());
                 SlashResult::Handled
             }
             WorkCommandRoute::Start(goal) => {
@@ -623,17 +617,14 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             }
             WorkCommandRoute::Unsupported => {
                 ctx.show_error(
-                    "Usage: /work [start <goal> | list | status | continue <work-id> <message> | execution | retry <request-id>]".to_string(),
+                    "Use /work to browse saved Work or /work start <goal> to begin.".into(),
                 );
                 SlashResult::Handled
             }
         },
 
         "/tasks" => match background_tasks_command_route(args) {
-            BackgroundTasksCommandRoute::Open => {
-                ctx.show_response("Opened background tasks".to_string());
-                SlashResult::OpenBackgroundTasks
-            }
+            BackgroundTasksCommandRoute::Open => SlashResult::OpenBackgroundTasks,
             BackgroundTasksCommandRoute::Unsupported => {
                 ctx.show_error("Usage: /tasks".to_string());
                 SlashResult::Handled
@@ -641,9 +632,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
         },
 
         "/agent" if matches!(args.trim(), "" | "list") => {
-            if crate::tui::agent_view::open_agents_view(ctx.chat_widget, ctx.bottom_pane) {
-                ctx.show_response("Opened agent monitor".to_string());
-            } else {
+            if !crate::tui::agent_view::open_agents_view(ctx.chat_widget, ctx.bottom_pane) {
                 ctx.show_info(
                     "No agent runs yet. Active and recent delegated work will appear here."
                         .to_string(),
@@ -662,53 +651,13 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
 
         // ── Stats ───────────────────────────────────────────────────
         "/stats" => {
-            if !args.is_empty() {
-                // Direct subcommand: /stats history, /stats tools, etc.
-                show_stats_view(args, ctx.state, ctx.bottom_pane);
-                return SlashResult::Handled;
+            if args.is_empty() {
+                ctx.bottom_pane.push_view(Box::new(stats_picker()));
+            } else if let Some(panel) = stats_panel(args) {
+                show_stats_view(panel, ctx.state, ctx.bottom_pane);
+            } else {
+                ctx.show_error("Unknown statistics view. Use /stats to choose a view.".into());
             }
-            let items = vec![
-                SelectionItem {
-                    name: "Session overview".into(),
-                    description: Some("Current session: turns, tokens, cost, duration".into()),
-                    is_current: false,
-                },
-                SelectionItem {
-                    name: "History".into(),
-                    description: Some("Stats across recent sessions".into()),
-                    is_current: false,
-                },
-                SelectionItem {
-                    name: "Tools".into(),
-                    description: Some("Tool call performance dashboard".into()),
-                    is_current: false,
-                },
-                SelectionItem {
-                    name: "Cost".into(),
-                    description: Some("Token cost breakdown".into()),
-                    is_current: false,
-                },
-                SelectionItem {
-                    name: "Health".into(),
-                    description: Some("Tool health status".into()),
-                    is_current: false,
-                },
-                SelectionItem {
-                    name: "Learn".into(),
-                    description: Some("Learning insights: entities, patterns, drift".into()),
-                    is_current: false,
-                },
-            ];
-            let view = ListSelectionView::new(items, Some("Stats — choose a view:".into()))
-                .with_results(vec![
-                    ViewResult::Stats(StatsPanel::Overview),
-                    ViewResult::Stats(StatsPanel::History),
-                    ViewResult::Stats(StatsPanel::Tools),
-                    ViewResult::Stats(StatsPanel::Cost),
-                    ViewResult::Stats(StatsPanel::Health),
-                    ViewResult::Stats(StatsPanel::Learn),
-                ]);
-            ctx.open_view("Opened stats picker", Box::new(view));
             SlashResult::Handled
         }
 
@@ -716,22 +665,37 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
         "/skill" => {
             match skill_command_route(args) {
                 SkillCommandRoute::Browse => {
-                    let skill_count = ctx
+                    if ctx
                         .state
                         .unified_skill_registry
                         .all_manifests()
                         .iter()
-                        .filter(|manifest| manifest.user_invocable)
-                        .count();
-                    ctx.bottom_pane.start_composer_draft("$");
-                    ctx.show_response(format!(
-                        "Opened skills · {skill_count} available · type to filter"
-                    ));
+                        .any(|manifest| manifest.user_invocable)
+                    {
+                        ctx.bottom_pane.start_composer_draft("$");
+                    } else {
+                        ctx.show_info(NO_SKILLS.into());
+                    }
                 }
-                SkillCommandRoute::Unsupported => ctx.show_error(
-                    "This skill action has no workbench flow. Available here: `/skill` or `$` to browse and activate a skill."
-                        .to_string(),
-                ),
+                SkillCommandRoute::List(query) => {
+                    match skill_picker(&ctx.state.unified_skill_registry, query) {
+                        Some(picker) => ctx.bottom_pane.push_view(Box::new(picker)),
+                        None if query.is_some() => ctx.show_info(
+                            "No matching skills. Try fewer words or browse /skill list.".into(),
+                        ),
+                        None => ctx.show_info(NO_SKILLS.into()),
+                    }
+                }
+                SkillCommandRoute::Info(name) => {
+                    match skill_info_view(&ctx.state.unified_skill_registry, name) {
+                        Some(view) => ctx.bottom_pane.push_view(Box::new(view)),
+                        None => ctx.show_error(
+                            "Skill unavailable. Use /skill list to find its exact name.".into(),
+                        ),
+                    }
+                }
+                SkillCommandRoute::Refresh => return SlashResult::RefreshSkills,
+                SkillCommandRoute::Invalid(usage) => ctx.show_error(usage.into()),
             }
             SlashResult::Handled
         }
@@ -744,18 +708,16 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
 
             match parse_permission_command(args) {
                 PermissionCommandAction::ChooseMode => {
-                    ctx.open_view(
-                        "Opened permission mode picker",
-                        Box::new(build_permission_mode_picker(ctx.state.perm_manager.mode())),
-                    );
+                    ctx.bottom_pane
+                        .push_view(Box::new(build_permission_mode_picker(
+                            ctx.state.perm_manager.mode(),
+                        )));
                     SlashResult::Handled
                 }
                 PermissionCommandAction::SetMode(mode) => {
                     if permission_mode_requires_confirmation(mode) {
-                        ctx.open_view(
-                            "Confirm Bypass permission mode",
-                            Box::new(build_permission_mode_confirmation(mode)),
-                        );
+                        ctx.bottom_pane
+                            .push_view(Box::new(build_permission_mode_confirmation(mode)));
                     } else {
                         ctx.state.perm_manager.set_mode(mode);
                         crate::cli::plan::plan_lifecycle::clear_pending_local_plan_entry_if_inactive(
@@ -768,13 +730,10 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 PermissionCommandAction::ShowRules => {
                     use crate::tui::bottom_pane::info_view::InfoView;
                     let summary = ctx.state.perm_manager.rules_summary();
-                    ctx.open_view(
-                        "Opened permission rules",
-                        Box::new(InfoView::from_plain(
-                            "Permission Rules",
-                            summary.lines().map(|l| l.to_string()).collect(),
-                        )),
-                    );
+                    ctx.bottom_pane.push_view(Box::new(InfoView::from_plain(
+                        "Permission Rules",
+                        summary.lines().map(|l| l.to_string()).collect(),
+                    )));
                     SlashResult::Handled
                 }
                 PermissionCommandAction::TrustWorkspace => {
@@ -797,30 +756,32 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 }
                 PermissionCommandAction::ShowTrace => {
                     use crate::tui::bottom_pane::info_view::InfoView;
-                    let lines = astra_turn_core::permission::audit::format_snapshot_lines(50);
-                    ctx.open_view(
-                        "Opened permission trace",
-                        Box::new(InfoView::from_plain("Permission Trace", lines)),
+                    let mut lines = astra_turn_core::permission::audit::format_snapshot_lines(50);
+                    lines.push(
+                        "Review the current mode and workspace rules with /allow rules.".into(),
                     );
+                    ctx.bottom_pane
+                        .push_view(Box::new(InfoView::from_plain("Permission Trace", lines)));
                     SlashResult::Handled
                 }
                 PermissionCommandAction::ExportTrace(path) => {
                     let lines = astra_turn_core::permission::audit::snapshot_redacted_jsonl_lines();
-                    let body = if lines.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}\n", lines.join("\n"))
-                    };
-                    match tokio::fs::write(path, body).await {
-                        Ok(()) => ctx.show_response(format!("Permission trace exported to {path}")),
+                    match export_permission_trace(std::path::Path::new(path), &lines).await {
+                        Ok(0) => ctx.show_info(
+                            "No permission events to export. The destination was left unchanged."
+                                .into(),
+                        ),
+                        Ok(count) => ctx.show_response(format!(
+                            "Permission trace exported to {path} ({count} redacted events)."
+                        )),
                         Err(err) => {
-                            ctx.show_error(format!("Failed to export permission trace: {err}"));
+                            ctx.show_error(format!("Failed to export permission trace: {err}"))
                         }
                     }
                     SlashResult::Handled
                 }
                 PermissionCommandAction::MissingTraceExport => {
-                    ctx.show_error("Missing export path".to_string());
+                    ctx.show_error("Usage: /allow trace --export <path>".into());
                     SlashResult::Handled
                 }
                 PermissionCommandAction::Unknown(args) => {
@@ -1049,10 +1010,9 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                         astra_services::session_journal::current_journal_dir_override(),
                 })
             } else {
-                ctx.open_view(
-                    "Opened context panel",
-                    Box::new(ContextPanelView::new(breakdown)),
-                );
+                ctx.show_response("Opened context panel".into());
+                ctx.bottom_pane
+                    .push_view(Box::new(ContextPanelView::new(breakdown)));
                 SlashResult::Handled
             }
         }
@@ -1128,16 +1088,10 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
         // ── /config (the workbench editor) ────────────────────────────
         "/config" => match config_command_route(args) {
             Ok(ConfigCommandRoute::Panel) => {
-                use crate::tui::bottom_pane::config_edit_view::ConfigEditView;
-                let cfg = astra_config::runtime_config::RuntimeConfig::load();
-                ctx.open_view("Opened config editor", Box::new(ConfigEditView::new(cfg)));
-                SlashResult::Handled
+                SlashResult::background_read(SlashBackgroundRead::Config)
             }
             Ok(ConfigCommandRoute::Unsupported) => {
-                ctx.show_error(
-                    "This config form has no workbench action. Use `/config` to edit runtime configuration."
-                        .to_string(),
-                );
+                ctx.show_error("Use /config to edit user or project settings.".to_string());
                 SlashResult::Handled
             }
             Err(usage) => {
@@ -1145,6 +1099,23 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 SlashResult::Handled
             }
         },
+
+        // ── Worktrees (TUI-native) ──────────────────────────────────
+        "/diff" => {
+            if matches!(args.trim(), "help" | "-h" | "--help") {
+                ctx.show_info(
+                    "Usage: /diff [staged|unstaged|stat|show <rev>] [path…] · opens a bounded, read-only Git view."
+                        .into(),
+                );
+                return SlashResult::Handled;
+            }
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            ctx.show_response("Loading Git diff…".into());
+            SlashResult::background_read(SlashBackgroundRead::Diff {
+                root,
+                args: args.to_owned(),
+            })
+        }
 
         // ── Worktrees (TUI-native) ──────────────────────────────────
         "/worktrees" => {
@@ -1231,7 +1202,6 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             let trimmed = args.trim();
             if trimmed.is_empty() {
                 let snapshot = session_hub_snapshot(ctx.state);
-                ctx.show_response("Loading session overview…".into());
                 return SlashResult::background_read(SlashBackgroundRead::SessionHub {
                     snapshot: Box::new(snapshot),
                 });
@@ -1254,7 +1224,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                     ),
                 )),
                 "status" => {
-                    ctx.show_error("Use /session status to check this conversation.".into());
+                    ctx.show_error("Usage: /session status [details]".into());
                     SlashResult::Handled
                 }
                 "list" => {
@@ -1321,7 +1291,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 }
                 _ => {
                     ctx.show_error(
-                        "This session action is not available in the workbench. Use `/session` for the available session views."
+                        "Unknown session action. Type /session and a space to browse actions."
                             .to_string(),
                     );
                     SlashResult::Handled
@@ -1334,11 +1304,9 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             match &ctx.state.last_response {
                 Some(resp) if !resp.is_empty() => {
                     let n = resp.chars().count();
-                    let preview: String = resp.chars().take(60).collect();
-                    let suffix = if n > 60 { "…" } else { "" };
                     return SlashResult::background_read(SlashBackgroundRead::Clipboard {
                         text: resp.clone(),
-                        success_message: format!("Copied {n} chars: {preview}{suffix}"),
+                        success_message: format!("Copied the last reply ({n} characters)."),
                     });
                 }
                 _ => ctx.show_info("No response to copy".into()),
@@ -1347,40 +1315,17 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
         }
 
         "/info" => {
-            use crate::tui::bottom_pane::info_view::InfoView;
-
-            let model = ctx.state.model.as_deref().unwrap_or("<unset>");
-            let session = ctx.state.session_id.as_deref().unwrap_or("<none>");
-            let perm = ctx.state.perm_manager.mode().chip_text().to_owned();
-            let skills = ctx.state.unified_skill_registry.len();
-            let version = env!("CARGO_PKG_VERSION");
-            let recent_tools = if ctx.state.recent_tools.is_empty() {
-                "<none>".to_string()
+            if args.is_empty() {
+                let view = system_info_view(
+                    &session_hub_snapshot(ctx.state),
+                    &ctx.bottom_pane.footer,
+                    ctx.width,
+                    false,
+                );
+                ctx.bottom_pane.push_view(Box::new(view));
             } else {
-                ctx.state
-                    .recent_tools
-                    .iter()
-                    .take(8)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-
-            let pairs: Vec<(&str, String)> = vec![
-                ("version", format!("astra v{version}")),
-                ("session", session.to_string()),
-                ("model", model.to_string()),
-                ("permission", perm),
-                ("skills loaded", skills.to_string()),
-                ("turn", ctx.state.turn.to_string()),
-                ("recent tools", recent_tools),
-                ("context width", format!("{} cols", ctx.width)),
-            ];
-
-            ctx.open_view(
-                "Opened system info",
-                Box::new(InfoView::from_key_value("System Info", pairs).with_reopen("/info")),
-            );
+                ctx.show_error("Usage: /info".into());
+            }
             SlashResult::Handled
         }
 
@@ -1400,116 +1345,56 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             }
         },
 
-        // ── Instructions — subcommand menu or direct action ─────────
+        // The picker and explicit commands share the same typed outcomes.
         "/instructions" => {
-            use crate::tui::bottom_pane::info_view::InfoView;
-            match args {
-                "" => {
-                    let cwd = std::env::current_dir().unwrap_or_default();
-                    let inst_path = cwd.join(".astra").join("instructions.md");
-
-                    let file_info = if let Ok(meta) = tokio::fs::metadata(&inst_path).await {
-                        let size = meta.len();
-                        let age = meta
-                            .modified()
-                            .ok()
-                            .and_then(|t| {
-                                let s = t.elapsed().ok()?.as_secs();
-                                Some(if s < 60 {
-                                    format!("{s}s ago")
-                                } else if s < 3600 {
-                                    format!("{}m ago", s / 60)
-                                } else if s < 86400 {
-                                    format!("{}h ago", s / 3600)
-                                } else {
-                                    format!("{}d ago", s / 86400)
-                                })
-                            })
-                            .unwrap_or_else(|| "?".into());
-                        format!("{size}B, {age}")
-                    } else {
-                        "file not found".into()
-                    };
-
-                    let status = if let Some(ref pi) = ctx.state.project_instructions {
-                        let lc = pi.lines().count();
-                        format!("✓ loaded ({lc} lines) · {file_info}")
-                    } else {
-                        format!("✗ not loaded · {file_info}")
-                    };
-
-                    let items = vec![
-                        SelectionItem {
-                            name: "Show".into(),
-                            description: Some(status),
-                            is_current: false,
-                        },
-                        SelectionItem {
-                            name: "Reload".into(),
-                            description: Some(format!("Reload from {}", inst_path.display())),
-                            is_current: false,
-                        },
-                        SelectionItem {
-                            name: "Off".into(),
-                            description: Some("Disable instructions for this session".into()),
-                            is_current: false,
-                        },
-                    ];
-                    ctx.open_view(
-                        "Opened project instructions",
-                        Box::new(
-                            ListSelectionView::new(items, Some("Project Instructions:".into()))
-                                .with_results(vec![
-                                    ViewResult::Instructions(ProjectInstructionsAction::Show),
-                                    ViewResult::Instructions(ProjectInstructionsAction::Reload),
-                                    ViewResult::Instructions(ProjectInstructionsAction::Disable),
-                                ]),
-                        ),
-                    );
-                    SlashResult::Handled
-                }
-                "show" => {
-                    if let Some(ref pi) = ctx.state.project_instructions {
-                        let line_count = pi.lines().count();
-                        let title = format!("Project Instructions ({line_count} lines)");
-                        ctx.open_view(
-                            "Opened project instructions",
-                            Box::new(
-                                InfoView::from_plain(
-                                    &title,
-                                    pi.lines().map(|l| format!("  {l}")).collect(),
-                                )
-                                .with_reopen("/instructions"),
-                            ),
-                        );
-                    } else {
-                        ctx.show_info("No project instructions loaded. Create .astra/instructions.md in your project root.".into());
+            if args.is_empty() {
+                let status = match &ctx.state.project_instructions {
+                    Some(text) => format!("{} lines loaded", text.lines().count()),
+                    None => "No instructions loaded".into(),
+                };
+                let items = vec![
+                    SelectionItem {
+                        name: "Show".into(),
+                        description: Some(status),
+                        is_current: false,
+                    },
+                    SelectionItem {
+                        name: "Reload".into(),
+                        description: Some("Read workspace and user instructions".into()),
+                        is_current: false,
+                    },
+                    SelectionItem {
+                        name: "Off".into(),
+                        description: Some("Disable instructions for this session".into()),
+                        is_current: false,
+                    },
+                ];
+                ctx.bottom_pane.push_view(Box::new(
+                    ListSelectionView::new(items, Some("Project Instructions".into()))
+                        .with_results(vec![
+                            ViewResult::Instructions(ProjectInstructionsAction::Show),
+                            ViewResult::Instructions(ProjectInstructionsAction::Reload),
+                            ViewResult::Instructions(ProjectInstructionsAction::Disable),
+                        ]),
+                ));
+            } else {
+                let action = match args {
+                    "show" => ProjectInstructionsAction::Show,
+                    "reload" => ProjectInstructionsAction::Reload,
+                    "off" => ProjectInstructionsAction::Disable,
+                    _ => {
+                        ctx.show_error("Usage: /instructions [show|reload|off]".into());
+                        return SlashResult::Handled;
                     }
-                    SlashResult::Handled
-                }
-                "reload" => {
-                    if let Some(instructions) =
-                        crate::cli::project_instructions::discover_project_instructions()
-                    {
-                        let lines = instructions.lines().count();
-                        ctx.state.project_instructions = Some(instructions);
-                        ctx.show_response(format!("Reloaded project instructions ({lines} lines)"));
-                    } else {
-                        ctx.state.project_instructions = None;
-                        ctx.show_info("No .astra/instructions.md found".into());
-                    }
-                    SlashResult::Handled
-                }
-                "off" => {
-                    ctx.state.project_instructions = None;
-                    ctx.show_response("Project instructions disabled for this session".into());
-                    SlashResult::Handled
-                }
-                _ => {
-                    ctx.show_error("Usage: /instructions [show|reload|off]".into());
-                    SlashResult::Handled
-                }
+                };
+                handle_view_result(
+                    ViewResult::Instructions(action),
+                    ctx.state,
+                    ctx.bottom_pane,
+                    ctx.chat_widget,
+                );
             }
+            SlashResult::Handled
         }
 
         // ── /memory ─────────────────────────────────────────────────────
@@ -1523,7 +1408,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             };
             match route {
                 MemoryCommandRoute::Unsupported => {
-                    ctx.show_error("Available: `/memory`, `/memory search <query>`, `/memory show <id>`, `/memory forget <id> [--reason <text>]`, `/memory health`.".into());
+                    ctx.show_error("Use /memory to browse saved memories or /memory search <query> to find one.".into());
                     SlashResult::Handled
                 }
                 MemoryCommandRoute::Health => {
@@ -1649,62 +1534,29 @@ fn context_breakdown_for_panel(
 pub(crate) fn build_permission_mode_picker(
     current: crate::cli::permission_manager::PermissionMode,
 ) -> ListSelectionView {
-    let items = vec![
-        SelectionItem {
-            name: "Ask".into(),
-            description: Some("Ask before write or execute tools".into()),
-            is_current: current == crate::cli::permission_manager::PermissionMode::Prompt,
-        },
-        SelectionItem {
-            name: "Edits".into(),
-            description: Some(
-                "Auto-approve workspace edits; still ask for shell and external writes".into(),
-            ),
-            is_current: current == crate::cli::permission_manager::PermissionMode::AcceptEdits,
-        },
-        SelectionItem {
-            name: "Read-only".into(),
-            description: Some(
-                "Read-only tool capability; /plan uses this policy while authoring a workflow"
-                    .into(),
-            ),
-            is_current: current == crate::cli::permission_manager::PermissionMode::Plan,
-        },
-        SelectionItem {
-            name: "Auto".into(),
-            description: Some(
-                "Auto-approve normal tool risk; some git/sensitive gates may still stop".into(),
-            ),
-            is_current: current == crate::cli::permission_manager::PermissionMode::Auto,
-        },
-        SelectionItem {
-            name: "Bypass".into(),
-            description: Some(
-                "Skip approval prompts; catastrophic and policy hard-denies still apply".into(),
-            ),
-            is_current: current == crate::cli::permission_manager::PermissionMode::Bypass,
-        },
-        SelectionItem {
-            name: "Deny".into(),
-            description: Some("Deny all tool calls".into()),
-            is_current: current == crate::cli::permission_manager::PermissionMode::Deny,
-        },
-    ];
-    ListSelectionView::new(
-        items,
-        Some("Tool policy · enter planning workflow with /plan".into()),
-    )
-    .with_results(vec![
-        ViewResult::Permission(crate::cli::permission_manager::PermissionMode::Prompt),
-        ViewResult::Permission(crate::cli::permission_manager::PermissionMode::AcceptEdits),
-        ViewResult::Permission(crate::cli::permission_manager::PermissionMode::Plan),
-        ViewResult::Permission(crate::cli::permission_manager::PermissionMode::Auto),
-        ViewResult::Permission(crate::cli::permission_manager::PermissionMode::Bypass),
-        ViewResult::Permission(crate::cli::permission_manager::PermissionMode::Deny),
-    ])
-    .with_footer_hint(
-        "↑↓ select · Enter apply · Esc keep current · /allow rules · /allow trust · /allow trace",
-    )
+    use crate::cli::permission_command::{PermissionCommandAction, parse_permission_command};
+    let command =
+        command_registry::resolve_command_meta("/allow").expect("registered permission command");
+    let (items, results) = command
+        .visible_tui_subcommands()
+        .iter()
+        .filter_map(|&(token, description)| {
+            let PermissionCommandAction::SetMode(mode) = parse_permission_command(token) else {
+                return None;
+            };
+            Some((
+                SelectionItem {
+                    name: mode.chip_text().into(),
+                    description: Some(description.into()),
+                    is_current: current == mode,
+                },
+                ViewResult::Permission(mode),
+            ))
+        })
+        .unzip();
+    ListSelectionView::new(items, Some("Tool permissions · /plan starts a plan".into()))
+        .with_results(results)
+        .with_footer_hint("Enter choose · Esc keep current · /allow rules")
 }
 
 pub(crate) fn build_permission_mode_confirmation(
@@ -1721,7 +1573,7 @@ pub(crate) fn build_permission_mode_confirmation(
             SelectionItem {
                 name: "Use Bypass".into(),
                 description: Some(
-                    "Skip approval prompts; real safety and policy boundaries still apply".into(),
+                    "Skip prompts. Mandatory safety and policy checks still apply.".into(),
                 ),
                 is_current: false,
             },
@@ -1848,17 +1700,7 @@ pub(crate) fn handle_view_result(
     chat_widget: &mut crate::tui::chat_widget::ChatWidget,
 ) {
     match result {
-        ViewResult::Stats(panel) => {
-            let sub = match panel {
-                StatsPanel::Overview => "",
-                StatsPanel::History => "history",
-                StatsPanel::Tools => "tools",
-                StatsPanel::Cost => "cost",
-                StatsPanel::Health => "health",
-                StatsPanel::Learn => "learn",
-            };
-            show_stats_view(sub, state, bottom_pane);
-        }
+        ViewResult::Stats(panel) => show_stats_view(panel, state, bottom_pane),
         ViewResult::Instructions(ProjectInstructionsAction::Show) => {
             use crate::tui::bottom_pane::info_view::InfoView;
             if let Some(ref pi) = state.project_instructions {
@@ -1872,7 +1714,7 @@ pub(crate) fn handle_view_result(
                 ));
             } else {
                 chat_widget.commit_system(SystemCell::info(
-                    "No project instructions loaded. Create .astra/instructions.md",
+                    "No instructions loaded. Create .astra/instructions.md or use /instructions reload.",
                 ));
             }
         }
@@ -1892,7 +1734,9 @@ pub(crate) fn handle_view_result(
         }
         ViewResult::Instructions(ProjectInstructionsAction::Disable) => {
             state.project_instructions = None;
-            chat_widget.commit_system(SystemCell::response("Project instructions disabled"));
+            chat_widget.commit_system(SystemCell::response(
+                "Project instructions disabled for this session",
+            ));
         }
         ViewResult::Permission(mode) => {
             apply_or_confirm_permission_mode_selection(state, bottom_pane, chat_widget, mode)
@@ -1924,225 +1768,389 @@ pub(crate) fn handle_view_result(
     }
 }
 
-fn show_stats_view(sub: &str, state: &SessionState, bottom_pane: &mut BottomPane) {
-    use crate::tui::bottom_pane::info_view::InfoView;
-    use astra_services::session_analytics;
+async fn export_permission_trace(
+    path: &std::path::Path,
+    redacted: &[String],
+) -> std::io::Result<usize> {
+    if !redacted.is_empty() {
+        let body = format!("{}\n", redacted.join("\n"));
+        tokio::fs::write(path, body).await?;
+    }
+    Ok(redacted.len())
+}
 
-    match sub {
-        "" | "overview" => {
-            let sid = state.session_id.clone().unwrap_or_default();
-            let short_sid = sid.get(..8.min(sid.len())).unwrap_or(&sid);
-            let mut pairs: Vec<(&str, String)> = vec![
-                ("session", short_sid.to_string()),
+fn stats_panel(token: &str) -> Option<StatsPanel> {
+    match token {
+        "overview" => Some(StatsPanel::Overview),
+        "history" => Some(StatsPanel::History),
+        "tools" => Some(StatsPanel::Tools),
+        "cost" => Some(StatsPanel::Cost),
+        "health" => Some(StatsPanel::Health),
+        "learn" => Some(StatsPanel::Learn),
+        _ => None,
+    }
+}
+
+fn stats_picker() -> ListSelectionView {
+    let stats =
+        command_registry::resolve_command_meta("/stats").expect("registered statistics command");
+    let (items, results) = stats
+        .visible_tui_subcommands()
+        .iter()
+        .map(|&(token, description)| {
+            let panel = stats_panel(token).expect("registered statistics panel");
+            let mut name = token.to_owned();
+            if let Some(initial) = name.get_mut(..1) {
+                initial.make_ascii_uppercase();
+            }
+            (
+                SelectionItem {
+                    name,
+                    description: Some(description.into()),
+                    is_current: false,
+                },
+                ViewResult::Stats(panel),
+            )
+        })
+        .unzip();
+    ListSelectionView::new(items, Some("Session statistics".into())).with_results(results)
+}
+
+fn show_stats_view(panel: StatsPanel, state: &SessionState, bottom_pane: &mut BottomPane) {
+    use crate::cli::session::session_stats_scan;
+    use crate::tui::bottom_pane::info_view::InfoView;
+
+    let view = match panel {
+        StatsPanel::Overview => {
+            let sid = state.session_id.as_deref().filter(|id| !id.is_empty());
+            let mut pairs = vec![
+                ("Session", sid.unwrap_or("No active session").to_owned()),
                 (
-                    "model",
+                    "Model",
                     state
                         .model
                         .as_deref()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| "<unset>".into()),
+                        .unwrap_or("No model selected")
+                        .to_owned(),
                 ),
-                ("turns", state.turn.to_string()),
+                ("Turns", state.turn.to_string()),
                 (
-                    "tokens",
-                    format!(
-                        "{}↑ {}↓",
-                        state.total_prompt_tokens, state.total_completion_tokens
-                    ),
-                ),
-                (
-                    "cost",
-                    crate::cli::session::session_stats_scan::format_optional_cost(
-                        state.total_session_cost,
-                    ),
+                    "Cost",
+                    session_stats_scan::format_optional_cost(state.total_session_cost),
                 ),
             ];
-            if !sid.is_empty() {
-                match crate::cli::session::session_stats_scan::read_session_journal_for_stats(&sid)
-                {
-                    Ok(events) => {
-                        let stats = session_analytics::compute_session_stats(&sid, &events);
-                        pairs.push((
-                            "duration",
-                            format!(
-                                "{:.1}s ({:.0}ms/turn)",
-                                stats.total_duration_ms as f64 / 1000.0,
-                                stats.avg_duration_ms as f64
-                            ),
-                        ));
-                        pairs.push((
-                            "tool calls",
-                            format!(
-                                "{} ({} failed, {:.0}% err)",
-                                stats.total_tool_calls,
-                                stats.failed_tool_calls,
-                                stats.tool_error_rate * 100.0
-                            ),
-                        ));
-                        if !stats.unique_tools.is_empty() {
-                            pairs.push(("tools used", stats.unique_tools.join(", ")));
-                        }
-                        if stats.error_count > 0 || stats.stall_count > 0 {
-                            pairs.push((
-                                "issues",
-                                format!(
-                                    "{} errors, {} stalls",
-                                    stats.error_count, stats.stall_count
-                                ),
-                            ));
-                        }
-                        if stats.checkpoint_count > 0 {
-                            pairs.push(("checkpoints", stats.checkpoint_count.to_string()));
-                        }
+            pairs.extend(token_usage_rows(
+                state.total_prompt_tokens,
+                state.total_completion_tokens,
+                state.total_cache_read_tokens,
+                state.total_cache_creation_tokens,
+            ));
+            if let Some(sid) = sid {
+                match session_stats_scan::read_session_journal_for_stats(sid) {
+                    Ok(events) if events.is_empty() => {
+                        pairs.push(("Journal", "No local events for this session yet.".into()));
                     }
-                    Err(error) => pairs.push(("journal", format!("unavailable ({error})"))),
+                    Ok(events) => {
+                        let stats =
+                            astra_services::session_analytics::compute_session_stats(sid, &events);
+                        append_journal_metrics(&mut pairs, &stats);
+                    }
+                    Err(error) => pairs.push(("Journal", error)),
                 }
             }
-            bottom_pane.push_view(Box::new(
-                InfoView::from_key_value("Session Stats", pairs).with_reopen("/stats"),
-            ));
+            InfoView::from_key_value("Session statistics", pairs)
         }
-
-        "history" => {
-            let lines = match build_recent_session_history_lines(10) {
-                Ok(lines) => lines,
-                Err(error) => vec![format!("  {error}")],
+        StatsPanel::History => {
+            let lines = build_recent_session_history_lines(10).unwrap_or_else(|error| vec![error]);
+            InfoView::from_plain("Recent sessions", lines)
+        }
+        StatsPanel::Tools | StatsPanel::Health => {
+            let health = panel == StatsPanel::Health;
+            let title = if health {
+                "Tool health"
+            } else {
+                "Tool performance"
             };
-            bottom_pane.push_view(Box::new(
-                InfoView::from_plain("Recent Sessions", lines).with_reopen("/stats"),
-            ));
+            let lines = match state.session_id.as_deref().filter(|id| !id.is_empty()) {
+                Some(sid) => match session_stats_scan::read_session_journal_for_stats(sid) {
+                    Ok(events) => tool_stats_lines(events, health),
+                    Err(error) => vec![error],
+                },
+                None => {
+                    vec!["Start a session or use /resume to review recorded tool calls.".into()]
+                }
+            };
+            InfoView::from_plain(title, lines)
         }
+        StatsPanel::Cost => {
+            let mut pairs = session_stats_scan::current_rate_cost_rows(state);
+            if state
+                .model
+                .as_ref()
+                .and_then(|model| model.pricing())
+                .is_none()
+            {
+                pairs.push((
+                    "Pricing",
+                    "No rates available. Check the selected model with /model info.".into(),
+                ));
+            }
+            InfoView::from_key_value("Cost at current rates", pairs)
+        }
+        StatsPanel::Learn => {
+            InfoView::from_key_value("Session feedback", session_learning_rows(state))
+        }
+    };
+    bottom_pane.push_view(Box::new(view.with_reopen("/stats")));
+}
 
-        "tools" => {
-            let sid = state.session_id.clone().unwrap_or_default();
-            if sid.is_empty() {
-                bottom_pane.push_view(Box::new(
-                    InfoView::from_plain("Tool Performance", vec!["  No active session.".into()])
-                        .with_reopen("/stats"),
-                ));
-                return;
-            }
-            let events =
-                match crate::cli::session::session_stats_scan::read_session_journal_for_stats(&sid)
-                {
-                    Ok(events) => events,
-                    Err(error) => {
-                        bottom_pane.push_view(Box::new(
-                            InfoView::from_plain("Tool Performance", vec![format!("  {error}")])
-                                .with_reopen("/stats"),
-                        ));
-                        return;
-                    }
-                };
-            let profiles = session_analytics::compute_tool_profiles(&events);
-            if profiles.is_empty() {
-                bottom_pane.push_view(Box::new(
-                    InfoView::from_plain(
-                        "Tool Performance",
-                        vec!["  No tool calls recorded.".into()],
-                    )
-                    .with_reopen("/stats"),
-                ));
-                return;
-            }
-            let mut lines = Vec::new();
-            lines.push(format!(
-                "  {:<20} {:>5} {:>5} {:>7} {:>7} {:>6}",
-                "tool", "calls", "fail", "avg ms", "max ms", "err%"
-            ));
-            for p in &profiles {
+/// The journal separates fresh input from both cache buckets.
+fn token_usage_rows(fresh: u64, output: u64, read: u64, write: u64) -> Vec<(&'static str, String)> {
+    let input = fresh.saturating_add(read).saturating_add(write);
+    let mut rows = vec![
+        ("Total tokens", fmt_tokens(input.saturating_add(output))),
+        (
+            "Input / output",
+            format!("{} / {}", fmt_tokens(input), fmt_tokens(output)),
+        ),
+    ];
+    if read != 0 || write != 0 {
+        rows.push((
+            "Input detail",
+            format!(
+                "{} fresh · {} cache read · {} cache write",
+                fmt_tokens(fresh),
+                fmt_tokens(read),
+                fmt_tokens(write)
+            ),
+        ));
+    }
+    rows
+}
+
+fn append_journal_metrics(
+    rows: &mut Vec<(&'static str, String)>,
+    stats: &astra_services::session_analytics::SessionStats,
+) {
+    if stats.turn_count > 0 {
+        rows.push((
+            "Turn time",
+            format!(
+                "{:.1}s total · {} ms average",
+                stats.total_duration_ms as f64 / 1000.0,
+                stats.avg_duration_ms
+            ),
+        ));
+        rows.push((
+            "Tool calls",
+            format!(
+                "{} · {} failed",
+                stats.total_tool_calls, stats.failed_tool_calls
+            ),
+        ));
+    }
+    if !stats.unique_tools.is_empty() {
+        rows.push(("Tools used", stats.unique_tools.join(", ")));
+    }
+    if stats.error_count > 0 || stats.stall_count > 0 {
+        rows.push((
+            "Issues",
+            format!(
+                "{} turn errors · {} stalls",
+                stats.error_count, stats.stall_count
+            ),
+        ));
+    }
+    if stats.approval_required_count > 0
+        || stats.approval_decision_count > 0
+        || stats.approval_timeout_count > 0
+    {
+        rows.push((
+            "Approvals",
+            format!(
+                "{} requests · {} decisions · {} timeouts",
+                stats.approval_required_count,
+                stats.approval_decision_count,
+                stats.approval_timeout_count
+            ),
+        ));
+    }
+    if stats.checkpoint_count > 0 || stats.compact_count > 0 {
+        rows.push((
+            "Context",
+            format!(
+                "{} checkpoints · {} compactions",
+                stats.checkpoint_count, stats.compact_count
+            ),
+        ));
+    }
+}
+
+fn tool_stats_lines(
+    mut events: Vec<astra_services::session_journal::JournalEvent>,
+    health: bool,
+) -> Vec<String> {
+    // Match session analytics: a rejected, deferred or reused request is
+    // not evidence of failure or latency at the executor.
+    let mut excluded = 0;
+    for calls in events
+        .iter_mut()
+        .filter_map(|event| event.tool_calls.as_mut())
+    {
+        let before = calls.len();
+        calls.retain(|call| call.was_executed() && !call.outcome_is_unknown());
+        excluded += before - calls.len();
+    }
+    let mut profiles = astra_services::session_analytics::compute_tool_profiles(&events);
+    let mut lines = Vec::new();
+    if profiles.is_empty() {
+        lines.push("No executed calls with tool details in this session's local journal.".into());
+        lines.push("Open /history to review the recorded conversation.".into());
+    } else {
+        let calls: u64 = profiles.iter().map(|p| u64::from(p.call_count)).sum();
+        let failed: u64 = profiles.iter().map(|p| u64::from(p.fail_count)).sum();
+        let total_ms: u64 = profiles.iter().map(|p| p.total_ms).sum();
+        lines.push(format!(
+            "{calls} calls · {failed} failed · {:.1}s combined tool time",
+            total_ms as f64 / 1000.0
+        ));
+        if health {
+            profiles.sort_by_key(|p| std::cmp::Reverse(p.fail_count));
+        } else {
+            profiles.sort_by_key(|p| std::cmp::Reverse(p.total_ms));
+        }
+        for p in profiles {
+            if health {
                 lines.push(format!(
-                    "  {:<20} {:>5} {:>5} {:>7} {:>7} {:>5.0}%",
-                    p.name,
-                    p.call_count,
-                    p.fail_count,
-                    p.avg_ms,
-                    p.max_ms,
-                    p.error_rate * 100.0,
-                ));
-            }
-            let total_calls: u32 = profiles.iter().map(|p| p.call_count).sum();
-            let total_ms: u64 = profiles.iter().map(|p| p.total_ms).sum();
-            lines.push(String::new());
-            lines.push(format!(
-                "  {} calls, {:.1}s total tool time",
-                total_calls,
-                total_ms as f64 / 1000.0
-            ));
-            bottom_pane.push_view(Box::new(
-                InfoView::from_plain("Tool Performance", lines).with_reopen("/stats"),
-            ));
-        }
-
-        "cost" => {
-            let pairs = crate::cli::session::session_stats_scan::current_rate_cost_rows(state);
-            bottom_pane.push_view(Box::new(
-                InfoView::from_key_value("Current-rate Cost Scenario", pairs).with_reopen("/stats"),
-            ));
-        }
-
-        "learn" => {
-            let mut pairs: Vec<(&str, String)> = Vec::new();
-            if let Some(ref q) = state.drift_original_query {
-                let short: String = q.chars().take(50).collect();
-                pairs.push(("original query", short));
-            }
-            if pairs.is_empty() {
-                pairs.push(("status", "No learning data yet.".into()));
-            }
-            bottom_pane.push_view(Box::new(
-                InfoView::from_key_value("Learning Insights", pairs).with_reopen("/stats"),
-            ));
-        }
-
-        "health" => {
-            let sid = state.session_id.clone().unwrap_or_default();
-            if sid.is_empty() {
-                bottom_pane.push_view(Box::new(
-                    InfoView::from_plain("Tool Health", vec!["  No active session.".into()])
-                        .with_reopen("/stats"),
-                ));
-                return;
-            }
-            let events =
-                match crate::cli::session::session_stats_scan::read_session_journal_for_stats(&sid)
-                {
-                    Ok(events) => events,
-                    Err(error) => {
-                        bottom_pane.push_view(Box::new(
-                            InfoView::from_plain("Tool Health", vec![format!("  {error}")])
-                                .with_reopen("/stats"),
-                        ));
-                        return;
-                    }
-                };
-            let profiles = session_analytics::compute_tool_profiles(&events);
-            let mut lines = Vec::new();
-            for p in &profiles {
-                let status = if p.fail_count == 0 { "✓" } else { "✗" };
-                lines.push(format!(
-                    "  {status} {:<20} {}/{} ok  {:.0}% err  avg {}ms",
+                    "{} · {} of {} succeeded · {:.0}% failed",
                     p.name,
                     p.success_count,
                     p.call_count,
-                    p.error_rate * 100.0,
-                    p.avg_ms,
+                    p.error_rate * 100.0
                 ));
-                if let Some(ref err) = p.last_error {
-                    let short: String = err.chars().take(60).collect();
-                    lines.push(format!("    └ {short}"));
+                if let Some(error) = p.last_error.filter(|error| !error.trim().is_empty()) {
+                    lines.push(format!("  Last error · {}", one_line_preview(&error)));
                 }
+            } else {
+                lines.push(format!(
+                    "{} · {} calls · {} failed · {} ms average · {} ms peak",
+                    p.name, p.call_count, p.fail_count, p.avg_ms, p.max_ms
+                ));
             }
-            if lines.is_empty() {
-                lines.push("  No tool calls recorded.".into());
-            }
-            bottom_pane.push_view(Box::new(
-                InfoView::from_plain("Tool Health", lines).with_reopen("/stats"),
+        }
+    }
+    if excluded > 0 {
+        lines.push(format!(
+            "Excluded {excluded} records without a confirmed execution result."
+        ));
+    }
+    lines
+}
+
+/// Use only evidence already attached to this session. A busy diagnostics
+/// writer must never block the composer or reveal the previous session.
+fn session_learning_rows(state: &SessionState) -> Vec<(&'static str, String)> {
+    let observed = state
+        .observability_session
+        .as_ref()
+        .and_then(|session| session.try_read().ok())
+        .filter(|session| Some(session.session_id.as_str()) == state.session_id.as_deref());
+    let turn = state
+        .last_turn_event
+        .as_ref()
+        .filter(|event| event.session_id.is_some() && event.session_id == state.session_id);
+    let original = observed
+        .as_ref()
+        .and_then(|session| session.original_query.as_deref())
+        .or(state.drift_original_query.as_deref())
+        .or_else(|| state.history.first().map(|(query, _)| query.as_str()));
+    let latest = observed
+        .as_ref()
+        .and_then(|session| session.recent_queries.last().map(String::as_str))
+        .or_else(|| turn.and_then(|event| event.user_input.as_deref()))
+        .or_else(|| state.history.last().map(|(query, _)| query.as_str()));
+
+    let mut rows = Vec::new();
+    if let Some(query) = original.filter(|q| !q.trim().is_empty()) {
+        rows.push(("First request", one_line_preview(query)));
+    }
+    if let Some(query) = latest.filter(|q| !q.trim().is_empty() && Some(*q) != original) {
+        rows.push(("Latest request", one_line_preview(query)));
+    }
+    if let Some(session) = observed.as_ref() {
+        if !session.user_corrections.is_empty() {
+            rows.push((
+                "Corrections",
+                format!(
+                    "{} turns with direct corrections",
+                    session.user_corrections.len()
+                ),
             ));
         }
-
-        _ => {}
+        if let Some(excerpt) = session
+            .recent_correction_excerpts
+            .last()
+            .filter(|text| !text.trim().is_empty() && Some(text.as_str()) != latest)
+        {
+            rows.push(("Last correction", one_line_preview(excerpt)));
+        }
+        if let Some(rejection) = session.recent_rejections.last() {
+            rows.push((
+                "Last denial",
+                format!("{} · review /allow trace", rejection.tool),
+            ));
+        }
+        if !session.compressed_turns.is_empty() {
+            rows.push((
+                "Compactions",
+                format!("{} turns · review /context", session.compressed_turns.len()),
+            ));
+        }
     }
+    if let Some(skills) = turn
+        .and_then(|event| event.selected_skills.as_ref())
+        .filter(|items| !items.is_empty())
+    {
+        rows.push(("Last turn skills", skills.join(", ")));
+    }
+    if let Some(tools) = turn
+        .and_then(|event| event.tools_used.as_ref())
+        .filter(|items| !items.is_empty())
+    {
+        rows.push(("Last turn tools", tools.join(", ")));
+    }
+    if let Some(outcome) = turn
+        .and_then(|event| event.tool_outcomes.as_ref())
+        .filter(|summary| summary.requested > 0 && summary.is_consistent())
+    {
+        rows.push((
+            "Last results",
+            format!(
+                "{} requested · {} executed · {} failed · {} rejected",
+                outcome.requested, outcome.executed, outcome.failed, outcome.rejected
+            ),
+        ));
+        if outcome.failed > 0 {
+            rows.push((
+                "Errors",
+                "Check the latest tool errors in /stats health.".into(),
+            ));
+        }
+        let unknown = outcome.unknown.saturating_add(outcome.started_unknown);
+        if unknown > 0 {
+            rows.push((
+                "Unconfirmed",
+                format!("{unknown} unknown outcomes · check /session status details"),
+            ));
+        }
+    }
+    if rows.is_empty() {
+        rows.push((
+            "Session",
+            "No requests or feedback recorded yet. Complete a turn or open /history.".into(),
+        ));
+    }
+    rows
 }
 
 fn build_recent_session_history_lines(limit: usize) -> Result<Vec<String>, String> {
@@ -2150,20 +2158,25 @@ fn build_recent_session_history_lines(limit: usize) -> Result<Vec<String>, Strin
 
     let scan = crate::cli::session::session_stats_scan::collect_recent_session_stats(limit)?;
     if scan.stats.is_empty() && scan.unreadable.is_empty() {
-        return Ok(vec!["  No sessions found.".into()]);
+        return Ok(vec![
+            "No recent local journals. Use /resume to find a saved session.".into(),
+        ]);
     }
 
     let mut lines = Vec::new();
     for stats in &scan.stats {
-        let short = &stats.session_id[..8.min(stats.session_id.len())];
+        let short = stats.session_id.get(..8).unwrap_or(&stats.session_id);
         let model = stats.model.as_deref().unwrap_or("?");
         lines.push(format!(
-            "  {short}  {:>3} turns  {:>6}+{:<6} tok  {:>3} tools  {model}",
+            "{short} · {model} · {} turns · {} fresh input · {} output · {} calls",
             stats.turn_count, stats.total_tokens_in, stats.total_tokens_out, stats.total_tool_calls,
         ));
     }
     for unreadable in &scan.unreadable {
-        let short = &unreadable.session_id[..8.min(unreadable.session_id.len())];
+        let short = unreadable
+            .session_id
+            .get(..8)
+            .unwrap_or(&unreadable.session_id);
         let preview: String = unreadable.error.chars().take(96).collect();
         lines.push(format!("  {short}  journal unreadable ({preview})"));
     }
@@ -2185,7 +2198,7 @@ fn build_recent_session_history_lines(limit: usize) -> Result<Vec<String>, Strin
         lines.push(String::new());
     }
     lines.push(format!(
-        "  Summary: {} sessions, {} turns, {}+{} tokens",
+        "  Summary: {} sessions, {} turns, {} fresh input tokens, {} output tokens",
         agg.session_count, agg.total_turns, agg.total_tokens_in, agg.total_tokens_out,
     ));
     if !scan.unreadable.is_empty() {
@@ -2232,63 +2245,30 @@ pub(crate) enum ParsedMcpCommand<'a> {
     Unknown(&'a str),
 }
 
-fn split_mcp_subcommand(text: &str) -> (&str, &str) {
-    let trimmed = text.trim();
-    match trimmed.find(char::is_whitespace) {
-        Some(pos) => (&trimmed[..pos], trimmed[pos..].trim()),
-        None => (trimmed, ""),
-    }
-}
-
 pub(crate) fn parse_mcp_command(arg: &str) -> ParsedMcpCommand<'_> {
     let trimmed = arg.trim();
     if trimmed.is_empty() {
         return ParsedMcpCommand::Help;
     }
 
-    let (sub, rest) = split_mcp_subcommand(trimmed);
+    let (sub, rest) = split_sub(trimmed);
     match sub {
-        "help" => ParsedMcpCommand::Help,
-        "status" => ParsedMcpCommand::Overview,
-        "list" => {
-            if rest.is_empty() {
-                ParsedMcpCommand::Overview
-            } else {
-                let (category, tail) = split_mcp_subcommand(rest);
-                match category {
-                    "status" => ParsedMcpCommand::Overview,
-                    "servers" => {
-                        if tail.is_empty() {
-                            ParsedMcpCommand::Servers
-                        } else {
-                            ParsedMcpCommand::Unknown(trimmed)
-                        }
-                    }
-                    "tools" => ParsedMcpCommand::Tools((!tail.is_empty()).then_some(tail)),
-                    "prompts" => {
-                        if tail.is_empty() {
-                            ParsedMcpCommand::Prompts
-                        } else {
-                            ParsedMcpCommand::Unknown(trimmed)
-                        }
-                    }
-                    "resources" => {
-                        if tail.is_empty() {
-                            ParsedMcpCommand::Resources
-                        } else {
-                            ParsedMcpCommand::Unknown(trimmed)
-                        }
-                    }
-                    _ => ParsedMcpCommand::Unknown(trimmed),
-                }
-            }
-        }
-        "servers" => ParsedMcpCommand::Servers,
+        "help" if rest.is_empty() => ParsedMcpCommand::Help,
+        "status" if rest.is_empty() => ParsedMcpCommand::Overview,
+        "list" => match split_sub(rest) {
+            ("" | "status", "") => ParsedMcpCommand::Overview,
+            ("servers", "") => ParsedMcpCommand::Servers,
+            ("tools", tail) => ParsedMcpCommand::Tools((!tail.is_empty()).then_some(tail)),
+            ("prompts", "") => ParsedMcpCommand::Prompts,
+            ("resources", "") => ParsedMcpCommand::Resources,
+            _ => ParsedMcpCommand::Unknown(trimmed),
+        },
+        "servers" if rest.is_empty() => ParsedMcpCommand::Servers,
         "tools" => ParsedMcpCommand::Tools((!rest.is_empty()).then_some(rest)),
-        "prompts" => ParsedMcpCommand::Prompts,
-        "resources" => ParsedMcpCommand::Resources,
+        "prompts" if rest.is_empty() => ParsedMcpCommand::Prompts,
+        "resources" if rest.is_empty() => ParsedMcpCommand::Resources,
         "resource" | "read" => ParsedMcpCommand::Read((!rest.is_empty()).then_some(rest)),
-        "history" => ParsedMcpCommand::History,
+        "history" if rest.is_empty() => ParsedMcpCommand::History,
         "inspect" => ParsedMcpCommand::Inspect((!rest.is_empty()).then_some(rest)),
         "add" => ParsedMcpCommand::Add((!rest.is_empty()).then_some(rest)),
         "remove" => ParsedMcpCommand::Remove((!rest.is_empty()).then_some(rest)),
@@ -2318,15 +2298,21 @@ pub(crate) fn parse_mcp_command(arg: &str) -> ParsedMcpCommand<'_> {
 pub(crate) fn build_mcp_extra_subcommands(
     manager: &crate::mcp_client::McpClientManager,
 ) -> Vec<(String, String)> {
-    let servers: Vec<&str> = manager.connected_servers();
+    let mut servers = manager.connected_servers();
+    servers.sort_unstable();
     let mut items = workbench_server_completions(servers);
 
-    // Per tool: inspect <server>:<tool>
-    for (server, tool) in manager.all_tools() {
-        items.push((
-            format!("inspect {server}:{}", tool.name),
-            format!("{server} · {}", tool.name),
-        ));
+    // Keep completion order stable as connections change.
+    let mut tools = manager.all_tools();
+    tools.sort_by(|(a, x), (b, y)| a.cmp(b).then(x.name.cmp(&y.name)));
+    for (server, tool) in tools {
+        let description = tool
+            .description
+            .as_deref()
+            .map(|text| mcp_trim_text(text, 90))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| format!("See parameters for {}", tool.name));
+        items.push((format!("inspect {server}:{}", tool.name), description));
     }
 
     items
@@ -2456,7 +2442,7 @@ fn handle_mcp_dispatch(args: &str, ctx: &mut DispatchContext<'_>) -> SlashResult
 
 fn mcp_unavailable_notice(ctx: &mut DispatchContext<'_>, subcommand: &str) -> SlashResult {
     ctx.show_error(format!(
-        "`/mcp {subcommand}` has no workbench action. Available here: list, servers, tools, inspect, prompts, resources, read, ping, history."
+        "`/mcp {subcommand}` is unavailable here. Use `/mcp` to see supported actions."
     ));
     SlashResult::Handled
 }
@@ -2466,24 +2452,19 @@ pub(crate) type McpManagerHandle =
 
 async fn mcp_help_text(manager: &McpManagerHandle) -> String {
     let count = manager.read().await.connection_count();
-    let mut lines = vec!["MCP commands".to_string()];
-    if count == 0 {
-        lines.push("No MCP servers connected yet.".into());
-        lines
-            .push("Configure a server before starting the workbench, then use `/mcp list`.".into());
-    } else {
-        lines.push(format!(
-            "{count} server(s) connected. Start with `/mcp list`."
-        ));
+    mcp_command_guide(count)
+}
+
+fn mcp_command_guide(count: usize) -> String {
+    let mut lines = vec![match count {
+        0 => mcp_no_servers_text(),
+        1 => "1 MCP server connected".into(),
+        _ => format!("{count} MCP servers connected"),
+    }];
+    let mcp = command_registry::resolve_command_meta("/mcp").expect("registered MCP command");
+    for &(action, description) in mcp.visible_tui_subcommands() {
+        lines.push(format!("{}  {description}", mcp.tui_usage(Some(action))));
     }
-    lines.push("/mcp list                 overview of connected servers".into());
-    lines.push("/mcp tools [server]       list callable tools".into());
-    lines.push("/mcp inspect <server>:<tool>  show tool parameters".into());
-    lines.push("/mcp prompts              list prompt templates".into());
-    lines.push("/mcp resources            list readable resources".into());
-    lines.push("/mcp read <server>:<uri>  read one resource".into());
-    lines.push("/mcp ping [server]        connectivity check".into());
-    lines.push("/mcp history              recent MCP tool-call history".into());
     lines.join("\n")
 }
 
@@ -2565,31 +2546,25 @@ async fn mcp_overview_text(manager: &McpManagerHandle) -> String {
     }
     drop(roots);
 
-    lines.push(String::new());
-    lines.push("Servers".into());
-
     let mut servers = manager.connected_servers();
     servers.sort_unstable();
-    for name in servers {
-        if let Some(conn) = manager.get(name) {
-            let state_text = mcp_state_text(
-                manager
-                    .server_state(name)
-                    .unwrap_or(crate::mcp_client::ConnectionState::Connected),
-            );
-            let uptime = conn
-                .uptime()
-                .map(mcp_format_duration)
-                .unwrap_or_else(|| "n/a".into());
-            lines.push(format!(
-                "- {name} — {state_text} · {} tools · uptime {uptime}",
-                conn.tools().len()
-            ));
-        }
+    lines.push(format!("Connected · {}", servers.join(", ")));
+    lines.push("Check connection details with /mcp servers.".into());
+    let mut available = Vec::new();
+    if tools > 0 {
+        available.push("/mcp tools");
     }
-
-    lines.push(String::new());
-    lines.push("Next: /mcp tools [server] · /mcp prompts · /mcp resources".into());
+    if prompts > 0 {
+        available.push("/mcp prompts");
+    }
+    if resources > 0 {
+        available.push("/mcp resources");
+    }
+    if available.is_empty() {
+        lines.push("No capabilities advertised. Check connectivity with /mcp ping.".into());
+    } else {
+        lines.push(available.join(" · "));
+    }
     lines.join("\n")
 }
 
@@ -2635,7 +2610,7 @@ async fn mcp_servers_text(manager: &McpManagerHandle) -> String {
         }
     }
     lines.push(String::new());
-    lines.push("Inspect one server's tools: /mcp tools <server>".into());
+    lines.push("Check a connection with /mcp ping <server>.".into());
     lines.join("\n")
 }
 
@@ -2653,6 +2628,11 @@ async fn mcp_tools_text(manager: &McpManagerHandle, server: Option<&str>) -> Str
                     "Server '{server_name}' not found.\nTry `/mcp list` or `/mcp servers`."
                 );
             };
+            if conn.tools().is_empty() {
+                return format!(
+                    "{server_name} advertises no tools. Check available capabilities with /mcp list."
+                );
+            }
             lines.push(format!(
                 "MCP tools from {server_name} ({})",
                 conn.tools().len()
@@ -2680,6 +2660,9 @@ async fn mcp_tools_text(manager: &McpManagerHandle, server: Option<&str>) -> Str
                 })
                 .collect::<Vec<_>>();
             tools.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+            if tools.is_empty() {
+                return "Connected servers advertise no tools. Check available capabilities with /mcp list.".into();
+            }
             lines.push(format!("MCP tools ({})", tools.len()));
             for (server_name, tool_name, desc) in tools {
                 lines.push(format!("- {server_name}:{tool_name} — {desc}"));
@@ -2699,7 +2682,7 @@ async fn mcp_prompts_text(manager: &McpManagerHandle) -> String {
 
     let mut prompts = manager.all_prompts().await;
     if prompts.is_empty() {
-        return "No MCP prompts available from connected servers.".into();
+        return "No prompt templates available. Check server capabilities with /mcp list.".into();
     }
     prompts.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.name.cmp(&b.1.name)));
 
@@ -2733,7 +2716,7 @@ async fn mcp_prompts_text(manager: &McpManagerHandle) -> String {
         }
     }
     lines.push(String::new());
-    lines.push("Run one: /mcp prompt <server>:<name> [args…]".into());
+    lines.push("Template arguments use <required> and [optional].".into());
     lines.join("\n")
 }
 
@@ -2745,7 +2728,7 @@ async fn mcp_resources_text(manager: &McpManagerHandle) -> String {
 
     let mut resources = manager.all_resources().await;
     if resources.is_empty() {
-        return "No MCP resources available from connected servers.".into();
+        return "No readable resources available. Check server capabilities with /mcp list.".into();
     }
     resources.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.raw.uri.cmp(&b.1.raw.uri)));
 
@@ -2930,6 +2913,41 @@ mod mcp_command_tests {
     use super::{ParsedMcpCommand, parse_mcp_command, workbench_server_completions};
 
     #[test]
+    fn mcp_fixed_actions_reject_unexpected_arguments() {
+        for action in [
+            "prompts",
+            "resources",
+            "servers",
+            "history",
+            "list prompts",
+            "status",
+        ] {
+            let arg = format!("{action} extra");
+            assert_eq!(
+                parse_mcp_command(&arg),
+                ParsedMcpCommand::Unknown(arg.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_mcp_reads_return_guidance_instead_of_empty_panels() {
+        let manager = super::McpManagerHandle::default();
+        for text in [
+            super::mcp_tools_text(&manager, None).await,
+            super::mcp_prompts_text(&manager).await,
+            super::mcp_resources_text(&manager).await,
+            super::mcp_servers_text(&manager).await,
+            super::mcp_overview_text(&manager).await,
+            super::mcp_ping_text(&manager, None).await,
+        ] {
+            assert!(text.contains("No MCP servers connected"), "{text}");
+            assert!(text.contains("/mcp list"), "{text}");
+            assert!(!text.contains("/mcp prompt "), "{text}");
+        }
+    }
+
+    #[test]
     fn parse_mcp_command_defaults_to_help() {
         assert_eq!(parse_mcp_command(""), ParsedMcpCommand::Help);
         assert_eq!(parse_mcp_command("help"), ParsedMcpCommand::Help);
@@ -3056,7 +3074,7 @@ fn config_command_route(args: &str) -> Result<ConfigCommandRoute, &'static str> 
         "show" | "paths" | "sources" | "diff" | "export" | "help" | "-h" | "--help" => {
             Ok(ConfigCommandRoute::Unsupported)
         }
-        _ => Err("Usage: /config [edit|show|paths|sources|diff|export [path]]"),
+        _ => Err("Use /config to edit user or project settings."),
     }
 }
 
@@ -3074,16 +3092,134 @@ enum MemoryCommandRoute {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SkillCommandRoute {
+enum SkillCommandRoute<'a> {
     Browse,
-    Unsupported,
+    List(Option<&'a str>),
+    Info(&'a str),
+    Refresh,
+    Invalid(&'static str),
 }
 
-fn skill_command_route(args: &str) -> SkillCommandRoute {
-    match args.trim() {
-        "" | "browse" | "list" => SkillCommandRoute::Browse,
-        _ => SkillCommandRoute::Unsupported,
+const NO_SKILLS: &str =
+    "No skills available to activate in this workspace. Use /skill refresh to check again.";
+
+fn skill_command_route(args: &str) -> SkillCommandRoute<'_> {
+    match split_sub(args) {
+        ("" | "browse", "") => SkillCommandRoute::Browse,
+        ("list", "") => SkillCommandRoute::List(None),
+        ("search", "") => SkillCommandRoute::Invalid("Usage: /skill search <query>"),
+        ("search", query) => SkillCommandRoute::List(Some(query)),
+        ("info" | "show", "" | "$") => SkillCommandRoute::Invalid("Usage: /skill info <name>"),
+        ("info" | "show", name) => SkillCommandRoute::Info(name.strip_prefix('$').unwrap_or(name)),
+        ("refresh", "") => SkillCommandRoute::Refresh,
+        _ => SkillCommandRoute::Invalid(
+            "Usage: /skill [list | search <query> | info <name> | refresh]",
+        ),
     }
+}
+
+/// The CLI catalog owns visibility, ordering and multi-word search. Selecting
+/// a result only prepares the existing `$name` draft for the user to edit.
+fn skill_picker(
+    registry: &astra_runtime::skills::UnifiedSkillRegistry,
+    query: Option<&str>,
+) -> Option<ListSelectionView> {
+    use crate::cli::skill_catalog::{
+        SKILL_CATALOG_MAX_LIMIT, SkillCatalogFilter, list_skill_record_from_registry,
+    };
+
+    let page = list_skill_record_from_registry(
+        registry,
+        &SkillCatalogFilter {
+            query: query.map(str::to_lowercase),
+            ..Default::default()
+        },
+        SKILL_CATALOG_MAX_LIMIT,
+        0,
+    );
+    if page.skills.is_empty() {
+        return None;
+    }
+    let mut heading = format!("Skills · {}", page.skills.len());
+    if let Some(total) = page.total.filter(|_| page.next_cursor.is_some()) {
+        heading.push_str(&format!(" of {total} · narrow with /skill search"));
+    } else if let Some(query) = query {
+        heading.push_str(&format!(" matching {query}"));
+    }
+    let (items, results) = page
+        .skills
+        .into_iter()
+        .map(|skill| {
+            let mut detail = skill.source.unwrap_or_default();
+            if let Some(description) = skill.description {
+                detail.push_str(" · ");
+                detail.push_str(&description);
+            }
+            let draft = format!("${}", skill.skill_name);
+            (
+                SelectionItem {
+                    name: skill.skill_name,
+                    description: Some(detail),
+                    is_current: false,
+                },
+                ViewResult::InsertCommand(draft),
+            )
+        })
+        .unzip();
+    Some(
+        ListSelectionView::new(items, Some(heading))
+            .with_results(results)
+            .with_footer_hint("↑↓ select · Enter insert skill · Type to filter · Esc close"),
+    )
+}
+
+/// Use cached public metadata only. Loading a skill would read its private
+/// instructions and may contact a provider merely to show this panel.
+fn skill_info_view(
+    registry: &astra_runtime::skills::UnifiedSkillRegistry,
+    name: &str,
+) -> Option<crate::tui::bottom_pane::info_view::InfoView> {
+    use crate::tui::bottom_pane::info_view::InfoView;
+    let skill = registry.get_manifest(name).filter(|m| m.user_invocable)?;
+    let mut rows = vec![
+        ("Use", format!("${}", skill.name)),
+        ("Source", skill.source.to_string()),
+        ("Version", skill.version.to_string()),
+        (
+            "Runs in",
+            if skill.is_isolated() {
+                "a subagent"
+            } else {
+                "this conversation"
+            }
+            .into(),
+        ),
+    ];
+    if !skill.description.is_empty() {
+        rows.push(("Description", skill.description));
+    }
+    if let Some(when) = skill.when_to_use {
+        rows.push(("When to use", when));
+    }
+    if let Some(category) = skill.category {
+        rows.push(("Category", category));
+    }
+    if !skill.tags.is_empty() {
+        rows.push(("Tags", skill.tags.join(", ")));
+    }
+    for arg in skill.arguments {
+        let label = if arg.required { "Required" } else { "Optional" };
+        let value = if arg.description.is_empty() {
+            arg.name
+        } else {
+            format!("{} · {}", arg.name, arg.description)
+        };
+        rows.push((label, value));
+    }
+    Some(InfoView::from_key_value(
+        &format!("Skill · {}", skill.name),
+        rows,
+    ))
 }
 
 fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
@@ -3162,11 +3298,9 @@ fn open_help(
     use crate::tui::bottom_pane::{help_view::HelpView, info_view::InfoView};
     match help_command_route(args) {
         HelpCommandRoute::Commands => {
-            chat_widget.commit_concurrent_system(SystemCell::response("Opened command help"));
             bottom_pane.push_view(Box::new(HelpView::new()));
         }
         HelpCommandRoute::Keys => {
-            chat_widget.commit_concurrent_system(SystemCell::response("Opened keyboard shortcuts"));
             bottom_pane.push_view(Box::new(InfoView::from_key_value(
                 "Keyboard shortcuts",
                 keyboard_shortcut_pairs(),
@@ -3178,19 +3312,29 @@ fn open_help(
     }
 }
 
-pub(crate) fn open_active_help(
+pub(crate) fn open_active_local_view(
     text: &str,
     bottom_pane: &mut BottomPane,
     chat_widget: &mut crate::tui::chat_widget::ChatWidget,
+    snapshot: &SessionHubSnapshot,
+    width: u16,
 ) -> bool {
     let SubmissionInput::Command(text) = parse_submission(text) else {
         return false;
     };
     let (command, args) = parse_slash(text);
-    if !matches!(command_registry::resolve_command(command), Ok("/help")) {
-        return false;
+    match command_registry::resolve_command(command) {
+        Ok("/help") => open_help(args, bottom_pane, chat_widget),
+        Ok("/config") => chat_widget.commit_concurrent_system(SystemCell::error(
+            "Use /config to edit user or project settings.",
+        )),
+        Ok("/info") if args.is_empty() => {
+            let view = system_info_view(snapshot, &bottom_pane.footer, width, true);
+            bottom_pane.push_view(Box::new(view));
+        }
+        Ok("/info") => chat_widget.commit_concurrent_system(SystemCell::error("Usage: /info")),
+        _ => return false,
     }
-    open_help(args, bottom_pane, chat_widget);
     true
 }
 
@@ -3219,65 +3363,69 @@ pub(crate) fn active_permission_command(
 /// agent work, and input control.
 fn keyboard_shortcut_pairs() -> Vec<(&'static str, String)> {
     vec![
-        (
-            "Enter",
-            "send a message; guide the active run when admission permits; run the selected slash action".into(),
-        ),
+        ("Enter", "Send a message or guide the current run".into()),
         (
             "Ctrl+Q",
-            "queue conversational input for the next turn while working; send normally when idle".into(),
+            "Queue for the next turn, or send when idle".into(),
         ),
-        ("//", "send literal slash text: //tmp/path sends /tmp/path; //stop stays a message".into()),
-        ("Shift+Enter", "insert a newline in the composer".into()),
-        ("Alt+S", "check the current session without leaving your draft".into()),
+        ("Shift+Enter", "Insert a new line".into()),
         (
             "Ctrl+C",
-            "clear draft, interrupt a run, or quit when idle".into(),
+            "Clear a draft, stop a run, or quit when idle".into(),
+        ),
+        ("Esc", "Close a menu or dismiss a draft".into()),
+        (
+            "/ then Tab",
+            "Find a command and complete its next part".into(),
         ),
         (
-            "Ctrl+O",
-            "open the live root transcript; close returns to the prior workspace".into(),
+            "//",
+            "Send literal slash text, e.g. //stop sends /stop".into(),
+        ),
+        ("@", "Find a workspace file".into()),
+        ("$", "Find a skill".into()),
+        (
+            "Ctrl+R",
+            "Search past input. Enter inserts the match".into(),
+        ),
+        ("Alt+E", "Edit the draft in your external editor".into()),
+        ("Ctrl+O", "Open or close the main transcript".into()),
+        ("Ctrl+G", "Choose the main run or a delegated agent".into()),
+        ("Ctrl+T", "Toggle the current task board".into()),
+        (
+            "Shift+Down",
+            "Manage background tasks and local agents".into(),
         ),
         (
-            "Ctrl+G",
-            "open the run navigator; Enter/Right opens the selected conversation".into(),
-        ),
-        (
-            "Alt+U",
-            "review unsent or unconfirmed messages".into(),
+            crate::tui::background_shortcut::ctrl_b_background_shortcut(),
+            "Move eligible work to the background".into(),
         ),
         (
             "Shift+Left/Right",
-            "switch among open root and agent conversation workspaces".into(),
+            "Switch between open conversations".into(),
         ),
         (
             "Ctrl+E",
-            "toggle transcript thinking/tool details; composer keeps line-end behavior".into(),
+            "Expand transcript details or go to the end of a draft line".into(),
         ),
         (
-            "Alt+E",
-            "open the current composer draft in the external editor".into(),
+            "Alt+S",
+            "Check session status without leaving your draft".into(),
         ),
+        ("Alt+U", "Review unsent or unconfirmed messages".into()),
+        ("Alt+R", "Read guidance applied to the main run".into()),
+        ("Shift+Tab", "Cycle tool permissions".into()),
         (
-            "Ctrl+R",
-            "search input history; type to filter, repeat for older matches, Enter to insert".into(),
+            "Left/Right",
+            "Choose an approval action, then press Enter".into(),
         ),
+        ("Tab", "Move to the next pending approval".into()),
+        ("Ctrl+Enter", "Allow the focused request once".into()),
         (
-            "Ctrl+B",
-            format!(
-                "{} promotes eligible foreground work to a background task",
-                crate::tui::background_shortcut::ctrl_b_background_shortcut()
-            ),
+            "Ctrl+D",
+            "With an empty draft, reject the focused request or quit if none".into(),
         ),
-        (
-            "Shift+Down",
-            "open and manage live background tasks and local agents".into(),
-        ),
-        (
-            "/ then Tab",
-            "browse and complete native workbench actions".into(),
-        ),
-        ("$", "browse available skills".into()),
+        ("Ctrl+L", "Redraw the terminal".into()),
     ]
 }
 
@@ -3292,9 +3440,10 @@ fn context_dump_argument(args: &str) -> Option<&str> {
 
 // ── /model subcommand helpers ───────────────────────────────────
 
-pub(crate) const MODEL_PICKER_FOOTER_HINT: &str = "↑↓ select · Enter choose · Esc close · Type to filter · Supported models ask for thinking mode";
+pub(crate) const MODEL_PICKER_FOOTER_HINT: &str =
+    "Type to filter · Enter choose · Some models offer a thinking mode · Esc close";
 pub(crate) const MODEL_THINKING_PICKER_FOOTER_HINT: &str =
-    "↑↓ select · Enter finish model selection · Esc back · Type to filter";
+    "Enter finish model selection · Esc back";
 
 /// `/model` with no args (or `list`) — fetch the catalog and push
 /// the picker. The typed result lets the outer loop check the model's
@@ -3704,9 +3853,7 @@ async fn handle_model_clear(ctx: &mut DispatchContext<'_>) -> SlashResult {
 /// `/model info [name]` — push a read-only [`InfoView`] with the
 /// model's metadata.  Without an explicit name, uses the
 /// currently-selected model.
-async fn handle_model_info(ctx: &mut DispatchContext<'_>, arg: &str) -> SlashResult {
-    use crate::tui::bottom_pane::info_view::InfoView;
-
+fn handle_model_info(ctx: &mut DispatchContext<'_>, arg: &str) -> SlashResult {
     let target = if arg.is_empty() {
         ctx.state.model.as_deref().map(str::to_string)
     } else {
@@ -3717,110 +3864,99 @@ async fn handle_model_info(ctx: &mut DispatchContext<'_>, arg: &str) -> SlashRes
         return SlashResult::Handled;
     };
 
-    // Prefer the cached pricing the session already carries so
-    // `/model info` is instant — live refetch happens when the user
-    // explicitly opens the `/model` picker.
-    let selection = if ctx.state.model.as_deref() == Some(name.as_str()) {
-        ctx.state.model.as_ref().and_then(|model| match model {
-            crate::cli::session::session_state::SessionModelChoice::Selected(selection) => {
-                Some(selection.clone())
-            }
-            _ => None,
-        })
-    } else {
-        None
-    };
-    let selection = match selection {
-        Some(selection) => Some(selection),
-        None => {
-            match crate::cli::session::session_runtime::fresh_access_token(ctx.api, ctx.profile)
-                .await
-            {
-                Some(token) => {
-                    crate::cli::session::session_runtime::fetch_model_catalog(ctx.api, Some(&token))
-                        .await
-                        .ok()
-                        .and_then(|models| {
-                            crate::cli::session::session_runtime::find_model_entry_by_name(
-                    &models,
-                    astra_turn_core::thinking_config::resolve_model_thinking(&name).0,
-                )
-                .and_then(crate::cli::session::session_runtime::model_selection_from_list_entry)
-                        })
-                }
-                None => None,
-            }
+    use crate::cli::session::{session_runtime, session_state::SessionModelChoice};
+    let current = ctx.state.model.as_ref();
+    let cached = match current {
+        Some(SessionModelChoice::Selected(model))
+            if model.name == name || model.offering_id == name =>
+        {
+            Some(model.clone())
         }
+        _ => find_model_info(ctx.bottom_pane.current_model_catalog(), &name),
     };
-    let pricing = selection
-        .as_ref()
-        .and_then(|selection| selection.pricing.as_ref());
-    let prompt_usd = if let Some(price) = pricing {
-        format!("${:.3} / 1M tokens", price.prompt * 1_000_000.0)
-    } else {
-        "— (not cached)".into()
+    if let Some(selected) = cached {
+        ctx.bottom_pane
+            .push_view(Box::new(model_info_view(&selected, current)));
+        return SlashResult::Handled;
+    }
+    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    let Some(auth) = session_runtime::capture_presented_auth(ctx.profile, &owner) else {
+        ctx.show_error("Sign in with /login to look up model details.".into());
+        return SlashResult::Handled;
     };
-    let completion_usd = if let Some(price) = pricing {
-        format!("${:.3} / 1M tokens", price.completion * 1_000_000.0)
-    } else {
-        "— (not cached)".into()
+    let read = SlashBackgroundRead::ModelInfo {
+        api: ctx.api.clone().without_bearer_provider(),
+        auth: Box::new(auth),
+        owner: Box::new(owner),
+        name,
+        current: current.cloned().map(Box::new),
+        attachment_epoch: ctx.state.session_attachment_epoch,
     };
-    let cache_read = pricing
-        .and_then(|price| price.cache_read)
-        .map(|v| format!("${:.3} / 1M", v * 1_000_000.0))
-        .unwrap_or_else(|| "—".into());
-    let cache_write = pricing
-        .and_then(|price| price.cache_write)
-        .map(|v| format!("${:.3} / 1M", v * 1_000_000.0))
-        .unwrap_or_else(|| "—".into());
+    ctx.show_info("Looking up model details…".into());
+    SlashResult::background_read(read)
+}
 
-    let cumulative_tokens = ctx
-        .state
-        .total_prompt_tokens
-        .saturating_add(ctx.state.total_completion_tokens);
-    let pairs: Vec<(&str, String)> = vec![
-        ("model", name.clone()),
-        (
-            "current",
-            if ctx.state.model.as_deref() == Some(name.as_str()) {
-                "yes".into()
-            } else {
-                "no (info for override target)".into()
-            },
-        ),
-        ("prompt cost", prompt_usd),
-        ("completion cost", completion_usd),
-        ("cache read", cache_read),
-        ("cache write", cache_write),
-        (
-            "session prompt tokens",
-            fmt_tokens(ctx.state.total_prompt_tokens),
-        ),
-        (
-            "session completion tokens",
-            fmt_tokens(ctx.state.total_completion_tokens),
-        ),
-        (
-            "session cache-read tokens",
-            fmt_tokens(ctx.state.total_cache_read_tokens),
-        ),
-        (
-            "session cache-creation tokens",
-            fmt_tokens(ctx.state.total_cache_creation_tokens),
-        ),
-        ("session total tokens", fmt_tokens(cumulative_tokens)),
-        (
-            "session cost",
-            crate::cli::session::session_stats_scan::format_optional_cost(
-                ctx.state.total_session_cost,
-            ),
-        ),
+pub(super) fn find_model_info(
+    catalog: &[astra_services::ModelListItemResponse],
+    name: &str,
+) -> Option<crate::cli::session::session_runtime::ServerModelSelection> {
+    use crate::cli::session::session_runtime;
+    let base = astra_turn_core::thinking_config::resolve_model_thinking(name).0;
+    session_runtime::find_model_entry_by_name(catalog, base)
+        .and_then(session_runtime::model_selection_from_list_entry)
+}
+
+pub(super) fn model_info_view(
+    selected: &crate::cli::session::session_runtime::ServerModelSelection,
+    current: Option<&crate::cli::session::session_state::SessionModelChoice>,
+) -> crate::tui::bottom_pane::info_view::InfoView {
+    use crate::cli::session::session_state::SessionModelChoice;
+    use crate::tui::bottom_pane::info_view::InfoView;
+    let active = match current {
+        Some(SessionModelChoice::Selected(model)) => model.offering_id == selected.offering_id,
+        Some(SessionModelChoice::Requested(requested)) => {
+            let requested = astra_turn_core::thinking_config::resolve_model_thinking(requested).0;
+            requested.eq_ignore_ascii_case(&selected.name) || requested == selected.offering_id
+        }
+        None => false,
+    };
+    InfoView::from_key_value(
+        &format!("Model · {}", selected.name),
+        model_info_rows(selected, active),
+    )
+}
+
+fn model_info_rows(
+    selected: &crate::cli::session::session_runtime::ServerModelSelection,
+    active: bool,
+) -> Vec<(&'static str, String)> {
+    let mut rows = vec![
+        ("Current", if active { "Yes" } else { "No" }.to_owned()),
+        ("Offering ID", selected.offering_id.clone()),
     ];
-    ctx.open_view(
-        format!("Opened model info · {name}"),
-        Box::new(InfoView::from_key_value(&format!("Model · {name}"), pairs)),
-    );
-    SlashResult::Handled
+    if let Some(window) = selected.context_window {
+        rows.push(("Context window", format!("{window} tokens")));
+    }
+    if let Some(price) = selected.pricing.as_ref() {
+        let rate = |value: f64| format!("${:.3} / 1M tokens", value * 1_000_000.0);
+        rows.push(("Fresh input", rate(price.prompt)));
+        rows.push(("Output", rate(price.completion)));
+        if let Some(read) = price.cache_read {
+            rows.push(("Cache read", rate(read)));
+        }
+        if let Some(write) = price.cache_write {
+            rows.push(("Cache write", rate(write)));
+        }
+    } else {
+        rows.push(("Pricing", "No rates published for this model.".into()));
+    }
+    if active {
+        rows.push((
+            "Session usage",
+            "Review tokens and costs with /stats overview.".into(),
+        ));
+    }
+    rows
 }
 
 fn fmt_tokens(n: u64) -> String {
@@ -3843,6 +3979,7 @@ fn fmt_tokens(n: u64) -> String {
 /// workspace read must never inspect a later re-bound `SessionState`.
 #[derive(Clone)]
 pub(crate) struct SessionHubSnapshot {
+    at_turn_start: bool,
     pub(crate) session_id: String,
     pending_recovery: Option<String>,
     turn: u32,
@@ -3851,6 +3988,7 @@ pub(crate) struct SessionHubSnapshot {
     prompt_tokens: u64,
     completion_tokens: u64,
     cache_read_tokens: u64,
+    cache_creation_tokens: u64,
     permission: String,
     explain: String,
     skills: usize,
@@ -3873,6 +4011,7 @@ pub(crate) fn session_hub_snapshot(state: &SessionState) -> SessionHubSnapshot {
         .map(|path| tilde_session_path(&path.to_string_lossy()))
         .unwrap_or_else(|_| "?".into());
     SessionHubSnapshot {
+        at_turn_start: false,
         session_id: state.session_id.clone().unwrap_or_default(),
         pending_recovery: state.pending_recovery.clone(),
         turn: state.turn,
@@ -3885,6 +4024,7 @@ pub(crate) fn session_hub_snapshot(state: &SessionState) -> SessionHubSnapshot {
         prompt_tokens: state.total_prompt_tokens,
         completion_tokens: state.total_completion_tokens,
         cache_read_tokens: state.total_cache_read_tokens,
+        cache_creation_tokens: state.total_cache_creation_tokens,
         permission: state.perm_manager.mode().to_string(),
         explain: state.explain.to_string(),
         skills: state.unified_skill_registry.len(),
@@ -3917,9 +4057,20 @@ pub(crate) fn active_run_concurrent_read(
     session_snapshot: &SessionHubSnapshot,
     status: impl FnOnce() -> SlashBackgroundRead,
 ) -> Option<SlashBackgroundRead> {
-    match parse_slash(text) {
+    match resolved_slash(text) {
+        ("/config", args) if config_command_route(args) == Ok(ConfigCommandRoute::Panel) => {
+            Some(SlashBackgroundRead::Config)
+        }
+        ("/diff", args) if matches!(args.trim(), "help" | "-h" | "--help") => None,
+        ("/diff", args) => Some(SlashBackgroundRead::Diff {
+            root: std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+            args: args.to_owned(),
+        }),
         ("/session", "") => Some(SlashBackgroundRead::SessionHub {
-            snapshot: Box::new(session_snapshot.clone()),
+            snapshot: Box::new(SessionHubSnapshot {
+                at_turn_start: true,
+                ..session_snapshot.clone()
+            }),
         }),
         ("/session", "status") => Some(status()),
         _ => None,
@@ -3927,7 +4078,7 @@ pub(crate) fn active_run_concurrent_read(
 }
 
 pub(super) fn requests_tool_delivery_details(text: &str) -> bool {
-    let (command, args) = parse_slash(text);
+    let (command, args) = resolved_slash(text);
     command == "/session" && args.split_whitespace().eq(["status", "details"])
 }
 
@@ -3970,123 +4121,161 @@ pub(crate) fn session_hub_view(
 ) -> crate::tui::bottom_pane::info_view::InfoView {
     use crate::tui::bottom_pane::info_view::InfoView;
 
-    let sid_short = &snapshot.session_id[..snapshot.session_id.len().min(8)];
-    let cumulative_tokens = snapshot
-        .prompt_tokens
-        .saturating_add(snapshot.completion_tokens);
-    let mut pairs: Vec<(&str, String)> = vec![
-        (
-            "session id",
-            if snapshot.session_id.is_empty() {
-                "— (no active session)".into()
-            } else {
-                snapshot.session_id.clone()
-            },
-        ),
-        ("turn", snapshot.turn.to_string()),
-        ("model", snapshot.model.clone()),
-    ];
-
-    let (workspace, workspace_error) = match workspace {
-        Ok(workspace) => (workspace, None),
-        Err(error) => (None, Some(error)),
+    use ratatui::style::Style;
+    use ratatui::text::{Line, Span};
+    let theme = crate::tui::theme::current();
+    let dim = Style::default().fg(theme.dim);
+    let body = Style::default().fg(theme.fg);
+    let accent = Style::default().fg(theme.accent).bold();
+    let warning = Style::default().fg(theme.warn);
+    let row = |key: &str, value: String| {
+        Line::from(vec![
+            Span::styled(format!("  {key:<15}"), dim),
+            Span::styled(value, body),
+        ])
     };
-    if let Some(ref ws) = workspace {
-        pairs.push(("cwd", tilde_session_path(&ws.cwd)));
-        let git_line = match (&ws.git_branch, &ws.git_head) {
-            (Some(b), Some(h)) => format!("{b} @ {}", &h[..h.len().min(8)]),
-            (Some(b), None) => b.clone(),
-            (None, Some(h)) => format!("@ {}", &h[..h.len().min(8)]),
-            (None, None) => "—".into(),
-        };
-        pairs.push(("git", git_line));
-        let started = ws.created_at.get(..19).unwrap_or(&ws.created_at);
-        pairs.push(("started", started.to_string()));
-        let saved = ws.updated_at.get(..19).unwrap_or(&ws.updated_at);
-        pairs.push(("last saved", saved.to_string()));
-        if ws.status != "active" {
-            pairs.push(("status", ws.status.clone()));
-        }
-    } else if workspace_error.is_some() {
-        pairs.push((
-            "workspace",
-            "metadata unreadable; using live/journal state".into(),
-        ));
+    let action = |command: &str, label: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {command:<18}"), accent),
+            Span::styled(label.to_owned(), body),
+        ])
+    };
+    let mut lines = Vec::new();
+    let ws = workspace.as_ref().ok().and_then(Option::as_ref);
+    let bound = !snapshot.session_id.is_empty();
+    let title = if let Some(name) = ws
+        .and_then(|w| w.session_name.as_deref())
+        .filter(|s| !s.is_empty())
+    {
+        format!("Session · {name}")
+    } else if bound {
+        format!(
+            "Session · {}",
+            snapshot.session_id.chars().take(8).collect::<String>()
+        )
+    } else if snapshot.at_turn_start {
+        "Session · First turn".to_string()
     } else {
-        pairs.push(("cwd", snapshot.cwd_fallback.clone()));
+        "Session · New conversation".to_string()
+    };
+    if snapshot.at_turn_start {
+        lines.push(Line::styled("  Snapshot at turn start", dim));
     }
     if let Some(owner) = snapshot
         .pending_recovery
         .as_deref()
-        .filter(|owner| !owner.is_empty() && Some(*owner) != Some(snapshot.session_id.as_str()))
+        .filter(|id| !id.is_empty() && **id != snapshot.session_id)
     {
-        if snapshot.session_id.is_empty() {
-            pairs.push(("recovery", format!("available via /resume {owner}")));
-        } else {
-            pairs.push((
-                "execution",
-                format!("not admitted · checkout belongs to Session {owner}"),
+        if bound {
+            lines.push(Line::styled(
+                "  Another session owns this checkout.",
+                warning,
             ));
-            pairs.push(("next", format!("/resume {owner}")));
+        }
+        lines.push(Line::styled(
+            format!("  Resume with /resume {owner}"),
+            accent,
+        ));
+    }
+    if let Some(error) = session_hub_persistence_error(snapshot.persistence_error.as_deref(), ws) {
+        lines.push(Line::styled(format!("  {error}"), warning));
+    }
+    if workspace.is_err() {
+        lines.push(Line::styled(
+            "  Workspace metadata unavailable. Showing local details.",
+            warning,
+        ));
+    }
+    if !bound && !snapshot.at_turn_start {
+        lines.push(Line::styled("  Send a message to start a session.", body));
+        lines.push(action("/resume", "Continue a previous session"));
+        lines.push(Line::default());
+    }
+    if let Some(status) = ws
+        .map(|w| &w.status)
+        .filter(|status| !status.is_empty() && *status != "active")
+    {
+        lines.push(row("Status", status.clone()));
+    }
+    lines.push(row("Model", snapshot.model));
+    lines.push(row("Permissions", snapshot.permission));
+    lines.push(row(
+        "Workspace",
+        ws.filter(|w| !w.cwd.is_empty())
+            .map(|w| tilde_session_path(&w.cwd))
+            .unwrap_or(snapshot.cwd_fallback),
+    ));
+    if let Some(ws) = ws {
+        let git = match (&ws.git_branch, &ws.git_head) {
+            (Some(b), Some(h)) => Some(format!("{b} @ {}", h.chars().take(8).collect::<String>())),
+            (Some(b), None) => Some(b.clone()),
+            (None, Some(h)) => Some(h.chars().take(8).collect()),
+            _ => None,
+        };
+        if let Some(git) = git {
+            lines.push(row("Git at start", git));
         }
     }
-    if let Some(error) =
-        session_hub_persistence_error(snapshot.persistence_error.as_deref(), workspace.as_ref())
-    {
-        pairs.push(("persistence", error));
+    if bound || snapshot.at_turn_start {
+        lines.push(row(
+            "Session ID",
+            if bound {
+                snapshot.session_id
+            } else {
+                "Not assigned at turn start".into()
+            },
+        ));
+        lines.push(Line::default());
+        lines.push(action("/history", "Open transcript"));
+        lines.push(action("/session status", "Check availability"));
+        if bound {
+            lines.push(action("/session analyze", "Review tool and token use"));
+        }
+        lines.push(Line::default());
+        lines.push(Line::styled("  Usage", accent));
+        lines.push(row("Turns", snapshot.turn.to_string()));
+        for (label, value) in token_usage_rows(
+            snapshot.prompt_tokens,
+            snapshot.completion_tokens,
+            snapshot.cache_read_tokens,
+            snapshot.cache_creation_tokens,
+        ) {
+            lines.push(row(label, value));
+        }
+        lines.push(row(
+            "Cost",
+            crate::cli::session::session_stats_scan::format_optional_cost(snapshot.total_cost),
+        ));
+        if snapshot.compactions > 0 {
+            lines.push(row("Compactions", snapshot.compactions.to_string()));
+        }
+        lines.push(Line::default());
+        lines.push(Line::styled("  Session details", accent));
     }
-
-    // Live state
-    pairs.push((
-        "cost",
-        crate::cli::session::session_stats_scan::format_optional_cost(snapshot.total_cost),
-    ));
-    pairs.push(("prompt tokens", fmt_tokens(snapshot.prompt_tokens)));
-    pairs.push(("completion tokens", fmt_tokens(snapshot.completion_tokens)));
-    pairs.push(("cache-read tokens", fmt_tokens(snapshot.cache_read_tokens)));
-    pairs.push(("total tokens", fmt_tokens(cumulative_tokens)));
-
-    // Agent identity (from former /whoami)
-    pairs.push(("permission", snapshot.permission));
-    pairs.push(("explain", snapshot.explain));
-    pairs.push(("skills", snapshot.skills.to_string()));
+    lines.push(row("Skills", snapshot.skills.to_string()));
+    lines.push(row("Explain", snapshot.explain));
     if let Some(tools) = snapshot.recent_tools {
-        pairs.push(("recent tools", tools));
+        lines.push(row("Recent tools", tools));
+    }
+    if let Some(ws) = ws {
+        for (key, time) in [("Started", &ws.created_at), ("Updated", &ws.updated_at)] {
+            if !time.is_empty() {
+                lines.push(row(key, time.get(..19).unwrap_or(time).replace('T', " ")));
+            }
+        }
     }
     if let Some(run_id) = snapshot.run_id {
-        pairs.push(("run_id", run_id));
+        lines.push(row("Run ID", run_id));
     }
-
-    if snapshot.compactions > 0 {
-        pairs.push(("compactions", snapshot.compactions.to_string()));
+    if let Some(path) = snapshot.journal_path {
+        lines.push(row("Journal", path));
     }
-
-    if let Some(journal_path) = snapshot.journal_path {
-        pairs.push(("journal", journal_path));
+    if bound {
+        lines.push(Line::default());
+        lines.push(action("/session save", "Save for another device"));
+        lines.push(action("/session export", "Export Markdown"));
     }
-
-    // Action cheatsheet
-    pairs.push(("", String::new()));
-    pairs.push(("/session list", "pick a session to resume".into()));
-    pairs.push((
-        "/session status",
-        "check whether you can send another message".into(),
-    ));
-    pairs.push(("/session history", "scroll transcript".into()));
-    pairs.push(("/timeline", "per-turn trace timeline".into()));
-    pairs.push(("/context", "context panel".into()));
-    pairs.push(("/session export", "write markdown transcript".into()));
-    pairs.push((
-        "/session save",
-        "save a cloud continuation for another device".into(),
-    ));
-
-    let title = if snapshot.session_id.is_empty() {
-        "Session · no active session".to_string()
-    } else {
-        format!("Session · {sid_short}")
-    };
-    InfoView::from_key_value(&title, pairs)
+    InfoView::new(title, lines)
 }
 
 fn session_hub_persistence_error(
@@ -4120,84 +4309,51 @@ fn tilde_session_path(abs: &str) -> String {
     abs.to_string()
 }
 
-/// Counter-only summary of a session journal — fast to compute
-/// (no workspace reads, no per-event allocation) so the InfoView
-/// renders instantly.  Users who want the deep report still get
-/// it via `/session analyze deep [id]`.
+/// Keep the same journal accounting as the session overview. The transcript
+/// is the native place to follow an individual event back to its turn.
 pub(crate) fn session_analysis_view(
     sid: &str,
     events: &[astra_services::session_journal::JournalEvent],
 ) -> crate::tui::bottom_pane::info_view::InfoView {
     use crate::tui::bottom_pane::info_view::InfoView;
-    use astra_services::session_journal::JournalEventType;
-
-    let mut turns = 0u32;
-    let mut errors = 0u32;
-    let mut stalls = 0u32;
-    let mut checkpoints = 0u32;
-    let mut compactions = 0u32;
-    let mut prompt_tokens = 0u64;
-    let mut completion_tokens = 0u64;
-    let mut cache_read_tokens = 0u64;
-    let mut cache_creation_tokens = 0u64;
-    let mut first_ts: Option<String> = None;
-    let mut last_ts: Option<String> = None;
-    for ev in events {
-        if first_ts.is_none() {
-            first_ts = Some(ev.ts.clone());
+    let stats = astra_services::session_analytics::compute_session_stats(sid, events);
+    let mut pairs = vec![("Session", sid.to_owned())];
+    if let (Some(first), Some(last)) = (events.first(), events.last()) {
+        pairs.push(("Started", first.ts.clone()));
+        if first.ts != last.ts {
+            pairs.push(("Last event", last.ts.clone()));
         }
-        last_ts = Some(ev.ts.clone());
-        match ev.event_type {
-            JournalEventType::Turn => turns += 1,
-            JournalEventType::TurnError | JournalEventType::Error => errors += 1,
-            JournalEventType::StallDetected => stalls += 1,
-            JournalEventType::Checkpoint => checkpoints += 1,
-            JournalEventType::Compact => compactions += 1,
-            _ => {}
+        if let Some(model) = stats.model.as_ref() {
+            pairs.push(("First model", model.clone()));
         }
-        if let Some(t) = ev.tokens_in {
-            prompt_tokens = prompt_tokens.saturating_add(t);
+        pairs.push(("Turns", stats.turn_count.to_string()));
+        append_journal_metrics(&mut pairs, &stats);
+        if stats.turn_count > 0 {
+            pairs.extend(token_usage_rows(
+                stats.total_tokens_in,
+                stats.total_tokens_out,
+                stats.total_cache_read,
+                stats.total_cache_creation,
+            ));
         }
-        if let Some(t) = ev.tokens_out {
-            completion_tokens = completion_tokens.saturating_add(t);
-        }
-        if let Some(t) = ev.cache_read_tokens {
-            cache_read_tokens = cache_read_tokens.saturating_add(t);
-        }
-        if let Some(t) = ev.cache_creation_tokens {
-            cache_creation_tokens = cache_creation_tokens.saturating_add(t);
-        }
+    } else {
+        pairs.push(("Journal", "No local events for this session.".into()));
     }
-    let total_tokens = prompt_tokens.saturating_add(completion_tokens);
+    pairs.push(("Transcript", format!("/session history {sid}")));
+    let short = sid.get(..8).unwrap_or(sid);
+    InfoView::from_key_value(&format!("Session analysis · {short}"), pairs)
+}
 
-    let mut pairs: Vec<(&str, String)> = Vec::new();
-    pairs.push(("session id", sid.to_string()));
-    if let Some(ts) = first_ts {
-        pairs.push(("started", ts));
+fn write_session_export(path: &std::path::Path, markdown: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    if let Some(ts) = last_ts {
-        pairs.push(("last event", ts));
-    }
-    pairs.push(("", String::new()));
-    pairs.push(("turns", turns.to_string()));
-    pairs.push(("errors", errors.to_string()));
-    pairs.push(("stalls detected", stalls.to_string()));
-    pairs.push(("checkpoints", checkpoints.to_string()));
-    pairs.push(("compactions", compactions.to_string()));
-    pairs.push(("", String::new()));
-    pairs.push(("prompt tokens", fmt_tokens(prompt_tokens)));
-    pairs.push(("completion tokens", fmt_tokens(completion_tokens)));
-    pairs.push(("cache-read tokens", fmt_tokens(cache_read_tokens)));
-    pairs.push(("cache-creation tokens", fmt_tokens(cache_creation_tokens)));
-    pairs.push(("total tokens", fmt_tokens(total_tokens)));
-    pairs.push(("", String::new()));
-    pairs.push((
-        "deep report",
-        "`/session analyze deep <id>` prints the full diagnostic".into(),
-    ));
-
-    let sid_short = if sid.len() > 8 { &sid[..8] } else { sid };
-    InfoView::from_key_value(&format!("Session analyze · {sid_short}"), pairs)
+    options.open(path)?.write_all(markdown.as_bytes())
 }
 
 async fn handle_session_export_view(ctx: &mut DispatchContext<'_>, arg: &str) -> SlashResult {
@@ -4226,13 +4382,11 @@ async fn handle_session_export_view(ctx: &mut DispatchContext<'_>, arg: &str) ->
             workspace.as_ref(),
             &events,
         );
-        // Default path mirrors the line-mode exporter so scripts see the same
-        // artifact shape regardless of surface.
         let path = format!(
             "astra-session-{}.md",
-            chrono::Local::now().format("%Y%m%d-%H%M")
+            chrono::Local::now().format("%Y%m%d-%H%M%S-%3f")
         );
-        std::fs::write(&path, markdown)
+        write_session_export(std::path::Path::new(&path), &markdown)
             .map_err(|error| format!("Failed to write {path}: {error}"))?;
         Ok(Some((path, workspace_warning)))
     })
@@ -4270,18 +4424,62 @@ fn resolve_session_arg(ctx: &mut DispatchContext<'_>, arg: &str) -> Option<Strin
 }
 
 fn parse_slash(text: &str) -> (&str, &str) {
-    let text = text.trim();
-    match text.find(' ') {
-        Some(pos) => (&text[..pos], text[pos..].trim()),
-        None => (text, ""),
-    }
+    split_sub(text)
 }
 
-/// Render a filesystem path for the `/context` Environment row.
-/// Replaces `$HOME` with `~` so absolute paths stay short.
-/// Context inspection consumes the footer's last confirmed environment
-/// observation. Refreshing it belongs to the regular environment refresh
-/// path, not a user-input dispatch branch.
+/// Active controls accept the same unique root prefixes as idle dispatch.
+/// Keep literal, ambiguous and conversational text out of the control path.
+pub(super) fn resolved_slash(text: &str) -> (&str, &str) {
+    let (root, args) = parse_slash(text);
+    if !root.starts_with('/') || root.starts_with("//") {
+        return ("", "");
+    }
+    (command_registry::resolve_command(root).unwrap_or(""), args)
+}
+
+fn system_info_view(
+    snapshot: &SessionHubSnapshot,
+    footer: &crate::tui::bottom_pane::footer::Footer,
+    width: u16,
+    at_turn_start: bool,
+) -> crate::tui::bottom_pane::info_view::InfoView {
+    let (cwd, branch) = context_environment_from_footer(footer);
+    let mut pairs = vec![
+        ("Model", snapshot.model.clone()),
+        ("Permissions", snapshot.permission.clone()),
+        (
+            "Workspace",
+            cwd.unwrap_or_else(|| snapshot.cwd_fallback.clone()),
+        ),
+    ];
+    if let Some(branch) = branch {
+        pairs.push(("Git branch", branch));
+    }
+    let session = if snapshot.session_id.is_empty() {
+        "No active session".into()
+    } else {
+        snapshot.session_id.clone()
+    };
+    pairs.extend([
+        ("Session", session),
+        ("Turn", snapshot.turn.to_string()),
+        ("Skills loaded", snapshot.skills.to_string()),
+    ]);
+    if let Some(tools) = snapshot.recent_tools.as_ref() {
+        pairs.push(("Recent tools", tools.clone()));
+    }
+    pairs.push(("Terminal width", format!("{width} columns")));
+    pairs.push(("Version", format!("Astra v{}", env!("CARGO_PKG_VERSION"))));
+    let title = if at_turn_start {
+        "System info · at turn start"
+    } else {
+        "System info"
+    };
+    crate::tui::bottom_pane::info_view::InfoView::from_key_value(title, pairs)
+}
+
+/// Both /info and /context use the last observed workspace. Environment
+/// refresh belongs to turn boundaries and never blocks a command on Git.
 fn context_environment_from_footer(
     footer: &crate::tui::bottom_pane::footer::Footer,
 ) -> (Option<String>, Option<String>) {
@@ -4347,6 +4545,94 @@ fn one_line_preview(text: &str) -> String {
         .collect()
 }
 
+pub(crate) fn diff_info_view(
+    scope: &crate::cli::diff_presenter::DiffScope,
+    text: &str,
+) -> crate::tui::bottom_pane::info_view::InfoView {
+    let theme = crate::tui::theme::current();
+    let title = match scope {
+        crate::cli::diff_presenter::DiffScope::VsHead => "Git diff · working tree",
+        crate::cli::diff_presenter::DiffScope::Staged => "Git diff · staged",
+        crate::cli::diff_presenter::DiffScope::Unstaged => "Git diff · unstaged",
+        crate::cli::diff_presenter::DiffScope::Show { rev } => {
+            // Keep the title bounded even when a user supplied an unusually
+            // long ref. The Git command itself remains argument based.
+            let short = visible_diff_text(rev).chars().take(48).collect::<String>();
+            return crate::tui::bottom_pane::info_view::InfoView::new(
+                format!("Git diff · show {short}"),
+                diff_info_lines(scope, text, theme),
+            )
+            .with_data_rows()
+            .with_primary_workspace();
+        }
+        crate::cli::diff_presenter::DiffScope::StatHead => "Git diff · stat",
+    };
+    crate::tui::bottom_pane::info_view::InfoView::new(
+        title.to_owned(),
+        diff_info_lines(scope, text, theme),
+    )
+    .with_data_rows()
+    .with_primary_workspace()
+}
+
+fn diff_info_lines(
+    scope: &crate::cli::diff_presenter::DiffScope,
+    text: &str,
+    theme: &crate::tui::theme::Theme,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::Style;
+    use ratatui::text::{Line, Span};
+
+    if text.trim().is_empty() {
+        return vec![Line::from(Span::styled(
+            "No changes in this scope.",
+            Style::default().fg(theme.dim),
+        ))];
+    }
+    let stats = crate::cli::diff_presenter::summarize_unified_diff(text);
+    let mut lines = Vec::with_capacity(text.lines().count().min(8_001) + 1);
+    if !matches!(scope, crate::cli::diff_presenter::DiffScope::StatHead) {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} file{} · +{} · -{}",
+                stats.files,
+                if stats.files == 1 { "" } else { "s" },
+                stats.lines_added,
+                stats.lines_removed
+            ),
+            Style::default().fg(theme.dim),
+        )));
+    }
+    for raw in text.lines().take(8_000) {
+        let display = visible_diff_text(raw);
+        let style = if raw.starts_with("+++") || raw.starts_with("---") {
+            Style::default().fg(theme.dim)
+        } else if raw.starts_with('+') {
+            Style::default().fg(theme.success)
+        } else if raw.starts_with('-') {
+            Style::default().fg(theme.error)
+        } else if raw.starts_with("@@") || raw.starts_with("diff --git ") {
+            Style::default().fg(theme.accent)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        lines.push(Line::from(Span::styled(display, style)));
+    }
+    if text.lines().count() > 8_000 {
+        lines.push(Line::from(Span::styled(
+            "… diff truncated after 8,000 lines · narrow with a path",
+            Style::default().fg(theme.warn),
+        )));
+    }
+    lines
+}
+
+fn visible_diff_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_control() || *character == '\t')
+        .collect()
+}
+
 /// `/context dump [path]` — write a full JSON snapshot of the
 /// context-panel state (trace + chat history + environment) to
 /// disk for sharing or forensic replay.  When `path` is empty,
@@ -4378,22 +4664,29 @@ fn handle_context_dump(arg: &str, ctx: &mut DispatchContext<'_>) -> SlashResult 
 }
 
 // ── /inspect dispatch ────────────────────────────────────────────────
-fn handle_inspect_dispatch(args: &str, ctx: &mut DispatchContext<'_>) -> SlashResult {
-    if !args.trim().is_empty() {
-        ctx.show_error("Usage: /inspect".to_string());
-        return SlashResult::Handled;
+fn inspection_for_command(
+    state: &SessionState,
+    args: &str,
+) -> Option<crate::tui::inspection::WorkbenchInspection> {
+    let mut inspection = crate::tui::inspection::inspect_workbench(state);
+    let key = args.trim();
+    if !key.is_empty() {
+        inspection.sections.retain(|section| section.key == key);
     }
+    (!inspection.sections.is_empty()).then_some(inspection)
+}
 
+fn handle_inspect_dispatch(args: &str, ctx: &mut DispatchContext<'_>) -> SlashResult {
     use crate::tui::bottom_pane::info_view::InfoView;
-    let inspection = crate::tui::inspection::inspect_workbench(ctx.state);
-    ctx.open_view(
-        "Opened runtime inspector",
-        Box::new(
-            InfoView::from_inspection("Runtime Inspector", inspection)
-                .with_primary_workspace()
-                .with_reopen("/inspect"),
-        ),
-    );
+    let Some(inspection) = inspection_for_command(ctx.state, args) else {
+        let command =
+            command_registry::resolve_command_meta("/inspect").expect("registered inspector");
+        ctx.show_error(format!("Usage: {}", command.tui_usage(None)));
+        return SlashResult::Handled;
+    };
+    ctx.bottom_pane.push_view(Box::new(
+        InfoView::from_inspection("Runtime Inspector", inspection).with_primary_workspace(),
+    ));
     SlashResult::Handled
 }
 
@@ -4406,12 +4699,9 @@ fn handle_reflect_dispatch(args: &str, ctx: &mut DispatchContext<'_>) -> SlashRe
     if is_reflect_diff_request(args) {
         let body = render_reflect_diff(ctx.state);
         let lines = body.lines().map(str::to_owned).collect();
-        ctx.open_view(
-            "Opened session reflection delta",
-            Box::new(
-                InfoView::from_plain("Reflection · Session Delta", lines).with_primary_workspace(),
-            ),
-        );
+        ctx.bottom_pane.push_view(Box::new(
+            InfoView::from_plain("Reflection · Session Delta", lines).with_primary_workspace(),
+        ));
         return SlashResult::Handled;
     }
 
@@ -4495,6 +4785,215 @@ mod routing_tests {
         assert!(bindings.iter().any(|(key, _)| *key == "Ctrl+G"));
         assert!(bindings.iter().any(|(key, _)| *key == "Ctrl+E"));
         assert!(bindings.iter().any(|(key, _)| *key == "Shift+Down"));
+        for shortcut in [
+            "Ctrl+T",
+            "Ctrl+C",
+            "Ctrl+D",
+            "Shift+Tab",
+            "Alt+R",
+            "Alt+U",
+            "/",
+            "@",
+            "$",
+        ] {
+            assert!(
+                bindings.iter().any(|(key, _)| key.starts_with(shortcut)),
+                "{shortcut}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_export_never_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.md");
+        super::write_session_export(&path, "original").unwrap();
+        let error = super::write_session_export(&path, "replacement").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn exporting_empty_permission_history_leaves_the_destination_untouched() {
+        let directory = crate::tests::test_temp_dir();
+        let path = directory.path().join("trace.jsonl");
+        std::fs::write(&path, "old contents").unwrap();
+        assert_eq!(super::export_permission_trace(&path, &[]).await.unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old contents");
+        let rows = vec![r#"{"tool":"read"}"#.into(), r#"{"tool":"list"}"#.into()];
+        assert_eq!(
+            super::export_permission_trace(&path, &rows).await.unwrap(),
+            2
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", rows.join("\n"))
+        );
+        assert!(
+            super::export_permission_trace(directory.path(), &rows)
+                .await
+                .is_err()
+        );
+    }
+
+    fn info_text(view: &crate::tui::bottom_pane::info_view::InfoView) -> String {
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        let area = ratatui::layout::Rect::new(0, 0, 100, 20);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        view.render(area, &mut buf);
+        crate::tui::testing::render::buffer_to_string(&buf)
+    }
+
+    #[test]
+    fn system_info_marks_active_snapshots_and_closes_without_reopening_itself() {
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut state = SessionState::default();
+        state.session_id = Some("info-session".into());
+        state.model = Some("model-x".into());
+        let snapshot = super::session_hub_snapshot(&state);
+        let mut footer = crate::tui::bottom_pane::footer::Footer::new();
+        footer.cwd = Some("~/work/astra".into());
+        footer.git_branch = Some("feature/workbench".into());
+        for active in [false, true] {
+            let mut view = super::system_info_view(&snapshot, &footer, 100, active);
+            let text = info_text(&view);
+            assert_eq!(text.contains("at turn start"), active, "{text}");
+            for fact in [
+                "info-session",
+                "model-x",
+                "~/work/astra",
+                "feature/workbench",
+                "100 columns",
+            ] {
+                assert!(text.contains(fact), "{text}");
+            }
+            view.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(view.completion().unwrap().reopen.is_none());
+        }
+    }
+
+    #[test]
+    fn session_analysis_uses_journal_metrics_and_links_to_the_native_transcript() {
+        use astra_services::session_journal::JournalEvent;
+        let sid = "session-check";
+        let mut turn = JournalEvent::turn(Some(sid), 1, None, "hello", "world", 3, 40, 20, 1250);
+        turn.cache_read_tokens = Some(10);
+        turn.cache_creation_tokens = Some(5);
+        let approval =
+            JournalEvent::approval_required(Some(sid), Some(1), "req", "read", "tool", None);
+        let text = info_text(&super::session_analysis_view(sid, &[turn, approval]));
+        for fact in [
+            "1250 ms average",
+            "3 · 0 failed",
+            "1 requests",
+            "75",
+            "55 / 20",
+            "10 cache read",
+            "5 cache write",
+            "/session history session-check",
+        ] {
+            assert!(text.contains(fact), "missing {fact} in {text}");
+        }
+        assert!(!text.contains("analyze deep"));
+        let empty = info_text(&super::session_analysis_view("一个长的会话标识", &[]));
+        assert!(empty.contains("No local events"), "{empty}");
+        assert!(!empty.contains("Total tokens"), "{empty}");
+    }
+
+    #[test]
+    fn model_info_shows_only_published_rates_and_distinguishes_session_usage() {
+        let mut model = crate::cli::session::session_runtime::ServerModelSelection {
+            name: "example".into(),
+            context_window: Some(32000),
+            offering_id: "id-1".into(),
+            pricing: None,
+        };
+        let rows = super::model_info_rows(&model, false);
+        assert!(rows.contains(&("Context window", "32000 tokens".into())));
+        assert!(rows.iter().any(|(key, _)| *key == "Pricing"));
+        assert!(!rows.iter().any(|(key, _)| *key == "Session usage"));
+        model.pricing = Some(astra_services::models::PricingData {
+            prompt: 0.000002,
+            completion: 0.000005,
+            cache_read: Some(0.0),
+            cache_write: None,
+        });
+        let rows = super::model_info_rows(&model, true);
+        assert!(rows.contains(&("Fresh input", "$2.000 / 1M tokens".into())));
+        assert!(rows.contains(&("Cache read", "$0.000 / 1M tokens".into())));
+        assert!(!rows.iter().any(|(key, _)| *key == "Cache write"));
+        assert!(rows.iter().any(|(key, _)| *key == "Session usage"));
+    }
+
+    #[test]
+    fn inspect_filters_the_same_evidence_shown_by_the_full_report() {
+        let state = SessionState::default();
+        let full = super::inspection_for_command(&state, "").unwrap();
+        let command = command_registry::resolve_command_meta("/inspect").unwrap();
+        assert_eq!(full.sections.len(), command.visible_tui_subcommands().len());
+        for &(key, _) in command.visible_tui_subcommands() {
+            let filtered = super::inspection_for_command(&state, key).unwrap();
+            let original = full.sections.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(filtered.sections.as_slice(), std::slice::from_ref(original));
+            assert!(!original.facts.is_empty());
+        }
+        assert!(super::inspection_for_command(&state, "context unexpected").is_none());
+    }
+
+    #[test]
+    fn active_help_and_info_can_close_without_adding_navigation_to_the_transcript() {
+        use crate::tui::bottom_pane::BottomPane;
+        use crate::tui::chat_widget::ChatWidget;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut pane = BottomPane::new();
+        let mut chat = ChatWidget::new("session");
+        let snapshot = super::session_hub_snapshot(&SessionState::default());
+        for command in ["/help", "/help keys", "/info"] {
+            assert!(super::open_active_local_view(
+                command, &mut pane, &mut chat, &snapshot, 80
+            ));
+            assert!(pane.has_active_view());
+            pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(!pane.has_active_view());
+            assert!(chat.history().is_empty());
+        }
+    }
+
+    #[test]
+    fn every_statistics_picker_row_routes_like_its_typed_command() {
+        use crate::tui::bottom_pane::view::{BottomPaneView, ViewResult};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let stats = command_registry::resolve_command_meta("/stats").unwrap();
+        for &(token, _) in stats.visible_tui_subcommands() {
+            let mut picker = super::stats_picker();
+            for ch in token.chars() {
+                picker.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+            picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            let Some(ViewResult::Stats(panel)) = picker.completion().unwrap().result else {
+                panic!("No statistics action for {token}");
+            };
+            assert_eq!(Some(panel), super::stats_panel(token), "{token}");
+        }
+        assert_eq!(super::stats_panel("unknown"), None);
+    }
+
+    #[test]
+    fn mcp_guide_covers_every_native_action_even_before_connecting() {
+        let mcp = command_registry::resolve_command_meta("/mcp").unwrap();
+        for count in [0, 1, 3] {
+            let guide = super::mcp_command_guide(count);
+            for &(action, description) in mcp.visible_tui_subcommands() {
+                let usage = mcp.tui_usage(Some(action));
+                assert!(
+                    guide.contains(&format!("{usage}  {description}")),
+                    "{guide}"
+                );
+            }
+            assert!(!guide.contains("/mcp add"), "{guide}");
+            assert_eq!(guide.contains("No MCP servers connected"), count == 0);
+        }
     }
 
     #[test]
@@ -4758,18 +5257,94 @@ mod routing_tests {
     }
 
     #[test]
-    fn skill_route_only_advertises_the_native_browser() {
+    fn skill_routes_keep_required_arguments_and_reject_unsupported_actions() {
         assert_eq!(skill_command_route(""), SkillCommandRoute::Browse);
         assert_eq!(skill_command_route("browse"), SkillCommandRoute::Browse);
-        assert_eq!(skill_command_route("list"), SkillCommandRoute::Browse);
+        assert_eq!(skill_command_route("list"), SkillCommandRoute::List(None));
         assert_eq!(
-            skill_command_route("install demo"),
-            SkillCommandRoute::Unsupported
+            skill_command_route("search  code review "),
+            SkillCommandRoute::List(Some("code review"))
         );
-        assert_eq!(
-            skill_command_route("info demo"),
-            SkillCommandRoute::Unsupported
-        );
+        for form in ["info demo", "show demo", "info $demo"] {
+            assert_eq!(skill_command_route(form), SkillCommandRoute::Info("demo"));
+        }
+        assert_eq!(skill_command_route("refresh"), SkillCommandRoute::Refresh);
+        for form in [
+            "install demo",
+            "info",
+            "info $",
+            "search",
+            "refresh demo",
+            "list extra",
+        ] {
+            assert!(
+                matches!(skill_command_route(form), SkillCommandRoute::Invalid(_)),
+                "{form}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_search_and_info_use_visible_metadata_without_loading_instructions() {
+        use crate::tui::bottom_pane::{BottomPane, view::BottomPaneView};
+        use astra_runtime::skills::{BundledSkillProvider, SkillManifest, UnifiedSkillRegistry};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let provider = BundledSkillProvider::new();
+        for (name, visible) in [("hidden", false), ("review", true), ("verify", true)] {
+            provider
+                .register(
+                    SkillManifest {
+                        name: name.into(),
+                        user_invocable: visible,
+                        description: format!("Trace {name} changes"),
+                        category: Some("quality".into()),
+                        tags: vec!["rust".into()],
+                        ..Default::default()
+                    },
+                    "private instructions".into(),
+                )
+                .unwrap();
+        }
+        let mut registry = UnifiedSkillRegistry::new();
+        assert!(super::skill_picker(&registry, None).is_none());
+        registry.add_provider(Box::new(provider));
+        registry.discover_local_bootstrap().await.unwrap();
+        assert!(super::skill_picker(&registry, Some("hidden")).is_none());
+        assert!(super::skill_picker(&registry, Some("review missing")).is_none());
+        assert!(super::skill_info_view(&registry, "hidden").is_none());
+        assert!(super::skill_info_view(&registry, "missing").is_none());
+
+        let mut picker = super::skill_picker(&registry, Some("Rust TRACE quality")).unwrap();
+        for code in [KeyCode::Char('v'), KeyCode::Char('e'), KeyCode::Enter] {
+            picker.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        }
+        let result = picker.completion().unwrap().result.unwrap();
+        let mut pane = BottomPane::new();
+        super::handle_display_view_result(result, &mut pane);
+        assert_eq!(pane.composer.text(), "$verify ");
+
+        let view = super::skill_info_view(&registry, "review").unwrap();
+        let area = Rect::new(0, 0, 80, 16);
+        let mut buffer = Buffer::empty(area);
+        view.render(area, &mut buffer);
+        let text = buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for fact in [
+            "$review",
+            "bundled",
+            "Trace review changes",
+            "quality",
+            "rust",
+        ] {
+            assert!(text.contains(fact), "missing {fact}: {text}");
+        }
+        assert!(!text.contains("private instructions"));
+        assert!(registry.get_loaded_skill("review").is_none());
     }
 
     #[test]
@@ -4996,6 +5571,36 @@ mod view_result_tests {
         assert_eq!(
             picker.completion().and_then(|completion| completion.result),
             Some(ViewResult::Permission(PermissionMode::AcceptEdits))
+        );
+    }
+
+    #[test]
+    fn permission_picker_retains_all_and_only_the_native_modes() {
+        let modes = [
+            PermissionMode::Prompt,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::Auto,
+            PermissionMode::Bypass,
+            PermissionMode::Deny,
+        ];
+        for (moves, expected) in modes.into_iter().enumerate() {
+            let mut picker = super::build_permission_mode_picker(PermissionMode::Prompt);
+            for _ in 0..moves {
+                picker.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            }
+            picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!(
+                picker.completion().and_then(|completion| completion.result),
+                Some(ViewResult::Permission(expected))
+            );
+        }
+        let mut picker = super::build_permission_mode_picker(PermissionMode::Deny);
+        picker.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        picker.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            picker.completion().and_then(|completion| completion.result),
+            Some(ViewResult::Permission(PermissionMode::Prompt))
         );
     }
 
@@ -5320,6 +5925,119 @@ mod immediate_control_tests {
 mod stats_view_tests {
     use super::build_recent_session_history_lines;
     use astra_services::session_journal::{self, JournalDirGuard};
+
+    #[test]
+    fn feedback_uses_session_evidence_without_waiting_for_a_busy_or_stale_observer() {
+        use astra_runtime::observability::ObservabilitySession;
+        use std::sync::{Arc, RwLock};
+        let mut state = super::SessionState::default();
+        state.session_id = Some("review".into());
+        let mut session = ObservabilitySession::new_simple("review");
+        session.record_query("检查这个项目");
+        session.record_query("Focus on the tests");
+        session.record_user_correction();
+        session.record_correction_excerpt("Use local fixtures");
+        session.record_rejection("shell", "private reason");
+        session.record_compression(1);
+        let observer = Arc::new(RwLock::new(session));
+        state.observability_session = Some(observer.clone());
+        let mut event = session_journal::JournalEvent::turn(
+            Some("review"),
+            2,
+            None,
+            "Focus on the tests",
+            "ok",
+            1,
+            2,
+            3,
+            4,
+        );
+        event.selected_skills = Some(vec!["review".into()]);
+        event.tools_used = Some(vec!["read".into()]);
+        event.tool_outcomes = Some(session_journal::ToolOutcomeSummary {
+            requested: 2,
+            executed: 1,
+            failed: 1,
+            rejected: 1,
+            ..Default::default()
+        });
+        state.last_turn_event = Some(event);
+        let rows = super::session_learning_rows(&state);
+        let text = rows
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for fact in [
+            "检查这个项目",
+            "Focus on the tests",
+            "Use local fixtures",
+            "shell",
+            "/allow trace",
+            "/context",
+            "review",
+            "read",
+            "1 failed",
+            "1 rejected",
+            "/stats health",
+        ] {
+            assert!(text.contains(fact), "missing {fact} in {text}");
+        }
+        assert!(!text.contains("private reason"));
+        let guard = observer.write().unwrap();
+        let busy = super::session_learning_rows(&state);
+        assert!(
+            busy.iter()
+                .any(|(_, value)| value.contains("Focus on the tests"))
+        );
+        assert!(
+            !busy
+                .iter()
+                .any(|(_, value)| value.contains("Use local fixtures"))
+        );
+        drop(guard);
+        state.session_id = Some("another".into());
+        let empty = super::session_learning_rows(&state);
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].1.contains("/history"));
+    }
+
+    #[test]
+    fn tool_metrics_separate_unknown_and_rejected_requests_from_confirmed_results() {
+        use session_journal::{JournalEvent, ToolCallDisposition, ToolCallRecord};
+        let mut event = JournalEvent::turn(Some("tools"), 1, None, "go", "ok", 4, 1, 2, 3);
+        let call = |name: &str, disposition, ok, ms| ToolCallRecord {
+            name: name.into(),
+            disposition: Some(disposition),
+            ok,
+            ms,
+            error: (!ok).then(|| "first error\nsecond line".into()),
+            ..Default::default()
+        };
+        event.tool_calls = Some(vec![
+            call("slow", ToolCallDisposition::Executed, true, 200),
+            call("failed", ToolCallDisposition::Executed, false, 10),
+            call("denied", ToolCallDisposition::Rejected, false, 0),
+            call("uncertain", ToolCallDisposition::Unknown, false, 0),
+        ]);
+        let health = super::tool_stats_lines(vec![event.clone()], true);
+        assert!(health[0].contains("2 calls · 1 failed"), "{health:?}");
+        assert!(health[1].starts_with("failed"));
+        assert!(health[2].contains("first error") && !health[2].contains("second line"));
+        let tools = super::tool_stats_lines(vec![event], false);
+        assert!(tools[1].starts_with("slow"));
+        assert!(tools[1].contains("200 ms average"));
+        for lines in [health, tools] {
+            let text = lines.join(" ");
+            assert!(text.contains("Excluded 2"), "{text}");
+            assert!(!text.contains("denied") && !text.contains("uncertain"));
+        }
+        assert!(
+            super::tool_stats_lines(vec![], true)
+                .join(" ")
+                .contains("/history")
+        );
+    }
 
     fn write_stats_session(session_id: &str) -> std::io::Result<()> {
         let writer = session_journal::JournalWriter::new(session_id)?;
@@ -6256,6 +6974,43 @@ mod session_hub_tests {
     use astra_services::session_workspace::WorkspaceMetadata;
 
     #[test]
+    fn session_overview_prioritizes_the_next_action_and_recovery() {
+        use crate::tui::bottom_pane::view::BottomPaneView;
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let draw = |snapshot, workspace, width| {
+            let view = super::session_hub_view(snapshot, workspace);
+            let area = Rect::new(0, 0, width, 18);
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut buf);
+            crate::tui::testing::render::buffer_to_string(&buf)
+        };
+        let mut snapshot = super::session_hub_snapshot(&SessionState::default());
+        snapshot.cwd_fallback = "~/code".into();
+        let new = draw(snapshot.clone(), Ok(None), 42);
+        assert!(
+            new.contains("New conversation") && new.contains("/resume"),
+            "{new}"
+        );
+        assert!(!new.contains("/session save") && !new.contains("Total tokens"));
+        snapshot.session_id = "测试-session".into();
+        snapshot.persistence_error = Some("disk full".into());
+        let mut ws = WorkspaceMetadata::new(&snapshot.session_id, "model");
+        ws.session_name = Some("Payment retry".into());
+        ws.cwd = "~/code".into();
+        let current = draw(snapshot.clone(), Ok(Some(ws)), 80);
+        assert!(
+            current.contains("Session · Payment retry") && current.contains("disk full"),
+            "{current}"
+        );
+        assert!(current.find("disk full").unwrap() < current.find("Model").unwrap());
+        let degraded = draw(snapshot, Err("unreadable".into()), 42);
+        assert!(
+            degraded.contains("Workspace metadata") && degraded.contains("~/code"),
+            "{degraded}"
+        );
+    }
+
+    #[test]
     fn session_hub_persistence_error_prefers_live_state() {
         let mut ws = WorkspaceMetadata::new("sess-hub", "gpt-5");
         ws.last_persistence_error = Some("stale workspace error".into());
@@ -6297,13 +7052,20 @@ mod session_hub_tests {
                 )
             })
         };
+        for command in ["/config", "/config edit", "/conf edit", "/conf "] {
+            assert!(matches!(read(command), Some(SlashBackgroundRead::Config)));
+        }
         assert!(matches!(
             read(" /session "),
             Some(SlashBackgroundRead::SessionHub { .. })
         ));
         assert!(matches!(
-            read("/session status"),
+            read("/sess status"),
             Some(SlashBackgroundRead::SessionStatus { .. })
+        ));
+        assert!(matches!(
+            read("/diff stat"),
+            Some(SlashBackgroundRead::Diff { args, .. }) if args == "stat"
         ));
         for command in [
             "/session list",
@@ -6313,6 +7075,8 @@ mod session_hub_tests {
             "/model",
             "show the current work",
             "/unknown",
+            "//config",
+            "/co",
         ] {
             assert!(
                 read(command).is_none(),

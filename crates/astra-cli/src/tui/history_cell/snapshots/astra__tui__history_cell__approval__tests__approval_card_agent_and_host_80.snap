@@ -1,6 +1,5 @@
 ---
 source: crates/astra-cli/src/tui/history_cell/approval.rs
-assertion_line: 1101
 expression: "render_at(&cell, 80)"
 ---
 ╭─ Approval · Bash · agent review-subagent · ssh:bastion-prod
@@ -10,5 +9,5 @@ expression: "render_at(&cell, 80)"
 │ Remember · similar `npm test` commands in this workspace
 │ Can't remember · sub-agent request
 │
-│  Yes   Yes, and don't ask again   No
+│ [ Yes ]  Yes, and don't ask again (disabled)   No
 ╰─ ←→ move · Enter select · Ctrl+D reject

@@ -684,6 +684,13 @@ fn restore_login_identity_services(
 /// reaches the workbench, so the UI decides how to present an empty result,
 /// a load failure, or an interactive view without parsing display strings.
 enum SlashBackgroundReadEffect {
+    Config(Result<Box<astra_config::RuntimeConfig>, String>),
+    ModelInfo {
+        owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
+        attachment_epoch: u64,
+        result: Result<Box<bottom_pane::info_view::InfoView>, String>,
+    },
+    Diff(Result<(crate::cli::diff_presenter::DiffScope, String), String>),
     Clipboard {
         success_message: String,
         result: Result<(), String>,
@@ -1349,6 +1356,9 @@ impl SlashBackgroundReadCompletion {
     ) -> Option<SlashBackgroundReadEffect> {
         if self.generation == reads.generation {
             reads.in_flight = reads.in_flight.saturating_sub(1);
+            if matches!(self.effect, SlashBackgroundReadEffect::Config(_)) {
+                reads.settings_loading = false;
+            }
             if let SlashBackgroundReadEffect::SessionStatus {
                 attachment_epoch, ..
             } = &self.effect
@@ -1910,6 +1920,7 @@ struct SlashBackgroundReads {
     /// read generation and fence submissions carrying the same attachment
     /// until its receipt has been observed.
     compact_writes: BTreeSet<(String, u64)>,
+    settings_loading: bool,
 }
 
 impl SlashBackgroundReads {
@@ -1918,6 +1929,7 @@ impl SlashBackgroundReads {
         self.generation = self.generation.wrapping_add(1);
         self.in_flight = 0;
         self.status_attachment = None;
+        self.settings_loading = false;
     }
 
     fn compact_write_pending(&self, session_id: Option<&str>, attachment_epoch: u64) -> bool {
@@ -1946,6 +1958,14 @@ impl SlashBackgroundReads {
         durable_action_tasks: &mut tokio::task::JoinSet<()>,
         chat: &mut chat_widget::ChatWidget,
     ) {
+        // Opening a second editor from the same stale defaults could
+        // overwrite the changes made in the first one.
+        if matches!(action, slash_dispatch::SlashBackgroundRead::Config) {
+            if self.settings_loading {
+                return;
+            }
+            self.settings_loading = true;
+        }
         if let slash_dispatch::SlashBackgroundRead::SessionStatus {
             session_id,
             attachment_epoch,
@@ -2255,6 +2275,33 @@ fn dispatch_slash_background_read(
 ) {
     tasks.spawn(async move {
         let effect = match action {
+            slash_dispatch::SlashBackgroundRead::Config => SlashBackgroundReadEffect::Config(
+                tokio::task::spawn_blocking(astra_config::RuntimeConfig::load)
+                    .await
+                    .map(Box::new)
+                    .map_err(|error| format!("Could not open settings: {error}")),
+            ),
+            slash_dispatch::SlashBackgroundRead::Diff { root, args } => {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::cli::diff_presenter::fetch_diff_for_tui(&root, &args)
+                })
+                .await
+                .map_err(|error| format!("Git diff task failed: {error}"))
+                .and_then(|result| result);
+                SlashBackgroundReadEffect::Diff(result)
+            }
+            slash_dispatch::SlashBackgroundRead::ModelInfo { api, auth, owner, name, current, attachment_epoch } => {
+                let result = tokio::time::timeout(
+                    astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT,
+                    crate::cli::session::session_runtime::fetch_admitted_model_catalog(&api, &auth),
+                ).await
+                    .map_err(|_| "Model lookup timed out. Try /model info again.".to_string())
+                    .and_then(|result| result.map_err(|error| format!("Could not load model details. {error}")))
+                    .and_then(|catalog| slash_dispatch::find_model_info(&catalog, &name)
+                        .ok_or_else(|| format!("Could not identify a unique model for '{name}'. Choose one with /model.")))
+                    .map(|model| Box::new(slash_dispatch::model_info_view(&model, current.as_deref())));
+                SlashBackgroundReadEffect::ModelInfo { owner, attachment_epoch, result }
+            }
             slash_dispatch::SlashBackgroundRead::Clipboard {
                 text,
                 success_message,
@@ -2624,6 +2671,7 @@ fn show_memory_browser(
     let reopen = page
         .as_ref()
         .map(|(args, _)| memory_list_command(args, args.cursor.as_deref()))
+        .or_else(|| query.map(|q| format!("/memory search {q}")))
         .unwrap_or_else(|| "/memory".into());
     for memory in &memories {
         let content = memory
@@ -2660,8 +2708,12 @@ fn show_memory_browser(
         )));
     }
     if items.is_empty() {
-        chat_widget
-            .commit_concurrent_system(history_cell::system::SystemCell::info("No memories found."));
+        let message = if query.is_some() {
+            "No matching memories. Try a shorter query or /memory list."
+        } else {
+            "No memories on this page. Use /memory list to start from the first page."
+        };
+        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
         return;
     }
     let mut header = format!(
@@ -2698,6 +2750,27 @@ fn memory_list_command(
     command
 }
 
+/// A slow read can outlive the gesture that opened it. Never consume
+/// keystrokes intended for a new draft, a picker or an approval.
+fn show_read_panel(
+    view: Box<dyn bottom_pane::view::BottomPaneView>,
+    command: &str,
+    bottom_pane: &mut BottomPane,
+    chat: &mut chat_widget::ChatWidget,
+) {
+    if !bottom_pane.composer.is_empty()
+        || bottom_pane.composer.paste_burst_active()
+        || bottom_pane.has_pending_approvals()
+        || bottom_pane.composer.is_history_search_active()
+    {
+        chat.commit_concurrent_system(history_cell::system::SystemCell::info(format!(
+            "Kept your input in focus. Run {command} again to open the result."
+        )));
+    } else {
+        bottom_pane.push_workbench_input(view);
+    }
+}
+
 fn apply_slash_background_read_effect(
     _selection_available: bool,
     current_attachment_epoch: u64,
@@ -2707,6 +2780,48 @@ fn apply_slash_background_read_effect(
     chat_widget: &mut chat_widget::ChatWidget,
 ) {
     match effect {
+        SlashBackgroundReadEffect::Config(Err(error)) => {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error));
+        }
+        SlashBackgroundReadEffect::Config(Ok(config)) => show_read_panel(
+            Box::new(bottom_pane::config_edit_view::ConfigEditView::new(*config)),
+            "/config",
+            bottom_pane,
+            chat_widget,
+        ),
+        SlashBackgroundReadEffect::ModelInfo {
+            owner,
+            attachment_epoch,
+            result,
+        } => {
+            if attachment_epoch != current_attachment_epoch || !owner.is_current() {
+                return;
+            }
+            match result {
+                Ok(view) => show_read_panel(view, "/model info", bottom_pane, chat_widget),
+                Err(error) => chat_widget
+                    .commit_concurrent_system(history_cell::system::SystemCell::error(error)),
+            }
+        }
+        SlashBackgroundReadEffect::Diff(Ok((scope, text))) => {
+            if text.trim().is_empty() {
+                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
+                    "No Git changes in this scope.",
+                ));
+            } else {
+                show_read_panel(
+                    Box::new(slash_dispatch::diff_info_view(&scope, &text)),
+                    "/diff",
+                    bottom_pane,
+                    chat_widget,
+                );
+            }
+        }
+        SlashBackgroundReadEffect::Diff(Err(error)) => {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(format!(
+                "Git diff unavailable: {error}"
+            )));
+        }
         SlashBackgroundReadEffect::SessionStatus {
             attachment_epoch,
             result,
@@ -2949,12 +3064,12 @@ fn apply_slash_background_read_effect(
             snapshot,
             workspace,
         } => {
-            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                "Opened session overview",
-            ));
-            bottom_pane.push_view(Box::new(slash_dispatch::session_hub_view(
-                *snapshot, *workspace,
-            )));
+            show_read_panel(
+                Box::new(slash_dispatch::session_hub_view(*snapshot, *workspace)),
+                "/session",
+                bottom_pane,
+                chat_widget,
+            );
         }
         SlashBackgroundReadEffect::SessionAnalysis { session_id, result } => match result {
             Ok(events) if events.is_empty() => {
@@ -2963,7 +3078,7 @@ fn apply_slash_background_read_effect(
                 ));
             }
             Ok(events) => {
-                let session_short = &session_id[..session_id.len().min(8)];
+                let session_short = session_id.chars().take(8).collect::<String>();
                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
                     format!("Opened session analysis · {session_short}"),
                 ));
@@ -3847,7 +3962,9 @@ fn should_start_queued_followups(
 fn slash_result_releases_followups(result: &slash_dispatch::SlashResult) -> bool {
     matches!(
         result,
-        slash_dispatch::SlashResult::Handled | slash_dispatch::SlashResult::OpenWorkTasks
+        slash_dispatch::SlashResult::Handled
+            | slash_dispatch::SlashResult::OpenWorkTasks
+            | slash_dispatch::SlashResult::RefreshSkills
     )
 }
 
@@ -5374,13 +5491,21 @@ fn handle_agent_monitor_shortcut(
     {
         return false;
     }
+    open_live_agents(chat_widget, bottom_pane, frame_requester);
+    true
+}
+
+fn open_live_agents(
+    chat_widget: &mut chat_widget::ChatWidget,
+    bottom_pane: &mut BottomPane,
+    frame_requester: &FrameRequester,
+) {
     if !reopen_agents_view(chat_widget, bottom_pane, frame_requester) {
         chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
             "No agent runs yet. Active and recent delegated work will appear here.".to_string(),
         ));
     }
     frame_requester.schedule_frame();
-    true
 }
 
 /// Switch retained root/agent conversations without first reopening the run
@@ -5442,8 +5567,8 @@ fn refresh_open_transcript_view(
 fn refresh_skill_popup(
     registry: &astra_runtime::skills::UnifiedSkillRegistry,
     bottom_pane: &mut BottomPane,
-) {
-    let skill_items = registry
+) -> usize {
+    let mut skill_items: Vec<_> = registry
         .all_manifests()
         .into_iter()
         .filter(|manifest| manifest.user_invocable)
@@ -5453,7 +5578,10 @@ fn refresh_skill_popup(
             source: manifest.source.as_str().to_string(),
         })
         .collect();
+    skill_items.sort_by(|a, b| a.name.cmp(&b.name));
+    let count = skill_items.len();
     bottom_pane.set_skill_items(skill_items);
+    count
 }
 
 fn apply_external_capability_discovery(
@@ -5464,12 +5592,13 @@ fn apply_external_capability_discovery(
     registry: &astra_runtime::skills::UnifiedSkillRegistry,
     bottom_pane: &mut BottomPane,
     chat_widget: &mut chat_widget::ChatWidget,
+    requested: bool,
 ) {
-    refresh_skill_popup(registry, bottom_pane);
+    let ready = refresh_skill_popup(registry, bottom_pane);
     match completion {
         Ok(report) => {
             let mut sources = std::collections::BTreeSet::new();
-            let ready = match report.skills {
+            match report.skills {
                 Ok(skills) => {
                     for failure in skills.failures {
                         sources.insert(failure.source.as_str().to_string());
@@ -5479,12 +5608,10 @@ fn apply_external_capability_discovery(
                             "external skill provider unavailable"
                         );
                     }
-                    skills.registered.len()
                 }
                 Err(error) => {
                     sources.insert("catalog".to_string());
                     tracing::warn!(%error, "external skill discovery could not update");
-                    registry.len()
                 }
             };
             if !report.mcp_failures.is_empty() {
@@ -5498,6 +5625,18 @@ fn apply_external_capability_discovery(
                 }
             }
             if sources.is_empty() {
+                if requested {
+                    let summary = match ready {
+                        0 => "No skills available to activate in this workspace.".to_owned(),
+                        1 => "1 skill available. Open /skill to use it.".to_owned(),
+                        n => format!("{n} skills available. Open /skill to browse."),
+                    };
+                    chat_widget.commit_concurrent_system(
+                        history_cell::system::SystemCell::response(format!(
+                            "Skill catalog refreshed. {summary} Connected MCP sources use cached skills."
+                        )),
+                    );
+                }
                 return;
             }
             let sources = sources.into_iter().collect::<Vec<_>>().join(", ");
@@ -5506,7 +5645,7 @@ fn apply_external_capability_discovery(
             ));
         }
         Err(error) => chat_widget.commit_ephemeral_warning(format!(
-            "Skill discovery task stopped unexpectedly · existing local skills remain ready · {error}"
+            "Skill discovery task stopped unexpectedly · retry with /skill refresh · {error}"
         )),
     }
 }
@@ -10151,6 +10290,9 @@ pub(crate) async fn run_tui_session(
         .await
     });
     let mut external_skill_discovery_pending = true;
+    // Only explicit refreshes should announce success. Binding feedback to
+    // this task ID prevents a later sign-in from inheriting the request.
+    let mut skill_refresh_request = None;
 
     // ── TUI mode overrides ──────────────────────────────────────────────
     let (tui_tx, mut tui_rx) = stream_bridge::create_channels();
@@ -10350,10 +10492,6 @@ pub(crate) async fn run_tui_session(
     // staleness window that the tick-based self-healing had.
     bottom_pane.footer.set_mode_mirror(perm_mode_mirror.clone());
 
-    // Seed the popup from the process-local baseline. External results update
-    // this same projection through the event loop when they converge.
-    refresh_skill_popup(&skill_registry, &mut bottom_pane);
-
     // Load slash-command catalog for the inline `/` menu.
     {
         let slash_items: Vec<slash_menu::SlashItem> = crate::cli::command_registry::tui_commands()
@@ -10369,6 +10507,8 @@ pub(crate) async fn run_tui_session(
             })
             .collect();
         bottom_pane.set_slash_items(slash_items);
+        // Seed both the `$` popup and /skill info with the local baseline.
+        refresh_skill_popup(&skill_registry, &mut bottom_pane);
 
         // Dynamic MCP completions arrive through `StartupUiEffect` once the
         // manager lock is available. The static command catalog is enough to
@@ -12020,6 +12160,21 @@ pub(crate) async fn run_tui_session(
                                     match result {
                                         slash_dispatch::SlashResult::Handled => {}
                                         slash_dispatch::SlashResult::Deferred => {}
+                                        slash_dispatch::SlashResult::RefreshSkills => {
+                                            let message = if external_skill_discovery_pending {
+                                                "Skill discovery already in progress…"
+                                            } else {
+                                                external_skill_discovery = tokio::spawn(
+                                                    crate::cli::session::session_runtime::discover_external_pipeline_capabilities(
+                                                        skill_registry.clone(), mcp_manager.clone(),
+                                                    ),
+                                                );
+                                                external_skill_discovery_pending = true;
+                                                "Refreshing skill catalog…"
+                                            };
+                                            skill_refresh_request = Some(external_skill_discovery.id());
+                                            chat_widget.commit_system(history_cell::system::SystemCell::response(message));
+                                        }
                                         slash_dispatch::SlashResult::Authenticate { register } => {
                                             if background_registry.running_count() > 0 || work_start_in_flight
                                                 || crate::cli::auth_flow::ensure_authentication_can_rebind(&state).is_err() {
@@ -12363,6 +12518,8 @@ pub(crate) async fn run_tui_session(
                                     let turn_model_epoch = state.session_attachment_epoch;
                                     let turn_model_owner = queued_owner.unwrap_or_else(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot);
                                     let mut staged_model: Option<NextModelSelection> = None;
+                                    // Only the last saved defaults apply to the next turn.
+                                    let mut saved_defaults = None;
                                     let mut pending_active_plan: Option<PendingActivePlan> = None;
                                     let mut applied_active_plan = false;
                                     let mut delivery_details_requested = false;
@@ -12608,12 +12765,7 @@ pub(crate) async fn run_tui_session(
                                                     &intent,
                                                     &mut bottom_pane, &mut chat_widget, &mut permission_control,
                                                 ));
-                                                foreground_wait_control_for_ctrl_b.release_dispatched();
-                                                set_bash_background_hint_enabled(
-                                                    &mut chat_widget,
-                                                    &mut status_indicator,
-                                                    should_show_ctrl_b_background_hint(foreground_wait_control_for_ctrl_b.is_active()),
-                                                );
+                                                // Changing mode must not detach a running tool. Ctrl+B owns that gesture.
                                                 guidance_dispatch_needed = true;
                                                 frame_requester.schedule_frame();
                                             }
@@ -12939,18 +13091,11 @@ pub(crate) async fn run_tui_session(
                                                                 frame_requester.schedule_frame();
                                                                 continue;
                                                             }
-                                                            match handle_global_key_action(
-                                                                k,
-                                                                &mut guard,
-                                                                &mut bottom_pane,
-                                                                &frame_requester,
-                                                            ) {
-                                                                Some(GlobalKeyHandling::Handled) => continue,
-                                                                Some(GlobalKeyHandling::OpenRootTranscript) => {
-                                                                    let terminal_size = guard.terminal.size().ok();
+                                                            let open_live_transcript = |guard: &mut TerminalGuard, chat_widget: &chat_widget::ChatWidget, bottom_pane: &mut BottomPane| {
+                                                                let terminal_size = guard.terminal.size().ok();
                                                                     open_root_transcript_workspace(
-                                                                        &chat_widget,
-                                                                        &mut bottom_pane,
+                                                                        chat_widget,
+                                                                        bottom_pane,
                                                                         terminal_size.map(|size| size.width).unwrap_or(80),
                                                                         terminal_size.map(|size| size.height).unwrap_or(0),
                                                                         ViewActionBackends {
@@ -12966,6 +13111,16 @@ pub(crate) async fn run_tui_session(
                                                                         },
                                                                         &frame_requester,
                                                                     );
+                                                            };
+                                                            match handle_global_key_action(
+                                                                k,
+                                                                &mut guard,
+                                                                &mut bottom_pane,
+                                                                &frame_requester,
+                                                            ) {
+                                                                Some(GlobalKeyHandling::Handled) => continue,
+                                                                Some(GlobalKeyHandling::OpenRootTranscript) => {
+                                                                    open_live_transcript(&mut guard, &chat_widget, &mut bottom_pane);
                                                                     continue;
                                                                 }
                                                                 None => {}
@@ -13251,13 +13406,27 @@ pub(crate) async fn run_tui_session(
                                                                             frame_requester.schedule_frame();
                                                                             continue;
                                                                         }
-                                                                        if slash_dispatch::open_active_help(&queued_text, &mut bottom_pane, &mut chat_widget) {
+                                                                        // These views already follow the live turn via their keyboard shortcuts.
+                                                                        match slash_dispatch::resolved_slash(&queued_text) {
+                                                                            ("/history", "") | ("/session", "history") => {
+                                                                                open_live_transcript(&mut guard, &chat_widget, &mut bottom_pane);
+                                                                                continue;
+                                                                            }
+                                                                            ("/agent", "" | "list") => {
+                                                                                open_live_agents(&mut chat_widget, &mut bottom_pane, &frame_requester);
+                                                                                continue;
+                                                                            }
+                                                                            _ => {}
+                                                                        }
+                                                                        if slash_dispatch::open_active_local_view(
+                                                                            &queued_text, &mut bottom_pane, &mut chat_widget, &active_session_hub_snapshot, w,
+                                                                        ) {
                                                                             bottom_pane.sync_popups();
                                                                             flush_chat_widget(&mut guard, &mut chat_widget, w);
                                                                             frame_requester.schedule_frame();
                                                                             continue;
                                                                         }
-                                                                        if let Some(wire_text) = active_plan_guidance(&queued_text) {
+                                                                        if output_settled_at.is_none() && !guidance_admission_closed && let Some(wire_text) = active_plan_guidance(&queued_text) {
                                                                             let waits_for_earlier = bottom_pane.has_pending_turn_guidance(&turn_submission_id)
                                                                                 || bottom_pane.queued_next_turn_submission_count() > 0;
                                                                             let intent_id = format!("intent_{}", uuid::Uuid::now_v7().simple());
@@ -13449,6 +13618,29 @@ pub(crate) async fn run_tui_session(
                                                                         )
                                                                         .await;
                                                                         guidance_dispatch_needed = true;
+                                                                    }
+                                                                    BottomPaneAction::ViewCompleted {
+                                                                        result: Some(bottom_pane::view::ViewResult::ConfigEdit { disposition, toml_body }), ..
+                                                                    } => {
+                                                                        use bottom_pane::view::ConfigEditDisposition;
+                                                                        if !matches!(disposition, ConfigEditDisposition::Cancel) {
+                                                                            let msg = match super::config_edit_router::persist_async(disposition, toml_body).await {
+                                                                                Ok(outcome) => {
+                                                                                    if let Some(enabled) = outcome.show_tips {
+                                                                                        bottom_pane.set_tips_enabled(enabled);
+                                                                                    }
+                                                                                    if let Some(save) = outcome.save {
+                                                                                        saved_defaults = Some(save);
+                                                                                    }
+                                                                                    history_cell::system::SystemCell::response(outcome.message)
+                                                                                }
+                                                                                Err(error) => history_cell::system::SystemCell::error(error),
+                                                                            };
+                                                                            chat_widget.commit_concurrent_system(msg);
+                                                                            flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                                                        }
+                                                                        bottom_pane.sync_popups();
+                                                                        frame_requester.schedule_frame();
                                                                     }
                                                                     BottomPaneAction::ViewCompleted {
                                                                         result: Some(result @ (bottom_pane::view::ViewResult::Model { .. }
@@ -13971,6 +14163,7 @@ pub(crate) async fn run_tui_session(
                                                         &skill_registry,
                                                         &mut bottom_pane,
                                                         &mut chat_widget,
+                                                        skill_refresh_request.take() == Some(external_skill_discovery.id()),
                                                     );
                                                     let mcp_extras = {
                                                         let manager = mcp_manager.read().await;
@@ -14224,6 +14417,10 @@ pub(crate) async fn run_tui_session(
                                                         != Some(live_mode)
                                                     {
                                                         bottom_pane.footer.permission_mode = Some(live_mode);
+                                                        control_notice = true;
+                                                        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
+                                                            slash_dispatch::permission_mode_feedback(live_mode),
+                                                        ));
                                                     }
                                                     let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
                                                     if control_notice || (workbench_processed
@@ -14276,6 +14473,19 @@ pub(crate) async fn run_tui_session(
                                         state.session_id.as_deref(), state.session_attachment_epoch,
                                         first_bound_session.as_deref().unwrap_or(""),
                                     );
+                                    if same_turn_scope && let Some(save) = saved_defaults {
+                                        match super::config_edit_router::apply_saved_defaults(&mut state, &save) {
+                                            Ok(note) => {
+                                                sync_explain_presentation(&mut chat_widget, &state);
+                                                if let Some(note) = note {
+                                                    chat_widget.commit_system(history_cell::system::SystemCell::info(note));
+                                                }
+                                            }
+                                            Err(error) => chat_widget.commit_system(history_cell::system::SystemCell::error(
+                                                format!("Defaults saved. Could not refresh this session: {error}"),
+                                            )),
+                                        }
+                                    }
                                     if delivery_details_requested && same_turn_scope {
                                         chat_widget.commit_concurrent_system(slash_dispatch::tool_delivery_details_cell(&state));
                                     }
@@ -15338,6 +15548,7 @@ pub(crate) async fn run_tui_session(
                     &skill_registry,
                     &mut bottom_pane,
                     &mut chat_widget,
+                    skill_refresh_request.take() == Some(external_skill_discovery.id()),
                 );
                 let mcp_extras = {
                     let manager = mcp_manager.read().await;
@@ -20771,18 +20982,30 @@ mod tests {
 
     #[test]
     fn active_slash_commands_never_enter_model_guidance() {
-        for command in [
-            "/session",
-            "  /model",
-            "/plan inspect it",
-            "/agent",
-            "/work status",
-            "/instructions",
-        ] {
-            assert!(
-                active_submission_belongs_to_next_turn(command, false),
-                "active slash command must be queued for local dispatch: {command:?}"
-            );
+        for meta in crate::cli::command_registry::COMMANDS {
+            for command in std::iter::once(meta.name.to_string())
+                .chain(
+                    meta.visible_tui_subcommands()
+                        .iter()
+                        .map(|(sub, _)| format!("{} {sub}", meta.name)),
+                )
+                .chain(
+                    meta.usage_examples
+                        .iter()
+                        .map(|example| format!("/{example}")),
+                )
+            {
+                assert!(
+                    active_submission_routes_to_next_turn(&command, false, false),
+                    "{command:?} fell through to the active model"
+                );
+                if !matches!(meta.name, "/stop" | "/exit") {
+                    assert!(
+                        slash_dispatch::immediate_control(&command).is_none(),
+                        "{command:?}"
+                    );
+                }
+            }
         }
         // Unregistered slash input is conversation, including pasted paths.
         for text in ["/unknown-command", "/Users/example/Library/screenshot.jpg"] {
@@ -30114,9 +30337,72 @@ mod tests {
         );
     }
 
-    #[test]
-    fn external_skill_discovery_failure_keeps_local_ui_usable() {
+    #[tokio::test]
+    async fn manual_skill_refresh_updates_both_menus_and_only_announces_requested_results() {
+        use crate::tui::slash_menu::SlashItem;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
         let registry = astra_runtime::skills::UnifiedSkillRegistry::new();
+        let mut pane = BottomPane::new();
+        let mut chat = chat_widget::ChatWidget::new(String::new());
+        let meta = crate::cli::command_registry::resolve_command_meta("/skill").unwrap();
+        pane.set_slash_items(vec![SlashItem {
+            subcommands: meta.visible_tui_subcommands(),
+            ..SlashItem::simple(meta.name, meta.description)
+        }]);
+        for (name, requested) in [("initial", false), ("replacement", true)] {
+            registry.mcp_provider().remove_server_skills("fixture");
+            registry
+                .mcp_provider()
+                .register_mcp_skill(
+                    "fixture",
+                    &format!("---\nname: {name}\ndescription: Test skill\n---\nTest body"),
+                )
+                .unwrap();
+            let report = crate::cli::session::session_runtime::ExternalPipelineDiscoveryReport {
+                skills: registry.discover_all_report().await,
+                mcp_failures: Vec::new(),
+            };
+            apply_external_capability_discovery(
+                Ok(report),
+                &registry,
+                &mut pane,
+                &mut chat,
+                requested,
+            );
+            if !requested {
+                assert!(chat.history().is_empty());
+                pane.replace_composer_text("$");
+            }
+        }
+        assert!(rendered_transcript_overlay(&chat, 100).contains("1 skill available"));
+        pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            pane.composer.text(),
+            "$",
+            "a removed selection must not silently activate its replacement"
+        );
+        pane.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(pane.composer.text(), "$replacement ");
+        pane.replace_composer_text("/skill info ");
+        let names = pane.slash_menu_names();
+        assert!(names.iter().any(|name| name == "/skill info replacement"));
+        assert!(!names.iter().any(|name| name == "/skill info initial"));
+    }
+
+    #[tokio::test]
+    async fn external_skill_discovery_failure_keeps_local_ui_usable() {
+        let registry = astra_runtime::skills::UnifiedSkillRegistry::new();
+        for name in ["local-skill", "bundled-skill"] {
+            registry
+                .register_mcp_skill(
+                    "fixture",
+                    &format!("---\nname: {name}\ndescription: Test skill\n---\nTest body"),
+                )
+                .await
+                .unwrap();
+        }
         let mut bottom_pane = BottomPane::new();
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
         let report = crate::cli::session::session_runtime::ExternalPipelineDiscoveryReport {
@@ -30135,6 +30421,7 @@ mod tests {
             &registry,
             &mut bottom_pane,
             &mut chat_widget,
+            true,
         );
 
         let rendered = rendered_transcript_overlay(&chat_widget, 100);
@@ -30382,7 +30669,7 @@ mod tests {
         let pane_text = crate::tui::testing::render::buffer_to_string(&buf);
         assert!(bottom_pane.footer.is_turn_active);
         assert!(
-            pane_text.contains("Message Astra"),
+            pane_text.contains("│› Message Astra"),
             "dispatch feedback must not displace the composer: {pane_text:?}"
         );
         assert!(
@@ -31991,6 +32278,21 @@ mod tests {
     }
 
     #[test]
+    fn late_read_panel_never_steals_a_new_draft() {
+        let mut pane = BottomPane::new();
+        pane.composer.set_text("draft in progress");
+        let mut chat = chat_widget::ChatWidget::new("");
+        show_read_panel(
+            Box::new(bottom_pane::info_view::InfoView::new("Info".into(), vec![])),
+            "/model info",
+            &mut pane,
+            &mut chat,
+        );
+        assert!(!pane.has_active_view());
+        assert_eq!(pane.composer.text(), "draft in progress");
+    }
+
+    #[test]
     fn background_memory_search_projects_a_typed_payload_into_the_browser() {
         let mut bottom_pane = BottomPane::new();
         let mut widget = chat_widget::ChatWidget::new("session-memory");
@@ -32308,6 +32610,54 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn settings_loads_coalesce_and_release_after_completion_or_reset() {
+        let mut reads = SlashBackgroundReads::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (progress, _rx) = tokio::sync::mpsc::channel(1);
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut chat = chat_widget::ChatWidget::new("settings");
+        let dispatch = |reads: &mut SlashBackgroundReads,
+                        tasks: &mut tokio::task::JoinSet<()>,
+                        chat: &mut chat_widget::ChatWidget| {
+            reads.dispatch(
+                slash_dispatch::SlashBackgroundRead::Config,
+                tx.clone(),
+                progress.clone(),
+                tasks,
+                chat,
+            );
+        };
+        dispatch(&mut reads, &mut tasks, &mut chat);
+        dispatch(&mut reads, &mut tasks, &mut chat);
+        assert_eq!(reads.in_flight, 1);
+        let effect = rx
+            .recv()
+            .await
+            .unwrap()
+            .accept(&mut reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+            .unwrap();
+        assert!(matches!(effect, SlashBackgroundReadEffect::Config(Ok(_))));
+        assert!(!reads.settings_loading);
+        let mut pane = BottomPane::new();
+        pane.replace_composer_text("keep my draft");
+        apply_slash_background_read_effect(true, 0, effect, &mut pane, &mut chat);
+        assert!(!pane.has_active_view());
+        assert_eq!(pane.composer.text(), "keep my draft");
+        dispatch(&mut reads, &mut tasks, &mut chat);
+        let stale = rx.recv().await.unwrap();
+        reads.invalidate();
+        assert!(!reads.settings_loading);
+        dispatch(&mut reads, &mut tasks, &mut chat);
+        assert!(
+            stale
+                .accept(&mut reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+                .is_none()
+        );
+        assert!(reads.settings_loading);
+        assert_eq!(reads.in_flight, 1);
+    }
+
     #[test]
     fn background_session_hub_is_bound_to_the_submission_snapshot() {
         let mut state = crate::cli::session::session_state::SessionState {
@@ -32341,14 +32691,11 @@ mod tests {
         assert!(rendered.contains("model-before"), "{rendered}");
         assert!(!rendered.contains("session-after"), "{rendered}");
         assert!(!rendered.contains("model-after"), "{rendered}");
-        assert!(matches!(
-            widget.history()[0].to_persist(),
-            Some(crate::tui::turn_event::TurnEvent::System {
-                level: crate::tui::turn_event::SystemLevel::Response,
-                text,
-                ..
-            }) if text == "Opened session overview"
-        ));
+        assert!(rendered.contains("/session status"), "{rendered}");
+        assert!(
+            widget.history().is_empty(),
+            "opening a panel should not add a receipt"
+        );
     }
 
     #[test]
@@ -34565,10 +34912,13 @@ mod tests {
                 parent_tool_use_id: None,
             },
         ));
-        assert!(slash_dispatch::open_active_help(
+        let snapshot = slash_dispatch::session_hub_snapshot(&crate::SessionState::default());
+        assert!(slash_dispatch::open_active_local_view(
             "/help",
             &mut pane,
-            &mut widget
+            &mut widget,
+            &snapshot,
+            80
         ));
         stage_permission_mode_for_next_round(
             &mut pane,

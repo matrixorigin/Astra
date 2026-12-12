@@ -123,7 +123,12 @@ impl BottomPaneView for ListSelectionView {
 
         let filtered = self.filtered_items();
         if filtered.is_empty() && y < area.bottom() {
-            buf.set_line(area.x, y, &Line::styled("  No matches", dim), area.width);
+            let message = if self.items.is_empty() {
+                "  No options available"
+            } else {
+                "  No matches"
+            };
+            buf.set_line(area.x, y, &Line::styled(message, dim), area.width);
             return;
         }
 
@@ -136,9 +141,16 @@ impl BottomPaneView for ListSelectionView {
 
         for (row, &(_, item)) in filtered.iter().skip(start).take(rows).enumerate() {
             let selected = row + start == self.selected;
-            let marker = if selected { "› " } else { "  " };
+            let marker = if selected {
+                crate::tui::glyphs::current().prompt
+            } else {
+                "  "
+            };
             let current = if item.is_current { " (current)" } else { "" };
-            let label = format!("  {marker}{}{current}", item.name);
+            let fixed_width = 2 + marker.width() + current.width();
+            let name_budget = usize::from(area.width).saturating_sub(fixed_width).max(1);
+            let name = crate::tui::history_cell::truncate_by_width(&item.name, name_budget);
+            let label = format!("  {marker}{name}{current}");
             let label_style = if selected {
                 selected_style
             } else {
@@ -169,6 +181,14 @@ impl BottomPaneView for ListSelectionView {
     }
 
     fn hint_keys(&self) -> Option<String> {
+        if self.footer_hint == Self::DEFAULT_FOOTER_HINT {
+            if self.items.is_empty() {
+                return Some("Esc close".into());
+            }
+            if self.filtered_items().is_empty() {
+                return Some("Backspace clear filter · Esc close".into());
+            }
+        }
         Some(self.footer_hint.clone())
     }
 
@@ -235,6 +255,7 @@ mod tests {
     use super::{ListSelectionView, SelectionItem};
     use crate::tui::bottom_pane::view::{BottomPaneView, ViewResult};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use unicode_width::UnicodeWidthStr;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -243,10 +264,18 @@ mod tests {
     #[test]
     fn default_footer_explains_filtering() {
         let view = ListSelectionView::new(vec![], Some("Pick one".into()));
-        assert_eq!(
-            view.hint_keys().as_deref(),
-            Some(ListSelectionView::DEFAULT_FOOTER_HINT)
-        );
+        assert_eq!(view.hint_keys().as_deref(), Some("Esc close"));
+    }
+
+    #[test]
+    fn empty_picker_explains_that_there_are_no_options() {
+        let view = ListSelectionView::new(vec![], Some("Pick one".into()));
+        let area = ratatui::layout::Rect::new(0, 0, 24, 2);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        view.render(area, &mut buffer);
+        let screen = crate::tui::testing::render::buffer_to_string(&buffer);
+        assert!(screen.contains("No options available"), "{screen}");
+        assert_eq!(view.hint_keys().as_deref(), Some("Esc close"));
     }
 
     #[test]
@@ -267,6 +296,27 @@ mod tests {
         view.render(area, &mut buffer);
         let screen = crate::tui::testing::render::buffer_to_string(&buffer);
         assert!(screen.contains("› Last"), "{screen}");
+    }
+
+    #[test]
+    fn long_cjk_names_are_truncated_to_the_visible_row_width() {
+        let view = ListSelectionView::new(
+            vec![SelectionItem {
+                name: "模型选择与上下文窗口配置".into(),
+                description: Some("描述也很长".into()),
+                is_current: true,
+            }],
+            Some("Select model".into()),
+        );
+        let area = ratatui::layout::Rect::new(0, 0, 18, 2);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        view.render(area, &mut buffer);
+        let screen = crate::tui::testing::render::buffer_to_string(&buffer);
+        assert!(
+            screen.contains('…'),
+            "long CJK name should be marked: {screen}"
+        );
+        assert!(screen.lines().all(|line| line.width() <= 18), "{screen}");
     }
 
     #[test]

@@ -19,11 +19,11 @@ expression: "render_panel(&b, 80, 26)"
 │    └ Environment   800 tokens                                                │
 │    └ User preferences   200 tokens                                           │
 │                                                                              │
-│   Tools · /tool                                                              │
+│   Tools · /stats tools                                                       │
 │    └ read_file   1.2k tokens                                                 │
 │    └ write_file   900 tokens                                                 │
 │                                                                              │
-│   Skills · /skills                                                           │
+│   Skills · /skill                                                            │
 │    └ review_changes   650 tokens                                             │
 │                                                                              │
 │   Memory · /memory                                                           │

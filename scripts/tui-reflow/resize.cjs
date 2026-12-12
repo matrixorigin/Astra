@@ -154,18 +154,16 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
     assert.equal(prompts.length, 1, 'composer missing or duplicated: ' + context);
     assert(visible.some(line => line.includes(draft ? 'DRAFT_SENTINEL' : 'Message Astra')), 'live composer not visible: ' + context);
     const tips = all.filter(line => line.includes('· Tip'));
-    const shortcuts = all.filter(line => line.startsWith('  Ctrl+G agents · Ctrl+O transcript'));
-    assert.equal(shortcuts.length, visible.filter(line => shortcuts.includes(line)).length,
-      'keyboard shortcuts leaked into scrollback: ' + context);
+    assert(!all.some(line => line.startsWith('  Ctrl+G agents · Ctrl+O transcript')),
+      'permanent shortcut row appeared in the viewport or scrollback: ' + context);
     if (terminal.cols >= 80 && terminal.rows >= 15) {
-      assert.equal(shortcuts.length, 1, 'missing shortcut footer: ' + context);
-      assert(visible.indexOf(footers[0]) < visible.indexOf(shortcuts[0]),
-        'shortcuts should follow the model and permission footer: ' + context);
       const edge = '─'.repeat(terminal.cols - 2);
       const frameStart = visible.indexOf('╭' + edge + '╮');
       const frameEnd = visible.indexOf('╰' + edge + '╯');
       assert(frameStart >= 0 && frameEnd > frameStart + 1,
         'composer frame does not reach both terminal edges: ' + context);
+      assert.equal(visible.indexOf(footers[0]), frameEnd + 1,
+        'workspace status must sit directly below the input frame: ' + context);
       assert(visible.slice(frameStart + 1, frameEnd).every(line => line.startsWith('│') && line.endsWith('│')),
         'composer side border was displaced: ' + context);
     }

@@ -608,37 +608,29 @@ impl AssistantCell {
         let width = width.max(20);
         let now = Instant::now();
         let mut cache = astra_core::sync_poison::recover_mutex_lock(&self.live_render_cache);
-        let (lines, truncated) = match cache.as_ref() {
-            Some(cache) if cache.width == width && cache.revision == self.render_revision => {
-                (cache.lines.clone(), cache.source_truncated)
-            }
-            Some(cache)
-                if cache.width == width
-                    && now.duration_since(cache.refreshed_at) < LIVE_MARKDOWN_REFRESH =>
-            {
-                // A formatted frame that is a few tokens behind is preferable
-                // to a raw Markdown frame or an input-loop reparse storm.
-                (cache.lines.clone(), cache.source_truncated)
-            }
-            _ => {
-                let lines = render_markdown_text_with_width(markdown_tail, Some(width))
-                    .lines
-                    .iter()
-                    .map(line_to_static)
-                    .collect::<Vec<_>>();
-                *cache = Some(LiveMarkdownLayoutCache {
-                    revision: self.render_revision,
-                    width,
-                    refreshed_at: now,
-                    source_truncated: truncated,
-                    lines: lines.clone(),
-                });
-                (lines, truncated)
-            }
-        };
-        drop(cache);
-
-        let omitted = truncated || lines.len() > maximum;
+        // Reuse the formatted frame while tokens stream in. Only copy rows
+        // that actually fit in the live viewport.
+        if !cache.as_ref().is_some_and(|layout| {
+            layout.width == width
+                && (layout.revision == self.render_revision
+                    || now.duration_since(layout.refreshed_at) < LIVE_MARKDOWN_REFRESH)
+        }) {
+            let lines = render_markdown_text_with_width(markdown_tail, Some(width))
+                .lines
+                .iter()
+                .map(line_to_static)
+                .collect();
+            *cache = Some(LiveMarkdownLayoutCache {
+                revision: self.render_revision,
+                width,
+                refreshed_at: now,
+                source_truncated: truncated,
+                lines,
+            });
+        }
+        let layout = cache.as_ref().expect("live layout populated above");
+        let lines = &layout.lines;
+        let omitted = layout.source_truncated || lines.len() > maximum;
         // The notice consumes a row from the same budget. Prefixing an
         // already-full body row could wrap and hide the newest output.
         let body_budget = maximum.saturating_sub(usize::from(omitted));
@@ -648,9 +640,13 @@ impl AssistantCell {
             use unicode_width::UnicodeWidthStr;
 
             let notice = [
-                "… earlier text hidden (live preview)",
-                "… earlier text hidden",
-                "… hidden",
+                // Say both why the row exists and what the user is looking
+                // at. The live renderer is intentionally bounded, so this
+                // must never read like a completed transcript.
+                "… live preview · earlier text hidden",
+                "… live preview · earlier hidden",
+                "… live · text hidden",
+                "… live preview",
                 "…",
             ]
             .into_iter()
@@ -661,7 +657,7 @@ impl AssistantCell {
                 Style::default().fg(crate::tui::theme::current().dim),
             )));
         }
-        out.extend(lines.into_iter().skip(visible_start));
+        out.extend_from_slice(&lines[visible_start..]);
         if out.is_empty() {
             out.push(Line::default());
         }
@@ -1164,7 +1160,7 @@ mod tests {
         c.push_delta("BEGIN\n\nmiddle\n\nEND");
         assert_eq!(
             line_text(&c.live_viewport_lines(80, 3)),
-            "… earlier text hidden (live preview)\n\nEND"
+            "… live preview · earlier text hidden\n\nEND"
         );
     }
 

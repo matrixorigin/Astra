@@ -181,7 +181,7 @@ pub(crate) struct BottomPane {
     /// only after the current turn settles, so current tools and the footer
     /// cannot disagree about which policy actually governed execution.
     staged_permission_mode: Option<crate::cli::permission_manager::PermissionMode>,
-    /// A local presentation clock. No tip is written to the transcript.
+    /// Local presentation only. Tips are never written to history.
     tip_rotation: Option<(std::time::Instant, u64)>,
 }
 
@@ -546,7 +546,18 @@ impl BottomPane {
     }
 
     pub fn set_skill_items(&mut self, items: Vec<skill_popup::SkillItem>) {
+        let extras = items
+            .iter()
+            .map(|item| (format!("info {}", item.name), item.description.clone()))
+            .collect();
+        self.update_slash_completions("/skill", extras);
+        let first_load = self.skill_items.is_empty() && self.composer.draft_text().starts_with('$');
         self.skill_items = items;
+        if let Some(popup) = &mut self.skill_popup {
+            popup.refresh(self.skill_items.clone());
+        } else if first_load {
+            self.sync_popups();
+        }
     }
 
     pub(crate) fn set_session_attachment(&mut self, session_id: Option<&str>, epoch: u64) {
@@ -769,11 +780,18 @@ impl BottomPane {
     /// tab-completing `/mcp inspect`, `/mcp tools`, `/mcp ping`, etc. shows
     /// the live server and tool names.
     pub fn update_mcp_completions(&mut self, extras: Vec<(String, String)>) {
-        if let Some(item) = self.slash_items.iter_mut().find(|i| i.name == "/mcp") {
+        self.update_slash_completions("/mcp", extras);
+    }
+
+    fn update_slash_completions(&mut self, command: &str, extras: Vec<(String, String)>) {
+        if let Some(item) = self.slash_items.iter_mut().find(|i| i.name == command) {
+            if item.extra_subcommands == extras {
+                return;
+            }
             item.extra_subcommands = extras;
-            // Drop any open menu so it re-builds with the new completions
-            // next time the user types.
-            self.slash_menu = None;
+            if let Some(menu) = &mut self.slash_menu {
+                menu.refresh_children(item);
+            }
         }
     }
 
@@ -2673,36 +2691,56 @@ impl BottomPane {
         0
     }
 
-    pub(super) fn has_composer_hints(&self, width: u16) -> bool {
-        width >= 34
-            && !self.has_active_view()
-            && (!self.composer.is_empty() || !self.has_pending_approvals())
-            && self.mention_menu.is_none()
-            && self.skill_popup.is_none()
+    fn command_path(
+        &self,
+    ) -> Option<(
+        &'static crate::cli::command_registry::CommandMeta,
+        Option<&str>,
+    )> {
+        let draft = self.composer.draft_text();
+        if !draft.starts_with('/') || draft.contains(['\n', '\r']) {
+            return None;
+        }
+        let command = draft.trim_end();
+        let (root, sub) = command
+            .split_once(char::is_whitespace)
+            .map_or((command, None), |(root, rest)| {
+                (root, Some(rest.trim_start()))
+            });
+        let meta = crate::cli::command_registry::tui_commands().find(|meta| meta.name == root)?;
+        Some((meta, sub))
     }
 
-    fn composer_hints(&self) -> &'static str {
-        if let Some(menu) = &self.slash_menu {
-            if menu.is_empty() {
-                "Esc close menu"
-            } else if matches!(
-                super::slash_dispatch::parse_submission(&self.composer.text()),
-                super::slash_dispatch::SubmissionInput::Command(_)
-            ) {
-                "↑↓ select · Tab insert · Enter run · Esc close menu"
-            } else {
-                "↑↓ select · Tab insert · Esc close menu"
-            }
-        } else if matches!(
-            self.task_status,
-            TaskStatus::Cancelling | TaskStatus::Exiting
-        ) {
-            "Ctrl+G agents · Ctrl+O transcript · Shift+↓ background"
-        } else if self.task_status.is_active() {
-            "Enter guide · Ctrl+Q queue · Ctrl+G agents · Ctrl+O transcript · Ctrl+T tasks · Shift+Enter newline"
-        } else {
-            "Ctrl+G agents · Ctrl+O transcript · Ctrl+T tasks · / commands · Shift+Enter newline"
+    fn composer_hints(&self, width: u16) -> Option<std::borrow::Cow<'static, str>> {
+        use std::borrow::Cow;
+        if width < 12
+            || self.slash_menu.is_some()
+            || self.has_active_view()
+            || self.mention_menu.is_some()
+            || self.skill_popup.is_some()
+            || self.composer.is_history_search_active()
+            || self.composer.is_empty()
+        {
+            return None;
         }
+        if let Some((meta, sub)) = self.command_path() {
+            return (meta.tui_requires_argument(sub)
+                || (self.tip_rotation.is_some()
+                    && self.composer.draft_text().ends_with(' ')
+                    && meta.tui_argument_hint(sub).is_some()))
+            .then(|| Cow::Owned(meta.tui_usage(sub)));
+        }
+        (self.tip_rotation.is_some()
+            && self.task_status.is_active()
+            && !matches!(
+                self.task_status,
+                TaskStatus::Cancelling | TaskStatus::Exiting
+            ))
+        .then_some(Cow::Borrowed("Enter guide · Ctrl+Q queue"))
+    }
+
+    pub(super) fn has_composer_hints(&self, width: u16) -> bool {
+        self.composer_hints(width).is_some()
     }
 
     pub fn sync_popups(&mut self) {
@@ -3111,22 +3149,19 @@ impl BottomPane {
         let queue_h = self.user_intent_height();
         let next_turn_queue_h = self.next_turn_submission_height();
         let popup_h = self.command_popup_height() + self.composer.history_suggestions_height();
-        // One quiet row above the composer is reserved for the context rail.
-        // Keeping it stable avoids shifting the input when the first usage
-        // measurement arrives; before that it simply acts as breathing room.
         content_h
             + approval_h
             + queue_h
             + next_turn_queue_h
             + popup_h
-            + 2
+            + 2 // Stable context rail above the input and workspace status below.
             + u16::from(self.has_composer_hints(width))
             + self.notice_lines(width).len() as u16
     }
 
     /// The composer and its cursor must use the same constrained rectangles,
     /// including when the terminal cannot fit every queue and popup row.
-    fn composer_areas(&self, area: Rect) -> [Rect; 8] {
+    fn composer_areas(&self, area: Rect) -> [Rect; 9] {
         let mut remaining = area.height;
         let mut take = |desired: u16| {
             let height = desired.min(remaining);
@@ -3147,8 +3182,8 @@ impl BottomPane {
         let popup = take(command_rows.min(1));
         let queue = take(self.user_intent_height());
         let next_turn_queue = take(self.next_turn_submission_height());
-        let context = take(1);
         let footer = take(1);
+        let context = take(1);
         // History is optional even when it has a candidate. Leave room for
         // live output and status before allocating the list on short screens.
         let popup = popup
@@ -3169,6 +3204,7 @@ impl BottomPane {
             row(popup),
             row(footer),
             row(hints),
+            row(remaining), // Installation notices use spare space only.
         ]
     }
 
@@ -3589,7 +3625,10 @@ impl BottomPane {
                 Some(BottomPaneAction::Consumed)
             }
             KeyCode::Down => {
-                self.slash_menu.as_mut().unwrap().move_down();
+                self.slash_menu
+                    .as_mut()
+                    .unwrap()
+                    .move_down(self.composer.draft_text());
                 Some(BottomPaneAction::Consumed)
             }
             KeyCode::PageUp => {
@@ -3617,7 +3656,7 @@ impl BottomPane {
                     .map(|i| i.name.to_string())
                 {
                     self.composer.set_text(&format!("{picked} "));
-                    self.slash_menu = None;
+                    self.sync_popups();
                 }
                 Some(BottomPaneAction::Consumed)
             }
@@ -3646,7 +3685,7 @@ impl BottomPane {
                     .map(|i| i.name.to_string())
                 {
                     self.composer.set_text(&format!("{picked} "));
-                    self.slash_menu = None;
+                    self.sync_popups();
                     Some(BottomPaneAction::Consumed)
                 } else {
                     None
@@ -3665,26 +3704,18 @@ impl BottomPane {
                     }
                     self.sync_popups();
                 }
-                // Prospective fuzzy matches are suggestions, not implicit
-                // commands. An unregistered path must reach the agent even
-                // when the menu happens to highlight a similar command.
-                if matches!(
-                    crate::tui::slash_dispatch::parse_submission(&self.composer.text()),
-                    crate::tui::slash_dispatch::SubmissionInput::Conversation(_)
-                ) {
-                    if explicit_followup {
-                        let text = self.composer.clear_and_submit();
-                        self.slash_menu = None;
-                        return Some(BottomPaneAction::QueueFollowUp(text));
-                    }
-                    return None; // Let the composer submit the exact text.
-                }
-                if let Some(picked) = self
+                let draft = self.composer.draft_text();
+                let chosen = self
                     .slash_menu
                     .as_ref()
-                    .and_then(|m| m.selected_item())
-                    .map(|i| i.name.to_string())
-                {
+                    .and_then(|menu| menu.enter_item(draft));
+                if let Some(item) = chosen {
+                    let picked = item.name.to_string();
+                    if item.requires_argument() {
+                        self.composer.set_text(&format!("{picked} "));
+                        self.sync_popups();
+                        return Some(BottomPaneAction::Consumed);
+                    }
                     self.composer.clear_draft();
                     self.slash_menu = None;
                     return Some(if explicit_followup {
@@ -3692,6 +3723,17 @@ impl BottomPane {
                     } else {
                         BottomPaneAction::SubmitInput(picked)
                     });
+                }
+                if explicit_followup {
+                    if self
+                        .command_path()
+                        .is_some_and(|(meta, sub)| meta.tui_requires_argument(sub))
+                    {
+                        return Some(BottomPaneAction::Consumed);
+                    }
+                    let text = self.composer.clear_and_submit();
+                    self.slash_menu = None;
+                    return Some(BottomPaneAction::QueueFollowUp(text));
                 }
                 None
             }
@@ -3765,6 +3807,17 @@ impl BottomPane {
                 BottomPaneAction::SubmitImage(self.composer.expanded_raw_text().into_owned())
             }
             ComposerAction::Submit | ComposerAction::QueueFollowUp => {
+                if self
+                    .command_path()
+                    .is_some_and(|(meta, sub)| meta.tui_requires_argument(sub))
+                {
+                    if !self.composer.draft_text().ends_with(' ') {
+                        self.composer
+                            .set_text(&format!("{} ", self.composer.draft_text()));
+                        self.sync_popups();
+                    }
+                    return BottomPaneAction::Consumed;
+                }
                 let text = self.composer.clear_and_submit();
                 self.slash_menu = None;
                 self.close_mention();
@@ -3997,14 +4050,6 @@ impl BottomPane {
 
         // Keep installation notices below the composer/status strip, outside
         // conversation history. Modal views retain their existing layout.
-        let notice_lines = self.notice_lines(area.width);
-        let notice_h = (notice_lines.len() as u16).min(area.height.saturating_sub(3));
-        let content_area = Rect::new(area.x, area.y, area.width, area.height - notice_h);
-        ratatui::widgets::Paragraph::new(notice_lines).render(
-            Rect::new(area.x, content_area.bottom(), area.width, notice_h),
-            buf,
-        );
-        let area = content_area;
         let [
             approval,
             guidance,
@@ -4014,7 +4059,13 @@ impl BottomPane {
             popup,
             footer,
             hints,
+            notices,
         ] = self.composer_areas(area);
+        let notice_lines = self.notice_lines(area.width);
+        let show_notices = !notices.is_empty() && !notice_lines.is_empty();
+        if show_notices {
+            ratatui::widgets::Paragraph::new(notice_lines).render(notices, buf);
+        }
         self.render_focused_approval(approval, buf);
         self.render_pending_user_intents(guidance, buf);
         self.render_queued_next_turn_submissions(queued, buf);
@@ -4026,7 +4077,7 @@ impl BottomPane {
             self.composer_tip(),
         );
         if let Some(ref menu) = self.slash_menu {
-            slash_popup_render::render_composer(menu, popup, buf);
+            slash_popup_render::render_composer(menu, self.composer.draft_text(), popup, buf);
         } else if let Some(ref menu) = self.mention_menu {
             mention_popup_render::render(menu, popup, buf);
         } else if let Some(ref skills) = self.skill_popup {
@@ -4038,8 +4089,20 @@ impl BottomPane {
             self.composer.render_history_suggestions(popup, buf);
         }
         self.footer.render(footer, buf);
-        if !hints.is_empty() {
-            render_hint_bar(self.composer_hints(), hints, buf);
+        if !hints.is_empty()
+            && let Some(hint) = self.composer_hints(area.width)
+        {
+            if hint.starts_with('/') {
+                buf.set_stringn(
+                    hints.x,
+                    hints.y,
+                    &*hint,
+                    usize::from(hints.width),
+                    Style::default().fg(super::theme::current().dim),
+                );
+            } else {
+                render_hint_bar(&hint, hints, buf);
+            }
         }
     }
 
@@ -4121,7 +4184,7 @@ impl BottomPane {
             // The final three rows are breathing space, buttons and key hints.
             // Compact them only if all request, risk and reason rows still fit.
             let mut compact = lines[..lines.len().saturating_sub(3)].to_vec();
-            compact.push(cell.compact_focused_button_line());
+            compact.push(cell.compact_focused_button_line(area.width));
             if Paragraph::new(compact.clone())
                 .wrap(Wrap { trim: false })
                 .line_count(area.width)
@@ -4229,10 +4292,6 @@ impl BottomPane {
             );
             return view.cursor_pos(content);
         }
-
-        let notice_h =
-            (self.notice_lines(area.width).len() as u16).min(area.height.saturating_sub(3));
-        let area = Rect::new(area.x, area.y, area.width, area.height - notice_h);
 
         let [_, _, _, _, composer, ..] = self.composer_areas(area);
         self.composer.cursor_position(composer)

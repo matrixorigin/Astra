@@ -52,6 +52,8 @@ pub(crate) enum InspectorFactStatus {
 /// invented local fact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InspectorSection {
+    /// Stable command token, independent of the heading and presentation order.
+    pub(crate) key: &'static str,
     pub(crate) title: String,
     pub(crate) source: String,
     pub(crate) facts: Vec<InspectorFact>,
@@ -76,6 +78,7 @@ pub(crate) fn inspect_workbench(state: &SessionState) -> WorkbenchInspection {
         None => InspectorFact::observed("Persistence", "no local error recorded"),
     };
     let state_section = InspectorSection {
+        key: "state",
         title: "State".into(),
         source: "current client session state · captured now".into(),
         facts: vec![
@@ -127,12 +130,14 @@ pub(crate) fn inspect_workbench(state: &SessionState) -> WorkbenchInspection {
         state.deferred_tool_activations.len().to_string(),
     )]);
     let capability_section = InspectorSection {
+        key: "capability",
         title: "Capability & provider".into(),
         source: "current client configuration and live MCP manager · captured now".into(),
         facts: mcp_facts,
     };
 
     let context_section = InspectorSection {
+        key: "context",
         title: "Context".into(),
         source: "cumulative session counters; assembly trace is last recorded evidence".into(),
         facts: vec![
@@ -162,6 +167,7 @@ pub(crate) fn inspect_workbench(state: &SessionState) -> WorkbenchInspection {
         Err(reason) => vec![InspectorFact::not_recorded("Runtime snapshot", reason)],
     };
     let harness_section = InspectorSection {
+        key: "harness",
         title: "Harness evidence".into(),
         source: "latest runtime snapshot; unavailable is not a health claim".into(),
         facts: harness_facts,

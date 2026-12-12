@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -25,7 +25,11 @@ pub(crate) struct InfoView {
     completed: bool,
     reopen: Option<String>,
     primary_workspace: bool,
+    data_rows: bool,
     primary_visible_rows: Cell<usize>,
+    // Immutable source lines need reflow only when the terminal width changes.
+    layout: RefCell<(u16, Vec<Line<'static>>)>,
+    visible_rows: Cell<usize>,
 }
 
 impl InfoView {
@@ -37,7 +41,10 @@ impl InfoView {
             completed: false,
             reopen: None,
             primary_workspace: false,
+            data_rows: false,
             primary_visible_rows: Cell::new(MAX_VISIBLE),
+            layout: RefCell::new((0, Vec::new())),
+            visible_rows: Cell::new(MAX_VISIBLE),
         }
     }
 
@@ -49,6 +56,12 @@ impl InfoView {
     /// Promote a dense, user-requested evidence report into the workbench's
     /// primary canvas. Short confirmations and pickers remain bounded
     /// overlays; this is for reports that need room to be read and compared.
+    /// Raw data such as a patch contains significant tabs and spaces.
+    pub fn with_data_rows(mut self) -> Self {
+        self.data_rows = true;
+        self
+    }
+
     pub fn with_primary_workspace(mut self) -> Self {
         self.primary_workspace = true;
         self
@@ -310,8 +323,36 @@ impl InfoView {
         }
     }
 
-    fn visible_count(&self) -> usize {
-        self.lines.len().min(self.max_visible_rows())
+    fn wrapped_lines(&self, width: u16) -> Ref<'_, [Line<'static>]> {
+        let width = width.max(1);
+        if self.layout.borrow().0 != width {
+            let lines = if self.data_rows {
+                let mut rows = Vec::new();
+                for line in &self.lines {
+                    let Some(span) = line.spans.first() else {
+                        rows.push(Line::default());
+                        continue;
+                    };
+                    let (parts, clipped) = crate::tui::wrapping::wrap_data_line(
+                        &line.to_string(),
+                        usize::from(width),
+                        32_000usize.saturating_sub(rows.len()),
+                    );
+                    rows.extend(parts.into_iter().map(|part| Line::styled(part, span.style)));
+                    if clipped {
+                        rows.push(Line::from(
+                            "… Preview clipped. Narrow the path or widen the terminal.",
+                        ));
+                        break;
+                    }
+                }
+                rows
+            } else {
+                crate::tui::wrapping::word_wrap_lines(self.lines.clone(), usize::from(width))
+            };
+            *self.layout.borrow_mut() = (width, lines);
+        }
+        Ref::map(self.layout.borrow(), |(_, lines)| lines.as_slice())
     }
 }
 
@@ -333,13 +374,18 @@ impl BottomPaneView for InfoView {
         let dim = Style::default().fg(theme.dim);
         let title_style = Style::default().fg(theme.fg).add_modifier(Modifier::BOLD);
         let mut y = area.y;
+        let lines = self.wrapped_lines(area.width);
+        let capacity = usize::from(area.height.saturating_sub(4)).max(1);
+        // Only a clipped view spends a row on the scroll indicator.
+        let capacity = capacity
+            .saturating_sub(usize::from(lines.len() > capacity))
+            .max(1);
         if self.primary_workspace {
-            // Reserve title, spacer, scroll indicator, spacer, and hint.
-            // The compact overlay keeps its fixed 14-row contract.
-            self.primary_visible_rows
-                .set(usize::from(area.height.saturating_sub(5)).max(1));
+            self.primary_visible_rows.set(capacity);
         }
-        let max_visible = self.max_visible_rows();
+        let max_visible = self.max_visible_rows().min(capacity);
+        self.visible_rows.set(max_visible);
+        let scroll = self.scroll.min(lines.len().saturating_sub(max_visible));
 
         // Title
         if y < area.bottom() {
@@ -354,23 +400,19 @@ impl BottomPaneView for InfoView {
         }
 
         // Content
-        let visible_end = (self.scroll + self.visible_count()).min(self.lines.len());
-        for i in self.scroll..visible_end {
+        let visible_end = (scroll + max_visible).min(lines.len());
+        for line in lines.iter().take(visible_end).skip(scroll) {
             if y >= area.bottom() {
                 break;
             }
-            Widget::render(
-                self.lines[i].clone(),
-                Rect::new(area.x, y, area.width, 1),
-                buf,
-            );
+            Widget::render(line.clone(), Rect::new(area.x, y, area.width, 1), buf);
             y += 1;
         }
 
         // Scroll indicator if needed
-        if self.lines.len() > max_visible && y < area.bottom() {
-            let pos = self.scroll + 1;
-            let total = self.lines.len();
+        if lines.len() > max_visible && y < area.bottom() {
+            let pos = scroll + 1;
+            let total = lines.len();
             let indicator = Line::from(Span::styled(
                 format!("  ({pos}–{visible_end} of {total})"),
                 dim,
@@ -384,7 +426,7 @@ impl BottomPaneView for InfoView {
             y += 1;
         }
         if y < area.bottom() {
-            let hint = if self.lines.len() > max_visible {
+            let hint = if lines.len() > max_visible {
                 "↑↓ scroll · Esc close"
             } else {
                 "Esc close"
@@ -393,21 +435,24 @@ impl BottomPaneView for InfoView {
         }
     }
 
-    fn desired_height(&self, _width: u16) -> u16 {
-        let title_h = 2; // title + blank
-        let content_h = self.visible_count() as u16;
-        let scroll_h = if self.lines.len() > MAX_VISIBLE { 1 } else { 0 };
-        let hint_h = 2; // blank + hint
-        title_h + content_h + scroll_h + hint_h
+    fn desired_height(&self, width: u16) -> u16 {
+        let rows = self.wrapped_lines(width).len();
+        let limit = self.max_visible_rows();
+        4 + rows.min(limit) as u16 + u16::from(rows > limit)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
-        let max_visible = self.max_visible_rows();
+        let max_visible = self.visible_rows.get().max(1);
+        let width = self.layout.get_mut().0;
+        let line_count = self
+            .wrapped_lines(if width == 0 { 80 } else { width })
+            .len();
+        self.scroll = self.scroll.min(line_count.saturating_sub(max_visible));
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll = self.scroll.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') if self.scroll + max_visible < self.lines.len() => {
+            KeyCode::Down | KeyCode::Char('j') if self.scroll + max_visible < line_count => {
                 self.scroll += 1;
             }
             KeyCode::PageUp => {
@@ -415,8 +460,10 @@ impl BottomPaneView for InfoView {
             }
             KeyCode::PageDown => {
                 self.scroll =
-                    (self.scroll + max_visible).min(self.lines.len().saturating_sub(max_visible));
+                    (self.scroll + max_visible).min(line_count.saturating_sub(max_visible));
             }
+            KeyCode::Home => self.scroll = 0,
+            KeyCode::End => self.scroll = line_count.saturating_sub(max_visible),
             KeyCode::Enter | KeyCode::Esc => {
                 self.completed = true;
             }
@@ -465,6 +512,7 @@ mod tests {
         inspection::{InspectorFact, InspectorFactStatus, InspectorSection, WorkbenchInspection},
         theme,
     };
+    use crossterm::event::{KeyCode, KeyEvent};
 
     #[test]
     fn cost_scenario_qualification_survives_narrow_render() {
@@ -503,6 +551,28 @@ mod tests {
     }
 
     #[test]
+    fn long_mixed_content_wraps_by_display_cells_and_scrolls_by_rows() {
+        let mut view = InfoView::from_plain(
+            "Info",
+            vec!["路径 src/输入.rs：这是一个很长的说明，继续读取结果。".into()],
+        );
+        let wrapped = view.wrapped_lines(12);
+        assert!(wrapped.len() > 2, "content should wrap: {wrapped:?}");
+        assert!(wrapped.iter().all(|line| line.width() <= 12));
+        drop(wrapped);
+
+        let area = ratatui::layout::Rect::new(0, 0, 12, 8);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        view.render(area, &mut buffer);
+        view.handle_key(KeyEvent::new(
+            KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(view.scroll, 1, "Down should advance one visible row");
+        assert!(view.desired_height(12) >= 7);
+    }
+
+    #[test]
     fn evidence_reports_can_explicitly_own_the_primary_workspace() {
         let view = InfoView::from_plain("Evidence", vec!["fact".into()]).with_primary_workspace();
 
@@ -515,6 +585,7 @@ mod tests {
             "Inspector",
             WorkbenchInspection {
                 sections: vec![InspectorSection {
+                    key: "state",
                     title: "State".into(),
                     source: "test evidence".into(),
                     facts: vec![

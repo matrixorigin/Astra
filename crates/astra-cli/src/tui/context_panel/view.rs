@@ -26,7 +26,7 @@
 //! │ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶     ⛁ Current turn   1.0k   (1.0%)      │
 //! │                           ⛶ Free          54.8k  (54.8%)      │
 //! │                                                                │
-//! │ Tools · /tool                                                  │
+//! │ Tools · /stats tools                                           │
 //! │   └ read_file           1.2k tokens                            │
 //! │   └ write_file          0.9k tokens                            │
 //! │                                                                │
@@ -667,12 +667,15 @@ fn append_skill_section(
         return;
     }
     let all_zero = skills.iter().all(|s| s.tokens == 0);
-    let heading = if all_zero {
-        "Skills · /skills (no token breakdown)"
+    out.push(if all_zero {
+        section_heading_raw(
+            &format!("{} (no token breakdown)", Section::Skills.label()),
+            focused,
+            expanded,
+        )
     } else {
-        "Skills · /skills"
-    };
-    out.push(section_heading_raw(heading, focused, expanded));
+        section_heading_for(Section::Skills, focused, expanded)
+    });
     for s in skills {
         if s.tokens == 0 {
             out.push(Line::from(vec![
@@ -2886,7 +2889,7 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(!text.contains("Tools · /tool"));
+        assert!(!text.contains("Tools · /stats tools"));
         assert!(!text.contains("Memory · /memory"));
         assert!(!text.contains("Skills"));
     }

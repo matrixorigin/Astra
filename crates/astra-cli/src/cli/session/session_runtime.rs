@@ -141,7 +141,19 @@ pub(crate) async fn discover_external_pipeline_capabilities(
         tokio::task::spawn_blocking(manifest_loader::collect_mcp_server_configs).await;
     let mut mcp_failures = Vec::new();
     match config_result {
-        Ok(configs) => {
+        Ok(mut configs) => {
+            // A user refresh can reuse the live manager. Retry missing or
+            // failed MCP sources without replacing healthy connections.
+            {
+                use mcp_client::ConnectionState;
+                let manager = manager.read().await;
+                configs.retain(|config| {
+                    matches!(
+                        manager.server_state(&config.name),
+                        None | Some(ConnectionState::Failed | ConnectionState::Disconnected)
+                    )
+                });
+            }
             for (name, result) in connect_mcp_configs(configs, &manager, &registry).await {
                 if let Err(error) = result {
                     mcp_failures.push(McpConnectionFailure { name, error });

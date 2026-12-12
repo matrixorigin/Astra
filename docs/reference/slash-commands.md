@@ -9,9 +9,14 @@ interaction. The canonical metadata lives in
 - Type `/` to open the complete TUI command list. Featured actions sort first;
   every other native command remains in the list and is reachable by scrolling
   or typing a filter.
-- Use **↑↓** to select and **Tab** to insert a match for editing. **Enter**
-  runs a recognized command. Type a space after its name to see its actions.
-  **Esc** closes the picker and keeps the draft.
+- Use **↑↓** to choose a command and **Tab** to insert it for editing. Type
+  a space after a parent command to explore its actions. After `/session ` the
+  menu lists actions without selecting one. **Enter** opens the overview.
+  The first **↓** selects `analyze`. The menu shows what **Enter** or **Tab**
+  will do with the current selection.
+- **Enter** runs an exact command, a unique registered prefix or a deliberate
+  selection. If a required argument is missing, the command stays editable.
+  **Esc** dismisses the menu and keeps the draft.
 - Run `/help` for the Featured tab and the complete catalog arranged by task.
   Select an entry to insert it into the composer.
 - Run `/help keys` for the current workbench keyboard shortcuts.
@@ -35,9 +40,19 @@ changes, or a draft being edited retain input for review instead of sending it
 automatically. Queueing is local to this client process; it is not a durable
 Server acknowledgement and does not survive closing the client. When idle,
 Ctrl+Q submits normally. Slash/shell controls keep their ordinary dispatcher
-semantics, and a focused modal retains its keyboard input. With the slash menu
-open, Enter and Ctrl+Q both use the highlighted completion; command arguments
-and drafts with no matching completion are submitted unchanged.
+semantics, and a focused modal retains its keyboard input. Neither Enter nor
+Ctrl+Q silently substitutes the first fuzzy match for a partially typed argument.
+
+During a turn, /history and /agent use the same live views as Ctrl+O and Ctrl+G.
+You can also open /tasks, /help, /config, /session and /info. The session and
+information panels label their turn-start snapshot. Settings can be filtered,
+edited and saved during a run. Saving applies the Tip preference immediately
+and leaves the running turn's configuration intact. Changes to session defaults
+are reconciled after settlement, subject to saved and invocation overrides.
+Other commands that require exclusive session access
+wait in the local queue. Browsing or changing the plan mode leaves running
+tools in the foreground. Ctrl+B explicitly backgrounds work. Use /stop to
+cancel the current run or /exit to close Astra after the run settles.
 
 ## Common
 
@@ -103,7 +118,7 @@ title, it clears that title when the session becomes unnamed or the TUI exits.
 
 `/session analyze [id]` opens a concise session summary; `/session history [id]`
 opens that transcript; and `/session export [id]` writes it as Markdown in the
-current working directory. `/session list` remains accepted as an alias for
+current working directory without replacing an existing export. `/session list` remains accepted as an alias for
 `/resume`. `/session fork` is not supported by the workbench.
 
 Starting a new session in a directory already used by another session is
@@ -123,6 +138,17 @@ send it again. If the response is lost or a gateway times out, Astra retries
 the same action once. Use `/resume` to refresh the session if the outcome
 remains unknown. Switching sessions keeps the old result out of the new chat.
 Type `//compact` to send literal `/compact` text to the model.
+
+## Workspace
+
+| Command | What it does |
+| --- | --- |
+| `/diff [path…]` | Show tracked changes against HEAD. Put paths containing spaces in quotes. |
+| `/diff staged` or `/diff unstaged` | Compare the index with HEAD or the working tree with the index. |
+| `/diff stat` | Summarize files changed against HEAD. |
+| `/diff show <revision> [path…]` | Inspect the patch from a commit, tag or branch. |
+
+Git reads run locally in the background. Use a path to narrow a large patch.
 
 ## Work
 
@@ -158,14 +184,14 @@ accepted as an alias for the monitor.
 | `/explain [on\|verbose\|off] [--format html\|markdown\|text]` | Show measured execution facts at the selected detail and choose the derived local report format. A bare `/explain` is the idempotent `on` form; format-only commands keep the current mode. |
 | `/explain report` | Open the latest settled report in the TUI. Enter toggles evidence, and A drafts a follow-up for the selected run. |
 | `/reflect` | Review session evidence with a read-only reflection. |
-| `/inspect` | Open the current runtime inspector. |
+| `/inspect` | Inspect runtime evidence. Add `state`, `capability`, `context` or `harness` for one section. |
 | `/stats` | Browse session, tool, cost, health, and learning stats. |
 | `/context` | Inspect the context window. |
 | `/info` | View version, session, model, permissions, and skill status. |
 
 `/reflect [topic[/facet] [depth] [question]]` narrows the reflection; `/reflect
 diff` compares evidence. `/stats` opens a selector, or you can open a focused
-view with `/stats cost`, `/stats health`, `/stats history`, `/stats learn`, or
+view with `/stats overview`, `/stats cost`, `/stats health`, `/stats history`, `/stats learn`, or
 `/stats tools`. `/context dump [path]` writes a JSON snapshot to a file.
 
 `/explain` changes presentation only; it never changes the recorded execution
@@ -200,9 +226,14 @@ Deletion is acknowledged only when the server confirms the exact request;
 if its outcome is unknown, inspect the memory before trying again. Deleting a
 memory removes that record, not conversation history; a later explicit memory write can create a similar fact.
 
-`/skill` opens the skill browser; `$` opens the same browser from the composer.
-`/skill browse` and `/skill list` remain accepted aliases. Marketplace
-management actions such as install and publish do not have a TUI flow.
+Use `/memory list --type <type>` or `--limit <n>` to narrow the list.
+Closing a detail view returns to the same search or page.
+
+`/skill` and `$` open quick insertion. `/skill list` opens a searchable catalog.
+Use `/skill search <query>` to find skills, or `/skill info <name>` to inspect
+one before inserting it. `/skill refresh` refreshes discovery and retries failed
+sources. Already connected MCP servers reuse their cached skill resources.
+Marketplace installation and publishing stay outside the workbench.
 
 `/mcp` opens usage guidance. Its TUI discovery actions are `list`, `servers`,
 `tools`, `inspect`, `prompts`, `resources`, `read`, `ping`, and `history`.
@@ -227,14 +258,18 @@ before enabling `bypass`. `Shift+Tab` explicitly cycles
 `Ask → Edits → Read-only → Auto → Bypass → Ask`; `Deny` remains an explicit
 `/allow` choice. Shift+Tab also works while an inline approval is waiting;
 Tab navigates approval entries, while open modal pickers retain their own navigation.
-During execution the selected mode appears as `next: …` until
+During execution the selected mode appears as `requested: …` until
 the server applies it before the next model round. It does not wait for another
-user message. Already executing tools retain their captured policy. The current
-mode chip changes only after execution acknowledges the change. If the response
+user message. Already executing tools retain their captured policy. The pending indicator clears after execution acknowledges the change. If the response
 ends first, the selection becomes the next response's mode.
 
 `/instructions` opens the project-instructions actions. The accepted forms are
 `/instructions show`, `/instructions reload`, and `/instructions off`.
+
+Bypass lets ordinary model-authored plans finish under the current permissions.
+An explicit request for plan review still needs a decision. Running `/plan`
+switches to read-only planning. The review panel shows the selected action,
+and Enter confirms it. Waiting or pressing Esc never grants approval.
 
 ## Accepted aliases and availability
 
@@ -250,9 +285,9 @@ redundant completion rows:
 | `/agent` | `/agent list` |
 | `/config` | `/config edit` |
 | `/mcp list` | `/mcp status` |
-| `/skill` | `/skill browse`, `/skill list` |
+| `/skill` | `/skill browse` |
 | `/resume` | `/session list` |
 
-Workspace commands such as `astra grep`, `astra diff`, and `astra review`
+Workspace commands such as `astra grep` and `astra review`
 use non-interactive CLI routes, not a console slash loop. Use `/` to see every
 root command that the workbench can complete.

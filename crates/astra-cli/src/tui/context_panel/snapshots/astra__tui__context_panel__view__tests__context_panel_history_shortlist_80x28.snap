@@ -12,11 +12,11 @@ expression: "render_panel(&b, 80, 28)"
 │  ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶   ⛁ Current turn       227  ( 0.2%)                     │
 │  ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶   ⛶ Free space       67.9k  (66.3%)                     │
 │                                                                              │
-│   Tools · /tool                                                              │
+│   Tools · /stats tools                                                       │
 │    └ bash   189 tokens                                                       │
 │    └ read_file   152 tokens                                                  │
 │                                                                              │
-│   Skills · /skills (no token breakdown)                                      │
+│   Skills · /skill (no token breakdown)                                       │
 │    └ review_changes                                                          │
 │    └ verify_task                                                             │
 │                                                                              │

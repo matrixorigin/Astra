@@ -1062,7 +1062,8 @@ async fn active_turn_guidance_preserves_order_and_steers_queued_turns() {
                 && screen
                     .lines()
                     .any(|line| line.starts_with('╭') && line.ends_with('╮'))
-                && screen.contains("Enter guide · Ctrl+Q queue")
+                && screen.contains("│↳ Message Astra")
+                && !screen.contains("Enter guide · Ctrl+Q queue")
         },
     );
     astra.record_frame("Queue and live composer");
@@ -2136,6 +2137,18 @@ async fn active_model_picker_does_not_finalize_a_running_shell() {
     .unwrap();
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(home.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(home.path().join("review file.txt"), "before\n").unwrap();
+    git(&["add", "--", "review file.txt"]);
+    std::fs::write(home.path().join("review file.txt"), "after\n").unwrap();
     let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Run the gated task.");
@@ -2143,6 +2156,34 @@ async fn active_model_picker_does_not_finalize_a_running_shell() {
     astra.write(b"\r");
     astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
     assert!(mock.tool_results().is_empty());
+    // Each command must remain local, even while a foreground tool holds
+    // the turn. Closing a panel must return to that same running shell.
+    for (command, title, close) in [
+        ("/help", "Featured", b"\x1b"),
+        ("/info", "System info", b"\x1b"),
+        ("/session", "Snapshot at turn start", b"\x1b"),
+        ("/config", "Settings · type to filter", b"\x1b"),
+        ("/history", "Transcript · Root", b"\x0f"),
+        ("/diff unstaged \"review file.txt\"", "+after", b"\x1b"),
+    ] {
+        astra.paste_and_submit(command);
+        astra.wait_for(title, UI_TRANSITION_TIMEOUT);
+        if matches!(command, "/config" | "/session") {
+            astra.wait_for("Esc close", UI_TRANSITION_TIMEOUT);
+            astra.record_frame(&format!("Running tool with {command}"));
+        }
+        astra.write(close);
+        astra.wait_for_absent(title, UI_TRANSITION_TIMEOUT);
+        astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+        assert!(mock.tool_results().is_empty(), "{command}");
+        assert!(mock.cancellation_requests().is_empty(), "{command}");
+    }
+    disable_tips_in_settings(&mut astra, home.path());
+    astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+    astra.record_frame("Running tool after saving settings");
+    assert!(mock.tool_results().is_empty());
+    assert!(mock.cancellation_requests().is_empty());
+    assert_eq!(mock.received_requests().len(), 1);
     astra.paste_and_submit("/model");
     astra.wait_for("Select model", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b");
@@ -2598,7 +2639,7 @@ async fn guidance_releases_foreground_shell_and_reply_arrives_before_it_finishes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn active_plan_releases_only_the_current_foreground_tool_wait() {
+async fn active_plan_preserves_the_current_foreground_tool_wait() {
     use axum::{Json, extract::Path, routing::post};
     let _journey = pty_journey_lock().lock().await;
     let (permissions, mut permission_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2639,21 +2680,18 @@ async fn active_plan_releases_only_the_current_foreground_tool_wait() {
         .unwrap()
         .unwrap();
     assert_eq!(request["mode"], "plan");
-    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
-    while mock.tool_results().is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "plan request did not release the foreground wait\n{}",
-            astra.screen_diagnostic()
-        );
-        astra.receive(Duration::from_millis(25));
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        !home.path().join("release-background").exists(),
-        "the foreground process must still be running"
-    );
+    // Use another command as a round trip through the UI loop after the
+    // permission request. Neither command releases the foreground wait.
+    astra.paste_and_submit("/help");
+    astra.wait_for("Featured", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("Featured", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+    assert!(mock.tool_results().is_empty());
+    assert!(mock.cancellation_requests().is_empty());
     std::fs::write(home.path().join("release-background"), "go").unwrap();
+    astra.wait_for("Which option should I choose?", UI_TRANSITION_TIMEOUT);
+    assert!(!mock.tool_results().is_empty());
     astra.signal(nix::sys::signal::Signal::SIGHUP);
     assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
@@ -3095,7 +3133,7 @@ async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
     assert_eq!(mock.received_requests()[0]["message"], message);
     astra.paste_and_submit("/session");
     astra.wait_for("Session ·", UI_TRANSITION_TIMEOUT);
-    astra.wait_for("session id", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Session ID", UI_TRANSITION_TIMEOUT);
     assert_eq!(
         mock.received_requests().len(),
         1,
@@ -3388,6 +3426,12 @@ async fn config_save_updates_composer_tips_in_the_current_terminal() {
     seed_trusted_workspace(home.path());
     let mut astra = PtyAstra::spawn(home.path(), "http://127.0.0.1:9");
     astra.wait_for("· Tip", UI_TRANSITION_TIMEOUT);
+    disable_tips_in_settings(&mut astra, home.path());
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+fn disable_tips_in_settings(astra: &mut PtyAstra, home: &std::path::Path) {
     astra.paste_and_submit("/config");
     astra.wait_for("Settings · type to filter", UI_TRANSITION_TIMEOUT);
     astra.write(b"tips");
@@ -3412,10 +3456,8 @@ async fn config_save_updates_composer_tips_in_the_current_terminal() {
                 .any(|line| line.contains("Message Astra") && !line.contains("· Tip"))
         },
     );
-    let config = std::fs::read_to_string(home.path().join(".astra/config/runtime.toml")).unwrap();
+    let config = std::fs::read_to_string(home.join(".astra/config/runtime.toml")).unwrap();
     assert!(config.contains("show_tips = false"));
-    astra.signal(nix::sys::signal::Signal::SIGHUP);
-    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5951,7 +5993,10 @@ async fn new_plan_goal_keeps_prior_snapshot_as_reference() {
         let completed_turn = format!("turn {}", index + 1);
         // A streamed reply can appear while the composer still routes input as guidance.
         astra.wait_for_screen("plan turn settled", UI_TRANSITION_TIMEOUT, |screen| {
-            screen.contains(&completed_turn) && screen.contains("Ctrl+T tasks · / commands")
+            screen.contains(&completed_turn)
+                && screen.contains("│› Message Astra")
+                && !screen.contains("Working")
+                && !screen.contains("Ctrl+C to stop")
         });
     }
     astra.signal(nix::sys::signal::Signal::SIGHUP);

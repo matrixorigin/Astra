@@ -7,56 +7,78 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use unicode_width::UnicodeWidthStr;
 
-use super::SlashMenu;
+use super::{SlashItem, SlashMenu};
 use crate::tui::history_cell::truncate_by_width;
 
-const MAX_VISIBLE_ROWS: u16 = 10;
+const MAX_VISIBLE_ROWS: u16 = 9;
 
 pub(crate) fn desired_composer_height(menu: &SlashMenu) -> u16 {
-    (menu.len() as u16).clamp(1, MAX_VISIBLE_ROWS)
+    if menu.is_empty() {
+        1
+    } else {
+        menu.len().min(usize::from(MAX_VISIBLE_ROWS)) as u16 + 1
+    }
 }
 
-pub(crate) fn render_composer(menu: &SlashMenu, area: Rect, buf: &mut Buffer) {
+pub(crate) fn render_composer(menu: &SlashMenu, draft: &str, area: Rect, buf: &mut Buffer) {
     if area.is_empty() {
         return;
     }
     let theme = crate::tui::theme::current();
     let dim = Style::default().fg(theme.dim);
     let width = usize::from(area.width);
-    let matches = menu.matches();
-    if matches.is_empty() {
-        let message = if width >= 22 {
-            "  No matching commands"
-        } else {
-            "  No matches"
+    if menu.is_empty() {
+        let message = match (width, menu.is_subcommand_mode()) {
+            (0..22, _) => "  No matches",
+            (_, true) => "  No matching actions",
+            (_, false) => "  No matching commands",
         };
-        buf.set_line(area.x, area.y, &Line::styled(message, dim), area.width);
+        let mut line = Line::styled(message, dim);
+        let gap = crate::tui::glyphs::current().status_separator;
+        if line.width() + gap.width() + "Esc close".width() <= width {
+            line.push_span(Span::styled(gap, dim));
+            line.push_span(Span::styled("Esc", Style::default().fg(theme.accent_dim())));
+            line.push_span(Span::styled(" close", dim));
+        }
+        buf.set_line(area.x, area.y, &line, area.width);
         return;
     }
 
     let selected = menu.selected().unwrap_or(0);
-    let slots = area.height.min(MAX_VISIBLE_ROWS);
-    let (start, end) = window_around(selected, matches.len(), usize::from(slots));
-    let visible = &matches[start..end];
-    let name_width = matches
-        .iter()
-        .map(|item| item.name.width())
+    let enter = menu.enter_item(draft);
+    let detail = area.height > 1 && width >= 16;
+    let slots = (area.height - u16::from(detail)).min(MAX_VISIBLE_ROWS);
+    let (start, end) = window_around(selected, menu.len(), usize::from(slots));
+    // Keep columns steady when scrolling. Long dynamic paths can use the
+    // entire row instead of forcing every other description off screen.
+    let name_limit = if width >= 30 {
+        (width - 4) / 2
+    } else {
+        width.saturating_sub(2)
+    };
+    let name_width = (0..menu.len())
+        .filter_map(|index| menu.item(index))
+        .map(|item| item.display_name().width())
+        .filter(|&len| len <= name_limit)
         .max()
-        .unwrap_or(0)
-        .min(if width >= 44 {
-            (width * 2 / 5).max(12)
-        } else {
-            width.saturating_sub(2)
-        });
+        .unwrap_or_default();
     let desc_width = width.saturating_sub(name_width + 4);
     let highlights = menu.match_indices();
-    for (index, item) in visible.iter().enumerate() {
-        let absolute = start + index;
-        let focused = selected == absolute;
-        let marker = if focused { "›" } else { " " };
+    for absolute in start..end {
+        let Some(item) = menu.item(absolute) else {
+            continue;
+        };
+        let index = absolute - start;
+        let focused = selected == absolute && (!menu.is_subcommand_mode() || enter.is_some());
+        let marker = if focused {
+            crate::tui::glyphs::current().prompt
+        } else {
+            "  "
+        };
         let marker_style = Style::default().fg(theme.accent).bold();
-        let mut spans = vec![Span::styled(format!("{marker} "), marker_style)];
-        let name = truncate_by_width(&item.name, name_width);
+        let mut spans = vec![Span::styled(marker, marker_style)];
+        let show_description = item.display_name().width() <= name_width && desc_width >= 12;
+        let name = truncate_by_width(item.display_name(), width.saturating_sub(2));
         spans.extend(render_name_spans(
             &name,
             highlights
@@ -66,7 +88,7 @@ pub(crate) fn render_composer(menu: &SlashMenu, area: Rect, buf: &mut Buffer) {
             focused,
             theme,
         ));
-        if desc_width >= 12 {
+        if show_description {
             let style = if focused {
                 Style::default().fg(theme.selected_fg)
             } else {
@@ -91,6 +113,121 @@ pub(crate) fn render_composer(menu: &SlashMenu, area: Rect, buf: &mut Buffer) {
             line.render(rect, buf);
         }
     }
+    if detail && let Some(item) = menu.selected_item() {
+        let row = area.y + (end - start) as u16;
+        let mut available = width - 2;
+        if end - start < menu.len() {
+            let range = format!("{}-{}/{}", start + 1, end, menu.len());
+            if range.width() + 16 <= available {
+                available -= range.width() + 2;
+                buf.set_string(area.right() - range.width() as u16, row, range, dim);
+            }
+        }
+        let hint = action_hint(item, draft, enter.is_some(), available);
+        buf.set_line(area.x + 2, row, &hint, available as u16);
+    }
+}
+
+/// Show one primary action. An unselected child is only a Tab completion,
+/// so Enter still belongs to the typed parent or the unmodified draft.
+fn action_hint(item: &SlashItem, draft: &str, accepts_item: bool, width: usize) -> Line<'static> {
+    let theme = crate::tui::theme::current();
+    let key = Style::default().fg(theme.accent_dim());
+    let dim = Style::default().fg(theme.dim);
+    let glyphs = crate::tui::glyphs::current();
+    let arrows = if glyphs.prompt.is_ascii() {
+        "Up/Down"
+    } else {
+        "↑↓"
+    };
+    let (chord, verb, path, secondary) = if accepts_item {
+        let usage = item
+            .command()
+            .map_or_else(|| item.name.to_string(), |(meta, sub)| meta.tui_usage(sub));
+        let verb = if item.requires_argument() {
+            "edit"
+        } else {
+            "run"
+        };
+        let secondary = if !item.subcommands.is_empty() || !item.extra_subcommands.is_empty() {
+            Some(("Tab", "actions"))
+        } else {
+            None
+        };
+        ("Enter", verb, usage, secondary)
+    } else if item
+        .name
+        .split_once(' ')
+        .is_some_and(|(root, _)| root == draft.trim_end())
+    {
+        (
+            "Enter",
+            "run",
+            draft.trim_end().to_owned(),
+            Some((arrows, "select")),
+        )
+    } else {
+        (
+            "Tab",
+            "insert",
+            item.name.to_string(),
+            Some((arrows, "select")),
+        )
+    };
+    // Keep a complete path and its arguments ahead of optional labels.
+    let mut spans = vec![Span::styled(chord, key)];
+    let label = if chord.width() + verb.width() + path.width() + 2 <= width {
+        format!(" {verb} {path}")
+    } else {
+        format!(
+            " {}",
+            truncate_by_width(&path, width.saturating_sub(chord.width() + 1))
+        )
+    };
+    let used = chord.width() + label.width();
+    spans.push(Span::styled(label, dim));
+    if let Some((chord, label)) = secondary
+        && used + glyphs.status_separator.width() + chord.width() + 1 + label.width() <= width
+    {
+        spans.push(Span::styled(glyphs.status_separator, dim));
+        spans.push(Span::styled(chord, key));
+        spans.push(Span::styled(format!(" {label}"), dim));
+    }
+    Line::from(spans)
+}
+
+/// Include examples in the help browser when there is room.
+pub(crate) fn command_detail(
+    meta: &crate::cli::command_registry::CommandMeta,
+    sub: Option<&str>,
+    width: usize,
+) -> String {
+    let usage = meta.tui_usage(sub);
+    let name = meta.name.trim_start_matches('/');
+    let example = meta.usage_examples.iter().find(|example| {
+        example
+            .strip_prefix(name)
+            .and_then(|s| s.strip_prefix(' '))
+            .is_some_and(|args| {
+                sub.is_none_or(|path| {
+                    args.strip_prefix(path)
+                        .is_some_and(|rest| rest.starts_with(' '))
+                })
+            })
+    });
+    let extra = if let Some(example) = example {
+        format!("e.g. /{example}")
+    } else if sub.is_none() && !meta.visible_tui_subcommands().is_empty() {
+        format!("Tab for {} actions", meta.visible_tui_subcommands().len())
+    } else {
+        meta.group.title().to_owned()
+    };
+    let gap = crate::tui::glyphs::current().status_separator;
+    if usage.width() + gap.width() + extra.width() <= width {
+        format!("{usage}{gap}{extra}")
+    } else {
+        usage
+    }
 }
 
 /// Split `name` into styled spans so that character indices in
@@ -108,9 +245,11 @@ fn render_name_spans(
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(theme.accent)
+        Style::default().fg(theme.fg)
     };
-    let matched = base_name.add_modifier(Modifier::UNDERLINED);
+    let matched = base_name
+        .fg(theme.accent)
+        .add_modifier(Modifier::UNDERLINED);
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     if match_indices.is_empty() {
@@ -164,7 +303,6 @@ fn window_around(selected: usize, total: usize, max_rows: usize) -> (usize, usiz
 
 #[cfg(test)]
 mod tests {
-    use super::super::{SlashItem, SlashMenu};
     use super::*;
     use crate::tui::testing::render::{buffer_to_string, draw_widget};
 
@@ -176,11 +314,11 @@ mod tests {
         ])
     }
 
-    struct Picker<'a>(&'a SlashMenu);
+    struct Picker<'a>(&'a SlashMenu, &'a str);
 
     impl Widget for Picker<'_> {
         fn render(self, area: Rect, buf: &mut Buffer) {
-            render_composer(self.0, area, buf);
+            render_composer(self.0, self.1, area, buf);
         }
     }
 
@@ -188,7 +326,7 @@ mod tests {
     fn one_row_shows_the_selected_action() {
         let mut menu = menu_fixture();
         menu.go_last();
-        let output = buffer_to_string(&draw_widget(Picker(&menu), 24, 1));
+        let output = buffer_to_string(&draw_widget(Picker(&menu, "/"), 24, 1));
         assert!(output.contains("/model"), "{output}");
     }
 
@@ -196,8 +334,36 @@ mod tests {
     fn fuzzy_match_shows_only_the_matching_command() {
         let mut menu = menu_fixture();
         menu.set_filter("/hstry");
-        assert_eq!(desired_composer_height(&menu), 1);
-        let output = buffer_to_string(&draw_widget(Picker(&menu), 80, 1));
+        assert_eq!(desired_composer_height(&menu), 2);
+        let output = buffer_to_string(&draw_widget(Picker(&menu, "/hstry"), 80, 1));
         assert!(output.contains("/history"), "{output}");
+    }
+
+    #[test]
+    fn narrow_menu_keeps_long_dynamic_paths_and_short_row_descriptions() {
+        let path = "inspect reports:measure_workspace_size";
+        let mut menu = SlashMenu::new(vec![SlashItem {
+            subcommands: &[("list", "Connected servers")],
+            extra_subcommands: vec![(path.into(), "A long tool description".into())],
+            ..SlashItem::simple("/mcp", "Tools")
+        }]);
+        menu.set_filter("/mcp ");
+        let output = buffer_to_string(&draw_widget(Picker(&menu, "/mcp "), 42, 3));
+        assert!(output.contains("list  Connected servers"), "{output}");
+        assert!(output.contains(path), "{output}");
+    }
+
+    #[test]
+    fn empty_child_list_offers_a_way_out_without_a_second_hint_row() {
+        let mut menu = SlashMenu::new(vec![SlashItem {
+            subcommands: &[("list", "Connected servers")],
+            ..SlashItem::simple("/mcp", "Tools")
+        }]);
+        let draft = "/mcp zzz";
+        menu.set_filter(draft);
+        assert_eq!(desired_composer_height(&menu), 1);
+        let output = buffer_to_string(&draw_widget(Picker(&menu, draft), 42, 1));
+        assert!(output.contains("No matching actions"), "{output}");
+        assert!(output.contains("Esc close"), "{output}");
     }
 }

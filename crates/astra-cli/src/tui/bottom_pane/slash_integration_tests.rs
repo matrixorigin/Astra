@@ -354,6 +354,7 @@ fn multiword_subcommand_completion_remains_available() {
         }]);
         type_string(&mut bp, text);
         assert!(bp.slash_menu_is_open(), "{text:?}");
+        bp.handle_key(special(KeyCode::Home)); // explicitly choose the dynamic result
         match bp.handle_key(special(KeyCode::Enter)) {
             BottomPaneAction::SubmitInput(actual) => {
                 assert_eq!(actual, "/mcp inspect github:list_prs")
@@ -503,4 +504,248 @@ fn typing_then_backspace_restores_full_list() {
         full,
         "backspacing the filter restores full list"
     );
+}
+
+fn registered() -> BottomPane {
+    let mut pane = fresh();
+    pane.set_slash_items(
+        crate::cli::command_registry::tui_commands()
+            .map(|meta| SlashItem {
+                subcommands: meta.visible_tui_subcommands(),
+                ..SlashItem::simple(meta.name, meta.description)
+            })
+            .collect(),
+    );
+    pane
+}
+
+#[test]
+fn every_native_path_has_a_readable_palette_entry_and_preserves_its_spelling() {
+    let mut pane = registered();
+    for meta in crate::cli::command_registry::tui_commands() {
+        for sub in std::iter::once(None).chain(
+            meta.visible_tui_subcommands()
+                .iter()
+                .map(|(name, _)| Some(*name)),
+        ) {
+            let path = sub.map_or_else(
+                || meta.name.to_string(),
+                |name| format!("{} {name}", meta.name),
+            );
+            pane.composer.set_text(&path);
+            pane.sync_popups();
+            assert_eq!(
+                pane.slash_menu_selected_name(),
+                Some(path.as_str()),
+                "{path}"
+            );
+            for width in [24, 42, 80, 126] {
+                let area = ratatui::layout::Rect::new(0, 0, width, pane.desired_height(width));
+                let mut buf = ratatui::buffer::Buffer::empty(area);
+                pane.render(area, &mut buf);
+                let output = crate::tui::testing::render::buffer_to_string(&buf);
+                if width >= 80 {
+                    assert!(output.contains(&meta.tui_usage(sub)), "{path}: {output}");
+                }
+                assert!(
+                    pane.cursor_position(area)
+                        .is_some_and(|(x, y)| x < width && y < area.height),
+                    "{path} {width}"
+                );
+            }
+            let response = pane.handle_key(special(KeyCode::Enter));
+            if meta.tui_requires_argument(sub) {
+                assert!(matches!(response, BottomPaneAction::Consumed), "{path}");
+                assert_eq!(pane.composer.text(), format!("{path} "));
+                assert!(
+                    matches!(
+                        pane.handle_key(special(KeyCode::Enter)),
+                        BottomPaneAction::Consumed
+                    ),
+                    "{path}"
+                );
+                assert_eq!(pane.composer.text(), format!("{path} "));
+            } else {
+                assert!(
+                    matches!(response, BottomPaneAction::SubmitInput(s) if s==path),
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn parent_tab_reveals_actions_and_page_keys_follow_the_active_list() {
+    let mut pane = registered();
+    type_string(&mut pane, "/allow");
+    pane.handle_key(special(KeyCode::Tab));
+    assert_eq!(pane.composer.text(), "/allow ");
+    assert!(pane.slash_menu_is_open());
+    pane.handle_key(special(KeyCode::PageDown));
+    assert_eq!(pane.slash_menu.as_ref().unwrap().selected(), Some(5));
+    pane.handle_key(special(KeyCode::PageUp));
+    assert_eq!(pane.slash_menu.as_ref().unwrap().selected(), Some(0));
+    pane.handle_key(special(KeyCode::End));
+    type_string(&mut pane, "read");
+    assert_eq!(pane.slash_menu_selected_name(), Some("/allow read_only"));
+    pane.handle_key(special(KeyCode::Esc));
+    assert_eq!(pane.composer.text(), "/allow read");
+}
+
+#[test]
+fn inferred_actions_never_replace_an_argument_or_a_parent_default() {
+    for draft in [
+        "/allow ",
+        "/reflect di",
+        "/model in",
+        "/allow byp",
+        "/session status ",
+    ] {
+        let mut pane = registered();
+        type_string(&mut pane, draft);
+        assert!(
+            matches!(pane.handle_key(special(KeyCode::Enter)),BottomPaneAction::SubmitInput(s) if s == draft),
+            "{draft}"
+        );
+    }
+}
+
+#[test]
+fn full_width_spaces_in_arguments_keep_the_composer_editable() {
+    let mut pane = registered();
+    for text in [
+        "/work start　",
+        "/skill search　中文",
+        "/memory search　我的偏好",
+    ] {
+        pane.composer.set_text(text);
+        pane.sync_popups();
+        assert!(pane.slash_menu.is_none(), "{text}");
+        assert_eq!(pane.composer.draft_text(), text);
+    }
+}
+
+#[test]
+fn discovery_between_navigation_and_enter_never_redirects_to_stop() {
+    let mut pane = registered();
+    type_string(&mut pane, "/sto");
+    let menu = pane.slash_menu.as_mut().unwrap();
+    let index = (0..menu.len())
+        .find(|&i| menu.item(i).unwrap().name == "/history")
+        .unwrap();
+    assert!(menu.select(index));
+    pane.update_mcp_completions(vec![("tools server".into(), "Tools".into())]);
+    assert_eq!(pane.slash_menu_selected_name(), Some("/history"));
+    assert!(
+        matches!(pane.handle_key(special(KeyCode::Enter)), BottomPaneAction::SubmitInput(s) if s == "/history")
+    );
+}
+
+#[test]
+fn live_children_preserve_the_selected_path_across_reordering() {
+    let mut pane = registered();
+    let server = |name: &str| (format!("tools {name}"), String::new());
+    pane.update_mcp_completions(vec![server("a"), server("b")]);
+    type_string(&mut pane, "/mcp tools ");
+    pane.handle_key(special(KeyCode::End));
+    assert_eq!(pane.slash_menu_selected_name(), Some("/mcp tools b"));
+    pane.update_mcp_completions(vec![server("b"), server("a")]);
+    assert_eq!(pane.slash_menu_selected_name(), Some("/mcp tools b"));
+    pane.update_mcp_completions(vec![server("a")]);
+    assert!(
+        matches!(pane.handle_key(special(KeyCode::Enter)), BottomPaneAction::SubmitInput(s) if s == "/mcp tools ")
+    );
+}
+
+#[test]
+fn explicit_navigation_in_a_fuzzy_search_runs_the_chosen_command() {
+    let mut pane = registered();
+    type_string(&mut pane, "/hlp");
+    pane.handle_key(special(KeyCode::Home));
+    assert_eq!(pane.slash_menu_selected_name(), Some("/help"));
+    assert!(
+        matches!(pane.handle_key(special(KeyCode::Enter)), BottomPaneAction::SubmitInput(s) if s == "/help")
+    );
+}
+
+fn render_menu(pane: &BottomPane, width: u16) -> String {
+    let area = ratatui::layout::Rect::new(0, 0, width, pane.desired_height(width));
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    pane.render(area, &mut buf);
+    crate::tui::testing::render::buffer_to_string(&buf)
+}
+
+#[test]
+fn session_parent_and_first_action_show_the_actual_enter_target() {
+    let prompt = crate::tui::glyphs::current().prompt;
+    let meta = crate::cli::command_registry::resolve_command_meta("/session").unwrap();
+    let mut pane = registered();
+    type_string(&mut pane, "/session ");
+    for width in [42, 80, 120] {
+        let output = render_menu(&pane, width);
+        assert!(output.contains("Enter run /session"), "{output}");
+        assert!(
+            !output.lines().any(|row| row.starts_with(prompt)),
+            "{output}"
+        );
+        assert!(!output.contains("/session analyze"), "{output}");
+        assert!(!output.contains("1/6"), "{output}");
+        for &(name, description) in meta.visible_tui_subcommands() {
+            assert!(
+                output
+                    .lines()
+                    .any(|row| row.trim_start().starts_with(name) && row.ends_with(description)),
+                "{width}: {output}"
+            );
+        }
+    }
+    assert!(matches!(
+        pane.handle_key(special(KeyCode::Enter)),
+        BottomPaneAction::SubmitInput(s) if s == "/session "
+    ));
+
+    type_string(&mut pane, "/session ");
+    pane.handle_key(special(KeyCode::Down));
+    for width in [42, 80, 120] {
+        let output = render_menu(&pane, width);
+        assert!(output.contains(&format!("{prompt}analyze")), "{output}");
+        assert!(
+            output.contains("Enter run /session analyze [session-id]"),
+            "{output}"
+        );
+    }
+    assert!(matches!(
+        pane.handle_key(special(KeyCode::Enter)),
+        BottomPaneAction::SubmitInput(s) if s == "/session analyze"
+    ));
+}
+
+#[test]
+fn fuzzy_child_suggestions_offer_completion_without_claiming_enter() {
+    let mut pane = registered();
+    type_string(&mut pane, "/session hstr");
+    let output = render_menu(&pane, 42);
+    assert!(output.contains("Tab insert /session history"), "{output}");
+    assert!(!output.contains("Enter run"), "{output}");
+    let prompt = crate::tui::glyphs::current().prompt;
+    assert!(!output.contains(&format!("{prompt}history")), "{output}");
+    pane.handle_key(special(KeyCode::Tab));
+    assert_eq!(pane.composer.draft_text(), "/session history ");
+    assert!(!pane.slash_menu_is_open());
+}
+
+#[test]
+fn selecting_an_action_with_a_required_argument_keeps_the_draft_editable() {
+    let mut pane = registered();
+    type_string(&mut pane, "/work sta");
+    pane.handle_key(special(KeyCode::Down));
+    let output = render_menu(&pane, 42);
+    assert!(output.contains("Enter edit /work start <goal>"), "{output}");
+    assert!(matches!(
+        pane.handle_key(special(KeyCode::Enter)),
+        BottomPaneAction::Consumed
+    ));
+    assert_eq!(pane.composer.draft_text(), "/work start ");
+    assert!(!pane.slash_menu_is_open());
 }

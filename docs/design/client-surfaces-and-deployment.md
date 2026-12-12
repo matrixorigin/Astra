@@ -166,9 +166,20 @@ submits the planning instruction only after the exact permission application is
 acknowledged. Repeating `/plan` requests planning again; `/allow auto` or the
 permission picker leaves Plan mode. If the task ends or the request is superseded first, the original
 command is returned for editing while the same session remains attached; it is
-never inserted into a different session. An already-running tool continues,
-but its current foreground wait is released when the command is entered.
+never inserted into a different session. The request leaves a running tool and
+its foreground wait intact. Ctrl+B explicitly moves that work to the background.
+During execution, /help, /info, /session, /config, /history, /agent and /tasks
+open local views. Information and session overviews label turn-start data.
+The settings editor saves local defaults using the same validation and scope
+rules as idle editing. Terminal tips can change immediately. Only after the
+running turn releases the same session can the existing configuration router
+refresh its effective settings and record a version change. The transcript and
+agent views use the same live sources as Ctrl+O and Ctrl+G. Session reads that
+can use a snapshot or an admitted status request still run concurrently.
 Other commands that need the mutable Session are queued with explicit feedback.
+Browsing, closing a panel, and queuing local commands do not send model input
+or stop the turn. The explicit /stop and /exit controls retain cancellation
+and settlement behavior.
 Live controls use the credentials admitted for the physical run. A static
 gateway bearer is never replaced or refreshed using an unrelated saved profile.
 Local notices and catalog errors remain visible during execution without

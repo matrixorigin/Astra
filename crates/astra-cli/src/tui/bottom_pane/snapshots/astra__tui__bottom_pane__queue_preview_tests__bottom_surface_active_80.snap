@@ -1,10 +1,10 @@
 ---
 source: crates/astra-cli/src/tui/bottom_pane/queue_preview_tests.rs
-expression: "snapshot_text(&pane, Rect::new(0, 0, 80, 6))"
+expression: "snapshot_text(&pane, Rect::new(0, 0, 80, pane.desired_height(80)))"
 ---
   ───────────────────────────────────────────────────────────── ctx 95k / 800k
 ╭──────────────────────────────────────────────────────────────────────────────╮
-│› Message Astra · / for commands                                              │
+│› review patch.rs                                                             │
 ╰──────────────────────────────────────────────────────────────────────────────╯
   sonnet-4.6  Ask                           ~/github/astra  ⎇ enqueue…ext_call
-  Enter guide · Ctrl+Q queue · Ctrl+G agents · Ctrl+O transcript · Ctrl+T tasks
+  Enter guide · Ctrl+Q queue
