@@ -979,7 +979,9 @@ pub fn redact_unparsed_credential_json(text: &mut String, input_truncated: bool)
                 continue;
             }
         }
-        rendered.push_str("[REDACTED:UNPARSED_JSON]");
+        rendered.push_str(
+            "[REDACTED:UNPARSED_JSON] [remaining output withheld: unparsed sensitive content]",
+        );
         cursor = text.len();
         count += 1;
         break;
@@ -1406,6 +1408,32 @@ pub fn truncate_redacted_head_tail(output: &str, max_bytes: usize) -> String {
         "{head}\n\n... [OUTPUT TRUNCATED — {omitted} bytes omitted out of {} total] ...\n\n{tail}",
         output.len()
     )
+}
+
+/// Return non-overlapping slices within hard byte and character limits.
+/// Shrink at marker boundaries so the caller can reserve an exact omission notice.
+pub fn bounded_redacted_ends(text: &str, chars: usize, bytes: usize) -> (&str, &str) {
+    let mut left = text.floor_char_boundary((bytes / 2).min(text.len()));
+    left = text[..left]
+        .char_indices()
+        .nth(chars / 2)
+        .map_or(left, |(i, _)| i);
+    let mut right = text.ceil_char_boundary(text.len().saturating_sub(bytes - bytes / 2));
+    right = text[right..]
+        .char_indices()
+        .rev()
+        .nth(chars - chars / 2)
+        .map_or(right, |(i, ch)| right + i + ch.len_utf8())
+        .max(left);
+    for (start, end) in redaction_marker_ranges(text) {
+        if start < left && left < end {
+            left = start;
+        }
+        if start < right && right < end {
+            right = end;
+        }
+    }
+    (&text[..left], &text[right..])
 }
 
 /// Character-budget counterpart used by the model-message boundary.  Rust's

@@ -3888,7 +3888,7 @@ mod tests {
             .find(|event| {
                 matches!(
                     event.event_type,
-                    astra_pipeline::step_protocol::StepEventType::StepStarted
+                    astra_pipeline::step_protocol::StepEventType::StepPlanPrepared
                 )
             })
             .expect("round plan event");

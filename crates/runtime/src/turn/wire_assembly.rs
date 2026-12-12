@@ -595,22 +595,30 @@ pub(crate) fn project_artifact_recovery_guidance(
                 .and_then(Value::as_str)
                 .is_some_and(has_history_handle)
     });
-    let instruction = match route {
-        ArtifactRecoveryRoute::Direct => {
+    let active_guidance = history.iter().enumerate().any(|(index, message)| {
+        astra_turn_types::runtime_authority_kind(message)
+            == Some(RuntimeAuthorityKind::ArtifactRecovery.as_str())
+            && astra_turn_types::append_only_runtime_authority_is_active(history, index)
+    });
+    let instruction = match (has_artifact, route) {
+        (false, _) => {
+            "No retained tool-result or context-history artifact handles are available in the current context. Native tool pagination instructions remain authoritative for their own results."
+        }
+        (true, ArtifactRecoveryRoute::Direct) => {
             "For retained tool-result or context-history artifact handles, use introspect(artifact=HANDLE, offset=0) only when the preview lacks needed evidence. Continue with the returned next_offset. Native tool pagination instructions remain authoritative for their own results."
         }
-        ArtifactRecoveryRoute::Deferred => {
+        (true, ArtifactRecoveryRoute::Deferred) => {
             "For retained tool-result or context-history artifact handles, discover select:introspect with tool_search, then invoke the returned selected contract with artifact=HANDLE, offset=0 only when the preview lacks needed evidence. Continue with the returned next_offset. Native tool pagination instructions remain authoritative for their own results."
         }
-        ArtifactRecoveryRoute::Unavailable => {
+        (true, ArtifactRecoveryRoute::Unavailable) => {
             "Retained artifact handles have no authorized reader in the current tool surface. Their previews may be incomplete; do not invent a recovery call or read runtime storage paths. Native tool pagination instructions remain authoritative for their own results."
         }
     };
-    let replacement = has_artifact.then(|| {
+    let replacement = (has_artifact || active_guidance).then(|| {
         required_runtime_preamble_message(
             instruction,
             RuntimeAuthorityKind::ArtifactRecovery,
-            astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
+            astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
         )
         .expect("artifact recovery instruction is nonempty")
     });
@@ -2473,6 +2481,64 @@ mod tests {
             &[json!({"role":"tool", "content":"introspect(artifact=anything)"})],
             ArtifactRecoveryRoute::Direct,
         );
+        assert!(preamble.is_empty());
+    }
+
+    #[test]
+    fn artifact_guidance_persists_only_while_its_route_and_handles_remain_current() {
+        use astra_turn_core::tool_result_storage as storage;
+
+        let prepared = storage::prepare_tool_result_for_compaction(
+            "run-recovery",
+            "call-recovery",
+            "reader",
+            "evidence",
+        )
+        .unwrap();
+        let mut result = json!({"role":"tool", "tool_call_id":"call-recovery",
+            "content": prepared.replacement});
+        storage::mark_tool_result_run_id(&mut result, Some("run-recovery")).unwrap();
+        storage::mark_tool_result_artifact_descriptor(&mut result, Some(&prepared.descriptor))
+            .unwrap();
+
+        let mut history = vec![json!({"role":"user","content":"inspect"}), result];
+        let mut preamble = Vec::new();
+        project_artifact_recovery_guidance(&mut preamble, &history, ArtifactRecoveryRoute::Direct);
+        let first = into_append_only_runtime_authority(preamble.pop().unwrap()).unwrap();
+        history.push(first);
+        history.push(json!({"role":"assistant","content":"checking"}));
+
+        project_artifact_recovery_guidance(&mut preamble, &history, ArtifactRecoveryRoute::Direct);
+        let same = into_append_only_runtime_authority(preamble.pop().unwrap()).unwrap();
+        assert!(append_only_runtime_authority_is_redundant(&history, &same));
+
+        project_artifact_recovery_guidance(
+            &mut preamble,
+            &history,
+            ArtifactRecoveryRoute::Unavailable,
+        );
+        let unavailable = into_append_only_runtime_authority(preamble.pop().unwrap()).unwrap();
+        assert!(!append_only_runtime_authority_is_redundant(
+            &history,
+            &unavailable
+        ));
+        history.push(unavailable);
+        history.remove(1); // The retained artifact is no longer in context.
+        project_artifact_recovery_guidance(&mut preamble, &history, ArtifactRecoveryRoute::Direct);
+        let withdrawn = into_append_only_runtime_authority(preamble.pop().unwrap()).unwrap();
+        assert!(!append_only_runtime_authority_is_redundant(
+            &history, &withdrawn
+        ));
+        assert!(
+            withdrawn["content"]
+                .as_str()
+                .unwrap()
+                .contains("No retained")
+        );
+
+        history.push(withdrawn);
+        history.push(json!({"role":"user","content":"new task"}));
+        project_artifact_recovery_guidance(&mut preamble, &history, ArtifactRecoveryRoute::Direct);
         assert!(preamble.is_empty());
     }
 

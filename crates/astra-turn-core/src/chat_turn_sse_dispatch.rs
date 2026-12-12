@@ -728,6 +728,7 @@ pub struct ServerLoopExecutionSummary {
     pub tool_calls_count: u32,
     pub observation_tool_calls_count: u32,
     pub tools_used: Vec<String>,
+    /// Observed primary provider requests, including retries.
     pub llm_rounds: u32,
     /// Fixed-size proof that every remotely attempted tool call reached one
     /// canonical terminal class under the exact run generation.
@@ -760,9 +761,6 @@ impl ServerLoopExecutionSummary {
                 && run_id == Some(frame.identity.run_id.as_str())
                 && model_id == Some(frame.identity.model_id.as_str())
                 && self.tool_ledger_receipt.run_id == frame.identity.run_id
-                // An interrupted summary may include a failed provider
-                // attempt after its last successfully ingested feedback.
-                && frame.progress.llm_rounds_completed <= self.llm_rounds
         })
     }
 
@@ -2530,7 +2528,7 @@ fn parse_server_loop_execution_summary(event: &Value) -> Option<ServerLoopExecut
     tool_ledger_receipt.validate().ok()?;
     // Usage coverage describes every logical provider call owned by the run,
     // including admission/settlement sidecars.  It is therefore independent
-    // of `llm_rounds`, which counts only primary agent rounds.  Telemetry is
+    // of `llm_rounds`, which counts primary request attempts.  Telemetry is
     // optional evidence and must never revoke an otherwise valid durable
     // terminal authority.
     let token_usage_coverage = event.get("token_usage_coverage").and_then(|coverage| {
@@ -2553,33 +2551,14 @@ fn parse_server_loop_execution_summary(event: &Value) -> Option<ServerLoopExecut
             && coverage.get("status").and_then(Value::as_str) == Some(parsed.status()))
         .then_some(parsed)
     });
-    let execution_is_interrupted = event
-        .get("execution_state")
-        .and_then(Value::as_object)
-        .and_then(|state| state.get("status"))
-        .and_then(Value::as_str)
-        == Some("interrupted");
-    // Runtime feedback is an observation watermark, not terminal authority.
-    // A producer may legitimately have no latest frame (for example after a
-    // restored or sidecar-only path), and malformed/stale telemetry must not
-    // turn a committed terminal into a transport failure.
+    // Feedback tracks logical loop progress. Preparation can fail before
+    // dispatch and a single iteration can retry. Select by frame validity
+    // and accepted identity (runtime_feedback_for), never by request count.
     let runtime_feedback = event
         .get("runtime_feedback")
         .and_then(|value| serde_json::from_value::<RuntimeFeedbackFrame>(value.clone()).ok())
-        .filter(|feedback| {
-            feedback.is_valid()
-                && if execution_is_interrupted {
-                    // The terminal counter includes the failed provider attempt;
-                    // runtime feedback describes only the last successfully
-                    // ingested round. It is therefore a watermark, not an equal
-                    // counter, on interrupted outcomes.
-                    feedback.progress.llm_rounds_completed <= llm_rounds
-                } else {
-                    feedback.progress.llm_rounds_completed == llm_rounds
-                }
-        });
+        .filter(RuntimeFeedbackFrame::is_valid);
     if observation_tool_calls_count > tool_calls_count
-        || llm_rounds == 0
         || (tool_calls_count == 0) != tools_used.is_empty()
     {
         return None;
@@ -3003,12 +2982,6 @@ mod tests {
                 server_turn
             );
         }
-        let mut interrupted = summary.clone();
-        interrupted.llm_rounds = 4;
-        assert_eq!(select(&interrupted), Some(frame.clone()));
-        let mut future = summary.clone();
-        future.llm_rounds = 2;
-        assert!(select(&future).is_none());
         let mut foreign_receipt = summary.clone();
         foreign_receipt.tool_ledger_receipt.run_id = "foreign-run".into();
         assert!(select(&foreign_receipt).is_none());
@@ -4435,15 +4408,15 @@ mod tests {
     }
 
     #[test]
-    fn server_owned_terminal_authority_is_independent_of_optional_runtime_feedback() {
+    fn server_owned_terminal_accepts_zero_requests_and_discards_malformed_feedback() {
         for suffix in [
             format!(
-                ",\"continuation_owner\":\"server\",\"tool_calls_count\":0,\"observation_tool_calls_count\":0,\"tools_used\":[],\"llm_rounds\":2{}",
+                ",\"continuation_owner\":\"server\",\"tool_calls_count\":0,\"observation_tool_calls_count\":0,\"tools_used\":[],\"llm_rounds\":0{}",
                 tool_receipt_fragment("r", 1, 0, 0, true),
             ),
             format!(
                 ",\"continuation_owner\":\"server\",\"tool_calls_count\":0,\"observation_tool_calls_count\":0,\"tools_used\":[],\"llm_rounds\":3{}{}",
-                server_runtime_feedback_fragment(2),
+                r#","runtime_feedback":{}"#,
                 tool_receipt_fragment("r", 1, 0, 0, true),
             ),
         ] {
@@ -4456,7 +4429,7 @@ mod tests {
             assert!(accum.server_loop_terminal);
             let summary = accum
                 .server_execution_summary
-                .expect("durable terminal authority must survive absent or stale telemetry");
+                .expect("durable terminal authority must survive absent or malformed telemetry");
             assert!(summary.runtime_feedback.is_none());
             assert_eq!(accum.error_kind, None);
         }

@@ -105,8 +105,12 @@ fn show_summary(
     if !session_guard.turn_timings.is_empty() {
         let total_ms: u64 = session_guard.turn_timings.iter().map(|t| t.total_ms).sum();
         let avg_ms = total_ms / session_guard.turn_timings.len() as u64;
-        let llm_ms: u64 = session_guard.turn_timings.iter().map(|t| t.ttft_ms).sum();
-        let tool_ms: u64 = session_guard
+        let llm_ms: Option<u64> = session_guard
+            .turn_timings
+            .iter()
+            .map(|t| t.llm_total_ms)
+            .sum();
+        let tool_ms: Option<u64> = session_guard
             .turn_timings
             .iter()
             .map(|t| t.tool_execution_ms)
@@ -118,10 +122,10 @@ fn show_summary(
             format!("{}ms", total_ms).dim()
         );
         eprintln!(
-            "  {:<18} {}ms LLM · {}ms tools",
+            "  {:<18} {} model · {} tools (sum)",
             "breakdown:".dim(),
-            llm_ms.to_string().magenta(),
-            tool_ms.to_string().magenta()
+            format_optional_ms(llm_ms).magenta(),
+            format_optional_ms(tool_ms).magenta()
         );
     }
 
@@ -245,39 +249,38 @@ fn show_turn_timings(
             .magenta()
     );
     eprintln!(
-        "  {:<6} {:>10} {:>10} {:>10} {:>10}",
+        "  {:<6} {:>10} {:>10} {:>10} {:>10} {:>10}",
         "Turn".dim(),
         "Total".dim(),
         "Context".dim(),
         "LLM".dim(),
+        "First output".dim(),
         "Tools".dim()
     );
-    eprintln!("  {}", "─".repeat(50).dim());
+    eprintln!("  {}", "─".repeat(62).dim());
 
     for timing in &session_guard.turn_timings {
         let total_str = format!("{}ms", timing.total_ms);
-        let ctx_str = if timing.context_assembly_ms > 0 {
-            format!("{}ms", timing.context_assembly_ms)
-        } else {
-            "—".to_string()
-        };
-        let llm_str = format!("{}ms", timing.ttft_ms);
-        let tool_str = if timing.tool_execution_ms > 0 {
-            format!("{}ms", timing.tool_execution_ms)
-        } else {
-            "—".to_string()
-        };
+        let ctx_str = format_optional_ms(timing.context_assembly_ms);
+        let llm_str = format_optional_ms(timing.llm_total_ms);
+        let first_str = format_optional_ms(timing.ttft_ms);
+        let tool_str = format_optional_ms(timing.tool_execution_ms);
 
         eprintln!(
-            "  {:<6} {:>10} {:>10} {:>10} {:>10}",
+            "  {:<6} {:>10} {:>10} {:>10} {:>10} {:>10}",
             format!("T{}", timing.turn).magenta(),
             total_str,
             ctx_str,
             llm_str,
+            first_str,
             tool_str
         );
     }
     eprintln!();
+}
+
+fn format_optional_ms(value: Option<u64>) -> String {
+    value.map_or_else(|| "unknown".to_string(), |ms| format!("{ms}ms"))
 }
 
 fn show_drift_analysis(

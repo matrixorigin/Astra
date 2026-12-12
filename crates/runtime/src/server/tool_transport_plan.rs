@@ -431,8 +431,11 @@ impl EdgeBoundExecutionPlan {
         is_error: bool,
         transport: ToolTransportKind,
         tool_result_fields: Option<Map<String, Value>>,
+        duration_ms: Option<u64>,
     ) -> astra_tools::ToolResult {
         let mut metadata = tool_result_fields.unwrap_or_default();
+        // Only the receipt envelope owns this measurement.
+        metadata.insert("edge_execution_ms".into(), serde_json::json!(duration_ms));
         for (key, value) in
             delivered_binding_event_fields(&self.workspace, &self.executor, transport)
         {

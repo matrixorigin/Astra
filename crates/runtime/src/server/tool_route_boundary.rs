@@ -10,11 +10,19 @@ use super::tool_execution_binding::{
 use super::tool_route_selection::ToolExecutionRouteKind;
 use super::tool_transport_metadata::{binding_event_fields, delivered_binding_event_fields};
 
+/// Measured at the transport handoff, after policy, receipt lookup and capacity.
+#[derive(Clone, Copy)]
+pub(crate) struct ToolDispatchTiming {
+    pub(crate) started_at: Instant,
+    pub(crate) started_at_ms: u64,
+}
+
 pub(crate) struct ToolRouteBoundary {
     request: ToolExecutionRequest,
     route: ToolExecutionRouteKind,
     route_fields: Option<Map<String, Value>>,
-    started_at: Instant,
+    pub(crate) dispatch: Option<ToolDispatchTiming>,
+    pub(crate) duration_ms: Option<u64>,
 }
 
 impl ToolRouteBoundary {
@@ -24,7 +32,8 @@ impl ToolRouteBoundary {
             request,
             route,
             route_fields,
-            started_at: Instant::now(),
+            dispatch: None,
+            duration_ms: None,
         }
     }
 
@@ -46,10 +55,6 @@ impl ToolRouteBoundary {
 
     pub(crate) fn route_fields(&self) -> Option<&Map<String, Value>> {
         self.route_fields.as_ref()
-    }
-
-    pub(crate) fn elapsed_ms(&self) -> u64 {
-        self.started_at.elapsed().as_millis() as u64
     }
 
     pub(crate) fn routing_decision_event(&self) -> Option<Map<String, Value>> {

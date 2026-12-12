@@ -416,6 +416,22 @@ fn model_tool_result_for_followup(
     inline_model_result_str: String,
     journal_result: &PersistedRecordResult,
 ) -> String {
+    if presentation == astra_tools::ModelResultPresentation::Snapshot
+        && (journal_result.artifact.is_some() || journal_result.delivery_unavailable)
+    {
+        let recovery = if let Some(descriptor) = journal_result.artifact.as_ref() {
+            serde_json::json!({
+                "artifact": astra_turn_core::tool_result_storage::session_tool_result_artifact_uri_for_descriptor(descriptor),
+            })
+        } else {
+            serde_json::json!({"status": "unavailable"})
+        };
+        if let Ok(Value::Object(mut object)) = serde_json::from_str(&inline_model_result_str) {
+            object.insert("exact_snapshot".to_string(), recovery);
+            return Value::Object(object).to_string();
+        }
+        return format!("{inline_model_result_str}\nExact snapshot: {recovery}");
+    }
     if presentation == astra_tools::ModelResultPresentation::Generic
         && journal_result.delivery_unavailable
     {
@@ -817,6 +833,12 @@ fn truncate_tool_error(result_str: &str) -> String {
 
 impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
     pub(super) async fn record_execution(&mut self, mut executed: ExecutedExecution) {
+        let dispatch_started_at_ms = executed
+            .execution
+            .pending_runtime_completion
+            .as_ref()
+            .and_then(|pending| pending.dispatch())
+            .map(|timing| timing.started_at_ms);
         // Preserve the accepted transport fact before presentation/governance
         // can rewrite or fail this tool's displayed result.
         self.observe_execution_terminal_owner(&mut executed.execution);
@@ -1417,14 +1439,22 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .map(|record| record.effective_disposition());
         if matches!(
             disposition,
-            Some(ToolCallDisposition::Rejected | ToolCallDisposition::Deferred)
+            Some(
+                ToolCallDisposition::Rejected
+                    | ToolCallDisposition::Deferred
+                    | ToolCallDisposition::Reused
+            )
         ) {
             self.ctx.step_recorder.skip_tool_with_reason_and_metadata(
                 &execution.name,
                 Some(&execution.id),
                 args_preview.as_deref(),
-                "not_executed",
-                false,
+                if disposition == Some(ToolCallDisposition::Reused) {
+                    "reused"
+                } else {
+                    "not_executed"
+                },
+                disposition == Some(ToolCallDisposition::Reused),
                 Some(&execution.result_str),
             );
         } else {
@@ -1449,6 +1479,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                             .and_then(|fields| fields.get("execution_fact"))
                             .and_then(Value::as_str)
                     },
+                    dispatch_started_at_ms,
                 );
         }
         if !execution.is_edge_tool {
@@ -1571,9 +1602,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // accompanied by an artifact is not complete evidence.
         if let Some(record) = self.ctx.tool_call_records.last_mut() {
             record.runtime_model_result_full = if !is_err
-                && (journal_result.artifact.is_none()
-                    || result_presentation != astra_tools::ModelResultPresentation::Generic)
-            {
+                && ((journal_result.artifact.is_none() && !journal_result.delivery_unavailable)
+                    || matches!(
+                        result_presentation,
+                        astra_tools::ModelResultPresentation::NativeRecovery
+                            | astra_tools::ModelResultPresentation::SourceBounded
+                    )) {
                 (!model_result_str.is_empty()).then_some(model_result_str.clone())
             } else {
                 None
@@ -2238,6 +2272,11 @@ mod tests {
         assert!(delivered.contains("list_issues"));
         assert!(delivered.contains("operation"));
         assert!(delivered.contains("artifact://session/tool-result/"));
+        assert!(delivered.chars().count() > 4_000);
+        assert_eq!(
+            delivered.matches("artifact://session/tool-result/").count(),
+            1
+        );
         assert_eq!(delivered.matches("list_issues").count(), 1);
     }
 
@@ -2616,7 +2655,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let _guard = JournalDirGuard::new(temp.path());
         let session_id = format!("inline-read-file-{}", uuid::Uuid::new_v4());
-        let content = "line\n".repeat(1_200);
+        let line = "line\n";
+        let content =
+            line.repeat(astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS / line.len() + 1);
         let inline = astra_turn_core::tool_result_sanitize::truncate_tool_result_for_model(
             "read_file",
             &content,
@@ -2688,7 +2729,7 @@ mod tests {
         let inline = model_projection_before_artifact_replacement(
             "introspect",
             &content,
-            astra_tools::ModelResultPresentation::NativeRecovery,
+            astra_tools::ModelResultPresentation::Snapshot,
         );
         assert_ne!(content, inline, "fixture must cross the generic model cap");
 
@@ -2703,12 +2744,32 @@ mod tests {
         )
         .unwrap();
         let model_result = model_tool_result_for_followup(
-            astra_tools::ModelResultPresentation::NativeRecovery,
+            astra_tools::ModelResultPresentation::Snapshot,
             inline.clone(),
             &record_result,
         );
+        let unavailable = persist_tool_result_for_record_with_authority(
+            Some("reviewer-a"),
+            None,
+            Some("run-introspect-1"),
+            "call-introspect-1",
+            "introspect",
+            &content,
+            inline.clone(),
+        )
+        .unwrap();
+        let unavailable_result: Value = serde_json::from_str(&model_tool_result_for_followup(
+            astra_tools::ModelResultPresentation::Snapshot,
+            inline,
+            &unavailable,
+        ))
+        .unwrap();
+        assert_eq!(
+            unavailable_result["exact_snapshot"]["status"],
+            "unavailable"
+        );
 
-        assert_eq!(model_result, inline);
+        assert!(model_result.chars().count() <= 4_000);
         let projected: serde_json::Value = serde_json::from_str(&model_result).unwrap();
         assert_eq!(projected["schema"], "astra-introspect-model-projection-v1");
         let summary_shortened = report.summary.chars().count() > 360;
@@ -2722,10 +2783,10 @@ mod tests {
             projected["projection_budget"]["summary_shortened"],
             summary_shortened
         );
-        assert!(
-            !model_result.contains("introspect(artifact="),
-            "introspect should use typed facet requests rather than recursively paging its own snapshot"
-        );
+        let handle = projected["exact_snapshot"]["artifact"]
+            .as_str()
+            .expect("the exact retained snapshot must be model-visible");
+        assert!(handle.starts_with("artifact://session/tool-result/"));
 
         assert!(
             record_result
@@ -2734,6 +2795,23 @@ mod tests {
         );
         let descriptor = record_result.artifact.unwrap();
         let dir = model_tool_result_session_dir(Some("reviewer-a"), &session_id).unwrap();
+        let page =
+            astra_turn_core::tool_result_storage::resolve_session_tool_result_artifact_request(
+                &dir,
+                &serde_json::json!({"artifact": handle, "offset": 0}),
+            )
+            .unwrap()
+            .expect("same-session snapshot handle should resolve");
+        assert!(page.contains("bounded source fact"));
+        let other_dir = temp.path().join("other-session");
+        assert!(
+            astra_turn_core::tool_result_storage::resolve_session_tool_result_artifact_request(
+                &other_dir,
+                &serde_json::json!({"artifact": handle, "offset": 0}),
+            )
+            .unwrap()
+            .is_err()
+        );
         let restored = astra_turn_core::tool_result_storage::read_verified_persisted_result(
             &dir,
             &descriptor,

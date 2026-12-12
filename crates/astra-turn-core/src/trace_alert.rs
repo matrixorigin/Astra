@@ -65,12 +65,12 @@ pub fn evaluate_alerts(
         });
     }
 
-    // Rule 3: Compaction cascade — 2+ events in 3 turns
+    // Rule 3: Recent compaction frequency, without inferring its cause.
     if stats.has_new_compaction_cascade() {
         alerts.push(TraceAlert {
             severity: AlertSeverity::Warning,
             rule: "compaction_cascade".into(),
-            message: "2+ compaction events in the last 3 turns — context growing faster than compaction can shrink.".into(),
+            message: "Multiple context compactions occurred recently. Their frequency alone does not establish why.".into(),
             turn,
         });
     }
@@ -182,11 +182,18 @@ mod tests {
         };
         stats.record_compaction(1000);
         stats.turns_executed = 6;
-        stats.record_compaction(2000);
+        stats.record_compaction(223_788);
         stats.turns_executed = 7;
         let recovery = RecoveryState::default();
         let alerts = evaluate_alerts(7, &f, &stats, &recovery);
-        assert!(alerts.iter().any(|a| a.rule == "compaction_cascade"));
+        let alert = alerts
+            .iter()
+            .find(|a| a.rule == "compaction_cascade")
+            .expect("recent compactions should remain observable");
+        assert_eq!(
+            alert.message,
+            "Multiple context compactions occurred recently. Their frequency alone does not establish why."
+        );
     }
 
     #[test]

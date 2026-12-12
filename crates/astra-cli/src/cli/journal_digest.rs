@@ -412,6 +412,25 @@ pub struct FailedToolCall {
     pub args_preview: Option<String>,
 }
 
+/// A long opening must not hide later user steering in a bounded summary.
+pub(crate) fn user_input_preview(inputs: &[String], max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    match inputs {
+        [] => String::new(),
+        [only] => preview(Some(only), max),
+        [.., latest] => {
+            let label = format!("[{} inputs] ", inputs.len());
+            let available = max.saturating_sub(label.len());
+            preview(
+                Some(&format!("{label}{}", preview(Some(latest), available))),
+                max,
+            )
+        }
+    }
+}
+
 fn preview(s: Option<&String>, max: usize) -> String {
     let Some(s) = s.map(String::as_str) else {
         return String::new();
@@ -2776,7 +2795,7 @@ fn build_digest_with_owners(
                 let user_input_preview = if preview_len == 0 {
                     String::new()
                 } else {
-                    preview(ev.user_input.as_ref(), preview_len)
+                    user_input_preview(&ev.user_inputs(), preview_len)
                 };
 
                 let visible_tools_count = ev.visible_tools.as_ref().map_or(0, |v| v.len());

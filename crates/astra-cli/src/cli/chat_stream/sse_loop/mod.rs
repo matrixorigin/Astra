@@ -693,6 +693,7 @@ async fn stream_chat_sse_inner(
             session_event_hooks: astra_skills::hooks::load_session_event_hooks(&project_root),
         },
         applied_user_intents: Vec::new(),
+        remote_guidance_projection: None,
         volatile_pending: Vec::new(),
         run_control: p.run_control.clone(),
         cancel_token: p.cancel_token.clone(),
@@ -935,6 +936,7 @@ async fn stream_chat_sse_inner(
                     .take()
                     .filter(|_| p.client_action_id.is_none() || host.chat_action_admitted),
                 run_transcript_messages: state.take_run_transcript_capture(),
+                remote_guidance_projection: state.remote_guidance_projection.take(),
                 remote_cancel_required: host.remote_cancel_required,
                 callback_failure: host.callback_failure,
                 remote_cancel_run_id: host.remote_cancel_run_id,
@@ -1066,6 +1068,7 @@ async fn stream_chat_sse_inner(
         deferred_tool_activations: state.deferred_tool_activations.clone(),
         run_transcript_messages,
         applied_user_intents,
+        remote_guidance_projection: state.remote_guidance_projection.take(),
     });
     if host.chat_action_admitted {
         result.chat_action_admitted = true;

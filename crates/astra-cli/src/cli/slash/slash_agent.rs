@@ -848,7 +848,8 @@ fn print_progress_event(event: &astra_runtime::orchestration::AgentProgressEvent
             let ttft = ttft_ms
                 .map(|t| format!(" ttft={}ms", t))
                 .unwrap_or_default();
-            format!("🧠 turn={} done {}ms{}", turn, duration_ms, ttft)
+            let duration = duration_ms.map(|ms| format!(" {ms}ms")).unwrap_or_default();
+            format!("🧠 turn={} done{}{}", turn, duration, ttft)
         }
         ProgressEventType::MetricsUpdate {
             turn,

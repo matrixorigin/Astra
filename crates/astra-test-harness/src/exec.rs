@@ -230,10 +230,7 @@ fn load_step_event_stats(
 }
 
 fn merge_step_event_stats(out: &mut RunOutcome, stats: crate::session_capture::StepEventStats) {
-    // A typed CLI terminal summary spans the complete execution owner. The
-    // step-event loader prefers current LlmRoundStarted records and falls
-    // back to legacy StepStarted records, so a Server-owned multi-round loop
-    // is reported as its actual provider-round count.
+    // Prefer the terminal summary, which spans the entire execution.
     if out.turn_rounds == 0 {
         out.turn_rounds = stats.turn_rounds;
     }

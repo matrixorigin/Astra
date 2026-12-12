@@ -1077,7 +1077,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 let mut batch = ConcurrentToolDispatch::new(step_deadline);
                 let delegation_model_admission =
                     delegation_model_admissions.and_then(|admissions| admissions.get(&exec.id));
-                let (control, started, finished) = execute::measure_execution(execute_tool_pure(
+                let control = execute_tool_pure(
                     exec,
                     server_executor,
                     api,
@@ -1093,29 +1093,27 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     edge_round_present,
                     runtime_control_kind,
                     Some(&mut batch),
-                ))
+                )
                 .await;
-                (control, started, finished, batch.dispatched())
+                let dispatched = exec
+                    .pending_runtime_completion
+                    .as_ref()
+                    .and_then(|pending| pending.dispatch())
+                    .is_some();
+                (control, dispatched)
             })
             .collect();
         let dispatches = futures_util::future::join_all(futs).await;
 
         let parallel = dispatches
             .iter()
-            .filter(|(_, _, _, dispatched)| *dispatched)
+            .filter(|(_, dispatched)| *dispatched)
             .take(2)
             .count()
             == 2;
         let mut continue_round = true;
-        for (permitted, (control, started, finished, dispatched)) in
-            executions.into_iter().zip(dispatches)
-        {
-            let mut executed = self.postprocess_execution(
-                permitted.execution,
-                permitted.idem_key,
-                started,
-                finished,
-            );
+        for (permitted, (control, dispatched)) in executions.into_iter().zip(dispatches) {
+            let mut executed = self.postprocess_execution(permitted.execution, permitted.idem_key);
             executed.pre_tool_context = permitted.pre_tool_context;
             if dispatched {
                 executed.batch_id = batch_id.clone();
@@ -3669,7 +3667,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn batch_observation_keeps_serial_calls_and_separate_batches_distinct() {
         let workspace = tempfile::tempdir().unwrap();
         let mut harness = PipelineHarness::new();
@@ -3688,9 +3686,45 @@ mod tests {
             .collect();
         let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
         let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
-        assert!(pipeline.run_batch_concurrent(&[0, 1]).await);
+        use astra_turn_core::parallel_tool_exec::{
+            max_concurrent_tool_executions, shared_tool_semaphore,
+        };
+        let permits = shared_tool_semaphore()
+            .acquire_many_owned(max_concurrent_tool_executions() as u32)
+            .await
+            .unwrap();
+        pipeline.ctx.turn_start = Some(tokio::time::Instant::now().into_std());
+        {
+            let mut batch = Box::pin(pipeline.run_batch_concurrent(&[0, 1]));
+            assert!(futures_util::poll!(batch.as_mut()).is_pending());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            drop(permits);
+            assert!(batch.await);
+        }
+        for record in pipeline.ctx.tool_call_records.iter() {
+            assert!(
+                record.start_offset_ms.is_some_and(|ms| ms >= 2000),
+                "{record:?}"
+            );
+            assert!(record.ms < 2000, "{record:?}");
+        }
+
         assert!(pipeline.run_slot_with_control(2).await);
         assert!(pipeline.run_batch_concurrent(&[3, 4]).await);
+        assert_eq!(
+            pipeline
+                .ctx
+                .step_recorder
+                .events()
+                .iter()
+                .filter(|event| event
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("dispatch_started_at_ms"))
+                    .is_some())
+                .count(),
+            5
+        );
         let records = &pipeline.ctx.tool_call_records;
         assert_eq!(records.len(), 5);
         assert!(
@@ -3785,6 +3819,14 @@ mod tests {
                 ToolCallDisposition::Rejected
             );
             assert!(!record.outcome_is_unknown());
+            assert!(record.start_offset_ms.is_none());
+            assert!(pipeline.ctx.step_recorder.events().iter().all(|event| {
+                event
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("dispatch_started_at_ms"))
+                    .is_none()
+            }));
             assert_eq!(semaphore.available_permits(), 0);
         }
     }
@@ -5643,26 +5685,27 @@ mod tests {
     }
 
     #[test]
-    fn postprocess_uses_observed_parallel_call_timing() {
+    fn edge_timing_uses_only_the_executor_observation() {
         let mut harness = PipelineHarness::new();
         let mut pipeline = harness.pipeline();
-        let (mut execution, _) = resolve_headless_tool_execution(
+        let (mut edge, _) = resolve_headless_tool_execution(
             HeadlessResolvedToolSlot {
-                id: "timed-call".into(),
+                id: "edge-call".into(),
                 name: "read_file".into(),
                 args: json!({"path":"evidence.txt"}),
             },
             &Vec::<EdgeToolExecResult>::new(),
             &mut [],
         );
-        execution.is_edge_tool = false;
-        execution.result_str = "evidence".into();
-        let started = Instant::now();
-        pipeline.ctx.turn_start = Some(started - std::time::Duration::from_secs(1));
-        let completed = started + std::time::Duration::from_millis(2);
-        let result = pipeline.postprocess_execution(execution, None, started, completed);
-        assert_eq!(result.executed_ms, 2);
-        assert_eq!(result.start_offset_ms, Some(1000));
+        edge.is_edge_tool = true;
+        edge.edge_duration_ms = 0;
+        edge.result_str = "evidence".into();
+        let observed = pipeline.postprocess_execution(edge, None);
+        assert_eq!(
+            observed.executed_ms, 0,
+            "a measured zero is not postprocessing time"
+        );
+        assert_eq!(observed.start_offset_ms, None);
     }
 
     #[test]
@@ -5696,12 +5739,7 @@ mod tests {
                         astra_core::ErrorKind::Unknown,
                     )),
             );
-            let result = pipeline.postprocess_execution(
-                execution,
-                None,
-                std::time::Instant::now(),
-                std::time::Instant::now(),
-            );
+            let result = pipeline.postprocess_execution(execution, None);
             assert!(result.is_err);
             assert_eq!(
                 result.execution.tool_result_fields.as_ref().unwrap()["exit_code"],
@@ -5727,12 +5765,7 @@ mod tests {
         );
         let sig =
             astra_turn_core::tool_result_semantics::tool_health_identity("bash", &execution.args);
-        let result = pipeline.postprocess_execution(
-            execution,
-            None,
-            std::time::Instant::now(),
-            std::time::Instant::now(),
-        );
+        let result = pipeline.postprocess_execution(execution, None);
         assert!(result.is_err);
         assert_eq!(pipeline.ctx.turn_guard.errors.recent_error_pressure(), 1);
         assert!(
@@ -6673,6 +6706,34 @@ mod tests {
                 .contains("retained weather")
         );
         let records = pipeline.ctx.tool_call_records.as_slice();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.start_offset_ms.is_none())
+        );
+        assert!(pipeline.ctx.step_recorder.events().iter().all(|event| {
+            event
+                .payload
+                .as_ref()
+                .and_then(|p| p.get("dispatch_started_at_ms"))
+                .is_none()
+        }));
+        assert_eq!(
+            records[0].effective_disposition(),
+            astra_services::session_journal::ToolCallDisposition::Reused
+        );
+        assert!(
+            pipeline
+                .ctx
+                .step_recorder
+                .events()
+                .iter()
+                .all(|event| !matches!(
+                    event.event_type,
+                    astra_pipeline::step_protocol::StepEventType::ToolCallCompleted
+                        | astra_pipeline::step_protocol::StepEventType::ToolCallFailed
+                ))
+        );
         assert!(records[0].ok);
         assert_eq!(
             records[1].error_kind,

@@ -700,7 +700,14 @@ impl ToolExecutionService {
         );
         crate::server::run_trace::parent_to_active_run(&span);
         let result = self
-            .execute_with_route_and_cancel(request, route, local_transport, cancel_token, None)
+            .execute_with_route_and_cancel(
+                request,
+                route,
+                local_transport,
+                cancel_token,
+                None,
+                || {},
+            )
             .instrument(span.clone())
             .await;
         if result.is_error {
@@ -718,6 +725,7 @@ impl ToolExecutionService {
         local_transport: &L,
         cancel_token: Option<Arc<CancellationToken>>,
         batch: Option<&mut ConcurrentToolDispatch>,
+        on_dispatch: impl FnOnce(),
     ) -> R
     where
         L: ServerLocalToolTransport<R> + ?Sized,
@@ -736,6 +744,7 @@ impl ToolExecutionService {
                 local_transport,
                 cancel_token,
                 batch,
+                on_dispatch,
             )
             .instrument(span.clone())
             .await;
@@ -766,6 +775,7 @@ impl ToolExecutionService {
         local_transport: &L,
         cancel_token: Option<Arc<CancellationToken>>,
         batch: Option<&mut ConcurrentToolDispatch>,
+        on_dispatch: impl FnOnce(),
     ) -> R
     where
         L: ServerLocalToolTransport<R> + ?Sized,
@@ -993,18 +1003,18 @@ impl ToolExecutionService {
             {
                 return result.into();
             }
-            if matches!(
-                route,
-                ToolExecutionRouteKind::ServerLocal
-                    | ToolExecutionRouteKind::ServerControlPlane
-                    | ToolExecutionRouteKind::ServerRuntime
-                    | ToolExecutionRouteKind::RequestScopedMcp
-                    | ToolExecutionRouteKind::EdgeBound
-            ) {
-                batch.mark_dispatched();
-            }
         } else if let Some(result) = transport_request.policy.dispatch_deadline_rejection() {
             return result.into();
+        }
+
+        if matches!(
+            route,
+            ToolExecutionRouteKind::ServerLocal
+                | ToolExecutionRouteKind::ServerControlPlane
+                | ToolExecutionRouteKind::ServerRuntime
+                | ToolExecutionRouteKind::RequestScopedMcp
+        ) {
+            on_dispatch();
         }
 
         match route {

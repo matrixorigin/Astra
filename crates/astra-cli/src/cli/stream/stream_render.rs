@@ -3539,6 +3539,7 @@ impl CliSseEdgeHost<'_> {
             }
         }
         if previous_failures == 0 && !failures.is_empty() {
+            self.edge_admission_stop.cancel();
             let message =
                 "A tool result could not be confirmed. Finishing work already in progress.";
             // A full diagnostic channel or stderr must not prevent already
@@ -4844,13 +4845,80 @@ fn sync_incremental_tool_result_state(
     incremental_state.add_tool_used(&result.tool);
 }
 
+/// Admission belongs to each physical attempt. No approval or callback holds
+/// a permit, and serial controls can still release work that owns capacity.
+async fn execute_edge_attempt(
+    executor: Arc<crate::edge_tools::ToolExecutor>,
+    tool: String,
+    args: Value,
+    invocation: astra_tools::tool_engine::ToolInvocationMetadata<'_>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    deadline: tokio::time::Instant,
+    stop: tokio_util::sync::CancellationToken,
+) -> (crate::edge_tools::ToolExecutionOutcome, u64) {
+    use crate::edge_tools::ToolExecutionOutcome;
+    use astra_turn_core::parallel_tool_exec::{
+        ToolPermitError, acquire_tool_permit, check_tool_admission, shared_tool_semaphore,
+    };
+    let rejected = |message: &str| {
+        (
+            ToolExecutionOutcome {
+                tool_result_fields: Some(rejected_tool_result_fields()),
+                ..ToolExecutionOutcome::error(message.to_owned())
+            },
+            0,
+        )
+    };
+    let permit = if is_tool_concurrency_safe(&tool, Some(&args)) {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(ToolPermitError::AdmissionClosed),
+            result = acquire_tool_permit(shared_tool_semaphore(), cancel.as_ref(), Some(deadline)) => result.map(Some),
+        }
+    } else {
+        check_tool_admission(cancel.as_ref(), Some(deadline)).map(|_| None)
+    };
+    if stop.is_cancelled() {
+        return rejected(
+            "Execution admission closed after the server run ended or a callback failed; this tool was not started",
+        );
+    }
+    let _permit = match permit {
+        Ok(permit) => permit,
+        Err(ToolPermitError::AdmissionClosed) => {
+            return rejected(
+                "Global tool execution admission is closed; this tool was not started",
+            );
+        }
+        Err(ToolPermitError::Cancelled) if tokio::time::Instant::now() < deadline => {
+            let result = astra_tools::cancelled_tool_result(&tool, false);
+            return (
+                ToolExecutionOutcome {
+                    tool_result_fields: result.metadata,
+                    ..ToolExecutionOutcome::error(result.output)
+                },
+                0,
+            );
+        }
+        Err(_) => return rejected(EDGE_EXECUTION_DEADLINE_UNCONFIRMED),
+    };
+    // Keep the executor's large future out of the enclosing SSE batch,
+    // deadline and retry futures. Poll it here so cancellation and the
+    // capacity permit still cover child and workspace settlement.
+    let execution = Box::pin(execute_with_invocation_metadata_responsive(
+        executor, tool, args, invocation, cancel,
+    ));
+    catch_tool_execution_panic(execution).await
+}
+
 async fn execute_server_budgeted(
     host: &mut CliSseEdgeHost<'_>,
     request: &ToolBatchRequest,
-    args: &Value,
+    decision: Option<crate::cli::permission_manager::GateOutcome>,
 ) -> EdgeToolExecResult {
     if host.should_abort_edge_work() {
-        let mut result = request.rejected_result(args, host.edge_dispatch_stop_reason().into());
+        let mut result =
+            request.rejected_result(&request.args, host.edge_dispatch_stop_reason().into());
         settle_unexecuted_server_tool_result(host, request, &mut result).await;
         return result;
     }
@@ -4861,7 +4929,8 @@ async fn execute_server_budgeted(
             identity.execution_deadline_at
         });
     if tokio::time::Instant::now() >= deadline_at {
-        let mut result = request.rejected_result(args, EDGE_EXECUTION_DEADLINE_UNCONFIRMED.into());
+        let mut result =
+            request.rejected_result(&request.args, EDGE_EXECUTION_DEADLINE_UNCONFIRMED.into());
         settle_unexecuted_server_tool_result(host, request, &mut result).await;
         return result;
     }
@@ -4871,10 +4940,9 @@ async fn execute_server_budgeted(
         .unwrap_or_default();
     host.active_execution_cancel = Some(cancellation.clone());
     let result = {
-        let mut invocation_request = request.clone();
-        invocation_request.args = args.clone();
-        let execution = host.execute_tool(&invocation_request);
-        tokio::pin!(execution);
+        // Keep the serial callback (including approvals and retries) out
+        // of the batch future, including its early cancellation path.
+        let mut execution = Box::pin(host.execute_single_tool(request, decision));
         tokio::select! {
             result = &mut execution => result,
             _ = tokio::time::sleep_until(deadline_at) => {
@@ -5682,71 +5750,12 @@ impl SseStreamObserver for CliSseObserver<'_> {
     }
 }
 
-#[async_trait::async_trait]
-impl SseEdgeWork for CliSseEdgeHost<'_> {
-    type Control = CliSseControl;
-    fn foreground_wait_control(&self) -> Option<astra_tools::detach::ForegroundWaitControl> {
-        Some(self.executor.foreground_wait_control.clone())
-    }
-    fn stream_observer_error(&self) -> Option<&'static str> {
-        self.shared.stream_observer_error()
-    }
-    fn prepare_stream(&mut self, accum: &ChatTurnSseAccum) {
-        self.last_bound_run_id.clone_from(&accum.run_id);
-        self.batch_epoch = Some(self.executor.foreground_wait_control.epoch());
-    }
-    async fn apply_control(&mut self, control: CliSseControl) {
-        match control {
-            CliSseControl::Session(session_id) => self.bind_session(&session_id),
-            CliSseControl::Approval(receipt) => self.reconcile_queued_approval(receipt).await,
-            CliSseControl::Permission { run_id, selection } => {
-                self.executor
-                    .apply_runtime_permission_sandbox(selection.mode);
-                if let Some(manager) = self.perm_manager.as_mut() {
-                    manager.apply_acknowledged_mode(&run_id, &selection);
-                }
-                self.last_permission_selection = Some(selection);
-            }
-        }
-    }
-
-    fn tool_approval_was_superseded(&self, request: &ToolBatchRequest) -> bool {
-        if self.approval_was_superseded(&request.run_id, &request.request_id) {
-            return true;
-        }
-        // An accepted receipt can still be waiting behind this Edge work batch.
-        let pending = self.shared.pending_approval_supersessions.borrow();
-        !pending.is_empty()
-            && pending.contains(&(request.run_id.clone(), request.request_id.clone()))
-    }
-
-    fn should_abort_edge_work(&self) -> bool {
-        self.stream_observer_error().is_some()
-            || self.edge_admission_stop.is_cancelled()
-            || self.callback_delivery_closed()
-            || self
-                .effective_tool_cancel_token()
-                .is_some_and(|token| token.is_cancelled())
-    }
-
-    fn on_server_tool_surface_admission(
+impl CliSseEdgeHost<'_> {
+    async fn execute_single_tool(
         &mut self,
         request: &ToolBatchRequest,
-    ) -> Result<(), String> {
-        self.register_tool_result_identity(request)?;
-        self.executor
-            .accept_server_tool_surface_admission(&request.tool)
-    }
-
-    fn on_tool_result(&mut self, result: &ScopedEdgeToolExecResult) {
-        // A local rejection retains the request's owner even when callback
-        // admission has already closed and no identity map entry exists.
-        if self.scoped_result_belongs_to_foreground(result) {
-            self.sync_incremental_tool_result(&result.result);
-        }
-    }
-
-    async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
+        prechecked: Option<crate::cli::permission_manager::GateOutcome>,
+    ) -> EdgeToolExecResult {
         let request_id = request.request_id.as_str();
         let tool = request.tool.as_str();
         let args = &request.args;
@@ -5823,28 +5832,10 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             .cloud_pre_approved
             .remove(&(request.run_id.clone(), request_id.to_owned()));
 
-        let decision = if read_only_execution {
-            match self.perm_manager.as_mut() {
-                Some(pm) => crate::tool_safety_guard::ToolSafetyGuard::check_read_only_request(
-                    Some(&mut **pm),
-                    tool,
-                    args,
-                ),
-                None => crate::tool_safety_guard::ToolSafetyGuard::check_read_only_request(
-                    None, tool, args,
-                ),
-            }
-        } else if cloud_approved {
+        let decision = if cloud_approved && !read_only_execution {
             crate::cli::permission_manager::GateOutcome::Allow
         } else {
-            match self.perm_manager.as_mut() {
-                Some(pm) => crate::tool_safety_guard::ToolSafetyGuard::check_request(
-                    Some(&mut **pm),
-                    tool,
-                    args,
-                ),
-                None => crate::tool_safety_guard::ToolSafetyGuard::check_request(None, tool, args),
-            }
+            prechecked.unwrap_or_else(|| self.evaluate_request(request))
         };
         let mut denied_output = None;
         let admission_source = if cloud_approved
@@ -6182,6 +6173,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             settle_unexecuted_server_tool_result(self, request, &mut result).await;
             return result;
         }
+        let mut measured_duration = None;
         let start = std::time::Instant::now();
         if matches!(tool, "skill" | "discover_skills") && request.admitted_skill_names.is_none() {
             allowed = false;
@@ -6270,6 +6262,11 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 let _pending_tool_request_guard =
                     crate::cli::edge_lifecycle::PendingToolRequestGuard::acquire();
                 let invocation_identity = self.tool_result_identity(request_id);
+                let deadline = invocation_identity
+                    .as_ref()
+                    .map_or(request.execution_deadline_at, |identity| {
+                        identity.execution_deadline_at
+                    });
                 let invocation = astra_tools::tool_engine::ToolInvocationMetadata {
                     run_id: invocation_identity
                         .as_ref()
@@ -6280,13 +6277,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                     tool_call_id: Some(request_id),
                     command_timeout_cap_ms: request.command_timeout_cap_ms,
                     observation_deadline: (tool == "task_output").then(|| {
-                        let deadline = invocation_identity
-                            .as_ref()
-                            .map_or(request.execution_deadline_at, |identity| {
-                                identity.execution_deadline_at
-                            })
-                            .into_std();
-                        deadline
+                        deadline.into_std()
                             .checked_sub(astra_turn_core::chat_turn_heuristics::DIRECT_ACTION_SETTLEMENT_GRACE)
                             .unwrap_or_else(std::time::Instant::now)
                     }),
@@ -6294,14 +6285,17 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                     admission_source: Some(admission_source),
                     ..Default::default()
                 };
-                let mut outcome = execute_with_invocation_metadata_responsive(
-                    std::sync::Arc::clone(&self.executor),
+                let (mut outcome, duration) = execute_edge_attempt(
+                    Arc::clone(&self.executor),
                     tool.to_string(),
                     args.clone(),
                     invocation,
                     self.effective_tool_cancel_token(),
+                    deadline,
+                    self.edge_admission_stop.clone(),
                 )
                 .await;
+                measured_duration = Some(duration);
                 // If the sandbox denied the operation, prompt the user for
                 // authorization. On approval, temporarily expand the sandbox
                 // boundary and retry the tool.
@@ -6321,13 +6315,15 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                                 if !self.edge_admission_stop.is_cancelled()
                                     && self.stream_observer_error().is_none() =>
                             {
-                                outcome = execute_with_invocation_metadata_responsive(
+                                let (retry, duration) = execute_edge_attempt(
                                     std::sync::Arc::clone(&self.executor), tool.to_string(), args.clone(),
                                     astra_tools::tool_engine::ToolInvocationMetadata {
                                         admission_source: Some(astra_tools::tool_engine::ToolInvocationAdmissionSource::ParentApproval),
                                         ..invocation
-                                    }, self.effective_tool_cancel_token(),
+                                    }, self.effective_tool_cancel_token(), deadline, self.edge_admission_stop.clone(),
                                 ).await;
+                                outcome = retry;
+                                measured_duration = Some(duration);
                                 normalize_sandbox_denied_outcome(&mut outcome);
                                 tool_result_fields = outcome.tool_result_fields;
                                 tool_execution_marked_error = outcome.is_error;
@@ -6365,7 +6361,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             tool_result_fields.as_ref(),
         )
         .to_string();
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let duration_ms = measured_duration.unwrap_or_else(|| start.elapsed().as_millis() as u64);
 
         if tool_result_status_is_failure(&status)
             && let Some(recovery) = self
@@ -6395,6 +6391,75 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 .tool_done(idx, tool, args, &result.status, duration_ms, &result.output);
         }
         result
+    }
+}
+
+#[async_trait::async_trait]
+impl SseEdgeWork for CliSseEdgeHost<'_> {
+    type Control = CliSseControl;
+    fn foreground_wait_control(&self) -> Option<astra_tools::detach::ForegroundWaitControl> {
+        Some(self.executor.foreground_wait_control.clone())
+    }
+    fn stream_observer_error(&self) -> Option<&'static str> {
+        self.shared.stream_observer_error()
+    }
+    fn prepare_stream(&mut self, accum: &ChatTurnSseAccum) {
+        self.last_bound_run_id.clone_from(&accum.run_id);
+        self.batch_epoch = Some(self.executor.foreground_wait_control.epoch());
+    }
+    async fn apply_control(&mut self, control: CliSseControl) {
+        match control {
+            CliSseControl::Session(session_id) => self.bind_session(&session_id),
+            CliSseControl::Approval(receipt) => self.reconcile_queued_approval(receipt).await,
+            CliSseControl::Permission { run_id, selection } => {
+                self.executor
+                    .apply_runtime_permission_sandbox(selection.mode);
+                if let Some(manager) = self.perm_manager.as_mut() {
+                    manager.apply_acknowledged_mode(&run_id, &selection);
+                }
+                self.last_permission_selection = Some(selection);
+            }
+        }
+    }
+
+    fn tool_approval_was_superseded(&self, request: &ToolBatchRequest) -> bool {
+        if self.approval_was_superseded(&request.run_id, &request.request_id) {
+            return true;
+        }
+        // An accepted receipt can still be waiting behind this Edge work batch.
+        let pending = self.shared.pending_approval_supersessions.borrow();
+        !pending.is_empty()
+            && pending.contains(&(request.run_id.clone(), request.request_id.clone()))
+    }
+
+    fn should_abort_edge_work(&self) -> bool {
+        self.stream_observer_error().is_some()
+            || self.edge_admission_stop.is_cancelled()
+            || self.callback_delivery_closed()
+            || self
+                .effective_tool_cancel_token()
+                .is_some_and(|token| token.is_cancelled())
+    }
+
+    fn on_server_tool_surface_admission(
+        &mut self,
+        request: &ToolBatchRequest,
+    ) -> Result<(), String> {
+        self.register_tool_result_identity(request)?;
+        self.executor
+            .accept_server_tool_surface_admission(&request.tool)
+    }
+
+    fn on_tool_result(&mut self, result: &ScopedEdgeToolExecResult) {
+        // A local rejection retains the request's owner even when callback
+        // admission has already closed and no identity map entry exists.
+        if self.scoped_result_belongs_to_foreground(result) {
+            self.sync_incremental_tool_result(&result.result);
+        }
+    }
+
+    async fn execute_tool(&mut self, request: &ToolBatchRequest) -> EdgeToolExecResult {
+        self.execute_single_tool(request, None).await
     }
 
     async fn resolve_approval(
@@ -6592,12 +6657,8 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         results
     }
 
-    /// Parallel batch execution for concurrent-safe tools.
-    ///
-    /// Sequential (side-effect) tools run first via [`execute_tool`](Self::execute_tool).
-    /// Then concurrent-safe tools execute in parallel, overlapping network I/O
-    /// for async tools (GitHub, Memoria, MCP). If any request in the
-    /// batch requests automatic rollback, it is rejected before any tool runs.
+    /// Run adjacent eligible reads concurrently. Serial work and approvals
+    /// are barriers, so later reads observe all earlier writes.
     async fn execute_tools_batch(
         &mut self,
         requests: Vec<ToolBatchRequest>,
@@ -6627,131 +6688,95 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             return out;
         }
 
-        if n <= 1 {
-            let mut out = Vec::with_capacity(n);
-            for req in requests {
-                out.push(execute_server_budgeted(self, &req, &req.args).await);
-            }
-            self.render().tool_batch_progress = None;
-            return out;
-        }
-
-        // An explicit path requiring sandbox approval must use the existing
-        // pre-execution approval path, not a retry inferred from tool output.
-        let conc_flags: Vec<bool> = requests
-            .iter()
-            .map(|req| {
-                is_tool_concurrency_safe(&req.tool, Some(&req.args))
-                    && crate::sandbox_retry::explicit_file_tool_path_args(&req.tool, &req.args)
-                        .iter()
-                        .all(|path| self.executor.resolve_checked(path).is_ok())
-            })
-            .collect();
-        let conc_count = conc_flags.iter().filter(|&&f| f).count();
-
-        // < 2 concurrent-safe tools: no parallelism benefit.
-        if conc_count < 2 {
-            let mut out = Vec::with_capacity(n);
-            for (i, req) in requests.iter().enumerate() {
-                self.render().tool_batch_progress = Some((i + 1, n));
-                out.push(execute_server_budgeted(self, req, &req.args).await);
-            }
-            self.render().tool_batch_progress = None;
-            return out;
-        }
-
-        let mut results: Vec<Option<EdgeToolExecResult>> = (0..n).map(|_| None).collect();
-
-        // Collect concurrent-safe requests (preserving order) and run sequential ones first.
-        let mut seq_done = 0usize;
-        let seq_total = requests
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !conc_flags[*i])
-            .count();
-        let mut conc_reqs: Vec<(usize, &ToolBatchRequest)> = Vec::with_capacity(conc_count);
-        for (i, req) in requests.iter().enumerate() {
-            if conc_flags[i] {
-                conc_reqs.push((i, req));
-            } else {
-                // Side-effect tools execute eagerly in original order.
-                seq_done += 1;
-                self.render().tool_batch_progress = Some((seq_done, seq_total + conc_count));
-                results[i] = Some(execute_server_budgeted(self, req, &req.args).await);
-            }
-        }
-        // Batch-size observation: correlates the read-only batching prompt
-        // (`prompts/system.rs`) with actual LLM emission patterns. When >=2
-        // concurrent tools arrive together the model followed the guidance;
-        // when conc_reqs is empty or has a single entry, batching didn't
-        // happen this turn. Target: `astra::tool_batching::batch_size`.
-        if !conc_reqs.is_empty() {
-            tracing::info!(
-                target: "astra::tool_batching::batch_size",
-                parallel_count = conc_reqs.len(),
-                sequential_count = seq_total,
-                tool_names = ?conc_reqs.iter().map(|(_, r)| r.tool.as_str()).collect::<Vec<_>>(),
-                session_id = self.executor.active_session_id().as_deref().unwrap_or(""),
-                "LLM emitted parallel tool batch"
-            );
-        }
-
-        // Pre-check: can all concurrent tools auto-proceed?
-        // Read-only tools hit the fast-path in check_nonblocking (SideEffect::Read → Allow).
-        let mut all_allowed = true;
-        for (_, req) in &conc_reqs {
-            let decision = if req.read_only_execution {
-                match self.perm_manager.as_mut() {
-                    Some(pm) => crate::tool_safety_guard::ToolSafetyGuard::check_read_only_request(
-                        Some(&mut **pm),
-                        &req.tool,
-                        &req.args,
-                    ),
-                    None => crate::tool_safety_guard::ToolSafetyGuard::check_read_only_request(
-                        None, &req.tool, &req.args,
-                    ),
+        let mut results = Vec::with_capacity(n);
+        while results.len() < n {
+            let remaining = &requests[results.len()..];
+            // A permission evaluation owns its audit entry. Consume the first
+            // blocking decision here, before looking beyond that barrier.
+            let mut reads = 0;
+            let mut barrier = None;
+            if remaining.len() > 1 && !self.should_abort_edge_work() {
+                for req in remaining {
+                    if !self.is_group_candidate(req) {
+                        break;
+                    }
+                    let decision = self.evaluate_request(req);
+                    if !matches!(decision, crate::cli::permission_manager::GateOutcome::Allow) {
+                        barrier = Some(decision);
+                        break;
+                    }
+                    reads += 1;
                 }
-            } else {
-                match self.perm_manager.as_mut() {
-                    Some(pm) => crate::tool_safety_guard::ToolSafetyGuard::check_request(
-                        Some(&mut **pm),
-                        &req.tool,
-                        &req.args,
-                    ),
-                    None => crate::tool_safety_guard::ToolSafetyGuard::check_request(
-                        None, &req.tool, &req.args,
-                    ),
-                }
-            };
-            let ok = matches!(decision, crate::cli::permission_manager::GateOutcome::Allow);
-            if !ok {
-                all_allowed = false;
-                break;
+            }
+            if reads > 1 {
+                results.extend(self.execute_read_group(&remaining[..reads]).await);
+            } else if reads == 1 {
+                results.push(
+                    execute_server_budgeted(
+                        self,
+                        &remaining[0],
+                        Some(crate::cli::permission_manager::GateOutcome::Allow),
+                    )
+                    .await,
+                );
+            }
+            if reads == 0 || barrier.is_some() {
+                self.render().tool_batch_progress = (n > 1).then_some((results.len() + 1, n));
+                results.push(execute_server_budgeted(self, &remaining[reads], barrier).await);
             }
         }
+        self.render().tool_batch_progress = None;
+        results
+    }
+}
 
-        if !all_allowed {
-            // Rare for read-only tools. Fall back to sequential.
-            for (i, req) in conc_reqs {
-                results[i] = Some(execute_server_budgeted(self, req, &req.args).await);
-            }
-            return results
-                .into_iter()
-                .map(|r| r.expect("all tool result slots filled"))
-                .collect();
-        }
+impl CliSseEdgeHost<'_> {
+    fn is_group_candidate(&self, req: &ToolBatchRequest) -> bool {
+        is_tool_concurrency_safe(&req.tool, Some(&req.args))
+            && !self
+                .cloud_pre_approved
+                .contains(&(req.run_id.clone(), req.request_id.clone()))
+            && crate::sandbox_retry::explicit_file_tool_path_args(&req.tool, &req.args)
+                .iter()
+                .all(|path| self.executor.resolve_checked(path).is_ok())
+    }
 
+    fn evaluate_request(
+        &mut self,
+        req: &ToolBatchRequest,
+    ) -> crate::cli::permission_manager::GateOutcome {
+        use crate::tool_safety_guard::ToolSafetyGuard;
+        let check = if req.read_only_execution {
+            ToolSafetyGuard::check_read_only_request
+        } else {
+            ToolSafetyGuard::check_request
+        };
+        check(self.perm_manager.as_deref_mut(), &req.tool, &req.args)
+    }
+
+    async fn execute_read_group(
+        &mut self,
+        requests: &[ToolBatchRequest],
+    ) -> Vec<EdgeToolExecResult> {
+        let mut results = Vec::with_capacity(requests.len());
+        tracing::info!(
+            target: "astra::tool_batching::batch_size",
+            parallel_count = requests.len(),
+            tool_names = ?requests.iter().map(|r| r.tool.as_str()).collect::<Vec<_>>(),
+            session_id = self.executor.active_session_id().as_deref().unwrap_or(""),
+            "Executing parallel tool group"
+        );
         // ── Phase 1: Pre-execution UI setup (sequential, &mut self) ──
         // For parallel tools, clear progress indicator (they all run together).
         self.render().tool_batch_progress = None;
 
         // Parallel progress is static: terminal animation workers must not
         // block callback settlement if the terminal stops reading.
-        let parallel_count = conc_reqs.len();
+        let parallel_count = requests.len();
         let use_grouped_tool_ui = self.render().tool_ui_on_stderr() && parallel_count > 1;
 
-        let mut ui_indices: Vec<Option<usize>> = Vec::with_capacity(conc_reqs.len());
-        for (i, (_, req)) in conc_reqs.iter().enumerate() {
+        let mut ui_indices: Vec<Option<usize>> = Vec::with_capacity(requests.len());
+        for (i, req) in requests.iter().enumerate() {
             // Forward tool-started event.
             let desc = self.render().format_tool_description(&req.tool, &req.args);
             if self.callback_tool_belongs_to_foreground(&req.request_id)
@@ -6804,14 +6829,17 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         }
 
         if self.should_abort_edge_work() {
-            for (index, request) in conc_reqs {
-                results[index] = Some(execute_server_budgeted(self, request, &request.args).await);
+            for request in requests {
+                results.push(
+                    execute_server_budgeted(
+                        self,
+                        request,
+                        Some(crate::cli::permission_manager::GateOutcome::Allow),
+                    )
+                    .await,
+                );
             }
-            self.render().tool_batch_progress = None;
-            return results
-                .into_iter()
-                .map(|result| result.expect("all tool result slots filled"))
-                .collect();
+            return results;
         }
 
         // ── Phase 2: Concurrent execution (semaphore-capped + panic isolation) ──
@@ -6819,31 +6847,29 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         // finished result independently: another child or slow tool can have
         // a different deadline and must not hold its receipt hostage.
         let executor = std::sync::Arc::clone(&self.executor);
-        // Use the process-wide shared semaphore so the concurrency cap
-        // genuinely spans every batch and every concurrent session in this
-        // process — previously each batch constructed its own `Semaphore::new(10)`,
-        // which allowed 10·N concurrent tools when N batches overlapped.
-        let sem = astra_turn_core::parallel_tool_exec::shared_tool_semaphore();
         // A failed result must not start more work, but does not cancel already
         // started executions or their independent callback settlement.
         let stop_new_executions = self.edge_admission_stop.clone();
         // Explicit-path sandbox expansion may require an interactive approval.
         // It therefore runs only through the per-invocation retry path below,
         // after that invocation's immutable deadline has been armed.
-        let mut executions: FuturesUnordered<_> = conc_reqs
+        let mut executions: FuturesUnordered<_> = requests
             .iter()
             .enumerate()
-            .map(|(pos, (_, req))| {
+            .map(|(pos, req)| {
                 let tool = req.tool.clone();
                 let args = req.args.clone();
                 let command_timeout_cap_ms = req.command_timeout_cap_ms;
                 let request_id = req.request_id.clone();
                 let run_id = req.run_id.clone();
                 let turn_chain_id = req.turn_chain_id.clone();
-                let deadline_at = self.tool_result_identities.get(&req.request_id)
-                    .map_or(req.execution_deadline_at, |identity| identity.execution_deadline_at);
+                let deadline_at = self
+                    .tool_result_identities
+                    .get(&req.request_id)
+                    .map_or(req.execution_deadline_at, |identity| {
+                        identity.execution_deadline_at
+                    });
                 let expired_before_start = tokio::time::Instant::now() >= deadline_at;
-                let sem = sem.clone();
                 let executor = std::sync::Arc::clone(&executor);
                 let stop_new_executions = stop_new_executions.clone();
                 let cancel_token_for_tool = self
@@ -6859,88 +6885,25 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                     }))
                 });
                 async move {
-                    let result = async move {
-                        let unstarted = |message: &str| {
-                            (
-                                crate::edge_tools::ToolExecutionOutcome {
-                                    sandbox_approval_scope: None,
-                                    tool_result_fields: Some(rejected_tool_result_fields()),
-                                    ..crate::edge_tools::ToolExecutionOutcome::error(
-                                        message.to_string(),
-                                    )
-                                },
-                                0u64,
-                            )
-                        };
-                        let cancelled_before_start = || {
-                            if tokio::time::Instant::now() >= deadline_at {
-                                return unstarted(EDGE_EXECUTION_DEADLINE_UNCONFIRMED);
-                            }
-                            let result = astra_tools::cancelled_tool_result(&tool, false);
-                            (
-                                crate::edge_tools::ToolExecutionOutcome {
-                                    tool_result_fields: result.metadata,
-                                    ..crate::edge_tools::ToolExecutionOutcome::error(result.output)
-                                },
-                                0,
-                            )
-                        };
-                        if expired_before_start {
-                            return unstarted(EDGE_EXECUTION_DEADLINE_UNCONFIRMED);
-                        }
-                        if cancel_token_for_tool.is_cancelled() {
-                            return cancelled_before_start();
-                        }
-                        // Cancellation must settle a batch waiting on another
-                        // session's capacity without claiming that its tools ran.
-                        let permit = tokio::select! {
-                            biased;
-                            _ = stop_new_executions.cancelled() => {
-                                return unstarted("Execution admission closed after the server run ended or a callback failed; this tool was not started");
-                            }
-                            permit = astra_turn_core::parallel_tool_exec::acquire_tool_permit(
-                                sem, Some(&cancel_token_for_tool), None,
-                            ) => permit,
-                        };
-                        let _permit = match permit {
-                            Ok(permit) => permit,
-                            Err(astra_turn_core::parallel_tool_exec::ToolPermitError::AdmissionClosed) => {
-                                return unstarted("Global tool execution admission is closed; this tool was not started");
-                            }
-                            Err(_) => return cancelled_before_start(),
-                        };
-                        if stop_new_executions.is_cancelled() {
-                            return unstarted("Execution admission closed after the server run ended or a callback failed; this tool was not started");
-                        }
-                        let invocation = astra_tools::tool_engine::ToolInvocationMetadata {
-                            run_id: Some(&run_id),
-                            turn_chain_id: Some(&turn_chain_id),
-                            tool_call_id: Some(&request_id),
-                            command_timeout_cap_ms,
-                            admission_source: Some(
-                                astra_tools::tool_engine::ToolInvocationAdmissionSource::Policy,
-                            ),
-                            ..Default::default()
-                        };
-                        let exec = catch_tool_execution_panic(
-                            execute_with_invocation_metadata_responsive(
-                                std::sync::Arc::clone(&executor),
-                                tool.clone(),
-                                args,
-                                invocation,
-                                Some(cancel_token_for_tool.clone()),
-                            ),
-                        );
-                        // Bash owns a child process, workspace lease, and
-                        // post-execution fingerprint.  Dropping its future
-                        // on the outer cancellation branch would release
-                        // the lease while the spawn_blocking child keeps
-                        // writing, allowing the next session to attribute
-                        // that delta incorrectly.  Bash receives the same
-                        // token internally and must settle its child/post
-                        // window before this batch future is dropped.
-                        exec.await
-                    }
+                    let invocation = astra_tools::tool_engine::ToolInvocationMetadata {
+                        run_id: Some(&run_id),
+                        turn_chain_id: Some(&turn_chain_id),
+                        tool_call_id: Some(&request_id),
+                        command_timeout_cap_ms,
+                        admission_source: Some(
+                            astra_tools::tool_engine::ToolInvocationAdmissionSource::Policy,
+                        ),
+                        ..Default::default()
+                    };
+                    let result = execute_edge_attempt(
+                        executor,
+                        tool,
+                        args,
+                        invocation,
+                        Some(cancel_token_for_tool),
+                        deadline_at,
+                        stop_new_executions,
+                    )
                     .await;
                     (pos, result, result_deadline, deadline_at, deadline_task)
                 }
@@ -6964,22 +6927,18 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         >::new();
         let mut denied_deadlines = FuturesUnordered::new();
         let mut output_slots: Vec<Option<(Arc<crate::edge_tools::ToolExecutionOutcome>, u64)>> =
-            (0..conc_reqs.len()).map(|_| None).collect();
+            (0..requests.len()).map(|_| None).collect();
         while !executions.is_empty() {
             tokio::select! {
                 Some(result) = callback_tasks.join_next(), if !callback_tasks.is_empty() => {
-                    let failures_before = callback_failure.len();
                     self.observe_parallel_callback(result, &callback_target.token, &mut callback_failure);
-                    if callback_failure.len() != failures_before {
-                        stop_new_executions.cancel();
-                    }
                 }
                 Some(pos) = denied_deadlines.next(), if !denied_deadlines.is_empty() => {
                     if denied.remove(&pos).is_some() {
                         let (outcome, duration_ms) = output_slots[pos].as_mut().expect("denied result settled");
                         note_sandbox_retry_unavailable(parallel_outcome_mut(outcome), self.cancel_token.is_some_and(|token| token.is_cancelled()));
                         self.spawn_parallel_tool_result(
-                            &mut callback_tasks, conc_reqs[pos].1,
+                            &mut callback_tasks, &requests[pos],
                             outcome, *duration_ms,
                         );
                     }
@@ -6998,7 +6957,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                             note_sandbox_retry_unavailable(parallel_outcome_mut(&mut outcome), self.cancel_token.is_some_and(|token| token.is_cancelled()));
                         }
                         self.spawn_parallel_tool_result(
-                            &mut callback_tasks, conc_reqs[pos].1,
+                            &mut callback_tasks, &requests[pos],
                             &mut outcome, duration_ms,
                         );
                     }
@@ -7046,7 +7005,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             .collect();
         denied_order.sort_unstable();
         for (_, pos) in denied_order {
-            let (_, req) = conc_reqs[pos];
+            let req = &requests[pos];
             let Some((execution_deadline, retry_cancel, _deadline_task)) = denied.remove(&pos)
             else {
                 continue;
@@ -7203,7 +7162,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                                                         let (outcome, duration_ms) = &mut outputs[expired_pos];
                                                         note_sandbox_retry_unavailable(parallel_outcome_mut(outcome), self.cancel_token.is_some_and(|token| token.is_cancelled()));
                                                         self.spawn_parallel_tool_result(
-                                                            &mut callback_tasks, conc_reqs[expired_pos].1,
+                                                            &mut callback_tasks, &requests[expired_pos],
                                                             outcome, *duration_ms,
                                                         );
                                                     }
@@ -7399,7 +7358,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                         pm.trust_canonical_sandbox_root(expand_dir.to_path_buf());
                     }
                 }
-                let retry = catch_tool_execution_panic(execute_with_invocation_metadata_responsive(
+                let retry = execute_edge_attempt(
                     std::sync::Arc::clone(&self.executor),
                     tool.clone(),
                     args,
@@ -7414,7 +7373,9 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                         ..Default::default()
                     },
                     Some(retry_cancel.clone()),
-                ));
+                    execution_deadline,
+                    stop_new_executions.clone(),
+                );
                 tokio::pin!(retry);
                 let (retried, retry_dur) = loop {
                     tokio::select! {
@@ -7427,7 +7388,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                                 let (outcome, duration_ms) = &mut outputs[expired_pos];
                                 note_sandbox_retry_unavailable(parallel_outcome_mut(outcome), self.cancel_token.is_some_and(|token| token.is_cancelled()));
                                 self.spawn_parallel_tool_result(
-                                    &mut callback_tasks, conc_reqs[expired_pos].1,
+                                    &mut callback_tasks, &requests[expired_pos],
                                     outcome, *duration_ms,
                                 );
                             }
@@ -7449,7 +7410,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         }
 
         for (pos, (outcome, duration_ms)) in outputs.iter().enumerate() {
-            let (_, req) = conc_reqs[pos];
+            let req = &requests[pos];
             let duration_ms = *duration_ms;
             let status = edge_tool_outcome_status(outcome);
             let output = &outcome.output;
@@ -7491,16 +7452,16 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         // stream. An external cancellation retains its normal send semantics.
         self.record_tool_result_callback_failures(
             &callback_failure,
-            conc_reqs
+            requests
                 .iter()
                 .zip(&outputs)
-                .map(|((_, req), (outcome, _))| (*req, edge_tool_outcome_status(outcome))),
+                .map(|(req, (outcome, _))| (req, edge_tool_outcome_status(outcome))),
         );
 
         // Callback tasks and their shared references are gone, so the one
         // existing outcome can move into the final result without another copy.
         for (pos, (outcome, duration_ms)) in outputs.into_iter().enumerate() {
-            let (orig_idx, req) = conc_reqs[pos];
+            let req = &requests[pos];
             let outcome = Arc::try_unwrap(outcome)
                 .expect("all callback owners settled before building final results");
             let status = edge_tool_outcome_status(&outcome);
@@ -7509,7 +7470,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
                 &req.tool,
                 outcome.tool_result_fields,
             );
-            results[orig_idx] = Some(EdgeToolExecResult {
+            results.push(EdgeToolExecResult {
                 work_attribution: req.work_attribution.clone(),
                 execution_completion: None,
                 request_id: req.request_id.clone(),
@@ -7522,13 +7483,7 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             });
         }
 
-        // Clear batch progress when done.
-        self.render().tool_batch_progress = None;
-
         results
-            .into_iter()
-            .map(|r| r.expect("all tool result slots filled"))
-            .collect()
     }
 }
 
@@ -8975,24 +8930,6 @@ where
     }
 }
 
-/// Whether a tool's edge implementation is dominated by a long-running
-/// blocking syscall (e.g. spawning a child shell + busy-polling for exit) and
-/// should therefore be moved off the async runtime worker via
-/// `spawn_blocking`. Gated by `cfg(windows)` because `powershell` only has a
-/// cancelable sync path on Windows — on non-Windows it falls through to the
-/// generic async path inside `execute_with_metadata`, where `spawn_blocking`
-/// would just add latency without preventing a stall.
-fn should_offload_blocking_tool(tool_name: &str) -> bool {
-    #[cfg(windows)]
-    {
-        matches!(tool_name, "bash" | "powershell")
-    }
-    #[cfg(not(windows))]
-    {
-        matches!(tool_name, "bash")
-    }
-}
-
 pub(crate) async fn execute_with_invocation_metadata_responsive(
     executor: std::sync::Arc<crate::edge_tools::ToolExecutor>,
     tool_name: String,
@@ -9005,87 +8942,61 @@ pub(crate) async fn execute_with_invocation_metadata_responsive(
             "Native collaborators require canonical child dispatch with an immutable execution grant, not a root tool callback".into(),
         );
     }
-    // The async Bash path owns the workspace pre/post observer and its
-    // per-root lease. Keep it on this path even when the caller is the
-    // responsive stream renderer; the shell itself is moved to a blocking
-    // worker by `bash_outcome_with_cancel_async`.
-    if tool_name == "bash" {
-        return executor
-            .execute_with_invocation_metadata_cancelable(
-                &tool_name,
-                &args,
-                invocation,
-                cancel_token.as_ref(),
+    // Only Windows PowerShell needs the blocking adapter. Bash already
+    // offloads its child while the async executor owns the workspace lease.
+    if cfg!(windows) && tool_name == "powershell" {
+        let executor_for_blocking = std::sync::Arc::clone(&executor);
+        let tool_for_blocking = tool_name.clone();
+        let args_for_blocking = args.clone();
+        let cancel_for_blocking = cancel_token.clone();
+        // `spawn_blocking` requires a `'static` closure, while invocation metadata
+        // borrows the provider/request buffers.  Own the small identity strings
+        // for the duration of the blocking call and reconstruct the borrowed
+        // envelope inside the closure.  The original envelope remains available
+        // for the defensive async fallback below.
+        let run_id_for_blocking = invocation.run_id.map(str::to_owned);
+        let turn_chain_id_for_blocking = invocation.turn_chain_id.map(str::to_owned);
+        let tool_call_id_for_blocking = invocation.tool_call_id.map(str::to_owned);
+        let admission_source_for_blocking = invocation.admission_source;
+        let blocking_outcome = tokio::task::spawn_blocking(move || {
+            let invocation_for_blocking = astra_tools::tool_engine::ToolInvocationMetadata {
+                admission_deadline: invocation.admission_deadline,
+                observation_deadline: invocation.observation_deadline,
+                foreground_wait_epoch: None,
+                run_id: run_id_for_blocking.as_deref(),
+                turn_chain_id: turn_chain_id_for_blocking.as_deref(),
+                tool_call_id: tool_call_id_for_blocking.as_deref(),
+                admission_source: admission_source_for_blocking,
+                expected_control_epoch: None,
+                command_timeout_cap_ms: invocation.command_timeout_cap_ms,
+                delegation_model_admission: None,
+            };
+            executor_for_blocking.execute_blocking_shell_tool(
+                &tool_for_blocking,
+                &args_for_blocking,
+                invocation_for_blocking,
+                cancel_for_blocking.as_ref(),
             )
-            .await;
-    }
-
-    if !should_offload_blocking_tool(&tool_name) {
-        return executor
-            .execute_with_invocation_metadata_cancelable(
-                &tool_name,
-                &args,
-                invocation,
-                cancel_token.as_ref(),
-            )
-            .await;
-    }
-
-    // Windows PowerShell uses a synchronous process core. Offload it without
-    // re-entering the async runtime from the blocking worker.
-    let executor_for_blocking = std::sync::Arc::clone(&executor);
-    let tool_for_blocking = tool_name.clone();
-    let args_for_blocking = args.clone();
-    let cancel_for_blocking = cancel_token.clone();
-    // `spawn_blocking` requires a `'static` closure, while invocation metadata
-    // borrows the provider/request buffers.  Own the small identity strings
-    // for the duration of the blocking call and reconstruct the borrowed
-    // envelope inside the closure.  The original envelope remains available
-    // for the defensive async fallback below.
-    let run_id_for_blocking = invocation.run_id.map(str::to_owned);
-    let turn_chain_id_for_blocking = invocation.turn_chain_id.map(str::to_owned);
-    let tool_call_id_for_blocking = invocation.tool_call_id.map(str::to_owned);
-    let admission_source_for_blocking = invocation.admission_source;
-    let blocking_outcome = tokio::task::spawn_blocking(move || {
-        let invocation_for_blocking = astra_tools::tool_engine::ToolInvocationMetadata {
-            admission_deadline: invocation.admission_deadline,
-            observation_deadline: invocation.observation_deadline,
-            foreground_wait_epoch: None,
-            run_id: run_id_for_blocking.as_deref(),
-            turn_chain_id: turn_chain_id_for_blocking.as_deref(),
-            tool_call_id: tool_call_id_for_blocking.as_deref(),
-            admission_source: admission_source_for_blocking,
-            expected_control_epoch: None,
-            command_timeout_cap_ms: invocation.command_timeout_cap_ms,
-            delegation_model_admission: None,
-        };
-        executor_for_blocking.execute_blocking_shell_tool(
-            &tool_for_blocking,
-            &args_for_blocking,
-            invocation_for_blocking,
-            cancel_for_blocking.as_ref(),
-        )
-    })
-    .await;
-    match blocking_outcome {
-        Ok(Some(outcome)) => outcome,
-        // `should_offload_blocking_tool` can only return true for tool names
-        // that `execute_blocking_shell_tool` handles, so `None` here is
-        // unreachable; fall back to the async path defensively.
-        Ok(None) => {
-            executor
-                .execute_with_invocation_metadata_cancelable(
-                    &tool_name,
-                    &args,
-                    invocation,
-                    cancel_token.as_ref(),
-                )
-                .await
+        })
+        .await;
+        match blocking_outcome {
+            Ok(Some(outcome)) => return outcome,
+            Ok(None) => {}
+            Err(join_error) => {
+                return crate::edge_tools::ToolExecutionOutcome::error(format!(
+                    "Tool execution panicked: {join_error}"
+                ));
+            }
         }
-        Err(join_error) => crate::edge_tools::ToolExecutionOutcome::error(format!(
-            "Tool execution panicked: {join_error}"
-        )),
     }
+    executor
+        .execute_with_invocation_metadata_cancelable(
+            &tool_name,
+            &args,
+            invocation,
+            cancel_token.as_ref(),
+        )
+        .await
 }
 
 fn is_agent_control_preview(preview: &str) -> bool {
@@ -14406,6 +14317,66 @@ mod tests {
 
     #[serial_test::serial]
     #[tokio::test]
+    async fn mixed_batch_preserves_read_write_read_order() {
+        use astra_services::session_journal::{JournalEventType, read_journal};
+        use serde_json::json;
+
+        let (_sessions, _guard) = crate::tests::isolated_sessions_dir();
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        std::fs::write(workspace.path().join("evidence.txt"), "before\n").unwrap();
+        let mut permissions =
+            crate::cli::permission_manager::PermissionManager::with_project(true, workspace.path());
+        let mut host = fixture.host(workspace.path(), None);
+        host.perm_manager = Some(&mut permissions);
+        host.executor.set_active_session_id("batch-session-order");
+        let requests = vec![
+            parallel_batch_request(
+                "order",
+                "read-before",
+                "read_file",
+                json!({"path":"evidence.txt"}),
+            ),
+            parallel_batch_request(
+                "order",
+                "write",
+                "write_file",
+                json!({"path":"evidence.txt", "content":"after\n"}),
+            ),
+            parallel_batch_request(
+                "order",
+                "read-after",
+                "read_file",
+                json!({"path":"evidence.txt"}),
+            ),
+        ];
+        for request in &requests {
+            host.on_server_tool_surface_admission(request).unwrap();
+        }
+        let results = host.execute_tools_batch(requests).await;
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0].status, "completed", "{}", results[0].output);
+        assert_eq!(results[1].status, "completed", "{}", results[1].output);
+        assert_eq!(results[2].status, "completed", "{}", results[2].output);
+        assert!(
+            results[0].output.contains("before"),
+            "{}",
+            results[0].output
+        );
+        assert!(results[2].output.contains("after"), "{}", results[2].output);
+        let events = read_journal("batch-session-order").unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == JournalEventType::PermissionAudit)
+                .count(),
+            3,
+            "each permission evaluation must be recorded exactly once"
+        );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
     async fn parallel_external_path_uses_existing_approval_before_execution() {
         use crate::cli::permission_manager::{PermissionManager, PermissionMode};
 
@@ -15073,13 +15044,13 @@ mod tests {
         let mut host_b = fixture.host(workspace.path(), None);
         let requests_a = vec![
             parallel_recall("a", "capacity-a-first"),
+            parallel_recall("a", "capacity-a-last"),
             parallel_batch_request(
                 "a",
-                "capacity-a-write",
+                "capacity-write",
                 "write_file",
-                serde_json::json!({"path": "marker.txt", "content": "mutation first\n"}),
+                serde_json::json!({"path":"marker.txt","content":"done\n"}),
             ),
-            parallel_recall("a", "capacity-a-last"),
         ];
         let requests_b = vec![
             parallel_recall("b", "capacity-b-first"),
@@ -15096,11 +15067,8 @@ mod tests {
             }).await.expect("real recall must enter the proxy");
             admitted.push(arrival);
         }
-        assert_eq!(
-            std::fs::read_to_string(workspace.path().join("marker.txt")).unwrap(),
-            "mutation first\n"
-        );
         assert_eq!(sem.available_permits(), 0);
+        assert!(!workspace.path().join("marker.txt").exists());
         let mut batch_b = Box::pin(host_b.execute_tools_batch(requests_b.clone()));
         assert!(futures_util::poll!(batch_b.as_mut()).is_pending());
         assert!(
@@ -15154,6 +15122,10 @@ mod tests {
         );
         drop(held);
         assert_eq!(sem.available_permits(), capacity);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("marker.txt")).unwrap(),
+            "done\n"
+        );
         let requests: Vec<_> = requests_a.into_iter().chain(requests_b).collect();
         let results: Vec<_> = results_a.into_iter().chain(results_b).collect();
         assert!(results.iter().all(|result| result.status == "completed"));
@@ -15168,14 +15140,21 @@ mod tests {
         let (sem, held, capacity) = reserve_shared_tool_capacity().await;
         let mut all_requests = Vec::new();
         let mut all_results = Vec::new();
-        for deadline in [false, true] {
-            let owner = if deadline { "deadline" } else { "cancel" };
+        for (deadline, owner, single) in [
+            (false, "cancel", false),
+            (true, "deadline", false),
+            (false, "single-cancel", true),
+            (true, "single-deadline", true),
+        ] {
             let cancel = tokio_util::sync::CancellationToken::new();
             let mut host = fixture.host(workspace.path(), Some(&cancel));
             let mut requests = vec![
                 parallel_recall(owner, &format!("{owner}-root")),
                 parallel_recall(owner, &format!("{owner}-child")),
             ];
+            if single {
+                requests.truncate(1);
+            }
             if deadline {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -22107,6 +22086,7 @@ mod tests {
             "tok",
             &mut failures,
         );
+        assert!(host.edge.edge_admission_stop.is_cancelled());
         assert!(matches!(
             rx.recv().await,
             Some(chat_stream::StreamEvent::StatusLine(_))

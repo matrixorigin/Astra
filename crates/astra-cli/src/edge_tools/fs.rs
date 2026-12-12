@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use super::{SANDBOX_DENIED_PREFIX, ToolExecutor, code_intel, tool_output_limit, truncate_output};
 use astra_runtime::tool_sandbox::validate_path;
 use astra_tools::fs_ops::{
-    PreparedWriteFile, normalize_read_file_line_range, read_to_string_lossy, unified_diff_raw,
+    PreparedWriteFile, bound_read_auxiliary, bounded_numbered_source,
+    normalize_read_file_line_range, read_to_string_lossy, unified_diff_raw,
     validate_read_file_args,
 };
 use astra_turn_core::file_edit_journal::EditType;
-use astra_turn_core::tool_result_sanitize::READ_FILE_MODEL_RESULT_CHARS;
 use serde_json::{Value, json};
 
 /// CLI handlers that interpret their typed `path` through the native
@@ -205,17 +205,6 @@ impl From<String> for FsLeafError {
 // redaction protect secrets without adding a parallel filename-based write policy.
 
 impl ToolExecutor {
-    fn read_file_model_output_limit(&self) -> usize {
-        self.scaled_output_limit().min(READ_FILE_MODEL_RESULT_CHARS)
-    }
-
-    fn read_file_body_output_limit(&self) -> usize {
-        let hard_limit = self.read_file_model_output_limit();
-        hard_limit
-            .saturating_sub(READ_FILE_DELIVERY_MARGIN_CHARS)
-            .max(hard_limit.min(1024))
-    }
-
     fn record_fuzzy_match_event(
         &self,
         path: &Path,
@@ -469,6 +458,14 @@ impl ToolExecutor {
         let start_raw = args.get("start_line").and_then(Value::as_u64);
         let end_raw = args.get("end_line").and_then(Value::as_u64);
         let has_range = start_raw.is_some() || end_raw.is_some();
+        let output_bytes = self.scaled_output_limit();
+        let output_chars = output_bytes.min(if has_range {
+            astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS
+        } else {
+            astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
+        });
+        let safe_chars = astra_core::runtime_limits::read_file_presentation_limit(output_chars);
+        let safe_bytes = astra_core::runtime_limits::read_file_presentation_limit(output_bytes);
         let has_outline = args
             .get("outline")
             .and_then(Value::as_bool)
@@ -484,7 +481,7 @@ impl ToolExecutor {
             && let Ok(meta) = fs::metadata(&path)
         {
             let size = meta.len() as usize;
-            let limit = self.scaled_output_limit();
+            let limit = output_bytes;
             if size > limit {
                 // Capture a bounded prefix for a partial outline; it is not
                 // evidence of definitions or line counts in the unread suffix.
@@ -503,14 +500,14 @@ impl ToolExecutor {
                     format!("{lines_in_cap} lines")
                 };
 
-                return Ok(format!(
-                    "File is large ({size} bytes, {coverage}). \
-                     Outline of the captured content below.\n\n\
-                     {safe_outline_text}\n\n\
-                     To read specific sections, use:\n\
-                     • read_file(path=\"{path_str}\", start_line=1, end_line=100) — first 100 lines\n\
-                     • read_file(path=\"{path_str}\", start_line=N, end_line=M) — specific range\n\
-                     • grep(pattern=\"keyword\", path=\"{path_str}\") — find specific symbols",
+                return Ok(bound_read_auxiliary(
+                    format!(
+                        "File is large ({size} bytes, {coverage}). \
+                     Use start_line/end_line to read specific sections.\n\n\
+                     Outline of the captured content below.\n\n{safe_outline_text}"
+                    ),
+                    safe_chars,
+                    safe_bytes,
                 ));
             }
         }
@@ -563,17 +560,21 @@ impl ToolExecutor {
             let total_lines = raw_content.lines().count();
             // An outline does not authorize a full overwrite, even when cached.
             self.record_read_cached(&path, true, raw_content.clone());
-            return Ok(
+            return Ok(bound_read_auxiliary(
                 astra_tools::fs_ops::render_outline(&path, &raw_content, total_lines)
                     .unwrap_or_else(|| {
                         format!("(no definitions found in {total_lines}-line file)")
                     }),
-            );
+                safe_chars.min(
+                    astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
+                        .saturating_sub(astra_core::runtime_limits::READ_FILE_SAFETY_RESERVE),
+                ),
+                safe_bytes,
+            ));
         }
 
-        let is_ranged = has_range;
-        let normalized_range = if is_ranged {
-            let total_lines = raw_content.lines().count();
+        let total_lines = raw_content.lines().count();
+        let normalized_range = if has_range {
             let range = normalize_read_file_line_range(
                 start_raw.map(|n| n as usize),
                 end_raw.map(|n| n as usize),
@@ -603,194 +604,97 @@ impl ToolExecutor {
         // the file as fully delivered.
         const AUTO_EXPAND_MAX_BYTES: usize = 16_384;
         let mut expanded_view = None;
-        if is_ranged {
-            if let Ok(meta) = fs::metadata(&path)
-                && (meta.len() as usize) <= AUTO_EXPAND_MAX_BYTES
-                && raw_content.len() <= AUTO_EXPAND_MAX_BYTES
-            {
-                let total_lines = raw_content.lines().count();
-                let expanded_content = astra_text_utils::credential_redaction::redact_line_window(
-                    &raw_content,
-                    1,
-                    total_lines,
-                );
-                let numbered = add_line_numbers(&expanded_content, 1);
-                let expanded = format!(
-                    "[Auto-expanded to full file ({total_lines} lines) — \
+        if has_range && raw_content.len() <= AUTO_EXPAND_MAX_BYTES {
+            let expanded_content = astra_text_utils::credential_redaction::redact_line_window(
+                &raw_content,
+                1,
+                total_lines,
+            );
+            let delivery = bounded_numbered_source(
+                &expanded_content,
+                1,
+                total_lines,
+                total_lines,
+                astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS,
+                output_bytes,
+            );
+            let numbered = delivery.output;
+            let expanded = format!(
+                "[Auto-expanded to full file ({total_lines} lines) — \
                      small enough to read entirely. Use this content for all \
                      references to {path_str}.]\n\
                      {numbered}"
+            );
+            if delivery.complete_lines == total_lines
+                && expanded.chars().count()
+                    <= safe_chars.min(
+                        astra_core::runtime_limits::DEFAULT_READ_FILE_RESULT_CHARS
+                            .saturating_sub(astra_core::runtime_limits::READ_FILE_SAFETY_RESERVE),
+                    )
+                && expanded.len() <= safe_bytes
+            {
+                let delivered_range =
+                    (total_lines > 0).then_some(super::file_state::DeliveredLineRange {
+                        start: 1,
+                        end: total_lines as u64,
+                    });
+                let _ = self.record_read_with_delivery_range_cached(
+                    &path,
+                    false,
+                    raw_content.clone(),
+                    delivered_range,
                 );
-                if expanded.chars().count() <= self.read_file_model_output_limit() {
-                    let delivered_range = (total_lines > 0
-                        && expanded_content.lines().count() == total_lines)
-                        .then_some(super::file_state::DeliveredLineRange {
-                            start: 1,
-                            end: total_lines as u64,
-                        });
-                    let _ = self.record_read_with_delivery_range_cached(
-                        &path,
-                        false,
-                        raw_content.clone(),
-                        delivered_range,
-                    );
-                    return Ok(expanded);
-                }
-                expanded_view = Some(expanded_content);
+                return Ok(expanded);
             }
+            expanded_view = Some(expanded_content);
         }
 
-        if !is_ranged {
-            // Redact the complete source before applying the output budget so
-            // a truncated secret cannot escape detection.
-            let (safe_content, _) =
-                astra_text_utils::credential_redaction::redact_credentials_in_text(&raw_content);
-            let lines: Vec<&str> = safe_content.split('\n').collect();
-            let total_lines = raw_content.lines().count();
-            let numbered = add_line_numbers(&safe_content, 1);
-            let mut output;
-            let is_partial_delivery;
-            let delivered_line_end;
-
-            if numbered.chars().count() <= self.read_file_model_output_limit() {
-                output = numbered;
-                is_partial_delivery = false;
-                delivered_line_end = (total_lines > 0).then_some(total_lines as u64);
-            } else {
-                let delivery =
-                    add_line_numbers_budgeted(&lines, 1, self.read_file_body_output_limit());
-                let delivered_end = delivery.complete_lines as u64;
-                delivered_line_end = (delivered_end > 0).then_some(delivered_end);
-                output = delivery.output;
-                let marker = if delivered_end > 0 {
-                    format!(
-                        "\n[truncated — file has {total_lines} lines; delivered through line \
-                         {delivered_end}. Use read_file(path=\"{path_str}\", start_line={}, \
-                         end_line=...) or outline=true to read specific sections.]",
-                        delivered_end + 1
-                    )
-                } else {
-                    format!(
-                        "\n[truncated — first line exceeds the read_file result budget for \
-                         {path_str}. Use grep or a narrower start_line/end_line range.]"
-                    )
-                };
-                push_suffix_if_fits(&mut output, &marker, self.read_file_model_output_limit());
-                is_partial_delivery = true;
-            }
-
-            let delivered_range = delivered_line_end
-                .filter(|_| safe_content.lines().count() == total_lines)
-                .map(|end| super::file_state::DeliveredLineRange { start: 1, end });
-            let overlaps_prior_delivery = self.record_read_with_delivery_range_cached(
-                &path,
-                is_partial_delivery,
-                raw_content.clone(),
-                delivered_range,
-            );
-
-            let read_warning = Self::read_warning_for(overlaps_prior_delivery);
-            push_suffix_if_fits(
-                &mut output,
-                &read_warning,
-                self.read_file_model_output_limit(),
-            );
-            return Ok(output);
-        }
-
-        // Keep range coordinates tied to the raw file.  Redaction can
-        // collapse a multi-line PEM into one marker, so slicing the already
-        // redacted view would shift user-requested line numbers.
-        let lines: Vec<&str> = raw_content.lines().collect();
-        let Some(range) = normalized_range else {
-            return Err("(internal error: ranged read without normalized range)"
-                .to_string()
-                .into());
-        };
-        let s = range.start_line.saturating_sub(1);
-        let e = range.end_line.min(lines.len());
-        if s >= e {
+        let (start, end) = normalized_range.map_or((1, total_lines), |range| {
+            (range.start_line, range.end_line.min(total_lines))
+        });
+        if has_range && start > end {
             return Ok(format!(
-                "(empty range: start_line {} >= end_line {} or file has only {} lines)",
-                s + 1,
-                e,
-                lines.len()
+                "(empty range: start_line {start} >= end_line {end} or file has only {total_lines} lines)"
             ));
         }
-        let actual_start_line = s + 1; // 1-indexed
-        let safe_range = match expanded_view {
+        let content = match expanded_view {
             Some(view) => view
                 .split('\n')
-                .skip(s)
-                .take(e - s)
+                .skip(start - 1)
+                .take(end + 1 - start)
                 .collect::<Vec<_>>()
                 .join("\n"),
-            None => astra_text_utils::credential_redaction::redact_line_window(
-                &raw_content,
-                actual_start_line,
-                e,
-            ),
+            None => {
+                astra_text_utils::credential_redaction::redact_line_window(&raw_content, start, end)
+            }
         };
-        let source_line_count = e.saturating_sub(s);
-        let line_numbers_preserve_source = safe_range.lines().count() == source_line_count;
-        let numbered = add_line_numbers(&safe_range, actual_start_line);
-        let mut result;
-        let mut delivered_line_end = None;
-
-        if numbered.chars().count() <= self.read_file_model_output_limit() {
-            result = numbered;
-            if line_numbers_preserve_source {
-                delivered_line_end = Some(e as u64);
-            }
-        } else {
-            let safe_lines: Vec<&str> = safe_range.split('\n').collect();
-            let delivery = add_line_numbers_budgeted(
-                &safe_lines,
-                actual_start_line,
-                self.read_file_body_output_limit(),
-            );
-            let delivered_end = if delivery.complete_lines > 0 {
-                Some(actual_start_line as u64 + delivery.complete_lines as u64 - 1)
-            } else {
-                None
-            };
-            if line_numbers_preserve_source {
-                delivered_line_end = delivered_end;
-            }
-            result = delivery.output;
-            let marker = if let Some(end_line) = delivered_end {
-                format!(
-                    "\n[truncated — requested lines {actual_start_line}–{e}; delivered through \
-                     line {end_line}. Continue with read_file(path=\"{path_str}\", \
-                     start_line={}, end_line=...).]",
-                    end_line + 1
-                )
-            } else {
-                format!(
-                    "\n[truncated — line {actual_start_line} exceeds the read_file result \
-                     budget for {path_str}. Use grep or a narrower range.]"
-                )
-            };
-            push_suffix_if_fits(&mut result, &marker, self.read_file_model_output_limit());
-        }
-        let delivered_range = delivered_line_end.map(|end| super::file_state::DeliveredLineRange {
-            start: actual_start_line as u64,
+        let delivery = bounded_numbered_source(
+            &content,
+            start,
             end,
-        });
-        let overlaps_prior_delivery = self.record_read_with_delivery_range_cached(
+            total_lines,
+            output_chars,
+            output_bytes,
+        );
+        let delivered_range =
+            (delivery.complete_lines > 0).then(|| super::file_state::DeliveredLineRange {
+                start: start as u64,
+                end: (start + delivery.complete_lines - 1) as u64,
+            });
+        let overlap = self.record_read_with_delivery_range_cached(
             &path,
-            true,
+            has_range || delivery.complete_lines < total_lines,
             raw_content.clone(),
             delivered_range,
         );
-
-        let read_warning = Self::read_warning_for(overlaps_prior_delivery);
+        let mut output = delivery.output;
         push_suffix_if_fits(
-            &mut result,
-            &read_warning,
-            self.read_file_model_output_limit(),
+            &mut output,
+            &Self::read_warning_for(overlap),
+            safe_chars,
+            safe_bytes,
         );
-        Ok(result)
+        Ok(output)
     }
 
     fn read_warning_for(overlaps_prior_delivery: bool) -> String {
@@ -899,7 +803,7 @@ impl ToolExecutor {
         }
 
         // Staleness check: if file exists, it must have been read first and not modified since
-        if prepared.original_content_bytes().is_some() {
+        if let Some(original) = prepared.original_content_bytes() {
             if let Err(e) = self.check_staleness(&path) {
                 return json!({ "success": false, "error": e }).to_string();
             }
@@ -908,10 +812,8 @@ impl ToolExecutor {
                 return json!({
                     "success": false,
                     "error": format!(
-                        "File was only partially read (outline or line range). Read the full file before overwriting.\n\
-                         → Action required: call read_file(\"{}\") (without start_line/end_line) first, then retry.\n\
-                         If this file is too large for a full read, use str_replace or multi_edit with an exact old_str copied from a fresh range read; do not retry the same outline overwrite.",
-                        self.project_relative_display(&path)
+                        "File was only partially read.\n{}",
+                        self.read_before_edit_hint(&self.project_relative_display(&path), original.len() as u64)
                     )
                 }).to_string();
             }
@@ -2093,86 +1995,13 @@ fn read_capped_to_string_lossy(path: &Path, max_bytes: usize) -> std::io::Result
 
 // ─── Line numbers ───────────────────────────────────────────────────────────
 
-const READ_FILE_DELIVERY_MARGIN_CHARS: usize = 1024;
-
-struct NumberedReadDelivery {
-    output: String,
-    complete_lines: usize,
-}
-
-/// Add line numbers to content in compact tab-separated format.
-/// Example output: `  1\tline content\n  2\tnext line`
-fn add_line_numbers(content: &str, start_line: usize) -> String {
-    let lines: Vec<&str> = content.split('\n').collect();
-    let max_num = start_line + lines.len().saturating_sub(1);
-    let width = max_num.to_string().len().max(1);
-    lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| format!("{:>width$}\t{line}", start_line + i))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn add_line_numbers_budgeted(
-    lines: &[&str],
-    start_line: usize,
-    max_chars: usize,
-) -> NumberedReadDelivery {
-    if lines.is_empty() {
-        return NumberedReadDelivery {
-            output: String::new(),
-            complete_lines: 0,
-        };
-    }
-
-    let max_num = start_line + lines.len().saturating_sub(1);
-    let width = max_num.to_string().len().max(1);
-    let mut output = String::new();
-    let mut output_chars = 0usize;
-    let mut complete_lines = 0usize;
-
-    for (i, line) in lines.iter().enumerate() {
-        let rendered = format!("{:>width$}\t{line}", start_line + i);
-        let separator_chars = usize::from(!output.is_empty());
-        let rendered_chars = rendered.chars().count();
-        if output_chars + separator_chars + rendered_chars > max_chars {
-            if complete_lines == 0 && max_chars > 0 {
-                // A single long line may contain a complete edit-capable
-                // marker.  Do not cut that marker in half merely because the
-                // line exceeds the model budget; the shared redacted
-                // truncator drops/keeps the atomic span safely.
-                output.push_str(
-                    &astra_text_utils::credential_redaction::truncate_redacted_output(
-                        rendered, max_chars,
-                    ),
-                );
-            }
-            return NumberedReadDelivery {
-                output,
-                complete_lines,
-            };
-        }
-        if !output.is_empty() {
-            output.push('\n');
-            output_chars += 1;
-        }
-        output.push_str(&rendered);
-        output_chars += rendered_chars;
-        complete_lines += 1;
-    }
-
-    NumberedReadDelivery {
-        output,
-        complete_lines,
-    }
-}
-
-fn push_suffix_if_fits(output: &mut String, suffix: &str, max_chars: usize) {
+fn push_suffix_if_fits(output: &mut String, suffix: &str, max_chars: usize, max_bytes: usize) {
     if suffix.is_empty() {
         return;
     }
-    if output.chars().count() + suffix.chars().count() <= max_chars {
+    if output.chars().count() + suffix.chars().count() <= max_chars
+        && output.len() + suffix.len() <= max_bytes
+    {
         output.push_str(suffix);
     }
 }
@@ -2181,10 +2010,10 @@ fn push_suffix_if_fits(output: &mut String, suffix: &str, max_chars: usize) {
 mod tests {
     use super::super::ToolExecutor;
     use super::{
-        FsLeafError, SANDBOX_DENIED_PREFIX, add_line_numbers, is_unc_path, similarity_score,
+        FsLeafError, SANDBOX_DENIED_PREFIX, bounded_numbered_source, is_unc_path, similarity_score,
     };
+    use astra_core::runtime_limits::{DEFAULT_READ_FILE_RESULT_CHARS, MAX_READ_FILE_RESULT_CHARS};
     use astra_text_utils::str_preview::truncate_str;
-    use astra_turn_core::tool_result_sanitize::READ_FILE_MODEL_RESULT_CHARS;
     use serde_json::{Value, json};
     use std::io::Write;
 
@@ -2530,22 +2359,6 @@ mod tests {
     }
 
     // ── line numbers ─────────────────────────────────────────────────────────
-
-    #[test]
-    fn add_line_numbers_basic() {
-        assert_eq!(add_line_numbers("a\nb\nc", 1), "1\ta\n2\tb\n3\tc");
-    }
-
-    #[test]
-    fn add_line_numbers_with_offset() {
-        assert_eq!(add_line_numbers("x\ny", 10), "10\tx\n11\ty");
-    }
-
-    #[test]
-    fn add_line_numbers_padding() {
-        // Lines 99-101 should pad to 3 digits
-        assert_eq!(add_line_numbers("a\nb\nc", 99), " 99\ta\n100\tb\n101\tc");
-    }
 
     #[test]
     fn read_file_has_line_numbers() {
@@ -2992,7 +2805,12 @@ mod tests {
     fn ranged_read_reuses_safe_small_file_view_when_auto_expand_exceeds_budget() {
         let dir = tempfile::tempdir().unwrap();
         let mut raw = (0..100)
-            .map(|i| format!("line {i}: {}\r\n", "x".repeat(48)))
+            .map(|i| {
+                format!(
+                    "line {i}: {}\r\n",
+                    "x".repeat(DEFAULT_READ_FILE_RESULT_CHARS / 100)
+                )
+            })
             .collect::<String>();
         raw.push_str("-----BEGIN PRIVATE KEY-----\r\nprivatebody\r\n-----END PRIVATE KEY-----\r\nlast\r\n\r\n");
         assert!(raw.len() < 16_384);
@@ -3628,7 +3446,7 @@ mod tests {
             "full read should truncate: {first}"
         );
         assert!(
-            first.chars().count() <= READ_FILE_MODEL_RESULT_CHARS,
+            first.chars().count() <= DEFAULT_READ_FILE_RESULT_CHARS,
             "read_file output must fit model read budget"
         );
 
@@ -3656,20 +3474,20 @@ mod tests {
     #[test]
     fn truncated_ranged_read_allows_a_later_targeted_tail_read() {
         let dir = tempfile::tempdir().unwrap();
-        write_large_file(dir.path(), "range-budgeted.txt", 260);
+        write_large_file(dir.path(), "range-budgeted.txt", 420);
 
         let executor = test_executor_in(dir.path());
         let first = executor.read_file(&serde_json::json!({
             "path": "range-budgeted.txt",
             "start_line": 1,
-            "end_line": 220
+            "end_line": 400
         }));
         assert!(
             first.contains("truncated"),
             "range should truncate: {first}"
         );
         assert!(
-            first.chars().count() <= READ_FILE_MODEL_RESULT_CHARS,
+            first.chars().count() <= MAX_READ_FILE_RESULT_CHARS,
             "ranged read_file output must fit model read budget"
         );
 
@@ -3682,6 +3500,214 @@ mod tests {
             later.contains("line 200"),
             "later targeted range must return content: {later}"
         );
+    }
+
+    #[tokio::test]
+    async fn read_file_public_boundary_preserves_explicit_larger_ranges_and_continuation() {
+        let dir = tempfile::tempdir().unwrap();
+        write_large_file(dir.path(), "pages.txt", 420);
+        let executor = test_executor_in(dir.path());
+        let ordinary = executor
+            .execute_with_metadata_cancelable("read_file", &json!({"path":"pages.txt"}), None)
+            .await;
+        assert!(!ordinary.is_error);
+        assert!(ordinary.output.chars().count() <= DEFAULT_READ_FILE_RESULT_CHARS);
+        assert!(ordinary.output.contains("truncated"));
+
+        let args = json!({"path":"pages.txt", "start_line":1, "end_line":200});
+        let explicit = executor
+            .execute_with_metadata_cancelable("read_file", &args, None)
+            .await;
+        assert!(!explicit.is_error, "{}", explicit.output);
+        assert!(explicit.output.chars().count() > DEFAULT_READ_FILE_RESULT_CHARS);
+        assert!(explicit.output.chars().count() <= MAX_READ_FILE_RESULT_CHARS);
+        let delivered = astra_turn_core::tool_result_sanitize::tool_result_content_for_model(
+            "read_file",
+            &explicit.output,
+        );
+        assert_eq!(delivered, explicit.output);
+        assert!(delivered.contains("line 200:"));
+
+        let args = json!({"path":"pages.txt", "start_line":1, "end_line":400});
+        let partial = executor
+            .execute_with_metadata_cancelable("read_file", &args, None)
+            .await;
+        assert!(!partial.is_error);
+        assert!(partial.output.chars().count() <= MAX_READ_FILE_RESULT_CHARS);
+        let last: usize = partial
+            .output
+            .split("delivered through line ")
+            .nth(1)
+            .and_then(|suffix| suffix.split('.').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(partial.output.contains(&format!("line {last}:")));
+        assert!(!partial.output.contains(&format!("line {}:", last + 1)));
+        let next_args = json!({"path":"pages.txt", "start_line":last + 1, "end_line":last + 2});
+        let next = executor
+            .execute_with_metadata_cancelable("read_file", &next_args, None)
+            .await;
+        assert!(next.output.contains(&format!("line {}:", last + 1)));
+    }
+
+    #[tokio::test]
+    async fn read_file_oversized_single_line_shows_both_ends_and_stays_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.txt");
+        let source = format!(
+            "HEAD{}hidden{}TAIL\nnext",
+            "x".repeat(13500),
+            "y".repeat(13500)
+        );
+        std::fs::write(&path, &source).unwrap();
+        let executor = test_executor_in(dir.path());
+        let args = json!({"path":"oversized.txt", "start_line":1, "end_line":1});
+        let result = executor
+            .execute_with_metadata_cancelable("read_file", &args, None)
+            .await;
+        let server = astra_tools::fs_ops::read_file(dir.path(), &args);
+        for output in [&result.output, &server.output] {
+            let delivered = astra_turn_core::tool_result_sanitize::tool_result_content_for_model(
+                "read_file",
+                output,
+            );
+            assert_eq!(&delivered, output);
+            assert!(output.starts_with("1\tHEAD") && output.ends_with("TAIL"));
+            assert!(!output.contains("hidden") && !output.contains("narrower"));
+            assert_eq!(output.matches("middle omitted").count(), 1);
+        }
+        let write = executor
+            .execute_with_metadata_cancelable(
+                "write_file",
+                &json!({"path":"oversized.txt", "content":"replacement"}),
+                None,
+            )
+            .await;
+        assert!(write.is_error);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), source);
+    }
+
+    #[tokio::test]
+    async fn read_file_continuation_keeps_source_lines_after_multiline_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source =
+            String::from("-----BEGIN PRIVATE KEY-----\nprivatebody\n-----END PRIVATE KEY-----\n");
+        for line in 4..=220 {
+            source.push_str(&format!("source-{line:04} {}\n", "x".repeat(90)));
+        }
+        std::fs::write(dir.path().join("redacted.txt"), source).unwrap();
+        let executor = test_executor_in(dir.path());
+        let first = executor
+            .execute_with_metadata_cancelable("read_file", &json!({"path":"redacted.txt"}), None)
+            .await;
+        assert!(!first.is_error);
+        assert!(!first.output.contains("privatebody"));
+        assert!(first.output.contains("[REDACTED:PRIVATE_KEY]"));
+        let last: usize = first
+            .output
+            .split("delivered through line ")
+            .nth(1)
+            .unwrap()
+            .split('.')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            first.output.lines().any(|line| line
+                .trim_start()
+                .starts_with(&format!("{last}\tsource-{last:04}"))),
+            "{}",
+            first.output
+        );
+        let next = executor
+            .execute_with_metadata_cancelable(
+                "read_file",
+                &json!({"path":"redacted.txt", "start_line":last + 1, "end_line":last + 1}),
+                None,
+            )
+            .await;
+        assert!(next.output.contains(&format!("source-{:04}", last + 1)));
+    }
+
+    #[tokio::test]
+    async fn redacted_read_reports_when_safety_withholds_following_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = String::from(
+            "password=example-secret-value-1234567890\napi_key=another-fake-secret-value\npublic evidence 界",
+        );
+        for line in 4..=240 {
+            source.push_str(&format!("\nsource-{line:04} {}", "x".repeat(75)));
+        }
+        let safe = astra_text_utils::credential_redaction::redact_line_window(&source, 1, 240);
+        let length = bounded_numbered_source(&safe, 1, 240, 240, 32_000, 96_000)
+            .output
+            .chars()
+            .count();
+        assert!(length < 23_980);
+        source.push_str(&"x".repeat(23_980 - length));
+        std::fs::write(dir.path().join("near-limit.txt"), source).unwrap();
+        let executor = test_executor_in(dir.path());
+        let result = executor
+            .execute_with_metadata_cancelable(
+                "read_file",
+                &json!({"path":"near-limit.txt", "start_line":1, "end_line":240}),
+                None,
+            )
+            .await;
+        let model = astra_turn_core::tool_result_sanitize::tool_result_content_for_model(
+            "read_file",
+            &result.output,
+        );
+        assert!(!result.is_error);
+        assert!(model.contains("[tool output safety]"));
+        assert!(model.contains("remaining output withheld"), "{model}");
+        assert!(!model.contains("example-secret-value-1234567890"));
+        assert!(!model.contains("another-fake-secret-value"));
+        assert!(!model.contains("public evidence 界"));
+        assert!(model.chars().count() <= MAX_READ_FILE_RESULT_CHARS);
+        assert_eq!(
+            astra_turn_core::tool_result_sanitize::tool_result_content_for_model(
+                "read_file",
+                &model
+            ),
+            model
+        );
+    }
+
+    #[test]
+    fn read_file_small_configured_budget_keeps_continuation() {
+        const CHILD_ENV: &str = "ASTRA_TEST_SMALL_READ_BUDGET_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "edge_tools::fs_tools::tests::read_file_small_configured_budget_keeps_continuation",
+                ])
+                .env(CHILD_ENV, "1")
+                .env("ASTRA_TOOL_OUTPUT_LIMIT", "1024")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let content = (1..=100)
+            .map(|line| format!("line-{line:03} {}", "x".repeat(25)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(dir.path().join("small-cap.txt"), content).unwrap();
+        let output = test_executor_in(dir.path()).read_file(&json!({
+            "path":"small-cap.txt", "start_line":1, "end_line":100
+        }));
+        assert!(output.len() <= 1_024);
+        assert!(output.contains("delivered through line"), "{output}");
     }
 
     #[test]
@@ -5581,53 +5607,51 @@ mod tests {
     }
 
     #[test]
-    fn large_file_outline_does_not_loop_into_impossible_full_overwrite() {
+    fn partial_previews_offer_an_exact_edit_without_authorizing_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         let exe = test_executor_in(dir.path());
-        let path = dir.path().join("large.txt");
-        let content = "line with enough bytes to exceed the model read budget\n".repeat(600);
-        std::fs::write(&path, content).unwrap();
+        // Exercise both the character budget and the earlier byte-size gate.
+        for (name, lines, marker) in [
+            ("paged.txt", 200, "truncated"),
+            (
+                "large.txt",
+                exe.scaled_output_limit() / 80 + 1,
+                "File is large",
+            ),
+        ] {
+            write_large_file(dir.path(), name, lines);
+            let path = dir.path().join(name);
+            let original = std::fs::read(&path).unwrap();
+            let preview = exe.read_file(&json!({"path": name}));
+            assert!(preview.contains(marker), "{preview}");
+            let result = exe.write_file(&json!({"path": name, "content": "replacement\n"}));
+            assert!(
+                result.contains("str_replace") && result.contains("multi_edit"),
+                "{result}"
+            );
+            if original.len() > exe.scaled_output_limit() {
+                assert!(
+                    result.contains("start_line") && !result.contains("without start_line"),
+                    "{result}"
+                );
+            } else {
+                assert!(result.contains("partially read"), "{result}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), original);
 
-        let preview = exe.read_file(&json!({"path": "large.txt"}));
-        assert!(preview.contains("File is large") || preview.contains("outline"));
-
-        let result = exe.write_file(&json!({
-            "path": "large.txt",
-            "content": "replacement\n"
-        }));
-        assert!(
-            result.contains("partially read"),
-            "unexpected result: {result}"
-        );
-        assert!(
-            result.contains("str_replace") && result.contains("multi_edit"),
-            "large-file guidance must offer an actionable exact-edit path: {result}"
-        );
-    }
-
-    /// Scenario: partial read (line range) should still allow str_replace
-    /// (str_replace doesn't require full read, only write_file does).
-    #[test]
-    fn str_replace_allowed_after_partial_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = test_executor_in(dir.path());
-
-        let path = dir.path().join("partial.txt");
-        std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
-
-        // Read with line range (partial)
-        exe.read_file(&json!({"path": "partial.txt", "start_line": 1, "end_line": 2}));
-
-        // str_replace should work — it only needs the file to be in file_state
-        let result = exe.str_replace(&json!({
-            "path": "partial.txt",
-            "old_str": "line2",
-            "new_str": "LINE2"
-        }));
-        assert!(
-            result.contains("Replaced"),
-            "str_replace should work after partial read, got: {result}"
-        );
+            let range = exe.read_file(&json!({"path":name,"start_line":2,"end_line":2}));
+            assert!(range.contains("line 2:"), "{range}");
+            let edit =
+                exe.str_replace(&json!({"path":name,"old_str":"line 2:", "new_str":"updated:"}));
+            assert!(edit.contains("Replaced"), "{edit}");
+            let updated = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                updated,
+                String::from_utf8(original)
+                    .unwrap()
+                    .replacen("line 2:", "updated:", 1)
+            );
+        }
     }
 
     /// Scenario: register_external_read allows subsequent writes without

@@ -546,7 +546,7 @@ async fn prepare_canonical_terminal(
                 .map(|item| item.source_event_id.clone()),
         },
         usage: state.qualified_usage,
-        llm_rounds: Some(state.llm_rounds_completed),
+        llm_rounds: Some(state.step_recorder.provider_requests()),
         last_request_context: state.terminal_request_context(),
         tool_ledger: (ledger.validate().is_ok() && ledger.attempted == settlement.tool_calls)
             .then_some(ledger),
@@ -2146,7 +2146,7 @@ pub(crate) fn build_run_turn_complete_event_with_interruption(
     total_tool_calls: u32,
     total_observation_tool_calls: u32,
     tools_used: &[String],
-    llm_rounds_completed: u32,
+    provider_requests: u32,
     tool_ledger_receipt: &astra_turn_core::tool_ledger_receipt::ToolLedgerReceipt,
     token_usage_coverage: astra_turn_core::chat_turn_sse_dispatch::TokenUsageCoverage,
     final_text: &str,
@@ -2195,7 +2195,7 @@ pub(crate) fn build_run_turn_complete_event_with_interruption(
         astra_core::canonical_names::normalize_name_list(tools_used.iter().cloned());
     tools_used.sort_unstable();
     event.insert("tools_used".to_string(), json!(tools_used));
-    event.insert("llm_rounds".to_string(), json!(llm_rounds_completed));
+    event.insert("llm_rounds".to_string(), json!(provider_requests));
     event.insert(
         "tool_ledger_receipt".to_string(),
         json!(tool_ledger_receipt),
@@ -3243,8 +3243,7 @@ mod tests {
             completion_tokens: 2,
             tool_calls_returned: 1,
             tool_call_names: vec!["read_file".to_string()],
-            start_offset_ms: 10,
-            duration_ms: 20,
+            duration_ms: Some(20),
             finish_reason: Some("tool_calls".to_string()),
         });
         state
@@ -4237,6 +4236,17 @@ mod tests {
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
         let initial_rounds = 3;
         state.llm_rounds_completed = initial_rounds;
+        state.step_recorder.begin_turn(0);
+        for attempt in 0..initial_rounds {
+            let purpose = astra_turn_types::InferencePurpose::PrimaryAgent;
+            state
+                .step_recorder
+                .begin_llm_round("model", purpose, "request", attempt);
+            state
+                .step_recorder
+                .end_llm_round("model", purpose, 1, 1, 0, 0, 1);
+        }
+        state.step_recorder.end_turn(true);
         state.final_text = if case == TerminalCase::OversizedReplay {
             "committed answer 中文🙂".repeat(100_000)
         } else {
@@ -4256,8 +4266,8 @@ mod tests {
                 .unwrap(),
         );
         let incomplete = case == TerminalCase::Incomplete || case.user_cancelled();
-        // The partial-output fixture runs one tool round and one failed model round.
-        let expected_rounds = initial_rounds + if incomplete { 2 } else { 0 };
+        // The mock host advances the loop without contacting a provider.
+        let expected_rounds = initial_rounds;
         if incomplete {
             use astra_turn_core::interruption::{
                 InterruptionKind, InterruptionRecord, InterruptionStateSummary, ResumeAction,

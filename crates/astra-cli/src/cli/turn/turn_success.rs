@@ -68,6 +68,17 @@ pub(crate) async fn apply_turn_success_async(
             run_control.take_remotely_applied_user_intents(),
         );
     }
+    if let Some(projection) = result.remote_guidance_projection.take()
+        && !projection.reconcile(
+            &mut result.final_messages,
+            &mut result.run_transcript_messages,
+            &result.applied_user_intents,
+        )
+    {
+        ui.show_warning(
+            "Applied guidance could not be reconciled into the local conversation; canonical server history remains authoritative.",
+        );
+    }
     let primary_commit_started = Instant::now();
     let primary_commit =
         apply_turn_success_on_blocking_worker(state, profile, line, result, turn_start).await;
@@ -405,20 +416,20 @@ fn apply_turn_success_primary_sync(
     // Aggregate counters and the currently selected price do not attribute
     // primary, auxiliary, retry and delegated work to their actual rates.
     state.total_session_cost = None;
-    let effective_user_input = result.effective_user_input(line);
-    let latest_user_input = result.latest_user_input(line);
+    let inputs = session_journal::ordered_user_inputs(Some(line), &result.applied_user_intents);
+    let latest_user_input = inputs.last().map(String::as_str).unwrap_or_default();
     if !latest_user_input.trim().is_empty() {
-        state.continuation_anchor = build_continuation_anchor(state, &latest_user_input, &result);
+        state.continuation_anchor = build_continuation_anchor(state, latest_user_input, &result);
         state.pending_followup_suggestion =
-            crate::cli::followup_suggestion::suggest_followup(&latest_user_input, state, &result);
+            crate::cli::followup_suggestion::suggest_followup(latest_user_input, state, &result);
     }
 
     let recent_tools = recent_tools_after_successful_turn(&state.recent_tools, &result);
     state.last_response = Some(result.full_text.clone());
-    state.history.push((
-        effective_user_input.clone(),
+    let history = crate::cli::session::session_runtime::successful_turn_history_pairs(
+        inputs,
         build_history_text(&result.full_text, &result.tool_call_records),
-    ));
+    );
     state.recent_tools = recent_tools;
     state.resume_restricted_tools = result
         .interruption
@@ -434,22 +445,22 @@ fn apply_turn_success_primary_sync(
     let primary_commit = commit_primary_turn(state, line, &mut result, turn_start);
     if !primary_commit.outcome.turn_persisted {
         let persistence_error = primary_commit.outcome.persistence_error.clone();
-        let attached_history = if result.server_terminal_authoritative
+        let keep_attached_history = result.server_terminal_authoritative
             && state
                 .server_resume_attachment
                 .as_ref()
                 .is_some_and(|(cursor, _)| {
                     result_session_id.as_deref() == Some(cursor.session_id.as_str())
-                }) {
-            state.history.pop()
-        } else {
-            None
-        };
+                });
         live_snapshot.restore(state);
-        state.history.extend(attached_history);
+        if keep_attached_history {
+            state.history.extend(history);
+        }
         state.session_persistence_error = persistence_error;
         return primary_commit;
     }
+
+    state.history.extend(history);
 
     persist_tool_health_after_durable_turn(state, profile);
 
@@ -1129,10 +1140,26 @@ mod tests {
                 content: "do the newer work".into(),
             },
         );
-        result.final_messages = vec![
-            serde_json::json!({"role":"user","content":"original"}),
-            serde_json::json!({"role":"assistant","content":"done"}),
-        ];
+        result.run_id = Some("remote-root".into());
+        result.final_messages = vec![serde_json::json!({"role":"user","content":"original"})];
+        result.final_messages.extend(
+            crate::cli::stream::streaming_types::remote_guidance_messages(
+                "remote-root",
+                &result.applied_user_intents,
+            ),
+        );
+        result
+            .final_messages
+            .push(serde_json::json!({"role":"assistant","content":"done"}));
+        result.run_transcript_messages = result.final_messages.clone();
+        result.remote_guidance_projection = Some(
+            crate::cli::stream::streaming_types::RemoteGuidanceProjection {
+                run_id: "remote-root".into(),
+                message_start: 1,
+                transcript_start: 1,
+                projected_count: 1,
+            },
+        );
         let mut ui = crate::tests::TestUi::default();
 
         apply_turn_success_async(
@@ -1147,6 +1174,7 @@ mod tests {
         .await;
 
         let event = state.last_turn_event.as_ref().expect("turn event");
+        assert_eq!(event.user_input.as_deref(), Some("original"));
         let applied = event
             .metadata
             .as_ref()
@@ -1157,6 +1185,25 @@ mod tests {
         assert_eq!(applied[0]["intent_id"], "intent-tail");
         assert_eq!(applied[0]["content"], "wait");
         assert_eq!(applied[1]["intent_id"], "intent-newer");
+        let restored =
+            crate::cli::session::session_continuation::load_session_messages_for_continuation(&sid)
+                .expect("committed conversation must restore");
+        let contents = restored
+            .iter()
+            .filter_map(|message| message.get("content").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>();
+        assert_eq!(contents, ["original", "wait", "do the newer work", "done"]);
+        let display = crate::cli::session::session_runtime::restore_history_from_journal(&sid)
+            .expect("display history must restore");
+        assert_eq!(state.history, display);
+        assert_eq!(
+            display,
+            vec![
+                ("original".into(), String::new()),
+                ("wait".into(), String::new()),
+                ("do the newer work".into(), "done".into()),
+            ]
+        );
         assert_eq!(
             state
                 .continuation_anchor

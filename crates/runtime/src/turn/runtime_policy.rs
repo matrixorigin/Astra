@@ -3127,6 +3127,8 @@ mod tests {
             .find(|entry| entry["signal"] == "unresolved_tool_outcomes")
             .expect("unresolved outcome advisory");
         assert_eq!(entry["stage"], "converge");
+        // Repeating the same operation escalates its stage but leaves one unresolved outcome.
+        assert_eq!(entry["evidence_count"], 1);
         assert_eq!(entry["recommendation"], "diagnose_tool_outcomes");
         assert!(entry.get("instruction").is_none());
     }

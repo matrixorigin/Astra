@@ -26,7 +26,7 @@ fn turn(t: u32, tin: u64, tout: u64, tools: u32, user: &str, err: Option<&str>) 
         total_tool_ms: None,
         total_llm_ms: None,
         tool_calls: Vec::new(),
-        user_input: None,
+        user_inputs: Vec::new(),
         assistant_output: None,
     }
 }
@@ -157,4 +157,39 @@ fn error_turns_are_flagged() {
     let tl = Timeline::new(src, "sess_test");
     assert!(!tl.turns()[0].is_error());
     assert!(tl.turns()[1].is_error());
+}
+
+#[test]
+#[serial_test::serial]
+fn journal_views_preserve_guidance_identity_and_bound_previews() {
+    use super::model::{JournalTurnSource, TurnSource};
+    use crate::cli::journal_digest::{DigestFocus, build_digest};
+    use astra_services::session_journal::{JournalEvent, JournalWriter};
+    use astra_turn_types::{UserIntentDelivery::GuideCurrentRun, UserIntentStatus::Applied};
+    let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+    let sid = uuid::Uuid::new_v4().to_string();
+    let opening = "x".repeat(300);
+    let event = JournalEvent::turn(Some(&sid), 1, None, &opening, "ok", 0, 0, 0, 0)
+        .with_applied_user_intents([
+            ("second", GuideCurrentRun, Applied, 2, "again"),
+            ("first", GuideCurrentRun, Applied, 1, "first"),
+            ("second", GuideCurrentRun, Applied, 2, "again"),
+            ("third", GuideCurrentRun, Applied, 3, "again"),
+        ]);
+    JournalWriter::new(&sid).unwrap().append(&event).unwrap();
+    let turns = JournalTurnSource::new().load(&sid).unwrap();
+    assert_eq!(turns[0].user_inputs, [&opening, "first", "again", "again"]);
+    let preview = "[4 inputs] again";
+    assert_eq!(turns[0].user_preview.as_deref(), Some(preview));
+    assert_eq!(
+        build_digest(&sid, DigestFocus::All).unwrap().turns[0].user_input_preview,
+        preview
+    );
+    assert!(
+        build_digest(&sid, DigestFocus::Summary)
+            .unwrap()
+            .turns
+            .iter()
+            .all(|turn| turn.user_input_preview.is_empty())
+    );
 }

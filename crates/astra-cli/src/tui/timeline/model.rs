@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub(crate) struct ToolCallDetail {
     pub name: String,
     pub ok: bool,
-    pub ms: u64,
+    pub ms: Option<u64>,
     pub error: Option<String>,
     pub input_bytes: Option<u32>,
     pub output_bytes: Option<u32>,
@@ -43,7 +43,7 @@ pub(crate) struct TimelineTurn {
     pub total_tool_ms: Option<u64>,
     pub total_llm_ms: Option<u64>,
     pub tool_calls: Vec<ToolCallDetail>,
-    pub user_input: Option<String>,
+    pub user_inputs: Vec<String>,
     pub assistant_output: Option<String>,
 }
 
@@ -103,18 +103,25 @@ impl TurnSource for JournalTurnSource {
                             .map(|tc| ToolCallDetail {
                                 name: tc.name.clone(),
                                 ok: tc.ok,
-                                ms: tc.ms,
+                                ms: (tc.was_executed() && !tc.outcome_is_unknown())
+                                    .then_some(tc.ms),
                                 error: tc.error.clone(),
                                 input_bytes: tc.input_bytes,
                                 output_bytes: tc.output_bytes,
                                 args_preview: tc.args_preview.clone(),
-                                start_offset_ms: tc.start_offset_ms,
+                                start_offset_ms: (tc.was_executed() && !tc.outcome_is_unknown())
+                                    .then_some(tc.start_offset_ms)
+                                    .flatten(),
                                 parallel: tc.parallel,
                                 round: tc.round,
                             })
                             .collect()
                     })
                     .unwrap_or_default();
+                let user_inputs = e.user_inputs();
+                let user_preview = (!user_inputs.is_empty()).then(|| {
+                    crate::cli::journal_digest::user_input_preview(&user_inputs, PREVIEW_CHARS)
+                });
                 Some(TimelineTurn {
                     turn: e.turn?,
                     started_at: e.ts.clone(),
@@ -123,7 +130,7 @@ impl TurnSource for JournalTurnSource {
                     tokens_in: e.tokens_in,
                     tokens_out: e.tokens_out,
                     tool_count: e.tool_count,
-                    user_preview: e.user_input.as_deref().and_then(preview),
+                    user_preview,
                     assistant_preview: e.assistant_output.as_deref().and_then(preview),
                     error: e.error.clone(),
                     cumulative_tokens_in: 0,
@@ -136,7 +143,7 @@ impl TurnSource for JournalTurnSource {
                     total_tool_ms: e.total_tool_ms,
                     total_llm_ms: e.total_llm_ms,
                     tool_calls,
-                    user_input: e.user_input.clone(),
+                    user_inputs,
                     assistant_output: e.assistant_output.clone(),
                 })
             })
@@ -232,7 +239,7 @@ pub(crate) struct Timeline {
     turns: Vec<TimelineTurn>,
     load_error: Option<String>,
     selected: usize,
-    drilled: bool,
+    drill_scroll: Option<std::cell::Cell<u16>>,
 }
 
 impl std::fmt::Debug for Timeline {
@@ -269,7 +276,7 @@ impl Timeline {
             turns,
             load_error,
             selected: 0,
-            drilled: false,
+            drill_scroll: None,
         }
     }
 
@@ -320,17 +327,31 @@ impl Timeline {
     }
 
     pub fn is_drilled(&self) -> bool {
-        self.drilled
+        self.drill_scroll.is_some()
     }
 
     pub fn enter_drill(&mut self) {
         if !self.turns.is_empty() {
-            self.drilled = true;
+            self.drill_scroll = Some(std::cell::Cell::new(0));
         }
     }
 
+    pub fn scroll_drill(&mut self, delta: i16) {
+        if let Some(offset) = &self.drill_scroll {
+            offset.set(offset.get().saturating_add_signed(delta));
+        }
+    }
+
+    pub fn drill_offset(&self, max: u16) -> u16 {
+        let Some(offset) = &self.drill_scroll else {
+            return 0;
+        };
+        offset.set(offset.get().min(max));
+        offset.get()
+    }
+
     pub fn exit_drill(&mut self) {
-        self.drilled = false;
+        self.drill_scroll = None;
     }
 
     pub fn grand_total_tokens_in(&self) -> u64 {

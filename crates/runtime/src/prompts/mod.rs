@@ -101,9 +101,8 @@ mod tests {
             sections
                 .planning_protocol
                 .text
-                .contains("Discover before reading")
+                .contains("Discover unknown paths before reading")
         );
-        assert!(sections.planning_protocol.text.contains("Never guess"));
     }
 
     // ── Token estimation & context budget tests ──
@@ -185,7 +184,7 @@ mod tests {
             sections
                 .planning_protocol
                 .text
-                .contains("Executable acceptance")
+                .contains("verify the requested")
         );
     }
 }

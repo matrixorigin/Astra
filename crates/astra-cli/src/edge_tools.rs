@@ -10506,7 +10506,7 @@ pub(crate) mod tests {
                 completion_tokens: 150,
                 tool_calls_returned: 2,
                 tool_call_names: vec!["rg".to_string(), "read_file".to_string()],
-                duration_ms: 77,
+                duration_ms: Some(77),
                 finish_reason: Some("tool_calls".to_string()),
             }],
             ..Default::default()
@@ -10574,10 +10574,10 @@ pub(crate) mod tests {
                 total_ms: Some(8_978),
                 pre_tool_wait_ms: Some(8_000),
                 first_tool_name: Some("bash".into()),
-                tool_execution_ms: 8,
-                max_tool_execution_ms: 8,
+                tool_execution_ms: Some(8),
+                max_tool_execution_ms: Some(8),
                 tool_call_count: 1,
-                dominant_phase: "model_wait".into(),
+                dominant_phase: "unknown".into(),
                 terminal_event_kind: Some("StepIncomplete".into()),
                 ..Default::default()
             }],
@@ -10587,7 +10587,7 @@ pub(crate) mod tests {
         let out = executor.handle_introspect(&serde_json::json!({"depth": "diagnostic"}));
 
         assert!(out.contains("## Step Latency"), "got: {out}");
-        assert!(out.contains("model_wait"), "got: {out}");
+        assert!(out.contains("unknown"), "got: {out}");
         assert!(out.contains("8000"), "got: {out}");
     }
 

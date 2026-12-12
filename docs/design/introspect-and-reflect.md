@@ -301,6 +301,11 @@ report's budget. It does not split JSON or duplicate the causal graph. Another
 live introspection obtains a new snapshot, not a continuation of the old one;
 omission alone is not a reason to request more evidence.
 
+When a live snapshot's model projection omits material, it supplies the exact
+snapshot's existing session-scoped artifact handle when available, or reports
+that exact recovery is unavailable. Reading a handle retains the normal session
+ownership and artifact authorization checks.
+
 ## Capability introspection
 
 Capability introspection must distinguish:
@@ -348,6 +353,17 @@ retained observations and actions must not contain dangling evidence references.
 Explicit `diagnostic` and `forensic` requests retain deeper evidence and graph
 inspection. This is progressive disclosure, not a usage quota or tool disablement.
 Server-backed and local-journal reflection share the same report projection.
+Saved server events have no measured ingestion freshness and therefore report
+partial coverage rather than asserting a fresh or complete live view. A Server
+`live_only` request may use the current in-memory snapshot for supported current
+facets; a stale snapshot, unsupported facet, historical range, or device-local
+source is unavailable. The snapshot identifies its partial coverage and does
+not answer unsupported controls. Saved-event aggregates cover the session even
+when a narrower or wider horizon was requested. Ownership denials are not
+replaced by snapshot fallback. For an eligible current `live_first` request,
+the server verifies ownership and skips saved-event aggregation. Memory and
+knowledge context require saved evidence. Recent rounds and errors honor
+`last_n` within the snapshot's retained window.
 
 CLI reflection and introspection resolve the profile-local and attached
 authenticated-account journal owners from one CLI identity snapshot; a

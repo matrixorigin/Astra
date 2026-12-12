@@ -89,6 +89,8 @@ pub(super) struct RemoteTurnState {
     pub telemetry: RemoteTurnTelemetry,
     pub skills: RemoteTurnSkills,
     pub applied_user_intents: Vec<StreamAppliedUserIntent>,
+    pub remote_guidance_projection:
+        Option<crate::cli::stream::streaming_types::RemoteGuidanceProjection>,
     pub volatile_pending: Vec<VolatileInjection>,
     pub run_control: Option<Arc<crate::cli::turn::local_run_control::LocalRunControl>>,
     pub cancel_token: Option<Arc<tokio_util::sync::CancellationToken>>,
@@ -636,6 +638,36 @@ async fn consume_remote_turn_inner(
             state.telemetry.context_compression_triggered = true;
             host.on_compaction(event);
         }
+    }
+    // A thin Server stream owns only this suffix of the local conversation.
+    // Capture applied root guidance before the terminal assistant message;
+    // later reconciliation may replace exactly this slice, never rich or
+    // compacted history from an earlier owner.
+    if let Some(run_id) = turn.core.run_id.as_deref().filter(|id| !id.is_empty()) {
+        use crate::cli::stream::streaming_types::{
+            AppliedStreamUserIntent, RemoteGuidanceProjection, remote_guidance_messages,
+        };
+
+        let intents = state
+            .applied_user_intents
+            .iter()
+            .map(|intent| AppliedStreamUserIntent {
+                intent_id: intent.intent_id.clone(),
+                delivery: intent.delivery,
+                status: astra_turn_types::UserIntentStatus::Applied,
+                event_index: intent.event_index,
+                content: intent.content.clone(),
+            })
+            .collect::<Vec<_>>();
+        let guidance = remote_guidance_messages(run_id, &intents);
+        state.remote_guidance_projection = Some(RemoteGuidanceProjection {
+            run_id: run_id.to_string(),
+            message_start: state.messages.len(),
+            transcript_start: state.run_transcript_capture.len(),
+            projected_count: guidance.len(),
+        });
+        state.messages.extend(guidance.iter().cloned());
+        state.run_transcript_capture.extend(guidance);
     }
     let start = state.messages.len();
     let outcome = ingest_remote_server_turn(

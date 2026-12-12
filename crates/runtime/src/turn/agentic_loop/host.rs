@@ -2982,10 +2982,7 @@ pub struct RecentRoundSummary {
     pub completion_tokens: u64,
     pub tool_calls_returned: u32,
     pub tool_call_names: Vec<String>,
-    /// Offset from the current turn's wall-clock anchor when provider I/O
-    /// began. This survives post-loop batch persistence.
-    pub start_offset_ms: u64,
-    pub duration_ms: u64,
+    pub duration_ms: Option<u64>,
     pub finish_reason: Option<String>,
 }
 
@@ -3807,8 +3804,8 @@ pub struct AgenticLoopState {
     /// Used by the CLI to inject `round_index` into the bridge payload so the
     /// system prompt can include round budget directives.
     pub current_round_index: u32,
-    /// Actual number of LLM calls completed in this turn (not inflated by
-    /// progressive penalty).  Used for round budget guidance injection.
+    /// Logical host iterations used by the round budget. The recorder owns
+    /// observed provider requests, including retries within an iteration.
     pub llm_rounds_completed: u32,
     /// Number of history messages that were visible to the most recent LLM
     /// request. Microcompact uses this to avoid rewriting older, already-sent
@@ -4280,7 +4277,7 @@ impl AgenticLoopState {
                 .is_some()
     }
 
-    /// Count one provider round owned by this execution.
+    /// Charge one host iteration to the round budget.
     pub fn record_local_llm_round(&mut self) {
         self.llm_rounds_completed = self.llm_rounds_completed.saturating_add(1);
     }
@@ -5372,7 +5369,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
         };
 
         let TurnExecutionPhase {
-            llm_wall_start,
+            llm_elapsed_ms,
             turn_result,
         } = match execute_turn_and_ingest_phase(
             host,
@@ -5489,7 +5486,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                     turn_start_time,
                 },
                 TurnExecutionPhase {
-                    llm_wall_start,
+                    llm_elapsed_ms,
                     turn_result,
                 },
             )
@@ -5506,7 +5503,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                 turn_start_time,
             },
             TurnExecutionPhase {
-                llm_wall_start,
+                llm_elapsed_ms,
                 turn_result,
             },
         )
@@ -9467,7 +9464,7 @@ pub(crate) mod tests {
         // presentation budget plus bounded compaction annotations, rather
         // than replaying either original 50 000-character payload.
         const FOLD_BOUND_CHARS: usize =
-            astra_turn_core::tool_result_sanitize::READ_FILE_MODEL_RESULT_CHARS + 1_000;
+            astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS + 1_000;
         assert!(
             tool_contents
                 .iter()
@@ -14709,6 +14706,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
         let local_reflect = crate::turn::inspection_service::local_reflect_from_snapshot(
             &snapshot,
             astra_core::ObservationFacet::Errors,
+            10,
         );
         assert!(local_reflect.contains("invalid_sse_frame_json_eof"));
         assert!(local_reflect.contains("provider_http_status=200"));

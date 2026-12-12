@@ -1344,6 +1344,8 @@ pub enum StepEventType {
     StepCreated,
     StepAssigned,
     StepStarted,
+    /// The current round's tool surface and budget were prepared.
+    StepPlanPrepared,
     StepCompleted,
     /// Step ended without terminal success/failure, e.g. a visible turn paused,
     /// hit a circuit-breaker hard stop, or yielded to the next iteration.

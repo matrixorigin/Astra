@@ -383,6 +383,26 @@ membership. Callback records without a scheduling observation leave
 the batch fields unset. The digest reports `parallel: null` when it has no
 scheduling evidence.
 
+A step starts before plan preparation. Only distinct `LlmRoundStarted` events
+count as model requests. The recorder carries this count across handoffs.
+One loop iteration can make zero requests or several attempts.
+`ToolCallStarted` opens a lifecycle slot. On actual
+transport handoff the runtime measures dispatch and records
+`dispatch_started_at_ms` with the terminal event. Pre-dispatch delay includes
+preparation and scheduling. A replay or admission rejection has no new
+dispatch. If a route fails before handoff, Explain closes the admission
+with the failure reason and leaves tool execution time unset.
+Edge execution duration comes from the authenticated receipt and
+has no inferred server start offset.
+Summed tool durations may overlap, so neither subtracting them from elapsed
+time nor comparing them with it establishes the dominant phase. Missing or
+unknown execution durations remain unknown.
+
+The turn journal keeps the opening input and applied guidance separately.
+History, timeline and digest order guidance by event index and deduplicate
+by intent ID. The timeline shows each input. A bounded preview shows the
+input count and latest instruction when guidance was applied.
+
 Malformed non-critical stream events should be isolated when possible. Identity or cursor corruption should fail closed with structured error and should not corrupt durable run state.
 
 Execution inspection reports persisted run totals. Those aggregates can lag

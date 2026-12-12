@@ -132,10 +132,10 @@ mod tests {
                 total_ms: Some(8_978),
                 pre_tool_wait_ms: Some(8_000),
                 first_tool_name: Some("bash".into()),
-                tool_execution_ms: 8,
-                max_tool_execution_ms: 8,
+                tool_execution_ms: Some(8),
+                max_tool_execution_ms: Some(8),
                 tool_call_count: 1,
-                dominant_phase: "model_wait".into(),
+                dominant_phase: "unknown".into(),
                 terminal_event_kind: Some("StepIncomplete".into()),
                 ..Default::default()
             }],
@@ -150,7 +150,7 @@ mod tests {
         );
 
         assert!(out.contains("## Step Latency"), "got: {out}");
-        assert!(out.contains("model_wait"), "got: {out}");
+        assert!(out.contains("unknown"), "got: {out}");
         assert!(out.contains("8000"), "got: {out}");
     }
 

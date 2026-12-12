@@ -38,10 +38,10 @@ mod tests {
             s.record_query("hello");
             s.record_turn_timing(TurnTiming {
                 turn: 1,
-                context_assembly_ms: 0,
-                ttft_ms: 0,
-                llm_total_ms: 0,
-                tool_execution_ms: 0,
+                context_assembly_ms: Some(0),
+                ttft_ms: Some(0),
+                llm_total_ms: Some(0),
+                tool_execution_ms: Some(0),
                 total_ms: 0,
             });
         }

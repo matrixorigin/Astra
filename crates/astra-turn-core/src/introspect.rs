@@ -151,14 +151,14 @@ impl ProviderFailureEntry {
     }
 }
 
-pub fn render_provider_failures(snapshot: &IntrospectSnapshot) -> String {
+pub fn render_provider_failures(snapshot: &IntrospectSnapshot, limit: usize) -> String {
     if snapshot.provider_failures.is_empty() {
         return String::new();
     }
     let mut text = String::from(
         "## Recent Model Request Failures\nCurrent run; at most 10 failures from the last 512 step events. Earlier events may be absent.\n",
     );
-    for entry in &snapshot.provider_failures {
+    for entry in snapshot.provider_failures.iter().take(limit) {
         text.push_str(&format!("- {}\n", entry.summary()));
     }
     text
@@ -607,7 +607,7 @@ pub struct RoundSnapshotEntry {
     pub completion_tokens: u64,
     pub tool_calls_returned: u32,
     pub tool_call_names: Vec<String>,
-    pub duration_ms: u64,
+    pub duration_ms: Option<u64>,
     pub finish_reason: Option<String>,
 }
 
@@ -620,8 +620,8 @@ pub struct StepLatencySnapshotEntry {
     pub first_tool_name: Option<String>,
     pub tool_call_count: u32,
     pub skipped_tool_count: u32,
-    pub tool_execution_ms: u64,
-    pub max_tool_execution_ms: u64,
+    pub tool_execution_ms: Option<u64>,
+    pub max_tool_execution_ms: Option<u64>,
     pub terminal_event_kind: Option<String>,
     pub dominant_phase: String,
 }
@@ -1572,7 +1572,7 @@ pub fn render_recent_rounds(s: &IntrospectSnapshot) -> String {
             r.cache_creation_tokens,
             r.completion_tokens,
             tools_label,
-            r.duration_ms,
+            fmt_opt_ms(r.duration_ms),
             finish,
         ));
     }
@@ -1603,14 +1603,14 @@ pub fn render_recent_rounds(s: &IntrospectSnapshot) -> String {
     out
 }
 
-/// Render per-step attribution for model wait vs tools.
+/// Render measured per-step timing without attributing unmeasured phases.
 pub fn render_step_latency(s: &IntrospectSnapshot) -> String {
     if s.step_latency.is_empty() {
         return "## Step Latency\n(No step latency data recorded yet.)".to_string();
     }
 
     let mut out = String::from(
-        "## Step Latency (model wait vs tools)\n\
+        "## Step Latency (observed timing)\n\
          | step | total | pre_tool | tool_ms | max_tool | calls | skipped | dominant | first_tool | terminal |\n\
          |------|-------|----------|---------|----------|-------|---------|----------|------------|----------|\n",
     );
@@ -1623,8 +1623,8 @@ pub fn render_step_latency(s: &IntrospectSnapshot) -> String {
             entry.step_id,
             fmt_opt_ms(entry.total_ms),
             fmt_opt_ms(entry.pre_tool_wait_ms),
-            entry.tool_execution_ms,
-            entry.max_tool_execution_ms,
+            fmt_opt_ms(entry.tool_execution_ms),
+            fmt_opt_ms(entry.max_tool_execution_ms),
             entry.tool_call_count,
             entry.skipped_tool_count,
             entry.dominant_phase,
@@ -1638,7 +1638,7 @@ pub fn render_step_latency(s: &IntrospectSnapshot) -> String {
             "\nLatest: dominant={} pre_tool={} tool_ms={} first_tool={}\n",
             last.dominant_phase,
             fmt_opt_ms(last.pre_tool_wait_ms),
-            last.tool_execution_ms,
+            fmt_opt_ms(last.tool_execution_ms),
             last.first_tool_name.as_deref().unwrap_or("-"),
         ));
     }
@@ -1721,7 +1721,7 @@ pub fn render_errors(s: &IntrospectSnapshot) -> String {
     if s.tool_errors.is_empty() {
         return format!(
             "## Recent Tool Errors\n(No tool failures in this live runtime projection. Admission rejections and durable session alerts may exist outside this recent-tool view; use reflect for session-wide evidence.)\n{}",
-            render_provider_failures(s)
+            render_provider_failures(s, s.provider_failures.len())
         );
     }
     let mut out = String::from(
@@ -1787,7 +1787,7 @@ pub fn render_errors(s: &IntrospectSnapshot) -> String {
             }
         }
     }
-    out.push_str(&render_provider_failures(s));
+    out.push_str(&render_provider_failures(s, s.provider_failures.len()));
     out
 }
 
@@ -3207,7 +3207,7 @@ mod tests {
                     cache_read_tokens: 7000,
                     tool_calls_returned: 2,
                     tool_call_names: vec!["bash".into(), "read_file".into()],
-                    duration_ms: 1500,
+                    duration_ms: Some(1500),
                     finish_reason: Some("tool_calls".into()),
                     ..Default::default()
                 },
@@ -3220,7 +3220,7 @@ mod tests {
                     cache_read_tokens: 7300,
                     tool_calls_returned: 0,
                     tool_call_names: vec![],
-                    duration_ms: 900,
+                    duration_ms: Some(900),
                     finish_reason: Some("stop".into()),
                     ..Default::default()
                 },
@@ -3252,7 +3252,7 @@ mod tests {
     }
 
     #[test]
-    fn render_step_latency_attributes_model_wait_vs_tool_time() {
+    fn render_step_latency_shows_observed_timing_without_attribution() {
         let snap = IntrospectSnapshot {
             step_latency: vec![StepLatencySnapshotEntry {
                 step_id: "turn-1-step-3".into(),
@@ -3261,10 +3261,10 @@ mod tests {
                 first_tool_name: Some("bash".into()),
                 tool_call_count: 1,
                 skipped_tool_count: 0,
-                tool_execution_ms: 8,
-                max_tool_execution_ms: 8,
+                tool_execution_ms: Some(8),
+                max_tool_execution_ms: Some(8),
                 terminal_event_kind: Some("StepIncomplete".into()),
-                dominant_phase: "model_wait".into(),
+                dominant_phase: "unknown".into(),
             }],
             ..Default::default()
         };
@@ -3274,9 +3274,9 @@ mod tests {
         assert!(out.contains("## Step Latency"));
         assert!(out.contains("turn-1-step-3"));
         assert!(out.contains(
-            "| turn-1-step-3 | 8978 | 8000 | 8 | 8 | 1 | 0 | model_wait | bash | StepIncomplete |"
+            "| turn-1-step-3 | 8978 | 8000 | 8 | 8 | 1 | 0 | unknown | bash | StepIncomplete |"
         ));
-        assert!(out.contains("Latest: dominant=model_wait pre_tool=8000 tool_ms=8"));
+        assert!(out.contains("Latest: dominant=unknown pre_tool=8000 tool_ms=8"));
     }
 
     #[test]

@@ -213,6 +213,16 @@ pub(crate) fn append_one_shot_journal_events(
     .with_budget_pressure(result.budget_pressure)
     .with_qualified_usage(result.qualified_usage)
     .with_conversation_commit(prepared.commit);
+    turn_event =
+        turn_event.with_applied_user_intents(result.applied_user_intents.iter().map(|intent| {
+            (
+                intent.intent_id.as_str(),
+                intent.delivery,
+                intent.status,
+                intent.event_index,
+                intent.content.as_str(),
+            )
+        }));
     result.apply_canonical_tool_outcomes(&mut turn_event);
     turn_event.llm_rounds = result.llm_rounds;
     if session_journal::journal_content_redact_enabled() && turn_event.conversation_commit.is_none()
@@ -436,6 +446,52 @@ mod tests {
                 .to_string()
                 .contains("failed to create session journal"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn one_shot_guidance_restores_conversation_and_display_history() {
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let sid = format!("one-shot-guidance-{}", uuid::Uuid::new_v4());
+        let lease = execution_lease(&sid);
+        let mut result = crate::tests::stub_stream_result("answer");
+        result.final_messages = vec![
+            serde_json::json!({"role":"user", "content":"opening"}),
+            serde_json::json!({"role":"user", "content":"guidance"}),
+            serde_json::json!({"role":"assistant", "content":"answer"}),
+        ];
+        result.applied_user_intents.push(
+            crate::cli::stream::streaming_types::AppliedStreamUserIntent {
+                intent_id: "intent".into(),
+                delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+                status: astra_turn_types::UserIntentStatus::Applied,
+                event_index: 1,
+                content: "guidance".into(),
+            },
+        );
+        append_one_shot_journal_events(
+            Some(&sid),
+            None,
+            "opening",
+            &result,
+            Instant::now(),
+            Some(&lease),
+        )
+        .unwrap();
+        let messages =
+            crate::cli::session::session_continuation::load_session_messages_for_continuation(&sid)
+                .unwrap();
+        let content = messages
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(content, ["opening", "guidance", "answer"]);
+        assert_eq!(
+            crate::cli::session::session_runtime::restore_history_from_journal(&sid).unwrap(),
+            vec![
+                ("opening".into(), String::new()),
+                ("guidance".into(), "answer".into())
+            ]
         );
     }
 

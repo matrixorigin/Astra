@@ -351,8 +351,7 @@ impl PipelineStats {
     ///
     /// Detect both tight loops (2+ events in 3 turns) and sustained pressure
     /// (3+ events in 10 turns). The wider window avoids missing every-other-turn
-    /// compaction patterns that still indicate the context is growing faster
-    /// than optimization can stabilize it.
+    /// compaction patterns without inferring why they occurred.
     #[must_use]
     pub fn has_compaction_cascade(&self) -> bool {
         // A compaction recorded since the last feedback belongs to the next

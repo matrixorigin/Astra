@@ -847,7 +847,7 @@ fn composite_diagnostic_summary(snapshot: &IntrospectSnapshot) -> String {
             round.cache_read_tokens,
             round.completion_tokens,
             round.tool_call_names.len(),
-            round.duration_ms,
+            fmt_opt_u64(round.duration_ms),
             round.finish_reason.as_deref().unwrap_or("unknown"),
         ));
     }
@@ -886,7 +886,7 @@ fn composite_diagnostic_summary(snapshot: &IntrospectSnapshot) -> String {
                 .map_or_else(|| "unknown".to_string(), |value| value.to_string()),
             step.pre_tool_wait_ms
                 .map_or_else(|| "unknown".to_string(), |value| value.to_string()),
-            step.tool_execution_ms,
+            fmt_opt_u64(step.tool_execution_ms),
             step.tool_call_count,
             step.terminal_event_kind.as_deref().unwrap_or("unknown"),
         ));
@@ -1256,8 +1256,8 @@ fn latest_step_latency_summary(snapshot: &IntrospectSnapshot) -> Option<String> 
         latest.dominant_phase,
         fmt_opt_u64(latest.total_ms),
         fmt_opt_u64(latest.pre_tool_wait_ms),
-        latest.tool_execution_ms,
-        latest.max_tool_execution_ms,
+        fmt_opt_u64(latest.tool_execution_ms),
+        fmt_opt_u64(latest.max_tool_execution_ms),
         latest.tool_call_count,
         latest.skipped_tool_count,
         latest.first_tool_name.as_deref().unwrap_or("-"),
@@ -1663,10 +1663,10 @@ mod tests {
                 first_tool_name: Some("bash".into()),
                 tool_call_count: 1,
                 skipped_tool_count: 0,
-                tool_execution_ms: 8,
-                max_tool_execution_ms: 8,
+                tool_execution_ms: Some(8),
+                max_tool_execution_ms: Some(8),
                 terminal_event_kind: Some("StepIncomplete".into()),
-                dominant_phase: "model_wait".into(),
+                dominant_phase: "unknown".into(),
             }],
             ..Default::default()
         };
@@ -1685,7 +1685,7 @@ mod tests {
 
         assert_eq!(observation.topic, "execution");
         assert_eq!(observation.facet, "trace");
-        assert!(observation.summary.contains("dominant=model_wait"));
+        assert!(observation.summary.contains("dominant=unknown"));
         assert!(observation.summary.contains("pre_tool_wait_ms=8000"));
         assert!(observation.summary.contains("first_tool=bash"));
         assert!(
@@ -1709,7 +1709,7 @@ mod tests {
                 cache_read_tokens: 900,
                 completion_tokens: 20,
                 tool_call_names: vec!["introspect".into()],
-                duration_ms: 1200,
+                duration_ms: Some(1200),
                 finish_reason: Some("tool_calls".into()),
                 ..Default::default()
             }],
@@ -1718,9 +1718,9 @@ mod tests {
                 step_id: "turn-2-step-4".into(),
                 total_ms: Some(1200),
                 pre_tool_wait_ms: Some(1100),
-                tool_execution_ms: 10,
+                tool_execution_ms: Some(10),
                 tool_call_count: 1,
-                dominant_phase: "model_wait".into(),
+                dominant_phase: "unknown".into(),
                 ..Default::default()
             }],
             ..Default::default()

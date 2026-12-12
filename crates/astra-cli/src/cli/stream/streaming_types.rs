@@ -12,13 +12,84 @@ pub(crate) const INTERACTIVE_CANCEL_TIMEOUT: std::time::Duration =
 /// Re-export of the verdict audit event type for convenience.
 pub(crate) type VerdictEvent = astra_turn_core::guardrails::verdict_audit::AgenticVerdictAuditEvent;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct AppliedStreamUserIntent {
-    pub(crate) intent_id: String,
-    pub(crate) delivery: astra_turn_types::UserIntentDelivery,
-    pub(crate) status: astra_turn_types::UserIntentStatus,
-    pub(crate) event_index: usize,
-    pub(crate) content: String,
+pub(crate) use astra_services::session_journal::AppliedStreamUserIntent;
+use astra_services::session_journal::ordered_applied_user_intents;
+
+/// Boundaries owned by one thin Server-stream projection. They are local to
+/// this result and must never be applied to a runtime-owned, compacted history.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteGuidanceProjection {
+    pub(crate) run_id: String,
+    pub(crate) message_start: usize,
+    pub(crate) transcript_start: usize,
+    pub(crate) projected_count: usize,
+}
+
+pub(crate) fn remote_guidance_messages(
+    run_id: &str,
+    intents: &[AppliedStreamUserIntent],
+) -> Vec<serde_json::Value> {
+    ordered_applied_user_intents(intents)
+        .into_iter()
+        .map(|intent| {
+            let mut message = serde_json::json!({"role": "user", "content": intent.content});
+            astra_turn_types::mark_run_user_input(&mut message, run_id, false);
+            astra_turn_types::mark_turn_message(&mut message, &intent.intent_id);
+            message
+        })
+        .collect()
+}
+
+impl RemoteGuidanceProjection {
+    fn contains_our_messages(&self, messages: &[serde_json::Value], start: usize) -> bool {
+        let Some(end) = start.checked_add(self.projected_count) else {
+            return false;
+        };
+        messages.get(start..end).is_some_and(|slice| {
+            slice.iter().all(|message| {
+                astra_turn_types::run_user_input_provenance(message)
+                    .is_some_and(|source| source.run_id == self.run_id && !source.opening)
+            })
+        })
+    }
+
+    pub(crate) fn reconcile(
+        &self,
+        messages: &mut Vec<serde_json::Value>,
+        transcript: &mut Vec<serde_json::Value>,
+        intents: &[AppliedStreamUserIntent],
+    ) -> bool {
+        if !self.contains_our_messages(messages, self.message_start)
+            || !self.contains_our_messages(transcript, self.transcript_start)
+        {
+            return false;
+        }
+        let replacement = remote_guidance_messages(&self.run_id, intents);
+        messages.splice(
+            self.message_start..self.message_start + self.projected_count,
+            replacement.iter().cloned(),
+        );
+        transcript.splice(
+            self.transcript_start..self.transcript_start + self.projected_count,
+            replacement,
+        );
+        true
+    }
+
+    pub(crate) fn reconcile_transcript(
+        &self,
+        transcript: &mut Vec<serde_json::Value>,
+        intents: &[AppliedStreamUserIntent],
+    ) -> bool {
+        if !self.contains_our_messages(transcript, self.transcript_start) {
+            return false;
+        }
+        transcript.splice(
+            self.transcript_start..self.transcript_start + self.projected_count,
+            remote_guidance_messages(&self.run_id, intents),
+        );
+        true
+    }
 }
 
 /// Merge dispositions recovered after the live stream without changing the
@@ -452,6 +523,7 @@ pub(crate) struct PartialTurnData {
     /// failed. Failure is not permission to erase user-authored input from
     /// local restart history.
     pub applied_user_intents: Vec<AppliedStreamUserIntent>,
+    pub(crate) remote_guidance_projection: Option<RemoteGuidanceProjection>,
     pub session_id: Option<String>,
     pub run_id: Option<String>,
     /// Runtime classification retained across the CLI failure boundary.
@@ -864,6 +936,7 @@ pub(crate) struct StreamResult {
     /// This is the durable fact source for active-run guidance; `final_messages`
     /// is only a prompt projection fallback.
     pub(crate) applied_user_intents: Vec<AppliedStreamUserIntent>,
+    pub(crate) remote_guidance_projection: Option<RemoteGuidanceProjection>,
 }
 
 pub(crate) fn canonical_tool_outcomes(
@@ -913,201 +986,66 @@ impl StreamResult {
         event.tool_count = outcomes.as_ref().map(|outcomes| outcomes.executed);
         event.tool_outcomes = outcomes;
     }
-
-    /// User input that should represent this committed turn in durable history.
-    ///
-    /// The runtime can apply user guidance while a turn is executing.
-    /// Those messages are already appended to `final_messages` as prompt-facing
-    /// user messages, so durable history must derive from final prompt history
-    /// instead of only the original line submitted at turn start.
-    pub(crate) fn effective_user_input(&self, primary_line: &str) -> String {
-        if !self.applied_user_intents.is_empty() {
-            return effective_user_input_from_applied_user_intents(
-                primary_line,
-                &self.applied_user_intents,
-            );
-        }
-        effective_user_input_from_messages(primary_line, &self.final_messages)
-    }
-
-    /// Latest user instruction that should drive follow-up suggestions,
-    /// relevance checks, and continuation anchors.
-    pub(crate) fn latest_user_input(&self, primary_line: &str) -> String {
-        if let Some(input) = self.applied_user_intents.last() {
-            return input.content.clone();
-        }
-        latest_user_input_from_messages(primary_line, &self.final_messages)
-    }
-}
-
-fn effective_user_input_from_applied_user_intents(
-    primary_line: &str,
-    inputs: &[AppliedStreamUserIntent],
-) -> String {
-    let primary = primary_line.trim();
-    let mut parts = Vec::new();
-    if !primary.is_empty() {
-        parts.push(primary.to_string());
-    }
-    parts.extend(
-        inputs
-            .iter()
-            .map(|input| input.content.trim())
-            .filter(|content| !content.is_empty())
-            .map(ToString::to_string),
-    );
-    parts.join("\n\n")
-}
-
-fn effective_user_input_from_messages(
-    primary_line: &str,
-    messages: &[serde_json::Value],
-) -> String {
-    user_inputs_from_current_turn(primary_line, messages).join("\n\n")
-}
-
-fn latest_user_input_from_messages(primary_line: &str, messages: &[serde_json::Value]) -> String {
-    user_inputs_from_current_turn(primary_line, messages)
-        .last()
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn user_inputs_from_current_turn(
-    primary_line: &str,
-    messages: &[serde_json::Value],
-) -> Vec<String> {
-    let primary = primary_line.trim();
-    if primary.is_empty() {
-        return Vec::new();
-    }
-    let measure_history_work = astra_core::history_work::instrumentation_enabled();
-    let mut projected_bytes = 0_u64;
-    let user_contents = messages
-        .iter()
-        .filter_map(|message| {
-            if !astra_turn_types::is_human_user_message(message) {
-                return None;
-            }
-            let content = message.get("content")?.as_str()?.trim();
-            (!content.is_empty()).then(|| {
-                if measure_history_work {
-                    projected_bytes = projected_bytes
-                        .saturating_add(content.len().try_into().unwrap_or(u64::MAX));
-                }
-                content.to_string()
-            })
-        })
-        .collect::<Vec<_>>();
-    if measure_history_work {
-        astra_core::history_work::record_operation(
-            astra_core::history_work::HistoryWorkSite::CliTurnUserInputProjection,
-            projected_bytes,
-            messages.len().try_into().unwrap_or(u64::MAX),
-            0,
-        );
-    }
-
-    let Some(start) = user_contents
-        .iter()
-        .rposition(|content| content.trim() == primary)
-    else {
-        return vec![primary.to_string()];
-    };
-
-    user_contents[start..].to_vec()
 }
 
 #[cfg(test)]
 mod user_input_tests {
-    use super::{
-        AppliedStreamUserIntent, effective_user_input_from_applied_user_intents,
-        effective_user_input_from_messages, latest_user_input_from_messages,
-    };
+    use super::AppliedStreamUserIntent;
     use serde_json::json;
 
     #[test]
-    fn effective_user_input_prefers_structured_deferred_events() {
-        let inputs = vec![
-            AppliedStreamUserIntent {
-                intent_id: "intent-2".into(),
-                delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                status: astra_turn_types::UserIntentStatus::Applied,
-                event_index: 4,
-                content: "2".to_string(),
-            },
-            AppliedStreamUserIntent {
-                intent_id: "intent-3".into(),
-                delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                status: astra_turn_types::UserIntentStatus::Applied,
-                event_index: 5,
-                content: "3".to_string(),
-            },
+    fn remote_guidance_reconciles_only_its_owned_slice_by_identity() {
+        use astra_turn_types::{UserIntentDelivery, UserIntentStatus};
+        let intent = |id: &str, index, status| AppliedStreamUserIntent {
+            intent_id: id.into(),
+            delivery: UserIntentDelivery::GuideCurrentRun,
+            status,
+            event_index: index,
+            content: "same text".into(),
+        };
+        let live = vec![intent("second", 20, UserIntentStatus::Applied)];
+        let older_group = json!({"role":"user","content":"earlier grouped guidance"});
+        let mut messages = vec![
+            older_group.clone(),
+            json!({"role":"user","content":"opening"}),
         ];
-
-        assert_eq!(
-            effective_user_input_from_applied_user_intents("1", &inputs),
-            "1\n\n2\n\n3"
-        );
-    }
-
-    #[test]
-    fn effective_user_input_includes_deferred_messages_after_primary_line() {
-        let messages = vec![
-            json!({"role": "user", "content": "old"}),
-            json!({"role": "assistant", "content": "old answer"}),
-            json!({"role": "user", "content": "1"}),
-            json!({"role": "assistant", "content": "working"}),
-            json!({"role": "user", "content": "2"}),
+        messages.extend(super::remote_guidance_messages("root", &live));
+        messages.push(json!({"role":"assistant","content":"answer"}));
+        let mut transcript = messages.clone();
+        let projection = super::RemoteGuidanceProjection {
+            run_id: "root".into(),
+            message_start: 2,
+            transcript_start: 2,
+            projected_count: 1,
+        };
+        let intents = vec![
+            live[0].clone(),
+            intent("first", 10, UserIntentStatus::Applied),
+            intent("second", 20, UserIntentStatus::Applied),
+            intent("returned", 30, UserIntentStatus::Returned),
         ];
-
-        assert_eq!(effective_user_input_from_messages("1", &messages), "1\n\n2");
-        assert_eq!(latest_user_input_from_messages("1", &messages), "2");
-    }
-
-    #[test]
-    fn effective_user_input_excludes_user_role_runtime_authority() {
-        let mut authority = json!({"role": "user", "content": "runtime settlement"});
-        astra_turn_types::mark_append_only_required_context(
-            &mut authority,
-            "final_answer_settlement",
-            astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-        );
-        let messages = vec![json!({"role": "user", "content": "real task"}), authority];
-
+        assert!(projection.reconcile(&mut messages, &mut transcript, &intents));
+        assert_eq!(messages, transcript);
+        assert_eq!(messages[0], older_group);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[2]["content"], "same text");
+        assert_eq!(messages[3]["content"], "same text");
         assert_eq!(
-            effective_user_input_from_messages("real task", &messages),
-            "real task"
+            astra_turn_types::turn_message_provenance(&messages[2])
+                .unwrap()
+                .unwrap()
+                .turn_chain_id,
+            "first"
         );
-        assert_eq!(
-            latest_user_input_from_messages("real task", &messages),
-            "real task"
-        );
-    }
+        assert_eq!(messages[4]["content"], "answer");
 
-    #[test]
-    fn effective_user_input_uses_last_matching_primary_line() {
-        let messages = vec![
-            json!({"role": "user", "content": "repeat"}),
-            json!({"role": "assistant", "content": "old answer"}),
-            json!({"role": "user", "content": "repeat"}),
-            json!({"role": "user", "content": "deferred"}),
-        ];
-
-        assert_eq!(
-            effective_user_input_from_messages("repeat", &messages),
-            "repeat\n\ndeferred"
-        );
-    }
-
-    #[test]
-    fn effective_user_input_falls_back_to_primary_when_history_was_compacted() {
-        let messages = vec![json!({"role": "assistant", "content": "summary"})];
-
-        assert_eq!(
-            effective_user_input_from_messages("current", &messages),
-            "current"
-        );
+        let before = messages.clone();
+        let wrong_root = super::RemoteGuidanceProjection {
+            run_id: "another-root".into(),
+            ..projection
+        };
+        assert!(!wrong_root.reconcile(&mut messages, &mut transcript, &intents));
+        assert_eq!(messages, before);
     }
 }
 
@@ -1667,6 +1605,7 @@ impl Default for StreamResult {
             deferred_tool_activations: Vec::new(),
             run_transcript_messages: Vec::new(),
             applied_user_intents: Vec::new(),
+            remote_guidance_projection: None,
         }
     }
 }

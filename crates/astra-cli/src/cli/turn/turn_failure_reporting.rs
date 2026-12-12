@@ -61,6 +61,16 @@ pub(crate) async fn reconcile_and_report_turn_failure(
             run_control.take_remotely_applied_user_intents(),
         );
     }
+    if let Some(projection) = failure.partial.remote_guidance_projection.take()
+        && !projection.reconcile_transcript(
+            &mut failure.partial.run_transcript_messages,
+            &failure.partial.applied_user_intents,
+        )
+    {
+        ui.show_warning(
+            "Applied guidance could not be reconciled into the local transcript; canonical server history remains authoritative.",
+        );
+    }
 
     report_turn_failure(state, profile, line, failure, turn_start, ui);
 }

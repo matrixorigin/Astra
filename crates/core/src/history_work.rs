@@ -46,7 +46,6 @@ pub enum HistoryWorkSite {
     CliJournalDigestSerialization,
     CliSessionRestoreHydration,
     CliSessionRestoreCanonicalHistoryClone,
-    CliTurnUserInputProjection,
     CslMaterializedStateClone,
     CslPersistInputClone,
     CslSnapshotClone,
@@ -115,7 +114,7 @@ pub enum HistoryWorkSite {
 }
 
 impl HistoryWorkSite {
-    const COUNT: usize = 95;
+    const COUNT: usize = 94;
 
     /// Current instrumented sites; retired producers do not retain zero-only entries.
     pub const ALL: [Self; Self::COUNT] = [
@@ -148,7 +147,6 @@ impl HistoryWorkSite {
         Self::CliJournalDigestSerialization,
         Self::CliSessionRestoreHydration,
         Self::CliSessionRestoreCanonicalHistoryClone,
-        Self::CliTurnUserInputProjection,
         Self::CslMaterializedStateClone,
         Self::CslPersistInputClone,
         Self::CslSnapshotClone,
@@ -253,7 +251,6 @@ impl HistoryWorkSite {
             Self::CliSessionRestoreCanonicalHistoryClone => {
                 "cli_session_restore_canonical_history_clone"
             }
-            Self::CliTurnUserInputProjection => "cli_turn_user_input_projection",
             Self::CslMaterializedStateClone => "csl_materialized_state_clone",
             Self::CslPersistInputClone => "csl_persist_input_clone",
             Self::CslSnapshotClone => "csl_snapshot_clone",
@@ -363,7 +360,6 @@ impl HistoryWorkSite {
                 "cli.journal_digest"
             }
             Self::CliSessionRestoreCanonicalHistoryClone => "cli.session_restore",
-            Self::CliTurnUserInputProjection => "cli.stream_settlement",
             Self::CslMaterializedStateClone
             | Self::CslPersistInputClone
             | Self::CslSnapshotClone => "turn_core.csl_manager",
@@ -446,7 +442,6 @@ impl HistoryWorkSite {
             // Phase 1 commits before installing live state, removing the
             // whole-session rollback copy from turn settlement.
             Self::CliSettlementRollbackSnapshot
-            | Self::CliTurnUserInputProjection
             | Self::ObservabilityRollbackSnapshotClone
             | Self::ObservabilityRollbackRestoreClone => 1,
             Self::ResumeHintHistoryClone

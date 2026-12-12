@@ -31,19 +31,11 @@ fn str_replace_diff_block_re() -> &'static Regex {
 /// a typed tool recovery API so omitted evidence remains recoverable.
 pub const MAX_TOOL_RESULT_CHARS: usize =
     astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS;
-/// Maximum `read_file`/`view` payload size that is delivered to the model.
-///
-/// File read state must use this as an upper bound for "content seen by the
-/// model"; larger internal caches are not evidence that the model saw the
-/// omitted lines.  Keep the default small enough that a normal read does not
-/// consume the entire fresh suffix of a prefix-cache request.  The complete
-/// result remains in the canonical journal and the model can request a
-/// narrower `start_line`/`end_line` window.
-pub const READ_FILE_MODEL_RESULT_CHARS: usize = 4_000;
 /// Live introspection is a diagnostic snapshot, not a durable transcript. A
 /// compact snapshot keeps the next decision cheap; deeper evidence is
 /// available through the typed `facet`/`depth` request on the introspect tool.
-pub const INTROSPECT_MODEL_RESULT_CHARS: usize = 4_000;
+// Reserve room for an exact snapshot handle or an explicit delivery gap.
+pub const INTROSPECT_MODEL_RESULT_CHARS: usize = 3_744;
 /// A loaded skill is executable instruction context, not exploratory output.
 /// Keep ordinary skill bodies complete through the existing artifact
 /// persistence boundary; otherwise the model must recursively page the skill
@@ -107,7 +99,7 @@ pub fn truncate_tool_result_for_model(tool_name: &str, sanitized_content: &str) 
 
 fn model_result_char_budget(tool_name: &str, content: &str) -> usize {
     match tool_name {
-        "read_file" => READ_FILE_MODEL_RESULT_CHARS,
+        "read_file" => astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
         "introspect" => INTROSPECT_MODEL_RESULT_CHARS,
         "skill" => SKILL_MODEL_RESULT_CHARS,
         "str_replace" | "multi_edit" => HIGH_CHURN_DIFF_RESULT_CHARS,
@@ -381,7 +373,7 @@ mod tests {
         let big = "fn example() {}\n".repeat(6_000);
         let out = tool_result_content_for_model("read_file", &big);
         assert!(
-            out.chars().count() <= READ_FILE_MODEL_RESULT_CHARS,
+            out.chars().count() <= astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
             "read_file output should be bounded for context churn: {} chars",
             out.chars().count()
         );

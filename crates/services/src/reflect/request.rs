@@ -59,7 +59,13 @@ impl ReflectRequest {
                 reflect_topic_for_standalone_facet(facet_candidate).unwrap_or(topic)
             };
         }
-        let facet = normalize_reflect_facet(facet_tail.unwrap_or(facet_candidate));
+        let facet_name = facet_tail.unwrap_or(facet_candidate);
+        // Memory and context use the saved knowledge view. Its normalized
+        // Overview facet alone cannot distinguish it from runtime summaries.
+        if reflect_topic_for_standalone_facet(facet_name) == Some(ObservationTopic::Knowledge) {
+            topic = ObservationTopic::Knowledge;
+        }
+        let facet = normalize_reflect_facet(facet_name);
         let analysis_view = analysis_view_for_topic_facet(topic, facet);
 
         Self {
@@ -90,12 +96,12 @@ impl ReflectRequest {
     }
 
     pub(super) fn view(&self, total_events: i64) -> ObservationView {
-        let mut warnings = Vec::new();
-        if matches!(
-            self.horizon,
-            ObservationHorizon::Now | ObservationHorizon::CurrentTurn
-        ) {
-            warnings.push("Recent activity may take a moment to appear.".to_string());
+        let mut warnings = vec![
+            "This saved server event view has no measured ingestion freshness; live or device-local activity may be missing."
+                .to_string(),
+        ];
+        if self.horizon != ObservationHorizon::Session {
+            warnings.push("The saved event queries cover this session; the requested horizon is not applied to those totals.".to_string());
         }
         if self.depth == ObservationDepth::Forensic && self.last_n > 50 {
             warnings.push("This analysis covers only recent activity.".to_string());
@@ -118,14 +124,10 @@ impl ReflectRequest {
             topic: self.topic.as_str().to_string(),
             facet: self.facet.as_str().to_string(),
             depth: self.depth.as_str().to_string(),
-            horizon: self.horizon.as_str().to_string(),
+            horizon: ObservationHorizon::Session.as_str().to_string(),
             data_coverage: ObservationDataCoverage {
-                overall: if warnings.is_empty() {
-                    "fresh".to_string()
-                } else {
-                    "partial".to_string()
-                },
-                source: reflect_source_label(self.source_policy).to_string(),
+                overall: "partial".to_string(),
+                source: "server_db".to_string(),
                 events: total_events,
                 providers: reflect_providers(self.source_policy, self.include_context),
                 warnings,
@@ -142,9 +144,9 @@ fn reflect_providers(
     providers.insert(
         "cloud_events".to_string(),
         ObservationProviderCoverage {
-            status: "fresh".to_string(),
+            status: "available".to_string(),
             freshness_ms: None,
-            reason: None,
+            reason: Some("ingestion_freshness_unmeasured".to_string()),
         },
     );
     if matches!(
@@ -182,17 +184,6 @@ fn split_reflect_topic(topic: &str) -> (&str, Option<&str>) {
 
 fn normalize_last_n(last_n: i32) -> i32 {
     last_n.clamp(1, 100)
-}
-
-fn reflect_source_label(source_policy: SourcePolicy) -> &'static str {
-    match source_policy {
-        SourcePolicy::CloudOnly => "server_db_cloud_only",
-        SourcePolicy::DurableFirst => "server_db_durable_first",
-        SourcePolicy::LiveFirst => "server_db_live_first",
-        SourcePolicy::LiveOnly => "server_db_live_only_unavailable",
-        SourcePolicy::LocalOnly => "server_db_local_only_unavailable",
-        SourcePolicy::Auto => "server_db",
-    }
 }
 
 fn default_reflect_facet_for_topic(topic: ObservationTopic) -> &'static str {
@@ -271,11 +262,17 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_session_view_has_no_retired_product_warning() {
+    fn session_view_reports_unmeasured_ingestion_freshness() {
         let request = ReflectRequest::from_observation_params(None, None, None, None, 20, "");
         let view = request.view(10);
-        assert_eq!(view.data_coverage.overall, "fresh");
-        assert!(view.data_coverage.warnings.is_empty());
+        assert_eq!(view.data_coverage.overall, "partial");
+        assert_eq!(view.data_coverage.events, 10);
+        assert_eq!(
+            view.data_coverage.providers["cloud_events"]
+                .reason
+                .as_deref(),
+            Some("ingestion_freshness_unmeasured")
+        );
         assert!(!view.data_coverage.providers.contains_key("decision_audits"));
     }
 
@@ -299,10 +296,7 @@ mod tests {
         assert!(request.include_context);
 
         let view = request.view(10);
-        assert_eq!(
-            view.data_coverage.source,
-            "server_db_local_only_unavailable"
-        );
+        assert_eq!(view.data_coverage.source, "server_db");
         assert!(
             view.data_coverage
                 .warnings
