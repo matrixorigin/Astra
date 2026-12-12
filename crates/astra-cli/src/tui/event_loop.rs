@@ -727,6 +727,11 @@ enum SlashBackgroundReadEffect {
     },
     Mcp(String),
     Context(Box<crate::tui::context_panel::ContextBreakdown>),
+    Compact {
+        session_id: String,
+        attachment_epoch: u64,
+        result: Result<astra_server_types::CompactSessionResponse, String>,
+    },
     Failed {
         action: &'static str,
         error: String,
@@ -1357,6 +1362,7 @@ impl SlashBackgroundReadCompletion {
             &self.effect,
             SlashBackgroundReadEffect::WorkContinue(_)
                 | SlashBackgroundReadEffect::MemoryForget { .. }
+                | SlashBackgroundReadEffect::Compact { .. }
         ) {
             return None;
         }
@@ -1900,6 +1906,10 @@ struct SlashBackgroundReads {
     in_flight: usize,
     tasks: tokio::task::JoinSet<()>,
     status_attachment: Option<u64>,
+    /// Compaction is a durable Session write. Keep it outside the cancellable
+    /// read generation and fence submissions carrying the same attachment
+    /// until its receipt has been observed.
+    compact_writes: BTreeSet<(String, u64)>,
 }
 
 impl SlashBackgroundReads {
@@ -1908,6 +1918,24 @@ impl SlashBackgroundReads {
         self.generation = self.generation.wrapping_add(1);
         self.in_flight = 0;
         self.status_attachment = None;
+    }
+
+    fn compact_write_pending(&self, session_id: Option<&str>, attachment_epoch: u64) -> bool {
+        self.compact_writes
+            .iter()
+            .any(|(id, epoch)| *epoch == attachment_epoch && session_id == Some(id.as_str()))
+    }
+
+    fn finish_compact_write(&mut self, effect: &SlashBackgroundReadEffect) {
+        if let SlashBackgroundReadEffect::Compact {
+            session_id,
+            attachment_epoch,
+            ..
+        } = effect
+        {
+            self.compact_writes
+                .remove(&(session_id.clone(), *attachment_epoch));
+        }
     }
 
     fn dispatch(
@@ -1938,6 +1966,22 @@ impl SlashBackgroundReads {
                 "Checking session status…",
             ));
         }
+        if let slash_dispatch::SlashBackgroundRead::Compact {
+            session_id,
+            attachment_epoch,
+            ..
+        } = &action
+        {
+            if !self
+                .compact_writes
+                .insert((session_id.clone(), *attachment_epoch))
+            {
+                chat.commit_concurrent_system(history_cell::system::SystemCell::warning(
+                    "Context compaction is already running for this session; wait for its result before running `/compact` again.",
+                ));
+                return;
+            }
+        }
         self.in_flight += 1;
         while durable_action_tasks.try_join_next().is_some() {}
         if matches!(
@@ -1951,6 +1995,30 @@ impl SlashBackgroundReads {
                 progress_tx,
                 durable_action_tasks,
             );
+        } else if let slash_dispatch::SlashBackgroundRead::Compact {
+            api,
+            auth,
+            owner,
+            request,
+            session_id,
+            attachment_epoch,
+        } = action
+        {
+            let generation = self.generation;
+            durable_action_tasks.spawn(async move {
+                let result =
+                    compact_session_action(&api, &auth, &owner, &session_id, request).await;
+                let _ = effect_tx
+                    .send(SlashBackgroundReadCompletion {
+                        generation,
+                        effect: SlashBackgroundReadEffect::Compact {
+                            session_id,
+                            attachment_epoch,
+                            result,
+                        },
+                    })
+                    .await;
+            });
         } else if let slash_dispatch::SlashBackgroundRead::MemoryForget {
             api,
             auth,
@@ -2024,6 +2092,129 @@ async fn save_session_continuation(
         return Err("The Server returned a different session.".into());
     }
     Ok(())
+}
+
+fn compact_outcome_may_be_unconfirmed(error: &astra_thin_client::ThinClientError) -> bool {
+    match error {
+        // The request may have reached the Server even when the response could
+        // not be read. Replaying the same action id is the only safe retry.
+        astra_thin_client::ThinClientError::Http(_)
+        | astra_thin_client::ThinClientError::Json(_)
+        | astra_thin_client::ThinClientError::ResponseTooLarge { .. } => true,
+        astra_thin_client::ThinClientError::Api { body, .. } => {
+            matches!(
+                api_error_code(body).as_deref(),
+                Some("context_compaction_unconfirmed" | "chat_admission_unconfirmed")
+            )
+        }
+        _ => false,
+    }
+}
+
+fn compact_session_error(error: astra_thin_client::ThinClientError) -> String {
+    use astra_thin_client::ThinClientError;
+    use reqwest::StatusCode;
+
+    if compact_outcome_may_be_unconfirmed(&error) {
+        return "Compaction outcome is unknown. Run `/resume` to refresh the session before retrying.".into();
+    }
+    let ThinClientError::Api { status, body } = error else {
+        return "Could not send the compaction request. Check the Server connection.".into();
+    };
+    match api_error_code(&body).as_deref() {
+        Some("session_execution_slot_occupied") => {
+            "The session is busy. Wait for the current turn to finish, then retry `/compact`."
+        }
+        Some("context_compaction_pending_input") => {
+            "Continue the interrupted conversation before running `/compact`."
+        }
+        Some(
+            "session_continuation_stale"
+            | "session_attachment_mismatch"
+            | "session_resume_required"
+            | "session_context_needs_repair"
+            | "idempotency_mismatch",
+        ) => "The session changed. Run `/resume` to refresh it before retrying `/compact`.",
+        Some("context_compaction_failed") => {
+            "The Server did not complete context compaction. Check the session before retrying."
+        }
+        Some("session_unavailable" | "session_not_found") => {
+            "The session is unavailable. Run `/resume` to choose a session."
+        }
+        Some("context_compaction_unavailable") => {
+            "Context compaction requires a Server with persistent sessions."
+        }
+        _ if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) =>
+        {
+            "This Server does not support `/compact`. Update the Server before trying again."
+        }
+        _ if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+            "The current account cannot compact this session. Check your sign-in or run `/resume`."
+        }
+        _ if status == StatusCode::CONFLICT => {
+            "The session changed or is busy. Run `/resume`, then retry `/compact` when idle."
+        }
+        _ => return format!("Server compaction failed (HTTP {status})."),
+    }
+    .into()
+}
+
+async fn compact_session_action(
+    api: &astra_thin_client::ThinClient,
+    auth: &crate::cli::session::session_runtime::AdmittedAuth,
+    owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
+    session_id: &str,
+    mut request: astra_server_types::CompactSessionRequest,
+) -> Result<astra_server_types::CompactSessionResponse, String> {
+    let token = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        auth.access_token(api, None),
+    )
+    .await
+    .map_err(|_| "Authentication timed out before compaction.".to_string())?
+    .ok_or_else(|| "The selected Server account is no longer available.".to_string())?;
+    slash_dispatch::resolve_compact_model(api, &token, &mut request).await?;
+
+    // The Server may already have committed. Replay only the identical action.
+    let mut result = api.compact_session(&token, session_id, &request).await;
+    if result
+        .as_ref()
+        .is_err_and(compact_outcome_may_be_unconfirmed)
+    {
+        result = api.compact_session(&token, session_id, &request).await;
+    }
+    let response = result.map_err(compact_session_error)?;
+    if matches!(
+        response.status,
+        astra_server_types::CompactSessionStatus::Applied
+    ) && response.canonical_context_cursor.is_none()
+    {
+        return Err(
+            "The Server omitted the new session cursor. Run `/resume` before continuing."
+                .to_string(),
+        );
+    }
+    if let Some(cursor) = response.canonical_context_cursor.as_ref() {
+        let expected_owner = owner
+            .server_account_id
+            .as_deref()
+            .unwrap_or_else(|| owner.owner_scope.id());
+        if cursor.session_id != session_id
+            || cursor.owner_id != expected_owner
+            || cursor.branch_id != astra_turn_types::DEFAULT_CONVERSATION_BRANCH_ID
+            || cursor.schema_version != astra_turn_types::SESSION_CURSOR_SCHEMA_VERSION
+        {
+            return Err(
+                "The Server returned an incompatible session cursor. Run `/resume` before continuing."
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(response)
 }
 
 fn dispatch_slash_background_read(
@@ -2293,6 +2484,9 @@ fn dispatch_slash_background_read(
                 breakdown.set_read_activity(read_activity);
                 SlashBackgroundReadEffect::Context(breakdown)
             }
+            slash_dispatch::SlashBackgroundRead::Compact { .. } => {
+                unreachable!("handled by the durable action owner")
+            }
         };
         let _ = effect_tx
             .send(SlashBackgroundReadCompletion { generation, effect })
@@ -2478,6 +2672,7 @@ fn apply_slash_background_read_effect(
     _selection_available: bool,
     current_attachment_epoch: u64,
     effect: SlashBackgroundReadEffect,
+    state: Option<&mut crate::cli::session::session_state::SessionState>,
     bottom_pane: &mut BottomPane,
     chat_widget: &mut chat_widget::ChatWidget,
 ) {
@@ -2830,6 +3025,63 @@ fn apply_slash_background_read_effect(
                 "Opened context panel",
             ));
             bottom_pane.push_view(Box::new(ContextPanelView::new(*breakdown)));
+        }
+        SlashBackgroundReadEffect::Compact {
+            session_id,
+            attachment_epoch,
+            result,
+        } => {
+            let mut attached = false;
+            if let Some(state) = state
+                && attachment_epoch == current_attachment_epoch
+                && state.session_id.as_deref() == Some(session_id.as_str())
+                && let Ok(response) = &result
+                && let Some(cursor) = response.canonical_context_cursor.as_ref()
+            {
+                let cursor_is_newer =
+                    state
+                        .server_resume_attachment
+                        .as_ref()
+                        .is_none_or(|(current, epoch)| {
+                            *epoch == attachment_epoch
+                                && cursor.owner_id == current.owner_id
+                                && cursor.branch_id == current.branch_id
+                                && cursor.conversation_seq >= current.conversation_seq
+                                && cursor.compaction_generation >= current.compaction_generation
+                        });
+                if cursor_is_newer {
+                    state.server_resume_attachment = Some((cursor.clone(), attachment_epoch));
+                    attached = true;
+                }
+            }
+            match result {
+                Ok(response) => {
+                    let has_cursor = response.canonical_context_cursor.is_some();
+                    let status = match &response.status {
+                        astra_server_types::CompactSessionStatus::Applied => "Context compacted",
+                        astra_server_types::CompactSessionStatus::Unchanged => {
+                            "Context already compact"
+                        }
+                    };
+                    let cursor_note = if has_cursor && !attached {
+                        " · current session changed; cursor was not adopted"
+                    } else {
+                        ""
+                    };
+                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
+                        format!(
+                            "{status} · ~{} → ~{} history tokens · {} messages removed{cursor_note}",
+                            response.tokens_before,
+                            response.tokens_after,
+                            response.messages_removed,
+                        ),
+                    ));
+                }
+                Err(error) => {
+                    chat_widget
+                        .commit_concurrent_system(history_cell::system::SystemCell::error(error));
+                }
+            }
         }
         SlashBackgroundReadEffect::Failed { action, error } => {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(format!(
@@ -10008,6 +10260,11 @@ pub(crate) async fn run_tui_session(
     let (work_continue_progress_tx, mut work_continue_progress_rx) =
         tokio::sync::mpsc::channel::<WorkContinueProgress>(32);
     let mut background_reads = SlashBackgroundReads::default();
+    // A compaction receipt is a durable cursor update. If it arrives while a
+    // foreground turn still owns `state`, retain the typed effect until that
+    // turn releases the borrow instead of displaying it and dropping the
+    // replacement cursor.
+    let mut deferred_compact_effects = VecDeque::new();
     // Work turns are long-lived writes with controller cleanup obligations.
     // Keep them on a separate task set so changing the local Session or
     // pressing Ctrl-C only stops waiting for read-only actions; an accepted
@@ -10239,6 +10496,20 @@ pub(crate) async fn run_tui_session(
     );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result: Result<(), String> = 'main: loop {
+        if !bottom_pane.footer.is_turn_active && !deferred_compact_effects.is_empty() {
+            while let Some(effect) = deferred_compact_effects.pop_front() {
+                background_reads.finish_compact_write(&effect);
+                apply_slash_background_read_effect(
+                    true,
+                    state.session_attachment_epoch,
+                    effect,
+                    Some(&mut state),
+                    &mut bottom_pane,
+                    &mut chat_widget,
+                );
+            }
+            frame_requester.schedule_frame();
+        }
         if let Some(message) = state.model_preference_warning.take() {
             chat_widget.commit_ephemeral_warning(message);
             frame_requester.schedule_frame();
@@ -10754,10 +11025,12 @@ pub(crate) async fn run_tui_session(
                 ) else {
                     continue;
                 };
+                background_reads.finish_compact_write(&effect);
                 apply_slash_background_read_effect(
                     true,
                     state.session_attachment_epoch,
                     effect,
+                    Some(&mut state),
                     &mut bottom_pane,
                     &mut chat_widget,
                 );
@@ -10786,6 +11059,7 @@ pub(crate) async fn run_tui_session(
                     true,
                     state.session_attachment_epoch,
                     SlashBackgroundReadEffect::WorkContinueProgress(progress),
+                    Some(&mut state),
                     &mut bottom_pane,
                     &mut chat_widget,
                 );
@@ -11053,6 +11327,10 @@ pub(crate) async fn run_tui_session(
                         || followup_replay_armed
                         || !queued_followup_submissions.is_empty()
                         || bottom_pane.queued_next_turn_submission_count() > 0
+                        || background_reads.compact_write_pending(
+                            state.session_id.as_deref(),
+                            state.session_attachment_epoch,
+                        )
                         || work_start_identity_pending(
                         work_start_in_flight,
                         state.session_id.as_deref(),
@@ -11359,7 +11637,12 @@ pub(crate) async fn run_tui_session(
                                 frame_requester.schedule_frame();
                             }
                             BottomPaneAction::SubmitInput(text) | BottomPaneAction::QueueFollowUp(text) | BottomPaneAction::SubmitImage(text) => {
-                                if runtime_notification_turn_pending {
+                                if runtime_notification_turn_pending
+                                    && !background_reads.compact_write_pending(
+                                        state.session_id.as_deref(),
+                                        state.session_attachment_epoch,
+                                    )
+                                {
                                     // The scheduled wake is consumed either by its
                                     // typed event or by a real user submission that
                                     // won the race. In the latter case ordinary input
@@ -11380,6 +11663,41 @@ pub(crate) async fn run_tui_session(
                                     text
                                 };
                                 let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
+
+                                // A compaction receipt carries the only safe
+                                // replacement cursor for this attachment. Do
+                                // not admit a message (or another compaction)
+                                // with the old cursor while that write is in
+                                // flight; retain the exact typed input in the
+                                // composer for an explicit retry.
+                                if background_reads.compact_write_pending(
+                                        state.session_id.as_deref(),
+                                        state.session_attachment_epoch,
+                                    )
+                                {
+                                    if runtime_notification_submission {
+                                        release_runtime_notification_turn(
+                                            &mut runtime_notification_turn_pending,
+                                            &mut runtime_notification_wake_at,
+                                            true,
+                                            std::time::Instant::now(),
+                                        );
+                                    } else {
+                                        // Image submissions stay in the composer until
+                                        // take_image_submission below.
+                                        if !image_submission {
+                                            bottom_pane.restore_into_composer(&text);
+                                        }
+                                        chat_widget.commit_system(
+                                            history_cell::system::SystemCell::info(
+                                                "Compaction is still running. Your draft is saved here. Send it once the result appears.",
+                                            ),
+                                        );
+                                    }
+                                    flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                    frame_requester.schedule_frame();
+                                    continue;
+                                }
 
                                 if image_submission && (work_start_in_flight
                                     || !queued_followup_submissions.is_empty()
@@ -12417,13 +12735,21 @@ pub(crate) async fn run_tui_session(
                                                     ) else {
                                                         continue;
                                                     };
-                                                    apply_slash_background_read_effect(
-                                                        false,
-                                                        live_session_attachment_epoch,
-                                                        effect,
-                                                        &mut bottom_pane,
-                                                        &mut chat_widget,
-                                                    );
+                                                    if matches!(
+                                                        &effect,
+                                                        SlashBackgroundReadEffect::Compact { .. }
+                                                    ) {
+                                                        deferred_compact_effects.push_back(effect);
+                                                    } else {
+                                                        apply_slash_background_read_effect(
+                                                            false,
+                                                            live_session_attachment_epoch,
+                                                            effect,
+                                                            None,
+                                                            &mut bottom_pane,
+                                                            &mut chat_widget,
+                                                        );
+                                                    }
                                                     // The active turn still owns input custody. Only
                                                     // the idle consumer releases queued follow-ups.
                                                     let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
@@ -12972,6 +13298,25 @@ pub(crate) async fn run_tui_session(
                                                                                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::warning("Account changed. Reopen /model to select a model."));
                                                                             }
                                                                             flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                                                            frame_requester.schedule_frame();
+                                                                            continue;
+                                                                        }
+                                                                        if slash_dispatch::is_compact_command(&queued_text) {
+                                                                            commit_submission_projection(
+                                                                                &mut chat_widget,
+                                                                                &queued_text,
+                                                                                0,
+                                                                            );
+                                                                            chat_widget.commit_concurrent_system(
+                                                                                history_cell::system::SystemCell::warning(
+                                                                                    "The current turn is still running. `/compact` was not queued; wait for it to settle and try again.",
+                                                                                ),
+                                                                            );
+                                                                            flush_chat_widget(
+                                                                                &mut guard,
+                                                                                &mut chat_widget,
+                                                                                w,
+                                                                            );
                                                                             frame_requester.schedule_frame();
                                                                             continue;
                                                                         }
@@ -15540,15 +15885,18 @@ pub(crate) async fn run_tui_session(
                 &completion.effect,
                 SlashBackgroundReadEffect::WorkContinue(_)
                     | SlashBackgroundReadEffect::MemoryForget { .. }
+                    | SlashBackgroundReadEffect::Compact { .. }
             ) && let Some(effect) = completion.accept(
                 &mut background_reads,
                 &mut pending_work_retries,
                 &mut settled_work_continue_requests,
             ) {
+                background_reads.finish_compact_write(&effect);
                 apply_slash_background_read_effect(
                     true,
                     state.session_attachment_epoch,
                     effect,
+                    Some(&mut state),
                     &mut bottom_pane,
                     &mut chat_widget,
                 );
@@ -15921,6 +16269,143 @@ fn apply_terminal_explain_analyze_degraded_marker(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_errors_preserve_protocol_meaning_without_server_json() {
+        let cases = [
+            (
+                reqwest::StatusCode::CONFLICT,
+                "session_execution_slot_occupied",
+                "busy",
+            ),
+            (
+                reqwest::StatusCode::CONFLICT,
+                "session_continuation_stale",
+                "`/resume`",
+            ),
+            (
+                reqwest::StatusCode::CONFLICT,
+                "context_compaction_failed",
+                "did not complete",
+            ),
+            (
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "context_compaction_unconfirmed",
+                "unknown",
+            ),
+        ];
+        for (status, code, expected) in cases {
+            let error = super::compact_session_error(astra_thin_client::ThinClientError::Api {
+                status,
+                body: serde_json::json!({
+                    "detail": "private implementation detail",
+                    "error_code": code,
+                })
+                .to_string(),
+            });
+            assert!(error.contains(expected), "{code}: {error}");
+            assert!(!error.contains("private implementation detail"));
+        }
+    }
+
+    #[test]
+    fn compact_unreadable_response_is_explicitly_unconfirmed() {
+        let error = super::compact_session_error(astra_thin_client::ThinClientError::Json(
+            serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+        ));
+        assert!(error.contains("outcome is unknown"));
+        assert!(error.contains("/resume"));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn compact_write_survives_read_invalidation_and_recovers_the_same_receipt() {
+        use crate::cli::session::session_runtime::AdmittedAuth;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let account = owner
+            .server_account_id
+            .as_deref()
+            .unwrap_or_else(|| owner.owner_scope.id());
+        let server = MockServer::start().await;
+        let endpoint = "/sessions/session-1/context:compact";
+        Mock::given(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "run_id": "original", "status": "applied", "tokens_before": 1234,
+                "tokens_after": 123, "messages_removed": 2,
+                "canonical_context_cursor": {
+                    "schema_version": 1, "owner_id": account, "session_id": "session-1",
+                    "branch_id": "main", "completed_turn": 3, "journal_event_seq": 4,
+                    "conversation_seq": 4, "projection_schema": 2,
+                    "canonical_root_hash": "hash", "compaction_generation": 1
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let (progress, _) = tokio::sync::mpsc::channel(1);
+        let mut actions = tokio::task::JoinSet::new();
+        let mut reads = SlashBackgroundReads::default();
+        let mut widget = chat_widget::ChatWidget::new("session-1");
+        let mut state = crate::cli::session::session_state::SessionState::default();
+        state.session_id = Some("session-1".into());
+        let epoch = state.session_attachment_epoch;
+        reads.dispatch(
+            slash_dispatch::SlashBackgroundRead::Compact {
+                api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
+                auth: Box::new(AdmittedAuth::new("selected-owner", None)),
+                owner: Box::new(owner),
+                session_id: "session-1".into(),
+                attachment_epoch: epoch,
+                request: astra_server_types::CompactSessionRequest {
+                    client_action_id: uuid::Uuid::new_v4(),
+                    model_selection: Some(astra_turn_types::ModelSelection {
+                        offering_id: "selected".into(),
+                    }),
+                    requested_model_policy: None,
+                    attached_session_cursor: None,
+                },
+            },
+            tx,
+            progress,
+            &mut actions,
+            &mut widget,
+        );
+        reads.invalidate();
+        assert!(reads.compact_write_pending(Some("session-1"), epoch));
+        let completion = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body, requests[1].body);
+        let effect = completion
+            .accept(&mut reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+            .unwrap();
+        reads.finish_compact_write(&effect);
+        apply_slash_background_read_effect(
+            true,
+            epoch,
+            effect,
+            Some(&mut state),
+            &mut BottomPane::new(),
+            &mut widget,
+        );
+        assert!(!reads.compact_write_pending(Some("session-1"), epoch));
+        let (cursor, attachment) = state.server_resume_attachment.unwrap();
+        assert_eq!(attachment, epoch);
+        assert_eq!(cursor.compaction_generation, 1);
+        assert!(rendered_transcript_overlay(&widget, 120).contains("Context compacted"));
+    }
+
     #[tokio::test]
     async fn background_failure_acknowledges_only_a_complete_settled_notification() {
         use crate::cli::turn::local_run_control::LocalRunControl;
@@ -31309,6 +31794,7 @@ mod tests {
             true,
             0,
             SlashBackgroundReadEffect::Worktrees(rows),
+            None,
             &mut bottom_pane,
             &mut widget,
         );
@@ -31342,6 +31828,7 @@ mod tests {
                 query: "review preferences".into(),
                 result: Ok(payload),
             }),
+            None,
             &mut bottom_pane,
             &mut widget,
         );
@@ -31409,6 +31896,7 @@ mod tests {
             true,
             0,
             effect,
+            None,
             &mut BottomPane::new(),
             &mut next_widget,
         );
@@ -31473,6 +31961,7 @@ mod tests {
             true,
             0,
             effect,
+            None,
             &mut BottomPane::new(),
             &mut next_widget,
         );
@@ -31488,6 +31977,7 @@ mod tests {
                 memory_id: "private-record".into(),
                 result: Err("private failure details".into()),
             },
+            None,
             &mut BottomPane::new(),
             &mut next_widget,
         );
@@ -31584,6 +32074,7 @@ mod tests {
             true,
             0,
             SlashBackgroundReadEffect::Mcp(body.clone()),
+            None,
             &mut bottom_pane,
             &mut widget,
         );
@@ -31622,6 +32113,7 @@ mod tests {
                 session_id: "session-123456".into(),
                 result: Ok(vec![event]),
             },
+            None,
             &mut analysis_pane,
             &mut analysis_widget,
         );
@@ -31659,6 +32151,7 @@ mod tests {
                 snapshot: Box::new(snapshot),
                 workspace: Box::new(Ok(None)),
             },
+            None,
             &mut bottom_pane,
             &mut widget,
         );
@@ -31718,6 +32211,7 @@ mod tests {
                     body,
                 },
             )),
+            None,
             &mut bottom_pane,
             &mut widget,
         );

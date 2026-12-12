@@ -34,40 +34,7 @@ pub(crate) fn prepare_conversation_summary(
     system_prompt_tokens: Option<usize>,
     sent_prefix: Option<usize>,
 ) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
-    if spill_count == 0 || spill_count > messages.len() {
-        return None;
-    }
-    // Provider continuation belongs to each retained round, not to the
-    // summarized rounds. Analyze the semantic history without cloning opaque
-    // provider state, but retain the original message whenever it is needed.
-    let semantic: Vec<_> = messages
-        .iter()
-        .map(astra_core::model_wire::responses::without_continuation)
-        .collect();
-    let authority = authority_retention(&semantic, None, None, true)?;
-    let mut keep: Vec<_> = messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            index >= spill_count
-                || astra_turn_types::is_human_user_message(message)
-                || (message.get("role").and_then(Value::as_str) == Some("system")
-                    && astra_turn_core::cloud::history_summary::history_summary_text(message)
-                        .is_none()
-                    && !astra_turn_types::is_runtime_owned_message(message))
-                || (astra_turn_types::is_runtime_owned_message(message)
-                    && astra_turn_types::runtime_message_delivery(message)
-                        != Some(
-                            astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext,
-                        ))
-                || authority.protected[index]
-        })
-        .collect();
-    retain_latest_tool_batch(&semantic, &mut keep);
-    close_retained_dependencies(&semantic, &mut keep);
-    if authority_retention(&semantic, Some(&keep), None, true)?.active != authority.active {
-        return None;
-    }
+    let keep = summary_keep_mask(messages, spill_count)?;
     let first_removed = keep.iter().position(|keep| !keep)?;
     let mut compacted = Vec::with_capacity(messages.len());
     let mut mapped_prefix = sent_prefix.map(|_| 0usize);
@@ -108,6 +75,73 @@ pub(crate) fn prepare_conversation_summary(
             mapped_prefix,
         )
     })
+}
+
+/// Return the retention mask used by both summary construction and spill
+/// preflight.  The mask is derived from semantic messages, but the eventual
+/// rewrite still retains the original wire messages so provider continuation
+/// metadata is never copied into the summary input or reconstructed by guess.
+fn summary_keep_mask(messages: &[Value], spill_count: usize) -> Option<Vec<bool>> {
+    if spill_count == 0 || spill_count > messages.len() {
+        return None;
+    }
+    use astra_core::model_wire::responses::{CONTINUATION_KEY, without_continuation};
+    // Most histories can be analyzed in place without copying tool bodies.
+    let stripped;
+    let semantic = if messages.iter().any(|m| m.get(CONTINUATION_KEY).is_some()) {
+        stripped = messages
+            .iter()
+            .map(without_continuation)
+            .collect::<Vec<_>>();
+        stripped.as_slice()
+    } else {
+        messages
+    };
+    let authority = authority_retention(semantic, None, None, true)?;
+    let mut keep: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            index >= spill_count
+                || astra_turn_types::is_human_user_message(message)
+                || (message.get("role").and_then(Value::as_str) == Some("system")
+                    && astra_turn_core::cloud::history_summary::history_summary_text(message)
+                        .is_none()
+                    && !astra_turn_types::is_runtime_owned_message(message))
+                || (astra_turn_types::is_runtime_owned_message(message)
+                    && astra_turn_types::runtime_message_delivery(message)
+                        != Some(
+                            astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext,
+                        ))
+                || authority.protected[index]
+        })
+        .collect();
+    retain_latest_tool_batch(semantic, &mut keep);
+    close_retained_dependencies(semantic, &mut keep);
+    (authority_retention(semantic, Some(&keep), None, true)?.active == authority.active)
+        .then_some(keep)
+}
+
+/// Skip inference and artifact creation when only a prior summary could move.
+/// An already prepared replacement is validated separately for safety and gain.
+pub(crate) fn summary_spill_count(messages: &[Value], preferred_keep: usize) -> usize {
+    let requested = messages.len().saturating_sub(preferred_keep);
+    let count = adjust_spill_boundary_for_tool_pairs(messages, requested);
+    let Some(keep) = summary_keep_mask(messages, count) else {
+        return 0;
+    };
+    if messages[..count]
+        .iter()
+        .zip(keep)
+        .any(|(message, retained)| {
+            !retained
+                && astra_turn_core::cloud::history_summary::history_summary_text(message).is_none()
+        })
+    {
+        count
+    } else {
+        0
+    }
 }
 
 pub(crate) fn adjust_spill_boundary_for_tool_pairs(
@@ -182,7 +216,7 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
     let mut historical_summaries = Vec::new();
     let mut user_messages = Vec::new();
     let mut tools_used = Vec::new();
-    let mut files_modified = Vec::new();
+    let mut file_operation_targets = Vec::new();
     let mut errors = Vec::new();
     let mut assistant_updates = Vec::new();
 
@@ -225,19 +259,20 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         None
     };
 
-    // Record a tool invocation. Paths from read/search tools are deliberately
-    // not persisted into the prompt-facing spill summary: failed exploratory
-    // reads often contain stale or deleted paths, and promoting those into a
-    // system summary makes the next turn treat them as current workspace facts.
+    // Record a mutation target as an unverified operation. Paths from
+    // read/search tools are deliberately not persisted into the prompt-facing
+    // spill summary: failed exploratory reads often contain stale or deleted
+    // paths, and promoting those into a system summary makes the next turn
+    // treat them as current workspace facts.
     let mut record_tool = |name: &str, args: &serde_json::Value| {
         let path = args.get("path").and_then(|p| p.as_str());
-        if let Some(p) = path {
-            if matches!(name, "str_replace" | "write_file" | "multi_edit") {
-                let ps = p.to_string();
-                if !files_modified.contains(&ps) {
-                    files_modified.push(ps);
-                }
-            }
+        if let Some(path) = path
+            && matches!(name, "str_replace" | "write_file" | "multi_edit")
+            && !file_operation_targets
+                .iter()
+                .any(|existing| existing == path)
+        {
+            file_operation_targets.push(path.to_owned());
         }
         tools_used.push(name.to_string());
     };
@@ -339,12 +374,14 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         summary.push('\n');
     }
 
-    if !files_modified.is_empty() {
-        summary.push_str("**Files modified:**\n");
-        for f in files_modified.iter().take(20) {
+    if !file_operation_targets.is_empty() {
+        summary.push_str("**File operation targets (outcomes unverified):**\n");
+        for f in file_operation_targets.iter().take(20) {
             summary.push_str(&format!("- {f}\n"));
         }
-        summary.push('\n');
+        summary.push_str(
+            "Verify each outcome with the original tool result or authorized artifact before assuming a file changed.\n\n",
+        );
     }
 
     if !tools_used.is_empty() {
@@ -1330,6 +1367,110 @@ mod tests {
             summary.contains("Please investigate this text"),
             "{summary}"
         );
+    }
+
+    #[test]
+    fn spill_summary_marks_mutation_targets_as_unverified() {
+        let messages = vec![
+            json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "failed-write",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": "{\"path\":\"src/denied.rs\",\"content\":\"new\"}"
+                    }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "failed-write",
+                "is_error": true,
+                "content": "Error: permission denied"
+            }),
+            json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "successful-write",
+                    "type": "function",
+                    "function": {
+                        "name": "write_file",
+                        "arguments": "{\"path\":\"src/updated.rs\",\"content\":\"new\"}"
+                    }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "successful-write",
+                "is_error": false,
+                "content": "written"
+            }),
+        ];
+
+        let summary = build_spill_summary(&messages);
+        assert!(summary.contains("src/updated.rs"), "{summary}");
+        assert!(summary.contains("src/denied.rs"), "{summary}");
+        assert!(summary.contains("**File operation targets (outcomes unverified):**"));
+        assert!(!summary.contains("**Files modified:**"), "{summary}");
+    }
+
+    #[test]
+    fn spill_summary_does_not_claim_mutation_without_a_result() {
+        let messages = [json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "unresolved-write",
+                "type": "function",
+                "function": {
+                    "name": "str_replace",
+                    "arguments": "{\"path\":\"src/unknown.rs\",\"old_str\":\"a\",\"new_str\":\"b\"}"
+                }
+            }]
+        })];
+
+        let summary = build_spill_summary(&messages);
+        assert!(summary.contains("src/unknown.rs"), "{summary}");
+        assert!(summary.contains("- str_replace"), "{summary}");
+        assert!(summary.contains("outcomes unverified"), "{summary}");
+        assert!(summary.contains("original tool result"), "{summary}");
+    }
+
+    #[test]
+    fn summary_spill_count_handles_short_history_with_large_tool_groups() {
+        let mut messages = vec![user("complete the task")];
+        for index in 0..4 {
+            let id = format!("call-{index}");
+            messages.push(json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{}"}
+                }]
+            }));
+            messages.push(tool_with_id(
+                &format!("call-{index}"),
+                &"evidence ".repeat(2000),
+            ));
+        }
+
+        // Nine messages are enough to safely remove a completed old pair. A
+        // fixed minimum message/spill gate would incorrectly reject this.
+        assert_eq!(summary_spill_count(&messages, 6), 3);
+        assert_eq!(summary_spill_count(&messages, 8), 0);
+    }
+
+    #[test]
+    fn summary_spill_count_skips_rewrapping_an_installed_summary() {
+        let messages = vec![
+            astra_turn_core::cloud::history_summary::history_summary_message(
+                "prior accepted facts".into(),
+            ),
+            user("continue the current task"),
+        ];
+
+        assert_eq!(summary_spill_count(&messages, 1), 0);
     }
 
     #[test]

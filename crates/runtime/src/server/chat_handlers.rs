@@ -4,6 +4,8 @@ use crate::server::{
     provider_runtime_context::inject_effective_runtime_context,
     run::handlers::transform_stream_run_events_for_client,
 };
+use astra_server_types::{CompactSessionRequest, CompactSessionResponse, CompactSessionStatus};
+use astra_services::runs::{RunStartIdempotency, RunStartIdempotencyKind};
 use axum::Extension;
 
 /// A chunked upload can exceed the limit during extraction, before either
@@ -299,6 +301,150 @@ pub(super) async fn chat_handler(
     Ok(Json(ChatResponse::from(run)))
 }
 
+async fn admit_bound_action(
+    state: &AppState,
+    user_id: String,
+    chat_data: astra_services::runs::ChatRequestData,
+) -> Result<astra_services::ChatStreamRecord, (StatusCode, Json<ErrorResponse>)> {
+    let lifecycle = &state.execution.run_lifecycle_service;
+    // The Run claim may commit before the execution task and its opening
+    // frame are ready. Let Server-owned admission finish if this HTTP
+    // caller disconnects in that window.
+    let lifecycle = lifecycle.clone();
+    let inbound = super::run_trace::inbound_carrier();
+    tokio::spawn(super::run_trace::scope_inbound(inbound, async move {
+        lifecycle.stream_chat(user_id, chat_data).await
+    }))
+    .await
+    .unwrap_or_else(|_| {
+        Err(error_response_coded(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Chat admission could not be confirmed",
+            "chat_admission_unconfirmed",
+        ))
+    })
+}
+
+pub(super) async fn compact_session_handler(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    ChatBody(body): ChatBody,
+) -> Result<Json<CompactSessionResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = state
+        .auth_service
+        .current_principal_for_request(
+            &headers,
+            external_request_descriptor(
+                &method,
+                &uri,
+                &headers,
+                "/sessions/{session_id}/context:compact",
+                &body,
+            ),
+        )
+        .await?;
+    let request: CompactSessionRequest = serde_json::from_slice(&body).map_err(|_| {
+        error_response_coded(
+            StatusCode::BAD_REQUEST,
+            "Invalid context compaction request.",
+            "context_compaction_invalid",
+        )
+    })?;
+    validate_requested_chat_session_id(&session_id)?;
+    let action = bound_action_identity(
+        &principal,
+        Some(&session_id),
+        request.client_action_id,
+        &body,
+        RunStartIdempotencyKind::ContextCompaction,
+    )?;
+    let mut data = chat_request_into_data(ChatRequest {
+        session_id: Some(session_id),
+        attached_session_cursor: request.attached_session_cursor,
+        model_selection: request.model_selection,
+        requested_model_policy: request.requested_model_policy,
+        ..Default::default()
+    });
+    // As in bound chat, durable admission validates Session ownership and
+    // the attached cursor in the same transaction that wins the Run slot.
+    data.run_start_idempotency = Some(action);
+    data.forward_headers = collect_forward_headers(&headers);
+    inject_effective_runtime_context(&state, &principal, &mut data).await?;
+    let stream = admit_bound_action(&state, principal.user.user_id, data).await?;
+    compact_session_result(stream).await.map(Json)
+}
+
+fn unconfirmed_compaction(run_id: &str) -> (StatusCode, Json<ErrorResponse>) {
+    error_response_coded_with_metadata(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Could not confirm compaction. Check the Run before retrying.",
+        "context_compaction_unconfirmed",
+        serde_json::json!({"run_id":run_id}),
+    )
+}
+
+/// Only the terminal receipt carries both the committed disposition and the
+/// history estimates. Ignore provisional compaction progress on the live lane.
+async fn compact_session_result(
+    mut stream: astra_services::ChatStreamRecord,
+) -> Result<CompactSessionResponse, (StatusCode, Json<ErrorResponse>)> {
+    let run_id = stream.run_id;
+    let mut retained = transform_stream_run_events_for_client(&run_id, stream.events).into_iter();
+    loop {
+        let event = match retained.next() {
+            Some(event) => event,
+            None => match stream.event_rx.as_mut() {
+                Some(receiver) => receiver
+                    .recv()
+                    .await
+                    .ok_or_else(|| unconfirmed_compaction(&run_id))?,
+                None => return Err(unconfirmed_compaction(&run_id)),
+            },
+        };
+        if event["type"] != "run_finished" || event["run_id"] != run_id {
+            continue;
+        }
+        if event["status"] != "completed" || event["context_not_saved"] == true {
+            return Err(error_response_coded_with_metadata(
+                StatusCode::CONFLICT,
+                event["error"]
+                    .as_str()
+                    .unwrap_or("The context compaction did not complete."),
+                "context_compaction_failed",
+                serde_json::json!({"run_id":run_id,"status":event["status"]}),
+            ));
+        }
+        let stats: astra_services::runs::ContextCompactionStats =
+            serde_json::from_value(event["context_compaction"].clone())
+                .map_err(|_| unconfirmed_compaction(&run_id))?;
+        let cursor = serde_json::from_value::<Option<astra_turn_types::SessionCursorV1>>(
+            event["canonical_context_cursor"].clone(),
+        )
+        .map_err(|_| unconfirmed_compaction(&run_id))?;
+        let status = match (
+            cursor.is_some(),
+            stats.tokens_before.cmp(&stats.tokens_after),
+        ) {
+            (true, std::cmp::Ordering::Greater) => CompactSessionStatus::Applied,
+            (false, std::cmp::Ordering::Equal) if stats.messages_removed == 0 => {
+                CompactSessionStatus::Unchanged
+            }
+            _ => return Err(unconfirmed_compaction(&run_id)),
+        };
+        return Ok(CompactSessionResponse {
+            run_id,
+            status,
+            tokens_before: stats.tokens_before,
+            tokens_after: stats.tokens_after,
+            messages_removed: stats.messages_removed,
+            canonical_context_cursor: cursor,
+        });
+    }
+}
+
 pub(super) async fn chat_stream_handler(
     State(state): State<AppState>,
     trace: Option<Extension<RequestTrace>>,
@@ -432,22 +578,7 @@ pub(super) async fn chat_stream_handler(
     let mut error_session_id = chat_data.session_id.clone();
     let lifecycle = &state.execution.run_lifecycle_service;
     let result = if chat_data.run_start_idempotency.is_some() {
-        // The Run claim may commit before the execution task and its opening
-        // frame are ready. Let Server-owned admission finish if this HTTP
-        // caller disconnects in that window.
-        let lifecycle = lifecycle.clone();
-        let inbound = super::run_trace::inbound_carrier();
-        tokio::spawn(super::run_trace::scope_inbound(inbound, async move {
-            lifecycle.stream_chat(user.user_id, chat_data).await
-        }))
-        .await
-        .unwrap_or_else(|_| {
-            Err(error_response_coded(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Chat admission could not be confirmed",
-                "chat_admission_unconfirmed",
-            ))
-        })
+        admit_bound_action(&state, user.user_id, chat_data).await
     } else if requested_session_id.is_some() {
         lifecycle.stream_chat(user.user_id.clone(), chat_data).await
     } else {
@@ -526,14 +657,27 @@ fn chat_action_identity(
     request: &ChatRequest,
     body: &Bytes,
 ) -> Result<Option<astra_services::runs::RunStartIdempotency>, (StatusCode, Json<ErrorResponse>)> {
-    use astra_services::runs::{RunStartIdempotency, RunStartIdempotencyKind};
-
     let Some(action_id) = request.client_action_id else {
         return Ok(None);
     };
-    let session_id = request
-        .session_id
-        .as_deref()
+    bound_action_identity(
+        principal,
+        request.session_id.as_deref(),
+        action_id,
+        body,
+        RunStartIdempotencyKind::ChatAction,
+    )
+    .map(Some)
+}
+
+fn bound_action_identity(
+    principal: &AuthPrincipal,
+    session_id: Option<&str>,
+    action_id: Uuid,
+    body: &Bytes,
+    kind: RunStartIdempotencyKind,
+) -> Result<RunStartIdempotency, (StatusCode, Json<ErrorResponse>)> {
+    let session_id = session_id
         .filter(|session_id| astra_services::validate_persisted_session_id(session_id).is_ok());
     let Some(session_id) = session_id.filter(|_| {
         action_id.get_version_num() == 4 && !principal.is_provider_authorized_request()
@@ -553,10 +697,7 @@ fn chat_action_identity(
             "chat_action_invalid",
         )
     })?;
-    Ok(Some(
-        RunStartIdempotency::new(RunStartIdempotencyKind::ChatAction, run_id, fingerprint)
-            .expect("bounded chat action digests"),
-    ))
+    Ok(RunStartIdempotency::new(kind, run_id, fingerprint).expect("bounded action digests"))
 }
 
 fn chat_action_fingerprint(body: &Bytes) -> Result<String, serde_json::Error> {
@@ -1003,7 +1144,7 @@ mod session_resolution_tests {
 
 /// `/chat/stream` lifecycle HTTP behavior.
 #[cfg(test)]
-mod chat_stream_lifecycle_tests {
+pub(crate) mod chat_stream_lifecycle_tests {
     use std::sync::Arc;
 
     use astra_core::error_response_coded;
@@ -1026,6 +1167,69 @@ mod chat_stream_lifecycle_tests {
         SessionActivityRecord, SessionCreateRequestData, SessionListFilter, SessionListRecord,
         SessionRecord, SessionService, SessionUpdateRequestData, build_app,
     };
+
+    pub(crate) fn authenticated_app(lifecycle: Arc<dyn RunLifecycleService>) -> axum::Router {
+        build_app(
+            AppState::new(ServiceInfo::default(), Arc::new(StubHealthChecker))
+                .with_auth_service(Arc::new(StubAuthService))
+                .with_run_lifecycle_service(lifecycle),
+        )
+    }
+
+    pub(crate) async fn post_compact(
+        app: &axum::Router,
+        session: &str,
+        payload: &serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/sessions/{session}/context:compact"))
+                    .header("authorization", "Bearer good-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn compact_accepts_only_a_bound_action_and_requires_a_terminal_receipt() {
+        let lifecycle = RecordingStreamChatLifecycle::default();
+        let app = authenticated_app(Arc::new(lifecycle.clone()));
+        let id = uuid::Uuid::new_v4();
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"client_action_id":uuid::Uuid::nil()}),
+            serde_json::json!({"client_action_id":id, "message":"/compact"}),
+            serde_json::json!({"client_action_id":id,"context":{"messages":[]}}),
+        ] {
+            assert_eq!(
+                post_compact(&app, "s", &payload).await.0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert!(lifecycle.recorded_requests().await.is_empty());
+        // A generic chat completion cannot establish that Context was saved.
+        let (status, _) = post_compact(
+            &app,
+            "s",
+            &serde_json::json!({"client_action_id":id,"model_selection":{"offering_id":"small"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let requests = lifecycle.recorded_requests().await;
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].is_context_compaction());
+        assert_eq!(requests[0].session_id.as_deref(), Some("s"));
+        assert!(requests[0].message.is_empty() && requests[0].parts.is_empty());
+    }
 
     fn sse_json_events(body: &str) -> Vec<serde_json::Value> {
         body.split("\n\n")

@@ -822,7 +822,12 @@ mod tests {
     #[tokio::test]
     async fn incomplete_or_empty_summary_fails_closed() {
         let messages = make_messages(2);
-        for response in ["", "plain text", "### Primary Request\nOnly one section"] {
+        for response in [
+            "",
+            "plain text",
+            "### Primary Request\nOnly one section",
+            "### Primary Request\n### Pending Tasks\n### Current Work\n### Current State",
+        ] {
             let client = MockSummaryClient::success(response);
             assert!(generate_compact_summary(&messages, &client).await.is_none());
         }

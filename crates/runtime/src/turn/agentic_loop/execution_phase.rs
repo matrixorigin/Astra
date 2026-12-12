@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::turn::cloud::compaction::adjust_spill_boundary_for_tool_pairs;
 use crate::turn::cloud::compaction::build_spill_summary;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -10705,8 +10703,9 @@ mod tests {
         );
         assert!(
             summary.contains("crates/runtime/src/bridge/mod.rs"),
-            "mutated files should remain visible: {summary}"
+            "file operation targets should remain visible: {summary}"
         );
+        assert!(summary.contains("outcomes unverified"), "{summary}");
         assert!(summary.contains("- read_file"), "{summary}");
         assert!(summary.contains("- str_replace"), "{summary}");
     }
@@ -17777,26 +17776,19 @@ mod tests {
 const SPILL_KEEP_NUMERATOR: usize = 2;
 const SPILL_KEEP_DENOMINATOR: usize = 5;
 const SPILL_MIN_KEEP: usize = 6;
-const SPILL_MIN_TOTAL: usize = 10;
-const SPILL_MIN_SPILL: usize = 4;
 
 pub(super) async fn spill_old_messages_to_artifact(
     host: &mut dyn AgenticLoopHost,
     state: &mut AgenticLoopState,
 ) -> Option<(u64, usize)> {
-    use crate::turn::cloud::compaction::{
-        adjust_spill_boundary_for_tool_pairs, prepare_conversation_summary,
-    };
-    if state.messages.len() < SPILL_MIN_TOTAL || !host.context_history_artifacts_available(state) {
+    use crate::turn::cloud::compaction::{prepare_conversation_summary, summary_spill_count};
+    if !host.context_history_artifacts_available(state) {
         return None;
     }
     let keep =
         (state.messages.len() * SPILL_KEEP_NUMERATOR / SPILL_KEEP_DENOMINATOR).max(SPILL_MIN_KEEP);
-    let count = adjust_spill_boundary_for_tool_pairs(
-        &state.messages,
-        state.messages.len().saturating_sub(keep),
-    );
-    if count < SPILL_MIN_SPILL {
+    let count = summary_spill_count(&state.messages, keep);
+    if count == 0 {
         return None;
     }
     let rewrite_permit = state

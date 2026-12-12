@@ -7,7 +7,6 @@
 mod context;
 mod system;
 
-pub use astra_prompts::extraction::{COMPACT_UNIFIED_PROMPT, parse_compact_response};
 pub use astra_prompts::memory_proto;
 pub use context::{
     CacheAwareEstimate, CompactConfig, CompactionTier, ContextBudget, ContextWindowPolicy,

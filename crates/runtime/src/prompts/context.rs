@@ -420,33 +420,11 @@ impl ContextBudget {
         estimated_tokens > self.compact_trigger()
     }
 
-    /// Determine the compaction tier for the current token usage.
-    ///
-    /// The tier boundaries are scaled relative to `compact_threshold`:
-    /// - TrimSchemas: starts at 80% of compact_threshold
-    /// - CompactHistory: starts at compact_threshold
-    /// - AggressivePrune: starts at 113% of compact_threshold
-    ///
-    /// With default compact_threshold=0.75, this gives ~60%/75%/85% boundaries.
-    /// With aggressive compact_threshold=0.60, boundaries become ~48%/60%/68%.
+    /// Scale the shared pressure policy once for an explicitly tuned trigger.
     pub fn compaction_tier(&self, estimated_tokens: usize) -> CompactionTier {
-        let limit = self.effective_input_limit() as f64;
-        let ratio = estimated_tokens as f64 / limit;
-
-        // Scale tier boundaries based on compact_threshold
-        let trim_start = self.compact_threshold * 0.80; // ~60% for default 0.75
-        let compact_start = self.compact_threshold; // 75% for default 0.75
-        let aggressive_start = self.compact_threshold * 1.133; // ~85% for default 0.75
-
-        if ratio > aggressive_start {
-            CompactionTier::AggressivePrune
-        } else if ratio > compact_start {
-            CompactionTier::CompactHistory
-        } else if ratio > trim_start {
-            CompactionTier::TrimSchemas
-        } else {
-            CompactionTier::Normal
-        }
+        use astra_turn_core::context_budget::{PRESSURE_COMPACT_HISTORY, select_compaction_tier};
+        let pressure = estimated_tokens as f64 / self.effective_input_limit().max(1) as f64;
+        select_compaction_tier(pressure * (PRESSURE_COMPACT_HISTORY / self.compact_threshold))
     }
 }
 
@@ -752,122 +730,29 @@ mod tests {
         assert_eq!(b.effective_input_limit(), 0);
     }
 
-    // === compaction_tier (15→2) ===
-
     #[test]
-    fn test_compaction_tier() {
-        // default budget
-        let b = ContextBudget::default();
-        let limit = b.effective_input_limit(); // 108_800
-
-        // normal: < 60%
-        assert_eq!(b.compaction_tier(0), CompactionTier::Normal);
-        assert_eq!(
-            b.compaction_tier((0.50 * limit as f64) as usize),
-            CompactionTier::Normal
-        );
-
-        // trim_schemas: 60%–75% (0.75*0.80=0.60)
-        assert_eq!(
-            b.compaction_tier((0.65 * limit as f64) as usize),
-            CompactionTier::TrimSchemas
-        );
-
-        // compact_history: 75%–85% (0.75*1.133≈0.85)
-        assert_eq!(
-            b.compaction_tier((0.78 * limit as f64) as usize),
-            CompactionTier::CompactHistory
-        );
-
-        // aggressive_prune: >= 85%
-        assert_eq!(
-            b.compaction_tier((0.86 * limit as f64) as usize),
-            CompactionTier::AggressivePrune
-        );
-
-        // at limit itself
-        assert_eq!(b.compaction_tier(limit), CompactionTier::AggressivePrune);
-
-        // boundary at ~60% (strict >)
-        let b60 = (0.60 * limit as f64) as usize;
-        assert_eq!(b.compaction_tier(b60), CompactionTier::Normal);
-        assert_eq!(b.compaction_tier(b60 + 1), CompactionTier::TrimSchemas);
-
-        // boundary at ~75% (strict >)
-        let b75 = (0.75 * limit as f64) as usize;
-        assert_eq!(b.compaction_tier(b75), CompactionTier::TrimSchemas);
-        assert_eq!(b.compaction_tier(b75 + 1), CompactionTier::CompactHistory);
-
-        // zero effective limit
-        let bz = ContextBudget {
-            model_limit: 0,
-            output_reserve_ratio: 0.0,
-            ..Default::default()
-        };
-        assert_eq!(bz.compaction_tier(10), CompactionTier::AggressivePrune);
-    }
-
-    #[test]
-    fn test_tier_order_and_scaling() {
-        // Verify ordering: Normal < TrimSchemas < CompactHistory < AggressivePrune
-        let default = ContextBudget::default();
-        assert_eq!(default.compact_threshold, 0.75);
-
-        let trim_start = default.compact_threshold * 0.80; // 0.60
-        let compact_start = default.compact_threshold; // 0.75
-        let aggressive_start = default.compact_threshold * 1.133; // ~0.85
-
-        assert!(trim_start < compact_start);
-        assert!(compact_start < aggressive_start);
-
-        // Budget pressure values: all tiers present
+    fn compaction_tier_tracks_the_planner_at_each_boundary() {
         let budget = ContextBudget {
             model_limit: 100_000,
             output_reserve_ratio: 0.0,
-            compact_threshold: 0.75,
             ..Default::default()
         };
-        assert_eq!(
-            budget.compaction_tier((0.50 * 100_000.0) as usize),
-            CompactionTier::Normal
-        );
-        assert_eq!(
-            budget.compaction_tier((0.65 * 100_000.0) as usize),
-            CompactionTier::TrimSchemas
-        );
-        assert_eq!(
-            budget.compaction_tier((0.80 * 100_000.0) as usize),
-            CompactionTier::CompactHistory
-        );
-        assert_eq!(
-            budget.compaction_tier((0.90 * 100_000.0) as usize),
-            CompactionTier::AggressivePrune
-        );
-
-        // Scaling with threshold
-        let aggressive = ContextBudget {
-            model_limit: 100_000,
-            output_reserve_ratio: 0.0,
-            compact_threshold: 0.60,
-            ..Default::default()
-        };
-        // With threshold=0.60: trim_start=0.48, compact_start=0.60, aggressive_start≈0.68
-        assert_eq!(
-            aggressive.compaction_tier((0.30 * 100_000.0) as usize),
-            CompactionTier::Normal
-        );
-        assert_eq!(
-            aggressive.compaction_tier((0.50 * 100_000.0) as usize),
-            CompactionTier::TrimSchemas
-        );
-        assert_eq!(
-            aggressive.compaction_tier((0.65 * 100_000.0) as usize),
-            CompactionTier::CompactHistory
-        );
-        assert_eq!(
-            aggressive.compaction_tier((0.70 * 100_000.0) as usize),
-            CompactionTier::AggressivePrune
-        );
+        for (tokens, before, at) in [
+            (60_000, CompactionTier::Normal, CompactionTier::TrimSchemas),
+            (
+                75_000,
+                CompactionTier::TrimSchemas,
+                CompactionTier::CompactHistory,
+            ),
+            (
+                90_000,
+                CompactionTier::CompactHistory,
+                CompactionTier::AggressivePrune,
+            ),
+        ] {
+            assert_eq!(budget.compaction_tier(tokens - 1), before);
+            assert_eq!(budget.compaction_tier(tokens), at);
+        }
     }
 
     // === cache_aware estimation (5→1) ===

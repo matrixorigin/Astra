@@ -169,12 +169,20 @@ const REQUIRED_STRUCTURED_SUMMARY_SECTIONS: &[&str] = &[
     "### Current State",
 ];
 
-fn missing_structured_summary_sections(summary: &str) -> Vec<&'static str> {
-    REQUIRED_STRUCTURED_SUMMARY_SECTIONS
-        .iter()
-        .copied()
-        .filter(|required| !summary.lines().any(|line| line.trim() == *required))
-        .collect()
+fn missing_summary_elements(summary: &str) -> Vec<&'static str> {
+    let mut missing = REQUIRED_STRUCTURED_SUMMARY_SECTIONS.to_vec();
+    let mut has_body = false;
+    for line in summary.lines().map(str::trim) {
+        if line.starts_with("### ") {
+            missing.retain(|header| *header != line);
+        } else if !line.is_empty() && missing.len() < REQUIRED_STRUCTURED_SUMMARY_SECTIONS.len() {
+            has_body = true;
+        }
+    }
+    if !has_body {
+        missing.push("non-empty summary content");
+    }
+    missing
 }
 
 /// Parse and validate a summary against the explicit section grammar.
@@ -183,7 +191,8 @@ fn missing_structured_summary_sections(summary: &str) -> Vec<&'static str> {
 /// infer validity by matching warning text produced for display.
 pub fn validated_structured_summary(raw: &str) -> Option<String> {
     let summary = strip_analysis_block(raw);
-    (!summary.is_empty() && missing_structured_summary_sections(&summary).is_empty())
+    missing_summary_elements(&summary)
+        .is_empty()
         .then_some(summary)
 }
 
@@ -193,7 +202,7 @@ pub fn validated_structured_summary(raw: &str) -> Option<String> {
 /// (on the next turn) knows the summary may be incomplete.
 pub fn format_structured_summary(raw: &str) -> String {
     let summary = strip_analysis_block(raw);
-    let missing = missing_structured_summary_sections(&summary);
+    let missing = missing_summary_elements(&summary);
     if missing.is_empty() {
         summary
     } else {
@@ -551,6 +560,16 @@ mod tests {
             validated_structured_summary(prose).is_none(),
             "free-form substring matches must not satisfy the summary grammar"
         );
+    }
+
+    #[test]
+    fn structured_summary_validation_rejects_headers_without_content() {
+        let empty = "### Primary Request\n### Pending Tasks\n### Current Work\n### Current State";
+        assert!(validated_structured_summary(empty).is_none());
+        assert!(validated_structured_summary(&format!("Here is the handoff.\n{empty}")).is_none());
+
+        let formatted = format_structured_summary(empty);
+        assert!(formatted.contains("non-empty summary content"));
     }
 
     #[test]

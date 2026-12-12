@@ -172,6 +172,7 @@ async fn terminal_run_fixture(
     digest.update(b"astra.run-terminal-transcript.v1\0");
     digest.update(0_u64.to_be_bytes());
     let receipt = CanonicalRunTerminalReceipt {
+        context_compaction: None,
         schema_version: 1,
         user_id: user.into(),
         session_id: session.into(),

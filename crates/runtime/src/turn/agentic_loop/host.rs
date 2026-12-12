@@ -984,8 +984,8 @@ pub trait AgenticLoopHost: Send {
         &mut self,
         _state: &mut AgenticLoopState,
         _pressure: f64,
-    ) -> Option<CompactionEvent> {
-        None
+    ) -> Result<Option<CompactionEvent>, &'static str> {
+        Ok(None)
     }
 
     /// Valid tool names from the host's tool schemas.
@@ -9870,7 +9870,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn context_overflow_unique_receipts_use_authorized_artifact_recovery() {
-        for direct in [false, true] {
+        for (direct, pairs) in [(false, 4), (true, 4), (false, 5), (true, 20)] {
             let mut host = MockHost::new(vec![
                 context_overflow_response(),
                 text_result("Recovered after compaction", 100, 10, None),
@@ -9879,6 +9879,7 @@ pub(crate) mod tests {
             let mut state = make_state();
             state.max_turn_input_tokens = 100_000;
             state.messages = unique_context_history();
+            state.messages.truncate(1 + 2 * pairs);
             assert!(
                 super::super::lifecycle::estimate_context_pressure_for_state(&state).0
                     < CompactionTier::pre_turn_trigger(state.max_turn_input_tokens)
@@ -9900,7 +9901,7 @@ pub(crate) mod tests {
             assert!(
                 host.history_artifacts[0]
                     .transcript_json
-                    .contains("CONFIRMED_RESOURCE_19")
+                    .contains(&format!("CONFIRMED_RESOURCE_{}", pairs - 1))
             );
             assert!(
                 serde_json::to_string(&host.executed_messages[1])

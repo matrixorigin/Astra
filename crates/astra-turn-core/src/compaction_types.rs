@@ -17,9 +17,9 @@ pub enum CompactionTier {
     Normal,
     /// 60–75% — reduce dynamic tool schemas to free headroom.
     TrimSchemas,
-    /// 75–85% — compact older conversation turns, keep recent.
+    /// 75–90% — compact older conversation turns, keep recent.
     CompactHistory,
-    /// > 85% — aggressive pruning, summarize entire history.
+    /// ≥ 90% — attempt stronger reductions while retaining protected evidence.
     AggressivePrune,
 }
 
@@ -90,6 +90,8 @@ impl CompactionTier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactionKind {
+    /// Explicit user request outside the chat loop.
+    Manual,
     /// Pre-turn pressure advisory (before compaction triggers).
     PressureWarning,
     /// Host-provided LLM summary applied before the next provider turn.
@@ -119,6 +121,7 @@ pub enum CompactionKind {
 impl std::fmt::Display for CompactionKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
+            Self::Manual => "manual",
             Self::PressureWarning => "pressure_warning",
             Self::PreTurnSummary => "pre_turn_summary",
             Self::Microcompact => "microcompact",

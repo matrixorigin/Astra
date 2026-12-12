@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::compaction::{
     CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl,
-    prepare_conversation_summary,
+    prepare_conversation_summary, summary_spill_count,
 };
 use crate::prompts::{CompactConfig, CompactionTier};
 use astra_turn_core::cloud::history_summary::{history_summary_message, history_summary_text};
@@ -951,9 +951,15 @@ pub async fn compact_with_memoria(
     // Each stage must improve the previous one. Use the reduced history for
     // inference and installation so a recent duplicate cannot regain its body.
     let history = &result.messages;
-    let count = history
-        .len()
-        .saturating_sub(params.keep_recent_turns.saturating_mul(2));
+    let (Some(cfg), Some(summary_client)) = (compact_config, summary_client) else {
+        return result;
+    };
+    if !cfg.should_summarize(params.tier)
+        || crate::prompts::estimate_message_batch_tokens(history) <= budget_tokens
+    {
+        return result;
+    }
+    let count = summary_spill_count(history, params.keep_recent_turns.saturating_mul(2));
     let prepare = |text| {
         prepare_conversation_summary(
             history,
@@ -965,11 +971,7 @@ pub async fn compact_with_memoria(
             None,
         )
     };
-    if let Some(cfg) = compact_config
-        && let Some(summary_client) = summary_client
-        && cfg.should_summarize(params.tier)
-        && count > 0
-        && crate::prompts::estimate_message_batch_tokens(history) > budget_tokens
+    if count > 0
         && prepare(String::new()).is_some()
         && let Ok(public_history) = crate::turn::llm::model_origin::public_summary_history(history)
         && let Some(summary) = astra_turn_core::cloud_summary::generate_compact_summary(

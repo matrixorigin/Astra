@@ -296,8 +296,8 @@ mod tests {
         assert_eq!(
             featured,
             [
-                "/help", "/model", "/clear", "/history", "/resume", "/stop", "/plan", "/work",
-                "/context", "/agent",
+                "/help", "/model", "/clear", "/history", "/compact", "/resume", "/stop", "/plan",
+                "/work", "/context", "/agent",
             ]
         );
     }

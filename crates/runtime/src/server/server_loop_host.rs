@@ -1198,10 +1198,7 @@ fn runtime_control_tool_call_admission(
 
 fn pre_turn_summary_spill_count(messages: &[Value]) -> usize {
     let keep_recent = (messages.len() / 4).max(4);
-    crate::turn::cloud::compaction::adjust_spill_boundary_for_tool_pairs(
-        messages,
-        messages.len().saturating_sub(keep_recent),
-    )
+    crate::turn::cloud::compaction::summary_spill_count(messages, keep_recent)
 }
 
 fn apply_pre_turn_summary(
@@ -22910,15 +22907,12 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         &mut self,
         state: &mut crate::turn::agentic_loop::host::AgenticLoopState,
         pressure: f64,
-    ) -> Option<CompactionEvent> {
-        if state.messages.len() <= 10 {
-            return None;
-        }
+    ) -> Result<Option<CompactionEvent>, &'static str> {
         if !state
             .begin_canonical_rewrite()
             .is_some_and(|permit| permit.is_valid())
         {
-            return None;
+            return Err("Context rewrite authority is unavailable.");
         }
         // Compaction is required to continue the current turn, not optional
         // auxiliary inference. Its client still uses normal admission.
@@ -22930,7 +22924,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 session_id = %self.session_id,
                 "pre-turn compaction skipped because no completed history prefix can be summarized"
             );
-            return None;
+            return Ok(None);
         }
         let config = match self.resolve_llm_config_for_state(state).await {
             Ok(config) => config,
@@ -22940,7 +22934,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     %error,
                     "pre-turn LLM compaction skipped because Offering revalidation failed"
                 );
-                return None;
+                return Err("The selected model is unavailable for context compaction.");
             }
         };
 
@@ -22980,7 +22974,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     "skipping pre-turn compaction because context pipeline failed: {}",
                     error
                 );
-                return None;
+                return Err("Could not prepare the context summary request.");
             }
         };
         let system_messages = pipeline.system_messages;
@@ -22992,8 +22986,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // select a different schema prefix and defeat inline reuse.
             state.sticky_tool_schemas.clone()
         };
-        let mut client =
-            self.pre_turn_summary_client(&config, state, summary_tools, cache_capability)?;
+        let mut client = self
+            .pre_turn_summary_client(&config, state, summary_tools, cache_capability)
+            .ok_or("Context summary inference is unavailable.")?;
         install_interrupted_summary_sink(client.as_mut(), &self.auxiliary_summary_usage);
         let accounted_client =
             AccountedSummaryClient::new(client.as_ref(), Arc::clone(&self.auxiliary_summary_usage));
@@ -23003,7 +22998,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(%error, "skipping pre-turn compaction with incomplete tool history");
-                return None;
+                return Err("Tool history is incomplete and cannot be summarized.");
             }
         };
         let summary_text = astra_turn_core::cloud_summary::generate_inline_summary(
@@ -23032,7 +23027,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     "pre-turn compaction rejected because it did not reduce estimated context tokens"
                 );
             }
-            event
+            Ok(event)
         } else {
             tracing::warn!(
                 target: "astra::pre_turn_compaction",
@@ -23040,7 +23035,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 session_id = %self.session_id,
                 "pre-turn LLM compaction produced no summary"
             );
-            None
+            Err("The model did not return a usable context summary.")
         }
     }
 
@@ -39885,6 +39880,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_compaction_skips_protected_history_and_summarizes_a_short_low_pressure_prefix()
+    {
+        use crate::turn::agentic_loop::{host::AgenticLoopOutcome, lifecycle::compact_session};
+        let mut host = test_host_builder("summary-owner", "summary-session")
+            .with_admitted_model_execution(Some(test_gateway_execution(
+                "http://127.0.0.1:1/unused",
+                Some(1_000),
+            )))
+            .build();
+        host.remember_resolved_llm_config(&compaction_reuse_config(false));
+        let mut state = create_test_state();
+        state.max_turn_input_tokens = 128_000;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for protected in [true, false] {
+            state.messages.clear();
+            if protected {
+                for i in 0..12 {
+                    state
+                        .messages
+                        .push(json!({"role":"user","content":format!("Constraint {i}")}));
+                }
+            } else {
+                state
+                    .messages
+                    .push(json!({"role":"user","content":"Continue work"}));
+                for i in 0..4 {
+                    let content = if i == 0 {
+                        "historical observation ".repeat(900)
+                    } else {
+                        format!("task result {i}")
+                    };
+                    append_compaction_tool_pair(
+                        &mut state.messages,
+                        &format!("read-{i}"),
+                        &content,
+                    );
+                }
+            }
+            let before = state.messages.clone();
+            state.initialize_canonical_rewrite_proof(
+                &before,
+                &astra_turn_types::canonical_conversation_root(&before),
+                0,
+            );
+            host.test_compaction_client = Some(Box::new(ContinuitySummaryClient {
+                requests: requests.clone(),
+            }));
+            let result = compact_session(&mut host, &mut state).await;
+            assert!(
+                matches!(result, Ok(AgenticLoopOutcome::Completed)),
+                "{result:?}"
+            );
+            if protected {
+                assert_eq!(state.messages, before);
+                assert!(requests.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(requests.lock().unwrap().len(), 1);
+                assert!(state.messages.ends_with(&before[5..]));
+                assert!(state.messages.len() < before.len());
+                astra_turn_types::validate_canonical_tool_pairing(&state.messages).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn request_compaction_reuses_accepted_history_across_rounds_and_resume() {
         use astra_turn_core::cloud::history_summary::history_summary_text;
         for append_only in [false, true] {
@@ -40569,6 +40629,7 @@ mod tests {
                 let event = host
                     .maybe_pre_turn_compact(&mut state, 0.95)
                     .await
+                    .unwrap()
                     .unwrap_or_else(|| panic!(
                         "pre-turn compaction not accepted: append_only={append_only}, generation={generation}, spill={spill}, summary_requests={}",
                         requests.lock().unwrap().len(),
@@ -55564,7 +55625,7 @@ mod tests {
             0.95,
         )
         .await;
-        assert!(event.is_none());
+        assert!(event.is_err());
         assert_eq!(
             state.compact_tier_applied,
             CompactionTier::Normal,
@@ -55613,7 +55674,7 @@ mod tests {
             let event = <ServerAgenticLoopHost as crate::turn::agentic_loop::host::AgenticLoopHost>::maybe_pre_turn_compact(
                 &mut host, &mut state, 0.95,
             ).await;
-            assert!(event.is_none());
+            assert!(event.is_err());
             assert_eq!(state.messages, original);
         }
         assert!(

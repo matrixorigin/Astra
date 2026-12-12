@@ -21,7 +21,7 @@ use astra_services::coordination::AgentProfile;
 use astra_services::runs::{
     CanonicalRunTerminalReceipt, CanonicalRunTerminalRequest, CanonicalTerminalClaim,
     CanonicalTerminalContext, CanonicalTerminalOutcome, CanonicalTerminalTranscript,
-    DatabaseRunStateStore, DurableCancellationOrigin, RunStateStore,
+    ContextCompactionStats, DatabaseRunStateStore, DurableCancellationOrigin, RunStateStore,
 };
 use astra_services::session_context_coordinator::{
     DatabaseSessionContextCoordinator, PreparedSessionContextCommit, RunContextAuthority,
@@ -164,6 +164,7 @@ impl PostLoopPersistContext {
         cancellation_origin: Option<astra_turn_core::orchestration_types::CancellationOrigin>,
         context_commit: Option<&PreparedSessionContextCommit>,
         context_not_saved: bool,
+        context_compaction: Option<ContextCompactionStats>,
     ) -> Result<Option<CanonicalTerminalSettlementCommit>, String> {
         let Some(pool) = self.shared_pool.as_ref() else {
             return Ok(None);
@@ -195,6 +196,7 @@ impl PostLoopPersistContext {
                 tool_calls: state.total_tool_calls,
                 context_commit,
                 context_not_saved,
+                context_compaction,
             },
             terminal_operation,
         )
@@ -260,6 +262,7 @@ pub(crate) struct CanonicalTerminalSettlement<'a> {
     pub(crate) tool_calls: u32,
     pub(crate) context_commit: Option<&'a PreparedSessionContextCommit>,
     pub(crate) context_not_saved: bool,
+    pub(crate) context_compaction: Option<ContextCompactionStats>,
 }
 
 #[derive(Clone, Debug)]
@@ -535,6 +538,7 @@ async fn prepare_canonical_terminal(
             })
             .map(astra_turn_core::interruption::InterruptionRecord::public_projection),
         context,
+        context_compaction: settlement.context_compaction,
         transcript: CanonicalTerminalTranscript {
             item_count: u32::try_from(items.len()).map_err(|_| "raw transcript count overflow")?,
             digest: format!("{:x}", hash.finalize()),
@@ -708,6 +712,13 @@ async fn persist_server_loop_canonical_append_attempt(
                         error_metadata: None,
                         ..*current
                     };
+                    // Unlike a chat turn, a cancelled manual action has no
+                    // new input or evidence to preserve.
+                    if current.context_compaction.take().is_some() {
+                        current.context_commit = None;
+                        prepared.receipt.context_compaction = None;
+                        prepared.receipt.context = CanonicalTerminalContext::Unchanged;
+                    }
                     prepared.receipt.outcome = CanonicalTerminalOutcome::Cancelled {
                         origin: DurableCancellationOrigin::User,
                     };
@@ -3611,6 +3622,7 @@ mod tests {
                 tool_calls: 3,
                 context_commit: None,
                 context_not_saved: false,
+                context_compaction: None,
             },
             None,
         )
@@ -3757,6 +3769,7 @@ mod tests {
                 tool_calls: 5,
                 context_commit: None,
                 context_not_saved: false,
+                context_compaction: None,
             },
             None,
         )
@@ -4029,6 +4042,7 @@ mod tests {
                 tool_calls: 0,
                 context_commit: Some(&context),
                 context_not_saved: false,
+                context_compaction: None,
             };
             persist_server_loop_canonical_terminal_settlement(
                 &pool,
@@ -4192,6 +4206,12 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+    async fn late_user_cancellation_does_not_advance_context_or_emit_manual_compaction_stats() {
+        assert_canonical_terminal(TerminalCase::UserCancellationManualCompaction).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
     async fn cancellation_survives_context_authority_change() {
         assert_canonical_terminal(TerminalCase::UserCancellationFenced).await;
         assert_canonical_terminal(TerminalCase::UserCancellationEmptyFenced).await;
@@ -4219,6 +4239,7 @@ mod tests {
         LateGuidance,
         RawCollision,
         UserCancellation,
+        UserCancellationManualCompaction,
         UserCancellationFenced,
         UserCancellationEmptyFenced,
         UserCancellationResourceLimit,
@@ -4230,6 +4251,7 @@ mod tests {
             matches!(
                 self,
                 Self::UserCancellation
+                    | Self::UserCancellationManualCompaction
                     | Self::UserCancellationFenced
                     | Self::UserCancellationEmptyFenced
                     | Self::UserCancellationResourceLimit
@@ -4294,6 +4316,11 @@ mod tests {
             astra_services::runs::DurableRunStartClaim::Started { .. }
         ));
         let admitted = participant.admission.take().unwrap();
+        let base_cursor = admitted
+            .authority
+            .base_head
+            .as_ref()
+            .map(|head| head.cursor.clone());
         let generation = admitted.authority.generation;
         let store = DatabaseRunStateStore::new(pool.clone()).with_owner_pod_id(owner);
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
@@ -4535,6 +4562,13 @@ mod tests {
                 context.as_ref()
             },
             context_not_saved: case == TerminalCase::UserCancellationResourceLimit,
+            context_compaction: (case == TerminalCase::UserCancellationManualCompaction).then_some(
+                ContextCompactionStats {
+                    tokens_before: 100,
+                    tokens_after: 50,
+                    messages_removed: 2,
+                },
+            ),
         };
         let input = TranscriptInput::new(&request.message, 0);
         let append = || CanonicalLoopAppend {
@@ -4611,8 +4645,11 @@ mod tests {
             assert_eq!(status.accounting.unwrap()["llm_rounds"], expected_rounds);
             assert!(current.owner_pod_id.is_none());
             assert_eq!(slot, 0);
-            let expected_cursor =
-                (!case.context_lost()).then(|| context.as_ref().unwrap().cursor());
+            let expected_cursor = if case == TerminalCase::UserCancellationManualCompaction {
+                base_cursor.clone()
+            } else {
+                (!case.context_lost()).then(|| context.as_ref().unwrap().cursor())
+            };
             assert_eq!(
                 head.as_ref().map(|head| head.cursor.clone()),
                 expected_cursor
@@ -4763,6 +4800,11 @@ mod tests {
                 assert!(stored.receipt.error_code.is_none());
                 assert!(stored.receipt.error_metadata.is_none());
                 assert!(stored.receipt.interruption.is_none());
+                if case == TerminalCase::UserCancellationManualCompaction {
+                    assert_eq!(stored.receipt.context, CanonicalTerminalContext::Unchanged);
+                    assert!(stored.receipt.context_compaction.is_none());
+                    assert!(completion[0]["data"].get("context_compaction").is_none());
+                }
                 if case.context_lost() {
                     assert_eq!(stored.receipt.context, CanonicalTerminalContext::Revoked);
                     assert_eq!(completion[0]["data"]["context_not_saved"], true);
@@ -4992,7 +5034,15 @@ mod tests {
                     astra_services::runs::DurableRunStartClaim::Started { .. }
                 ));
                 let next = next.admission.take().unwrap();
-                if case.context_lost() {
+                if case == TerminalCase::UserCancellationManualCompaction {
+                    assert_eq!(
+                        next.authority
+                            .base_head
+                            .as_ref()
+                            .map(|head| head.cursor.clone()),
+                        base_cursor
+                    );
+                } else if case.context_lost() {
                     assert!(next.authority.base_head.is_none());
                 } else {
                     let mut messages = coordinator

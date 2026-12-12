@@ -3971,13 +3971,20 @@ fn resolved_server_spawn_concurrency_cap() -> usize {
     }
 }
 
-async fn run_agentic_loop_with_host_panic_safe<H: AgenticLoopHost>(
+async fn run_owned_operation<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
+    manual_compaction: bool,
 ) -> Result<AgenticLoopOutcome, astra_core::ClassifiedError> {
-    match AssertUnwindSafe(run_agentic_loop_with_host(host, state))
-        .catch_unwind()
-        .await
+    match AssertUnwindSafe(async {
+        if manual_compaction {
+            crate::turn::agentic_loop::lifecycle::compact_session(host, state).await
+        } else {
+            run_agentic_loop_with_host(host, state).await
+        }
+    })
+    .catch_unwind()
+    .await
     {
         Ok(outcome) => outcome,
         Err(payload) => {
@@ -5375,6 +5382,7 @@ struct LoopEnvironment {
 /// same background runner only after their respective authority checks.
 /// These are live resources, not a second durable execution-state record.
 struct OwnedBackgroundExecution {
+    manual_compaction: bool,
     user_id: String,
     session_id: String,
     run_id: String,
@@ -10368,7 +10376,17 @@ impl AgenticRunLifecycleService {
                 "server_shutting_down",
             ));
         }
-        Self::prepare_effective_user_input(&mut request)?;
+        if request.is_context_compaction() {
+            if self.shared_pool.is_none() || request.session_id.is_none() {
+                return Err(error_response_coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Compaction requires a persistent Session.",
+                    "context_compaction_unavailable",
+                ));
+            }
+        } else {
+            Self::prepare_effective_user_input(&mut request)?;
+        }
         // Validate the incoming authority before a profile can provide the
         // Server-default selection. A default must not repair conflicting input.
         if request.model_selection_mode == ModelSelectionMode::ServerDefault
@@ -11063,7 +11081,7 @@ impl AgenticRunLifecycleService {
                 "Work turn request identity is already bound to a different payload",
                 "idempotency_mismatch",
             ),
-            RunStartIdempotencyKind::ChatAction => (
+            RunStartIdempotencyKind::ChatAction | RunStartIdempotencyKind::ContextCompaction => (
                 "Chat action is already bound to a different request",
                 "idempotency_mismatch",
             ),
@@ -11086,7 +11104,8 @@ impl AgenticRunLifecycleService {
                     "Work turn request identity is already bound to a different branch",
                     "idempotency_mismatch",
                 ),
-                RunStartIdempotencyKind::ChatAction => (
+                RunStartIdempotencyKind::ChatAction
+                | RunStartIdempotencyKind::ContextCompaction => (
                     "Chat action belongs to a different Session",
                     "idempotency_mismatch",
                 ),
@@ -14528,6 +14547,7 @@ fn work_subject_invalidation_response(
 impl AgenticRunLifecycleService {
     async fn launch_owned_background_execution(&self, execution: OwnedBackgroundExecution) {
         let OwnedBackgroundExecution {
+            manual_compaction,
             user_id,
             session_id,
             run_id,
@@ -14850,7 +14870,7 @@ impl AgenticRunLifecycleService {
                     .as_ref()
                     .map(|watcher| watcher.alive.clone());
                 let loop_result =
-                    run_agentic_loop_with_host_panic_safe(&mut host, &mut state).await;
+                    run_owned_operation(&mut host, &mut state, manual_compaction).await;
                 let settlement_timing_started = Instant::now();
                 host.release_execution_capacity_for_wait();
                 let settlement_fence_elapsed = settlement_timing_started.elapsed();
@@ -14987,23 +15007,43 @@ impl AgenticRunLifecycleService {
                 let settlement_drain_elapsed = settlement_timing_started.elapsed();
                 let (mut loop_result, emitted_events) = host.settle_loop_turn(loop_result);
                 enforce_completed_tool_ledger_closure(&loop_result, &mut state);
-                let allow_empty_delta =
-                    should_allow_empty_delta(&loop_result, state.interruption.is_some());
-                let context_commit = Self::prepare_canonical_turn_commit(
-                    canonical_turn.as_ref(),
-                    &state.messages,
-                    state.canonical_rewrite_proof(),
-                    allow_empty_delta
-                        || bg_cancel_flag.load(Ordering::Acquire)
-                        || bg_llm_cancel_token.is_cancelled(),
-                    (matches!(&loop_result, Ok(AgenticLoopOutcome::Completed))
-                        && state.interruption.is_none()
-                        && !bg_cancel_flag.load(Ordering::Acquire)
-                        && !bg_llm_cancel_token.is_cancelled())
-                    .then(|| host.completed_responses_reasoning_scope())
-                    .flatten(),
-                    &bg_run_id,
-                );
+                let completed = matches!(&loop_result, Ok(AgenticLoopOutcome::Completed))
+                    && state.interruption.is_none()
+                    && !bg_cancel_flag.load(Ordering::Acquire)
+                    && !bg_llm_cancel_token.is_cancelled();
+                let allow_empty_delta = manual_compaction
+                    || should_allow_empty_delta(&loop_result, state.interruption.is_some());
+                let context_commit = if manual_compaction && !completed {
+                    Ok(None)
+                } else {
+                    Self::prepare_canonical_turn_commit(
+                        canonical_turn.as_ref(),
+                        &state.messages,
+                        state.canonical_rewrite_proof(),
+                        allow_empty_delta
+                            || bg_cancel_flag.load(Ordering::Acquire)
+                            || bg_llm_cancel_token.is_cancelled(),
+                        (completed && !manual_compaction)
+                            .then(|| host.completed_responses_reasoning_scope())
+                            .flatten(),
+                        &bg_run_id,
+                    )
+                };
+                let context_compaction = canonical_turn
+                    .as_ref()
+                    .filter(|_| manual_compaction && completed)
+                    .map(|admission| {
+                        use crate::prompts::estimate_message_batch_tokens;
+                        astra_services::runs::ContextCompactionStats {
+                            tokens_before: estimate_message_batch_tokens(&admission.prior_messages)
+                                as u64,
+                            tokens_after: estimate_message_batch_tokens(&state.messages) as u64,
+                            messages_removed: admission
+                                .prior_messages
+                                .len()
+                                .saturating_sub(state.messages.len()),
+                        }
+                    });
 
                 let mut context_not_saved = false;
                 let context_commit = match context_commit {
@@ -15382,6 +15422,7 @@ impl AgenticRunLifecycleService {
                                         terminal_cancellation_origin,
                                         context_commit.as_ref(),
                                         context_not_saved,
+                                        context_compaction,
                                     )
                                     .await
                             }
@@ -16395,6 +16436,7 @@ impl AgenticRunLifecycleService {
             );
         let mut edge_profile =
             Self::edge_profile_with_skill_listing(&edge_context, &request_constraints);
+        let manual_compaction = request.is_context_compaction();
         let runtime_reconciliation = is_runtime_reconciliation_request(&request);
         let image_count = super::binding_resolution::run_opening_images(&request).count();
         let reconciliation_update = runtime_reconciliation.then(|| {
@@ -16684,6 +16726,13 @@ impl AgenticRunLifecycleService {
                     .plan_uncommitted_run_inputs(&admission.authority)
                     .await
                     .map_err(|error| canonical_turn_admission_error(&request, error))?;
+                if manual_compaction && !plan.is_empty() {
+                    return Err(error_response_coded(
+                        StatusCode::CONFLICT,
+                        "Continue the interrupted conversation before compacting it.",
+                        "context_compaction_pending_input",
+                    ));
+                }
                 if !plan.is_empty() {
                     admission.omitted_inputs = plan.omitted_inputs;
                     // Reserve the selected cold-body transfer and decode cost before
@@ -16787,7 +16836,9 @@ impl AgenticRunLifecycleService {
                 )?;
                 (execution_bindings, facts)
             };
-            if runtime_reconciliation {
+            if manual_compaction {
+                facts.messages.clear();
+            } else if runtime_reconciliation {
                 // Background notifications reach the next model decision via
                 // the required runtime lane, after the preceding exchange.
                 facts.messages.clear();
@@ -17028,7 +17079,7 @@ impl AgenticRunLifecycleService {
             );
             if work_runtime_binding.is_none()
                 && start_identity.as_ref().is_none_or(|identity| {
-                    identity.kind() == RunStartIdempotencyKind::ChatAction
+                    identity.kind() == RunStartIdempotencyKind::ChatAction || identity.is_context_compaction()
                 })
             {
                 host.skip_implicit_work_recovery();
@@ -17374,12 +17425,13 @@ impl AgenticRunLifecycleService {
                 }
             };
             Ok(OwnedBackgroundExecution {
+                manual_compaction,
                 user_id: user_id.clone(),
                 session_id: session_id.clone(),
                 run_id: run_id.clone(),
                 explain: request.explain,
                 agent_id: request.agent_id,
-                user_message: if runtime_reconciliation {
+                user_message: if manual_compaction || runtime_reconciliation {
                     TranscriptInput::default()
                 } else {
                     TranscriptInput::new(request.message, image_count)
@@ -26576,6 +26628,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 tool_calls: loop_state.total_tool_calls,
                 context_commit: None,
                 context_not_saved: false,
+                context_compaction: None,
             })
         } else {
             None

@@ -280,9 +280,8 @@ async fn stream_chat_sse_inner(
     let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let current_session_turn = p.turn_index;
     // Only callers that provide a durable session journal own checkpoint and
-    // composite-snapshot side effects. Internal utility calls such as
-    // `/compact` may reuse the active session as retrieval context, but must
-    // not advance its resumable timeline.
+    // composite-snapshot side effects. Utility calls sharing retrieval context
+    // must leave the resumable timeline intact.
     let persist_session_artifacts = p.file_journal.is_some() || p.session_state_journal.is_some();
     let mut executor = {
         let ex = edge_tools::ToolExecutor::new(&project_root)
