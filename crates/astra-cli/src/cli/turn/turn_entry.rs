@@ -1989,6 +1989,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial] // Both lease attempts must see the same process-wide owner.
     async fn interactive_turn_loses_to_headless_before_any_llm_invocation() {
         let server = wiremock::MockServer::start().await;
         let tmp = tempfile::tempdir().unwrap();

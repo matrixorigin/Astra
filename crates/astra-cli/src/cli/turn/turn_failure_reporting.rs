@@ -732,6 +732,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial] // The writer and the journal read both resolve the process-wide owner.
     fn report_turn_failure_persists_filtered_partial_metrics() {
         let qualified = session_journal::ToolOutcomeSummary {
             requested: 2,
