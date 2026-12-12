@@ -26,6 +26,7 @@ pub(crate) struct Footer {
     pub request_token_usage: Option<astra_turn_types::RequestTokenUsage>,
     pending_context_window_policy: Option<(u64, u64)>,
     context_window_is_previous: bool,
+    pub(crate) recovered_request_context: bool,
     /// Client-owned portion of the current request. The runtime adds the
     /// exact system-prompt count through a typed SSE signal.
     context_window_estimate: Option<ContextWindowUsage>,
@@ -60,6 +61,7 @@ impl Footer {
             request_token_usage: None,
             pending_context_window_policy: None,
             context_window_is_previous: false,
+            recovered_request_context: false,
             context_window_estimate: None,
             last_system_prompt_tokens: None,
             pending_approvals: 0,
@@ -170,6 +172,7 @@ impl Footer {
     /// replacing it with an empty gap made the footer look unreliable and
     /// conveyed less truth than the client actually knew.
     pub fn clear_context_window_for_new_request(&mut self) {
+        self.recovered_request_context = false;
         self.context_window_is_previous = self.context_window.is_some();
         self.context_window_estimate = None;
         self.request_token_usage = None;
@@ -225,6 +228,23 @@ impl Footer {
             self.context_window = Some(usage);
             self.context_window_is_previous = false;
             self.context_window_estimate = None;
+        }
+    }
+
+    pub fn settle_recovered_request_context(
+        &mut self,
+        window: Option<ContextWindowUsage>,
+        usage: Option<astra_turn_types::RequestTokenUsage>,
+    ) {
+        self.recovered_request_context = true;
+        self.context_window = None;
+        self.context_window_is_previous = false;
+        self.context_window_estimate = None;
+        self.raw_context_window_tokens = None;
+        self.pending_context_window_policy = None;
+        self.request_token_usage = usage;
+        if let Some(window) = window {
+            self.settle_context_window(window);
         }
     }
 

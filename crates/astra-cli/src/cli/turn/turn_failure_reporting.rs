@@ -111,7 +111,7 @@ pub(crate) fn report_admission_rejection(
     ui: &mut dyn crate::cli::ui_adapter::ReplUiAdapter,
 ) {
     let draft_restored =
-        !line.trim().is_empty() && ui.restore_input(line, state.session_id.as_deref());
+        state.has_turn_input(line) && ui.restore_input(line, state.session_id.as_deref());
     if !is_llm_provider_auth_error(&failure.error)
         && (failure.partial.failure_kind == Some(astra_core::ErrorKind::Auth)
             || is_auth_error(&failure.error))
@@ -363,16 +363,9 @@ pub(crate) fn report_turn_failure(
         &mut err_event,
         &failure.partial,
     );
-    err_event = err_event.with_applied_user_intents(
-        failure.partial.applied_user_intents.iter().map(|intent| {
-            (
-                intent.intent_id.as_str(),
-                intent.delivery,
-                intent.status,
-                intent.event_index,
-                intent.content.as_str(),
-            )
-        }),
+    err_event = err_event.with_turn_inputs(
+        &failure.partial.run_transcript_messages,
+        &failure.partial.applied_user_intents,
     );
     // This producer owns the root turn; missing admission identity remains
     // unknown rather than being inferred from a user message or turn number.
@@ -840,7 +833,11 @@ mod tests {
             );
             assert_eq!(state.last_response.as_deref(), Some("Partial analysis"));
 
-            let events = session_journal::read_journal(&sid).unwrap();
+            let events = session_journal::read_journal_for_owner(
+                state.journal.as_ref().unwrap().owner_scope(),
+                &sid,
+            )
+            .unwrap();
             let persisted = events.last().expect("persisted turn_error");
             assert_eq!(persisted.tool_count, expected_count);
             assert_eq!(persisted.tool_outcomes, expected_outcomes);
@@ -858,6 +855,46 @@ mod tests {
             assert_eq!(scope.agent_id.as_deref(), Some("root"));
             assert!(scope.parent_run_id.is_none());
         }
+    }
+
+    #[test]
+    fn image_only_failure_survives_journal_restore() {
+        let (_tmp, _g) = crate::tests::isolated_sessions_dir();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let mut state = SessionState {
+            journal: Some(session_journal::JournalWriter::new(&sid).unwrap()),
+            session_id: Some(sid.clone()),
+            ..Default::default()
+        };
+        let failure = crate::TurnFailure {
+            error: "provider stream ended".into(),
+            partial: crate::PartialTurnData {
+                run_id: Some("image-failure".into()),
+                run_transcript_messages: vec![
+                    serde_json::json!({"role":"user","content":"","image_count":1}),
+                ],
+                ..Default::default()
+            },
+        };
+        report_turn_failure(
+            &mut state,
+            None,
+            "",
+            &failure,
+            Instant::now(),
+            &mut crate::tests::TestUi::default(),
+        );
+        assert_eq!(
+            state.history,
+            vec![(
+                String::new(),
+                "[Previous turn failed: provider stream ended]".into()
+            )]
+        );
+        assert_eq!(
+            crate::cli::session::session_runtime::restore_history_from_journal(&sid).unwrap(),
+            state.history
+        );
     }
 
     #[test]
@@ -893,11 +930,14 @@ mod tests {
             &mut crate::cli::ui_adapter::LineUiAdapter,
         );
 
-        let items = session_journal::read_journal(&sid)
-            .expect("journal should be readable")
-            .into_iter()
-            .filter_map(|event| event.transcript_item)
-            .collect::<Vec<_>>();
+        let items = session_journal::read_journal_for_owner(
+            state.journal.as_ref().unwrap().owner_scope(),
+            &sid,
+        )
+        .expect("journal should be readable")
+        .into_iter()
+        .filter_map(|event| event.transcript_item)
+        .collect::<Vec<_>>();
         assert_eq!(items.len(), 3);
         assert!(items.iter().all(|item| item.run_id == "run-root-failure-1"));
         assert_eq!(

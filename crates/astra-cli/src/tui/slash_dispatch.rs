@@ -1018,7 +1018,11 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             // merely because their ordinal positions happen to match.
             snap.visible_conversation = collect_visible_conversation(ctx.chat_widget);
 
-            let breakdown = context_breakdown_for_panel(ctx.state, &mut snap);
+            let breakdown = context_breakdown_for_panel(
+                ctx.state,
+                &mut snap,
+                ctx.bottom_pane.footer.recovered_request_context,
+            );
             let session_id = ctx
                 .state
                 .session_id
@@ -1532,6 +1536,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
 fn context_breakdown_for_panel(
     state: &SessionState,
     snapshot: &mut crate::tui::context_panel::ContextSnapshot<'_>,
+    recovered_request: bool,
 ) -> crate::tui::context_panel::ContextBreakdown {
     use crate::tui::context_panel::ContextBreakdown;
 
@@ -1542,6 +1547,11 @@ fn context_breakdown_for_panel(
         snapshot.compressed_turns = guard.compressed_turns.clone();
     }
 
+    // Reconnect can settle a later provider request without recovering that
+    // request's composition. Do not present the earlier live trace as current.
+    if recovered_request {
+        return ContextBreakdown::from_snapshot_without_trace(snapshot);
+    }
     if let Some(trace) = state.latest_context_assembly_trace.as_ref() {
         return ContextBreakdown::from_trace_with(&trace.trace, snapshot);
     }
@@ -4585,7 +4595,7 @@ mod routing_tests {
         );
         let mut snapshot = ContextSnapshot::default();
 
-        let breakdown = context_breakdown_for_panel(&state, &mut snapshot);
+        let breakdown = context_breakdown_for_panel(&state, &mut snapshot, false);
 
         assert_eq!(breakdown.limit, 100_000);
         assert_eq!(breakdown.total_used, 20_200);
@@ -4628,7 +4638,7 @@ mod routing_tests {
             body: "first request\nfull body".into(),
         });
 
-        let breakdown = context_breakdown_for_panel(&state, &mut snapshot);
+        let breakdown = context_breakdown_for_panel(&state, &mut snapshot, false);
 
         assert_eq!(breakdown.limit, 0, "do not fabricate a prompt budget");
         assert!(breakdown.categories.is_empty());
@@ -4698,6 +4708,7 @@ mod context_history_tests {
         let mut chat = ChatWidget::new("");
         chat.replay(vec![
             TurnEvent::User {
+                image_count: 0,
                 ts: None,
                 text: "first user".into(),
             },
@@ -4712,6 +4723,7 @@ mod context_history_tests {
                 markdown: "assistant answer".into(),
             },
             TurnEvent::User {
+                image_count: 0,
                 ts: None,
                 text: "second user".into(),
             },

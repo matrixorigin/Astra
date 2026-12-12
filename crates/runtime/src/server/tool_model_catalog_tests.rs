@@ -160,6 +160,7 @@ fn runtime_provider_principal() -> AuthPrincipal {
 
 fn fixture(index: usize) -> ModelListItem {
     ModelListItem {
+        supports_image_input: false,
         supported_reasoning_efforts: None,
         thinking_protocol: None,
         offering_id: format!("id-{index:03}"),

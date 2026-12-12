@@ -273,6 +273,15 @@ impl AssistantCell {
         *astra_core::sync_poison::recover_mutex_lock(&self.render_cache) = None;
     }
 
+    pub(crate) fn reconcile_text(&mut self, text: &str) {
+        if text != self.source {
+            self.source.clear();
+            self.think_envelope = ThinkEnvelope::new("");
+            self.push_delta(text);
+            self.refresh_live_viewport();
+        }
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -1604,6 +1613,7 @@ mod tests {
     #[test]
     fn from_persist_rejects_wrong_variant() {
         let wrong = TurnEvent::User {
+            image_count: 0,
             ts: None,
             text: "x".into(),
         };

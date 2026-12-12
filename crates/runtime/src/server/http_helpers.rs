@@ -106,6 +106,23 @@ pub(super) fn mark_attempt_rejected(error: &mut ErrorResponse) {
     }
 }
 
+/// Preserve proof that this attempt ended before Run admission, including
+/// when the HTTP body never reaches the chat handler.
+pub(super) fn rejected_chat_attempt(
+    (status, Json(mut error)): (StatusCode, Json<ErrorResponse>),
+) -> (StatusCode, Json<ErrorResponse>) {
+    mark_attempt_rejected(&mut error);
+    (status, Json(error))
+}
+
+pub(super) fn chat_upload_too_large() -> (StatusCode, Json<ErrorResponse>) {
+    rejected_chat_attempt(error_response_coded(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "Chat request is too large. Shorten the message or send fewer images.",
+        "chat_request_too_large",
+    ))
+}
+
 pub(super) fn sse_error_response_from_error_with_context(
     status: StatusCode,
     error: ErrorResponse,

@@ -416,7 +416,11 @@ async fn stream_chat_sse_inner(
                 ..Default::default()
             },
         })?;
-    if let Some(current) = messages.last_mut() {
+    // Only the new human input belongs in the run transcript. Project it
+    // before attaching images to the canonical conversation so the transcript
+    // never copies their bytes and the model never sees display metadata.
+    let root_initial_transcript_item = messages.last_mut().and_then(|current| {
+        astra_turn_types::mark_turn_message(current, &parent_turn_run_id);
         if agentic_loop_turn::is_runtime_reconciliation_turn(
             p.message,
             p.semantic_query_override,
@@ -426,14 +430,15 @@ async fn stream_chat_sse_inner(
                 current,
                 astra_turn_types::RuntimeMessageDelivery::EphemeralControl,
             );
+            return None;
         }
-        astra_turn_types::mark_turn_message(current, &parent_turn_run_id);
-    }
-    // Only the fresh user suffix starts this root execution transcript. The
-    // preceding prompt history is inherited context, not a new conversation
-    // item for this run.
-    let root_initial_transcript_item = messages.last().and_then(|message| {
-        astra_turn_types::is_human_user_message(message).then(|| message.clone())
+        let mut item = current.clone();
+        let count = astra_services::image_input::image_parts(&p.parts).count();
+        if count > 0 {
+            item["image_count"] = json!(count);
+            current["content"] = astra_services::image_input::user_content(p.message, &p.parts);
+        }
+        Some(item)
     });
 
     // ─── Context pre-fetch (disabled) ─────────────────────────────────────
@@ -575,6 +580,7 @@ async fn stream_chat_sse_inner(
         term_width,
         render_policy: p.render_policy,
         message: p.message,
+        parts: p.parts,
         user_intent: p.user_intent,
         input_runtime_required_texts: p.input_runtime_required_texts,
         input_runtime_volatile_texts: p.input_runtime_volatile_texts,
@@ -819,16 +825,27 @@ async fn stream_chat_sse_inner(
             || state.telemetry.explain_analyze_degraded;
         let effective_explain_analyze_degraded = explain_analyze_repair_needed;
         if p.explain != crate::ExplainMode::Off && explain_analyze_repair_needed {
-            // The snapshot below deliberately carries a degraded delivery
-            // marker because the logical turn failed before its normal
-            // settlement boundary. Use that same effective fact when
-            // building usage attribution; otherwise a raw `false` telemetry
-            // flag can make the persisted partial result look complete.
-            let snapshot = StreamEvent::ExplainAnalyzeSnapshot {
-                events: state.telemetry.explain_analyze_events.clone(),
-                // A logical failure leaves coverage/settlement unresolved even
-                // when the last physical exchange itself had no stream gap.
-                delivery_degraded: true,
+            // The logical failure stays provisional for a bound transport
+            // interruption. An exact durable replay can repair that Run,
+            // while independently reported integrity faults remain sticky.
+            let events = state.telemetry.explain_analyze_events.clone();
+            let snapshot = match (failure_kind, host.last_physical_run_id.as_ref()) {
+                (
+                    Some(
+                        astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle,
+                    ),
+                    Some(run_id),
+                ) if host.callback_failure.is_none() && host.observed_run_terminal.is_none() => {
+                    StreamEvent::ExplainAnalyzeRecovery {
+                        run_id: run_id.clone(),
+                        events,
+                        complete: false,
+                    }
+                }
+                _ => StreamEvent::ExplainAnalyzeSnapshot {
+                    events,
+                    delivery_degraded: true,
+                },
             };
             if let Some(tx) = p.stream_event_tx.clone() {
                 let delivered = tokio::time::timeout(Duration::from_secs(2), tx.send(snapshot))

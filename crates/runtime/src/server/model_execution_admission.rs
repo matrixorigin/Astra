@@ -4,12 +4,276 @@ use astra_core::ErrorResponse;
 use astra_server_types::{ModelAdmissionResponseV1, ModelAdmissionResultV1, ModelAdmissionSlotV1};
 use astra_services::{
     AdmittedModelExecution, ModelService,
+    image_input::{
+        MAX_IMAGE_PARTS, MAX_MESSAGE_IMAGE_BYTES, MESSAGE_IMAGE_LIMIT_NOTICE, image_parts,
+        message_image_usage,
+    },
     runs::{ResolvedModelSelection, RuntimeAuthRequest, RuntimeCapabilityDescriptorRequest},
 };
 use astra_turn_types::ModelSelection;
 use axum::{Json, http::StatusCode};
 
 use crate::error_response_coded;
+
+fn image_part_error(
+    message: &'static str,
+    code: &'static str,
+) -> (StatusCode, Json<ErrorResponse>) {
+    error_response_coded(StatusCode::BAD_REQUEST, message, code)
+}
+
+fn validate_image_part(
+    part: &serde_json::Value,
+    max_image_bytes: usize,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    use base64::Engine as _;
+
+    let object = part
+        .as_object()
+        .ok_or_else(|| image_part_error("image part must be an object", "invalid_image_part"))?;
+    if object.len() != 2
+        || object.get("type").and_then(serde_json::Value::as_str) != Some("image_url")
+    {
+        return Err(image_part_error(
+            "unsupported image content part",
+            "invalid_image_part",
+        ));
+    }
+    let image = object
+        .get("image_url")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| image_part_error("image_url must be an object", "invalid_image_part"))?;
+    if image.len() != 1 {
+        return Err(image_part_error(
+            "image_url only supports a data url",
+            "invalid_image_part",
+        ));
+    }
+    let url = image
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| image_part_error("image_url.url must be a string", "invalid_image_part"))?;
+    let (metadata, payload) = url.split_once(',').ok_or_else(|| {
+        image_part_error("image must use a base64 data url", "invalid_image_part")
+    })?;
+    let mime = metadata
+        .strip_prefix("data:")
+        .and_then(|value| value.strip_suffix(";base64"))
+        .filter(|mime| {
+            matches!(
+                *mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+            )
+        })
+        .ok_or_else(|| image_part_error("unsupported image media type", "invalid_image_part"))?;
+    // Bound the encoded input before allocating a decoded image buffer.
+    let max_encoded_bytes = max_image_bytes
+        .div_ceil(3)
+        .saturating_mul(4)
+        .saturating_add(4);
+    if payload.is_empty() || payload.len() > max_encoded_bytes {
+        return Err(image_part_error(
+            "image exceeds the configured size limit",
+            "image_too_large",
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .map_err(|_| image_part_error("image contains invalid base64", "invalid_image_part"))?;
+    if bytes.is_empty() {
+        return Err(image_part_error(
+            "image must not be empty",
+            "invalid_image_part",
+        ));
+    }
+    if bytes.len() > max_image_bytes {
+        return Err(image_part_error(
+            "image exceeds the configured size limit",
+            "image_too_large",
+        ));
+    }
+    let detected_mime =
+        astra_services::image_input::detect_image_mime(&bytes).ok_or_else(|| {
+            image_part_error(
+                "image bytes are not a supported image",
+                "invalid_image_part",
+            )
+        })?;
+    if detected_mime != mime {
+        return Err(image_part_error(
+            "image bytes do not match the declared media type",
+            "invalid_image_part",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_message_image_budget(
+    parts: &[serde_json::Value],
+) -> Result<usize, (StatusCode, Json<ErrorResponse>)> {
+    let (count, total) = message_image_usage(parts);
+    if count > MAX_IMAGE_PARTS {
+        return Err(image_part_error(
+            "At most 4 images are allowed per message.",
+            "too_many_images",
+        ));
+    }
+    if total > MAX_MESSAGE_IMAGE_BYTES {
+        return Err(image_part_error(
+            MESSAGE_IMAGE_LIMIT_NOTICE,
+            "message_images_too_large",
+        ));
+    }
+    Ok(count)
+}
+
+/// Build the initial provider-compatible user content without changing the
+/// established behavior of non-image request parts.
+pub(crate) fn initial_user_content(
+    message: &str,
+    parts: &[serde_json::Value],
+    execution: Option<&AdmittedModelExecution>,
+) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
+    let count = check_message_image_budget(parts)?;
+    if count == 0 {
+        return Ok(serde_json::Value::String(message.to_owned()));
+    }
+    let max_bytes = astra_services::image_input::max_image_bytes().map_err(|_| {
+        image_part_error(
+            "ASTRA_IMAGE_MAX_BYTES must be a positive integer number of bytes",
+            "invalid_image_limit",
+        )
+    })?;
+    for part in image_parts(parts) {
+        validate_image_part(part, max_bytes)?;
+    }
+    if !execution.is_some_and(|execution| execution.supports_image_input) {
+        return Err(image_part_error(
+            "the selected model does not support image input",
+            "model_input_modality_unsupported",
+        ));
+    }
+    Ok(astra_services::image_input::user_content(message, parts))
+}
+
+#[cfg(test)]
+mod image_part_tests {
+    use super::{initial_user_content, validate_image_part};
+    use base64::Engine as _;
+    use serde_json::json;
+
+    const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    fn execution(supports_image_input: bool) -> astra_services::AdmittedModelExecution {
+        astra_services::AdmittedModelExecution {
+            supports_image_input,
+            usage_attestation: None,
+            inference_protocol: None,
+            responses_reasoning_history: None,
+            response_scope: None,
+            subscription: None,
+            admitted_at: std::time::Instant::now(),
+            price_snapshot: None,
+            offering_id: "offering".into(),
+            source_identity: None,
+            access_kind: astra_services::ModelAccessKind::AstraCloud,
+            execution_placement: astra_services::ModelExecutionPlacement::Server,
+            model_name: "model".into(),
+            wire_model_name: None,
+            api_key: String::new(),
+            base_url: String::new(),
+            provider: "openai".into(),
+            cache_capability: None,
+            thinking_capability: None,
+            fixed_temperature: None,
+            supported_reasoning_efforts: None,
+            thinking_protocol: None,
+            request_body_overrides: None,
+            context_window: None,
+            max_completion_tokens: None,
+            header_overrides: Default::default(),
+            completions_url_override: None,
+            request_timeout_ms: None,
+        }
+    }
+
+    fn image() -> serde_json::Value {
+        json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{TINY_PNG}")}})
+    }
+
+    #[test]
+    fn multimodal_message_contains_text_and_image_parts() {
+        let content =
+            initial_user_content("read this", &[image()], Some(&execution(true))).unwrap();
+        assert_eq!(content[0], json!({"type":"text","text":"read this"}));
+        assert_eq!(content[1], image());
+    }
+
+    #[test]
+    fn multiple_images_cannot_exceed_the_message_budget() {
+        let bytes = vec![0u8; astra_services::image_input::MAX_MESSAGE_IMAGE_BYTES / 2 + 1];
+        let payload = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let part = json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{payload}")}});
+        let err =
+            initial_user_content("", &[part.clone(), part], Some(&execution(true))).unwrap_err();
+        assert_eq!(
+            err.1.0.error_code.as_deref(),
+            Some("message_images_too_large")
+        );
+    }
+
+    #[test]
+    fn image_only_message_does_not_invent_a_text_part() {
+        let content = initial_user_content("", &[image()], Some(&execution(true))).unwrap();
+        assert_eq!(content.as_array().unwrap().len(), 1);
+        assert_eq!(content[0]["type"], "image_url");
+    }
+
+    #[test]
+    fn configured_image_size_limit_is_enforced() {
+        let part = image();
+        let decoded_len = base64::engine::general_purpose::STANDARD
+            .decode(TINY_PNG)
+            .unwrap()
+            .len();
+        assert!(validate_image_part(&part, decoded_len).is_ok());
+        let error = validate_image_part(&part, decoded_len - 1).unwrap_err();
+        assert_eq!(error.1.0.error_code.as_deref(), Some("image_too_large"));
+    }
+
+    #[test]
+    fn text_model_and_invalid_images_fail_before_provider_dispatch() {
+        let unsupported =
+            initial_user_content("", &[image()], Some(&execution(false))).unwrap_err();
+        assert_eq!(unsupported.0, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unsupported.1.0.error_code.as_deref(),
+            Some("model_input_modality_unsupported")
+        );
+        for url in [
+            "https://example.com/a.png".to_owned(),
+            "data:image/png;base64,!!".to_owned(),
+            "data:image/png;base64,AQID".to_owned(),
+            format!("data:image/jpeg;base64,{TINY_PNG}"),
+        ] {
+            let part = json!({"type":"image_url","image_url":{"url":url}});
+            let invalid = initial_user_content("", &[part], Some(&execution(true))).unwrap_err();
+            assert_eq!(
+                invalid.1.0.error_code.as_deref(),
+                Some("invalid_image_part"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_image_parts_and_plain_text_keep_the_legacy_shape() {
+        let content =
+            initial_user_content("plain", &[json!({"type":"text","text":"ignored"})], None)
+                .unwrap();
+        assert_eq!(content, json!("plain"));
+    }
+}
 
 /// Resolve the baseline before any model-dependent prompt construction.
 pub(crate) async fn admit_auto_model_request(

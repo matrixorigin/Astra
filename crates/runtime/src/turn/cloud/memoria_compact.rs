@@ -806,22 +806,6 @@ fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn message_user_text(m: &Value) -> Option<String> {
-    if !astra_turn_types::is_human_user_message(m) {
-        return None;
-    }
-    let c = m.get("content")?;
-    if let Some(s) = c.as_str() {
-        let t = s.trim();
-        return if t.is_empty() {
-            None
-        } else {
-            Some(t.to_string())
-        };
-    }
-    None
-}
-
 /// Truncate by Unicode scalar count (not bytes) so we never split a codepoint.
 fn truncate_chars_prefix(s: &str, max_chars: usize) -> String {
     let n = s.chars().count();
@@ -849,12 +833,6 @@ pub fn memoria_compact_retrieve_query(messages: &[Value]) -> String {
 
     let start = messages.len().saturating_sub(LOOKBACK_MESSAGES);
     let window = &messages[start..];
-
-    let user_focus = window
-        .iter()
-        .rev()
-        .find_map(message_user_text)
-        .map(|s| collapse_whitespace(&truncate_chars_prefix(&s, MAX_USER_CHARS)));
 
     let mut tool_names: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -889,8 +867,11 @@ pub fn memoria_compact_retrieve_query(messages: &[Value]) -> String {
 
     let mut parts: Vec<String> = Vec::new();
     parts.push("current session memory".to_string());
-    if let Some(u) = user_focus.filter(|s| !s.is_empty()) {
-        parts.push(format!("current user task: {u}"));
+    let user_focus = astra_turn_core::view::extract_latest_user_query(window);
+    let user_focus = user_focus.trim();
+    if !user_focus.is_empty() {
+        let focus = collapse_whitespace(&truncate_chars_prefix(user_focus, MAX_USER_CHARS));
+        parts.push(format!("current user task: {focus}"));
     }
     if !tool_names.is_empty() {
         parts.push(format!("recent tools: {}", tool_names.join(", ")));
@@ -1196,6 +1177,29 @@ mod tests {
             "query should mention recent tools: {q}"
         );
         assert!(q.contains("current session memory"));
+    }
+
+    #[test]
+    fn retrieve_query_uses_only_the_latest_human_turn_for_task_text() {
+        let image =
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
+        let query = |latest| {
+            memoria_compact_retrieve_query(&[user("old task"), latest, assistant("reply")])
+        };
+        assert_eq!(
+            query(
+                json!({"role": "user", "content": [image, {"type": "text", "text": "  new task  "}]})
+            ),
+            "current session memory. current user task: new task."
+        );
+        for latest in [
+            json!({"role": "user", "content": [image]}),
+            user("  "),
+            json!({"role": "user", "content": null}),
+            json!({"role": "user"}),
+        ] {
+            assert_eq!(query(latest), MEMORIA_RETRIEVE_QUERY_FALLBACK);
+        }
     }
 
     #[test]
@@ -1969,46 +1973,6 @@ mod tests {
     #[test]
     fn collapse_whitespace_only_whitespace() {
         assert_eq!(collapse_whitespace("   \t\n  "), "");
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // message_user_text
-    // ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn message_user_text_from_user() {
-        let m = user("hello world");
-        assert_eq!(message_user_text(&m), Some("hello world".into()));
-    }
-
-    #[test]
-    fn message_user_text_from_assistant() {
-        let m = assistant("response");
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    #[test]
-    fn message_user_text_empty_content() {
-        let m = json!({"role": "user", "content": ""});
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    #[test]
-    fn message_user_text_whitespace_only() {
-        let m = json!({"role": "user", "content": "   \n  "});
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    #[test]
-    fn message_user_text_null_content() {
-        let m = json!({"role": "user", "content": null});
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    #[test]
-    fn message_user_text_missing_content() {
-        let m = json!({"role": "user"});
-        assert_eq!(message_user_text(&m), None);
     }
 
     // ──────────────────────────────────────────────────────────

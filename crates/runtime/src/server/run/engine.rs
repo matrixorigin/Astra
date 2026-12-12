@@ -548,6 +548,7 @@ impl RunOwnerLeaseHeartbeat {
 pub struct RunStartContext {
     /// Exact original input, kept outside the bounded opening/status frames.
     pub original_input: Option<String>,
+    pub image_parts: Vec<serde_json::Value>,
     pub(crate) delegation_authority: crate::orchestration::DelegationAuthority,
     pub interaction_mode: RequestedTurnInteractionMode,
     pub interactive_client: Option<bool>,
@@ -613,6 +614,7 @@ impl Default for RunStartContext {
     fn default() -> Self {
         Self {
             original_input: None,
+            image_parts: Vec::new(),
             interaction_mode: RequestedTurnInteractionMode::Headless,
             interactive_client: None,
             turn_intent_policy: TurnIntentExecutionPolicy::default(),
@@ -2249,7 +2251,7 @@ impl RunEngine {
             opening
                 .as_mut()
                 .ok_or("Run input requires an immutable opening")?
-                .bind_input(input)?;
+                .bind_input_with_images(input, std::mem::take(&mut context.image_parts))?;
         }
         let record = DurableRunRecord {
             opening: opening.into(),

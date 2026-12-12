@@ -650,6 +650,7 @@ mod tests {
         astra_thin_client::SessionTranscriptPage {
             session_id: "session-1".into(),
             items: vec![astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: "session-1".into(),
                 item_seq: 10,

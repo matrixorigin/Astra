@@ -65,24 +65,20 @@ use astra_turn_core::{
 /// easy to buffer, replay in tests, and cross thread boundaries.
 #[derive(Debug, Clone)]
 pub(crate) enum AppEvent {
-    /// User-originated events (composer submit, future edits, …).
-    User(UserEvent),
+    /// A submitted message carries display metadata, never attachment bytes.
+    User(UserCell),
     /// Wire-originated events from the SSE host / model stream.
     Wire(Box<WireEvent>),
 }
 
 impl AppEvent {
+    pub(crate) fn user(text: String, image_count: usize) -> Self {
+        Self::User(UserCell::submitted(text).with_image_count(image_count))
+    }
+
     pub(crate) fn wire(event: WireEvent) -> Self {
         Self::Wire(Box::new(event))
     }
-}
-
-/// User-side sources. Today just composer submit; future candidates:
-/// Edit, Cancel, Retry.
-#[derive(Debug, Clone)]
-pub(crate) enum UserEvent {
-    /// User pressed Enter in the composer. Opens a new turn.
-    Submit(String),
 }
 
 /// Wire-side sources. Streaming tokens, tool lifecycle, turn end.
@@ -95,6 +91,11 @@ pub(crate) enum WireEvent {
         text: String,
     },
 
+    /// Complete assistant text confirmed by the exact reattached run.
+    RecoveredAnswer {
+        model_item_id: Option<String>,
+        text: String,
+    },
     /// Chunk of reasoning / thinking content. Separate from
     /// `AnswerDelta` so the cell types don't get muddled —
     /// ReasoningCell vs AssistantCell are different things.
@@ -177,6 +178,11 @@ pub(crate) enum WireEvent {
     /// System-level informational message. Rendered as `SystemCell::info` in scrollback.
     SystemInfo(String),
     ExplainAnalyze(astra_turn_types::ExplainAnalyzeEventV1),
+    ExplainAnalyzeRecovery {
+        run_id: String,
+        events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
+        complete: bool,
+    },
     ExplainAnalyzeSnapshot {
         events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
         delivery_degraded: bool,
@@ -1863,6 +1869,8 @@ pub(crate) struct ChatWidget {
     explain_analyze_events: Option<Vec<astra_turn_types::ExplainAnalyzeEventV1>>,
     /// Integrity failures reported by any confirmed snapshot of this turn.
     explain_analyze_delivery_degraded: bool,
+    /// Physical streams that disconnected and need an exact-run replay.
+    explain_analyze_detaches: std::collections::HashSet<String>,
     /// A streamed fact or gap has not been covered by a terminal snapshot.
     explain_analyze_snapshot_pending: bool,
     /// Whether Explain Analyze detail rows are expanded for the current UI
@@ -1951,6 +1959,7 @@ impl ChatWidget {
             late_reasoning: None,
             explain_analyze_events: None,
             explain_analyze_delivery_degraded: false,
+            explain_analyze_detaches: Default::default(),
             explain_analyze_snapshot_pending: false,
             explain_analyze_verbose: false,
             explain_analyze_report_format:
@@ -2866,8 +2875,9 @@ impl ChatWidget {
 
     fn commit_explain_analyze_projection(&mut self) {
         let pending = std::mem::take(&mut self.explain_analyze_snapshot_pending);
+        let detached = !std::mem::take(&mut self.explain_analyze_detaches).is_empty();
         let delivery_degraded =
-            std::mem::take(&mut self.explain_analyze_delivery_degraded) || pending;
+            std::mem::take(&mut self.explain_analyze_delivery_degraded) || pending || detached;
         let events = self.explain_analyze_events.take();
         if events.is_none() && !delivery_degraded {
             return;
@@ -3179,14 +3189,8 @@ impl ChatWidget {
     /// `active_cell`.
     pub fn handle_event(&mut self, ev: AppEvent) {
         match ev {
-            AppEvent::User(ue) => self.handle_user(ue),
+            AppEvent::User(cell) => self.on_user_submit(cell),
             AppEvent::Wire(we) => self.handle_wire(*we),
-        }
-    }
-
-    fn handle_user(&mut self, ev: UserEvent) {
-        match ev {
-            UserEvent::Submit(text) => self.on_user_submit(text),
         }
     }
 
@@ -3197,6 +3201,10 @@ impl ChatWidget {
                     self.active_root_run_id = Some(run_id);
                 }
             }
+            WireEvent::RecoveredAnswer {
+                model_item_id,
+                text,
+            } => self.on_recovered_answer(&text, model_item_id.as_deref()),
             WireEvent::AnswerDelta {
                 model_item_id,
                 text,
@@ -3282,6 +3290,30 @@ impl ChatWidget {
             WireEvent::SystemWarning(msg) => self.on_system_warning(msg),
             WireEvent::SystemInfo(msg) => self.on_system_info(msg),
             WireEvent::ExplainAnalyze(fact) => self.on_explain_analyze(fact),
+            WireEvent::ExplainAnalyzeRecovery {
+                run_id,
+                events,
+                complete,
+            } => {
+                if complete {
+                    let by_id: std::collections::HashMap<_, _> = events
+                        .iter()
+                        .map(|fact| (fact.event_id.as_str(), fact))
+                        .collect();
+                    let recovered = self.explain_analyze_events.as_ref().is_none_or(|existing| {
+                        existing
+                            .iter()
+                            .filter(|fact| fact.run_id == run_id)
+                            .all(|fact| by_id.get(fact.event_id.as_str()).copied() == Some(fact))
+                    });
+                    if recovered {
+                        self.explain_analyze_detaches.remove(&run_id);
+                    }
+                } else {
+                    self.explain_analyze_detaches.insert(run_id);
+                }
+                self.on_explain_analyze_snapshot(events, false);
+            }
             WireEvent::ExplainAnalyzeSnapshot {
                 events,
                 delivery_degraded,
@@ -3298,7 +3330,7 @@ impl ChatWidget {
 
     // ── Event handlers ───────────────────────────────────────────
 
-    fn on_user_submit(&mut self, text: String) {
+    fn on_user_submit(&mut self, cell: UserCell) {
         // A new user turn implicitly finalises any live cell — the
         // previous turn is over whether it committed itself cleanly
         // or not. This includes BOTH the single active_cell slot
@@ -3312,7 +3344,6 @@ impl ChatWidget {
         self.commit_explain_analyze_projection();
         self.drain_all_live_tasks();
         self.end_turn_agent_observation();
-        let cell = UserCell::submitted(text);
         self.commit_cell(Box::new(cell));
     }
 
@@ -3355,6 +3386,46 @@ impl ChatWidget {
         // observations. Terminal history remains available to the Workbench;
         // the durable server snapshot is the only bounded authority.
         self.agent_runs.mark_active_unconfirmed();
+    }
+
+    fn on_recovered_answer(&mut self, text: &str, id: Option<&str>) {
+        let mut remaining = text;
+        if let Some(id) = id {
+            // The durable projection preserves the model item identity. Only
+            // reconcile bytes already rendered for that exact item.
+            for cell in self.history.iter().skip(self.root_stream_history_start) {
+                if let Some(answer) = cell.as_any_ref().downcast_ref::<AssistantCell>()
+                    && answer.model_item_id.as_deref() == Some(id)
+                {
+                    remaining = remaining.strip_prefix(answer.source()).unwrap_or(remaining);
+                }
+            }
+        } else if !text.is_empty()
+            && self.active_cell.as_deref().is_some_and(|cell| {
+                cell.as_any_ref().is::<AssistantCell>() && cell.model_item_id().is_none()
+            })
+        {
+            // Without identity, preserve the partial cell and recovered answer
+            // separately instead of guessing from their text.
+            self.commit_active();
+        }
+
+        let active_reconciled = self
+            .active_cell
+            .as_mut()
+            .and_then(|cell| cell.as_any_mut().downcast_mut::<AssistantCell>())
+            .is_some_and(|answer| {
+                let same_item = id.is_some_and(|id| answer.model_item_id.as_deref() == Some(id));
+                if same_item {
+                    answer.reconcile_text(remaining);
+                    true
+                } else {
+                    false
+                }
+            });
+        if !active_reconciled && !remaining.is_empty() {
+            self.on_answer_delta(remaining, id);
+        }
     }
 
     fn on_answer_delta(&mut self, delta: &str, model_item_id: Option<&str>) {
@@ -5334,6 +5405,43 @@ mod tests {
     }
 
     #[test]
+    fn recovered_explain_snapshot_repairs_only_the_matching_detach() {
+        for detach_run in ["run-1", "different-run"] {
+            let mut widget = fresh();
+            let started = explain_turn_start();
+            let finished = explain_turn_finish();
+
+            widget.handle_event(AppEvent::wire(WireEvent::ExplainAnalyze(started.clone())));
+            widget.handle_event(AppEvent::wire(WireEvent::ExplainAnalyzeRecovery {
+                run_id: detach_run.into(),
+                events: vec![started.clone()],
+                complete: false,
+            }));
+            widget.handle_event(AppEvent::wire(WireEvent::ExplainAnalyzeRecovery {
+                run_id: "run-1".into(),
+                events: vec![started, finished],
+                complete: true,
+            }));
+            widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+            let explain = widget
+                .history
+                .iter()
+                .find_map(|cell| cell.as_any_ref().downcast_ref::<ExplainAnalyzeCell>())
+                .expect("recovered facts are committed to the transcript");
+            let frozen = history_cell_text(explain, 100);
+            assert!(
+                frozen.contains("End recorded") || frozen.contains("15ms"),
+                "{frozen}"
+            );
+            assert_eq!(
+                frozen.contains("incomplete"),
+                detach_run != "run-1",
+                "{frozen}"
+            );
+        }
+    }
+
+    #[test]
     fn explain_snapshot_integrity_failure_is_sticky_across_physical_rounds() {
         let mut widget = fresh();
         let started = explain_turn_start();
@@ -5422,6 +5530,271 @@ mod tests {
     }
 
     #[test]
+    fn recovered_answer_reconciles_displayed_prefix_using_model_identity() {
+        let mut widget = fresh();
+        for (id, text) in [("first", "Checking"), ("last", "Che")] {
+            widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+                model_item_id: Some(id.into()),
+                text: text.into(),
+            }));
+        }
+        for _ in 0..2 {
+            let event = crate::tui::stream_bridge::map_stream_event(
+                crate::cli::chat_stream::StreamEvent::RecoveredAnswer {
+                    model_item_id: Some("last".into()),
+                    text: "Checks finished".into(),
+                },
+            )
+            .unwrap();
+            widget.handle_event(translate(event, TurnContext::default()).unwrap());
+        }
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Checking", "Checks finished"]);
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_same_item_after_reasoning() {
+        let mut widget = fresh();
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: None,
+            text: "Check".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Che".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: None,
+            text: "late reasoning".into(),
+        }));
+        for _ in 0..2 {
+            let event = crate::tui::stream_bridge::map_stream_event(
+                crate::cli::chat_stream::StreamEvent::RecoveredAnswer {
+                    model_item_id: Some("item-1".into()),
+                    text: "Checks finished".into(),
+                },
+            )
+            .unwrap();
+            widget.handle_event(translate(event, TurnContext::default()).unwrap());
+        }
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answer: String = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answer, "Checks finished");
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_keyed_active_prefix() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Che".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id: Some("item-1".into()),
+            text: "Checks finished".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Checks finished"]);
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_keyed_committed_prefix() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Che".into(),
+        }));
+        widget.commit_active();
+        widget.handle_event(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id: Some("item-1".into()),
+            text: "Checks finished".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers.concat(), "Checks finished");
+    }
+
+    #[test]
+    fn recovered_answer_does_not_trim_across_agent_task() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Check".into(),
+        }));
+        widget.commit_active();
+        widget.commit_cell(Box::new(TaskCell::new_running("task-1", "Agent")));
+        widget.handle_event(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id: Some("item-2".into()),
+            text: "Checks finished".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Check", "Checks finished"]);
+    }
+
+    #[test]
+    fn recovered_answer_does_not_trim_prior_item_across_tool() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Check".into(),
+        }));
+        widget.handle_event(AppEvent::wire(tool_started("read_file", "before tool")));
+        widget.handle_event(AppEvent::wire(tool_completed(
+            "read_file",
+            "",
+            "completed",
+            1,
+            Some("done"),
+        )));
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-2".into()),
+            text: "Che".into(),
+        }));
+
+        let event = crate::tui::stream_bridge::map_stream_event(
+            crate::cli::chat_stream::StreamEvent::RecoveredAnswer {
+                model_item_id: Some("item-2".into()),
+                text: "Checks finished".into(),
+            },
+        )
+        .unwrap();
+        widget.handle_event(translate(event, TurnContext::default()).unwrap());
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Check", "Checks finished"]);
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_same_item_after_tool_and_reasoning() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Check".into(),
+        }));
+        widget.handle_event(AppEvent::wire(tool_started("read_file", "before tool")));
+        widget.handle_event(AppEvent::wire(tool_completed(
+            "read_file",
+            "",
+            "completed",
+            1,
+            Some("done"),
+        )));
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-2".into()),
+            text: "Che".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: None,
+            text: "late reasoning".into(),
+        }));
+
+        let event = crate::tui::stream_bridge::map_stream_event(
+            crate::cli::chat_stream::StreamEvent::RecoveredAnswer {
+                model_item_id: Some("item-2".into()),
+                text: "Checks finished".into(),
+            },
+        )
+        .unwrap();
+        widget.handle_event(translate(event, TurnContext::default()).unwrap());
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers.first(), Some(&"Check"));
+        assert_eq!(
+            answers.get(1..).unwrap_or_default().concat(),
+            "Checks finished"
+        );
+    }
+
+    #[test]
+    fn anonymous_recovery_does_not_infer_identity_from_matching_prefix() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: None,
+            text: "Che".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id: None,
+            text: "Checks finished".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Che", "Checks finished"]);
+    }
+
+    #[test]
     fn deferred_token_reconciliation_reaches_the_final_tui_answer() {
         let mut widget = fresh();
         widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
@@ -5496,7 +5869,7 @@ mod tests {
         assert!(before.contains(&handle), "{before}");
         assert!(before.contains("status=complete"), "{before}");
 
-        widget.handle_event(AppEvent::User(UserEvent::Submit("next turn".into())));
+        widget.handle_event(AppEvent::user("next turn".into(), 0));
 
         let after = crate::explain_analyze_artifact::latest_notice(&session_dir)
             .expect("latest artifact notice after submit")
@@ -5762,7 +6135,7 @@ mod tests {
         // Simulate a prior live assistant cell that never got
         // finalised (e.g. turn got interrupted).
         w.active_cell = Some(Box::new(AssistantCell::new_streaming()));
-        w.handle_event(AppEvent::User(UserEvent::Submit("hello".into())));
+        w.handle_event(AppEvent::user("hello".into(), 0));
         assert!(
             w.active_cell.is_none(),
             "UserSubmit must finalise any dangling live cell"
@@ -6962,7 +7335,7 @@ mod tests {
     #[test]
     fn turn_complete_emits_summary() {
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("hi".into())));
+        w.handle_event(AppEvent::user("hi".into(), 0));
         w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
             model_item_id: None,
             text: "answer".into(),
@@ -6992,7 +7365,7 @@ mod tests {
     #[test]
     fn turn_error_commits_system_error_cell() {
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("hi".into())));
+        w.handle_event(AppEvent::user("hi".into(), 0));
         w.handle_event(AppEvent::wire(WireEvent::TurnError(
             "<error>rate limited</error>".into(),
         )));
@@ -7035,8 +7408,8 @@ mod tests {
     #[test]
     fn drain_new_committed_returns_only_unflushed_cells() {
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("a".into())));
-        w.handle_event(AppEvent::User(UserEvent::Submit("b".into())));
+        w.handle_event(AppEvent::user("a".into(), 0));
+        w.handle_event(AppEvent::user("b".into(), 0));
         // First drain returns both new cells.
         let first = w.drain_new_committed();
         assert_eq!(first.len(), 2, "first drain covers all so far");
@@ -7046,7 +7419,7 @@ mod tests {
         assert!(second.is_empty(), "no new cells since first drain");
 
         // After another commit, only the delta.
-        w.handle_event(AppEvent::User(UserEvent::Submit("c".into())));
+        w.handle_event(AppEvent::user("c".into(), 0));
         let third = w.drain_new_committed();
         assert_eq!(third.len(), 1);
     }
@@ -7057,13 +7430,13 @@ mod tests {
         // reflush it into the terminal, the caller paints it once
         // and advances the watermark.
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("existing".into())));
+        w.handle_event(AppEvent::user("existing".into(), 0));
         w.mark_all_flushed();
         let out = w.drain_new_committed();
         assert!(out.is_empty(), "marked-flushed cells must not redraw");
 
         // New cells after the mark still surface.
-        w.handle_event(AppEvent::User(UserEvent::Submit("new".into())));
+        w.handle_event(AppEvent::user("new".into(), 0));
         let out = w.drain_new_committed();
         assert_eq!(out.len(), 1);
     }
@@ -7072,7 +7445,7 @@ mod tests {
     #[test]
     fn set_session_id_swaps_without_losing_history() {
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("before".into())));
+        w.handle_event(AppEvent::user("before".into(), 0));
         assert_eq!(w.history().len(), 1);
         w.set_session_id("new-sid");
         assert_eq!(w.session_id(), "new-sid");
@@ -7082,7 +7455,7 @@ mod tests {
     #[test]
     fn ephemeral_warning_is_visible_without_becoming_canonical_history() {
         let mut widget = ChatWidget::new("");
-        widget.handle_event(AppEvent::User(UserEvent::Submit("pending identity".into())));
+        widget.handle_event(AppEvent::user("pending identity".into(), 0));
 
         widget.commit_ephemeral_warning("history write failed");
 
@@ -7102,13 +7475,13 @@ mod tests {
         // History ends with non-User cells (assistant + summary);
         // lookup must still surface the most recent user message.
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("first".into())));
+        w.handle_event(AppEvent::user("first".into(), 0));
         w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
             model_item_id: None,
             text: "reply 1".into(),
         }));
         w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
-        w.handle_event(AppEvent::User(UserEvent::Submit("second".into())));
+        w.handle_event(AppEvent::user("second".into(), 0));
         w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
             model_item_id: None,
             text: "reply 2".into(),
@@ -7131,6 +7504,7 @@ mod tests {
         let mut w = fresh();
         let events = vec![
             TurnEvent::User {
+                image_count: 0,
                 ts: None,
                 text: "hi".into(),
             },
@@ -7539,7 +7913,7 @@ mod tests {
             }));
         }
         // Server drops without TurnComplete. User types a new message.
-        w.handle_event(AppEvent::User(UserEvent::Submit("next request".into())));
+        w.handle_event(AppEvent::user("next request".into(), 0));
         // Live register must be empty; the orphan agents are now in
         // history (finalized as Failed via TaskCell::finalize()).
         assert_eq!(
@@ -7614,7 +7988,7 @@ mod tests {
         );
 
         // Starting the next parent turn does not change child outcomes.
-        w.handle_event(AppEvent::User(UserEvent::Submit("next".into())));
+        w.handle_event(AppEvent::user("next".into(), 0));
         assert_eq!(
             w.agent_run_ids().len(),
             2,
@@ -7637,7 +8011,7 @@ mod tests {
         // No AgentControlCompleted — the stream dropped.
         assert_eq!(w.agent_run_ids().len(), 1, "agent is live");
 
-        w.handle_event(AppEvent::User(UserEvent::Submit("next".into())));
+        w.handle_event(AppEvent::user("next".into(), 0));
         assert_eq!(w.agent_run_ids(), vec!["stuck@id".to_string()]);
         let state = w.agent_run_state("stuck@id").unwrap();
         assert_eq!(state.status, AgentRunStatus::Starting);
@@ -11984,7 +12358,7 @@ mod tests {
         )]);
         widget.reconcile_local_agent_snapshot(&snapshot, &[]);
 
-        widget.handle_event(AppEvent::User(UserEvent::Submit("continue".into())));
+        widget.handle_event(AppEvent::user("continue".into(), 0));
 
         let state = widget.agent_run_state("reviewer@running").unwrap();
         assert_eq!(state.status, AgentRunStatus::Running);

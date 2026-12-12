@@ -6,14 +6,38 @@ use crate::server::{
 };
 use axum::Extension;
 
+/// A chunked upload can exceed the limit during extraction, before either
+/// handler runs. Give it the same rejection as an oversized Content-Length.
+pub(super) struct ChatBody(Bytes);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for ChatBody {
+    type Rejection = Response;
+
+    async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, Response> {
+        use axum::response::IntoResponse as _;
+        Bytes::from_request(request, state)
+            .await
+            .map(Self)
+            .map_err(|error| {
+                if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    chat_upload_too_large().into_response()
+                } else {
+                    error.into_response()
+                }
+            })
+    }
+}
+
 fn parse_chat_request_body(body: &Bytes) -> Result<ChatRequest, (StatusCode, Json<ErrorResponse>)> {
-    serde_json::from_slice(body).map_err(|error| {
+    let request: ChatRequest = serde_json::from_slice(body).map_err(|error| {
         error_response_coded(
             StatusCode::BAD_REQUEST,
             format!("invalid chat request JSON: {error}"),
             "chat_request_invalid",
         )
-    })
+    })?;
+    super::model_execution_admission::check_message_image_budget(&request.parts)?;
+    Ok(request)
 }
 
 #[cfg(test)]
@@ -219,7 +243,7 @@ pub(super) async fn chat_handler(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    ChatBody(body): ChatBody,
 ) -> Result<Json<ChatResponse>, (StatusCode, Json<ErrorResponse>)> {
     let principal = state
         .auth_service
@@ -228,7 +252,7 @@ pub(super) async fn chat_handler(
             external_request_descriptor(&method, &uri, &headers, "/chat", &body),
         )
         .await?;
-    let request = parse_chat_request_body(&body)?;
+    let request = parse_chat_request_body(&body).map_err(rejected_chat_attempt)?;
     if request.client_action_id.is_some() {
         return Err(error_response_coded(
             StatusCode::BAD_REQUEST,
@@ -283,7 +307,7 @@ pub(super) async fn chat_stream_handler(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    body: Bytes,
+    ChatBody(body): ChatBody,
 ) -> Response {
     let request_id = trace
         .as_ref()
@@ -2426,6 +2450,114 @@ mod chat_stream_lifecycle_tests {
                     sessions.created_requests().await.is_empty(),
                     "{route}: {text}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn image_only_chat_forwards_the_image_or_rejects_before_admission() {
+        use super::session_resolution_tests::RecordingSessionService;
+        use crate::server::{
+            model_execution_admission::inheritance_test_support::ServiceBackedOffering,
+            provider_test_support::{
+                ProviderGateway, ProviderResponse, ProviderScript, admitted_execution,
+            },
+            run::lifecycle::tests::test_service,
+        };
+        use serde_json::{Value, json};
+
+        let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}});
+        for (supported, part, rejection) in [
+            (true, image.clone(), None),
+            (
+                false,
+                image.clone(),
+                Some("model_input_modality_unsupported"),
+            ),
+            (
+                true,
+                json!({"type":"image_url","image_url":{"url":"data:image/png;base64,!!"}}),
+                Some("invalid_image_part"),
+            ),
+        ] {
+            for route in ["/chat/stream", "/chat"] {
+                let expected = image.clone();
+                let provider = ProviderGateway::start(vec![ProviderScript::new(
+                    "image-only chat",
+                    move |request| request.body["messages"].as_array().is_some_and(|messages| {
+                        messages.iter().any(|message| message["role"] == "user"
+                            && message["content"].as_array().is_some_and(|parts| parts.contains(&expected)))
+                    }),
+                    if rejection.is_some() { vec![] } else {
+                        vec![ProviderResponse::OpenAi(json!({
+                            "choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],
+                            "usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}
+                        }))]
+                    },
+                )]).await;
+                let mut execution = admitted_execution(&provider, "openai", "vision", None);
+                execution.supports_image_input = supported;
+                let payload = json!({"message":"","parts":[part],"model_selection":{"offering_id":execution.offering_id}});
+                let sessions = RecordingSessionService::default();
+                let lifecycle = Arc::new(
+                    test_service()
+                        .with_provider_observations(&Default::default())
+                        .with_model_service(Arc::new(ServiceBackedOffering::for_user(
+                            "u1", execution,
+                        ))),
+                );
+                let app = build_app(
+                    AppState::new(ServiceInfo::default(), Arc::new(StubHealthChecker))
+                        .with_auth_service(Arc::new(StubAuthService))
+                        .with_session_service(Arc::new(sessions.clone()))
+                        .with_run_lifecycle_service(lifecycle.clone()),
+                );
+                let response = app
+                    .oneshot(
+                        Request::post(route)
+                            .header("authorization", "Bearer good-token")
+                            .header("content-type", "application/json")
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let body = body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let reply = if route == "/chat" {
+                    serde_json::from_slice::<Value>(&body).unwrap()
+                } else {
+                    let mut events = sse_json_events(std::str::from_utf8(&body).unwrap());
+                    if rejection.is_none() {
+                        assert!(
+                            !events.iter().any(|event| matches!(
+                                event["type"].as_str(),
+                                Some("error" | "run_error")
+                            )),
+                            "{events:?}"
+                        );
+                    }
+                    events.remove(0)
+                };
+                if let Some(code) = rejection {
+                    assert_eq!(reply["error_code"], code, "{route}: {reply}");
+                    assert_eq!(reply["metadata"]["attempt_admission_state"], "rejected");
+                    assert!(sessions.created_requests().await.is_empty());
+                } else {
+                    assert!(status.is_success(), "{route}: {reply}");
+                    assert!(
+                        reply["run_id"].as_str().is_some_and(|id| !id.is_empty()),
+                        "{route}: {reply}"
+                    );
+                    assert!(
+                        lifecycle
+                            .drain_background_tasks(std::time::Duration::from_secs(10))
+                            .await
+                    );
+                }
+                provider.assert_complete();
             }
         }
     }

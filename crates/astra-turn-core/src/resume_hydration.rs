@@ -24,13 +24,8 @@ pub fn build_resume_hydration_hint_from_messages(
     messages: &[Value],
 ) -> Result<Option<String>, UserTurnSemanticsError> {
     let objective_context = objective_context_from_messages(messages)?;
-    astra_core::history_work::record_serialized_value(
-        astra_core::history_work::HistoryWorkSite::ResumeHintHistoryClone,
-        messages,
-    );
-    let prompt_messages = crate::prompt_facing::sanitize_prompt_facing_messages_with_turn_semantics(
-        messages.to_vec(),
-    );
+    let prompt_messages =
+        crate::prompt_facing::sanitize_prompt_facing_messages_with_turn_semantics(messages);
     build_resume_hydration_hint(&prompt_messages, Some(objective_context))
 }
 
@@ -276,7 +271,7 @@ fn prompt_entries(messages: &[Value]) -> Result<Vec<PromptEntry>, UserTurnSemant
         if !matches!(role, "user" | "assistant" | "system") {
             continue;
         }
-        let Some(text) = crate::prompt_facing::extract_text_content(message) else {
+        let Some(text) = crate::prompt_facing::summary_text(message) else {
             continue;
         };
         let text = normalize_ws(&text);
@@ -325,6 +320,24 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn resume_keeps_an_image_only_turn_even_without_earlier_text() {
+        let messages = [
+            json!({"role":"user","content":"old task"}),
+            json!({"role":"assistant","content":"old reply"}),
+            json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}),
+            json!({"role":"assistant","content":"image reply"}),
+        ];
+        for history in [&messages[..], &messages[2..]] {
+            let hint = build_resume_hydration_hint_from_messages(history)
+                .unwrap()
+                .unwrap();
+            assert!(hint.contains("latest_user_input: [Image-only user message]"));
+            assert!(hint.contains("last_assistant_state: image reply"));
+            assert!(!hint.contains("iVBORw0KGgo="));
+        }
+    }
 
     #[test]
     fn resume_hydration_builds_active_worklog_from_prior_task() {
@@ -377,9 +390,8 @@ mod tests {
             astra_turn_types::UserTurnSemantics::new(ObjectiveRelation::Continue, None),
         );
 
-        let prompt_tail = crate::prompt_facing::sanitize_prompt_facing_messages_with_turn_semantics(
-            messages.clone(),
-        );
+        let prompt_tail =
+            crate::prompt_facing::sanitize_prompt_facing_messages_with_turn_semantics(&messages);
         assert!(
             prompt_tail
                 .iter()

@@ -363,6 +363,7 @@ mod tests {
 
     fn item(index: usize) -> ModelListItem {
         ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: format!("offering-{index:03}"),

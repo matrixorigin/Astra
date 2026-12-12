@@ -2,6 +2,43 @@
 
 Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 
+## Clipboard images
+
+With an image-capable model selected, press Ctrl+V in the idle composer to attach
+a PNG, JPEG, WebP, or GIF. A terminal that forwards Cmd+V as a key event supports
+that shortcut as well. Each message accepts up to four images totaling 2 MiB
+before Base64 encoding. You can edit your draft while the clipboard is read.
+While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
+the attachment confirmation before sending or pasting another image. The
+composer shows the attachment count separately from the editable text.
+Ctrl+X removes all attached images and cancels a pending paste, keeping your text.
+Esc closes an open completion menu first. When the draft has focus, Esc or
+Ctrl+C discards it and cancels any pending clipboard read.
+
+On Linux, Astra uses `wl-paste` in a Wayland session and `xclip` on X11.
+If the selected clipboard has an invalid or oversized image, Astra reports
+the problem and leaves the draft unchanged.
+
+Browsing history keeps your unsent images with the draft. Press Down to return
+to it. Adding an image to a recalled message creates a new draft. Any earlier
+unfinished draft returns after you send or discard the new one. Sent messages
+recall only their text. Paste images again to resend them. The message heading
+shows the image count, including for image-only messages. The transcript
+records the count. The timeline and journal digest label image-only messages
+so you can distinguish them from background activity.
+
+When local conversation history is saved, it includes the submitted images
+for session resume. Images stay separate from editable text and previews.
+
+You can send an image without text. If the session is busy, it waits like any
+other message. If the server confirms it rejected the upload before execution,
+the composer restores the draft with its images. During a running turn, Enter
+and Ctrl+Q keep image drafts in place. Send them once the turn finishes.
+
+A text-only model can continue the conversation using its text history and a
+marker where an earlier image appeared. Select an image-capable model to use the
+saved images again while they remain in the conversation context.
+
 ## Stdio app server
 
 `astra serve stdio` accepts JSON-RPC requests over piped stdin/stdout. A
@@ -578,6 +615,42 @@ Unknown or ambiguous single-slash actions still report a command error.
 
 Older clients that always send a completion temperature must be upgraded before
 using an API-key Responses Offering.
+
+## Recovering an interrupted terminal connection
+
+If the interactive terminal loses its network connection after the Server has
+accepted a turn, keep the terminal open. Astra reconnects to the same run and
+checks its recorded result. Tool calls already dispatched are not resubmitted.
+Automatic observation lasts up to ten minutes and backs off between failed
+connections. While reconnecting, Astra continues to check for child tasks
+that need input, even if the main task sends no further updates. If a task
+needs approval or an answer, Astra checks its current status while continuing to
+receive events from the original run. If a status check fails temporarily,
+Astra checks again when the session view refreshes or the stream reconnects.
+A recorded final reply stays available if a status check times out.
+Reconnection restores task board updates, tool results, the confirmed tool
+count, and the last request's context usage when the Server records it.
+`/context` shows the recovered request's usage and includes fresh input,
+cache and output counts when the Server confirms them for that request.
+The reconnected terminal cannot grant approval or execute a local tool.
+A missing tool card alone does not interrupt recovery.
+
+If a recorded tool result has an unknown outcome, verify its effects before
+repeating it. Astra preserves the reported token totals even when the run fails
+and can still show a recovered partial reply. When Explain Analyze was enabled,
+Astra also checks whether the Server published the report.
+
+Press Ctrl+C during recovery to stop the original run. Keep the terminal open
+while Astra waits for confirmation. If the connection is unavailable, Astra
+retries the stop for up to ten minutes using the same account and run.
+Once the Server accepts the stop, Astra checks for settlement. If the run
+already finished, Astra retrieves its recorded reply when available.
+
+If the run was paused or requires an executor that disconnected, use
+`/session status` to inspect it. If the Server confirms completion but cannot
+supply the matching conversation revision, Astra keeps the recovered reply
+and reported tool outcomes locally. Use `/resume` to inspect the saved history
+before continuing.
 
 ## Workspace recovery
 

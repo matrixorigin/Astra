@@ -214,6 +214,8 @@ pub(crate) struct TranscriptResponse {
 
 #[derive(Serialize)]
 pub(crate) struct TranscriptItemResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_count: Option<std::num::NonZeroUsize>,
     pub model_item_id: Option<String>,
     pub session_id: String,
     pub item_seq: i64,
@@ -1045,6 +1047,7 @@ pub(super) fn decode_transcript_item(row: &impl RowExt) -> Result<TranscriptItem
         .map_err(|error| format!("decode transcript payload: {error}"))?
         .unwrap_or_default();
     Ok(TranscriptItemResponse {
+        image_count: payload.image_count,
         model_item_id: payload.model_item_id,
         session_id: session_row_string(row, "session_id")?,
         item_seq: session_row_i64(row, "item_seq")?,
@@ -4158,6 +4161,7 @@ mod tests {
 
     fn transcript_item(run_id: &str, item_seq: i64, content: &str) -> TranscriptItemResponse {
         TranscriptItemResponse {
+            image_count: None,
             model_item_id: None,
             session_id: "session-1".to_string(),
             item_seq,

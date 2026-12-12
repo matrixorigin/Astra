@@ -334,7 +334,7 @@ impl AgenticRunLifecycleService {
             _input_recovery_permit: None,
             authorized_session_ids: None,
             had_canonical_head: proof.receipt().authority.base_head.is_some(),
-            _weighted_permit: weighted,
+            weighted_permits: vec![weighted],
         };
         let mut heartbeat = None;
         let preparation = async {
@@ -658,13 +658,12 @@ impl AgenticRunLifecycleService {
             Some(run.run_generation),
             &facts.hooks,
         );
-        let opening_message = &run
+        let opening_input = run
             .opening
             .loaded()
             .map_err(invalid_resume)?
             .and_then(astra_services::runs::DurableRunOpening::input)
-            .ok_or_else(|| invalid_resume("original user input is missing"))?
-            .original_input;
+            .ok_or_else(|| invalid_resume("original user input is missing"))?;
         let mut state = Self::assemble_loop_state(environment, facts);
         if let Some(origins) = canonical.authorized_session_ids.as_ref() {
             host.set_private_reasoning_origins(origins.clone());
@@ -874,7 +873,7 @@ impl AgenticRunLifecycleService {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             agent_id: run.agent_id.clone(),
-            user_message: opening_message.clone(),
+            user_message: opening_input.into(),
             #[cfg(feature = "e2e-hooks")]
             test_post_loop_settlement_delay_ms: 0,
             host,

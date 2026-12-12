@@ -2329,6 +2329,15 @@ fn stream_event_notification(event: &StreamEvent) -> Option<(&'static str, Value
             );
             Some(("turn/explainAnalyze", params))
         }
+        StreamEvent::ExplainAnalyzeRecovery {
+            events, complete, ..
+        } => Some((
+            "turn/explainAnalyzeSnapshot",
+            serde_json::json!({
+                "events": events,
+                "deliveryDegraded": !complete,
+            }),
+        )),
         StreamEvent::ExplainAnalyzeSnapshot {
             events,
             delivery_degraded,

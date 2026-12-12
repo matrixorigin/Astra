@@ -55,13 +55,26 @@ enum HistoryEntry {
     Local(usize),
 }
 
+/// A suspended draft owns its attachments. Only text enters the editor or history.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ComposerDraft {
+    pub(crate) text: String,
+    pub(crate) images: Vec<serde_json::Value>,
+}
+
+impl ComposerDraft {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.images.is_empty()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ChatComposer {
     textarea: TextArea,
     history: Vec<String>,
     history_entry: Option<HistoryEntry>,
     history_search: Option<HistorySearch>,
-    draft: Option<String>,
+    draft: Option<ComposerDraft>,
     prompt_prefix: String,
     /// The outer layout can yield the decorative frame to live content on
     /// short terminals without changing the editing model.
@@ -77,6 +90,9 @@ pub(crate) struct ChatComposer {
     /// color so the user gets instant visual feedback that the message
     /// was accepted.
     last_submit_at: Option<Instant>,
+    /// Ordinary edits keep the in-flight paste. Replacing a draft drops it.
+    pending_image_read: Option<(uuid::Uuid, tokio_util::sync::DropGuard)>,
+    pub(crate) images: Vec<serde_json::Value>,
     /// On-disk history file. `None` when the home dir is undetermined
     /// (keeps the struct usable in tests without touching the FS).
     history_path: Option<PathBuf>,
@@ -116,6 +132,8 @@ impl ChatComposer {
             pasted_blobs: Vec::new(),
             paste_counter: 0,
             last_submit_at: None,
+            pending_image_read: None,
+            images: Vec::new(),
             history_path,
             file_writer: None,
         }
@@ -150,7 +168,11 @@ impl ChatComposer {
     }
 
     pub fn is_empty(&self) -> bool {
-        !self.is_history_search_active() && self.textarea.is_empty() && !self.paste_burst_active()
+        !self.is_history_search_active()
+            && self.textarea.is_empty()
+            && !self.paste_burst_active()
+            && !self.image_read_pending()
+            && !self.has_visible_images()
     }
 
     pub(crate) fn paste_burst_active(&self) -> bool {
@@ -188,51 +210,111 @@ impl ChatComposer {
             .is_some_and(|search| search.query.is_some())
     }
 
+    pub(crate) fn has_visible_images(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    pub(super) fn suspended_images(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|draft| !draft.images.is_empty())
+    }
+
+    pub(super) fn discard_images(&mut self) {
+        self.pending_image_read = None;
+        self.images.clear();
+        if let Some(draft) = &mut self.draft {
+            draft.images.clear();
+        }
+    }
+
+    /// Attaching to a recalled message makes it a new, editable draft.
+    /// Preserve any previous draft independently of the history cursor.
+    pub(super) fn attach_image(&mut self, part: serde_json::Value) -> Option<ComposerDraft> {
+        self.history_search = None;
+        self.history_entry = None;
+        self.images.push(part);
+        self.take_suspended_draft()
+    }
+
+    fn take_suspended_draft(&mut self) -> Option<ComposerDraft> {
+        let mut draft = self.draft.take().filter(|draft| !draft.is_empty())?;
+        if let std::borrow::Cow::Owned(text) = self.expand_pastes(&draft.text) {
+            draft.text = text;
+        }
+        Some(draft)
+    }
+
+    pub(crate) fn begin_image_read(
+        &mut self,
+    ) -> Option<(uuid::Uuid, tokio_util::sync::CancellationToken)> {
+        if self.pending_image_read.is_some() {
+            return None;
+        }
+        let id = uuid::Uuid::now_v7();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.pending_image_read = Some((id, cancel.clone().drop_guard()));
+        Some((id, cancel))
+    }
+
+    pub(crate) fn finish_image_read(&mut self, id: uuid::Uuid) -> bool {
+        self.pending_image_read
+            .take_if(|(pending, _)| *pending == id)
+            .is_some()
+    }
+
+    pub(crate) fn image_read_pending(&self) -> bool {
+        self.pending_image_read.is_some()
+    }
+
     pub fn clear_and_submit(&mut self) -> String {
-        let raw = self.textarea.text().to_string();
-        let expanded = self.expand_pastes(&raw).into_owned();
+        let expanded = self.expanded_raw_text().into_owned();
         // Submission is a semantic boundary, not just a key event. Keep
         // whitespace-only drafts out of the event loop and preserve them so
         // an accidental Enter cannot erase what the user typed.
         if expanded.trim().is_empty() {
             return String::new();
         }
-        // Dedup consecutive entries — typing the same command twice in a row
-        // shouldn't double up the history list.
-        if self.history.last() != Some(&expanded) {
-            self.history.push(expanded.clone());
-            self.persist_entry(&expanded);
-        }
-        self.textarea.clear();
-        self.history_search = None;
-        self.history_entry = None;
-        self.draft = None;
-        self.pasted_blobs.clear();
-        // Non-empty submits trigger a brief prefix flash. Empty submits
-        // should be no-ops visually — BottomPane already blocks them at
-        // the ComposerAction layer, but guard here too so future
-        // callers don't accidentally flash on nothing.
-        if !expanded.is_empty() {
-            self.last_submit_at = Some(Instant::now());
-        }
+        self.finish_submission(&expanded);
         expanded
+    }
+
+    pub(crate) fn take_image_submission(&mut self, text: String) -> ComposerDraft {
+        let images = std::mem::take(&mut self.images);
+        self.finish_submission(&text);
+        ComposerDraft { text, images }
+    }
+
+    fn finish_submission(&mut self, entry: &str) {
+        if !entry.trim().is_empty() && self.history.last().map(String::as_str) != Some(entry) {
+            self.history.push(entry.to_owned());
+            self.persist_entry(entry);
+        }
+        self.history_search = None;
+        self.finish_visible_draft();
+        self.last_submit_at = Some(Instant::now());
     }
 
     /// Transfer all unsent editing content before clearing its history/paste
     /// state. An unchanged recalled entry remains available in history.
-    pub(crate) fn take_recoverable_drafts(&mut self) -> Vec<String> {
+    pub(crate) fn take_recoverable_drafts(&mut self) -> Vec<ComposerDraft> {
+        self.pending_image_read = None;
         self.cancel_history_search();
         let raw = self.textarea.take_text();
         let visible = self.expand_pastes(&raw).into_owned();
         let mut drafts = Vec::with_capacity(2);
-        if !visible.is_empty() && !self.matches_recalled_entry(&visible) {
-            drafts.push(visible);
+        if self.has_visible_images()
+            || (!visible.is_empty() && !self.matches_recalled_entry(&visible))
+        {
+            drafts.push(ComposerDraft {
+                text: visible,
+                images: std::mem::take(&mut self.images),
+            });
         }
-        if let Some(raw) = self.draft.take() {
-            let suspended = self.expand_pastes(&raw).into_owned();
-            if !suspended.is_empty() && !drafts.contains(&suspended) {
-                drafts.push(suspended);
-            }
+        if let Some(draft) = self.take_suspended_draft()
+            && !drafts.contains(&draft)
+        {
+            drafts.push(draft);
         }
         self.history_entry = None;
         self.pasted_blobs.clear();
@@ -246,10 +328,20 @@ impl ChatComposer {
     pub(super) fn clear_draft_at(&mut self, now: Instant) {
         self.cancel_history_search_at(now);
         self.textarea.cancel_pending_paste_at(now);
-        self.textarea.clear();
+        self.finish_visible_draft();
+    }
+
+    fn finish_visible_draft(&mut self) {
+        self.pending_image_read = None;
         self.history_entry = None;
-        self.draft = None;
-        self.pasted_blobs.clear();
+        self.images.clear();
+        if let Some(draft) = self.draft.take().filter(|draft| !draft.images.is_empty()) {
+            self.textarea.set_text(&draft.text);
+            self.images = draft.images;
+        } else {
+            self.textarea.clear();
+            self.pasted_blobs.clear();
+        }
     }
 
     /// Handle a bracketed-paste event. Multi-line pastes are collapsed to
@@ -441,6 +533,7 @@ impl ChatComposer {
     }
 
     pub fn set_text(&mut self, text: &str) {
+        self.pending_image_read = None;
         self.cancel_history_search();
         self.textarea.set_text(text);
     }
@@ -541,6 +634,11 @@ impl ChatComposer {
             .desired_height(inner_w)
             .saturating_add(vertical_chrome)
             .clamp(vertical_chrome + 1, if framed { 6 } else { 4 })
+    }
+
+    fn can_submit(&self) -> bool {
+        !self.image_read_pending()
+            && (self.has_visible_images() || !self.textarea.text().trim().is_empty())
     }
 
     pub(super) fn is_explicit_followup_key(key: KeyEvent) -> bool {
@@ -759,7 +857,8 @@ impl ChatComposer {
             return;
         }
         let query = input.trim();
-        self.history_search = if self.pasted_blobs.is_empty()
+        self.history_search = if !self.has_visible_images()
+            && self.pasted_blobs.is_empty()
             && !query.is_empty()
             && !query.starts_with(['/', '!', '$'])
             && !input.contains(['\n', '\r', '\t'])
@@ -797,7 +896,7 @@ impl ChatComposer {
         }
     }
 
-    fn accept_history_match(&mut self) -> Option<Vec<String>> {
+    fn accept_history_match(&mut self) -> Option<Vec<ComposerDraft>> {
         let search = self.history_search.as_ref()?;
         let index = search.match_index?;
         let entry = search.entries.get(index)?.clone();
@@ -809,12 +908,9 @@ impl ChatComposer {
         } else {
             // Complete the visible query and keep any draft suspended by
             // Up/Down history navigation available for later editing.
-            self.draft
-                .take()
-                .filter(|draft| !draft.is_empty())
-                .into_iter()
-                .collect()
+            self.take_suspended_draft().into_iter().collect()
         };
+        self.pending_image_read = None;
         self.textarea.set_text(&text);
         self.history_entry = Some(entry);
         Some(drafts)
@@ -934,7 +1030,7 @@ impl ChatComposer {
             // still buffered. A due burst can join this submission; an
             // ongoing burst stays in the composer for a later keypress.
             self.flush_paste_burst_at(now);
-            return if self.textarea.paste_burst_active() || self.textarea.text().trim().is_empty() {
+            return if self.textarea.paste_burst_active() || !self.can_submit() {
                 ComposerAction::Consumed
             } else {
                 ComposerAction::QueueFollowUp
@@ -949,10 +1045,18 @@ impl ChatComposer {
             self.textarea.flush_pending_paste_at(now);
             return ComposerAction::OpenExternalEditor;
         }
+        if key.code == KeyCode::Char('x')
+            && key.modifiers == KeyModifiers::CONTROL
+            && (self.has_visible_images() || self.image_read_pending())
+        {
+            self.pending_image_read = None;
+            self.images.clear();
+            return ComposerAction::Edited;
+        }
         let before = (self.textarea.text().len(), self.textarea.cursor_byte());
         match self.textarea.handle_key_at(key, now) {
             TextAreaAction::Submit => {
-                if self.textarea.text().trim().is_empty() {
+                if !self.can_submit() {
                     ComposerAction::Consumed
                 } else {
                     ComposerAction::Submit
@@ -1005,16 +1109,20 @@ impl ChatComposer {
             Some(index) => index - 1,
             None => {
                 let raw = self.textarea.take_text();
-                self.draft = Some(if self.matches_recalled_entry(&raw) {
-                    String::new()
-                } else {
-                    raw
+                self.draft = Some(ComposerDraft {
+                    text: if self.matches_recalled_entry(&raw) {
+                        String::new()
+                    } else {
+                        raw
+                    },
+                    images: std::mem::take(&mut self.images),
                 });
                 self.history.len() - 1
             }
         };
         self.history_search = None;
         self.history_entry = Some(HistoryEntry::Local(index));
+        self.pending_image_read = None;
         self.textarea.set_text(&self.history[index]);
     }
 
@@ -1022,6 +1130,7 @@ impl ChatComposer {
         let Some(index) = self.browsed_history_index().map(|index| index + 1) else {
             return;
         };
+        self.pending_image_read = None;
         if let Some(text) = self.history.get(index) {
             self.history_entry = Some(HistoryEntry::Local(index));
             self.textarea.set_text(text);
@@ -1031,7 +1140,8 @@ impl ChatComposer {
                 .draft
                 .take()
                 .expect("draft suspended during history navigation");
-            self.textarea.set_text(&draft);
+            self.textarea.set_text(&draft.text);
+            self.images = draft.images;
         }
     }
 
@@ -1329,7 +1439,7 @@ impl ChatComposer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ComposerAction {
-    Recall(Vec<String>),
+    Recall(Vec<ComposerDraft>),
     Edited,
     Submit,
     QueueFollowUp,

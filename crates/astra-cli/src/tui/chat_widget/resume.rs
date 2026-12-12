@@ -302,12 +302,12 @@ fn canonical_root_turn_events(
         }
         match role {
             Some("user") => {
-                if let Some(content) = message.get("content").and_then(serde_json::Value::as_str)
-                    && !content.is_empty()
-                {
+                let (text, image_count) = crate::tui::multimodal::journal_user_content(&message);
+                if !text.is_empty() || image_count > 0 {
                     out.push(TurnEvent::User {
                         ts: Some(event.ts),
-                        text: content.to_string(),
+                        text,
+                        image_count,
                     });
                 }
                 if let Some(rows) = audit_only.remove(&run_id) {
@@ -533,6 +533,36 @@ mod tests {
         assert!(!text.contains("child-only"), "{text}");
         assert!(!text.contains("retry must not win"), "{text}");
         session_journal::set_journal_content_redact_override(None);
+    }
+
+    #[test]
+    fn canonical_journal_restores_image_only_and_mixed_user_turns() {
+        let messages = [
+            serde_json::json!({"role":"user","content":"","image_count":2}),
+            serde_json::json!({"role":"user","content":[
+                {"type":"text","text":"describe"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}
+            ]}),
+            serde_json::json!({"role":"user","content":""}),
+        ];
+        let journal = messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                JournalEvent::transcript_item("session", "run", "root", index as u64 + 1, message)
+                    .unwrap()
+            })
+            .collect();
+        let events = canonical_root_turn_events(journal, HashMap::new());
+        assert!(
+            matches!(
+                events.as_slice(),
+                [TurnEvent::User { text: first, image_count: 2, .. },
+                 TurnEvent::User { text: second, image_count: 1, .. }]
+                    if first.is_empty() && second == "describe"
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]

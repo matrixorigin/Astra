@@ -42,6 +42,7 @@ mod markdown_render;
 mod mention_menu;
 mod model_control;
 mod model_setup;
+mod multimodal;
 pub(crate) mod path_style;
 mod permission_control;
 mod plan_mode;
