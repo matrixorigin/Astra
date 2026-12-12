@@ -1617,6 +1617,7 @@ export type RuntimeSessionListParams = {
 };
 
 export type RuntimeTranscriptItemResponse = {
+  image_count?: number;
   source_event_id?: string | null;
   session_id: string;
   item_seq: number;
@@ -1643,7 +1644,7 @@ export type RuntimeConversationResponse = {
   session: RuntimeSessionResponse;
   selected_root: { run_id: string; status: string; waiting_for: string | null; created_at: string; client_message_id?: string } | null;
   items: Array<({ kind: "raw"; failure?: RuntimeConversationFailure; context_not_saved?: boolean | null } & RuntimeTranscriptItemResponse) | {
-    kind: "opening"; id: string; run_id: string; source_event_id: string; created_at: string; content: string;
+    kind: "opening"; image_count?: number; id: string; run_id: string; source_event_id: string; created_at: string; content: string;
   } | {
     kind: "failure"; id: string; run_id: string; created_at: string; failure: RuntimeConversationFailure;
   } | {

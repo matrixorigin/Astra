@@ -7242,13 +7242,19 @@ fn local_transcript_item(
         .and_then(|value| serde_json::from_value(value).ok());
     let source_event_id =
         (!payload.source_event_id.trim().is_empty()).then_some(payload.source_event_id);
+    let (content, image_count) = if role == "user" {
+        super::multimodal::journal_user_content(&payload.message)
+    } else {
+        (local_transcript_content(&payload.message), 0)
+    };
     Some(astra_thin_client::SessionTranscriptItem {
+        image_count: (image_count > 0).then_some(image_count),
         model_item_id: payload.model_item_id,
         session_id: session_id.to_string(),
         item_seq,
         run_id: Some(payload.run_id),
         role,
-        content: local_transcript_content(&payload.message),
+        content,
         reasoning_status: reasoning.as_ref().map(|_| "done".to_string()),
         reasoning,
         tool_calls: local_transcript_tool_calls(&payload.message),
@@ -7365,6 +7371,7 @@ fn local_root_tool_observations(
                 .into_iter()
                 .collect();
             Some(astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: session_id.to_string(),
                 item_seq: 0,
@@ -21264,6 +21271,7 @@ mod tests {
         content: &str,
     ) -> astra_thin_client::SessionTranscriptItem {
         astra_thin_client::SessionTranscriptItem {
+            image_count: None,
             model_item_id: None,
             session_id: "session-1".into(),
             item_seq,
@@ -21488,7 +21496,7 @@ mod tests {
         };
         let first = event(
             1,
-            serde_json::json!({"role": "user", "content": "review this branch"}),
+            serde_json::json!({"role": "user", "content": [{"type":"text","text":"review this branch"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]}),
         );
         let second = event(
             2,
@@ -21567,6 +21575,7 @@ mod tests {
         );
         assert_eq!(older.items[0].role, "user");
         assert_eq!(older.items[0].content, "review this branch");
+        assert_eq!(older.items[0].image_count, Some(1));
         assert_eq!(
             older.items[1].reasoning.as_deref(),
             Some("inspect the execution boundary")
@@ -21695,6 +21704,7 @@ mod tests {
         let local_page = astra_thin_client::SessionTranscriptPage {
             session_id: "session-1".into(),
             items: vec![astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: "session-1".into(),
                 item_seq: 7,
@@ -21849,6 +21859,7 @@ mod tests {
         let local_page = astra_thin_client::SessionTranscriptPage {
             session_id: "session-1".into(),
             items: vec![astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: "session-1".into(),
                 item_seq: 7,
@@ -29110,6 +29121,7 @@ mod tests {
             next_before_seq: None,
             has_more: false,
             items: vec![astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 session_id: "session-1".into(),
                 run_id: Some("root".into()),
                 model_item_id: None,

@@ -137,6 +137,8 @@ pub struct RunUserIntentResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionTranscriptItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_count: Option<usize>,
     /// Physical model response represented by this item, not a stream watermark.
     pub model_item_id: Option<String>,
     pub session_id: String,

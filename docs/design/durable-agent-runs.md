@@ -452,7 +452,11 @@ ordinary idempotency identity is updated in place. Handoff replay uses immutable
 stored bytes, and historical handoff references keep their original generation
 and custody-tail validation rules.
 
-The immutable Run opening owns the raw submitted user text. The handoff retains
+The immutable Run opening owns the submitted text and image parts. Conversation
+and transcript reads expose the original text and an optional positive
+`image_count`, including when the text is empty. Transcript rows never duplicate
+image bytes. A background wake with neither text nor images produces no user row.
+The handoff retains
 the loop's current input, which steering may replace, without another audit-input
 copy. Restore reads the original text from that verified opening. The payload
 has no compatibility path for retired Controller reservations or duplicate input.

@@ -302,16 +302,7 @@ fn canonical_root_turn_events(
         }
         match role {
             Some("user") => {
-                let content = &message["content"];
-                let image_count = match content.as_array() {
-                    Some(parts) => astra_services::image_input::image_parts(parts).count(),
-                    None => message["image_count"]
-                        .as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .unwrap_or(0),
-                };
-                let text = astra_turn_core::prompt_facing::extract_text_content(&message)
-                    .unwrap_or_default();
+                let (text, image_count) = crate::tui::multimodal::journal_user_content(&message);
                 if !text.is_empty() || image_count > 0 {
                     out.push(TurnEvent::User {
                         ts: Some(event.ts),

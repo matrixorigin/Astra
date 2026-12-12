@@ -4412,7 +4412,7 @@ fn bind_execution_owner_generation(state: &mut AgenticLoopState, owner_generatio
 }
 
 pub(crate) use persistence::{
-    CanonicalLoopAppend, CanonicalTerminalSettlement, PostLoopPersistContext,
+    CanonicalLoopAppend, CanonicalTerminalSettlement, PostLoopPersistContext, TranscriptInput,
     TranscriptPersistItem, TranscriptPersistPayload,
     append_session_transcript_items_admitted_in_tx,
     build_run_turn_complete_event_with_interruption, materialize_server_run_transcript_evidence,
@@ -5380,7 +5380,7 @@ struct OwnedBackgroundExecution {
     run_id: String,
     explain: bool,
     agent_id: Option<String>,
-    user_message: String,
+    user_message: TranscriptInput,
     #[cfg(feature = "e2e-hooks")]
     test_post_loop_settlement_delay_ms: u64,
     host: server_loop_host::ServerAgenticLoopHost,
@@ -16396,6 +16396,7 @@ impl AgenticRunLifecycleService {
         let mut edge_profile =
             Self::edge_profile_with_skill_listing(&edge_context, &request_constraints);
         let runtime_reconciliation = is_runtime_reconciliation_request(&request);
+        let image_count = super::binding_resolution::run_opening_images(&request).count();
         let reconciliation_update = runtime_reconciliation.then(|| {
             let update = edge_profile_texts(&edge_profile, EDGE_PROFILE_KEY_RUNTIME_REQUIRED_TEXTS)
                 .join("\n\n");
@@ -17384,9 +17385,9 @@ impl AgenticRunLifecycleService {
                 explain: request.explain,
                 agent_id: request.agent_id,
                 user_message: if runtime_reconciliation {
-                    String::new()
+                    TranscriptInput::default()
                 } else {
-                    request.message
+                    TranscriptInput::new(request.message, image_count)
                 },
                 #[cfg(feature = "e2e-hooks")]
                 test_post_loop_settlement_delay_ms: request
@@ -26600,7 +26601,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                     .as_ref()
                     .and_then(|engine| engine.owner_lease_duration()),
                 trace_context,
-                user_message: &config.task,
+                user_message: &TranscriptInput::new(&config.task, 0),
                 include_terminal_assistant: durable_run_status_is_terminal(durable_status),
             };
             let terminal_authority = owner_lease_heartbeat

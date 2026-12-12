@@ -206,6 +206,23 @@ async function stream() {
     { params: Promise.resolve({ chatId: "session" }) });
 }
 
+it("restores image counts on committed messages and pending input without rewriting text", async () => {
+  const runtime = setup();
+  const snapshot = conversation();
+  snapshot.items = [
+    { kind: "raw", session_id: "session", item_seq: 1, run_id: "prior", role: "user",
+      content: "describe", image_count: 2 },
+    { kind: "opening", id: "input:run", run_id: "run", source_event_id: "source:run",
+      created_at: session.created_at, content: "", image_count: 1 },
+  ];
+  runtime.sdk.getSessionConversation.mockResolvedValue(snapshot);
+  const detail = await getChatHydrated("owner", "session");
+  expect(detail?.messages.filter(message => message.role === "user")).toMatchObject([
+    { content: "describe", imageCount: 2 },
+    { content: "", imageCount: 1 },
+  ]);
+});
+
 it("hydrates an opening-only Run and actually resumes its stream to completion", async () => {
   const runtime = setup();
   expect((await getChatHydrated("owner", "session"))?.activeRun?.nextEventIndex).toBe(0);

@@ -17,6 +17,19 @@ pub(crate) struct ClipboardImageReadEvent {
     pub(crate) result: Result<(serde_json::Value, String), String>,
 }
 
+pub(super) fn journal_user_content(message: &Value) -> (String, usize) {
+    let content = &message["content"];
+    let image_count = match content.as_array() {
+        Some(parts) => astra_services::image_input::image_parts(parts).count(),
+        None => message["image_count"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
+    };
+    let text = astra_turn_core::prompt_facing::extract_text_content(message).unwrap_or_default();
+    (text, image_count)
+}
+
 fn image_part(image: &ClipboardImage) -> Value {
     let mut url = format!("data:{};base64,", image.mime);
     url.reserve(image.bytes.len().div_ceil(3) * 4);
