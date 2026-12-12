@@ -16415,44 +16415,51 @@ impl AgenticRunLifecycleService {
             );
         }
 
+        let needs_server_workspace = request_uses_server_workspace(&request);
+        if needs_server_workspace {
+            // Reject deterministic input errors before persisting an opening.
+            // Provisioning itself still requires the durable session slot.
+            validate_workspace_id(&session_id).map_err(|_| {
+                server_workspace_provision_error(ServerWorkspaceProvisionError::InvalidSessionId)
+            })?;
+        }
         let cloud_provision_request =
             cloud_workspace_provision_request_from_request(&request, &run_id)?;
 
         // No-file Server control and authenticated remote bindings are already
         // known. Capture their exact contract in the opening transaction instead
         // of claiming the Run and opening a second transaction to repeat it.
-        let initial_execution =
-            if cloud_provision_request.is_none() && !request_uses_server_workspace(&request) {
-                let bindings = Self::complete_execution_binding(
+        let initial_execution = if cloud_provision_request.is_none() && !needs_server_workspace {
+            let bindings = Self::complete_execution_binding(
+                &request,
+                &runtime_capabilities,
+                resolve_request_execution_bindings_without_server_workspace(
                     &request,
-                    &runtime_capabilities,
-                    resolve_request_execution_bindings_without_server_workspace(
+                    &edge_context.edge_profile,
+                )
+                .map(|(workspace, executor)| {
+                    ExecutionBindingSnapshot::inferred(workspace, executor)
+                }),
+            )?;
+            match bindings {
+                Some(bindings) => {
+                    let facts = self.prepare_initial_execution_facts(
+                        &user_id,
                         &request,
-                        &edge_context.edge_profile,
-                    )
-                    .map(|(workspace, executor)| {
-                        ExecutionBindingSnapshot::inferred(workspace, executor)
-                    }),
-                )?;
-                match bindings {
-                    Some(bindings) => {
-                        let facts = self.prepare_initial_execution_facts(
-                            &user_id,
-                            &request,
-                            &session_id,
-                            &run_id,
-                            None,
-                            Some(&bindings),
-                            &request_constraints,
-                            initial_user_content.take(),
-                        )?;
-                        Some((bindings, facts))
-                    }
-                    None => None,
+                        &session_id,
+                        &run_id,
+                        None,
+                        Some(&bindings),
+                        &request_constraints,
+                        initial_user_content.take(),
+                    )?;
+                    Some((bindings, facts))
                 }
-            } else {
-                None
-            };
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let mut root_start = self.shared_pool.as_ref().map(|_| RootTurnStartParticipant {
             service: self,
@@ -16737,20 +16744,11 @@ impl AgenticRunLifecycleService {
                 .as_ref()
                 .map(|record| PathBuf::from(&record.root_or_volume_ref));
 
-            let server_workspace =
-                if cloud_workspace_record.is_none() && request_uses_server_workspace(&request) {
-                    match self
-                        .provision_persisted_server_workspace(&user_id, &session_id, &run_id)
-                        .await
-                    {
-                        Ok(workspace) => Some(workspace),
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    None
-                };
+            let server_workspace = if needs_server_workspace {
+                Some(self.provision_persisted_server_workspace(&user_id, &session_id, &run_id).await?)
+            } else {
+                None
+            };
             let bindings_committed_at_start = initial_execution.is_some();
             let (execution_bindings, mut facts) = if let Some((bindings, facts)) = initial_execution
             {
@@ -17480,7 +17478,10 @@ impl AgenticRunLifecycleService {
                     delivery.host_event_bridge.abort();
                     let _ = delivery.progress_bridge.stop_and_drain().await;
                 }
-                if committed && let Some(record) = cloud_workspace_record.as_ref() {
+                if !committed {
+                    return Err(error);
+                }
+                if let Some(record) = cloud_workspace_record.as_ref() {
                     self.cleanup_cloud_workspace_after_failed_start(
                         &user_id,
                         &session_id,
@@ -17490,31 +17491,24 @@ impl AgenticRunLifecycleService {
                     )
                     .await;
                 }
-                if committed {
-                    // Preparation rejected the Run before any executor launched.
-                    // The terminal event commit leaves its opening lease in
-                    // place, so explicitly release this exact generation
-                    // before allowing the caller to resume the conversation.
-                    drop(owner_lease_heartbeat.take());
-                    if let Err(error) = self
-                        .run_engine
-                        .store()
-                        .release_owner_lease(&user_id, &session_id, &run_id, generation)
-                        .await
-                    {
-                        tracing::warn!(target: "astra_runtime::run_lifecycle", %run_id,
-                            error = %error, "failed to release lease after run preparation failure");
-                    }
+                // No executor launched. Release only the opening generation
+                // whose terminal transition was committed above.
+                drop(owner_lease_heartbeat.take());
+                if let Err(error) = self
+                    .run_engine
+                    .store()
+                    .release_owner_lease(&user_id, &session_id, &run_id, generation)
+                    .await
+                {
+                    tracing::warn!(target: "astra_runtime::run_lifecycle", %run_id,
+                        error = %error, "failed to release lease after run preparation failure");
                 }
-                if committed {
-                    return Ok(NewRunPreparation::Failed(ChatRunRecord {
-                        session_id,
-                        run_id,
-                        status: STATUS_FAILED.to_owned(),
-                        explain: None,
-                    }));
-                }
-                Err(error)
+                Ok(NewRunPreparation::Failed(ChatRunRecord {
+                    session_id,
+                    run_id,
+                    status: STATUS_FAILED.to_owned(),
+                    explain: None,
+                }))
             }
         }
     }

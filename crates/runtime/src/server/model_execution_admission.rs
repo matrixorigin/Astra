@@ -4,14 +4,16 @@ use astra_core::ErrorResponse;
 use astra_server_types::{ModelAdmissionResponseV1, ModelAdmissionResultV1, ModelAdmissionSlotV1};
 use astra_services::{
     AdmittedModelExecution, ModelService,
+    image_input::{
+        MAX_IMAGE_PARTS, MAX_MESSAGE_IMAGE_BYTES, MESSAGE_IMAGE_LIMIT_NOTICE, image_parts,
+        message_image_usage,
+    },
     runs::{ResolvedModelSelection, RuntimeAuthRequest, RuntimeCapabilityDescriptorRequest},
 };
 use astra_turn_types::ModelSelection;
 use axum::{Json, http::StatusCode};
 
 use crate::error_response_coded;
-
-const MAX_IMAGE_PARTS: usize = astra_services::image_input::MAX_IMAGE_PARTS;
 
 fn image_part_error(
     message: &'static str,
@@ -20,10 +22,10 @@ fn image_part_error(
     error_response_coded(StatusCode::BAD_REQUEST, message, code)
 }
 
-fn normalized_image_part(
+fn validate_image_part(
     part: &serde_json::Value,
     max_image_bytes: usize,
-) -> Result<serde_json::Value, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     use base64::Engine as _;
 
     let object = part
@@ -103,35 +105,19 @@ fn normalized_image_part(
             "invalid_image_part",
         ));
     }
-    Ok(serde_json::json!({
-        "type": "image_url",
-        "image_url": {"url": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))}
-    }))
-}
-
-fn image_parts(parts: &[serde_json::Value]) -> impl Iterator<Item = &serde_json::Value> + Clone {
-    parts.iter().filter(|part| part["type"] == "image_url")
+    Ok(())
 }
 
 pub(super) fn check_message_image_budget(
     parts: &[serde_json::Value],
 ) -> Result<usize, (StatusCode, Json<ErrorResponse>)> {
-    use astra_services::image_input::{
-        MAX_MESSAGE_IMAGE_BYTES, MESSAGE_IMAGE_LIMIT_NOTICE, decoded_payload_bytes,
-    };
-    let images = image_parts(parts);
-    let count = images.clone().count();
+    let (count, total) = message_image_usage(parts);
     if count > MAX_IMAGE_PARTS {
         return Err(image_part_error(
             "At most 4 images are allowed per message.",
             "too_many_images",
         ));
     }
-    let total = images
-        .clone()
-        .filter_map(|part| part["image_url"]["url"].as_str()?.split_once(','))
-        .map(|(_, payload)| decoded_payload_bytes(payload))
-        .fold(0usize, usize::saturating_add);
     if total > MAX_MESSAGE_IMAGE_BYTES {
         return Err(image_part_error(
             MESSAGE_IMAGE_LIMIT_NOTICE,
@@ -152,33 +138,33 @@ pub(crate) fn initial_user_content(
     if count == 0 {
         return Ok(serde_json::Value::String(message.to_owned()));
     }
-    let images = image_parts(parts);
     let max_bytes = astra_services::image_input::max_image_bytes().map_err(|_| {
         image_part_error(
             "ASTRA_IMAGE_MAX_BYTES must be a positive integer number of bytes",
             "invalid_image_limit",
         )
     })?;
-    let mut images = images
-        .map(|part| normalized_image_part(part, max_bytes))
-        .collect::<Result<Vec<_>, _>>()?;
+    for part in image_parts(parts) {
+        validate_image_part(part, max_bytes)?;
+    }
     if !execution.is_some_and(|execution| execution.supports_image_input) {
         return Err(image_part_error(
             "the selected model does not support image input",
             "model_input_modality_unsupported",
         ));
     }
-    let mut content = Vec::with_capacity(images.len() + usize::from(!message.is_empty()));
+    let mut content = Vec::with_capacity(count + usize::from(!message.is_empty()));
     if !message.is_empty() {
         content.push(serde_json::json!({"type": "text", "text": message}));
     }
-    content.append(&mut images);
+    // Exact shape, declared MIME and canonical Base64 were checked above.
+    content.extend(image_parts(parts).cloned());
     Ok(serde_json::Value::Array(content))
 }
 
 #[cfg(test)]
 mod image_part_tests {
-    use super::{initial_user_content, normalized_image_part};
+    use super::{initial_user_content, validate_image_part};
     use base64::Engine as _;
     use serde_json::json;
 
@@ -226,15 +212,7 @@ mod image_part_tests {
         let content =
             initial_user_content("read this", &[image()], Some(&execution(true))).unwrap();
         assert_eq!(content[0], json!({"type":"text","text":"read this"}));
-        assert_eq!(content[1]["type"], "image_url");
-        assert!(
-            content[1]
-                .pointer("/image_url/url")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .starts_with("data:image/png;base64,")
-        );
+        assert_eq!(content[1], image());
     }
 
     #[test]
@@ -264,8 +242,8 @@ mod image_part_tests {
             .decode(TINY_PNG)
             .unwrap()
             .len();
-        assert!(normalized_image_part(&part, decoded_len).is_ok());
-        let error = normalized_image_part(&part, decoded_len - 1).unwrap_err();
+        assert!(validate_image_part(&part, decoded_len).is_ok());
+        let error = validate_image_part(&part, decoded_len - 1).unwrap_err();
         assert_eq!(error.1.0.error_code.as_deref(), Some("image_too_large"));
     }
 
@@ -278,16 +256,20 @@ mod image_part_tests {
             unsupported.1.0.error_code.as_deref(),
             Some("model_input_modality_unsupported")
         );
-        let invalid = initial_user_content(
-            "",
-            &[json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}})],
-            Some(&execution(true)),
-        )
-        .unwrap_err();
-        assert_eq!(
-            invalid.1.0.error_code.as_deref(),
-            Some("invalid_image_part")
-        );
+        for url in [
+            "https://example.com/a.png".to_owned(),
+            "data:image/png;base64,!!".to_owned(),
+            "data:image/png;base64,AQID".to_owned(),
+            format!("data:image/jpeg;base64,{TINY_PNG}"),
+        ] {
+            let part = json!({"type":"image_url","image_url":{"url":url}});
+            let invalid = initial_user_content("", &[part], Some(&execution(true))).unwrap_err();
+            assert_eq!(
+                invalid.1.0.error_code.as_deref(),
+                Some("invalid_image_part"),
+                "{url}"
+            );
+        }
     }
 
     #[test]
@@ -1492,30 +1474,3 @@ where
 #[cfg(test)]
 #[path = "model_execution_admission_test_support.rs"]
 pub(crate) mod inheritance_test_support;
-
-#[cfg(test)]
-mod image_byte_validation_tests {
-    use super::*;
-
-    const TINY_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-
-    fn part(mime: &str, payload: &str) -> serde_json::Value {
-        serde_json::json!({
-            "type": "image_url",
-            "image_url": {"url": format!("data:{mime};base64,{payload}")}
-        })
-    }
-
-    #[test]
-    fn accepts_a_real_png_and_rejects_non_image_bytes() {
-        assert!(normalized_image_part(&part("image/png", TINY_PNG), 1024 * 1024).is_ok());
-        let error = normalized_image_part(&part("image/png", "AQID"), 1024 * 1024).unwrap_err();
-        assert_eq!(error.1.0.error_code.as_deref(), Some("invalid_image_part"));
-    }
-
-    #[test]
-    fn rejects_bytes_that_do_not_match_the_declared_mime() {
-        let error = normalized_image_part(&part("image/jpeg", TINY_PNG), 1024 * 1024).unwrap_err();
-        assert_eq!(error.1.0.error_code.as_deref(), Some("invalid_image_part"));
-    }
-}

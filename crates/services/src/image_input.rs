@@ -10,12 +10,33 @@ pub const MESSAGE_IMAGE_LIMIT_NOTICE: &str =
     "Images in one message can total at most 2 MiB. Resize the image or send fewer images.";
 
 /// Size of a padded Base64 payload. Admission separately checks its syntax.
-pub fn decoded_payload_bytes(payload: &str) -> usize {
+fn decoded_payload_bytes(payload: &str) -> usize {
     (payload.len() / 4 * 3).saturating_sub(if payload.ends_with("==") {
         2
     } else {
         usize::from(payload.ends_with('='))
     })
+}
+
+pub fn image_parts(parts: &[serde_json::Value]) -> impl Iterator<Item = &serde_json::Value> {
+    parts.iter().filter(|part| part["type"] == "image_url")
+}
+
+/// Count even malformed image parts. Admission validates their shape and Base64
+/// separately, after the inexpensive aggregate size check.
+pub fn message_image_usage(parts: &[serde_json::Value]) -> (usize, usize) {
+    let mut count = 0;
+    let mut bytes = 0usize;
+    for part in image_parts(parts) {
+        count += 1;
+        if let Some((_, payload)) = part["image_url"]["url"]
+            .as_str()
+            .and_then(|url| url.split_once(','))
+        {
+            bytes = bytes.saturating_add(decoded_payload_bytes(payload));
+        }
+    }
+    (count, bytes)
 }
 
 pub const BASE_CHAT_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -99,11 +120,18 @@ mod tests {
             assert!(parse_max_image_bytes(Some(invalid)).is_err(), "{invalid}");
         }
     }
-}
 
-#[cfg(test)]
-mod body_budget_tests {
-    use super::*;
+    #[test]
+    fn message_budget_counts_images_and_accounts_for_individual_padding() {
+        let parts = serde_json::json!([
+            {"type":"text","text":"abc"},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AQ=="}},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AQI="}},
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}},
+            {"type":"image_url"}
+        ]);
+        assert_eq!(message_image_usage(parts.as_array().unwrap()), (4, 6));
+    }
 
     #[test]
     fn route_budget_covers_default_single_and_multi_image_requests() {
@@ -112,11 +140,6 @@ mod body_budget_tests {
         assert!(budget < 8 * 1024 * 1024);
         assert!(chat_body_bytes_for_limit(1024) < budget);
     }
-}
-
-#[cfg(test)]
-mod image_format_tests {
-    use super::*;
 
     #[test]
     fn detects_all_supported_formats_and_rejects_other_bytes() {

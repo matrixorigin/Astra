@@ -328,26 +328,21 @@ async fn run_clipboard_output_candidate(
 fn parse_macos_image_output(output: &[u8]) -> Result<ClipboardImage, String> {
     let text = std::str::from_utf8(output)
         .map_err(|_| "osascript returned non-UTF-8 image data".to_string())?;
-    let data_start = text
-        .find("data ")
+    let data = text
+        .trim()
+        .strip_prefix("«data ")
+        .and_then(|data| data.strip_suffix('»'))
+        .and_then(|data| data.split_at_checked(4))
+        .filter(|(kind, _)| kind.is_ascii())
+        .map(|(_, data)| data)
         .ok_or_else(|| "osascript did not return image data".to_string())?;
-    let hex_start = data_start + "data ".len() + 4; // Four-character AppleEvent type.
-    let hex_end = text[hex_start..]
-        .find('»')
-        .map(|offset| hex_start + offset)
-        .unwrap_or(text.len());
-    let hex: String = text[hex_start..hex_end]
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect();
-    if !hex.len().is_multiple_of(2) {
-        return Err("osascript returned truncated hexadecimal image data".to_string());
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for offset in (0..hex.len()).step_by(2) {
-        let high = hex_nibble(hex.as_bytes()[offset])?;
-        let low = hex_nibble(hex.as_bytes()[offset + 1])?;
-        bytes.push((high << 4) | low);
+    let mut hex = data.bytes().filter(|byte| !byte.is_ascii_whitespace());
+    let mut bytes = Vec::with_capacity(data.len() / 2);
+    while let Some(high) = hex.next() {
+        let low = hex
+            .next()
+            .ok_or("osascript returned truncated hexadecimal image data")?;
+        bytes.push((hex_nibble(high)? << 4) | hex_nibble(low)?);
     }
     decode_supported_image(bytes)
 }
@@ -439,6 +434,19 @@ mod tests {
             .expect("macOS image");
         assert_eq!(mac.mime, "image/png");
         assert_eq!(mac.bytes, b"\x89PNG\r\n\x1a\n");
+
+        for invalid in [
+            "«data ",
+            "«data P»",
+            "«data PNG中»",
+            "«data PNGf1»",
+            "«data PNGf89504E470D0A1A0A",
+        ] {
+            assert!(
+                parse_macos_image_output(invalid.as_bytes()).is_err(),
+                "{invalid}"
+            );
+        }
 
         let windows = parse_base64_image_output(
             format!("{}\r\n", STANDARD.encode(b"\x89PNG\r\n\x1a\n")).as_bytes(),

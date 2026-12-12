@@ -24013,14 +24013,30 @@ async fn preparation_failure_keeps_lease_until_terminal_commit_and_releases_sess
             source: None,
             authority: None,
         });
-        let failure = if streaming {
-            err(svc.stream_chat("user-1".into(), request).await)
+        // The opening is already durable. Both clients must learn which Run
+        // failed, so that they do not resubmit an accepted message.
+        let admitted_id = if streaming {
+            let stream = ok(svc.stream_chat("user-1".into(), request).await);
+            let events = crate::server::run::handlers::transform_stream_run_events_for_client(
+                &stream.run_id,
+                stream.events,
+            );
+            let terminal = events
+                .iter()
+                .find(|event| event["type"] == "run_finished")
+                .expect("replay the committed failure");
+            assert_eq!(terminal["run_id"], stream.run_id);
+            assert_eq!(terminal["status"], STATUS_FAILED);
+            assert_eq!(terminal["error_code"], "pre_spawn_failure");
+            stream.run_id
         } else {
-            err(svc.create_run("user-1".into(), request).await)
+            let record = ok(svc.create_run("user-1".into(), request).await);
+            assert_eq!(record.status, STATUS_FAILED);
+            record.run_id
         };
-        assert_eq!(failure.0, StatusCode::SERVICE_UNAVAILABLE);
         let runs = ok(svc.list_runs_cursor("user-1".into(), 10, None).await);
         assert_eq!(runs.runs.len(), 1);
+        assert_eq!(runs.runs[0].run_id, admitted_id);
         assert_eq!(runs.runs[0].status, STATUS_FAILED);
         let run = svc
             .run_engine
@@ -24247,11 +24263,11 @@ fn refused_activation_logs_stage_and_identity_without_claiming_expiry() {
 }
 
 #[tokio::test]
-async fn create_run_rejects_invalid_server_workspace_session_id() {
+async fn invalid_server_workspace_session_id_is_rejected_before_admission() {
     let svc = test_service();
-    let mut req = test_request("hi");
-    req.session_id = Some("../../".into());
-    req.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
+    let mut request = test_request("hi");
+    request.session_id = Some("../../".into());
+    request.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
         kind: astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox,
         display_name: None,
         root: None,
@@ -24259,34 +24275,20 @@ async fn create_run_rejects_invalid_server_workspace_session_id() {
         authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
     });
 
-    let err = err(svc.create_run("user-1".into(), req).await);
-
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        err.1.0.detail,
-        "Invalid session_id for server workspace provisioning"
-    );
-}
-
-#[tokio::test]
-async fn stream_chat_rejects_invalid_server_workspace_session_id() {
-    let svc = test_service();
-    let mut req = test_request("hi");
-    req.session_id = Some("../../".into());
-    req.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
-        kind: astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox,
-        display_name: None,
-        root: None,
-        source: None,
-        authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
-    });
-
-    let err = err(svc.stream_chat("user-1".into(), req).await);
-
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        err.1.0.detail,
-        "Invalid session_id for server workspace provisioning"
+    for error in [
+        err(svc.create_run("user-1".into(), request.clone()).await),
+        err(svc.stream_chat("user-1".into(), request).await),
+    ] {
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.1.0.detail,
+            "Invalid session_id for server workspace provisioning"
+        );
+    }
+    assert!(
+        ok(svc.list_runs_cursor("user-1".into(), 10, None).await)
+            .runs
+            .is_empty()
     );
 }
 

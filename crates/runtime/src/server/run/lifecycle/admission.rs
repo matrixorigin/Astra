@@ -95,12 +95,12 @@ pub(super) fn pre_spawn_failure_terminal_events(
     terminal["data"]["error"] = json!(message);
     terminal["data"]["error_code"] = json!(error_code);
     terminal["data"]["error_kind"] = json!("server_error");
-    terminal["data"]["source"] = json!(if failure_code
-        == PreSpawnFailureCode::WeightedSessionAdmissionRejected
-    {
-        "run_preparation"
-    } else {
-        "pre_admission"
+    terminal["data"]["source"] = json!(match failure_code {
+        PreSpawnFailureCode::RunAdmissionTimeout | PreSpawnFailureCode::RunAdmissionClosed =>
+            "pre_admission",
+        PreSpawnFailureCode::PreSpawnFailure
+        | PreSpawnFailureCode::SessionContextNeedsRepair
+        | PreSpawnFailureCode::WeightedSessionAdmissionRejected => "run_preparation",
     });
     [
         json!({

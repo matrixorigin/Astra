@@ -9911,8 +9911,9 @@ pub(crate) async fn run_tui_session(
         guard.resize_pending.clone(),
         guard.alternate_screen.clone(),
     );
-    let clipboard_image_tx = event_stream.clipboard_image_sender();
-    let mut deferred_clipboard_image_events = std::collections::VecDeque::new();
+    // Only the idle loop owns the session draft. A completion during a turn
+    // stays in this bounded channel until that owner can apply it.
+    let (clipboard_image_tx, mut clipboard_image_rx) = tokio::sync::mpsc::channel(1);
     let (startup_effect_tx, mut startup_effect_rx) = tokio::sync::mpsc::channel(4);
     let mut startup_observation_tasks = Vec::with_capacity(3);
     {
@@ -11021,6 +11022,16 @@ pub(crate) async fn run_tui_session(
                 apply_startup_ui_effect(effect, &mut bottom_pane);
                 frame_requester.schedule_frame();
             }
+            Some(event) = clipboard_image_rx.recv() => {
+                if let Some(cell) = crate::tui::multimodal::apply_clipboard_image_read(
+                    &mut state, &mut bottom_pane, event,
+                ) {
+                    chat_widget.commit_system(cell);
+                    let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                    flush_chat_widget(&mut guard, &mut chat_widget, width);
+                    frame_requester.schedule_frame();
+                }
+            }
             Some(ev) = event_stream.next() => {
                 let runtime_notification_event = matches!(ev, TuiEvent::RuntimeNotificationTurn);
                 if runtime_notification_event
@@ -11090,34 +11101,7 @@ pub(crate) async fn run_tui_session(
                         )
                         .await;
                 }
-                let mut deferred_clipboard_image_applied = false;
-                while let Some(event) = deferred_clipboard_image_events.pop_front() {
-                    let cell = crate::tui::multimodal::apply_clipboard_image_read(
-                        &mut state,
-                        &mut bottom_pane,
-                        event,
-                    );
-                    chat_widget.commit_system(cell);
-                    deferred_clipboard_image_applied = true;
-                }
-                if deferred_clipboard_image_applied {
-                    let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                    flush_chat_widget(&mut guard, &mut chat_widget, width);
-                    frame_requester.schedule_frame();
-                }
                 match ev {
-                    TuiEvent::ClipboardImageRead(event) => {
-                        let cell = crate::tui::multimodal::apply_clipboard_image_read(
-                            &mut state,
-                            &mut bottom_pane,
-                            event,
-                        );
-                        chat_widget.commit_system(cell);
-                        let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                        flush_chat_widget(&mut guard, &mut chat_widget, width);
-                        frame_requester.schedule_frame();
-                        continue;
-                    }
                     event @ (TuiEvent::Key(..) | TuiEvent::QueuedSubmission(_)) => {
                         let runtime_notification_submission =
                             runtime_notification_event && runtime_notification_turn_pending;
@@ -11170,17 +11154,16 @@ pub(crate) async fn run_tui_session(
                             continue;
                         }
                         let draft_focused = !bottom_pane.has_active_view() && !bottom_pane.composer.is_history_search_active();
-                        let image_draft_parked = state.draft_image_marker.as_ref()
+                        let image_draft_parked = bottom_pane.composer.draft_image_marker.as_ref()
                             .is_some_and(|marker| bottom_pane.has_parked_draft_containing(marker));
                         if draft_focused && (key.code == crossterm::event::KeyCode::Esc ||
                             (key.code == crossterm::event::KeyCode::Char('c') && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)))
                             && !image_draft_parked
-                            && (!state.pending_image_parts.is_empty() || state.clipboard_image_request_id.is_some())
+                            && (!state.pending_image_parts.is_empty() || bottom_pane.composer.image_read_pending())
                         {
-                            state.draft_image_marker = None;
+                            bottom_pane.composer.draft_image_marker = None;
                             state.pending_image_parts.clear();
-                            state.clipboard_image_request_id = None;
-                            bottom_pane.composer.set_text("");
+                            bottom_pane.composer.clear_draft();
                             chat_widget.commit_system(history_cell::system::SystemCell::info("Draft and attached images discarded."));
                             let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
                             flush_chat_widget(&mut guard, &mut chat_widget, width);
@@ -11202,18 +11185,14 @@ pub(crate) async fn run_tui_session(
                                 frame_requester.schedule_frame();
                                 continue;
                             }
-                            let request_id = uuid::Uuid::now_v7().to_string();
-                            let draft_revision = bottom_pane.composer.draft_revision();
-                            state.clipboard_image_request_id = Some((request_id.clone(), draft_revision));
+                            let Some(request_id) = bottom_pane.composer.begin_image_read() else {
+                                continue;
+                            };
+                            crate::tui::multimodal::clear_removed_images(&mut state, &mut bottom_pane);
                             let session_id = state.session_id.clone();
                             let attachment_epoch = state.session_attachment_epoch;
-                            let draft_text = bottom_pane.composer.text().to_string();
-                            if state.draft_image_marker.as_ref().is_some_and(|marker| !draft_text.contains(marker)) {
-                                state.draft_image_marker = None;
-                                state.pending_image_parts.clear();
-                            }
-                            let original_parts = state.pending_image_parts.clone();
-                            let mut parts = original_parts.clone();
+                            let (image_count, attached_bytes) =
+                                astra_services::image_input::message_image_usage(&state.pending_image_parts);
                             let model_name = astra_core::model_override::normalize_model_override(
                                 state.model.as_deref(),
                             )
@@ -11228,30 +11207,21 @@ pub(crate) async fn run_tui_session(
                             let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
                             let catalog_api = api.clone();
                             let tx = clipboard_image_tx.clone();
-                            let frame = frame_requester.clone();
                             tokio::spawn(async move {
-                                let result = crate::tui::multimodal::attach_clipboard_image(
-                                    &mut parts, model_name.as_deref(), offering_id.as_deref(),
+                                let result = crate::tui::multimodal::read_clipboard_image(
+                                    image_count, attached_bytes, model_name.as_deref(), offering_id.as_deref(),
                                     catalog, &catalog_api, auth.as_ref(),
                                 ).await;
-                                let event = crate::tui::event::ClipboardImageReadEvent {
+                                let event = crate::tui::multimodal::ClipboardImageReadEvent {
                                     request_id,
                                     session_id,
                                     attachment_epoch,
-                                    draft_revision,
-                                    original_parts,
                                     model_name,
                                     offering_id,
-                                    result: result.map(|message| (parts, message)),
+                                    result,
                                 };
                                 let _ = tx.send(event).await;
-                                frame.schedule_frame();
                             });
-                            chat_widget.commit_system(history_cell::system::SystemCell::info(
-                                "Reading clipboard image in the background…",
-                            ));
-                            let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                            flush_chat_widget(&mut guard, &mut chat_widget, width);
                             frame_requester.schedule_frame();
                             continue;
                         }
@@ -11362,18 +11332,7 @@ pub(crate) async fn run_tui_session(
                         ) {
                             continue;
                         }
-                        if crate::tui::multimodal::clipboard_image_paste_blocks_submission(state.clipboard_image_request_id.as_ref().map(|(_, revision)| *revision), &bottom_pane, key) {
-                            chat_widget.commit_system(history_cell::system::SystemCell::info(
-                                "Wait for the clipboard image to finish loading, then send your draft.",
-                            ));
-                            let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                            flush_chat_widget(&mut guard, &mut chat_widget, width);
-                            frame_requester.schedule_frame();
-                            continue;
-                        }
-                        let bottom_pane_action = if runtime_notification_submission
-
-                        {
+                        let bottom_pane_action = if runtime_notification_submission {
                             BottomPaneAction::SubmitInput(String::new())
                         } else {
                             bottom_pane.handle_session_key_at(key, input_at, chat_widget.history())
@@ -11422,7 +11381,7 @@ pub(crate) async fn run_tui_session(
                                 let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
 
                                 // Only a marker still present in the submitted draft authorizes its images.
-                                let image_marker = state.draft_image_marker.as_ref()
+                                let image_marker = bottom_pane.composer.draft_image_marker.as_ref()
                                     .filter(|marker| !runtime_notification_submission && !queued_replay && text.contains(marker.as_str())).cloned();
                                 let original_image_draft = image_marker.as_ref().map(|_| text.clone());
                                 let text = if let Some(marker) = &image_marker {
@@ -12099,7 +12058,6 @@ pub(crate) async fn run_tui_session(
                                         let turn_session_id = state.session_id.clone();
                                         let turn_worktree_owner = state.worktree_owner.clone();
                                         let turn_session_attachment_epoch = state.session_attachment_epoch;
-                                        let pending_clipboard_draft_revision = state.clipboard_image_request_id.as_ref().map(|(_, revision)| *revision);
                                         let mut live_session_attachment_epoch = turn_session_attachment_epoch;
                                         let native_delivery_refresh = state.native_delivery_refresh_handle();
                                         let turn_permission_policy = state.perm_manager.subscribe_permission_policy();
@@ -12610,10 +12568,6 @@ pub(crate) async fn run_tui_session(
                                                 // single owner that resolves any queued input.
                                                 Some(tev) = event_stream.next() => {
                                                     match tev {
-                                                        TuiEvent::ClipboardImageRead(event) => {
-                                                            deferred_clipboard_image_events.push_back(event);
-                                                            frame_requester.schedule_frame();
-                                                        }
                                                         TuiEvent::Key(k, input_at) => {
                                                             if !bottom_pane.has_active_view() && k.code == crossterm::event::KeyCode::Char('v')
                                                                 && k.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SUPER) {
@@ -12732,15 +12686,6 @@ pub(crate) async fn run_tui_session(
                                                             // During turn: composer stays usable.
                                                             // Enter queues a user intent against the active run.
                                                             // Ctrl+C interrupts.
-                                                            if crate::tui::multimodal::clipboard_image_paste_blocks_submission(pending_clipboard_draft_revision, &bottom_pane, k) {
-                                                                chat_widget.commit_system(history_cell::system::SystemCell::info(
-                                                                    "Wait for the clipboard image to finish loading, then send your draft.",
-                                                                ));
-                                                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                                                                flush_chat_widget(&mut guard, &mut chat_widget, width);
-                                                                frame_requester.schedule_frame();
-                                                                continue;
-                                                            }
                                                             let action = bottom_pane.handle_session_key_at(k, input_at, chat_widget.history());
                                                             if queue_explicit_active_followup(
                                                                 &action,
@@ -14052,7 +13997,7 @@ pub(crate) async fn run_tui_session(
                                             chat_widget.commit_system(history_cell::system::SystemCell::info(
                                                 "Message was not sent. Your draft and its images have been kept for retry."));
                                         } else {
-                                            state.draft_image_marker = None;
+                                            bottom_pane.composer.draft_image_marker = None;
                                         }
                                         state.image_submission = None;
                                         state.turn_image_submission_id = None;

@@ -1,37 +1,28 @@
+use astra_services::image_input::{
+    MAX_IMAGE_PARTS, MAX_MESSAGE_IMAGE_BYTES, MESSAGE_IMAGE_LIMIT_NOTICE,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use crate::cli::clipboard::ClipboardImage;
 
-pub(crate) const MAX_DRAFT_IMAGES: usize = astra_services::image_input::MAX_IMAGE_PARTS;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct InteractiveSubmission {
-    pub(crate) text: String,
-    pub(crate) images: Vec<ClipboardImage>,
+#[derive(Debug)]
+pub(crate) struct ClipboardImageReadEvent {
+    pub(crate) request_id: uuid::Uuid,
+    pub(crate) session_id: Option<String>,
+    pub(crate) attachment_epoch: u64,
+    pub(crate) model_name: Option<String>,
+    pub(crate) offering_id: Option<String>,
+    pub(crate) result: Result<(serde_json::Value, String), String>,
 }
 
-impl InteractiveSubmission {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.images.is_empty()
-    }
-
-    pub(crate) fn image_parts(&self) -> Vec<Value> {
-        self.images.iter().map(image_part).collect()
-    }
-}
-
-pub(crate) fn image_part(image: &ClipboardImage) -> Value {
-    json!({
-        "type": "image_url",
-        "image_url": {
-            "url": format!(
-                "data:{};base64,{}",
-                image.mime,
-                STANDARD.encode(&image.bytes)
-            )
-        }
-    })
+fn image_part(image: &ClipboardImage) -> Value {
+    let mut url = format!("data:{};base64,", image.mime);
+    url.reserve(image.bytes.len().div_ceil(3) * 4);
+    STANDARD.encode_string(&image.bytes, &mut url);
+    let mut part = json!({"type": "image_url", "image_url": {}});
+    part["image_url"]["url"] = Value::String(url);
+    part
 }
 
 fn model_supports_image_input(
@@ -48,14 +39,20 @@ fn model_supports_image_input(
     selected_model.map(|model| model.supports_image_input)
 }
 
-pub(crate) async fn attach_clipboard_image(
-    pending_parts: &mut Vec<Value>,
+pub(crate) async fn read_clipboard_image(
+    image_count: usize,
+    attached_bytes: usize,
     current_model: Option<&str>,
     current_offering_id: Option<&str>,
     cached_catalog: Option<Vec<astra_services::ModelListItemResponse>>,
     api: &astra_thin_client::ThinClient,
     auth: Option<&crate::cli::session::session_runtime::AdmittedAuth>,
-) -> Result<String, String> {
+) -> Result<(Value, String), String> {
+    if image_count >= MAX_IMAGE_PARTS {
+        return Err(format!(
+            "A message can contain at most {MAX_IMAGE_PARTS} images. Send or remove the current attachments first."
+        ));
+    }
     let catalog = match cached_catalog {
         Some(rows) => rows,
         None => {
@@ -77,104 +74,70 @@ pub(crate) async fn attach_clipboard_image(
     if !supports_images {
         return Err(unsupported_image_model_message(model_name, &catalog));
     }
-    if pending_parts.len() >= MAX_DRAFT_IMAGES {
-        return Err(format!(
-            "A message can contain at most {MAX_DRAFT_IMAGES} images. Send or remove the current attachments first."
-        ));
-    }
-
     let image = crate::cli::clipboard::read_clipboard_image_async().await?;
-    let attached_bytes = pending_parts
-        .iter()
-        .filter_map(|part| part["image_url"]["url"].as_str()?.split_once(','))
-        .map(|(_, payload)| astra_services::image_input::decoded_payload_bytes(payload))
-        .fold(image.bytes.len(), usize::saturating_add);
-    if attached_bytes > astra_services::image_input::MAX_MESSAGE_IMAGE_BYTES {
-        return Err(astra_services::image_input::MESSAGE_IMAGE_LIMIT_NOTICE.into());
+    if attached_bytes.saturating_add(image.bytes.len()) > MAX_MESSAGE_IMAGE_BYTES {
+        return Err(MESSAGE_IMAGE_LIMIT_NOTICE.into());
     }
-    let label = image_label(pending_parts.len(), &image);
-    pending_parts.push(image_part(&image));
-    Ok(format!(
-        "{label} attached · {} image(s) in this draft. Press Ctrl+C to discard the draft.",
-        pending_parts.len()
-    ))
+    Ok((image_part(&image), image_label(image_count, &image)))
 }
 
-/// Refuse explicit submission while this composer draft still owns an
-/// outstanding image paste. The key is consumed before moving text to history.
-pub(crate) fn clipboard_image_paste_blocks_submission(
-    draft_revision: Option<u64>,
-    pane: &crate::tui::bottom_pane::BottomPane,
-    key: crossterm::event::KeyEvent,
+/// Deleting the visible marker removes the attachments. A parked draft still
+/// owns its images until the user restores or discards that draft.
+pub(crate) fn clear_removed_images(
+    state: &mut crate::SessionState,
+    pane: &mut crate::tui::bottom_pane::BottomPane,
 ) -> bool {
-    use crossterm::event::{KeyCode, KeyModifiers};
-    let submit = match key.code {
-        KeyCode::Enter => !key
-            .modifiers
-            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT),
-        KeyCode::Char('q' | 'Q') => key.modifiers.contains(KeyModifiers::CONTROL),
-        _ => false,
-    };
-    submit
-        && !pane.has_active_view()
-        && !pane.composer.is_browsing_history()
-        && draft_revision == Some(pane.composer.draft_revision())
+    if let Some(marker) = &pane.composer.draft_image_marker
+        && !pane.composer.has_visible_images()
+        && !pane.has_parked_draft_containing(marker)
+    {
+        pane.composer.draft_image_marker = None;
+        state.pending_image_parts.clear();
+        return true;
+    }
+    false
 }
 
 pub(crate) fn apply_clipboard_image_read(
-    state: &mut crate::cli::session::session_state::SessionState,
+    state: &mut crate::SessionState,
     pane: &mut crate::tui::bottom_pane::BottomPane,
-    event: crate::tui::event::ClipboardImageReadEvent,
-) -> crate::tui::history_cell::system::SystemCell {
-    if pane.has_active_view()
-        || pane.composer.is_history_search_active()
+    event: ClipboardImageReadEvent,
+) -> Option<crate::tui::history_cell::system::SystemCell> {
+    use crate::tui::history_cell::system::SystemCell;
+
+    if !pane.composer.finish_image_read(event.request_id) {
+        return None;
+    }
+    if event.session_id != state.session_id
+        || event.attachment_epoch != state.session_attachment_epoch
         || event.model_name.as_deref()
             != astra_core::model_override::normalize_model_override(state.model.as_deref())
         || event.offering_id.as_deref()
             != state.model.as_ref().and_then(|model| model.offering_id())
-        || !event.is_current(
-            state.session_id.as_deref(),
-            state.session_attachment_epoch,
-            pane.composer.draft_revision(),
-            &state.pending_image_parts,
-            state
-                .clipboard_image_request_id
-                .as_ref()
-                .map(|(id, _)| id.as_str()),
-        )
+        || pane.has_active_view()
+        || pane.composer.is_history_search_active()
+        || clear_removed_images(state, pane)
     {
-        if state
-            .clipboard_image_request_id
-            .as_ref()
-            .is_some_and(|(id, _)| id == &event.request_id)
-        {
-            state.clipboard_image_request_id = None;
-        }
-        return crate::tui::history_cell::system::SystemCell::info(
-            "Clipboard image result discarded because the model, session, or draft changed. Paste again to attach it.",
+        return Some(SystemCell::info(
+            "The model, session, or draft changed. Paste again to attach the image.",
+        ));
+    }
+    let (part, label) = match event.result {
+        Ok(image) => image,
+        Err(error) => return Some(SystemCell::error(error)),
+    };
+    if pane.composer.draft_image_marker.is_none() {
+        let marker = format!(
+            "[Images {:012x}]",
+            event.request_id.as_u128() & 0xffff_ffff_ffff
         );
+        pane.handle_session_paste(&marker, &[]);
+        pane.composer.draft_image_marker = Some(marker);
     }
-
-    state.clipboard_image_request_id = None;
-    match event.result {
-        Ok((parts, message)) => {
-            if state.draft_image_marker.is_none() {
-                let marker = format!(
-                    "[Images {}]",
-                    event
-                        .request_id
-                        .rsplit('-')
-                        .next()
-                        .unwrap_or(&event.request_id)
-                );
-                pane.composer.handle_paste(&marker);
-                state.draft_image_marker = Some(marker);
-            }
-            state.pending_image_parts = parts;
-            crate::tui::history_cell::system::SystemCell::info(message)
-        }
-        Err(error) => crate::tui::history_cell::system::SystemCell::error(error),
-    }
+    state.pending_image_parts.push(part);
+    Some(SystemCell::info(format!(
+        "{label} attached. Press Ctrl+C to discard the draft."
+    )))
 }
 
 pub(crate) fn restore_unstarted_image_draft(
@@ -183,23 +146,18 @@ pub(crate) fn restore_unstarted_image_draft(
     submission_id: &str,
     text: String,
 ) -> bool {
-    if state
+    let Some(submission) = state
         .image_submission
-        .as_ref()
-        .is_none_or(|submission| submission.submission_id != submission_id)
-    {
+        .take_if(|submission| submission.submission_id == submission_id)
+    else {
         return false;
-    }
-    let submission = state
-        .image_submission
-        .take()
-        .expect("matching image submission");
+    };
     state.pending_image_parts = submission.parts;
     pane.restore_separate_draft(text);
     true
 }
 
-pub(crate) fn image_label(index: usize, image: &ClipboardImage) -> String {
+fn image_label(index: usize, image: &ClipboardImage) -> String {
     format!(
         "[Image #{} · {} · {}]",
         index + 1,
@@ -218,7 +176,7 @@ fn display_bytes(bytes: usize) -> String {
     }
 }
 
-pub(crate) fn unsupported_image_model_message(
+fn unsupported_image_model_message(
     current_model: &str,
     catalog: &[astra_services::ModelListItemResponse],
 ) -> String {
@@ -252,34 +210,17 @@ fn unsupported_image_model_message_from_names(current_model: &str, capable: &[&s
 mod tests {
     use super::*;
 
-    fn image(byte: u8) -> ClipboardImage {
-        ClipboardImage {
-            mime: "image/png",
-            bytes: vec![byte, 2, 3],
-        }
+    fn test_pane() -> crate::tui::bottom_pane::BottomPane {
+        let mut pane = crate::tui::bottom_pane::BottomPane::new();
+        pane.composer = crate::tui::bottom_pane::chat_composer::ChatComposer::new_ephemeral();
+        pane
     }
 
-    #[test]
-    fn image_only_and_mixed_submissions_use_the_required_parts_contract() {
-        let image_only = InteractiveSubmission {
-            text: String::new(),
-            images: vec![image(1)],
-        };
-        assert!(!image_only.is_empty());
-        assert_eq!(
-            image_only.image_parts(),
-            vec![json!({
-                "type": "image_url",
-                "image_url": {"url": "data:image/png;base64,AQID"}
-            })]
-        );
-
-        let mixed = InteractiveSubmission {
-            text: "describe this".to_string(),
-            images: vec![image(1)],
-        };
-        assert_eq!(mixed.text, "describe this");
-        assert_eq!(mixed.image_parts(), image_only.image_parts());
+    fn image() -> ClipboardImage {
+        ClipboardImage {
+            mime: "image/png",
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+        }
     }
 
     #[test]
@@ -299,15 +240,10 @@ mod tests {
 
     #[test]
     fn labels_contain_only_metadata() {
-        let label = image_label(0, &image(0));
-        assert_eq!(label, "[Image #1 · image/png · 3 B]");
+        let label = image_label(0, &image());
+        assert_eq!(label, "[Image #1 · image/png · 8 B]");
         assert!(!label.contains("base64"), "{label}");
     }
-}
-
-#[cfg(test)]
-mod review_tests {
-    use super::*;
 
     fn catalog_model(
         name: &str,
@@ -335,44 +271,33 @@ mod review_tests {
         }
     }
 
+    fn read_event(pane: &mut crate::tui::bottom_pane::BottomPane) -> ClipboardImageReadEvent {
+        ClipboardImageReadEvent {
+            request_id: pane.composer.begin_image_read().unwrap(),
+            session_id: None,
+            attachment_epoch: 0,
+            model_name: None,
+            offering_id: None,
+            result: Ok((image_part(&image()), "image".into())),
+        }
+    }
+
     #[test]
-    fn attached_images_are_visible_in_the_draft_and_survive_a_preflight_retry() {
-        let mut state = crate::cli::session::session_state::SessionState::default();
-        let mut pane = crate::tui::bottom_pane::BottomPane::new();
-        let part =
-            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
-        state.clipboard_image_request_id = Some(("paste".into(), pane.composer.draft_revision()));
-        let event = crate::tui::event::ClipboardImageReadEvent {
-            request_id: "paste".into(),
-            session_id: None,
-            attachment_epoch: state.session_attachment_epoch,
-            draft_revision: pane.composer.draft_revision(),
-            original_parts: Vec::new(),
-            model_name: None,
-            offering_id: None,
-            result: Ok((vec![part.clone()], String::new())),
-        };
-        state.model = Some("a-different-model".into());
-        let stale = crate::tui::event::ClipboardImageReadEvent {
-            result: event.result.clone(),
-            request_id: "paste".into(),
-            session_id: None,
-            attachment_epoch: state.session_attachment_epoch,
-            draft_revision: pane.composer.draft_revision(),
-            original_parts: Vec::new(),
-            model_name: None,
-            offering_id: None,
-        };
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, stale);
-        assert!(state.pending_image_parts.is_empty());
-        assert!(state.draft_image_marker.is_none());
-        state.model = None;
-        state.clipboard_image_request_id = Some(("paste".into(), pane.composer.draft_revision()));
+    fn image_only_draft_survives_preflight_and_is_bound_to_its_own_retry() {
+        let mut state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let event = read_event(&mut pane);
         let _ = apply_clipboard_image_read(&mut state, &mut pane, event);
         let draft = pane.composer.clear_and_submit();
-        assert!(draft.contains(state.draft_image_marker.as_deref().unwrap()));
+        assert_eq!(Some(&draft), pane.composer.draft_image_marker.as_ref());
         state.bind_image_submission_for_turn(Some("first"));
-        assert_eq!(state.image_parts_for_turn(), vec![part.clone()]);
+        let parts = state.image_parts_for_turn();
+        assert_eq!(
+            parts,
+            vec![
+                json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}})
+            ]
+        );
         assert!(!restore_unstarted_image_draft(
             &mut state,
             &mut pane,
@@ -387,58 +312,84 @@ mod review_tests {
         ));
         assert_eq!(pane.composer.text(), draft);
         state.bind_image_submission_for_turn(Some("retry"));
-        assert_eq!(state.image_parts_for_turn(), vec![part]);
+        assert_eq!(state.image_parts_for_turn(), parts);
     }
 
     #[test]
-    fn pending_image_paste_follows_edits_and_blocks_submit_until_it_finishes() {
+    fn pending_paste_allows_edits_and_holds_both_submit_actions_until_attached() {
+        use crate::tui::bottom_pane::BottomPaneAction;
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut state = crate::SessionState::default();
-        let mut pane = crate::tui::bottom_pane::BottomPane::new();
+        let mut pane = test_pane();
         pane.composer.set_text("Describe");
-        let revision = pane.composer.draft_revision();
-        state.clipboard_image_request_id = Some(("paste".into(), revision));
-        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let event = read_event(&mut pane);
+        assert!(pane.composer.begin_image_read().is_none());
         pane.composer.handle_paste(" this");
-        assert_eq!(pane.composer.text(), "Describe this");
-        assert!(clipboard_image_paste_blocks_submission(
-            Some(revision),
-            &pane,
-            enter
-        ));
-        assert!(!clipboard_image_paste_blocks_submission(
-            Some(revision),
-            &pane,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
-        ));
-        let part =
-            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
-        let part_event = || crate::tui::event::ClipboardImageReadEvent {
-            request_id: "paste".into(),
-            session_id: None,
-            attachment_epoch: 0,
-            draft_revision: revision,
-            original_parts: Vec::new(),
-            model_name: None,
-            offering_id: None,
-            result: Ok((vec![part.clone()], "attached".into())),
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for key in [
+            enter,
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        ] {
+            assert!(matches!(
+                pane.handle_key_at(key, std::time::Instant::now()),
+                BottomPaneAction::Consumed
+            ));
+            assert_eq!(pane.composer.text(), "Describe this");
+        }
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, event);
+        let BottomPaneAction::SubmitInput(text) =
+            pane.handle_key_at(enter, std::time::Instant::now())
+        else {
+            panic!("completed paste must unblock submission");
         };
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, part_event());
-        assert_eq!(state.pending_image_parts, vec![part.clone()]);
-        assert!(pane.composer.text().contains("Describe this"));
-        assert!(state.clipboard_image_request_id.is_none());
+        assert!(text.contains("Describe this"));
+        assert!(text.contains(pane.composer.draft_image_marker.as_deref().unwrap()));
+        assert_eq!(state.pending_image_parts.len(), 1);
+        pane.handle_key_at(
+            KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+            std::time::Instant::now(),
+        );
+        assert_eq!(pane.composer.text(), "Describe this");
+    }
 
-        state.pending_image_parts.clear();
-        state.clipboard_image_request_id = Some(("paste".into(), revision));
-        pane.composer.set_text("A replacement draft");
-        assert!(!clipboard_image_paste_blocks_submission(
-            Some(revision),
-            &pane,
-            enter
-        ));
-        let _ = apply_clipboard_image_read(&mut state, &mut pane, part_event());
+    #[test]
+    fn deleting_the_marker_while_pasting_does_not_reattach_images() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let first = read_event(&mut pane);
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, first);
+        let second = read_event(&mut pane);
+        pane.handle_key_at(
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            std::time::Instant::now(),
+        );
+        assert!(pane.composer.image_read_pending());
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, second);
         assert!(state.pending_image_parts.is_empty());
-        assert_eq!(pane.composer.text(), "A replacement draft");
+        assert!(pane.composer.draft_image_marker.is_none());
+        assert!(!pane.composer.image_read_pending());
+    }
+
+    #[test]
+    fn stale_read_cannot_attach_or_consume_a_newer_paste() {
+        let mut state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let stale = read_event(&mut pane);
+        pane.composer.set_text("new draft");
+        let current = read_event(&mut pane);
+        assert!(apply_clipboard_image_read(&mut state, &mut pane, stale).is_none());
+        assert!(pane.composer.image_read_pending());
+        assert_eq!(pane.composer.text(), "new draft");
+        state.model = Some("different".into());
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, current);
+        assert!(!pane.composer.image_read_pending());
+        state.model = None;
+        let old_session = read_event(&mut pane);
+        state.reset_for_new_session();
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, old_session);
+        assert!(state.pending_image_parts.is_empty());
+        assert!(pane.composer.draft_image_marker.is_none());
     }
 
     #[test]

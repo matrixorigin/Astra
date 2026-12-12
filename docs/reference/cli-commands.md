@@ -8,8 +8,10 @@ With an image-capable model selected, press Ctrl+V in the idle composer to attac
 a PNG, JPEG, WebP, or GIF. A terminal that forwards Cmd+V as a key event supports
 that shortcut as well. Each message accepts up to four images totaling 2 MiB
 before Base64 encoding. You can edit your draft while the clipboard is read.
-Wait for the image to attach before pressing Enter to send the draft. Delete
-the image marker to send only the text, or press Ctrl+C to discard the draft.
+While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
+the attachment confirmation before sending or pasting another image. Delete the
+image marker to send only the text, or press Ctrl+C to discard the draft.
+Input history recalls only the text. Paste images again to resend them.
 Finish the current turn before attaching another image.
 
 A text-only model can continue the conversation using its text history and a

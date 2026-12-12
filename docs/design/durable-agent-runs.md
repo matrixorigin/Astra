@@ -41,12 +41,18 @@ before provisioning a workspace. Actual workspace/executor facts are committed
 as one immutable, generation-fenced binding pair before execution or delivery;
 status/list projections leave unmaterialized bindings absent.
 
-Every preparation failure after durable admission is settled by that owner,
-including state and history reconstruction errors. Its heartbeat remains alive
-through terminal commit. Workspace cleanup requires a confirmed terminal owned
-by that generation; superseded or unconfirmed authority leaves resources to
-recovery. Local projection removal checks the execution token, and failed stream
-preparation closes its own bridges. A local publication conflict after durable
+The server validates images, model image support and server workspace IDs
+before claiming a Run. After durable admission, the owner settles every
+preparation failure, including state and history reconstruction errors. The
+owner keeps its heartbeat alive through terminal commit. Once the failure is
+committed, background chat returns the failed Run and streaming chat replays
+its terminal events. Both identify the accepted input so clients can avoid
+submitting it again.
+
+Workspace cleanup requires a confirmed terminal owned by that generation.
+Superseded or unconfirmed authority leaves resources to recovery. Local
+projection removal checks the execution token, and failed stream preparation
+closes its own bridges. A local publication conflict after durable
 admission is an activation failure, never a pre-admission rejection.
 
 Composite checkpoint publication writes the heavy artifact and its current

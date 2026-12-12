@@ -552,17 +552,16 @@ impl BottomPane {
     }
 
     pub(crate) fn set_session_attachment(&mut self, session_id: Option<&str>, epoch: u64) {
-        if self
-            .session_attachment
-            .as_ref()
-            .is_some_and(|(id, previous_epoch)| {
-                id.as_deref() != session_id || *previous_epoch != epoch
-            })
+        if let Some((id, previous_epoch)) = &self.session_attachment
+            && (id.as_deref() != session_id || *previous_epoch != epoch)
         {
             self.composer.cancel_history_search();
             if self.footer.recovered_request_context {
                 self.footer.settle_recovered_request_context(None, None);
                 self.footer.recovered_request_context = false;
+            }
+            if id.is_some() || session_id.is_none() {
+                self.composer.draft_image_marker = None;
             }
         }
         let mut count = 0usize;
@@ -1759,7 +1758,12 @@ impl BottomPane {
                 && !parse_submission(text).is_command()
                 && crate::cli::turn::turn_entry::shell_input_body(text).is_none()
         };
-        if self.composer.paste_burst_active() || self.composer.is_history_search_active() {
+        if self.restored_drafts.is_empty()
+            || self.composer.paste_burst_active()
+            || self.composer.is_history_search_active()
+            || self.composer.image_read_pending()
+            || self.composer.has_visible_images()
+        {
             return false;
         }
         let Some(first_visible) = self
@@ -4015,6 +4019,12 @@ impl BottomPane {
     fn notice_lines(&self, width: u16) -> Vec<Line<'static>> {
         let style = Style::default().fg(super::theme::current().warn);
         let mut lines = Vec::new();
+        if self.composer.image_read_pending() {
+            lines.push(Line::styled(
+                "Reading clipboard image… Send when attached.",
+                style,
+            ));
+        }
         if let Some(notice) = &self.update_notice {
             lines.push(Line::styled(notice.clone(), style));
         }

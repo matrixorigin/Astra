@@ -13,6 +13,7 @@ fn restored_image_draft_stays_separate_from_other_unsent_messages() {
     let mut pane = BottomPane::new();
     let marker = "[Images fixture]";
     let image_draft = format!("Describe this {marker}");
+    pane.composer.draft_image_marker = Some(marker.to_owned());
     pane.composer.set_text("A different draft");
     pane.restore_separate_draft(image_draft.clone());
     pane.restore_into_composer("A returned message");
@@ -23,6 +24,8 @@ fn restored_image_draft_stays_separate_from_other_unsent_messages() {
     assert!(pane.restore_next_draft());
     assert_eq!(pane.composer.text(), image_draft);
     assert!(!pane.has_parked_draft_containing(marker));
+    assert!(!pane.restore_next_draft());
+    assert_eq!(pane.composer.text(), image_draft);
     pane.composer.set_text("");
     assert!(pane.restore_next_draft());
     assert_eq!(pane.composer.text(), "A returned message");

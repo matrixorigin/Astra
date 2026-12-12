@@ -481,12 +481,10 @@ pub(crate) struct SessionState {
     /// When set, `run_chat_turn` uses this render policy instead of `Stream`.
     pub tui_render_policy: Option<crate::cli::stream::stream_render::RenderPolicy>,
     /// Image content parts attached to the next interactive user turn.
-    pub draft_image_marker: Option<String>,
     pub pending_image_parts: Vec<serde_json::Value>,
     /// Attachments bound to one exact submission and its same-input retries.
     pub image_submission: Option<ImageSubmission>,
     pub turn_image_submission_id: Option<String>,
-    pub clipboard_image_request_id: Option<(String, u64)>,
     /// When set, `run_chat_turn` injects this channel into ChatTurnParams.
     pub tui_stream_event_tx: Option<crate::cli::chat_stream::StreamEventTx>,
     /// Live child-agent event lane; does not gate parent TurnComplete.
@@ -659,11 +657,9 @@ impl Default for SessionState {
             },
             csl_manager: None,
             tui_render_policy: None,
-            draft_image_marker: None,
             pending_image_parts: Vec::new(),
             image_submission: None,
             turn_image_submission_id: None,
-            clipboard_image_request_id: None,
             tui_stream_event_tx: None,
             tui_agent_live_event_sink: None,
             tui_cancel_token: None,
@@ -751,6 +747,12 @@ impl SessionState {
         self.runtime_config.explain.report_format = Some(format);
     }
 
+    fn clear_image_input(&mut self) {
+        self.pending_image_parts.clear();
+        self.image_submission = None;
+        self.turn_image_submission_id = None;
+    }
+
     fn advance_session_attachment(&mut self) {
         self.native_delivery_refresh.clear();
         if let Some(handle) = self.native_delivery.as_ref() {
@@ -787,6 +789,10 @@ impl SessionState {
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
         let sid: String = session_id.into();
         if self.session_id.as_deref() != Some(sid.as_str()) {
+            // The first server-assigned id still belongs to the opening draft.
+            if self.session_id.is_some() {
+                self.clear_image_input();
+            }
             self.advance_session_attachment();
             // Attaching an identity does not establish historical billing coverage.
             self.total_session_cost = None;
@@ -802,6 +808,7 @@ impl SessionState {
 
     /// Clear the current session id and its session-scoped runtime state.
     pub fn clear_session_id(&mut self) {
+        self.clear_image_input();
         if self.session_id.is_some() {
             self.advance_session_attachment();
         } else {
@@ -861,12 +868,8 @@ impl SessionState {
     /// Call `prepare_for_session_rebind().await` before using this at a
     /// session boundary to clear the asynchronously shared background-task view.
     pub fn reset_for_new_session(&mut self) {
+        self.clear_image_input();
         self.advance_session_attachment();
-        self.draft_image_marker = None;
-        self.pending_image_parts.clear();
-        self.image_submission = None;
-        self.turn_image_submission_id = None;
-        self.clipboard_image_request_id = None;
         self.session_name = None;
         // A registry generation belongs to exactly one session. Old producers
         // may still be retiring after the bounded rebind deadline; replacing
@@ -1425,12 +1428,21 @@ mod image_submission_reset_tests {
             parts: vec![serde_json::json!({"type": "image_url"})],
         });
         state.turn_image_submission_id = Some("turn-a".into());
-        state.clipboard_image_request_id = Some(("request-a".into(), 0));
+        state.set_session_id("opening");
+        assert_eq!(state.pending_image_parts.len(), 1);
+        assert_eq!(state.image_parts_for_turn().len(), 1);
+        state.set_session_id("another");
+        assert!(state.pending_image_parts.is_empty());
+        assert!(state.image_submission.is_none());
+        assert!(state.turn_image_submission_id.is_none());
 
+        state
+            .pending_image_parts
+            .push(serde_json::json!({"type": "image_url"}));
+        state.bind_image_submission_for_turn(Some("turn-b"));
         state.reset_for_new_session();
         assert!(state.pending_image_parts.is_empty());
         assert!(state.image_submission.is_none());
         assert!(state.turn_image_submission_id.is_none());
-        assert!(state.clipboard_image_request_id.is_none());
     }
 }
