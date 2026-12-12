@@ -1,5 +1,6 @@
 //! Observe an already admitted interactive Run. This lane has no tool executor.
 use std::{collections::HashSet, time::Duration};
+use tokio::time::Instant;
 
 use astra_server_types::{SessionRunLifecycleStatus, SessionRunTreeSnapshot};
 use astra_thin_client::{ThinClient, ThinClientError, sse::RunStreamFrame};
@@ -47,7 +48,7 @@ struct ReconnectProjection<'a> {
     publication: Option<ArtifactPublicationV1>,
     // Retain an authoritative terminal even if the caller stops observing
     // while we are still waiting for the report publication.
-    pending_explain: Option<(tokio::time::Instant, RecoveredRun)>,
+    pending_explain: Option<(Instant, RecoveredRun)>,
     stop_hint: String,
     // A physical stream can reopen many times during one recovery.
     checked_descendants: bool,
@@ -121,7 +122,7 @@ impl ReconnectProjection<'_> {
     }
 
     fn take_pending_run_if_ready(&mut self) -> Option<RecoveredRun> {
-        let now = tokio::time::Instant::now();
+        let now = Instant::now();
         let ready = self
             .pending_explain
             .as_ref()
@@ -192,6 +193,7 @@ fn check_http_status(
     }
 }
 
+const GAP_COALESCE_WINDOW: Duration = Duration::from_millis(250);
 const DESCENDANT_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OBSERVATION_TIME: Duration = Duration::from_secs(10 * 60);
 // The Server's live attachment waits up to five seconds for publication.
@@ -222,15 +224,16 @@ fn waiting_action(waiting_for: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn interaction_wait_kind(event: &serde_json::Value) -> Option<&str> {
-    match event["type"].as_str()? {
-        "approval_required" | "approval_batch_required" => Some("tool_approval"),
-        "user_prompt_required" => Some("user_input"),
-        "provider_interaction_required" => Some("provider_interaction"),
-        "run_waiting" if waiting_action(event["waiting_for"].as_str()).is_some() => {
-            event["waiting_for"].as_str()
-        }
-        _ => None,
+fn signals_interaction(event: &serde_json::Value) -> bool {
+    match event["type"].as_str() {
+        Some(
+            "approval_required"
+            | "approval_batch_required"
+            | "user_prompt_required"
+            | "provider_interaction_required",
+        ) => true,
+        Some("run_waiting") => waiting_action(event["waiting_for"].as_str()).is_some(),
+        _ => false,
     }
 }
 
@@ -364,6 +367,9 @@ async fn observe(
     let mut paused = false;
     let mut usage = None;
     let mut checked_interactions_through = 0;
+    // Only the initial binding and explicit delivery gaps need a tree read.
+    // Keep the deadline across physical disconnects, just like the cursor.
+    let mut check_descendants_at = (!projection.checked_descendants).then(Instant::now);
     loop {
         if let Some(run) = projection.take_pending_run_if_ready() {
             return Ok(run);
@@ -373,8 +379,7 @@ async fn observe(
                 .pending_explain
                 .as_ref()
                 .map_or(Duration::from_secs(30), |(deadline, _)| {
-                    Duration::from_secs(30)
-                        .min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                    Duration::from_secs(30).min(deadline.saturating_duration_since(Instant::now()))
                 });
         let token = match tokio::time::timeout(
             token_timeout,
@@ -408,19 +413,36 @@ async fn observe(
         let mut stream = Box::pin(api.observe_run(run_id, cursor, &token));
         let mut connected = false;
         loop {
-            let wait = projection
-                .pending_explain
-                .as_ref()
-                .map_or(Duration::from_secs(45), |(deadline, _)| {
-                    deadline.saturating_duration_since(tokio::time::Instant::now())
-                });
-            if wait.is_zero() {
-                break;
-            }
-            // EOF and silence end only this attachment. Optional tool cards
-            // cannot establish whether an earlier callback is still pending.
-            let Ok(Some(frame)) = tokio::time::timeout(wait, stream.next()).await else {
-                break;
+            // A live gap can hide a child interaction absent from the root
+            // journal. Coalesce a burst without postponing repair indefinitely.
+            let now = Instant::now();
+            let deadline = if let Some((deadline, _)) = projection.pending_explain.as_ref() {
+                if *deadline <= now {
+                    break;
+                }
+                *deadline
+            } else if let Some(due) = check_descendants_at.filter(|_| connected) {
+                if due <= now {
+                    reconcile_descendant_waits(
+                        &api,
+                        &token,
+                        session_id,
+                        run_id,
+                        &projection.stop_hint,
+                    )
+                    .await?;
+                    projection.checked_descendants = true;
+                    check_descendants_at = None;
+                    continue;
+                }
+                due
+            } else {
+                now + Duration::from_secs(45)
+            };
+            let frame = match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(frame)) => frame,
+                Err(_) if connected && check_descendants_at.is_some() => continue,
+                Ok(None) | Err(_) => break,
             };
             let event = match frame {
                 Ok(RunStreamFrame::Event(event)) => event,
@@ -458,20 +480,6 @@ async fn observe(
             if kind == Some("session_info") {
                 if event["session_id"] != session_id || event["run_id"] != run_id {
                     return Err("The Server returned a different task while reconnecting.".into());
-                }
-                // Only the opening snapshot can reveal a child that was
-                // already waiting before subscription. Subsequent live
-                // interaction events carry the exact run to check.
-                if !projection.checked_descendants && projection.pending_explain.is_none() {
-                    projection.checked_descendants = true;
-                    reconcile_descendant_waits(
-                        &api,
-                        &token,
-                        session_id,
-                        run_id,
-                        &projection.stop_hint,
-                    )
-                    .await?;
                 }
                 connected = true;
                 continue;
@@ -550,8 +558,8 @@ async fn observe(
             // authenticated root attachment establishes their ancestry, but
             // we still verify the current wait before recommending action.
             if projection.pending_explain.is_none()
-                && let (Some(request_run), Some(expected_wait)) =
-                    (event_run, interaction_wait_kind(&event))
+                && let Some(request_run) = event_run
+                && signals_interaction(&event)
                 && (child_event || index.is_none_or(|index| index >= checked_interactions_through))
             {
                 let status = match tokio::time::timeout(
@@ -591,8 +599,9 @@ async fn observe(
                     return Err("The Server returned a different task while checking its pending interaction.".into());
                 }
                 rejected = None;
+                // One status read covers every event below events_count. An older
+                // approval can already have given way to a different live request.
                 if status["status"] == "waiting"
-                    && status["waiting_for"] == expected_wait
                     && let Some(action) = waiting_action(status["waiting_for"].as_str())
                 {
                     let task = if child_event {
@@ -626,6 +635,12 @@ async fn observe(
             }
             if child_event {
                 continue;
+            }
+            if kind == Some("stream_gap")
+                && event["repair"] == "refresh_run_snapshot"
+                && projection.pending_explain.is_none()
+            {
+                check_descendants_at.get_or_insert_with(|| Instant::now() + GAP_COALESCE_WINDOW);
             }
             match kind {
                 Some(
@@ -720,7 +735,7 @@ async fn observe(
                         return Ok(run);
                     }
                     projection.pending_explain =
-                        Some((tokio::time::Instant::now() + EXPLAIN_RECONNECT_GRACE, run));
+                        Some((Instant::now() + EXPLAIN_RECONNECT_GRACE, run));
                 }
                 Some("run_paused" | "run_interrupted") => paused = true,
                 Some("run_waiting") if event["execution_live"] == false => paused = true,
@@ -807,7 +822,7 @@ pub(super) async fn recover_interactive_attempt(
         dispatch
             .ui
             .show_info("Stop requested. Waiting for the Server to confirm…");
-        let deadline = tokio::time::Instant::now() + MAX_OBSERVATION_TIME;
+        let deadline = Instant::now() + MAX_OBSERVATION_TIME;
         match super::turn_facade::cancel_exact_run_settlement(
             api,
             dispatch.token,
@@ -850,7 +865,7 @@ pub(super) async fn recover_interactive_attempt(
         return TurnAttempt::Completed(result);
     }
     use crate::cli::stream::streaming_types::{
-        AppliedStreamUserIntent, merge_applied_user_intents,
+        AppliedStreamUserIntent, RemoteGuidanceProjection, merge_applied_user_intents,
     };
     merge_applied_user_intents(
         &mut failure.partial.applied_user_intents,
@@ -865,6 +880,20 @@ pub(super) async fn recover_interactive_attempt(
             })
             .collect(),
     );
+    // A detach can precede the live guidance projection. Reserve its
+    // transcript position before appending the recovered answer. Settlement
+    // merges any late receipts here without rewriting the Server's history.
+    let transcript_start = failure.partial.run_transcript_messages.len();
+    let guidance = failure
+        .partial
+        .remote_guidance_projection
+        .get_or_insert_with(|| RemoteGuidanceProjection {
+            run_id: run_id.to_owned(),
+            message_start: None,
+            transcript_start,
+            projected_count: 0,
+        });
+    guidance.message_start = None;
     // A confirmed cancellation still journals guidance applied before Stop.
     let Some(recovered) = recovered else {
         return TurnAttempt::Interrupted(result);
@@ -883,6 +912,19 @@ pub(super) async fn recover_interactive_attempt(
         }
     };
     let terminal = &recovered.terminal;
+    // A confirmed run total replaces the interrupted stream's partial counts,
+    // even if the run failed or the subsequent history read is unavailable.
+    let partial = &mut failure.partial;
+    partial.remote_cancel_required = false;
+    partial.observed_run_terminal = Some(terminal.clone());
+    if let Some(usage) = recovered.usage {
+        partial.qualified_usage = usage.qualified;
+        partial.prompt_tokens = usage.counts.input_tokens().unwrap_or(0);
+        partial.completion_tokens = usage.counts.output_tokens().unwrap_or(0);
+        partial.cache_read_tokens = usage.counts.cached_input_tokens().unwrap_or(0);
+        partial.cache_creation_tokens = usage.counts.cache_creation_tokens().unwrap_or(0);
+    }
+
     let mut answer = recovered.answer.unwrap_or_default();
     let ledger = recovered.ledger.filter(|receipt| {
         Some(receipt.owner_generation) == terminal.owner_generation
@@ -916,8 +958,6 @@ pub(super) async fn recover_interactive_attempt(
             .await
             .is_ok();
 
-    failure.partial.remote_cancel_required = false;
-    failure.partial.observed_run_terminal = Some(terminal.clone());
     if terminal.status != DurableRunTerminalStatus::Completed {
         failure.error = format!(
             "The original task is {}. {}",
@@ -932,19 +972,18 @@ pub(super) async fn recover_interactive_attempt(
             failure.error.push_str(unknown_warning);
         }
         if !answer.is_empty() {
-            failure.partial.partial_text = answer;
-            failure.partial.partial_text_model_item_id = recovered.model_item_id;
+            partial.partial_text = answer;
+            partial.partial_text_model_item_id = recovered.model_item_id;
         }
         if let Some(ledger) = &ledger {
-            failure.partial.tool_calls_count = ledger.attempted;
-            failure.partial.tool_outcomes =
-                crate::cli::stream::streaming_types::canonical_tool_outcomes(
-                    ledger.canonical_aggregate(),
-                    ledger.attempted,
-                );
+            partial.tool_calls_count = ledger.attempted;
+            partial.tool_outcomes = crate::cli::stream::streaming_types::canonical_tool_outcomes(
+                ledger.canonical_aggregate(),
+                ledger.attempted,
+            );
         }
-        failure.partial.failure_kind = terminal.error_kind;
-        failure.partial.interruption = terminal
+        partial.failure_kind = terminal.error_kind;
+        partial.interruption = terminal
             .interruption
             .as_ref()
             .map(|record| record.to_json());
@@ -1002,7 +1041,7 @@ pub(super) async fn recover_interactive_attempt(
         }
         *current = next.clone();
     }
-    let mut partial = std::mem::take(&mut failure.partial);
+    let partial = std::mem::take(partial);
     let mut aggregate = ledger
         .as_ref()
         .map(|receipt| receipt.canonical_aggregate())
@@ -1019,13 +1058,6 @@ pub(super) async fn recover_interactive_attempt(
         )
     {
         transcript.push(message);
-    }
-    if let Some(usage) = recovered.usage {
-        partial.qualified_usage = usage.qualified;
-        partial.prompt_tokens = usage.counts.input_tokens().unwrap_or(0);
-        partial.completion_tokens = usage.counts.output_tokens().unwrap_or(0);
-        partial.cache_read_tokens = usage.counts.cached_input_tokens().unwrap_or(0);
-        partial.cache_creation_tokens = usage.counts.cache_creation_tokens().unwrap_or(0);
     }
     *result = Ok(crate::StreamResult {
         session_id: partial.session_id,
@@ -1054,6 +1086,7 @@ pub(super) async fn recover_interactive_attempt(
         llm_rounds: partial.llm_rounds,
         token_usage_coverage: partial.token_usage_coverage,
         applied_user_intents: partial.applied_user_intents,
+        remote_guidance_projection: partial.remote_guidance_projection,
         run_transcript_messages: transcript,
         final_messages: continuation.messages,
         deferred_tool_activations: continuation.deferred_tool_activations,

@@ -92,34 +92,54 @@ async fn authorization_rejection_stops_observation_without_resubmission() {
 
 #[tokio::test]
 async fn reattach_checks_the_live_interaction_before_returning_control() {
-    for (kind, waiting, message) in [
-        ("approval_required", "tool_approval", "your approval"),
-        ("run_waiting", "tool_approval", "your approval"),
-        ("user_prompt_required", "user_input", "your answer"),
+    let cases: &[(&[&str], &str, &str)] = &[
+        (&["approval_required"], "tool_approval", "your approval"),
+        (&["run_waiting"], "tool_approval", "your approval"),
+        (&["user_prompt_required"], "user_input", "your answer"),
         (
-            "provider_interaction_required",
+            &["provider_interaction_required"],
             "provider_interaction",
             "your response",
         ),
-    ] {
+        // One status read covers both the old approval and the new prompt.
+        (
+            &[
+                "approval_required",
+                "approval_resolved",
+                "user_prompt_required",
+            ],
+            "user_input",
+            "your answer",
+        ),
+    ];
+    for &(events, waiting, message) in cases {
         let server = MockServer::start().await;
         let binding = json!({"type":"session_info","session_id":"session","run_id":"one"});
-        let gate = json!({"type":kind,"run_id":"one","index":0,"waiting_for":waiting});
+        let mut body = format!("data: {binding}\n\n");
+        for (index, &kind) in events.iter().enumerate() {
+            let mut frame = json!({"type":kind,"run_id":"one","index":index});
+            if kind == "run_waiting" {
+                frame["waiting_for"] = json!(waiting);
+            }
+            body.push_str(&format!("data: {frame}\n\n"));
+        }
         Mock::given(method("GET"))
             .and(path("/chat/runs/one/stream"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                format!("data: {binding}\n\ndata: {gate}\n\n"),
-                "text/event-stream",
-            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET")).and(path("/chat/runs/one"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "session_id":"session","run_id":"one","status":"waiting","waiting_for":waiting,"events_count":1
+                "session_id":"session","run_id":"one","status":"waiting","waiting_for":waiting,"events_count":events.len()
             }))).expect(1).mount(&server).await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
-        let result = observe(&api, "session", "one", &AdmittedAuth::new("test", None)).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            observe(&api, "session", "one", &AdmittedAuth::new("test", None)),
+        )
+        .await
+        .expect("the current wait must not be skipped by replay");
         assert!(
             matches!(result, Err(reason) if reason.contains(message) && reason.contains("session cancel session") && reason.contains("--resume session"))
         );
@@ -132,6 +152,21 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
                 .all(|r| r.method.as_str() == "GET")
         );
     }
+}
+
+fn child_snapshot(waiting: bool) -> serde_json::Value {
+    json!({
+        "schema_version": 5, "session_id": "session",
+        "snapshot_revision": "fixture", "observed_at": "2026-12-11T00:00:00Z",
+        "node_limit": 200, "truncated": false,
+        "runs": [{
+            "run_id": "child", "root_run_id": "root", "parent_run_id": "root",
+            "depth": 1, "status": if waiting { "waiting" } else { "running" },
+            "waiting_for": waiting.then_some("user_input"),
+            "run_event_high_watermark": 1, "total_tool_calls": 0,
+            "available_actions": [], "created_at": "", "updated_at": ""
+        }],
+    })
 }
 
 #[tokio::test]
@@ -149,17 +184,7 @@ async fn reattach_detects_child_wait_absent_from_root_replay() {
         .await;
     Mock::given(method("GET"))
         .and(path("/sessions/session/runs"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "schema_version": 5, "session_id": "session",
-            "snapshot_revision": "fixture", "observed_at": "2026-12-11T00:00:00Z",
-            "node_limit": 200, "truncated": false,
-            "runs": [{
-                "run_id": "child", "root_run_id": "root", "parent_run_id": "root",
-                "depth": 1, "status": "waiting", "waiting_for": "user_input",
-                "run_event_high_watermark": 1, "total_tool_calls": 0,
-                "available_actions": [], "created_at": "", "updated_at": ""
-            }],
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(child_snapshot(true)))
         .expect(1)
         .mount(&server)
         .await;
@@ -169,6 +194,53 @@ async fn reattach_detects_child_wait_absent_from_root_replay() {
         matches!(result, Err(reason) if reason.contains("A child task is waiting for your answer")
         && reason.contains("session cancel session") && reason.contains("--resume session"))
     );
+}
+
+#[tokio::test]
+async fn a_gap_repairs_child_waits_on_an_otherwise_quiet_stream() {
+    use crate::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::response::sse::{Event, Sse};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let snapshots = Arc::clone(&reads);
+    let routes = axum::Router::new()
+        .route(
+            "/chat/runs/root/stream",
+            axum::routing::get(|| async {
+                let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+                let gap = json!({"type":"stream_gap","run_id":"root","dropped_event_count":1,
+                "repair":"refresh_run_snapshot","explain_analyze_recovered":true});
+                let frames = [binding, gap.clone(), gap].into_iter().map(|frame| {
+                    Ok::<_, std::convert::Infallible>(Event::default().data(frame.to_string()))
+                });
+                Sse::new(futures_util::stream::iter(frames).chain(futures_util::stream::pending()))
+            }),
+        )
+        .route(
+            "/sessions/session/runs",
+            axum::routing::get(move || {
+                let waiting = snapshots.fetch_add(1, Ordering::SeqCst) > 0;
+                async move { axum::Json(child_snapshot(waiting)) }
+            }),
+        );
+    let server = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let api = ThinClient::new(&server.base_url, None).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        observe(&api, "session", "root", &AdmittedAuth::new("test", None)),
+    )
+    .await
+    .expect("a lost child request must not wait for more SSE traffic");
+    assert!(
+        matches!(result, Err(reason) if reason.contains("A child task is waiting for your answer"))
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -1180,9 +1252,12 @@ async fn check_recovered_turn(
         json!({"type":"run_finished","index":20,"run_id":"child","status":"failed","owner_generation":1}),
         json!({"type":"run_finished","index":2,"run_id":run_id,"status":"paused","owner_generation":1}),
         json!({"type":"run_resumed","index":3,"run_id":run_id}),
-        json!({"type":"text_done","index":4,"run_id":run_id,"full_text":"Checks finished","partial":failed,"model_item_id":"item-1"}),
+        json!({"type":"user_intent_applied","index":4,"run_id":run_id,
+            "intent_id":"intent-1","delivery":"guide_current_run","status":"applied",
+            "event_index":4,"content":"include details"}),
+        json!({"type":"text_done","index":5,"run_id":run_id,"full_text":"Checks finished","partial":failed,"model_item_id":"item-1"}),
         usage_frame,
-        json!({"type":"run_finished","index":5,"run_id":run_id,
+        json!({"type":"run_finished","index":6,"run_id":run_id,
                 "status":if failed {"failed"} else {"completed"},"owner_generation":1,
                 "error":if failed {Some("Execution failed")} else {None},
                 "canonical_context_cursor":conversation.cursor(),
@@ -1191,7 +1266,7 @@ async fn check_recovered_turn(
     Mock::given(method("GET"))
         .and(path(format!("/chat/runs/{run_id}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "session_id":session_id, "run_id":run_id, "status":"completed", "events_count":6
+            "session_id":session_id, "run_id":run_id, "status":if failed {"failed"} else {"completed"}, "events_count":7
         })))
         .expect(1)
         .mount(&server)
@@ -1269,6 +1344,10 @@ async fn check_recovered_turn(
         error: "stream observation interrupted".into(),
         partial: crate::PartialTurnData {
             partial_text: "Checks ".into(),
+            // The terminal total supersedes these provisional counters.
+            prompt_tokens: 4,
+            completion_tokens: 1,
+            cache_creation_tokens: 2,
             session_id: Some(session_id.into()),
             run_id: Some(run_id.into()),
             remote_cancel_required: true,
@@ -1277,29 +1356,7 @@ async fn check_recovered_turn(
             ..Default::default()
         },
     })));
-    if failed {
-        let outcome = super::recover_interactive_attempt(&mut state, &mut dispatch, detached).await;
-        let TurnAttempt::Completed(result) = outcome else {
-            panic!("expected an already settled failure")
-        };
-        let failure = result.err().expect("failed root remains failed");
-        assert_eq!(failure.partial.partial_text, "Checks finished");
-        assert!(
-            failure.error.contains("Execution failed"),
-            "{}",
-            failure.error
-        );
-        assert_eq!(failure.partial.tool_outcomes.unwrap().started_unknown, 1);
-        assert!(matches!(
-            rendered.try_recv(),
-            Ok(StreamEvent::RecoveredAnswer { model_item_id: Some(model_item_id), text }) if model_item_id == "item-1" && text == "Checks finished"
-        ));
-        assert!(matches!(
-            rendered.try_recv(),
-            Ok(StreamEvent::SystemWarning(message)) if message.contains("outcome of a tool call is unknown")
-        ));
-        return;
-    }
+    use crate::cli::turn::turn_retry::TurnSettlementOutcome;
     let outcome = crate::cli::turn::turn_retry::settle_turn_attempt(
         &mut state,
         &mut dispatch,
@@ -1308,18 +1365,25 @@ async fn check_recovered_turn(
     )
     .await
     .unwrap();
-    assert_eq!(
-        outcome,
-        crate::cli::turn::turn_retry::TurnSettlementOutcome::Succeeded,
-        "{:?}",
-        ui.errors
-    );
-    assert!(
-        matches!(rendered.try_recv(),Ok(crate::cli::chat_stream::StreamEvent::RecoveredAnswer { model_item_id: Some(model_item_id), text }) if model_item_id == "item-1" && text == "Checks finished")
-    );
-    if stop_after_completion {
+    let expected = if failed {
+        TurnSettlementOutcome::Failed
+    } else {
+        TurnSettlementOutcome::Succeeded
+    };
+    assert_eq!(outcome, expected, "{:?}", ui.errors);
+    assert!(matches!(
+        rendered.try_recv(),
+        Ok(StreamEvent::UserIntentApplied { intent_id, .. }) if intent_id == "intent-1"
+    ));
+    assert!(matches!(
+        rendered.try_recv(),
+        Ok(StreamEvent::RecoveredAnswer { model_item_id: Some(id), text })
+            if id == "item-1" && text == "Checks finished"
+    ));
+    if stop_after_completion || failed {
         assert!(
-            matches!(rendered.try_recv(), Ok(crate::cli::chat_stream::StreamEvent::SystemWarning(msg)) if msg.contains("outcome of a tool call is unknown"))
+            matches!(rendered.try_recv(), Ok(StreamEvent::SystemWarning(msg))
+            if msg.contains("outcome of a tool call is unknown"))
         );
     } else {
         assert!(
@@ -1327,14 +1391,6 @@ async fn check_recovered_turn(
             "missing receipt alone must not imply unknown execution"
         );
     }
-    assert_eq!(
-        state.history,
-        [("check status".into(), "Checks finished".into())]
-    );
-    assert_eq!(
-        state.active_conversation.unwrap().messages(),
-        conversation.messages()
-    );
     assert_eq!(state.total_prompt_tokens, usage.input_tokens().unwrap());
     assert_eq!(
         state.total_completion_tokens,
@@ -1344,14 +1400,52 @@ async fn check_recovered_turn(
         state.total_cache_read_tokens,
         usage.cached_input_tokens().unwrap()
     );
+    assert_eq!(
+        state.total_cache_creation_tokens,
+        usage.cache_creation_tokens().unwrap()
+    );
     let journal =
         astra_services::session_journal::read_complete_journal_append_order(session_id).unwrap();
-    assert!(
-        journal
+    let transcript: Vec<_> = journal
+        .iter()
+        .filter_map(|event| event.transcript_item.as_ref())
+        .filter(|item| item.run_id == run_id)
+        .map(|item| item.message["content"].as_str().unwrap())
+        .collect();
+    if failed {
+        assert_eq!(transcript, ["include details"]);
+        assert_eq!(state.last_response.as_deref(), Some("Checks finished"));
+        let error = journal
             .iter()
-            .filter_map(|event| event.transcript_item.as_ref())
-            .any(|item| item.run_id == run_id && item.message["content"] == "Checks finished")
-    );
+            .find(|event| {
+                event.event_type == astra_services::session_journal::JournalEventType::TurnError
+            })
+            .expect("the failed run was journaled");
+        assert!(
+            error
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Execution failed"))
+        );
+        assert_eq!(error.tool_outcomes.as_ref().unwrap().started_unknown, 1);
+        assert_eq!(error.tokens_in, usage.input_tokens());
+        assert_eq!(error.tokens_out, usage.output_tokens());
+        assert_eq!(error.cache_read_tokens, usage.cached_input_tokens());
+        assert_eq!(error.cache_creation_tokens, usage.cache_creation_tokens());
+    } else {
+        assert_eq!(
+            state.history,
+            [
+                ("check status".into(), String::new()),
+                ("include details".into(), "Checks finished".into())
+            ]
+        );
+        assert_eq!(
+            state.active_conversation.unwrap().messages(),
+            conversation.messages()
+        );
+        assert_eq!(transcript, ["include details", "Checks finished"]);
+    }
     assert!(
         server
             .received_requests()

@@ -1155,7 +1155,7 @@ mod tests {
         result.remote_guidance_projection = Some(
             crate::cli::stream::streaming_types::RemoteGuidanceProjection {
                 run_id: "remote-root".into(),
-                message_start: 1,
+                message_start: Some(1),
                 transcript_start: 1,
                 projected_count: 1,
             },

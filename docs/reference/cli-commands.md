@@ -585,16 +585,17 @@ If the interactive terminal loses its network connection after the Server has
 accepted a turn, keep the terminal open. Astra reconnects to the same run and
 checks its recorded result. Tool calls already dispatched are not resubmitted.
 Automatic observation lasts up to ten minutes and backs off between failed
-connections. The terminal checks for already waiting child tasks once when it
-reconnects, then listens for new interaction requests. If the run or a child
-needs approval or an answer, Astra shows how to stop the waiting session and
-resume it afterward. Reconnection restores task board updates and tool
-results. It cannot grant approval or execute a local tool. A missing tool
-card alone does not interrupt recovery.
+connections. The terminal checks for waiting child tasks when it first
+reconnects and again if the Server reports missing events. If a task needs
+approval or an answer, Astra uses its current status to show what is needed
+and how to stop the waiting session and resume it afterward. Reconnection
+restores task board updates and tool results. It cannot grant approval or
+execute a local tool. A missing tool card alone does not interrupt recovery.
+
 If a recorded tool result has an unknown outcome, verify its effects before
-repeating it. A failed run can still show the partial reply recovered from the
-Server. When Explain Analyze was enabled, Astra also checks whether the Server
-published the report.
+repeating it. Astra preserves the reported token totals even when the run fails
+and can still show a recovered partial reply. When Explain Analyze was enabled,
+Astra also checks whether the Server published the report.
 
 Press Ctrl+C during recovery to stop the original run. Keep the terminal open
 while Astra waits for confirmation. If the connection is unavailable, Astra

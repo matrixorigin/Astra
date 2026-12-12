@@ -556,6 +556,15 @@ remote run remains protected by Server session-slot admission. An unconfirmed
 local execution or failed owner cleanup is not treated as a clean stream
 failure and retains its local exclusion until its own authority settles.
 
+During interactive CLI recovery, replayed requests prompt a check of the
+Run's current wait. The CLI checks child waits after the first confirmed
+attachment and coalesces explicit stream gaps into a bounded Run tree
+refresh. Ordinary retries and idle time do not trigger more tree reads.
+When the Server reports a final Run usage total, it replaces provisional
+counts on both success and failure. Applied guidance is reconciled by intent
+ID in the local transcript. The restored conversation retains the Server's
+messages and cursor, including any compaction.
+
 When the Server definitively rejects a new TUI message because a Run or a
 transient writer still owns the Session, the TUI holds that unadmitted message in
 memory and signals its existing Session observer to refresh. This coalesced wake

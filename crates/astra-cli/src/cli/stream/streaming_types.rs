@@ -20,7 +20,9 @@ use astra_services::session_journal::ordered_applied_user_intents;
 #[derive(Debug, Clone)]
 pub(crate) struct RemoteGuidanceProjection {
     pub(crate) run_id: String,
-    pub(crate) message_start: usize,
+    // A reattached run owns only the local transcript. The restored
+    // conversation already belongs to the Server and may have been compacted.
+    pub(crate) message_start: Option<usize>,
     pub(crate) transcript_start: usize,
     pub(crate) projected_count: usize,
 }
@@ -59,14 +61,17 @@ impl RemoteGuidanceProjection {
         transcript: &mut Vec<serde_json::Value>,
         intents: &[AppliedStreamUserIntent],
     ) -> bool {
-        if !self.contains_our_messages(messages, self.message_start)
+        let Some(start) = self.message_start else {
+            return self.reconcile_transcript(transcript, intents);
+        };
+        if !self.contains_our_messages(messages, start)
             || !self.contains_our_messages(transcript, self.transcript_start)
         {
             return false;
         }
         let replacement = remote_guidance_messages(&self.run_id, intents);
         messages.splice(
-            self.message_start..self.message_start + self.projected_count,
+            start..start + self.projected_count,
             replacement.iter().cloned(),
         );
         transcript.splice(
@@ -1014,7 +1019,7 @@ mod user_input_tests {
         let mut transcript = messages.clone();
         let projection = super::RemoteGuidanceProjection {
             run_id: "root".into(),
-            message_start: 2,
+            message_start: Some(2),
             transcript_start: 2,
             projected_count: 1,
         };
