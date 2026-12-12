@@ -2217,7 +2217,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "yield_time_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Wait this long before returning a running task's id; 0 yields immediately. When omitted, wait for completion unless stdin is open, the wait is released, or another run needs the executor. Requires a retained shell task owner. This is not a process timeout.","x-astra-discovery-summary":"Wait before returning a running task id; 0 yields immediately. A shared executor may yield to another run. This is not a process timeout."},
                         "stdin": {"type":"boolean","default":false,"description":"Keep an input pipe open for targeted task_input calls; when yield_time_ms is omitted, return the task id immediately. Requires a retained shell task owner. Defaults to closed stdin; does not allocate a PTY.","x-astra-discovery-summary":"Keep stdin open for task_input and return a task id; this is not a PTY."},
                         "workdir": {"type": "string", "minLength": 1, "description": "Existing execution directory for this call only; defaults to the selected workspace and does not change it. Local absolute paths may use existing sandbox grants; restrictive relative paths stay inside the workspace. Generic Server execution stays workspace-only. Directory selection never adds permission. Executors without pinned-directory support reject unsupported directories."},
-                    "timeout": {"type": "number", "default": crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS, "description": "Outer execution timeout in seconds. Set this field to a larger value for long builds/tests, e.g. cargo build or full test suites. A `timeout ...` program inside command does not extend Astra's outer timeout."},
+                    "timeout": {"type": "number", "default": crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS, "description": "Outer execution timeout in seconds. Omit for the command default or use 120 for two minutes. Only yield_time_ms uses milliseconds. A `timeout` inside the command does not extend Astra's outer timeout."},
                         "force": {"type": "boolean", "description": "Bypass the per-session identical-command cache."},
                         "source_artifacts": {
                             "type": "array",
@@ -5911,7 +5911,8 @@ mod tests {
             bash.pointer("/function/parameters/properties/timeout/description")
                 .and_then(Value::as_str)
                 .is_some_and(|description| {
-                    description.contains("Outer execution timeout")
+                    description.contains("timeout in seconds")
+                        && description.contains("120 for two minutes")
                         && description.contains("does not extend Astra's outer timeout")
                 })
         );

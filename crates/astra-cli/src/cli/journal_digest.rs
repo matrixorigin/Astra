@@ -1271,6 +1271,7 @@ fn contributes_runtime_digest_detail(event_type: &JournalEventType) -> bool {
         event_type,
         JournalEventType::LlmRound
             | JournalEventType::Compact
+            | JournalEventType::PipelineCompactionAudit
             | JournalEventType::StallDetected
             | JournalEventType::InterruptionRecorded
             | JournalEventType::ToolCallError
@@ -2371,7 +2372,6 @@ fn build_digest_with_owners(
     let mut root_round_observations_consistent = true;
     let mut root_request_observations_consistent = true;
     let mut turn_error_count = 0usize;
-    let mut compact_count = 0usize;
     let mut stall_count = 0usize;
     let mut error_event_count = 0usize;
     let mut session_start_count = 0usize;
@@ -2927,25 +2927,38 @@ fn build_digest_with_owners(
                     error: ev.error.clone().unwrap_or_default(),
                 });
             }
-            JournalEventType::Compact => {
-                compact_count += 1;
-                let summary_preview = ev
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.get("compact_summary"))
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| preview(Some(&s.to_string()), 500));
-                let mut detail = json!({
-                    "turns_compacted": ev.turns_compacted,
-                    "facts_stored": ev.facts_stored,
-                    "budget_pressure": ev.budget_pressure,
-                });
-                if let Some(ref sp) = summary_preview
-                    && !sp.is_empty()
-                {
-                    detail["summary_preview"] = serde_json::Value::String(sp.clone());
-                }
+            JournalEventType::Compact | JournalEventType::PipelineCompactionAudit => {
+                let detail = if ev.event_type == JournalEventType::PipelineCompactionAudit {
+                    let Some(audit) = ev.metadata.as_ref() else {
+                        continue;
+                    };
+                    let Some(strategy) = audit["compaction_strategy"].as_str() else {
+                        continue;
+                    };
+                    if strategy.is_empty() || strategy == "pressure_warning" {
+                        continue;
+                    }
+                    json!({
+                        "compaction_strategy": strategy,
+                        "items_affected": audit["items_affected"].as_u64(),
+                        "tokens_freed": audit["tokens_freed"].as_u64(),
+                    })
+                } else {
+                    let mut detail = json!({
+                        "turns_compacted": ev.turns_compacted,
+                        "facts_stored": ev.facts_stored,
+                        "budget_pressure": ev.budget_pressure,
+                    });
+                    if let Some(summary) = ev
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m["compact_summary"].as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        detail["summary_preview"] = json!(preview(Some(&summary.to_string()), 500));
+                    }
+                    detail
+                };
                 compaction_events.push(SideEvent {
                     ts: ev.ts.clone(),
                     kind: "compact".to_string(),
@@ -3270,7 +3283,7 @@ fn build_digest_with_owners(
             attempt_count,
             turn_count,
             turn_error_count,
-            compact_count,
+            compact_count: compaction_events.len(),
             stall_count,
             error_event_count,
             session_start_count,
@@ -3631,10 +3644,23 @@ pub fn print_text(d: &JournalDigest) {
             d.compaction_events.len().to_string().magenta()
         );
         for e in &d.compaction_events {
+            let turn = e.turn.map_or_else(|| "?".to_owned(), |n| n.to_string());
+            if let Some(strategy) = e.detail["compaction_strategy"].as_str() {
+                stdout_println!(
+                    "    {} turn={} · {} · {} tokens freed",
+                    e.ts.as_str().dim(),
+                    turn,
+                    strategy.replace('_', " ").escape_default(),
+                    e.detail["tokens_freed"]
+                        .as_u64()
+                        .map_or_else(|| "?".to_owned(), |n| n.to_string()),
+                );
+                continue;
+            }
             stdout_println!(
                 "    {} {} {}",
                 e.ts.as_str().dim(),
-                format!("turn={:?}", e.turn).dim(),
+                format!("turn={turn}").dim(),
                 e.detail
             );
             if let Some(sp) = e.detail.get("summary_preview").and_then(|v| v.as_str()) {
@@ -5152,6 +5178,27 @@ mod tests {
                 .unwrap(),
             "Fixed auth flow"
         );
+    }
+
+    #[test]
+    fn digest_counts_pipeline_compactions_without_counting_pressure_or_trace_mirrors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let sid = "test-digest-pipeline-compaction";
+        write_test_journal(journal_path_for_test(sid),
+            r#"{"type":"compact","ts":"t1","turn":1,"turns_compacted":1}
+{"type":"pipeline_compaction_audit","ts":"t2","turn":2,"metadata":{"kind":"CompactionAudit","compaction_strategy":"pre_turn_summary","items_affected":3,"tokens_freed":400}}
+{"type":"pipeline_compaction_audit","ts":"t3","turn":2,"metadata":{"kind":"CompactionAudit","compaction_strategy":"pressure_warning"}}
+{"type":"trace_span","ts":"t4","turn":2,"metadata":{"type":"CompactionFired"}}
+"#).unwrap();
+        for focus in [DigestFocus::Summary, DigestFocus::All] {
+            let digest = build_digest(sid, focus).unwrap();
+            assert_eq!(digest.aggregates.compact_count, 2);
+            let detail = &digest.compaction_events[1].detail;
+            assert_eq!(detail["compaction_strategy"], "pre_turn_summary");
+            assert_eq!(detail["items_affected"], 3);
+            assert_eq!(detail["tokens_freed"], 400);
+        }
     }
 
     #[test]

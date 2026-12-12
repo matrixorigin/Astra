@@ -22,6 +22,9 @@ pub(super) fn error(kind: astra_core::ErrorKind, code: &str) -> astra_core::Clas
                 .to_string()
         }
         "responses_continuation_incomplete" => INCOMPLETE_TOOL_CONTINUATION_MESSAGE.to_string(),
+        "response_interrupted" | "response_completion_missing" => {
+            "The model stream ended before the response was complete.".to_string()
+        }
         "responses_continuation_history_incomplete" => {
             astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE.to_string()
         }
@@ -447,6 +450,34 @@ fn result(
     }
 }
 
+fn interrupted_stream(reason: &'static str) -> astra_core::ClassifiedError {
+    let code = if reason == "eof_before_terminal" {
+        "response_completion_missing"
+    } else {
+        "response_interrupted"
+    };
+    attach_provider_stream_event(error(astra_core::ErrorKind::StreamTransport, code), reason)
+}
+
+/// Tools become executable only at completion. Until then, even an empty
+/// tool_calls array can hide a selected tool or an argument fragment.
+fn before_response_output(event: &Value) -> bool {
+    match event["type"].as_str() {
+        Some("response.created" | "response.queued" | "response.in_progress" | "error") => {
+            event["response"].get("output").is_none_or(|output| {
+                output
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(|item| item["type"] == "reasoning"))
+            })
+        }
+        Some("response.output_item.added" | "response.output_item.done") => {
+            event["item"]["type"] == "reasoning"
+        }
+        Some(kind) => kind.starts_with("response.reasoning_"),
+        None => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn collect(
     response: reqwest::Response,
@@ -480,9 +511,10 @@ pub(super) async fn collect(
     let mut reported_usage = serde_json::Map::new();
     let mut latest_usage = None;
     let mut rejected = false;
+    let mut before_output = true;
+    let mut frames = SseBlankLineUtf8Buf::new();
     let exchange = async {
         let mut stream = response.bytes_stream();
-        let mut frames = SseBlankLineUtf8Buf::new();
         let mut size = 0usize;
         let mut idle_deadline = tokio::time::Instant::now() + stream_idle_timeout();
         let mut admitted_items = HashSet::new();
@@ -493,12 +525,9 @@ pub(super) async fn collect(
                 _=tokio::time::sleep_until(idle_deadline)=>return Err(error(astra_core::ErrorKind::ProviderDeadline,"stream_progress_deadline")),
                 value=stream.next()=>value,
             };
-            let chunk = next.transpose().map_err(|_| {
-                error(
-                    astra_core::ErrorKind::StreamTransport,
-                    "response_interrupted",
-                )
-            })?;
+            let chunk = next
+                .transpose()
+                .map_err(|cause| interrupted_stream(llm_transport_error_reason(&cause)))?;
             let mut input = chunk.as_deref().unwrap_or_default();
             loop {
                 let block = if chunk.is_none() {
@@ -542,12 +571,10 @@ pub(super) async fn collect(
                     )
                 })?;
                 if parsed.stream_finished {
-                    return Err(error(
-                        astra_core::ErrorKind::StreamTransport,
-                        "response_completion_missing",
-                    ));
+                    return Err(interrupted_stream("eof_before_terminal"));
                 }
                 for event in parsed.events {
+                    before_output = before_output && before_response_output(&event);
                     if event["type"] == "response.output_item.added"
                         && event["item"]["type"] == "function_call"
                     {
@@ -681,10 +708,7 @@ pub(super) async fn collect(
                 }
             }
             if chunk.is_none() {
-                return Err(error(
-                    astra_core::ErrorKind::StreamTransport,
-                    "response_completion_missing",
-                ));
+                return Err(interrupted_stream("eof_before_terminal"));
             }
         }
     };
@@ -699,7 +723,26 @@ pub(super) async fn collect(
             value=&mut exchange=>value,
         }
     };
-    outcome.map_err(|error| {
+    outcome.map_err(|mut error| {
+        if let Some(mut details) = error
+            .details_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(Value::is_object)
+        {
+            // A torn frame might contain the first tool or text event.
+            // Codec failures also lack affirmative pre-delivery evidence.
+            details["stream_before_output"] = json!(
+                before_output
+                    && frames.buffered_bytes() == 0
+                    && (error.kind != astra_core::ErrorKind::StreamTransport
+                        || matches!(
+                            details["code"].as_str(),
+                            Some("response_interrupted" | "response_completion_missing")
+                        ))
+            );
+            error = error.with_details_json(details.to_string());
+        }
         let (usage, presence) = latest_usage
             .map(|(usage, presence)| (usage.to_qualified_json_map(presence), presence))
             .unwrap_or_else(|| normalized_usage(&accumulator.output.usage));

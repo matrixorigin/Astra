@@ -1508,22 +1508,24 @@ fn preserve_exhausted_output_cap_as_interruption(
         return false;
     }
 
-    state.interruption = Some(astra_turn_core::interruption::InterruptionRecord::new(
-        astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete,
-        astra_turn_core::interruption::ResumeAction::ContinueImmediately,
-        crate::turn::agentic_loop::lifecycle::interruption_state_summary(
-            state,
-            Some(
-                "The provider exhausted the bounded output-cap retry without completing its response. The partial response is preserved and the session can continue."
-                    .to_string(),
-            ),
-        ),
-    ).with_reason(astra_turn_core::interruption::InterruptionReason::OutputLimit));
+    let detail = format!(
+        "The provider reached its output limit. Continuations used: {}. Visible text received: {}.",
+        state.hooks.completion_settlement.output_cap_continuations,
+        crate::turn::llm::client::text_has_actionable_content(&result.full_text),
+    );
+    state.interruption = Some(
+        astra_turn_core::interruption::InterruptionRecord::new(
+            astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete,
+            astra_turn_core::interruption::ResumeAction::ContinueImmediately,
+            crate::turn::agentic_loop::lifecycle::interruption_state_summary(state, Some(detail)),
+        )
+        .with_reason(astra_turn_core::interruption::InterruptionReason::OutputLimit),
+    );
     true
 }
 
 /// A provider output cap is a transport boundary, not proof that the model
-/// reached a semantic answer.  Give a text-only response one continuation
+/// reached a semantic answer.  Give a tool-free response one continuation
 /// opportunity before surfacing the resumable interruption.  The retry is
 /// deliberately bounded to one logical continuation and is only eligible when
 /// the provider reported a typed length boundary without tool calls; ordinary
@@ -1531,7 +1533,7 @@ fn preserve_exhausted_output_cap_as_interruption(
 const MAX_OUTPUT_CAP_CONTINUATIONS: u8 = 1;
 
 fn output_cap_continuation_prompt() -> &'static str {
-    "The previous assistant response ended at the provider output limit before the task was complete. Continue from its last point without restarting or repeating the analysis. Make the next concrete tool call or give a concise final result; do not spend another response narrating the same derivation."
+    "The response reached its output limit. Continue from its last point using the available evidence. Choose the next concrete tool call or give a concise final result."
 }
 
 fn merge_output_cap_continuation(prefix: &str, continuation: &str) -> String {
@@ -1593,7 +1595,7 @@ fn provider_retry_assistant(result: &LlmCallResult) -> Value {
 }
 
 fn provider_retry_has_replayable_response(result: &LlmCallResult) -> bool {
-    !result.full_text.is_empty()
+    crate::turn::llm::client::text_has_actionable_content(&result.full_text)
         || result
             .provider_continuation
             .as_ref()
@@ -8255,16 +8257,68 @@ impl ServerAgenticLoopHost {
         )
     }
 
+    /// Extend the current request using the same authority and history layout
+    /// for both retry causes. A textless cap has no assistant item to replay.
+    fn project_provider_retry(
+        state: &mut AgenticLoopState,
+        mut messages: Vec<Value>,
+        assistant: Option<Value>,
+        content: &str,
+        kind: crate::turn::wire_assembly::RuntimeAuthorityKind,
+        volatile_kind: crate::turn::agentic_loop::host::VolatileKind,
+        capability: astra_turn_core::cache_placement::CacheCapability,
+    ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+        // An assistant decision expires all prior NextAssistantDecision
+        // authorities. Only a retry without one needs to inspect older frames.
+        let history = if let Some(reply) = &assistant {
+            messages.push(reply.clone());
+            std::slice::from_ref(reply)
+        } else {
+            &state.messages[..]
+        };
+        let (projected, frame) = Self::project_required_runtime_authority(
+            messages,
+            history,
+            content,
+            kind,
+            astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
+            capability,
+        )?;
+        if matches!(
+            capability.volatile_placement,
+            astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail
+        ) {
+            let frame = frame.ok_or_else(|| {
+                astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::ContractViolation,
+                    "append-only provider retry did not produce fresh canonical authority",
+                )
+            })?;
+            if let Some(reply) = assistant {
+                state.append_provider_retry_transition(reply, frame)?;
+            } else {
+                state.extend_append_only_runtime_messages([frame])?;
+            }
+        } else {
+            if let Some(reply) = assistant {
+                state.push_prompt_history_message(reply);
+            }
+            state.push_volatile_payload_for_active_attempt(
+                volatile_kind,
+                Value::String(content.into()),
+            );
+        }
+        Ok(projected)
+    }
+
     fn project_required_runtime_authority(
-        provider_messages: &[Value],
+        mut projected: Vec<Value>,
         canonical_history: &[Value],
         content: &str,
         kind: crate::turn::wire_assembly::RuntimeAuthorityKind,
         lifetime: astra_turn_types::RuntimeAuthorityLifetime,
-        _provider: &str,
         cache_capability: astra_turn_core::cache_placement::CacheCapability,
     ) -> Result<(Vec<Value>, Option<Value>), astra_core::ClassifiedError> {
-        let mut projected = provider_messages.to_vec();
         let mut new_append_only_runtime_message = None;
         if matches!(
             cache_capability.volatile_placement,
@@ -22019,37 +22073,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         })?;
                 let mut retry_assistant = provider_retry_assistant(&r);
                 self.attest_current_model_message(state, &mut retry_assistant);
-                llm_messages.push(retry_assistant.clone());
-                let mut retry_canonical_prefix = state.messages.clone();
-                retry_canonical_prefix.push(retry_assistant.clone());
-                let (projected, new_frame) = Self::project_required_runtime_authority(
-                    &llm_messages,
-                    &retry_canonical_prefix,
+                llm_messages = Self::project_provider_retry(
+                    state,
+                    llm_messages,
+                    Some(retry_assistant),
                     retry_content,
                     crate::turn::wire_assembly::RuntimeAuthorityKind::CanonicalWorkEstablishmentRetry,
-                    astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                    &llm_cfg.provider,
+                    crate::turn::agentic_loop::host::VolatileKind::CanonicalWorkEstablishmentRetry,
                     cache_cap,
                 )?;
-                if matches!(
-                    cache_cap.volatile_placement,
-                    astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail
-                ) {
-                    let frame = new_frame.ok_or_else(|| {
-                        astra_core::ClassifiedError::new(
-                            astra_core::ErrorKind::ContractViolation,
-                            "append-only Work retry did not produce a fresh canonical authority",
-                        )
-                    })?;
-                    state.append_provider_retry_transition(retry_assistant, frame)?;
-                } else {
-                    state.push_prompt_history_message(retry_assistant);
-                    state.push_volatile_payload_for_active_attempt(
-                        crate::turn::agentic_loop::host::VolatileKind::CanonicalWorkEstablishmentRetry,
-                        Value::String(retry_content.to_string()),
-                    );
-                }
-                llm_messages = projected;
                 attempt_in_round = attempt_in_round.checked_add(1).ok_or_else(|| {
                     astra_core::ClassifiedError::new(
                         astra_core::ErrorKind::ContractViolation,
@@ -22072,44 +22104,33 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
 
             if r.lifecycle_finish_reason() == Some("length")
                 && r.tool_calls.is_empty()
-                && provider_retry_has_replayable_response(&r)
                 && output_cap_continuations < MAX_OUTPUT_CAP_CONTINUATIONS
             {
-                output_cap_partial_text = r.full_text.clone();
-                output_cap_partial_reasoning = r.reasoning.clone();
-                let mut partial_assistant = provider_retry_assistant(&r);
-                self.attest_current_model_message(state, &mut partial_assistant);
-                llm_messages.push(partial_assistant.clone());
-                let mut continuation_canonical_prefix = state.messages.clone();
-                continuation_canonical_prefix.push(partial_assistant.clone());
-                let (projected, new_frame) = Self::project_required_runtime_authority(
-                    &llm_messages,
-                    &continuation_canonical_prefix,
-                    output_cap_continuation_prompt(),
+                let assistant = provider_retry_has_replayable_response(&r).then(|| {
+                    output_cap_partial_text = r.full_text.clone();
+                    output_cap_partial_reasoning = r.reasoning.clone();
+                    let mut reply = provider_retry_assistant(&r);
+                    self.attest_current_model_message(state, &mut reply);
+                    reply
+                });
+                let prompt = if assistant.is_some() {
+                    output_cap_continuation_prompt().to_owned()
+                } else {
+                    json!({
+                        "schema": "output_cap_continuation.v1",
+                        "has_partial_response": false,
+                        "instruction": "The output limit was reached before an answer or usable tool call. Continue concisely from the conversation and tool results."
+                    }).to_string()
+                };
+                llm_messages = Self::project_provider_retry(
+                    state,
+                    llm_messages,
+                    assistant,
+                    &prompt,
                     crate::turn::wire_assembly::RuntimeAuthorityKind::OutputCapContinuation,
-                    astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                    &llm_cfg.provider,
+                    crate::turn::agentic_loop::host::VolatileKind::OutputCapContinuation,
                     cache_cap,
                 )?;
-                if matches!(
-                    cache_cap.volatile_placement,
-                    astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail
-                ) {
-                    let frame = new_frame.ok_or_else(|| {
-                        astra_core::ClassifiedError::new(
-                            astra_core::ErrorKind::ContractViolation,
-                            "append-only output continuation did not produce fresh canonical authority",
-                        )
-                    })?;
-                    state.append_provider_retry_transition(partial_assistant, frame)?;
-                } else {
-                    state.push_prompt_history_message(partial_assistant);
-                    state.push_volatile_payload_for_active_attempt(
-                        crate::turn::agentic_loop::host::VolatileKind::OutputCapContinuation,
-                        Value::String(output_cap_continuation_prompt().to_string()),
-                    );
-                }
-                llm_messages = projected;
                 output_cap_continuations = output_cap_continuations.saturating_add(1);
                 state.hooks.completion_settlement.output_cap_continuations =
                     output_cap_continuations;
@@ -22119,10 +22140,14 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         "durable host logical attempt space is exhausted",
                     )
                 })?;
-                astra_core::agent_warn!(
-                    "llm",
-                    "output cap reached; requesting one bounded continuation before settling"
-                );
+                self.emit_progress_event(json!({
+                    "type": "warning",
+                    "code": "provider_recovery",
+                    "model": state.current_model_identity(),
+                    "reason": "output_limit",
+                    "attempt": output_cap_continuations,
+                    "message": "The model reached its output limit. Continuing once with the available context.",
+                }));
                 continue;
             }
 
@@ -22844,7 +22869,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             "model": state.current_model_identity(),
             "error_kind": reason.as_str(),
             "attempt": 1,
-            "message": format!("{} did not produce a usable response. Attempting one recovery with the retained conversation and tool evidence.", state.current_model_identity().unwrap_or("The selected model")),
+            "message": match reason {
+                astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle =>
+                    "The model stream was interrupted before delivery. Retrying once with the conversation and tool results.",
+                _ => "The model returned no usable response. Retrying once with the conversation and tool results.",
+            },
         }));
     }
 
@@ -26253,12 +26282,11 @@ mod tests {
                 let assistant = json!({"role":"assistant", "content":"partial response"});
                 messages.push(assistant.clone());
                 let (mut wire, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-                    &messages,
+                    messages.to_vec(),
                     &messages,
                     "retry control",
                     kind,
                     astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                    "openai",
                     capability,
                 )
                 .unwrap();
@@ -26361,12 +26389,11 @@ mod tests {
         }
         messages.push(json!({"role":"assistant", "content":"partial"}));
         let (mut wire, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &messages,
+            messages.to_vec(),
             &messages,
             "continue",
             RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             append_only_test_cache_capability(),
         )
         .unwrap();
@@ -26428,12 +26455,11 @@ mod tests {
         }
         wire.push(json!({"role":"assistant", "content":"partial"}));
         let (wire, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &wire,
+            wire.to_vec(),
             &wire,
             "continue",
             RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             append_only_test_cache_capability(),
         )
         .unwrap();
@@ -26479,12 +26505,11 @@ mod tests {
             json!({"role":"assistant", "content":"partial"}),
         ];
         let (projected, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &oversized,
+            oversized.to_vec(),
             &oversized,
             "continue",
             RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             append_only_test_cache_capability(),
         )
         .unwrap();
@@ -38143,12 +38168,11 @@ mod tests {
                 ),
             ] {
                 let (messages, frame) = ServerAgenticLoopHost::project_required_runtime_authority(
-                    &base,
+                    base.to_vec(),
                     &base,
                     content,
                     kind,
                     astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                    "openai",
                     capability,
                 )
                 .unwrap();
@@ -38307,12 +38331,11 @@ mod tests {
         }));
         let capability = append_only_test_cache_capability();
         let (messages, frame) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &messages,
+            messages.to_vec(),
             &[],
             output_cap_continuation_prompt(),
             crate::turn::wire_assembly::RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             capability,
         )
         .expect("valid continuation projection");
@@ -38356,12 +38379,11 @@ mod tests {
         ] {
             let messages = vec![json!({"role":"user", "content":"goal"}), assistant.clone()];
             let (wire, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-                &messages,
+                messages.to_vec(),
                 &messages,
                 "retry control",
                 kind,
                 astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                "openai",
                 append_only_test_cache_capability(),
             )
             .unwrap();
@@ -38402,12 +38424,11 @@ mod tests {
             reuse_scope: None,
         };
         let (wire, canonical_frame) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &messages,
+            messages.to_vec(),
             &messages,
             output_cap_continuation_prompt(),
             crate::turn::wire_assembly::RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             capability,
         )
         .expect("valid non-append projection");

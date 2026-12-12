@@ -9,29 +9,17 @@ use serde_json::Value;
 use astra_text_utils::str_preview::truncate_str;
 
 /// System prompt used when asking the LLM to summarize conversation history.
-pub const COMPACT_SYSTEM_PROMPT: &str = "You are a conversation summarizer. Create a structured summary preserving all essential context.\n\n\
-IMPORTANT: First write an <analysis> block where you reason about what to preserve. \
-Then write a <summary> block with the actual summary. The <analysis> block will be stripped.\n\n\
-## Output format\n\n\
-<analysis>\n\
-Think step by step:\n\
-1. What is the user's primary goal and current sub-task?\n\
-2. What key decisions were made and WHY?\n\
-3. What files are actively being worked on? What paths, symbols, values, and short excerpts were actually observed?\n\
-4. What approaches were tried? Which succeeded, which failed, and why?\n\
-5. What errors occurred and how were they fixed (or are they still open)?\n\
-6. What tasks remain and what is the immediate next step?\n\
-</analysis>\n\n\
+pub const COMPACT_SYSTEM_PROMPT: &str = "Write a concise handoff for the model continuing this task. Return only the structured summary.\n\n\
 <summary>\n\
 ### Primary Request\nThe user's original task/goal in 1-2 sentences.\n\n\
 ### Key Technical Concepts\nDomain knowledge, architecture decisions, constraints discovered.\n\n\
 ### Files & Code Modified\nFile paths and what changed. Preserve observed symbols, values, signatures, errors, and brief code excerpts needed to continue. One bullet per file.\n\n\
-### Problem Solving\nApproaches tried, what worked, what failed, and why. Include specific error messages that led to pivots.\n\n\
+### Problem Solving\nVerified findings, decisions and supporting evidence. Include the revision or scope checked when known.\n\n\
 ### Errors & Fixes\nErrors encountered and how they were resolved (or still open).\n\n\
 ### All User Messages\nEvery user intent/instruction, preserving their exact meaning.\n\n\
-### Pending Tasks\nWhat remains to be done. Ordered by priority.\n\n\
+### Pending Tasks\nOpen questions, blockers and outstanding checks.\n\n\
 ### Current Work\nExact files being edited right now. Relevant code snippets. Immediate focus area.\n\n\
-### Current State\nWhat was just completed. What the next step should be.\n\
+### Current State\nWhat changed since the previous summary and the next useful step.\n\
 </summary>\n\n\
 ## Rules\n\
 - Carry forward earlier and recent task outcomes, including delegated work. Preserve relevant IDs, scope, findings and gaps. Distinguish cumulative evidence from the latest attempt and process exit from task completion.\n\
@@ -566,8 +554,9 @@ mod tests {
     }
 
     #[test]
-    fn compact_system_prompt_has_analysis_instruction() {
-        assert!(COMPACT_SYSTEM_PROMPT.contains("<analysis>"));
+    fn compact_system_prompt_requests_only_a_handoff() {
+        assert!(!COMPACT_SYSTEM_PROMPT.contains("<analysis>"));
+        assert!(COMPACT_SYSTEM_PROMPT.contains("revision or scope"));
         assert!(COMPACT_SYSTEM_PROMPT.contains("<summary>"));
     }
 
