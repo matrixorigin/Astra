@@ -125,7 +125,7 @@ Delegation requires a configured **delegation engine** on the server; otherwise 
 ### Streaming (SSE)
 
 Calling `SSEClient.close()` or aborting its external signal interrupts a pending
-retry delay and settles `connect()` without another fetch attempt. Explicitly
+live body read or retry delay and settles `connect()` without another fetch attempt. Explicitly
 calling `connect()` again can reopen a closed client if its external signal has
 not been aborted.
 Heartbeat timeouts abort the stalled fetch and use the same bounded retry

@@ -329,7 +329,7 @@ export class SSEClient {
       }
 
       this.options.onStateChange?.('connected');
-      await this.readStream(response.body, linkedSignal);
+      await this.readStream(response.body, fetchSignal.signal);
       if (linkedSignal.aborted) return;
       if (heartbeatController.signal.aborted && !this.sawStreamCompletion) {
         throw new Error('Heartbeat timeout');
@@ -377,8 +377,12 @@ export class SSEClient {
   }
 
   private async readStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) return;
     const reader = body.getReader();
+    // A custom transport may return a stream independent of its fetch signal.
+    // Cancelling one tee branch wakes read() but can itself stay pending.
+    const cancelRead = () => { void reader.cancel().catch(() => {}); };
+    if (signal.aborted) cancelRead();
+    else signal.addEventListener('abort', cancelRead, { once: true });
     // Preserve the BOM here; SseDataParser owns removing exactly one leading BOM.
     const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
     const parser = new SseDataParser(
@@ -408,6 +412,7 @@ export class SSEClient {
         streamError = error;
       }
     } finally {
+      signal.removeEventListener('abort', cancelRead);
       // Only clean EOF may complete an unterminated tail. A reset or abort
       // cannot promote partial bytes to a completion marker or owner projection.
       if (!streamFailed && !signal.aborted && !this.closed) {
@@ -417,7 +422,7 @@ export class SSEClient {
       if (this.sawStreamCompletion) {
         // DONE owns observation closure; release an otherwise open response body.
         // A trailing reset/cancel error cannot replace the selected closure.
-        void reader.cancel().catch(() => {});
+        cancelRead();
       }
       reader.releaseLock();
     }
