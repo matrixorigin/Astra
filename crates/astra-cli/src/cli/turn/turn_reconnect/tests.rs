@@ -290,6 +290,55 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
 }
 
 #[tokio::test]
+async fn resume_rechecks_a_newer_prompt_or_a_different_batch_member() {
+    for (run, pending_index, resumed_index) in [("child", None, None), ("root", Some(4), Some(2))] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(format!("/chat/runs/{run}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "run_id":run, "session_id":"session", "status":"waiting",
+                "waiting_for":"user_input", "events_count":5,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let auth = AdmittedAuth::new("test", None);
+        let mut checks = InteractionChecks::new(&api, &auth, "session", "root");
+        checks.token = "test".into();
+        let hint = if run == "root" {
+            json!({"type":"user_prompt_required","request_id":"b"})
+        } else {
+            json!({"type":"approval_batch_required","requests":[{"request_id":"a"},{"request_id":"b"}]})
+        };
+        checks.observe_interaction(run, Some("session"), pending_index, &hint);
+        checks.pending[0].read = futures_util::future::ready(Ok(Some(json!({
+            "run_id":run, "session_id":"session", "status":"waiting",
+            "waiting_for":"tool_approval", "events_count":2,
+        }))))
+        .boxed()
+        .fuse();
+        checks.observe_interaction(
+            run,
+            Some("session"),
+            resumed_index,
+            &json!({"type":"run_resumed","request_id":"a"}),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            checks.during(std::future::pending::<()>(), "stop"),
+        )
+        .await
+        .expect("the remaining request should be checked");
+        assert!(
+            result
+                .unwrap_err()
+                .ends_with("waiting for your answer. stop")
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_resumed_wait_cannot_interrupt_the_next_attachment() {
     let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
     for id in ["root", "child"] {

@@ -390,8 +390,25 @@ impl<'a> InteractionChecks<'a> {
         match event["type"].as_str() {
             Some("run_resumed") => {
                 // A resolution alone may cover just one member of a batch.
-                // A Run resume retires its earlier checks, including in-flight GETs.
-                self.pending.retain(|check| check.id != id);
+                // A resume supersedes the older GET. Keep a later indexed
+                // prompt or a different live request already seen on this Run.
+                if let Some(position) = self.pending.iter().position(|check| check.id == id) {
+                    let mut check = self.pending.remove(position).expect("matched pending Run");
+                    let still_waiting = if let Some(resumed_index) = index {
+                        check.index.is_some_and(|index| index > resumed_index)
+                    } else if let Some(request_id) = event["request_id"].as_str() {
+                        check
+                            .unindexed_hints
+                            .retain(|(kind, id)| *kind == "request" && id != request_id);
+                        !check.unindexed_hints.is_empty()
+                    } else {
+                        false
+                    };
+                    if still_waiting {
+                        check.start(self.api, self.auth, &self.token, self.root_id);
+                        self.pending.push_back(check);
+                    }
+                }
                 if let Some((_, filter)) = &mut self.tree {
                     filter.resumed(id, index);
                 }
