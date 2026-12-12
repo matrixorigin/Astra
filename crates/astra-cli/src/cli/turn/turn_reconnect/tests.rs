@@ -61,38 +61,52 @@ async fn observe(
 #[tokio::test]
 async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
     use std::sync::Arc;
-    for first_covers_new_hint in [false, true] {
+    // Same snapshots, with either a durable cursor or a live child request ID.
+    let a = json!({"type":"approval_required","request_id":"a"});
+    let b = json!({"type":"approval_required","request_id":"b"});
+    let batch = json!({"type":"approval_batch_required","requests":[a, b]});
+    let waiting = json!({"type":"run_waiting","waiting_for":"tool_approval"});
+    for (run, first, next, initial, later, follow_up) in [
+        ("root", Some(0), Some(2), &a, &b, true),
+        ("root", Some(0), Some(1), &a, &b, false),
+        ("child", None, None, &a, &b, true),
+        ("child", None, None, &a, &a, false),
+        ("child", None, None, &a, &batch, true),
+        ("child", None, None, &batch, &batch, false),
+        ("child", None, None, &batch, &b, false),
+        ("child", None, None, &waiting, &waiting, false),
+        ("child", None, None, &waiting, &b, true),
+    ] {
         let server = MockServer::start().await;
         let entered = Arc::new(tokio::sync::Notify::new());
         let signal = entered.clone();
         Mock::given(method("GET"))
-            .and(path("/chat/runs/root"))
+            .and(path(format!("/chat/runs/{run}")))
             .respond_with(move |_: &wiremock::Request| {
                 signal.notify_one();
-                ResponseTemplate::new(200).set_body_json(if first_covers_new_hint {
-                    json!({"session_id":"session","run_id":"root","status":"waiting","waiting_for":"user_input","events_count":3})
-                } else {
-                    json!({"session_id":"session","run_id":"root","status":"running","events_count":2})
-                })
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "session_id":"session","run_id":run,"status":"waiting",
+                    "waiting_for":"tool_approval","events_count":2
+                }))
             })
             .up_to_n_times(1)
             .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/chat/runs/root"))
+            .and(path(format!("/chat/runs/{run}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "session_id":"session","run_id":"root","status":"waiting",
+                "session_id":"session","run_id":run,"status":"waiting",
                 "waiting_for":"user_input","events_count":3
             })))
-            .expect(u64::from(!first_covers_new_hint))
+            .expect(u64::from(follow_up))
             .mount(&server)
             .await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
         let auth = AdmittedAuth::new("test", None);
         let mut checks = InteractionChecks::new(&api, &auth, "session", "root");
         checks.token = "test".into();
-        checks.request("root", Some("session"), Some(0), &serde_json::Value::Null);
+        checks.request(run, Some("session"), first, initial);
         tokio::time::timeout(
             Duration::from_secs(5),
             checks.during(entered.notified(), "stop"),
@@ -100,58 +114,35 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
         .await
         .unwrap()
         .unwrap();
-        checks.request("root", Some("session"), Some(2), &serde_json::Value::Null);
+        checks.request(run, Some("session"), next, later);
+        if run == "child" {
+            checks.request(run, Some("session"), next, initial);
+            checks.request(run, Some("session"), next, later);
+        }
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             checks.during(std::future::pending::<()>(), "stop"),
         )
         .await
         .expect("the newest prompt should be checked");
+        if run == "child" {
+            assert_eq!(checks.root_checked_through, 0);
+        }
+        let expected = if follow_up {
+            "your answer"
+        } else {
+            "your approval"
+        };
+        let task = if run == "root" {
+            "The original task"
+        } else {
+            "A child task"
+        };
         assert_eq!(
             result.unwrap_err(),
-            "The original task is waiting for your answer. stop"
+            format!("{task} is waiting for {expected}. stop")
         );
     }
-}
-
-#[tokio::test]
-async fn unindexed_child_approval_arriving_during_a_status_read_is_confirmed() {
-    let server = MockServer::start().await;
-    for body in [
-        json!({"session_id":"child-session","run_id":"child","status":"running","events_count":21}),
-        json!({"session_id":"child-session","run_id":"child","status":"waiting","waiting_for":"tool_approval","events_count":22}),
-    ] {
-        Mock::given(method("GET"))
-            .and(path("/chat/runs/child"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
-            .up_to_n_times(1)
-            .expect(1)
-            .mount(&server)
-            .await;
-    }
-    let api = ThinClient::new(&server.uri(), None).unwrap();
-    let auth = AdmittedAuth::new("test", None);
-    let mut checks = InteractionChecks::new(&api, &auth, "session", "root");
-    checks.token = "test".into();
-    let first = json!({"type":"approval_required","request_id":"approval-a"});
-    let second = json!({"type":"approval_required","request_id":"approval-b"});
-    checks.request("child", Some("child-session"), None, &first);
-    // The first read already captured its hint. Receiving B before driving its
-    // response must trigger another read even when the old snapshot has an index.
-    checks.request("child", Some("child-session"), None, &second);
-    checks.request("child", Some("child-session"), None, &first);
-    checks.request("child", Some("child-session"), None, &second);
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        checks.during(std::future::pending::<()>(), "stop"),
-    )
-    .await
-    .expect("the newer unindexed approval must be checked");
-    assert_eq!(
-        result.unwrap_err(),
-        "A child task is waiting for your approval. stop"
-    );
-    assert_eq!(checks.root_checked_through, 0);
 }
 
 #[tokio::test]
@@ -1395,11 +1386,11 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     usage_frame["usage_scope"] = json!("run_total");
     usage_frame["qualified_usage"] = usage.to_json();
     usage_frame["last_request_usage"] = json!({
-        "prompt_tokens": 88000,
-        "cache_read_tokens": 0,
+        "prompt_tokens": 13,
+        "cache_read_tokens": 3,
         "cache_creation_tokens": 0,
-        "completion_tokens": 60,
-        "input_total_tokens": if failed { 87000 } else { 88000 },
+        "completion_tokens": 6,
+        "input_total_tokens": if failed { 15 } else { 16 },
     });
     let ledger = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::new(
         run_id,
@@ -1448,7 +1439,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
                 "error":if failed {Some("Execution failed")} else {None},
                 "canonical_context_cursor":conversation.cursor(),
                 "last_request_context":(explain || failed).then(|| json!({
-                    "window":{"used_tokens":88000,"limit_tokens":160000,"source":"provider_reported"},
+                    "window":{"used_tokens":16,"limit_tokens":160000,"source":"provider_reported"},
                     "request_identity":null
                 })),
                 "tool_ledger_receipt":if has_ledger {Some(&ledger)} else {None}}),
@@ -1595,7 +1586,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     assert_eq!(report.confirmed_tool_count, has_ledger.then_some(1));
     assert_eq!(
         report.terminal_context.map(|context| context.used_tokens),
-        (explain || failed).then_some(88_000)
+        (explain || failed).then_some(16)
     );
     assert!(matches!(
         rendered.try_recv(),
@@ -1622,8 +1613,8 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     assert!(matches!(
         rendered.try_recv(),
         Ok(StreamEvent::RecoveredRequestContext { window, usage })
-            if window.map(|window| window.used_tokens) == (explain || failed).then_some(88_000)
-                && usage.map(|usage| usage.output_tokens) == explain.then_some(60)
+            if window.map(|window| window.used_tokens) == (explain || failed).then_some(16)
+                && usage.map(|usage| usage.output_tokens) == explain.then_some(6)
     ));
     assert!(matches!(
         rendered.try_recv(),

@@ -540,6 +540,50 @@ impl ChatTurnSseAccum {
         }
     }
 
+    /// Aggregate usage embeds the last physical exchange. Run replay can
+    /// also send it as a separate context_usage frame. Replace both facts
+    /// together so an incomplete observation cannot inherit an older split.
+    pub fn record_last_request_usage(&mut self, event: &Value) {
+        let (usage, fields, total) = if event["type"] == "context_usage" {
+            (
+                Some(event),
+                [
+                    "input_tokens",
+                    "cached_input_tokens",
+                    "cache_creation_tokens",
+                    "output_tokens",
+                ],
+                event.get("input_total_tokens"),
+            )
+        } else {
+            let nested = event.get("usage");
+            let last = event
+                .get("last_request_usage")
+                .or_else(|| nested.and_then(|usage| usage.get("last_request_usage")));
+            let total = last
+                .and_then(|usage| usage.get("input_total_tokens"))
+                .or_else(|| event.get("last_request_input_tokens"))
+                .or_else(|| nested.and_then(|usage| usage.get("last_request_input_tokens")));
+            (
+                last,
+                [
+                    "prompt_tokens",
+                    "cache_read_tokens",
+                    "cache_creation_tokens",
+                    "completion_tokens",
+                ],
+                total,
+            )
+        };
+        self.current_request_usage = usage.and_then(|usage| {
+            let [fresh, read, created, output] = fields.map(|field| usage.get(field)?.as_u64());
+            astra_turn_types::RequestTokenUsage::try_new(fresh?, read?, created?, output?).ok()
+        });
+        self.current_request_input_tokens = total
+            .and_then(Value::as_u64)
+            .filter(|tokens| i64::try_from(*tokens).is_ok());
+    }
+
     /// Reconcile the usage lanes with the terminal evidence of the last physical request.
     pub fn apply_terminal_request_context(
         &mut self,
@@ -1937,30 +1981,7 @@ fn apply_one_event(
                     .and_then(|count| u32::try_from(count).ok());
             }
             if matches!(usage_scope, Some("run_total" | "logical_request_total")) {
-                // `/chat/stream` carries the final physical exchange inside
-                // its terminal accounting event.  The run endpoint expands
-                // the same value into a separate `context_usage` event, but
-                // accepting the explicit nested form here keeps both
-                // transports semantically identical.
-                let last_request = event
-                    .get("last_request_usage")
-                    .or_else(|| nested.and_then(|usage| usage.get("last_request_usage")));
-                let physical = last_request.and_then(|usage| {
-                    astra_turn_types::RequestTokenUsage::try_new(
-                        usage.get("prompt_tokens")?.as_u64()?,
-                        usage.get("cache_read_tokens")?.as_u64()?,
-                        usage.get("cache_creation_tokens")?.as_u64()?,
-                        usage.get("completion_tokens")?.as_u64()?,
-                    )
-                    .ok()
-                });
-                accum.current_request_usage = physical;
-                accum.current_request_input_tokens = last_request
-                    .and_then(|usage| usage.get("input_total_tokens"))
-                    .or_else(|| event.get("last_request_input_tokens"))
-                    .or_else(|| nested.and_then(|usage| usage.get("last_request_input_tokens")))
-                    .and_then(Value::as_u64)
-                    .filter(|tokens| i64::try_from(*tokens).is_ok());
+                accum.record_last_request_usage(event);
             } else {
                 accum.current_request_usage = (|| {
                     astra_turn_types::RequestTokenUsage::try_new(
@@ -1978,39 +1999,7 @@ fn apply_one_event(
                     .filter(|tokens| i64::try_from(*tokens).is_ok());
             }
         }
-        "context_usage" => {
-            // This event is emitted by the server alongside terminal run
-            // accounting.  It carries the last physical provider exchange,
-            // which is the only authoritative measure of the next context.
-            let read_u64 = |field: &str| event.get(field).and_then(|value| value.as_u64());
-            let usage = match (
-                read_u64("input_tokens"),
-                read_u64("cached_input_tokens"),
-                read_u64("cache_creation_tokens"),
-                read_u64("output_tokens"),
-            ) {
-                (
-                    Some(fresh_input_tokens),
-                    Some(cache_read_tokens),
-                    Some(cache_creation_tokens),
-                    Some(output_tokens),
-                ) => astra_turn_types::RequestTokenUsage::try_new(
-                    fresh_input_tokens,
-                    cache_read_tokens,
-                    cache_creation_tokens,
-                    output_tokens,
-                )
-                .ok(),
-                _ => None,
-            };
-            // An incomplete latest observation must not inherit measured
-            // context/cache evidence from a previous physical request.
-            accum.current_request_usage = usage;
-            accum.current_request_input_tokens = event
-                .get("input_total_tokens")
-                .and_then(Value::as_u64)
-                .filter(|tokens| i64::try_from(*tokens).is_ok());
-        }
+        "context_usage" => accum.record_last_request_usage(event),
         "run_error" => {
             // Fanout descendants cannot fail the root observation stream.
             if accum

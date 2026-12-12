@@ -285,33 +285,20 @@ pub(crate) fn waiting_task(tree: &SessionRunTreeSnapshot, root_id: &str) -> Opti
         .find_map(|node| wait_message(false, node.waiting_for.as_deref()))
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct InteractionWatermark {
-    index: Option<u32>,
-    unindexed: usize,
-}
-
-type StatusRead<'a> = Fuse<
-    BoxFuture<
-        'a,
-        (
-            InteractionWatermark,
-            Result<Option<serde_json::Value>, String>,
-        ),
-    >,
->;
+type StatusRead<'a> = Fuse<BoxFuture<'a, Result<Option<serde_json::Value>, String>>>;
 
 struct PendingInteraction<'a> {
     id: String,
     session: Option<String>,
-    latest: InteractionWatermark,
+    index: Option<u32>,
     unindexed_hints: HashSet<(&'static str, String)>,
+    changed_during_read: bool,
     read: StatusRead<'a>,
 }
 
 impl<'a> PendingInteraction<'a> {
     fn start(&mut self, api: &'a ThinClient, auth: &'a AdmittedAuth, token: &str, root_id: &str) {
-        let requested = self.latest;
+        self.changed_during_read = false;
         let read = read_interaction(
             api,
             auth,
@@ -321,10 +308,9 @@ impl<'a> PendingInteraction<'a> {
             self.id == root_id,
         );
         self.read = async move {
-            let result = tokio::time::timeout(Duration::from_secs(30), read)
+            tokio::time::timeout(Duration::from_secs(30), read)
                 .await
-                .unwrap_or(Ok(None));
-            (requested, result)
+                .unwrap_or(Ok(None))
         }
         .boxed()
         .fuse();
@@ -391,21 +377,22 @@ impl<'a> InteractionChecks<'a> {
             self.pending.push_back_mut(PendingInteraction {
                 id: id.to_owned(),
                 session: expected.map(str::to_owned),
-                latest: InteractionWatermark::default(),
+                index: None,
                 unindexed_hints: HashSet::new(),
+                changed_during_read: false,
                 read: Fuse::terminated(),
             })
         };
         if let Some(index) = index {
-            if check.latest.index.is_some_and(|latest| index <= latest) {
+            if check.index.is_some_and(|last| index <= last) {
                 return;
             }
-            check.latest.index = Some(index);
+            check.index = Some(index);
+            check.unindexed_hints.clear();
         } else {
-            // Child events forwarded on the root stream have no journal index.
-            // Track their request identities so replaying one does not invalidate
-            // a read, while a different interaction forces a follow-up.
-            let mut requests = event["request_id"]
+            // The parent stream omits child journal indexes. Compare just
+            // the current request or batch, without retaining a history.
+            let mut hints: HashSet<_> = event["request_id"]
                 .as_str()
                 .into_iter()
                 .chain(
@@ -413,26 +400,25 @@ impl<'a> InteractionChecks<'a> {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter_map(|request| request["request_id"].as_str()),
+                        .filter_map(|item| item["request_id"].as_str()),
                 )
-                .peekable();
-            if requests.peek().is_none() {
-                let hint = event["waiting_for"]
+                .filter(|id| !id.is_empty())
+                .map(|id| ("request", id.to_owned()))
+                .collect();
+            if hints.is_empty() {
+                let wait = event["waiting_for"]
                     .as_str()
                     .or_else(|| event["type"].as_str())
                     .unwrap_or_default();
-                check.unindexed_hints.insert(("wait", hint.to_owned()));
-            } else {
-                check
-                    .unindexed_hints
-                    .extend(requests.map(|id| ("request", id.to_owned())));
+                hints.insert(("wait", wait.to_owned()));
             }
-            let distinct = check.unindexed_hints.len();
-            if distinct == check.latest.unindexed {
+            if hints.is_subset(&check.unindexed_hints) {
                 return;
             }
-            check.latest.unindexed = distinct;
+            check.unindexed_hints = hints;
+            check.index = None;
         }
+        check.changed_during_read = true;
         if check.read.is_terminated() {
             check.start(self.api, self.auth, &self.token, self.root_id);
         }
@@ -455,7 +441,7 @@ impl<'a> InteractionChecks<'a> {
     ) -> Result<T, String> {
         tokio::pin!(future);
         let message = loop {
-            let (index, (requested, read)) = tokio::select! {
+            let (index, read) = tokio::select! {
                 biased;
                 value = &mut future => return Ok(value),
                 message = async {
@@ -503,14 +489,12 @@ impl<'a> InteractionChecks<'a> {
             }
             // events_count is exclusive. A read in flight may predate the
             // latest prompt even when it reports an older wait on this Run.
-            let newer_hint = requested != check.latest;
-            let covered = requested.unindexed == check.latest.unindexed
-                && match (check.latest.index, count) {
-                    (Some(index), Some(count)) => index < count,
-                    _ => requested.index == check.latest.index,
-                };
+            let covered = match (check.index, count) {
+                (Some(index), Some(count)) => index < count,
+                _ => !check.changed_during_read,
+            };
             if !covered {
-                if newer_hint {
+                if check.changed_during_read {
                     check.start(self.api, self.auth, &self.token, self.root_id);
                 }
                 self.pending.push_back(check);
@@ -844,11 +828,11 @@ async fn observe(
                     .map(CanonicalTokenUsage::from_json)
                     .transpose()?;
                 usage = Some(ReplayedUsage { counts, qualified });
-                projection.apply_read_only(&event, false).await?;
+                projection.accum.record_last_request_usage(&event);
                 continue;
             }
             if kind == Some("context_usage") {
-                projection.apply_read_only(&event, false).await?;
+                projection.accum.record_last_request_usage(&event);
                 continue;
             }
             if index.is_some_and(|index| index < cursor) {
