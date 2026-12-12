@@ -1512,6 +1512,16 @@ async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn reconnect_preserves_image_only_opening_before_late_guidance() {
+    check_recovered_turn(
+        RecoveryCase::ImageOnly,
+        astra_core::ErrorKind::StreamTransport,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn idle_stream_recovers_same_run_and_commits_the_reply_once() {
     check_recovered_turn(RecoveryCase::Completed, astra_core::ErrorKind::StreamIdle).await;
 }
@@ -1543,6 +1553,7 @@ async fn completed_reply_survives_unavailable_or_stale_continuation() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoveryCase {
     Completed,
+    ImageOnly,
     StoppedAfterCompletion,
     Failed,
     Unavailable,
@@ -1574,6 +1585,8 @@ fn model_attempts(run_id: &str) -> Vec<serde_json::Value> {
 }
 
 async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::ErrorKind) {
+    let image_only = case == RecoveryCase::ImageOnly;
+    let line = if image_only { "" } else { "check status" };
     let failed = case == RecoveryCase::Failed;
     let stop_after_completion = case == RecoveryCase::StoppedAfterCompletion;
     let has_ledger = case != RecoveryCase::Completed;
@@ -1581,7 +1594,9 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         RecoveryCase::Failed => Some("Execution failed"),
         RecoveryCase::Unavailable => Some("could not be restored"),
         RecoveryCase::StaleRevision => Some("different conversation revision"),
-        RecoveryCase::Completed | RecoveryCase::StoppedAfterCompletion => None,
+        RecoveryCase::Completed
+        | RecoveryCase::ImageOnly
+        | RecoveryCase::StoppedAfterCompletion => None,
     };
     use astra_turn_core::active_conversation::ActiveConversation;
     use wiremock::matchers::query_param;
@@ -1590,13 +1605,18 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     let owner = crate::cli::cli_config::cli_utils::cli_user_id();
     let session_id = "sleep-reconnect";
     let run_id = "admitted-run";
+    let opening = if image_only {
+        json!([{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}])
+    } else {
+        json!(line)
+    };
     let conversation = ActiveConversation::empty(&owner, session_id)
         .unwrap()
         .prepare_commit(
             1,
             None,
             vec![
-                json!({"role":"user","content":"check status"}),
+                json!({"role":"user","content":opening}),
                 json!({"role":"assistant","content":"Checks finished"}),
             ],
         )
@@ -1765,10 +1785,10 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     let mut ui = crate::tests::TestUi::default();
     let mut dispatch = TurnDispatch {
         ctx: &ctx,
-        line: "check status",
-        effective_line: "check status",
+        line,
+        effective_line: line,
         restore_line: None,
-        user_intent: "check status",
+        user_intent: line,
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
         token: "test-token",
@@ -1784,6 +1804,11 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         error: "stream observation interrupted".into(),
         partial: crate::PartialTurnData {
             partial_text: "Checks ".into(),
+            run_transcript_messages: if image_only {
+                vec![json!({"role":"user","content":"","image_count":1})]
+            } else {
+                Vec::new()
+            },
             usage_attribution: attribution,
             // The terminal total supersedes these provisional counters.
             prompt_tokens: 4,
@@ -1886,6 +1911,14 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         .collect();
     if failed {
         assert_eq!(transcript, ["include details"]);
+    } else if image_only {
+        assert_eq!(transcript, ["", "include details", "Checks finished"]);
+        let opening = journal
+            .iter()
+            .filter_map(|event| event.transcript_item.as_ref())
+            .find(|item| item.run_id == run_id)
+            .unwrap();
+        assert_eq!(opening.message["image_count"], 1);
     } else {
         assert_eq!(transcript, ["include details", "Checks finished"]);
     }
@@ -1909,7 +1942,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         assert_eq!(
             state.history,
             [
-                ("check status".into(), String::new()),
+                (line.into(), String::new()),
                 ("include details".into(), "Checks finished".into())
             ]
         );
