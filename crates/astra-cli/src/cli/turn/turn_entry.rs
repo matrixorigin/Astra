@@ -797,10 +797,9 @@ pub(crate) async fn handle_runtime_notifications_with_ui(
     } else {
         state
             .history
-            .iter()
-            .rev()
+            .last()
             .map(|(user, _)| user.trim())
-            .find(|user| !user.is_empty())
+            .filter(|user| !user.is_empty())
             .unwrap_or(fallback_intent)
     }
     .to_owned();
@@ -1744,6 +1743,11 @@ mod tests {
             resume_guidance: Some("verify the unfinished result".into()),
             diagnostics_context: Some("existing diagnostic".into()),
             pending_bg_notifications: vec!["member finished".into()],
+            session_id: Some("mock-session".into()),
+            history: vec![
+                ("old objective".into(), "old answer".into()),
+                (String::new(), "image description".into()),
+            ],
             ..SessionState::default()
         };
         let mut ui = crate::tests::TestUi::default();
@@ -1811,6 +1815,10 @@ mod tests {
         );
         let requests = server.received_requests();
         assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0]["user_intent"],
+            "Continue the current goal after reconciling background task updates."
+        );
         assert!(
             requests
                 .iter()

@@ -4519,25 +4519,33 @@ impl ServerAgenticLoopHost {
         messages: &'a [Value],
         state: &AgenticLoopState,
     ) -> Result<std::borrow::Cow<'a, [Value]>, astra_core::ClassifiedError> {
-        let (Some(run_id), Some(route)) =
-            (state.current_run_id.as_deref(), self.model_replay_route())
-        else {
-            return Ok(std::borrow::Cow::Borrowed(messages));
+        let projected = match (state.current_run_id.as_deref(), self.model_replay_route()) {
+            (Some(run_id), Some(route)) => {
+                let scope = crate::turn::llm::model_origin::ReplayScope {
+                    encryptor: &self.encryptor,
+                    user_id: &self.user_id,
+                    session_id: &self.session_id,
+                    allowed_session_ids: self.private_reasoning_origins.as_ref(),
+                    run_id,
+                    selection_revision: state
+                        .run_settings_observation
+                        .model()
+                        .and_then(|settings| settings.applied.as_ref())
+                        .map(|applied| applied.selection.revision),
+                    route: &route,
+                };
+                crate::turn::llm::model_origin::project(&scope, messages)?
+            }
+            _ => std::borrow::Cow::Borrowed(messages),
         };
-        let scope = crate::turn::llm::model_origin::ReplayScope {
-            encryptor: &self.encryptor,
-            user_id: &self.user_id,
-            session_id: &self.session_id,
-            allowed_session_ids: self.private_reasoning_origins.as_ref(),
-            run_id,
-            selection_revision: state
-                .run_settings_observation
-                .model()
-                .and_then(|settings| settings.applied.as_ref())
-                .map(|applied| applied.selection.revision),
-            route: &route,
-        };
-        crate::turn::llm::model_origin::project(&scope, messages)
+        if self
+            .admitted_model_execution
+            .as_ref()
+            .is_some_and(|execution| !execution.supports_image_input)
+        {
+            return Ok(project_text_only_image_history(projected));
+        }
+        Ok(projected)
     }
 
     fn attest_current_model_message(&self, state: &AgenticLoopState, message: &mut Value) {
@@ -5581,6 +5589,39 @@ impl crate::turn::llm::client::ProviderAttemptObserver
             },
         );
     }
+}
+
+fn project_text_only_image_history(
+    mut messages: std::borrow::Cow<'_, [Value]>,
+) -> std::borrow::Cow<'_, [Value]> {
+    use astra_core::model_wire::token_estimate::inline_image_url;
+
+    let has_images = messages.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| inline_image_url(part).is_some()))
+    });
+    if has_images {
+        for message in messages
+            .to_mut()
+            .iter_mut()
+            .filter(|message| message["role"] == "user")
+        {
+            if let Some(parts) = message["content"].as_array_mut() {
+                for part in parts
+                    .iter_mut()
+                    .filter(|part| inline_image_url(part).is_some())
+                {
+                    *part = serde_json::json!({
+                        "type": "text",
+                        "text": "[This message contained an image that the selected model cannot see.]"
+                    });
+                }
+            }
+        }
+    }
+    messages
 }
 
 fn split_canonical_and_provider_budget_messages(
@@ -25605,6 +25646,70 @@ mod tests {
             host.open_private_responses(&mut messages, &scope, "model")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn text_only_responses_can_continue_an_image_conversation() {
+        use astra_core::model_wire::responses::CONTINUATION_KEY;
+
+        let mut execution = test_gateway_execution("https://model.example/v1", None);
+        execution.supports_image_input = false;
+        let mut host = test_host_builder("view-owner", "view-session")
+            .with_admitted_model_execution(Some(execution))
+            .build();
+        let mut cfg = summary_test_config(String::new());
+        cfg.inference_protocol = Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+        cfg.response_scope = Some("test-connection".into());
+        host.resolved_llm_config = Some(cfg.clone());
+
+        let image =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        let mut continuation = json!({"connection_id":"test-connection", "model":cfg.model_name, "items":[
+            {"type":"message", "id":"m", "role":"assistant", "content":[{"type":"output_text", "text":"I see a chart."}]}
+        ]});
+        crate::turn::llm::private_continuation::seal(
+            &mut continuation,
+            &host.encryptor,
+            "view-owner",
+            "view-session",
+        )
+        .unwrap();
+        let canonical = vec![
+            json!({"role":"user","content":[{"type":"text","text":"Inspect this"},image]}),
+            json!({"role":"assistant","content":"I see a chart.",CONTINUATION_KEY:continuation}),
+            json!({"role":"user","content":"Summarize the chart."}),
+        ];
+        let mut state = create_test_state();
+        state.messages = canonical.clone();
+        state.pipeline_session = Some(astra_turn_core::pipeline_session::PipelineSession::new(
+            astra_turn_core::pipeline_config::PipelineConfig::default(),
+        ));
+        host.run_turn_pipeline(
+            &mut state,
+            &[],
+            &cfg.provider,
+            &cfg.model_name,
+            "Summarize the chart.",
+        )
+        .expect("context planning can encode prior images alongside Responses continuation");
+        let projected = host
+            .provider_budget_view(&canonical, &cfg, &state)
+            .unwrap()
+            .unwrap();
+        let mut sent = Vec::new();
+        astra_core::model_wire::responses::visit_input_items(
+            &cfg.model_name,
+            &projected,
+            "test-connection",
+            |item| sent.push(item),
+        )
+        .unwrap();
+        let wire = serde_json::to_string(&sent).unwrap();
+        assert!(wire.contains("Inspect this"));
+        assert!(wire.contains("the selected model cannot see"));
+        assert!(wire.contains("Summarize the chart."));
+        assert!(!wire.contains("base64,"));
+        assert_eq!(state.messages, canonical);
     }
 
     #[test]
@@ -45702,6 +45807,7 @@ mod tests {
         > {
             *self.reads.lock().unwrap() += 1;
             Ok(vec![astra_services::ModelListItem {
+                supports_image_input: false,
                 supported_reasoning_efforts: None,
                 thinking_protocol: None,
                 offering_id: "offer-a".into(),

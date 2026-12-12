@@ -238,6 +238,11 @@ export const MessageBubble = memo(function MessageBubble({
     return (
       <article className="flex justify-end py-4">
         <div className="astra-chat-user-message max-w-[78%] rounded-[20px] rounded-br-md bg-surface-muted px-4 py-2.5 text-[15px] font-normal leading-6 text-text">
+          {message.imageCount ? (
+            <div className="font-ui text-xs text-text-muted">
+              {message.imageCount} {message.imageCount === 1 ? "image" : "images"}
+            </div>
+          ) : null}
           <SkillMentionText
             content={content}
             skills={message.activeSkills}

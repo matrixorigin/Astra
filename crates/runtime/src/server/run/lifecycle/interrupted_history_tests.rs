@@ -804,15 +804,30 @@ async fn db_input_recovery_reserves_capacity_before_decoding_openings() {
     });
     let mut request = test_request("Continue");
     request.session_id = Some(session.clone());
-    let (status, Json(error)) = service
-        .create_run(owner.clone(), request)
-        .await
-        .err()
-        .unwrap();
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let admitted = ok(service.create_run(owner.clone(), request).await);
+    assert_eq!(admitted.session_id, session);
+    assert_eq!(admitted.status, STATUS_FAILED);
+    let events = ok(service
+        .stream_run_live(
+            admitted.run_id.clone(),
+            owner.clone(),
+            0,
+            RunAttachmentMode::Follow,
+        )
+        .await);
+    let events = crate::server::run::handlers::transform_stream_run_events_for_client(
+        &admitted.run_id,
+        events.events,
+    );
+    let terminal = events
+        .iter()
+        .find(|event| event["type"] == "run_finished")
+        .expect("the admitted run must record its capacity failure");
+    assert_eq!(terminal["run_id"], admitted.run_id);
+    assert_eq!(terminal["status"], STATUS_FAILED);
     assert_eq!(
-        error.error_code.as_deref(),
-        Some("weighted_session_admission_rejected")
+        terminal["error_code"],
+        "weighted_session_admission_rejected"
     );
     crate::server::run::cleanup_run_session_fixture(&pool, &owner, &session).await;
 }

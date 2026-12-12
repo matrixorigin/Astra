@@ -697,6 +697,7 @@ mod tests {
 
     fn edge_item(id: &str, name: &str) -> ModelListItem {
         ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: id.to_string(),

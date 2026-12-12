@@ -4204,6 +4204,7 @@ mod tests {
         use astra_services::models::{ModelAccessKind, ModelExecutionPlacement, ModelListItem};
         use astra_turn_core::model_catalog::{ModelCatalogRequest, catalog_page};
         let item = ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: "fixture-offering".into(),

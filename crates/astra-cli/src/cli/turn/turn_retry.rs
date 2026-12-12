@@ -55,7 +55,7 @@ pub(crate) async fn settle_turn_attempt(
         match attempt {
             TurnAttempt::NotStarted(failure) => {
                 invalidate_attempt_auth(state);
-                if !dispatch.line.trim().is_empty()
+                if state.has_turn_input(dispatch.line)
                     && can_wait_for_busy_admission(&failure)
                     && let Some((observer, _)) = dispatch.ctx.run_observer
                 {
@@ -575,7 +575,8 @@ async fn try_retry_after_auth_refresh(
         // Static environment bearers never acquire profile refresh authority.
         return Ok(None);
     };
-    let retry_transient = dispatch.ctx.run_observer.is_some() && !dispatch.line.trim().is_empty();
+    let retry_transient =
+        dispatch.ctx.run_observer.is_some() && state.has_turn_input(dispatch.line);
     dispatch.ui.show_info("Refreshing your sign-in…");
     let new_token = match wait_for_turn_credential(
         state,
@@ -677,7 +678,7 @@ fn settle_not_started_turn(
     state.tui_stream_event_tx = None;
     let line = dispatch.restore_line.unwrap_or(dispatch.line);
     if is_rejected_busy_server_admission(failure) {
-        if line.trim().is_empty() {
+        if !state.has_turn_input(line) {
             dispatch.ui.show_warning(
                 "The session is busy. Background updates will be kept for your next message.",
             );
@@ -692,7 +693,7 @@ fn settle_not_started_turn(
         return;
     }
     dispatch.ui.show_error(&turn_failure_diagnostic(failure));
-    if !line.trim().is_empty() {
+    if state.has_turn_input(line) {
         let _ = dispatch.ui.restore_input(line, state.session_id.as_deref());
     }
 }
@@ -852,24 +853,28 @@ mod tests {
         let ambiguous = busy_failure(true);
         assert!(!super::is_rejected_busy_server_admission(&ambiguous));
         assert!(!super::super::turn_stream_runner::failure_before_turn_start(&ambiguous));
+        let text = Some("new message");
         for (
             cancel,
             session_changed,
             has_observer,
             busy_twice,
-            background,
+            line,
             auth_failure,
             raced_release,
         ) in [
-            (false, false, true, false, false, false, false),
-            (true, false, true, false, false, false, false),
-            (false, true, true, false, false, false, false),
-            (false, false, false, false, false, false, false),
-            (false, false, true, true, false, false, false),
-            (false, false, true, true, false, false, true),
-            (false, false, true, false, true, false, false),
-            (false, false, true, false, false, true, false),
+            (false, false, true, false, text, false, false),
+            (true, false, true, false, text, false, false),
+            (false, true, true, false, text, false, false),
+            (false, false, false, false, text, false, false),
+            (false, false, true, true, text, false, false),
+            (false, false, true, true, text, false, true),
+            (false, false, true, false, None, false, false),
+            (false, false, true, false, text, true, false),
+            (false, false, true, false, Some(""), false, false),
         ] {
+            let background = line.is_none();
+            let line = line.unwrap_or_default();
             let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
             let observer = TestRunObserver::default();
             let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
@@ -895,13 +900,20 @@ mod tests {
                 tui_cancel_token: Some(token.clone()),
                 ..SessionState::default()
             };
+            if line.is_empty() && !background {
+                state.image_submission =
+                    Some(crate::cli::session::session_state::ImageSubmission {
+                        submission_id: "image-only".into(),
+                        parts: vec![serde_json::json!({"type":"image_url"})],
+                    });
+            }
             let mut ui = crate::tests::TestUi::default();
             let mut dispatch = TurnDispatch {
                 ctx: &ctx,
-                line: if background { "" } else { "new message" },
+                line,
                 restore_line: None,
-                effective_line: "new message",
-                user_intent: "new message",
+                effective_line: line,
+                user_intent: line,
                 input_runtime_required_texts: &[],
                 input_runtime_volatile_texts: &[],
                 token: "token",
@@ -944,7 +956,7 @@ mod tests {
             };
             let (outcome, ()) = tokio::join!(
                 settle_turn_attempt(&mut state, &mut dispatch, attempt, |request| {
-                    assert_eq!(request.input.message, "new message");
+                    assert_eq!(request.input.message, line);
                     let call = calls.fetch_add(1, Ordering::SeqCst);
                     if busy_twice && call == 0 && raced_release {
                         // The release arrives before this POST reports busy.
@@ -980,7 +992,7 @@ mod tests {
                         .any(|warning| warning.contains("Background updates"))
                 );
             } else {
-                assert_eq!(ui.restored_inputs, vec!["new message"]);
+                assert_eq!(ui.restored_inputs, vec![line]);
                 if auth_failure {
                     assert!(
                         ui.warnings

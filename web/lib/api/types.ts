@@ -131,6 +131,7 @@ export type ChatSummary = {
 };
 
 export type ChatMessage = {
+  imageCount?: number;
   id: string;
   role: MessageRole;
   content: string;

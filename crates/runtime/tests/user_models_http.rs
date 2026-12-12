@@ -42,6 +42,7 @@ async fn published_0_2_12_keeps_reasoning_and_pricing_without_version_negotiatio
         let service = TestModelService {
             allows_deployment: true,
             catalog: vec![ModelListItem {
+                supports_image_input: false,
                 supported_reasoning_efforts: None,
                 thinking_protocol: Some(protocol),
                 offering_id: "published-reasoning-offering".into(),
@@ -186,6 +187,7 @@ async fn catalog_formats_preserve_published_0_2_12_and_reject_0_2_10() {
 
     for protocol in [None, Some(ThinkingProtocol::EnableThinking)] {
         let offering = ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: protocol,
             offering_id: "offer-public".into(),
@@ -570,6 +572,7 @@ impl ModelService for TestModelService {
 async fn model_access_matches_run_eligibility_across_catalog_pages() {
     use astra_services::{ModelAccessKind, ModelExecutionPlacement};
     let offering = |name: &str, kind: ModelAccessKind| ModelListItem {
+        supports_image_input: false,
         supported_reasoning_efforts: None,
         thinking_protocol: None,
         offering_id: name.into(),
@@ -652,6 +655,7 @@ async fn catalog_purpose_is_applied_before_pagination_and_shared_by_model_access
     ]
     .into_iter()
     .map(|(id, provider, is_active)| ModelListItem {
+        supports_image_input: false,
         supported_reasoning_efforts: None,
         thinking_protocol: None,
         offering_id: id.into(),
@@ -1175,6 +1179,7 @@ async fn genesis_efforts_require_an_exact_picker_on_both_catalog_routes() {
     use astra_services::{ModelAccessKind, ModelExecutionPlacement};
     let service = TestModelService {
         catalog: vec![ModelListItem {
+            supports_image_input: false,
             offering_id: "genesis-offer".into(),
             name: "chat".into(),
             access_id: "genesis".into(),
@@ -1236,6 +1241,7 @@ async fn subscription_sources_are_readable_by_published_catalog_v2_clients() {
     // capability. Published 0.2.12 strict decoders cannot name any of these.
     let service = TestModelService {
         catalog: vec![ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
             thinking_protocol: Some(ThinkingProtocol::ResponsesReasoning),
             offering_id: "subscription-offering".into(),
@@ -1330,6 +1336,7 @@ async fn catalog_v3_keeps_full_metadata_while_v2_projects_conservatively_across_
     use astra_services::{ModelAccessKind, ModelCatalogPricing, ModelExecutionPlacement};
     let catalog = vec![
         ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: Some(vec!["low".into(), "high".into()]),
             thinking_protocol: Some(ThinkingProtocol::ReasoningEffort),
             offering_id: "offer-reasoning".into(),
@@ -1357,6 +1364,7 @@ async fn catalog_v3_keeps_full_metadata_while_v2_projects_conservatively_across_
             }),
         },
         ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
             thinking_protocol: Some(ThinkingProtocol::ResponsesReasoning),
             offering_id: "offer-subscription".into(),

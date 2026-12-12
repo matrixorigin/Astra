@@ -382,6 +382,20 @@ pub(crate) fn stub_stream_result_with_records(
     }
 }
 
+pub(crate) fn applied_guidance(
+    id: &str,
+    event_index: usize,
+    content: &str,
+) -> astra_services::session_journal::AppliedStreamUserIntent {
+    astra_services::session_journal::AppliedStreamUserIntent {
+        intent_id: id.into(),
+        delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+        status: astra_turn_types::UserIntentStatus::Applied,
+        event_index,
+        content: content.into(),
+    }
+}
+
 pub(crate) fn heavy_checkpoint_with_runtime_state(
     pipeline_state: serde_json::Value,
     compaction_state: serde_json::Value,

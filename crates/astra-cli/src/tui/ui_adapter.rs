@@ -8,6 +8,7 @@ pub(crate) struct TuiUiAdapter {
     tx: crate::tui::stream_bridge::TuiAppEventTx,
     restore_input_queue: RestoreInputQueue,
     submission_id: String,
+    pub(crate) image_draft_not_sent: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     continuation: Option<crate::tui::event_loop::SessionContinuationTarget>,
     scope: Option<std::sync::Arc<crate::tui::bottom_pane::RootIntentScope>>,
 }
@@ -24,6 +25,7 @@ impl TuiUiAdapter {
             tx,
             restore_input_queue,
             submission_id: submission_id.into(),
+            image_draft_not_sent: None,
             continuation,
             scope,
         }
@@ -66,6 +68,12 @@ impl ReplUiAdapter for TuiUiAdapter {
     }
 
     fn restore_input(&mut self, text: &str, session_id: Option<&str>) -> bool {
+        if let Some(not_sent) = &self.image_draft_not_sent {
+            // Preserve the caller's admission evidence. The complete draft
+            // belongs to the event loop, even when preflight returns an error.
+            not_sent.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
         let request = RestoreInputRequest {
             text: if self.continuation.is_some() {
                 text.to_string()

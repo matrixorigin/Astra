@@ -48,15 +48,36 @@ pub fn extract_text_content(msg: &Value) -> Option<String> {
     None
 }
 
+fn user_images(message: &Value) -> impl Iterator<Item = &Value> {
+    message["content"]
+        .as_array()
+        .filter(|_| astra_turn_types::is_human_user_message(message))
+        .into_iter()
+        .flatten()
+        .filter(|part| astra_core::model_wire::token_estimate::inline_image_url(part).is_some())
+}
+
+/// A text summary must retain the turn boundary without inventing user text
+/// for retrieval, display history or the canonical conversation.
+pub(crate) fn summary_text(message: &Value) -> Option<String> {
+    extract_text_content(message)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            user_images(message)
+                .next()
+                .map(|_| "[Image-only user message]".to_owned())
+        })
+}
+
 pub fn sanitize_prompt_facing_messages(messages: Vec<Value>) -> Vec<Value> {
-    sanitize_prompt_facing_messages_impl(messages, false)
+    sanitize_prompt_facing_messages_impl(&messages, false)
 }
 
 /// Canonical continuation/resume projection that retains validated user-turn
 /// semantics between runtime boundaries. Provider-facing projections
 /// use [`sanitize_prompt_facing_messages`] and therefore never receive this
 /// internal metadata.
-pub fn sanitize_prompt_facing_messages_with_turn_semantics(messages: Vec<Value>) -> Vec<Value> {
+pub fn sanitize_prompt_facing_messages_with_turn_semantics(messages: &[Value]) -> Vec<Value> {
     sanitize_prompt_facing_messages_impl(messages, true)
 }
 
@@ -74,23 +95,23 @@ pub fn try_sanitize_prompt_facing_messages_with_turn_semantics(
         }
     }
     Ok(sanitize_prompt_facing_messages_with_turn_semantics(
-        messages,
+        &messages,
     ))
 }
 
 fn sanitize_prompt_facing_messages_impl(
-    messages: Vec<Value>,
+    messages: &[Value],
     preserve_turn_semantics: bool,
 ) -> Vec<Value> {
     let mut out = Vec::new();
-    let start = latest_compaction_boundary_start(&messages).unwrap_or(0);
+    let start = latest_compaction_boundary_start(messages).unwrap_or(0);
     let mut has_user_context = false;
 
-    for msg in messages.into_iter().skip(start) {
+    for msg in &messages[start..] {
         if msg.get("_compact_boundary").and_then(Value::as_bool) == Some(true) {
             continue;
         }
-        if is_runtime_owned_message(&msg) {
+        if is_runtime_owned_message(msg) {
             continue;
         }
         let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
@@ -98,24 +119,16 @@ fn sanitize_prompt_facing_messages_impl(
             continue;
         }
 
-        if role == "assistant" {
-            if contains_tool_call_frame(&msg) {
-                continue;
-            }
+        if role == "assistant" && (!has_user_context || contains_tool_call_frame(msg)) {
+            continue;
         }
 
-        let Some(raw_content) = extract_text_content(&msg) else {
+        let Some(raw_content) = summary_text(msg) else {
             continue;
         };
         let Some(content) = prompt_facing_content_for_role(role, &raw_content) else {
             continue;
         };
-        if content.trim().is_empty() {
-            continue;
-        }
-        if role == "assistant" && !has_user_context {
-            continue;
-        }
         let mut projected = json!({
             "role": role,
             "content": content,
@@ -125,12 +138,12 @@ fn sanitize_prompt_facing_messages_impl(
                 .get(crate::cloud::history_summary::HISTORY_SUMMARY_FIELD)
                 .and_then(Value::as_u64)
                 == Some(1)
-            && crate::cloud::history_summary::history_summary_text(&msg).is_some()
+            && crate::cloud::history_summary::history_summary_text(msg).is_some()
         {
             projected[crate::cloud::history_summary::HISTORY_SUMMARY_FIELD] = json!(1);
         }
         if preserve_turn_semantics && role == "user" {
-            match astra_turn_types::user_turn_semantics(&msg) {
+            match astra_turn_types::user_turn_semantics(msg) {
                 Ok(Some(semantics)) => {
                     astra_turn_types::mark_user_turn_semantics(&mut projected, semantics);
                 }
@@ -509,6 +522,18 @@ fn canonical_text_message(
     });
     let content =
         extract_text_content(message).and_then(|raw| prompt_facing_content_for_role(role, &raw));
+    let mut images = user_images(message).peekable();
+    let content = if images.peek().is_some() {
+        Some(Value::Array(
+            content
+                .map(|text| json!({"type":"text","text":text}))
+                .into_iter()
+                .chain(images.cloned())
+                .collect(),
+        ))
+    } else {
+        content.map(Value::String)
+    };
     // A completed Responses item can carry replayable reasoning without
     // visible text. Preserve only validated provider state at this canonical
     // boundary; display projections still omit reasoning-only messages.
@@ -517,7 +542,7 @@ fn canonical_text_message(
     }
     let mut projected = json!({
         "role": role,
-        "content": content.unwrap_or_default(),
+        "content": content.unwrap_or_else(|| Value::String(String::new())),
     });
     if let Some(saved) = saved {
         projected[astra_core::model_wire::responses::CONTINUATION_KEY] = saved;
@@ -827,10 +852,11 @@ pub fn user_visible_message(msg: &Value) -> Option<Value> {
     if !matches!(role, "user" | "assistant" | "system") {
         return None;
     }
-    let raw_content = extract_text_content(msg)?;
-    let content = prompt_facing_content_for_role(role, &raw_content)?;
-    let content = sanitize_user_visible_text(&content);
-    if content.trim().is_empty() {
+    let content = extract_text_content(msg)
+        .and_then(|text| prompt_facing_content_for_role(role, &text))
+        .map(|text| sanitize_user_visible_text(&text))
+        .unwrap_or_default();
+    if content.trim().is_empty() && user_images(msg).next().is_none() {
         return None;
     }
     Some(json!({
@@ -1016,6 +1042,32 @@ mod tests {
         }
         json!({"connection_id":connection,
             "model":astra_core::model_wire::responses::model_binding("model"), "items":items})
+    }
+
+    #[test]
+    fn replay_preserves_user_images_and_excludes_external_urls() {
+        let image =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        let external = json!({"type":"image_url","image_url":{"url":"https://example.org/image"}});
+        for (parts, expected) in [
+            (vec![image.clone(), external.clone()], vec![image.clone()]),
+            (
+                vec![json!({"type":"text","text":"inspect"}), image.clone()],
+                vec![json!({"type":"text","text":"inspect"}), image],
+            ),
+        ] {
+            let message = json!({"role":"user","content":parts});
+            let answer = json!({"role":"assistant","content":"answer"});
+            let projected = super::sanitize_canonical_turn_delta_with_turn_semantics(
+                vec![message, answer.clone()],
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                projected,
+                vec![json!({"role":"user","content":expected}), answer]
+            );
+        }
     }
 
     #[test]

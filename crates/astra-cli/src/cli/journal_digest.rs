@@ -412,6 +412,18 @@ pub struct FailedToolCall {
     pub args_preview: Option<String>,
 }
 
+/// Only the journal's image-only opening has an empty input. Background
+/// wakes have no opening. Keep the display label out of recall and replay.
+pub(crate) fn display_user_inputs(event: &session_journal::JournalEvent) -> Vec<String> {
+    let mut inputs = event.user_inputs();
+    if let Some(first) = inputs.first_mut()
+        && first.is_empty()
+    {
+        first.push_str("[Image-only message]");
+    }
+    inputs
+}
+
 /// A long opening must not hide later user steering in a bounded summary.
 pub(crate) fn user_input_preview(inputs: &[String], max: usize) -> String {
     if max == 0 {
@@ -2795,7 +2807,7 @@ fn build_digest_with_owners(
                 let user_input_preview = if preview_len == 0 {
                     String::new()
                 } else {
-                    user_input_preview(&ev.user_inputs(), preview_len)
+                    user_input_preview(&display_user_inputs(ev), preview_len)
                 };
 
                 let visible_tools_count = ev.visible_tools.as_ref().map_or(0, |v| v.len());

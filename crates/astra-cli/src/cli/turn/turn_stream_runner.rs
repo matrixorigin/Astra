@@ -139,6 +139,9 @@ pub(crate) async fn execute_stream_turn(request: TurnExecutionRequest<'_>) -> Tu
             *control = None;
         }
     }
+    if result.is_ok() {
+        state.image_submission = None;
+    }
 
     match result {
         result if was_user_cancel => TurnAttempt::Interrupted(Box::new(result)),
@@ -212,6 +215,7 @@ fn build_turn_stream_params<'a>(
         token: input.token,
         auth_owner: None,
         message: input.message,
+        parts: state.image_parts_for_turn().to_vec(),
         user_intent: input.user_intent,
         input_runtime_required_texts: input.input_runtime_required_texts,
         input_runtime_volatile_texts: input.input_runtime_volatile_texts,

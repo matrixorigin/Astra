@@ -118,7 +118,7 @@ impl TurnSource for JournalTurnSource {
                             .collect()
                     })
                     .unwrap_or_default();
-                let user_inputs = e.user_inputs();
+                let user_inputs = crate::cli::journal_digest::display_user_inputs(&e);
                 let user_preview = (!user_inputs.is_empty()).then(|| {
                     crate::cli::journal_digest::user_input_preview(&user_inputs, PREVIEW_CHARS)
                 });

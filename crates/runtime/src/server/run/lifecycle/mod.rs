@@ -4412,7 +4412,7 @@ fn bind_execution_owner_generation(state: &mut AgenticLoopState, owner_generatio
 }
 
 pub(crate) use persistence::{
-    CanonicalLoopAppend, CanonicalTerminalSettlement, PostLoopPersistContext,
+    CanonicalLoopAppend, CanonicalTerminalSettlement, PostLoopPersistContext, TranscriptInput,
     TranscriptPersistItem, TranscriptPersistPayload,
     append_session_transcript_items_admitted_in_tx,
     build_run_turn_complete_event_with_interruption, materialize_server_run_transcript_evidence,
@@ -5030,6 +5030,7 @@ impl LoopExecutionFacts {
     /// it must never call this initializer to replace consumed execution state.
     fn initial(
         message: String,
+        content: serde_json::Value,
         user_intent: String,
         turn_intent: Option<astra_config::user_profile::TurnIntent>,
         task_profile: astra_turn_core::chat_turn_heuristics::TaskExecutionProfile,
@@ -5047,7 +5048,7 @@ impl LoopExecutionFacts {
         let max_turns = agentic_turn_budget.initial_turns;
         Self {
             turn_event_buffer: None,
-            messages: vec![json!({"role": "user", "content": message})],
+            messages: vec![json!({"role": "user", "content": content})],
             tool_ledger_receipt: Default::default(),
             max_turns,
             remaining_turns: max_turns,
@@ -5379,7 +5380,7 @@ struct OwnedBackgroundExecution {
     run_id: String,
     explain: bool,
     agent_id: Option<String>,
-    user_message: String,
+    user_message: TranscriptInput,
     #[cfg(feature = "e2e-hooks")]
     test_post_loop_settlement_delay_ms: u64,
     host: server_loop_host::ServerAgenticLoopHost,
@@ -5422,6 +5423,7 @@ enum NewRunPreparation {
     Existing {
         run_id: String,
     },
+    Failed(ChatRunRecord),
 }
 
 type SpawnToolExecutorPublication =
@@ -6041,6 +6043,49 @@ fn fresh_request_admission_bytes(request: &ChatRequestData) -> Result<u64, serde
     Ok(total)
 }
 
+fn encoded_image_bytes(parts: &[Value]) -> u64 {
+    parts
+        .iter()
+        .filter_map(astra_core::model_wire::token_estimate::inline_image_url)
+        .map(|url| url.len() as u64)
+        .fold(0, u64::saturating_add)
+}
+
+fn retained_context_tokens(canonical_bytes: u64, messages: &[Value]) -> u64 {
+    let encoded_images = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .filter_map(|message| message["content"].as_array())
+        .map(|parts| encoded_image_bytes(parts))
+        .fold(0, u64::saturating_add);
+    canonical_bytes.saturating_sub(encoded_images).div_ceil(4)
+}
+
+const WEIGHTED_SESSION_ADMISSION_REJECTED: &str =
+    PreSpawnFailureCode::WeightedSessionAdmissionRejected.as_str();
+
+fn root_admission_work(
+    prior_bytes: u64,
+    current_bytes: u64,
+    current_image_bytes: u64,
+) -> astra_services::AdmissionWork {
+    let projected_bytes = prior_bytes
+        .saturating_add(current_bytes)
+        .saturating_add(256 * 1024);
+    astra_services::AdmissionWork {
+        resident_bytes: projected_bytes.saturating_mul(2),
+        // History is counted after hydration, once its image parts have
+        // been distinguished from text. Reserve all storage costs up front.
+        context_tokens: current_bytes
+            .saturating_sub(current_image_bytes)
+            .saturating_add(256 * 1024)
+            .div_ceil(4),
+        provider_slots: 1,
+        cpu_units: projected_bytes,
+        io_bytes: prior_bytes.saturating_add(current_bytes),
+    }
+}
+
 struct CanonicalTurnAdmission {
     coordinator: Arc<astra_services::DatabaseSessionContextCoordinator>,
     authority: astra_services::session_context_coordinator::RunContextAuthority,
@@ -6052,7 +6097,7 @@ struct CanonicalTurnAdmission {
     _input_recovery_permit: Option<astra_services::WeightedAdmissionPermit>,
     authorized_session_ids: Option<HashSet<String>>,
     had_canonical_head: bool,
-    _weighted_permit: astra_services::WeightedAdmissionPermit,
+    weighted_permits: Vec<astra_services::WeightedAdmissionPermit>,
 }
 
 fn canonical_turn_admission_error(
@@ -6098,6 +6143,7 @@ struct PreparedRootContextAdmission {
     coordinator: Arc<astra_services::DatabaseSessionContextCoordinator>,
     key: astra_turn_types::SessionKeyV1,
     current_bytes: u64,
+    current_image_bytes: u64,
 }
 
 /// Prepare under the Run opening fence. The immutable snapshot and this
@@ -6171,12 +6217,19 @@ impl astra_services::runs::RunStartTransactionParticipant for RootTurnStartParti
                 return Err("canonical turn admission rejected this run".into());
             }
         };
-        opening
-            .ok_or("root Run is missing its immutable opening")?
-            .bind_context_authority(
-                admission.authority.clone(),
-                run_opening_user_input(self.request),
-            )?;
+        let opening = opening.ok_or("root Run is missing its immutable opening")?;
+        if opening.input().is_none_or(|input| {
+            !input
+                .image_parts
+                .iter()
+                .eq(super::binding_resolution::run_opening_images(self.request))
+        }) {
+            return Err("Root opening images conflict with admitted input".into());
+        }
+        opening.bind_context_authority(
+            admission.authority.clone(),
+            run_opening_user_input(self.request),
+        )?;
         self.full_llm_capture = run_admission
             .session_capture_override()
             .map(crate::turn::llm::exchange_capture::session_full_llm_capture_override_enabled);
@@ -6507,6 +6560,7 @@ impl AgenticRunLifecycleService {
                 astra_turn_types::DEFAULT_CONVERSATION_BRANCH_ID,
             ),
             current_bytes,
+            current_image_bytes: encoded_image_bytes(&request.parts),
         })
     }
 
@@ -6524,6 +6578,7 @@ impl AgenticRunLifecycleService {
             coordinator,
             key,
             current_bytes,
+            current_image_bytes,
         } = prepared;
         let expected_binding = Some(request.execution_binding_generation.unwrap_or(0));
         let authority = coordinator
@@ -6559,26 +6614,17 @@ impl AgenticRunLifecycleService {
             .base_head
             .as_ref()
             .map_or(0, |head| head.total_canonical_bytes);
-        let projected_bytes = prior_bytes
-            .saturating_add(current_bytes)
-            .saturating_add(256 * 1024);
         let weighted_permit = self
             .weighted_admission
             .try_admit(
                 user_id,
-                astra_services::AdmissionWork {
-                    resident_bytes: projected_bytes.saturating_mul(2),
-                    context_tokens: projected_bytes.saturating_add(3) / 4,
-                    provider_slots: 1,
-                    cpu_units: projected_bytes,
-                    io_bytes: prior_bytes.saturating_add(current_bytes),
-                },
+                root_admission_work(prior_bytes, current_bytes, current_image_bytes),
             )
             .map_err(|error| {
                 error_response_coded(
                     StatusCode::TOO_MANY_REQUESTS,
                     format!("weighted session admission rejected this turn: {error}"),
-                    "weighted_session_admission_rejected",
+                    WEIGHTED_SESSION_ADMISSION_REJECTED,
                 )
             })?;
         Ok(CanonicalTurnAdmission {
@@ -6592,7 +6638,7 @@ impl AgenticRunLifecycleService {
             omitted_inputs: false,
             _input_recovery_permit: None,
             authorized_session_ids: None,
-            _weighted_permit: weighted_permit,
+            weighted_permits: vec![weighted_permit],
         })
     }
 
@@ -6878,7 +6924,7 @@ impl AgenticRunLifecycleService {
     /// Opt into the existing in-memory inference ledger for offline E2E
     /// fixtures. Provider calls still use canonical admission and settlement;
     /// this does not inject a model judgment or grant delegation authority.
-    #[cfg(feature = "e2e-hooks")]
+    #[cfg(any(test, feature = "e2e-hooks"))]
     pub fn with_provider_observations(
         mut self,
         fixture: &crate::server::provider_test_support::ProviderObservationsFixture,
@@ -10596,6 +10642,13 @@ impl AgenticRunLifecycleService {
             request.message = intent.to_string();
             return Ok(());
         }
+        if request
+            .parts
+            .iter()
+            .any(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("image_url"))
+        {
+            return Ok(());
+        }
         Err(error_response_coded(
             StatusCode::BAD_REQUEST,
             "message or user_intent must contain the user's current request",
@@ -11460,7 +11513,13 @@ impl AgenticRunLifecycleService {
             "runtime_profile": Self::runtime_profile_manifest_label(request),
             "turn": {
                 "message": &request.message,
-                "parts": &request.parts,
+                "parts": request.parts.iter().map(|part| {
+                    if part["type"] == "image_url" {
+                        json!({"type": "image_url"})
+                    } else {
+                        part.clone()
+                    }
+                }).collect::<Vec<_>>(),
                 "attachments": &request.attachments,
                 "edge_executor_id": &request.edge_executor_id,
                 "capabilities": &request.capabilities,
@@ -12649,6 +12708,7 @@ impl AgenticRunLifecycleService {
             workspace_override,
             execution_bindings,
             &request_constraints,
+            None,
         )?;
         let environment = self.assemble_loop_environment(
             user_id,
@@ -12678,6 +12738,7 @@ impl AgenticRunLifecycleService {
         workspace_override: Option<&std::path::Path>,
         execution_bindings: Option<&ExecutionBindingSnapshot>,
         request_constraints: &RequestConstraints,
+        initial_user_content: Option<Value>,
     ) -> Result<LoopExecutionFacts, (StatusCode, Json<ErrorResponse>)> {
         use astra_turn_core::chat_turn_heuristics::infer_task_execution_profile;
         use astra_turn_core::stop_hooks_yaml::{
@@ -12685,6 +12746,14 @@ impl AgenticRunLifecycleService {
         };
 
         let prompt_user_message = request.message.trim().to_string();
+        let prompt_user_content = match initial_user_content {
+            Some(content) => content,
+            None => crate::server::model_execution_admission::initial_user_content(
+                &prompt_user_message,
+                &request.parts,
+                request.admitted_model_execution.as_ref(),
+            )?,
+        };
         let prompt_user_intent = request
             .user_intent
             .as_deref()
@@ -12794,6 +12863,7 @@ impl AgenticRunLifecycleService {
         );
         Ok(LoopExecutionFacts::initial(
             prompt_user_message,
+            prompt_user_content,
             prompt_user_intent,
             None,
             task_profile,
@@ -16045,11 +16115,15 @@ impl AgenticRunLifecycleService {
         create_session: Option<astra_services::runs::ChatSessionCreation<'_>>,
     ) -> Result<ChatRunRecord, (StatusCode, Json<ErrorResponse>)> {
         self.validate_attached_session_cursor(&user_id, &request)?;
-        let NewRunPreparation::Owned { execution, .. } = self
+        let execution = match self
             .prepare_new_owned_execution(user_id, request, None, false, create_session)
             .await?
-        else {
-            unreachable!("insert-only background start cannot replay")
+        {
+            NewRunPreparation::Owned { execution, .. } => execution,
+            NewRunPreparation::Failed(record) => return Ok(record),
+            NewRunPreparation::Existing { .. } => {
+                unreachable!("insert-only background start cannot replay")
+            }
         };
         let record = ChatRunRecord {
             session_id: execution.session_id.clone(),
@@ -16179,10 +16253,13 @@ impl AgenticRunLifecycleService {
             }
         };
         match prepared {
-            NewRunPreparation::Existing { .. } if chat_action.is_some() => {
+            NewRunPreparation::Existing { .. } | NewRunPreparation::Failed(_)
+                if chat_action.is_some() =>
+            {
                 Err(chat_action_already_admitted())
             }
-            NewRunPreparation::Existing { run_id } => {
+            NewRunPreparation::Existing { run_id }
+            | NewRunPreparation::Failed(ChatRunRecord { run_id, .. }) => {
                 self.stream_run_live(run_id, user_id, 0, RunAttachmentMode::UntilPause)
                     .await
             }
@@ -16248,6 +16325,17 @@ impl AgenticRunLifecycleService {
                 .is_some_and(|identity| identity.kind() == RunStartIdempotencyKind::ProviderTask))
         .then(|| request.clone());
         let request = self.prepare_chat_request(&user_id, request).await?;
+        // Image decoding and model capability validation precede the durable
+        // opening even when the execution environment is provisioned later.
+        let mut initial_user_content = Some(
+            crate::server::model_execution_admission::initial_user_content(
+                request.message.trim(),
+                &request.parts,
+                request.admitted_model_execution.as_ref(),
+            )
+            .map_err(crate::server::http_helpers::rejected_chat_attempt)?,
+        );
+
         let request_constraints = self
             .validate_request_constraints(&user_id, &request)
             .await?;
@@ -16308,6 +16396,7 @@ impl AgenticRunLifecycleService {
         let mut edge_profile =
             Self::edge_profile_with_skill_listing(&edge_context, &request_constraints);
         let runtime_reconciliation = is_runtime_reconciliation_request(&request);
+        let image_count = super::binding_resolution::run_opening_images(&request).count();
         let reconciliation_update = runtime_reconciliation.then(|| {
             let update = edge_profile_texts(&edge_profile, EDGE_PROFILE_KEY_RUNTIME_REQUIRED_TEXTS)
                 .join("\n\n");
@@ -16328,43 +16417,51 @@ impl AgenticRunLifecycleService {
             );
         }
 
+        let needs_server_workspace = request_uses_server_workspace(&request);
+        if needs_server_workspace {
+            // Reject deterministic input errors before persisting an opening.
+            // Provisioning itself still requires the durable session slot.
+            validate_workspace_id(&session_id).map_err(|_| {
+                server_workspace_provision_error(ServerWorkspaceProvisionError::InvalidSessionId)
+            })?;
+        }
         let cloud_provision_request =
             cloud_workspace_provision_request_from_request(&request, &run_id)?;
 
         // No-file Server control and authenticated remote bindings are already
         // known. Capture their exact contract in the opening transaction instead
         // of claiming the Run and opening a second transaction to repeat it.
-        let initial_execution =
-            if cloud_provision_request.is_none() && !request_uses_server_workspace(&request) {
-                let bindings = Self::complete_execution_binding(
+        let initial_execution = if cloud_provision_request.is_none() && !needs_server_workspace {
+            let bindings = Self::complete_execution_binding(
+                &request,
+                &runtime_capabilities,
+                resolve_request_execution_bindings_without_server_workspace(
                     &request,
-                    &runtime_capabilities,
-                    resolve_request_execution_bindings_without_server_workspace(
+                    &edge_context.edge_profile,
+                )
+                .map(|(workspace, executor)| {
+                    ExecutionBindingSnapshot::inferred(workspace, executor)
+                }),
+            )?;
+            match bindings {
+                Some(bindings) => {
+                    let facts = self.prepare_initial_execution_facts(
+                        &user_id,
                         &request,
-                        &edge_context.edge_profile,
-                    )
-                    .map(|(workspace, executor)| {
-                        ExecutionBindingSnapshot::inferred(workspace, executor)
-                    }),
-                )?;
-                match bindings {
-                    Some(bindings) => {
-                        let facts = self.prepare_initial_execution_facts(
-                            &user_id,
-                            &request,
-                            &session_id,
-                            &run_id,
-                            None,
-                            Some(&bindings),
-                            &request_constraints,
-                        )?;
-                        Some((bindings, facts))
-                    }
-                    None => None,
+                        &session_id,
+                        &run_id,
+                        None,
+                        Some(&bindings),
+                        &request_constraints,
+                        initial_user_content.take(),
+                    )?;
+                    Some((bindings, facts))
                 }
-            } else {
-                None
-            };
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let mut root_start = self.shared_pool.as_ref().map(|_| RootTurnStartParticipant {
             service: self,
@@ -16550,6 +16647,22 @@ impl AgenticRunLifecycleService {
                                 PreSpawnFailureCode::SessionContextNeedsRepair.as_str(),
                             )
                         })?;
+                admission.weighted_permits.push(
+                    self.weighted_admission
+                        .try_admit(&user_id, astra_services::AdmissionWork {
+                            context_tokens: retained_context_tokens(
+                                head.total_canonical_bytes, &materialized.messages,
+                            ),
+                            ..Default::default()
+                        })
+                        .map_err(|error| {
+                            error_response_coded(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                format!("weighted session admission rejected retained context: {error}"),
+                                WEIGHTED_SESSION_ADMISSION_REJECTED,
+                            )
+                        })?,
+                );
                 if attached {
                     crate::server::session::session_handlers::ensure_private_continuation_is_sealed(
                         &materialized.messages,
@@ -16593,7 +16706,7 @@ impl AgenticRunLifecycleService {
                                     format!(
                                         "weighted session admission rejected input recovery: {error}"
                                     ),
-                                    "weighted_session_admission_rejected",
+                                    WEIGHTED_SESSION_ADMISSION_REJECTED,
                                 )
                             })?,
                     );
@@ -16633,20 +16746,11 @@ impl AgenticRunLifecycleService {
                 .as_ref()
                 .map(|record| PathBuf::from(&record.root_or_volume_ref));
 
-            let server_workspace =
-                if cloud_workspace_record.is_none() && request_uses_server_workspace(&request) {
-                    match self
-                        .provision_persisted_server_workspace(&user_id, &session_id, &run_id)
-                        .await
-                    {
-                        Ok(workspace) => Some(workspace),
-                        Err(error) => {
-                            return Err(error);
-                        }
-                    }
-                } else {
-                    None
-                };
+            let server_workspace = if needs_server_workspace {
+                Some(self.provision_persisted_server_workspace(&user_id, &session_id, &run_id).await?)
+            } else {
+                None
+            };
             let bindings_committed_at_start = initial_execution.is_some();
             let (execution_bindings, mut facts) = if let Some((bindings, facts)) = initial_execution
             {
@@ -16679,6 +16783,7 @@ impl AgenticRunLifecycleService {
                     cloud_workspace.as_deref().or(server_workspace.as_deref()),
                     execution_bindings.as_ref(),
                     &request_constraints,
+                    initial_user_content.take(),
                 )?;
                 (execution_bindings, facts)
             };
@@ -16686,16 +16791,11 @@ impl AgenticRunLifecycleService {
                 // Background notifications reach the next model decision via
                 // the required runtime lane, after the preceding exchange.
                 facts.messages.clear();
-                if let Some(goal) = canonical_turn.as_ref().and_then(|admission| {
-                    admission
-                        .prior_messages
-                        .iter()
-                        .rev()
-                        .filter(|message| astra_turn_types::is_human_user_message(message))
-                        .filter_map(astra_turn_core::prompt_facing::extract_text_content)
-                        .find(|text| !text.trim().is_empty())
-                }) {
-                    facts.original.user_intent = goal;
+                if let Some(admission) = canonical_turn.as_ref() {
+                    let goal = astra_turn_core::view::extract_latest_user_query(&admission.prior_messages);
+                    if !goal.trim().is_empty() {
+                        facts.original.user_intent = goal;
+                    }
                 }
             }
             self.validate_optional_tool_availability(
@@ -17280,9 +17380,9 @@ impl AgenticRunLifecycleService {
                 explain: request.explain,
                 agent_id: request.agent_id,
                 user_message: if runtime_reconciliation {
-                    String::new()
+                    TranscriptInput::default()
                 } else {
-                    request.message
+                    TranscriptInput::new(request.message, image_count)
                 },
                 #[cfg(feature = "e2e-hooks")]
                 test_post_loop_settlement_delay_ms: request
@@ -17320,6 +17420,8 @@ impl AgenticRunLifecycleService {
                 let repair_code = PreSpawnFailureCode::SessionContextNeedsRepair;
                 let needs_context_repair =
                     error.1.0.error_code.as_deref() == Some(repair_code.as_str());
+                let weighted_admission_rejected =
+                    error.1.0.error_code.as_deref() == Some(WEIGHTED_SESSION_ADMISSION_REJECTED);
                 // A heartbeat can lose ownership before preparation reaches
                 // final activation. That producer must not settle the run;
                 // leave its durable row and workspace to fenced recovery.
@@ -17331,6 +17433,8 @@ impl AgenticRunLifecycleService {
                             &error.1.0.detail,
                             if needs_context_repair {
                                 repair_code
+                            } else if weighted_admission_rejected {
+                                PreSpawnFailureCode::WeightedSessionAdmissionRejected
                             } else {
                                 PreSpawnFailureCode::PreSpawnFailure
                             },
@@ -17371,7 +17475,10 @@ impl AgenticRunLifecycleService {
                     delivery.host_event_bridge.abort();
                     let _ = delivery.progress_bridge.stop_and_drain().await;
                 }
-                if committed && let Some(record) = cloud_workspace_record.as_ref() {
+                if !committed {
+                    return Err(error);
+                }
+                if let Some(record) = cloud_workspace_record.as_ref() {
                     self.cleanup_cloud_workspace_after_failed_start(
                         &user_id,
                         &session_id,
@@ -17381,12 +17488,24 @@ impl AgenticRunLifecycleService {
                     )
                     .await;
                 }
-                if committed && streaming && attached && needs_context_repair {
-                    // This was an admitted Run. Replay its exact durable terminal
-                    // instead of returning a pre-admission-shaped SSE error.
-                    return Ok(NewRunPreparation::Existing { run_id });
+                // No executor launched. Release only the opening generation
+                // whose terminal transition was committed above.
+                drop(owner_lease_heartbeat.take());
+                if let Err(error) = self
+                    .run_engine
+                    .store()
+                    .release_owner_lease(&user_id, &session_id, &run_id, generation)
+                    .await
+                {
+                    tracing::warn!(target: "astra_runtime::run_lifecycle", %run_id,
+                        error = %error, "failed to release lease after run preparation failure");
                 }
-                Err(error)
+                Ok(NewRunPreparation::Failed(ChatRunRecord {
+                    session_id,
+                    run_id,
+                    status: STATUS_FAILED.to_owned(),
+                    explain: None,
+                }))
             }
         }
     }
@@ -25969,6 +26088,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
 
         let facts = LoopExecutionFacts::initial(
             full_task.clone(),
+            serde_json::Value::String(full_task.clone()),
             full_task,
             inherited_turn_intent,
             task_profile,
@@ -26476,7 +26596,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                     .as_ref()
                     .and_then(|engine| engine.owner_lease_duration()),
                 trace_context,
-                user_message: &config.task,
+                user_message: &TranscriptInput::new(&config.task, 0),
                 include_terminal_assistant: durable_run_status_is_terminal(durable_status),
             };
             let terminal_authority = owner_lease_heartbeat

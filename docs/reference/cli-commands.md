@@ -2,6 +2,43 @@
 
 Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 
+## Clipboard images
+
+With an image-capable model selected, press Ctrl+V in the idle composer to attach
+a PNG, JPEG, WebP, or GIF. A terminal that forwards Cmd+V as a key event supports
+that shortcut as well. Each message accepts up to four images totaling 2 MiB
+before Base64 encoding. You can edit your draft while the clipboard is read.
+While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
+the attachment confirmation before sending or pasting another image. The
+composer shows the attachment count separately from the editable text.
+Ctrl+X removes all attached images and cancels a pending paste, keeping your text.
+Esc closes an open completion menu first. When the draft has focus, Esc or
+Ctrl+C discards it and cancels any pending clipboard read.
+
+On Linux, Astra uses `wl-paste` in a Wayland session and `xclip` on X11.
+If the selected clipboard has an invalid or oversized image, Astra reports
+the problem and leaves the draft unchanged.
+
+Browsing history keeps your unsent images with the draft. Press Down to return
+to it. Adding an image to a recalled message creates a new draft. Any earlier
+unfinished draft returns after you send or discard the new one. Sent messages
+recall only their text. Paste images again to resend them. The message heading
+shows the image count, including for image-only messages. The transcript
+records the count. The timeline and journal digest label image-only messages
+so you can distinguish them from background activity.
+
+When local conversation history is saved, it includes the submitted images
+for session resume. Images stay separate from editable text and previews.
+
+You can send an image without text. If the session is busy, it waits like any
+other message. If the server confirms it rejected the upload before execution,
+the composer restores the draft with its images. During a running turn, Enter
+and Ctrl+Q keep image drafts in place. Send them once the turn finishes.
+
+A text-only model can continue the conversation using its text history and a
+marker where an earlier image appeared. Select an image-capable model to use the
+saved images again while they remain in the conversation context.
+
 ## Stdio app server
 
 `astra serve stdio` accepts JSON-RPC requests over piped stdin/stdout. A

@@ -3,7 +3,7 @@
 use super::session_handlers::{
     TranscriptItemResponse, decode_transcript_item, hydrate_transcript_artifacts,
 };
-use crate::server::run::lifecycle::server_input_source_event_id;
+use crate::server::run::lifecycle::{TranscriptInput, server_input_source_event_id};
 use astra_core::SharedPool;
 use astra_services::runs::{MAX_RUN_CHECKPOINT_BYTES, decode_loaded_run_opening};
 use serde::Serialize;
@@ -68,7 +68,8 @@ pub(crate) enum ConversationItem {
         run_id: String,
         source_event_id: String,
         created_at: String,
-        content: String,
+        #[serde(flatten)]
+        input: TranscriptInput,
     },
     Failure {
         id: String,
@@ -85,6 +86,26 @@ pub(crate) enum ConversationItem {
 }
 
 impl ConversationItem {
+    fn opening(
+        session_id: &str,
+        run_id: &str,
+        created_at: &str,
+        input: TranscriptInput,
+    ) -> Option<Self> {
+        // A background wake has an admitted opening with no human input.
+        if input.is_empty() {
+            return None;
+        }
+        let source = server_input_source_event_id(session_id, run_id);
+        Some(Self::Opening {
+            id: format!("input:{run_id}:{source}"),
+            run_id: run_id.into(),
+            source_event_id: source,
+            created_at: created_at.into(),
+            input,
+        })
+    }
+
     fn run_id(&self) -> Option<&str> {
         match self {
             Self::Raw { item, .. } => item.run_id.as_deref(),
@@ -378,18 +399,12 @@ pub(crate) async fn read_conversation(
             None
         };
         if let Some(input) = opening.as_ref().and_then(|opening| opening.input()) {
-            let input = &input.original_input;
-            // A background wake has an admitted opening with no human input.
-            if !input.is_empty() {
-                let source = server_input_source_event_id(session_id, &root.run_id);
-                openings.push(ConversationItem::Opening {
-                    id: format!("input:{}:{source}", root.run_id),
-                    run_id: root.run_id.clone(),
-                    source_event_id: source,
-                    created_at: root.created_at.clone(),
-                    content: input.clone(),
-                });
-            }
+            openings.extend(ConversationItem::opening(
+                session_id,
+                &root.run_id,
+                &root.created_at,
+                input.into(),
+            ));
         } else if loaded
             && selected_rank == 1
             && matches!(root.status.as_str(), "running" | "waiting" | "paused")
@@ -478,7 +493,7 @@ fn compose_conversation(
         let ConversationItem::Opening {
             run_id,
             source_event_id,
-            content,
+            input,
             ..
         } = &opening
         else {
@@ -488,7 +503,11 @@ fn compose_conversation(
             .iter()
             .find(|item| item.source() == Some(source_event_id))
         {
-            if !matches!(stored, ConversationItem::Raw { item, .. } if item.run_id.as_ref() == Some(run_id) && item.role == "user" && item.content == *content)
+            if !matches!(stored, ConversationItem::Raw { item, .. }
+                if item.run_id.as_ref() == Some(run_id)
+                    && item.role == "user"
+                    && item.content == input.content
+                    && item.image_count == input.image_count)
             {
                 return Err(format!("conflicting transcript input for Run {run_id}"));
             }
@@ -660,7 +679,7 @@ mod tests {
             run_id: run.into(),
             source_event_id: format!("source:{run}"),
             created_at: time.into(),
-            content: content.into(),
+            input: TranscriptInput::new(content, 0),
         }
     }
     fn raw(
@@ -672,6 +691,7 @@ mod tests {
         time: &str,
     ) -> TranscriptItemResponse {
         TranscriptItemResponse {
+            image_count: None,
             model_item_id: None,
             session_id: "session".into(),
             item_seq: seq,
@@ -692,7 +712,7 @@ mod tests {
         items
             .iter()
             .map(|item| match item {
-                ConversationItem::Opening { content, .. } => content.as_str(),
+                ConversationItem::Opening { input, .. } => input.content.as_str(),
                 ConversationItem::Raw { item, .. } => item.content.as_str(),
                 ConversationItem::Failure { failure, .. } => &failure.message,
                 ConversationItem::Cancellation { .. } => "Stopped.",
@@ -770,6 +790,39 @@ mod tests {
         assert!(wire[3].get("item_seq").is_none());
     }
     #[test]
+    fn conversation_preserves_image_count_across_commit_and_checks_identity() {
+        let opening = |count| {
+            ConversationItem::opening("session", "a", "time", TranscriptInput::new("", count))
+        };
+        assert!(opening(0).is_none());
+        let source = server_input_source_event_id("session", "a");
+        let committed = |count| {
+            let mut row = raw(1, Some("a"), Some(&source), "user", "", "time");
+            row.image_count = std::num::NonZeroUsize::new(count);
+            row
+        };
+        for rows in [vec![], vec![committed(2)]] {
+            let (items, _) =
+                compose_conversation(rows, vec![opening(2).unwrap()], vec![], Some("a"), 200)
+                    .unwrap();
+            assert_eq!(items.len(), 1);
+            let wire = serde_json::to_value(&items[0]).unwrap();
+            assert_eq!(wire["image_count"], 2);
+            assert_eq!(wire["content"], "");
+        }
+        assert!(
+            compose_conversation(
+                vec![committed(1)],
+                vec![opening(2).unwrap()],
+                vec![],
+                Some("a"),
+                200
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn conversation_rejects_identity_collisions_instead_of_hiding_them() {
         for (run, role, content) in [
             ("other", "user", "exact"),
@@ -807,10 +860,14 @@ mod tests {
                 run_id: run.clone(),
                 source_event_id: source,
                 created_at: "2026-10-25T03:00:00.123456Z".into(),
-                content: "\"\n\\你好".repeat(100),
+                input: TranscriptInput::new("\"\n\\你好".repeat(100), 0),
             };
             let encoded = serde_json::to_vec(&item).unwrap().len();
-            let ConversationItem::Opening { content, .. } = &item else {
+            let ConversationItem::Opening {
+                input: TranscriptInput { content, .. },
+                ..
+            } = &item
+            else {
                 unreachable!()
             };
             let stored_content = serde_json::to_vec(content).unwrap().len();

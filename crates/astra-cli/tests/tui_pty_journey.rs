@@ -4111,11 +4111,78 @@ async fn hidden_busy_followup_remains_queued_until_release(writer: bool) {
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn copy_uses_the_cleaned_ordinary_root_answer() {
+fn spawn_with_clipboard(
+    home: &std::path::Path,
+    api_url: &str,
+    command: &str,
+    script: &str,
+) -> PtyAstra {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
+    let bin = home.join("clipboard-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let clipboard = bin.join(command);
+    std::fs::write(&clipboard, script).unwrap();
+    std::fs::set_permissions(&clipboard, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
+            .unwrap();
+    PtyAstra::spawn_with_env(
+        home,
+        api_url,
+        "pty-journey-token",
+        &["--model", "mock-model"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("WAYLAND_DISPLAY", OsStr::new("test")),
+        ],
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = spawn_with_clipboard(
+        home.path(),
+        &mock.base_url,
+        "wl-paste",
+        "#!/bin/sh\nexec /bin/sleep 10\n",
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"/");
+    astra.wait_for("Tab insert", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x16");
+    astra.wait_for_screen("pending paste with menu", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Tab insert") && screen.contains("Reading clipboard image")
+    });
+    astra.write(b"\x1b");
+    astra.wait_for_screen(
+        "draft after menu dismissal",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            !screen.contains("Tab insert")
+                && screen.contains("│› /")
+                && screen.contains("Reading clipboard image")
+        },
+    );
+    astra.write(b"\x1b");
+    astra.wait_for_screen("discarded draft", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Message Astra") && !screen.contains("Reading clipboard image")
+    });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_uses_the_cleaned_ordinary_root_answer() {
     let _journey = pty_journey_lock().lock().await;
     let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
         axum::Router::new(),
@@ -4125,28 +4192,11 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
     .unwrap();
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
-    let bin = home.path().join("clipboard-bin");
-    std::fs::create_dir(&bin).unwrap();
-    let clipboard = bin.join("wl-copy");
-    std::fs::write(
-        &clipboard,
-        "#!/bin/sh\nexec /bin/cat > \"$HOME/copied-answer\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&clipboard, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
-            .unwrap();
-    let mut astra = PtyAstra::spawn_with_env(
+    let mut astra = spawn_with_clipboard(
         home.path(),
         &mock.base_url,
-        "pty-journey-token",
-        &["--model", "mock-model"],
-        &[
-            ("PATH", path.as_os_str()),
-            ("WAYLAND_DISPLAY", OsStr::new("test")),
-        ],
+        "wl-copy",
+        "#!/bin/sh\nexec /bin/cat > \"$HOME/copied-answer\"\n",
     );
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Report the saved result.");

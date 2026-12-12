@@ -31,7 +31,6 @@ use super::bottom_pane::view::BottomPaneViewAction;
 use super::bottom_pane::{
     BottomPane, BottomPaneAction, NextTurnSubmission, UserIntentRejectReason,
 };
-use super::chat_widget::UserEvent;
 use super::draw::{active_viewport, do_draw};
 use super::event::{TuiEvent, TuiEventStream, is_background_task_manage_key};
 use super::frame_requester::FrameRequester;
@@ -1759,9 +1758,12 @@ fn model_selection_attachment_matches(
     observed_session: &str,
 ) -> bool {
     (start_epoch == current_epoch && start_session == current_session)
-        || (start_session.is_none()
-            && current_epoch == start_epoch.saturating_add(1)
-            && current_session.is_some_and(|session| session == observed_session))
+        || (crate::cli::session::session_state::is_initial_session_attachment(
+            start_session,
+            start_epoch,
+            current_session,
+            current_epoch,
+        ) && current_session == Some(observed_session))
 }
 
 fn load_worktree_entries() -> Vec<crate::tui::worktrees::model::WorktreeEntry> {
@@ -3521,7 +3523,7 @@ async fn handle_active_run_background_tasks_command(
     if !slash_dispatch::active_run_opens_background_tasks(queued_text) {
         return false;
     }
-    commit_submission_projection(chat_widget, queued_text);
+    commit_submission_projection(chat_widget, queued_text, 0);
     chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
         "Opened background tasks",
     ));
@@ -7240,13 +7242,19 @@ fn local_transcript_item(
         .and_then(|value| serde_json::from_value(value).ok());
     let source_event_id =
         (!payload.source_event_id.trim().is_empty()).then_some(payload.source_event_id);
+    let (content, image_count) = if role == "user" {
+        super::multimodal::journal_user_content(&payload.message)
+    } else {
+        (local_transcript_content(&payload.message), 0)
+    };
     Some(astra_thin_client::SessionTranscriptItem {
+        image_count: (image_count > 0).then_some(image_count),
         model_item_id: payload.model_item_id,
         session_id: session_id.to_string(),
         item_seq,
         run_id: Some(payload.run_id),
         role,
-        content: local_transcript_content(&payload.message),
+        content,
         reasoning_status: reasoning.as_ref().map(|_| "done".to_string()),
         reasoning,
         tool_calls: local_transcript_tool_calls(&payload.message),
@@ -7363,6 +7371,7 @@ fn local_root_tool_observations(
                 .into_iter()
                 .collect();
             Some(astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: session_id.to_string(),
                 item_seq: 0,
@@ -9237,11 +9246,15 @@ fn submission_projection(text: &str) -> SubmissionProjection<'_> {
     }
 }
 
-fn commit_submission_projection(chat_widget: &mut chat_widget::ChatWidget, text: &str) {
+fn commit_submission_projection(
+    chat_widget: &mut chat_widget::ChatWidget,
+    text: &str,
+    image_count: usize,
+) {
     match submission_projection(text) {
-        SubmissionProjection::Conversation(text) => chat_widget.handle_event(
-            chat_widget::AppEvent::User(UserEvent::Submit(text.to_string())),
-        ),
+        SubmissionProjection::Conversation(text) => {
+            chat_widget.handle_event(chat_widget::AppEvent::user(text.to_string(), image_count))
+        }
         SubmissionProjection::LocalAction(action) => {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::action(action));
         }
@@ -9911,6 +9924,9 @@ pub(crate) async fn run_tui_session(
         guard.resize_pending.clone(),
         guard.alternate_screen.clone(),
     );
+    // Only the idle loop owns the session draft. A completion during a turn
+    // stays in this bounded channel until that owner can apply it.
+    let (clipboard_image_tx, mut clipboard_image_rx) = tokio::sync::mpsc::channel(1);
     let (startup_effect_tx, mut startup_effect_rx) = tokio::sync::mpsc::channel(4);
     let mut startup_observation_tasks = Vec::with_capacity(3);
     {
@@ -11019,6 +11035,16 @@ pub(crate) async fn run_tui_session(
                 apply_startup_ui_effect(effect, &mut bottom_pane);
                 frame_requester.schedule_frame();
             }
+            Some(event) = clipboard_image_rx.recv() => {
+                if let Some(cell) = crate::tui::multimodal::apply_clipboard_image_read(
+                    &state, &mut bottom_pane, event,
+                ) {
+                    chat_widget.commit_system(cell);
+                    let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                    flush_chat_widget(&mut guard, &mut chat_widget, width);
+                    frame_requester.schedule_frame();
+                }
+            }
             Some(ev) = event_stream.next() => {
                 let runtime_notification_event = matches!(ev, TuiEvent::RuntimeNotificationTurn);
                 if runtime_notification_event
@@ -11140,9 +11166,68 @@ pub(crate) async fn run_tui_session(
                             }
                             continue;
                         }
+                        let draft_focused = !bottom_pane.has_active_view() && !bottom_pane.composer.is_history_search_active();
+                        if draft_focused && matches!(key.code, crossterm::event::KeyCode::Char('v'))
+                            && key.modifiers.intersects(
+                                crossterm::event::KeyModifiers::CONTROL
+                                    | crossterm::event::KeyModifiers::SUPER,
+                            )
+                        {
+                            if bottom_pane.has_parked_images() {
+                                chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                    "Another draft has images. Return to it before pasting more. If browsing history, press Down.",
+                                ));
+                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                                flush_chat_widget(&mut guard, &mut chat_widget, width);
+                                frame_requester.schedule_frame();
+                                continue;
+                            }
+                            let Some((request_id, cancel)) = bottom_pane.composer.begin_image_read() else {
+                                continue;
+                            };
+                            let session_id = state.session_id.clone();
+                            let attachment_epoch = state.session_attachment_epoch;
+                            let image_usage = astra_services::image_input::message_image_usage(&bottom_pane.composer.images);
+                            let model_name = astra_core::model_override::normalize_model_override(
+                                state.model.as_deref(),
+                            )
+                            .map(str::to_owned);
+                            let offering_id = state
+                                .model
+                                .as_ref()
+                                .and_then(|model| model.offering_id())
+                                .map(str::to_owned);
+                            let cached_support = bottom_pane.loaded_model_catalog().map(|catalog| {
+                                crate::tui::multimodal::check_image_support(
+                                    model_name.as_deref(), offering_id.as_deref(), catalog,
+                                )
+                            });
+                            let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+                            let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
+                            let catalog_api = api.clone();
+                            let tx = clipboard_image_tx.clone();
+                            tokio::spawn(cancel.run_until_cancelled_owned(async move {
+                                let result = crate::tui::multimodal::read_clipboard_image(
+                                    image_usage, model_name.as_deref(), offering_id.as_deref(),
+                                    cached_support, &catalog_api, auth.as_ref(),
+                                    crate::cli::clipboard::read_clipboard_image_async(),
+                                ).await;
+                                let event = crate::tui::multimodal::ClipboardImageReadEvent {
+                                    request_id,
+                                    session_id,
+                                    attachment_epoch,
+                                    model_name,
+                                    offering_id,
+                                    result,
+                                };
+                                let _ = tx.send(event).await;
+                            }));
+                            frame_requester.schedule_frame();
+                            continue;
+                        }
                         if runtime_notification_event && !runtime_notification_submission {
-                            // A real user submission may have consumed and re-armed the
-                            // scheduled wake before this queued event was observed.
+                            // A real user submission may have consumed and re-armed
+                            // the scheduled wake before this queued event was observed.
                             continue;
                         }
                         match handle_global_key_action(
@@ -11256,6 +11341,7 @@ pub(crate) async fn run_tui_session(
                             }
                             _ => unreachable!("only submission events enter this branch"),
                         };
+                        let image_submission = matches!(bottom_pane_action, BottomPaneAction::SubmitImage(_));
                         match bottom_pane_action {
                             BottomPaneAction::CyclePermissionMode => {
                                 let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
@@ -11272,7 +11358,7 @@ pub(crate) async fn run_tui_session(
                                 flush_chat_widget(&mut guard, &mut chat_widget, w);
                                 frame_requester.schedule_frame();
                             }
-                            BottomPaneAction::SubmitInput(text) | BottomPaneAction::QueueFollowUp(text) => {
+                            BottomPaneAction::SubmitInput(text) | BottomPaneAction::QueueFollowUp(text) | BottomPaneAction::SubmitImage(text) => {
                                 if runtime_notification_turn_pending {
                                     // The scheduled wake is consumed either by its
                                     // typed event or by a real user submission that
@@ -11295,6 +11381,19 @@ pub(crate) async fn run_tui_session(
                                 };
                                 let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
 
+                                if image_submission && (work_start_in_flight
+                                    || !queued_followup_submissions.is_empty()
+                                    || bottom_pane.queued_next_turn_submission_count() > 0
+                                    || slash_dispatch::parse_submission(&text).is_command()
+                                    || text.trim_start().starts_with('!'))
+                                {
+                                    chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                        "Images need a chat message and a free turn. Edit the draft or wait for pending work."));
+                                    flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                    frame_requester.schedule_frame();
+                                    continue;
+                                }
+                                let image_draft = image_submission.then(|| bottom_pane.composer.take_image_submission(text.clone()));
                                 match if continuation.is_some() { LocalShellSubmission::NotShell } else { classify_local_shell_submission(&text) } {
                                     LocalShellSubmission::NotShell => {}
                                     LocalShellSubmission::Empty => {
@@ -11442,9 +11541,9 @@ pub(crate) async fn run_tui_session(
                                 // conversational input becomes a User turn.
                                 if !runtime_notification_submission {
                                     if continuation.is_some() {
-                                        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(text.clone())));
+                                        chat_widget.handle_event(chat_widget::AppEvent::user(text.clone(), 0));
                                     } else {
-                                        commit_submission_projection(&mut chat_widget, &text);
+                                        commit_submission_projection(&mut chat_widget, &text, image_draft.as_ref().map_or(0, |draft| draft.images.len()));
                                     }
                                 }
                                 begin_submission_dispatch_feedback(
@@ -11895,6 +11994,9 @@ pub(crate) async fn run_tui_session(
                                         None;
                                     let mut guidance_handoff_blocked = false;
                                     let turn_submission_id = uuid::Uuid::now_v7().to_string();
+                                    let original_image_draft = crate::tui::multimodal::bind_images(
+                                        &mut state, &turn_submission_id, image_draft,
+                                    );
                                     let turn_model_choice = state.model.clone();
                                     let turn_model_session = state.session_id.clone();
                                     let turn_model_epoch = state.session_attachment_epoch;
@@ -11928,6 +12030,8 @@ pub(crate) async fn run_tui_session(
                                     state.tui_stream_event_tx = Some(turn_tx);
                                     state.tui_agent_live_event_sink = Some(stream_bridge::create_scoped_agent_live_sink(tui_tx.clone(), turn_scope.clone()));
                                     bottom_pane.set_root_intent_scope(turn_scope.clone());
+                                    let image_draft_not_sent = original_image_draft.as_ref()
+                                        .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)));
                                     let turn_result = {
                                         let agent_spawner_for_cancel = state.agent_spawner.clone();
                                         let active_turn_local_run_control =
@@ -11978,6 +12082,7 @@ pub(crate) async fn run_tui_session(
                                             continuation.clone(),
                                             Some(turn_scope.clone()),
                                         );
+                                        tui_ui.image_draft_not_sent = image_draft_not_sent.clone();
                                         // Authentication is part of the polled turn future, not
                                         // an await in the UI event handler. Slow refreshes therefore
                                         // leave transcript, composer, resize, and interrupt input
@@ -12459,6 +12564,12 @@ pub(crate) async fn run_tui_session(
                                                 Some(tev) = event_stream.next() => {
                                                     match tev {
                                                         TuiEvent::Key(k, input_at) => {
+                                                            if !bottom_pane.has_active_view() && k.code == crossterm::event::KeyCode::Char('v')
+                                                                && k.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SUPER) {
+                                                                chat_widget.commit_system(history_cell::system::SystemCell::info("Paste the image after the current turn finishes."));
+                                                                frame_requester.schedule_frame();
+                                                                continue;
+                                                            }
                                                             match handle_global_key_action(
                                                                 k,
                                                                 &mut guard,
@@ -12711,7 +12822,7 @@ pub(crate) async fn run_tui_session(
                                                                         if slash_dispatch::requests_tool_delivery_details(&queued_text) {
                                                                             if !delivery_details_requested {
                                                                                 delivery_details_requested = true;
-                                                                                commit_submission_projection(&mut chat_widget, &queued_text);
+                                                                                commit_submission_projection(&mut chat_widget, &queued_text, 0);
                                                                                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
                                                                                     "Delivery details will appear here when this turn finishes.",
                                                                                 ));
@@ -12735,6 +12846,7 @@ pub(crate) async fn run_tui_session(
                                                                             commit_submission_projection(
                                                                                 &mut chat_widget,
                                                                                 &queued_text,
+                                                                                0,
                                                                             );
                                                                             background_reads.dispatch(
                                                                                 action,
@@ -12900,6 +13012,12 @@ pub(crate) async fn run_tui_session(
                                                                             should_show_ctrl_b_background_hint(foreground_wait_control_for_ctrl_b.is_active()),
                                                                         );
                                                                         guidance_dispatch_needed = true;
+                                                                        frame_requester.schedule_frame();
+                                                                    }
+                                                                    BottomPaneAction::SubmitImage(_) => {
+                                                                        chat_widget.commit_concurrent_system(
+                                                                            history_cell::system::SystemCell::info("Wait for this turn to finish before sending images. Your draft is saved."),
+                                                                        );
                                                                         frame_requester.schedule_frame();
                                                                     }
                                                                     BottomPaneAction::ExternalEditorUnavailable => {
@@ -13873,6 +13991,16 @@ pub(crate) async fn run_tui_session(
                                         turn_result,
                                         Ok(crate::cli::turn::turn_entry::InteractiveTurnOutcome::NotStarted)
                                     );
+                                    if let Some(text) = original_image_draft {
+                                        let not_sent = turn_not_started || image_draft_not_sent.as_ref()
+                                            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+                                        if same_turn_scope && not_sent &&
+                                            crate::tui::multimodal::restore_unstarted_image_draft(&mut state, &mut bottom_pane, &turn_submission_id, text) {
+                                            chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                                "Message was not sent. Your draft and its images have been kept for retry."));
+                                        }
+                                        state.image_submission = None;
+                                    }
                                     let turn_succeeded = matches!(
                                         turn_result,
                                         Ok(crate::cli::turn::turn_entry::InteractiveTurnOutcome::Completed(_))
@@ -16161,6 +16289,25 @@ mod tests {
         assert!(
             matches!(pane.handle_key(crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Enter, crossterm::event::KeyModifiers::NONE)), BottomPaneAction::ViewAction(BottomPaneViewAction::SubmitSessionContinuation { target: returned, content }) if returned == target && content == "! literal")
         );
+    }
+
+    #[test]
+    fn rejected_image_input_preserves_not_sent_evidence_without_a_text_only_restore() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let queue: RestoreInputQueue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let not_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut adapter =
+            ui_adapter::TuiUiAdapter::new(tx, queue.clone(), "image-submission", None, None);
+        adapter.image_draft_not_sent = Some(not_sent.clone());
+        assert!(!not_sent.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(ui_adapter::ReplUiAdapter::restore_input(
+            &mut adapter,
+            "inspect",
+            Some("session")
+        ));
+        assert!(not_sent.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(take_restore_input_request(&queue).is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     use super::*;
@@ -21113,6 +21260,7 @@ mod tests {
         content: &str,
     ) -> astra_thin_client::SessionTranscriptItem {
         astra_thin_client::SessionTranscriptItem {
+            image_count: None,
             model_item_id: None,
             session_id: "session-1".into(),
             item_seq,
@@ -21337,7 +21485,7 @@ mod tests {
         };
         let first = event(
             1,
-            serde_json::json!({"role": "user", "content": "review this branch"}),
+            serde_json::json!({"role": "user", "content": [{"type":"text","text":"review this branch"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]}),
         );
         let second = event(
             2,
@@ -21416,6 +21564,7 @@ mod tests {
         );
         assert_eq!(older.items[0].role, "user");
         assert_eq!(older.items[0].content, "review this branch");
+        assert_eq!(older.items[0].image_count, Some(1));
         assert_eq!(
             older.items[1].reasoning.as_deref(),
             Some("inspect the execution boundary")
@@ -21544,6 +21693,7 @@ mod tests {
         let local_page = astra_thin_client::SessionTranscriptPage {
             session_id: "session-1".into(),
             items: vec![astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: "session-1".into(),
                 item_seq: 7,
@@ -21698,6 +21848,7 @@ mod tests {
         let local_page = astra_thin_client::SessionTranscriptPage {
             session_id: "session-1".into(),
             items: vec![astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: "session-1".into(),
                 item_seq: 7,
@@ -28699,9 +28850,10 @@ mod tests {
         let empty_text = crate::tui::testing::render::buffer_to_string(&empty);
         assert!(empty_text.contains("No conversation yet."));
 
-        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
+        chat_widget.handle_event(chat_widget::AppEvent::user(
             "live transcript message".to_string(),
-        )));
+            0,
+        ));
         assert!(refresh_open_transcript_view(
             &chat_widget,
             &mut bottom_pane,
@@ -28876,9 +29028,7 @@ mod tests {
             widget.active_root_binding(),
             Some(("session-1", "current-root"))
         );
-        widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
-            "next turn".into(),
-        )));
+        widget.handle_event(chat_widget::AppEvent::user("next turn".into(), 0));
         widget.begin_root_stream();
         assert!(widget.active_root_binding().is_none());
         assert!(!refresh_open_transcript_view(&widget, &mut pane, 100));
@@ -28886,7 +29036,7 @@ mod tests {
         assert!(render_bottom_pane_text(&pane, 100, 24).contains("exact_root_live_evidence"));
         for (input, run_id) in [(None, "historical-root"), (Some("/agent"), "child-run")] {
             if let Some(input) = input {
-                commit_submission_projection(&mut widget, input);
+                commit_submission_projection(&mut widget, input, 0);
             }
             widget.begin_root_stream();
             widget.handle_event(chat_widget::AppEvent::wire(
@@ -28960,6 +29110,7 @@ mod tests {
             next_before_seq: None,
             has_more: false,
             items: vec![astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 session_id: "session-1".into(),
                 run_id: Some("root".into()),
                 model_item_id: None,
@@ -29218,9 +29369,10 @@ mod tests {
     #[test]
     fn root_conversation_tab_reactivation_preserves_search_over_an_agent_tab() {
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
-        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
+        chat_widget.handle_event(chat_widget::AppEvent::user(
             "root conversation".to_string(),
-        )));
+            0,
+        ));
         let mut bottom_pane = BottomPane::new();
 
         open_transcript_view(&chat_widget, &mut bottom_pane, 80, 24);
@@ -29260,9 +29412,10 @@ mod tests {
     #[test]
     fn hidden_root_conversation_receives_live_updates_while_an_agent_tab_is_active() {
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
-        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
+        chat_widget.handle_event(chat_widget::AppEvent::user(
             "first root message".to_string(),
-        )));
+            0,
+        ));
         let mut bottom_pane = BottomPane::new();
         open_transcript_view(&chat_widget, &mut bottom_pane, 80, 24);
         bottom_pane.push_view(Box::new(
@@ -29277,9 +29430,10 @@ mod tests {
             ),
         ));
 
-        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
+        chat_widget.handle_event(chat_widget::AppEvent::user(
             "root update while reviewer is open".to_string(),
-        )));
+            0,
+        ));
         assert!(refresh_open_transcript_view(
             &chat_widget,
             &mut bottom_pane,
@@ -31606,7 +31760,7 @@ mod tests {
             else {
                 panic!("initial message must submit: {raw}");
             };
-            commit_submission_projection(&mut widget, &text);
+            commit_submission_projection(&mut widget, &text, 0);
             assert_eq!(widget.last_user_text().as_deref(), Some(semantic));
             widget.handle_event(chat_widget::AppEvent::wire(
                 chat_widget::WireEvent::AnswerDelta {
@@ -31647,7 +31801,7 @@ mod tests {
                 );
                 assert!(slash_dispatch::immediate_control(&retry).is_none());
                 assert!(!slash_dispatch::parse_submission(&retry).is_command());
-                commit_submission_projection(&mut widget, &retry);
+                commit_submission_projection(&mut widget, &retry, 0);
                 assert_eq!(widget.last_user_text().as_deref(), Some(semantic));
             }
             let user_texts: Vec<_> = widget
@@ -31847,7 +32001,7 @@ mod tests {
             let queued = VecDeque::from([NextTurnSubmission::interactive(raw.to_string())]);
             assert_eq!(queued.front().unwrap().text(), raw, "queue keeps raw input");
             let mut widget = chat_widget::ChatWidget::new(String::new());
-            commit_submission_projection(&mut widget, raw);
+            commit_submission_projection(&mut widget, raw, 0);
             let event = widget.history()[0].to_persist().unwrap();
             assert!(matches!(event,
                 crate::tui::turn_event::TurnEvent::User { text, .. } if text == effective
@@ -31979,12 +32133,32 @@ mod tests {
     }
 
     #[test]
+    fn image_submission_shows_counts_without_changing_recalled_text() {
+        let mut widget = chat_widget::ChatWidget::new("session");
+        for (text, count, label) in [("", 1, "1 image"), ("compare", 2, "2 images")] {
+            commit_submission_projection(&mut widget, text, count);
+            let cell = widget.history().last().unwrap();
+            let user = cell
+                .as_any_ref()
+                .downcast_ref::<history_cell::user::UserCell>()
+                .unwrap();
+            assert_eq!(user.text(), text);
+            assert!(cell.display_lines(80)[0].to_string().contains(label));
+            assert!(user.terminal_lines(80)[0].to_string().contains(label));
+            let replay =
+                history_cell::user::UserCell::from_persist(cell.to_persist().unwrap()).unwrap();
+            assert_eq!(replay.text(), text);
+            assert!(replay.terminal_lines(80)[0].to_string().contains(label));
+        }
+    }
+
+    #[test]
     fn submission_projection_separates_local_actions_from_user_turns() {
         let mut widget = chat_widget::ChatWidget::new(String::new());
 
-        commit_submission_projection(&mut widget, "/allow auto");
-        commit_submission_projection(&mut widget, "/plan ship the workbench");
-        commit_submission_projection(&mut widget, "explain the result");
+        commit_submission_projection(&mut widget, "/allow auto", 0);
+        commit_submission_projection(&mut widget, "/plan ship the workbench", 0);
+        commit_submission_projection(&mut widget, "explain the result", 0);
 
         let events = widget
             .history()
@@ -32669,7 +32843,7 @@ mod tests {
                 state.journal = Some(journal);
             }
             let mut widget = chat_widget::ChatWidget::new(sid);
-            commit_submission_projection(&mut widget, "old private prompt");
+            commit_submission_projection(&mut widget, "old private prompt", 0);
             let context = PasswordLoginContext {
                 username: "new".into(),
                 register: false,
@@ -32765,7 +32939,7 @@ mod tests {
     fn authentication_projection_preserves_same_owner_transcript() {
         let state = crate::SessionState::default();
         let mut widget = chat_widget::ChatWidget::new("same-owner-session");
-        commit_submission_projection(&mut widget, "retained prompt");
+        commit_submission_projection(&mut widget, "retained prompt", 0);
         reset_auth_chat_projection(false, &state, &mut widget);
         assert_eq!(widget.last_user_text().as_deref(), Some("retained prompt"));
     }
@@ -33414,9 +33588,7 @@ mod tests {
     #[test]
     fn transcript_view_lines_include_active_cell_output() {
         let mut w = chat_widget::ChatWidget::new("");
-        w.handle_event(chat_widget::AppEvent::User(chat_widget::UserEvent::Submit(
-            "review".into(),
-        )));
+        w.handle_event(chat_widget::AppEvent::user("review".into(), 0));
         w.handle_event(chat_widget::AppEvent::wire(
             chat_widget::WireEvent::AnswerDelta {
                 model_item_id: None,
@@ -33729,7 +33901,7 @@ mod tests {
             &mut widget,
             crate::cli::permission_manager::PermissionMode::Plan,
         );
-        commit_submission_projection(&mut widget, "/tasks");
+        commit_submission_projection(&mut widget, "/tasks", 0);
         let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
         apply_model_catalog_effect_for_choice(
             ModelCatalogEffect::Ready {

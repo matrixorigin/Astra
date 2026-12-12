@@ -20,6 +20,45 @@ const TEST_SSE_HEADERS: [(&str, &str); 2] = [
 
 #[tokio::test]
 #[serial_test::serial]
+async fn chat_upload_rejection_requires_explicit_attempt_evidence() {
+    let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
+    let _home = crate::test_utils::HomeGuard::temp();
+    let _credentials = crate::test_utils::isolate_credentials();
+    for proven in [false, true] {
+        let app = Router::new().route(
+            "/chat/stream",
+            post(move || async move {
+                let mut error = astra_core::ErrorResponse::new("Reduce the image size.")
+                    .with_error_code("chat_request_too_large");
+                if proven {
+                    error = error
+                        .with_metadata(serde_json::json!({"attempt_admission_state":"rejected"}));
+                }
+                (axum::http::StatusCode::PAYLOAD_TOO_LARGE, Json(error))
+            }),
+        );
+        let base = spawn_mock(app).await;
+        let api = astra_thin_client::ThinClient::new(&base, None).unwrap();
+        let registry = astra_runtime::skills::empty_unified_registry();
+        let context = basic_chat_context(&api, &registry, "unsent draft");
+        let mut permission = PermissionManager::new(true);
+        let params = ChatTurnParams::basic_cli(&context, "token", None, &mut permission);
+        let failure = stream_chat_sse(params).await.unwrap_err();
+        assert_eq!(failure.partial.admission_rejected, proven, "{failure:?}");
+        assert_eq!(failure.partial.prior_admission_ambiguous, !proven);
+        if proven {
+            assert_eq!(
+                failure.partial.error_code.as_deref(),
+                Some("chat_request_too_large")
+            );
+            assert!(failure.error.contains("Reduce the image size."));
+            assert!(!failure.error.contains("attempt_admission_state"));
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn early_auth_sse_rejection_requires_explicit_attempt_evidence() {
     let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
     let _home = crate::test_utils::HomeGuard::temp();
@@ -1661,14 +1700,16 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     let turn_start = std::time::Instant::now();
     let (event_tx, mut event_rx) = crate::cli::chat_stream::stream_event_channel();
 
+    let image = serde_json::json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
     let mut result = stream_chat_sse(ChatTurnParams {
         client_action_id: None,
         attached_session_cursor: None,
         api: &api,
         token: "fake-token",
         auth_owner: None,
-        message: "hi",
-        user_intent: "hi",
+        message: "",
+        parts: vec![image.clone()],
+        user_intent: "",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
         input_work_unit_observations: &[],
@@ -1739,6 +1780,16 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     .await
     .unwrap();
 
+    let opening = &result.run_transcript_messages[0];
+    assert_eq!(opening["content"], "");
+    assert_eq!(opening["image_count"], 1);
+    assert!(!opening.to_string().contains("base64"));
+    assert!(
+        result
+            .final_messages
+            .iter()
+            .all(|message| message.get("image_count").is_none())
+    );
     assert_eq!(result.session_id.as_deref(), Some("sess-step-adopt"));
     let trace = &result
         .pending_context_assembly_trace
@@ -1774,7 +1825,7 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     let exit_code = crate::cli::command_router::finalize_one_shot_stream_result_with_request_lease(
         None,
         Some("test-model"),
-        "hi",
+        "",
         &mut result,
         turn_start,
         request_lease.as_ref(),
@@ -1786,7 +1837,11 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
             "sess-step-adopt",
         )
         .expect("late-bound canonical continuation");
-    assert_eq!(restored.last().unwrap()["content"], "Hello!");
+    assert_eq!(restored[0]["content"], serde_json::json!([image]));
+    assert_eq!(
+        crate::cli::session::session_continuation::history_pairs_from_messages(&restored),
+        [(String::new(), "Hello!".to_owned())]
+    );
     assert!(restored.iter().all(|message| message["role"] != "event"));
     let evidence = session_journal::read_journal("sess-step-adopt")
         .unwrap()
@@ -1855,6 +1910,7 @@ async fn stream_chat_sse_simple_text_response() {
         token: "fake-token",
         auth_owner: None,
         message: "hi",
+        parts: Vec::new(),
         user_intent: "hi",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
@@ -1981,6 +2037,7 @@ async fn stream_chat_sse_preserves_existing_session_id_for_server_scoped_trace()
         token: "fake-token",
         auth_owner: None,
         message: "hi",
+        parts: Vec::new(),
         user_intent: "hi",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
@@ -2126,6 +2183,7 @@ async fn stream_chat_sse_preserves_server_rounds_without_a_local_spawner() {
             token: "fake-token",
             auth_owner: None,
             message: "delegate this work",
+            parts: Vec::new(),
             user_intent: "delegate this work",
             input_runtime_required_texts: &[],
             input_runtime_volatile_texts: &[],
@@ -2238,6 +2296,7 @@ async fn stream_chat_sse_api_error_propagated() {
         token: "fake-token",
         auth_owner: None,
         message: "hi",
+        parts: Vec::new(),
         user_intent: "hi",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
@@ -2357,6 +2416,7 @@ async fn stream_chat_sse_rejects_client_tool_continuation() {
             token: "fake-token",
             auth_owner: None,
             message: "run echo hi",
+            parts: Vec::new(),
             user_intent: "run echo hi",
             input_runtime_required_texts: &[],
             input_runtime_volatile_texts: &[],
@@ -2550,6 +2610,7 @@ async fn stream_chat_sse_rejects_transaction_before_tool_execution() {
         token: "fake-token",
         auth_owner: None,
         message: "write inside a transaction",
+        parts: Vec::new(),
         user_intent: "write inside a transaction",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
@@ -2692,6 +2753,7 @@ async fn stream_chat_sse_submits_one_server_owned_turn_without_client_cursor() {
         token: "fake-token",
         auth_owner: None,
         message: "review local changes",
+        parts: Vec::new(),
         user_intent: "review local changes",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
@@ -2859,6 +2921,7 @@ async fn stream_chat_sse_does_not_retry_server_conflicts_with_client_cursor_stat
         token: "fake-token",
         auth_owner: None,
         message: "continue after interrupted turn",
+        parts: Vec::new(),
         user_intent: "continue after interrupted turn",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],

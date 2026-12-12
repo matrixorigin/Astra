@@ -1479,8 +1479,8 @@ pub struct JournalProducerScope {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AppliedStreamUserIntent {
     pub intent_id: String,
-    pub delivery: astra_turn_types::UserIntentDelivery,
-    pub status: astra_turn_types::UserIntentStatus,
+    pub delivery: UserIntentDelivery,
+    pub status: UserIntentStatus,
     pub event_index: usize,
     pub content: String,
 }
@@ -1494,8 +1494,8 @@ pub fn ordered_applied_user_intents(
     ordered
         .into_iter()
         .filter(|intent| {
-            intent.status == astra_turn_types::UserIntentStatus::Applied
-                && intent.delivery == astra_turn_types::UserIntentDelivery::GuideCurrentRun
+            intent.status == UserIntentStatus::Applied
+                && intent.delivery == UserIntentDelivery::GuideCurrentRun
                 && !intent.intent_id.trim().is_empty()
                 && !intent.content.trim().is_empty()
                 && seen.insert(intent.intent_id.as_str())
@@ -1503,13 +1503,28 @@ pub fn ordered_applied_user_intents(
         .collect()
 }
 
+/// A human opening can have no text. Only the root transcript's first row
+/// can establish an image opening, never later guidance or a background wake.
+pub fn opening_user_input<'a>(text: &'a str, transcript: &[serde_json::Value]) -> Option<&'a str> {
+    if !text.trim().is_empty() {
+        return Some(text);
+    }
+    transcript
+        .first()
+        .filter(|row| {
+            astra_turn_types::is_human_user_message(row)
+                && row["image_count"].as_u64().is_some_and(|count| count > 0)
+        })
+        .map(|_| "")
+}
+
+/// Preserve the opening even when only its images carry content.
 pub fn ordered_user_inputs(
     opening: Option<&str>,
     intents: &[AppliedStreamUserIntent],
 ) -> Vec<String> {
     opening
         .into_iter()
-        .filter(|input| !input.trim().is_empty())
         .chain(
             ordered_applied_user_intents(intents)
                 .into_iter()
@@ -1517,6 +1532,16 @@ pub fn ordered_user_inputs(
         )
         .map(str::to_owned)
         .collect()
+}
+
+fn recorded_user_input(text: &str) -> Option<String> {
+    opening_user_input(text, &[]).map(|input| {
+        if journal_content_redact_enabled() {
+            journal_content_marker(input)
+        } else {
+            truncate(input, 500)
+        }
+    })
 }
 
 /// A single journal event (one line in the JSONL file).
@@ -1542,7 +1567,7 @@ pub struct JournalEvent {
     /// LLM model used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// User input text (for turn events).
+    /// Opening text for turn events. An image-only opening has empty text. A wake has no opening.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_input: Option<String>,
     /// Assistant response text (for turn events).
@@ -6047,13 +6072,12 @@ impl JournalEvent {
         let mut evt = Self::base(JournalEventType::Turn, session_id);
         evt.turn = Some(turn);
         evt.model = model.map(|s| s.to_string());
-        if journal_content_redact_enabled() {
-            evt.user_input = Some(journal_content_marker(user_input));
-            evt.assistant_output = Some(journal_content_marker(assistant_output));
+        evt.user_input = recorded_user_input(user_input);
+        evt.assistant_output = Some(if journal_content_redact_enabled() {
+            journal_content_marker(assistant_output)
         } else {
-            evt.user_input = Some(truncate(user_input, 500));
-            evt.assistant_output = Some(truncate(assistant_output, 10000));
-        }
+            truncate(assistant_output, 10000)
+        });
         evt.tool_count = Some(tool_count);
         evt.tokens_in = Some(tokens_in);
         evt.tokens_out = Some(tokens_out);
@@ -6161,28 +6185,24 @@ impl JournalEvent {
         ordered_user_inputs(self.user_input.as_deref(), &intents)
     }
 
-    /// Attach typed user intents that were applied while the run was active.
-    /// The top-level `user_input` remains the human-readable turn input; this
-    /// ledger preserves identity and delivery semantics for replay and audit.
-    pub fn with_applied_user_intents<'a, I>(mut self, intents: I) -> Self
-    where
-        I: IntoIterator<
-            Item = (
-                &'a str,
-                UserIntentDelivery,
-                UserIntentStatus,
-                usize,
-                &'a str,
-            ),
-        >,
-    {
+    /// Complete the opening from the run-local transcript before recording guidance.
+    pub fn with_turn_inputs(
+        mut self,
+        transcript: &[serde_json::Value],
+        intents: &[AppliedStreamUserIntent],
+    ) -> Self {
+        if self.user_input.is_none() {
+            self.user_input = opening_user_input("", transcript).map(str::to_owned);
+        }
         let redacted = journal_content_redact_enabled();
         let events = intents
-            .into_iter()
-            .filter_map(|(intent_id, delivery, status, event_index, content)| {
-                let intent_id = intent_id.trim();
-                let content = content.trim();
-                if intent_id.is_empty() || content.is_empty() || status != UserIntentStatus::Applied
+            .iter()
+            .filter_map(|intent| {
+                let intent_id = intent.intent_id.trim();
+                let content = intent.content.trim();
+                if intent_id.is_empty()
+                    || content.is_empty()
+                    || intent.status != UserIntentStatus::Applied
                 {
                     return None;
                 }
@@ -6193,9 +6213,9 @@ impl JournalEvent {
                 };
                 Some(serde_json::json!({
                     "intent_id": intent_id,
-                    "delivery": delivery,
-                    "status": status,
-                    "event_index": event_index,
+                    "delivery": intent.delivery,
+                    "status": intent.status,
+                    "event_index": intent.event_index,
                     "content": content,
                 }))
             })
@@ -6228,11 +6248,7 @@ impl JournalEvent {
         let mut evt = Self::base(JournalEventType::TurnError, session_id);
         evt.turn = Some(turn);
         evt.model = model.map(|s| s.to_string());
-        if journal_content_redact_enabled() {
-            evt.user_input = Some(journal_content_marker(user_input));
-        } else {
-            evt.user_input = Some(truncate(user_input, 500));
-        }
+        evt.user_input = recorded_user_input(user_input);
         evt.error = Some(truncate(error, 500));
         evt.duration_ms = Some(duration_ms);
         evt

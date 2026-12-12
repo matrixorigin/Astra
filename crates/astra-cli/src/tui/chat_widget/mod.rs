@@ -65,24 +65,20 @@ use astra_turn_core::{
 /// easy to buffer, replay in tests, and cross thread boundaries.
 #[derive(Debug, Clone)]
 pub(crate) enum AppEvent {
-    /// User-originated events (composer submit, future edits, …).
-    User(UserEvent),
+    /// A submitted message carries display metadata, never attachment bytes.
+    User(UserCell),
     /// Wire-originated events from the SSE host / model stream.
     Wire(Box<WireEvent>),
 }
 
 impl AppEvent {
+    pub(crate) fn user(text: String, image_count: usize) -> Self {
+        Self::User(UserCell::submitted(text).with_image_count(image_count))
+    }
+
     pub(crate) fn wire(event: WireEvent) -> Self {
         Self::Wire(Box::new(event))
     }
-}
-
-/// User-side sources. Today just composer submit; future candidates:
-/// Edit, Cancel, Retry.
-#[derive(Debug, Clone)]
-pub(crate) enum UserEvent {
-    /// User pressed Enter in the composer. Opens a new turn.
-    Submit(String),
 }
 
 /// Wire-side sources. Streaming tokens, tool lifecycle, turn end.
@@ -3193,14 +3189,8 @@ impl ChatWidget {
     /// `active_cell`.
     pub fn handle_event(&mut self, ev: AppEvent) {
         match ev {
-            AppEvent::User(ue) => self.handle_user(ue),
+            AppEvent::User(cell) => self.on_user_submit(cell),
             AppEvent::Wire(we) => self.handle_wire(*we),
-        }
-    }
-
-    fn handle_user(&mut self, ev: UserEvent) {
-        match ev {
-            UserEvent::Submit(text) => self.on_user_submit(text),
         }
     }
 
@@ -3340,7 +3330,7 @@ impl ChatWidget {
 
     // ── Event handlers ───────────────────────────────────────────
 
-    fn on_user_submit(&mut self, text: String) {
+    fn on_user_submit(&mut self, cell: UserCell) {
         // A new user turn implicitly finalises any live cell — the
         // previous turn is over whether it committed itself cleanly
         // or not. This includes BOTH the single active_cell slot
@@ -3354,7 +3344,6 @@ impl ChatWidget {
         self.commit_explain_analyze_projection();
         self.drain_all_live_tasks();
         self.end_turn_agent_observation();
-        let cell = UserCell::submitted(text);
         self.commit_cell(Box::new(cell));
     }
 
@@ -5880,7 +5869,7 @@ mod tests {
         assert!(before.contains(&handle), "{before}");
         assert!(before.contains("status=complete"), "{before}");
 
-        widget.handle_event(AppEvent::User(UserEvent::Submit("next turn".into())));
+        widget.handle_event(AppEvent::user("next turn".into(), 0));
 
         let after = crate::explain_analyze_artifact::latest_notice(&session_dir)
             .expect("latest artifact notice after submit")
@@ -6146,7 +6135,7 @@ mod tests {
         // Simulate a prior live assistant cell that never got
         // finalised (e.g. turn got interrupted).
         w.active_cell = Some(Box::new(AssistantCell::new_streaming()));
-        w.handle_event(AppEvent::User(UserEvent::Submit("hello".into())));
+        w.handle_event(AppEvent::user("hello".into(), 0));
         assert!(
             w.active_cell.is_none(),
             "UserSubmit must finalise any dangling live cell"
@@ -7346,7 +7335,7 @@ mod tests {
     #[test]
     fn turn_complete_emits_summary() {
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("hi".into())));
+        w.handle_event(AppEvent::user("hi".into(), 0));
         w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
             model_item_id: None,
             text: "answer".into(),
@@ -7376,7 +7365,7 @@ mod tests {
     #[test]
     fn turn_error_commits_system_error_cell() {
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("hi".into())));
+        w.handle_event(AppEvent::user("hi".into(), 0));
         w.handle_event(AppEvent::wire(WireEvent::TurnError(
             "<error>rate limited</error>".into(),
         )));
@@ -7419,8 +7408,8 @@ mod tests {
     #[test]
     fn drain_new_committed_returns_only_unflushed_cells() {
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("a".into())));
-        w.handle_event(AppEvent::User(UserEvent::Submit("b".into())));
+        w.handle_event(AppEvent::user("a".into(), 0));
+        w.handle_event(AppEvent::user("b".into(), 0));
         // First drain returns both new cells.
         let first = w.drain_new_committed();
         assert_eq!(first.len(), 2, "first drain covers all so far");
@@ -7430,7 +7419,7 @@ mod tests {
         assert!(second.is_empty(), "no new cells since first drain");
 
         // After another commit, only the delta.
-        w.handle_event(AppEvent::User(UserEvent::Submit("c".into())));
+        w.handle_event(AppEvent::user("c".into(), 0));
         let third = w.drain_new_committed();
         assert_eq!(third.len(), 1);
     }
@@ -7441,13 +7430,13 @@ mod tests {
         // reflush it into the terminal, the caller paints it once
         // and advances the watermark.
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("existing".into())));
+        w.handle_event(AppEvent::user("existing".into(), 0));
         w.mark_all_flushed();
         let out = w.drain_new_committed();
         assert!(out.is_empty(), "marked-flushed cells must not redraw");
 
         // New cells after the mark still surface.
-        w.handle_event(AppEvent::User(UserEvent::Submit("new".into())));
+        w.handle_event(AppEvent::user("new".into(), 0));
         let out = w.drain_new_committed();
         assert_eq!(out.len(), 1);
     }
@@ -7456,7 +7445,7 @@ mod tests {
     #[test]
     fn set_session_id_swaps_without_losing_history() {
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("before".into())));
+        w.handle_event(AppEvent::user("before".into(), 0));
         assert_eq!(w.history().len(), 1);
         w.set_session_id("new-sid");
         assert_eq!(w.session_id(), "new-sid");
@@ -7466,7 +7455,7 @@ mod tests {
     #[test]
     fn ephemeral_warning_is_visible_without_becoming_canonical_history() {
         let mut widget = ChatWidget::new("");
-        widget.handle_event(AppEvent::User(UserEvent::Submit("pending identity".into())));
+        widget.handle_event(AppEvent::user("pending identity".into(), 0));
 
         widget.commit_ephemeral_warning("history write failed");
 
@@ -7486,13 +7475,13 @@ mod tests {
         // History ends with non-User cells (assistant + summary);
         // lookup must still surface the most recent user message.
         let mut w = fresh();
-        w.handle_event(AppEvent::User(UserEvent::Submit("first".into())));
+        w.handle_event(AppEvent::user("first".into(), 0));
         w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
             model_item_id: None,
             text: "reply 1".into(),
         }));
         w.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
-        w.handle_event(AppEvent::User(UserEvent::Submit("second".into())));
+        w.handle_event(AppEvent::user("second".into(), 0));
         w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
             model_item_id: None,
             text: "reply 2".into(),
@@ -7515,6 +7504,7 @@ mod tests {
         let mut w = fresh();
         let events = vec![
             TurnEvent::User {
+                image_count: 0,
                 ts: None,
                 text: "hi".into(),
             },
@@ -7923,7 +7913,7 @@ mod tests {
             }));
         }
         // Server drops without TurnComplete. User types a new message.
-        w.handle_event(AppEvent::User(UserEvent::Submit("next request".into())));
+        w.handle_event(AppEvent::user("next request".into(), 0));
         // Live register must be empty; the orphan agents are now in
         // history (finalized as Failed via TaskCell::finalize()).
         assert_eq!(
@@ -7998,7 +7988,7 @@ mod tests {
         );
 
         // Starting the next parent turn does not change child outcomes.
-        w.handle_event(AppEvent::User(UserEvent::Submit("next".into())));
+        w.handle_event(AppEvent::user("next".into(), 0));
         assert_eq!(
             w.agent_run_ids().len(),
             2,
@@ -8021,7 +8011,7 @@ mod tests {
         // No AgentControlCompleted — the stream dropped.
         assert_eq!(w.agent_run_ids().len(), 1, "agent is live");
 
-        w.handle_event(AppEvent::User(UserEvent::Submit("next".into())));
+        w.handle_event(AppEvent::user("next".into(), 0));
         assert_eq!(w.agent_run_ids(), vec!["stuck@id".to_string()]);
         let state = w.agent_run_state("stuck@id").unwrap();
         assert_eq!(state.status, AgentRunStatus::Starting);
@@ -12368,7 +12358,7 @@ mod tests {
         )]);
         widget.reconcile_local_agent_snapshot(&snapshot, &[]);
 
-        widget.handle_event(AppEvent::User(UserEvent::Submit("continue".into())));
+        widget.handle_event(AppEvent::user("continue".into(), 0));
 
         let state = widget.agent_run_state("reviewer@running").unwrap();
         assert_eq!(state.status, AgentRunStatus::Running);

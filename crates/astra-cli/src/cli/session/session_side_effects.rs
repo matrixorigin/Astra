@@ -213,16 +213,10 @@ pub(crate) fn append_one_shot_journal_events(
     .with_budget_pressure(result.budget_pressure)
     .with_qualified_usage(result.qualified_usage)
     .with_conversation_commit(prepared.commit);
-    turn_event =
-        turn_event.with_applied_user_intents(result.applied_user_intents.iter().map(|intent| {
-            (
-                intent.intent_id.as_str(),
-                intent.delivery,
-                intent.status,
-                intent.event_index,
-                intent.content.as_str(),
-            )
-        }));
+    turn_event = turn_event.with_turn_inputs(
+        &result.run_transcript_messages,
+        &result.applied_user_intents,
+    );
     result.apply_canonical_tool_outcomes(&mut turn_event);
     turn_event.llm_rounds = result.llm_rounds;
     if session_journal::journal_content_redact_enabled() && turn_event.conversation_commit.is_none()

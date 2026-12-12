@@ -655,16 +655,10 @@ fn build_primary_turn_event(
     // authority alongside any local detail window so offline journal tools do
     // not silently turn remote failures into successes.
     result.apply_canonical_tool_outcomes(&mut turn_event);
-    turn_event =
-        turn_event.with_applied_user_intents(result.applied_user_intents.iter().map(|intent| {
-            (
-                intent.intent_id.as_str(),
-                intent.delivery,
-                intent.status,
-                intent.event_index,
-                intent.content.as_str(),
-            )
-        }));
+    turn_event = turn_event.with_turn_inputs(
+        &result.run_transcript_messages,
+        &result.applied_user_intents,
+    );
 
     turn_event.llm_rounds = result.llm_rounds;
     if local_tool_observability_is_complete(result) {

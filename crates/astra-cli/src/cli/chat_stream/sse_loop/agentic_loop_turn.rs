@@ -265,6 +265,7 @@ struct PrepareChatTurnRequest<'a> {
     explain: AgenticChatExplainFlags,
     project_root: &'a Path,
     message: &'a str,
+    parts: &'a [Value],
     user_intent: &'a str,
     semantic_query_override: Option<&'a str>,
     history: &'a [(String, String)],
@@ -565,6 +566,7 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
     ]);
     for field in [
         "user_intent",
+        "parts",
         "runtime_system_prompt",
         "session_id",
         "agent_id",
@@ -708,6 +710,7 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
     // identities are restored and advanced by the Server.
     let mut payload = json!({
         "user_intent": ctx.user_intent,
+        "parts": ctx.parts,
         "session_id": ctx.current_session_id,
         "agent_id": "astra-cli",
         "interaction_mode": ctx.interaction_mode.label(),
@@ -1320,6 +1323,7 @@ pub(crate) struct ChatTurnSseFetchRequest<'a> {
     pub term_width: usize,
     pub render_policy: RenderPolicy,
     pub message: &'a str,
+    pub parts: &'a [Value],
     pub user_intent: &'a str,
     pub semantic_query_override: Option<&'a str>,
     pub history: &'a [(String, String)],
@@ -1668,6 +1672,7 @@ pub(crate) async fn fetch_chat_turn_sse(
         term_width,
         render_policy,
         message,
+        parts,
         user_intent,
         history,
         recent_tools,
@@ -1713,6 +1718,7 @@ pub(crate) async fn fetch_chat_turn_sse(
     let ui = chat_turn_sse_fetch_ui(render_policy, plan_assemble_line_release.as_ref());
 
     *chat_action_admitted = false;
+    let ambiguous_before_post = *prior_admission_ambiguous;
     let (resp, prep_line, stream_json_exchange) =
         chat_turn_post_payload_after_prepare(ChatTurnPostPayloadRequest {
             client_action_id,
@@ -1749,6 +1755,7 @@ pub(crate) async fn fetch_chat_turn_sse(
                 }),
                 project_root,
                 message,
+                parts,
                 user_intent,
                 semantic_query_override,
                 history,
@@ -1783,6 +1790,27 @@ pub(crate) async fn fetch_chat_turn_sse(
     if !status.is_success() {
         drop(prep_line);
         let body = resp.text().await.map_err(|e| e.to_string())?;
+        // Upload limits can reject a request before the SSE handler runs.
+        // Only explicit Server evidence settles this POST, never an HTTP status.
+        if let Ok(astra_core::ErrorResponse {
+            detail,
+            error_code,
+            metadata: Some(mut metadata),
+            ..
+        }) = serde_json::from_str(&body)
+            && metadata["attempt_admission_state"] == "rejected"
+        {
+            *prior_admission_ambiguous = ambiguous_before_post;
+            if let Some(code) = error_code {
+                metadata["code"] = Value::String(code);
+            }
+            let error = astra_core::ClassifiedError::from(chat_turn_http_error_with_compact_body(
+                status.as_u16(),
+                &detail,
+                str::to_owned,
+            ));
+            return Err(error.with_details_json(metadata.to_string()));
+        }
         return Err(chat_turn_http_error_with_compact_body(
             status.as_u16(),
             body.as_str(),
@@ -1848,12 +1876,13 @@ pub(crate) async fn fetch_chat_turn_sse(
         .run_id
         .as_deref()
         .is_some_and(|id| !id.trim().is_empty())
-        || super::server_admission_host::is_pre_admission_rejection(
-            turn.core.error_metadata.as_ref(),
-            turn.core.run_id.as_deref(),
-        )
     {
         *prior_admission_ambiguous = false;
+    } else if super::server_admission_host::is_pre_admission_rejection(
+        turn.core.error_metadata.as_ref(),
+        turn.core.run_id.as_deref(),
+    ) {
+        *prior_admission_ambiguous = ambiguous_before_post;
     }
     if ui.timing {
         eprintln!(
@@ -2009,6 +2038,7 @@ mod tests {
             "session_id": "session-1",
             "agent_id": "astra-cli",
             "user_intent": "implement the change",
+            "parts": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}}],
             "model_selection": {"offering_id": "deepseek-flash"},
             "interaction_mode": "interactive",
             "edge_executor_id": "edge-1",
@@ -2032,6 +2062,7 @@ mod tests {
         )
         .expect("Server loop admission");
         assert_eq!(admitted["message"], "current request");
+        assert_eq!(admitted["parts"], prepared["parts"]);
         assert_eq!(admitted["completion_checks"], prepared["completion_checks"]);
         assert_eq!(
             admitted["context"]["edge_tools"][0]["function"]["name"],
@@ -2353,6 +2384,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message,
+            parts: &[],
             user_intent: semantic_query_override.unwrap_or(message),
             semantic_query_override,
             history: &history,
@@ -2692,6 +2724,7 @@ mod tests {
                 explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
                 project_root: temp_dir.path(),
                 message: "continue",
+                parts: &[],
                 user_intent: "continue",
                 semantic_query_override: None,
                 history: &history,
@@ -3335,6 +3368,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "inspect the repo state",
+            parts: &[],
             user_intent: "inspect the repo state",
             semantic_query_override: None,
             history: &history,
@@ -3503,6 +3537,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "inspect the repo state",
+            parts: &[],
             user_intent: "inspect the repo state",
             semantic_query_override: None,
             history: &history,
@@ -3644,6 +3679,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "run make check",
+            parts: &[],
             user_intent: "run make check",
             semantic_query_override: None,
             history: &history,
@@ -3807,6 +3843,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message,
+            parts: &[],
             user_intent,
             semantic_query_override: Some(semantic_query_override),
             history: &history,
@@ -3964,6 +4001,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "implement the approved plan",
+            parts: &[],
             user_intent: "implement the approved plan",
             semantic_query_override: None,
             history: &history,
@@ -4082,6 +4120,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "remember this",
+            parts: &[],
             user_intent: "remember this",
             semantic_query_override: None,
             history: &history,
@@ -4197,6 +4236,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "no deferred tools",
+            parts: &[],
             user_intent: "no deferred tools",
             semantic_query_override: None,
             history: &history,
@@ -4294,6 +4334,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "delegate review with parallel agents",
+            parts: &[],
             user_intent: "delegate review with parallel agents",
             semantic_query_override: None,
             history: &history,
@@ -4399,6 +4440,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "fan out this work",
+            parts: &[],
             user_intent: "fan out this work",
             semantic_query_override: None,
             history: &history,
@@ -4497,6 +4539,7 @@ mod tests {
             explain: AgenticChatExplainFlags::from_explain_ui_mode(AgenticExplainUiMode::Off),
             project_root: temp_dir.path(),
             message: "fix the bug",
+            parts: &[],
             user_intent: "fix the bug",
             semantic_query_override: None,
             history: &history,

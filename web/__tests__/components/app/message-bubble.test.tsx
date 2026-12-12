@@ -38,6 +38,11 @@ function assistantMessage(overrides: Partial<ChatMessage> = {}): ChatMessage {
 }
 
 describe("MessageBubble", () => {
+  it("displays image-only user messages without adding placeholder text", () => {
+    render(<MessageBubble message={{ id: "user", role: "user", content: "", imageCount: 2, createdAt: "2026-10-25", status: "complete" }} />);
+    expect(screen.getByText("2 images")).toBeInTheDocument();
+  });
+
   it.each([true, null, false])("renders Context-saving evidence independently of the answer (%s)", observation => {
     render(<MessageBubble message={assistantMessage({ content: "partial answer", status: "complete", contextNotSaved: observation })} />);
     expect(screen.getByText("partial answer")).toBeInTheDocument();

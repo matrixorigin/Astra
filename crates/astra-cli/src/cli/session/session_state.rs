@@ -272,6 +272,12 @@ pub(crate) struct LocalContextAssemblyTrace {
 // NOTE: SessionState is per-session and NOT shared across sessions. In future
 // server/multi-session mode, ensure each session gets its own SessionState
 // instance to prevent cross-session data leakage (permissions, history, tokens).
+#[derive(Clone, Debug)]
+pub(crate) struct ImageSubmission {
+    pub(crate) submission_id: String,
+    pub(crate) parts: Vec<serde_json::Value>,
+}
+
 pub(crate) struct SessionState {
     pub session_id: Option<String>,
     /// Project-scoped recoverable session detected at startup.
@@ -474,6 +480,8 @@ pub(crate) struct SessionState {
     // ── TUI mode overrides ──
     /// When set, `run_chat_turn` uses this render policy instead of `Stream`.
     pub tui_render_policy: Option<crate::cli::stream::stream_render::RenderPolicy>,
+    /// Attachments bound to one exact submission and its same-input retries.
+    pub image_submission: Option<ImageSubmission>,
     /// When set, `run_chat_turn` injects this channel into ChatTurnParams.
     pub tui_stream_event_tx: Option<crate::cli::chat_stream::StreamEventTx>,
     /// Live child-agent event lane; does not gate parent TurnComplete.
@@ -646,6 +654,7 @@ impl Default for SessionState {
             },
             csl_manager: None,
             tui_render_policy: None,
+            image_submission: None,
             tui_stream_event_tx: None,
             tui_agent_live_event_sink: None,
             tui_cancel_token: None,
@@ -683,6 +692,19 @@ fn default_auto_approve_from_env() -> bool {
     std::env::var("ASTRA_CLI_AUTO_APPROVE")
         .map(|value| value == "1")
         .unwrap_or(false)
+}
+
+/// The first server binding advances the epoch once. An explicit restore
+/// resets the session first, even if there was no previous session ID.
+pub(crate) fn is_initial_session_attachment(
+    previous: Option<&str>,
+    previous_epoch: u64,
+    current: Option<&str>,
+    epoch: u64,
+) -> bool {
+    previous.is_none()
+        && current.is_some_and(|id| !id.is_empty())
+        && previous_epoch.checked_add(1) == Some(epoch)
 }
 
 impl SessionState {
@@ -769,6 +791,10 @@ impl SessionState {
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
         let sid: String = session_id.into();
         if self.session_id.as_deref() != Some(sid.as_str()) {
+            // The first server-assigned id still belongs to the opening draft.
+            if self.session_id.is_some() {
+                self.image_submission = None;
+            }
             self.advance_session_attachment();
             // Attaching an identity does not establish historical billing coverage.
             self.total_session_cost = None;
@@ -784,6 +810,7 @@ impl SessionState {
 
     /// Clear the current session id and its session-scoped runtime state.
     pub fn clear_session_id(&mut self) {
+        self.image_submission = None;
         if self.session_id.is_some() {
             self.advance_session_attachment();
         } else {
@@ -802,6 +829,17 @@ impl SessionState {
         self.background_persistence_errors.clear();
     }
 
+    pub(crate) fn image_parts_for_turn(&self) -> &[serde_json::Value] {
+        self.image_submission
+            .as_ref()
+            .map_or(&[], |submission| submission.parts.as_slice())
+    }
+
+    /// Background notifications have neither user text nor a bound attachment.
+    pub(crate) fn has_turn_input(&self, line: &str) -> bool {
+        !line.trim().is_empty() || !self.image_parts_for_turn().is_empty()
+    }
+
     /// Reset session-scoped runtime state after starting a new session.
     ///
     /// Intentionally preserves user preferences, model selection, project
@@ -812,6 +850,7 @@ impl SessionState {
     /// Call `prepare_for_session_rebind().await` before using this at a
     /// session boundary to clear the asynchronously shared background-task view.
     pub fn reset_for_new_session(&mut self) {
+        self.image_submission = None;
         self.advance_session_attachment();
         self.session_name = None;
         // A registry generation belongs to exactly one session. Old producers
@@ -1355,5 +1394,27 @@ mod plan_mode_invariant_tests {
             !state.plan_mode_active(),
             "switching back must clear plan_mode_active without any other state change"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_submission_reset_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_session_binding_preserves_the_opening_submission() {
+        let mut state = SessionState::default();
+        let submission = || ImageSubmission {
+            submission_id: "turn-a".into(),
+            parts: vec![serde_json::json!({"type":"image_url"})],
+        };
+        state.image_submission = Some(submission());
+        state.set_session_id("opening");
+        assert_eq!(state.image_parts_for_turn().len(), 1);
+        state.set_session_id("another");
+        assert!(state.image_parts_for_turn().is_empty());
+        state.image_submission = Some(submission());
+        state.reset_for_new_session();
+        assert!(state.image_parts_for_turn().is_empty());
     }
 }
