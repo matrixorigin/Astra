@@ -1,18 +1,48 @@
 use astra_services::TurnIntentJudgeContext;
 use serde_json::Value;
 
-const RECENT_EXCHANGE_MESSAGE_MAX_CHARS: usize = 2_000;
+pub(crate) const MESSAGE_PREVIEW_MAX_CHARS: usize = 2_000;
 
-fn bounded_message(value: &str) -> String {
+pub(crate) fn message_preview(value: &str) -> (String, bool) {
     let mut chars = value.chars();
     let mut bounded = chars
         .by_ref()
-        .take(RECENT_EXCHANGE_MESSAGE_MAX_CHARS)
+        .take(MESSAGE_PREVIEW_MAX_CHARS)
         .collect::<String>();
-    if chars.next().is_some() {
+    let truncated = chars.next().is_some();
+    if truncated {
         bounded.push_str("...");
     }
-    bounded
+    (bounded, truncated)
+}
+
+#[derive(Default)]
+pub(crate) struct PreviousExchange {
+    pub(crate) user: Option<String>,
+    pub(crate) assistant: Option<(usize, String)>,
+}
+
+/// The nearest human input bounds the exchange even without text or a reply.
+/// Keep the original assistant index so feedback can reference its canonical prefix.
+pub(crate) fn previous_exchange(history: &[Value]) -> PreviousExchange {
+    let mut exchange = PreviousExchange::default();
+    for (index, entry) in history.iter().enumerate().rev() {
+        if astra_turn_types::is_runtime_owned_message(entry) {
+            continue;
+        }
+        let text = || {
+            astra_turn_core::prompt_facing::extract_text_content(entry)
+                .filter(|text| !text.trim().is_empty())
+        };
+        if astra_turn_types::is_human_user_message(entry) {
+            exchange.user = text();
+            break;
+        }
+        if exchange.assistant.is_none() && entry["role"] == "assistant" {
+            exchange.assistant = text().map(|text| (index, text));
+        }
+    }
+    exchange
 }
 
 /// Build the one-turn semantic context from canonical conversation roles.
@@ -51,38 +81,21 @@ pub(crate) fn build_turn_intent_judge_context(
         });
     // Missing ownership is not permission to inspect later assistant rounds.
     let history_end = owner.as_ref().map_or(0, |(index, _)| *index);
-    let mut prior_assistant_message = None;
-    let mut prior_user_message = None;
-    let mut feedback_response = None;
-    for (index, entry) in messages[..history_end].iter().enumerate().rev() {
-        if astra_turn_types::is_runtime_owned_message(entry) {
-            continue;
-        }
-        // A human turn bounds the exchange even when it has no text or reply.
-        if astra_turn_types::is_human_user_message(entry) {
-            prior_user_message = astra_turn_core::prompt_facing::extract_text_content(entry)
-                .as_deref()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(bounded_message);
-            break;
-        }
-        if entry["role"] == "assistant"
-            && prior_assistant_message.is_none()
-            && let Some(text) = astra_turn_core::prompt_facing::extract_text_content(entry)
-            && !text.trim().is_empty()
-        {
-            let content = text.trim();
-            prior_assistant_message = Some(bounded_message(content));
-            if let Ok(prefix) = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(messages[..=index].to_vec())
-                && prefix.last().is_some_and(|message| {
-                    message.get("role").and_then(Value::as_str) == Some("assistant")
-                        && astra_turn_core::prompt_facing::extract_text_content(message).as_deref() == Some(content)
-                }) {
-                feedback_response = Some(astra_turn_types::FeedbackResponseReference::from_canonical_prefix(prefix));
-            }
-        }
-    }
+    let previous = previous_exchange(&messages[..history_end]);
+    let prior_user_message = previous.user.map(|text| message_preview(text.trim()).0);
+    let prior_assistant_message = previous
+        .assistant
+        .as_ref()
+        .map(|(_, text)| message_preview(text.trim()).0);
+    let feedback_response = previous.assistant.and_then(|(index, text)| {
+        let prefix = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(
+            messages[..=index].to_vec(),
+        ).ok()?;
+        let last = prefix.last()?;
+        (last["role"] == "assistant"
+            && astra_turn_core::prompt_facing::extract_text_content(last).as_deref() == Some(text.trim()))
+            .then(|| astra_turn_types::FeedbackResponseReference::from_canonical_prefix(prefix))
+    });
     let source = owner.map(|(message_index, message_text)| {
         astra_services::turn_intent_judge::TurnIntentSource {
             message_index,

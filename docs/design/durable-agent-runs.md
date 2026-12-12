@@ -456,8 +456,10 @@ The immutable Run opening owns the submitted text and image parts. Conversation
 and transcript reads expose the original text and an optional positive
 `image_count`, including when the text is empty. Transcript rows never duplicate
 image bytes. A background wake with neither text nor images produces no user row.
-An image-only message still starts a human turn. Retrieval, background updates,
-and intent judgments respect that boundary even when the message has no text.
+An image-only message still starts a human turn. Retrieval and background
+updates never borrow task text from an older turn. The primary model’s turn
+preview and the intent judge stop at the preceding human input even if it
+received no reply.
 The handoff retains the loop's current input, which steering may replace,
 without another audit-input copy. Restore reads the original text from that
 verified opening. The payload has no compatibility path for retired Controller
