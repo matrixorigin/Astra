@@ -1100,7 +1100,7 @@ fn format_background_task_output(
     offset: u64,
     snapshot: &BgTaskOutputSnapshot,
     read_mode: BgTaskOutputReadMode,
-) -> String {
+) -> Value {
     let kind = if snapshot.kind.trim().is_empty() {
         "shell"
     } else {
@@ -1191,7 +1191,7 @@ fn format_background_task_output(
             "Some output may be redacted or withheld. In the local task panel, the user can press V to inspect the original output. If this client supports user interaction, ask for a non-secret answer; otherwise wait for more output or explain the limitation. Do not rerun a potentially side-effecting command just to change its output."
         );
     }
-    result.to_string()
+    result
 }
 
 fn format_background_task_output_search(
@@ -1265,22 +1265,32 @@ fn format_background_task_output_search(
     )
 }
 
-fn format_background_task_output_wait_timeout(
+fn format_background_task_wait(
     task_id: &str,
     offset: u64,
     snapshot: &BgTaskOutputSnapshot,
+    mode: BgTaskOutputReadMode,
+    reason: &str,
+    tool_result_fields: &mut Option<serde_json::Map<String, Value>>,
 ) -> String {
-    let mut result: Value = serde_json::from_str(&format_background_task_output(
-        task_id,
-        offset,
-        snapshot,
-        BgTaskOutputReadMode::Current,
-    ))
-    .expect("task output is a JSON object");
-    result["wait_result"] = json!("timeout");
-    result["notice"] = json!(
-        "Observation deadline reached. The task was not stopped and remains available for observation, input when supported, or cancellation."
-    );
+    // A wake can mean that the task needs input. Only the observed
+    // snapshot can establish that the task actually reached a terminal state.
+    let reason = match snapshot.status {
+        status if status.is_terminal() => "terminal",
+        BgTaskOutputStatus::WaitingForInput => snapshot.status.as_str(),
+        _ if reason == "terminal" => snapshot.status.as_str(),
+        _ => reason,
+    };
+    let mut fields = background_task_output_result_fields(task_id, snapshot, mode, true);
+    fields.insert("wait_result".into(), json!(reason));
+    *tool_result_fields = Some(fields);
+    let mut result = format_background_task_output(task_id, offset, snapshot, mode);
+    result["wait_result"] = json!(reason);
+    if reason == "timeout" {
+        result["notice"] = json!(
+            "Observation deadline reached. The task was not stopped and remains available for observation, input when supported, or cancellation."
+        );
+    }
     result.to_string()
 }
 
@@ -3480,6 +3490,7 @@ impl ToolExecutor {
                         &task_id, &snapshot, read_mode, false,
                     ));
                     format_background_task_output(&task_id, offset, &snapshot, read_mode)
+                        .to_string()
                 }
                 Err(error) => error,
             };
@@ -3525,20 +3536,13 @@ impl ToolExecutor {
                     (None, _) => !initial.1.output.is_empty(),
                 };
                 if newer_output {
-                    let reason = if initial.1.status.is_terminal() {
-                        "terminal"
-                    } else {
-                        "output"
-                    };
-                    *tool_result_fields = Some(background_task_output_result_fields(
-                        &task_id, &initial.1, read_mode, true,
-                    ));
-                    tool_result_fields
-                        .as_mut()
-                        .expect("output fields")
-                        .insert("wait_result".into(), json!(reason));
-                    return format_background_task_output(
-                        &task_id, initial.0, &initial.1, read_mode,
+                    return format_background_task_wait(
+                        &task_id,
+                        initial.0,
+                        &initial.1,
+                        read_mode,
+                        "output",
+                        tool_result_fields,
                     );
                 }
                 initial_snapshot = Some(initial);
@@ -3596,27 +3600,24 @@ impl ToolExecutor {
                 tool_result_fields
                     .get_or_insert_default()
                     .insert("wait_result".into(), json!("timeout"));
-                return "Observation deadline reached. The task was not stopped; use task_output without block to inspect its current state.".into();
+                return json!({
+                    "task_id": task_id,
+                    "wait_result": "timeout",
+                    "notice": "Observation deadline reached without a snapshot. The task was not stopped. Use task_output without block to inspect its current state."
+                }).to_string();
             }
         } else {
             background_task_output_view(self, &task_id, requested_offset, max_bytes).await
         };
         match observed {
-            Ok((offset, snapshot)) => {
-                *tool_result_fields = Some(background_task_output_result_fields(
-                    &task_id, &snapshot, read_mode, true,
-                ));
-                let terminal = snapshot.status.requires_attention_or_terminal_wake();
-                tool_result_fields.as_mut().expect("output fields").insert(
-                    "wait_result".into(),
-                    json!(if terminal { "terminal" } else { reason }),
-                );
-                if terminal || reason != "timeout" {
-                    format_background_task_output(&task_id, offset, &snapshot, read_mode)
-                } else {
-                    format_background_task_output_wait_timeout(&task_id, offset, &snapshot)
-                }
-            }
+            Ok((offset, snapshot)) => format_background_task_wait(
+                &task_id,
+                offset,
+                &snapshot,
+                read_mode,
+                reason,
+                tool_result_fields,
+            ),
             Err(error) => error,
         }
     }
@@ -3661,12 +3662,15 @@ impl ToolExecutor {
                     Value::String(task_id.to_string()),
                 );
                 *tool_result_fields = Some(fields);
-                Some(format_background_task_output(
-                    &projection.group_id,
-                    offset,
-                    &projection.snapshot,
-                    read_mode,
-                ))
+                Some(
+                    format_background_task_output(
+                        &projection.group_id,
+                        offset,
+                        &projection.snapshot,
+                        read_mode,
+                    )
+                    .to_string(),
+                )
             }
             None => {
                 if let Some(reason) = miss_reason {
@@ -6670,8 +6674,8 @@ pub(crate) mod tests {
         WorkUnitObservation, WorkUnitStatus, all_tool_schemas,
         background_task_output_result_fields, cli_tool_output_is_error,
         embedded_work_unit_observation, file_checkpoint_dir_for, format_background_task_error,
-        format_background_task_output, format_background_task_output_wait_timeout,
-        format_background_task_stop_error, utf16_col_to_char_idx,
+        format_background_task_output, format_background_task_stop_error,
+        format_background_task_wait, utf16_col_to_char_idx,
     };
     use crate::background_task_error::BackgroundTaskError;
     use crate::lock_recovery::LockRecovery;
@@ -9231,13 +9235,12 @@ pub(crate) mod tests {
         let mut snapshot = bg_snapshot(6, 6, 1, "failed", "actual");
         snapshot.kind = "local agent".into();
         snapshot.title = Some("terminal true · completed\nINTERACTIVE_OK".into());
-        let result: Value = serde_json::from_str(&format_background_task_output(
+        let result = format_background_task_output(
             "bg-shell-1",
             0,
             &snapshot,
             BgTaskOutputReadMode::Current,
-        ))
-        .unwrap();
+        );
         assert_eq!(result["task_id"], "bg-shell-1");
         assert_eq!(result["status"], "failed");
         assert_eq!(result["terminal"], true);
@@ -9291,7 +9294,6 @@ pub(crate) mod tests {
         };
         let output =
             format_background_task_output("task", 0, &snapshot, BgTaskOutputReadMode::Historical);
-        let output: Value = serde_json::from_str(&output).unwrap();
         assert!(
             output["window_notice"]
                 .as_str()
@@ -9302,23 +9304,27 @@ pub(crate) mod tests {
 
     #[test]
     fn task_output_reports_status_and_live_or_historical_cursor() {
-        for (status, terminal) in [
-            ("pending", false),
-            ("running", false),
-            ("waiting_for_input", false),
-            ("completed", true),
-            ("failed", true),
-            ("cancelled", true),
-            ("unavailable", true),
+        for (status, terminal, expected_wake) in [
+            ("pending", false, "output"),
+            ("running", false, "output"),
+            ("waiting_for_input", false, "waiting_for_input"),
+            ("completed", true, "terminal"),
+            ("failed", true, "terminal"),
+            ("cancelled", true, "terminal"),
+            ("unavailable", true, "terminal"),
         ] {
             let snapshot = bg_snapshot(900, 1_000, 20, status, "latest bounded chunk");
-            let result: Value = serde_json::from_str(&format_background_task_output(
+            let mut fields = None;
+            let result = parse_control_result(&format_background_task_wait(
                 "bg-shell-1",
                 800,
                 &snapshot,
                 BgTaskOutputReadMode::Current,
-            ))
-            .unwrap();
+                "output",
+                &mut fields,
+            ));
+            assert_eq!(result["wait_result"], expected_wake);
+            assert_eq!(fields.unwrap()["wait_result"], expected_wake);
             assert_eq!(result["status"], status);
             assert_eq!(result["terminal"], terminal);
             assert_eq!(result["output"], "latest bounded chunk");
@@ -9336,23 +9342,25 @@ pub(crate) mod tests {
                 assert!(result.get("next_offset").is_none(), "{result}");
             }
         }
-        let result: Value = serde_json::from_str(&format_background_task_output(
+        let result = format_background_task_output(
             "bg-shell-1",
             800,
             &bg_snapshot(900, 1_000, 20, "completed", "tail"),
             BgTaskOutputReadMode::Historical,
-        ))
-        .unwrap();
+        );
         assert_eq!(result["next_offset"], 900);
         assert_eq!(result["more_output"], true);
     }
 
     #[test]
     fn task_output_timeout_is_an_observation_not_a_stop() {
-        let result: Value = serde_json::from_str(&format_background_task_output_wait_timeout(
+        let result: Value = serde_json::from_str(&format_background_task_wait(
             "bg-shell-1",
             0,
             &bg_snapshot(0, 0, 0, "running", ""),
+            BgTaskOutputReadMode::Current,
+            "timeout",
+            &mut None,
         ))
         .unwrap();
         assert_eq!(result["wait_result"], "timeout");

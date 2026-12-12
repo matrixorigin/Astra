@@ -4478,9 +4478,12 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     .or_else(|| {
                         (state.max_turn_input_tokens > 0).then_some(state.max_turn_input_tokens)
                     });
-                let token_pressure = estimated_input_tokens
+                let token_pressure = request_usage
+                    .map(|usage| usage.total_input())
+                    .filter(|&tokens| tokens > 0)
+                    .or(estimated_input_tokens)
                     .zip(effective_input_limit_tokens)
-                    .map(|(estimated, limit)| estimated as f64 / limit as f64);
+                    .map(|(input, limit)| input as f64 / limit as f64);
                 let prompt_cache_identity = prompt_cache_identity_from_manifest(
                     state.last_llm_context_manifest_trace.as_ref(),
                 );
@@ -17532,7 +17535,7 @@ mod tests {
             .expect("policy must reach provider")
             .payload;
         assert_eq!(payload["entries"][0]["signal"], "round_activity");
-        assert_eq!(payload["entries"][0]["evidence_count"], 8);
+        assert_eq!(payload["entries"][0]["stage"], "converge");
         assert!(payload["entries"][0].get("instruction").is_none());
     }
 

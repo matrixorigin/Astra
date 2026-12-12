@@ -1204,6 +1204,7 @@ struct CliSseEdgeHost<'a> {
     edge_agent_id: String,
     perm_manager: Option<&'a mut crate::cli::permission_manager::PermissionManager>,
     last_bound_run_id: Option<String>,
+    batch_epoch: Option<astra_tools::detach::ForegroundWaitEpoch>,
     approval_request_tx: Option<chat_stream::ApprovalRequestTx>,
     ask_user_request_tx: Option<chat_stream::AskUserRequestTx>,
     skill_resolver: Option<std::sync::Arc<dyn astra_runtime::turn::skill_tool::SkillResolver>>,
@@ -2492,6 +2493,7 @@ impl<'a> CliSseStreamHost<'a> {
             edge_agent_id: ctx.executor_id.to_string(),
             perm_manager: ctx.perm_manager,
             last_bound_run_id: None,
+            batch_epoch: None,
             approval_request_tx: ctx.approval_request_tx,
             ask_user_request_tx: ctx.ask_user_request_tx,
             skill_resolver: ctx.skill_resolver,
@@ -5683,11 +5685,15 @@ impl SseStreamObserver for CliSseObserver<'_> {
 #[async_trait::async_trait]
 impl SseEdgeWork for CliSseEdgeHost<'_> {
     type Control = CliSseControl;
+    fn foreground_wait_control(&self) -> Option<astra_tools::detach::ForegroundWaitControl> {
+        Some(self.executor.foreground_wait_control.clone())
+    }
     fn stream_observer_error(&self) -> Option<&'static str> {
         self.shared.stream_observer_error()
     }
     fn prepare_stream(&mut self, accum: &ChatTurnSseAccum) {
         self.last_bound_run_id.clone_from(&accum.run_id);
+        self.batch_epoch = Some(self.executor.foreground_wait_control.epoch());
     }
     async fn apply_control(&mut self, control: CliSseControl) {
         match control {
@@ -5746,13 +5752,17 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         let args = &request.args;
         self.sync_permission_manager_session_id();
 
+        let foreground_wait_epoch = matches!(tool, "bash" | "task_output").then(|| {
+            self.executor
+                .foreground_wait_control
+                .invocation_epoch(self.batch_epoch)
+        });
+
         // Child tool detail already arrives through the canonical AgentLive
         // lane. Only an exact root callback can also be foreground UI.
         let tool_description = self.render().format_tool_description(tool, args);
         let visible_foreground = self.callback_tool_belongs_to_foreground(request_id)
             && (self.shared.stream_event_tx.is_some() || self.shared.stream_event_sink.is_some());
-        let foreground_wait_epoch = (visible_foreground && matches!(tool, "bash" | "task_output"))
-            .then(|| self.executor.foreground_wait_control.epoch());
         if visible_foreground {
             if tool == "agent"
                 && let Some(action) = agent_control_action(args)

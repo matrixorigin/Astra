@@ -1641,6 +1641,10 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
                         "id":"server-compact-1", "kind":"wire_assembly", "tier":"compact_history",
                         "messages_before":8, "messages_after":4, "tokens_before":5000,
                         "tokens_after":3000, "tokens_saved":2000
+                    }, {
+                        "id":"server-compact-2", "kind":"pre_turn_summary", "tier":"compact_history",
+                        "messages_before":9, "messages_after":3, "tokens_before":5500,
+                        "tokens_after":2500, "tokens_saved":3000
                     }]}), sse_text_response("Hello!", "sess-step-adopt")),
                     "sess-step-adopt",
                 ),
@@ -1748,8 +1752,11 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
             observed_compactions.push(event);
         }
     }
-    assert_eq!(observed_compactions.len(), 1);
+    assert_eq!(observed_compactions.len(), 2);
     assert_eq!(observed_compactions[0].tokens_freed, 2000);
+    assert_eq!(observed_compactions[0].user_notice(), None);
+    assert_eq!(observed_compactions[1].tokens_freed, 3000);
+    assert!(observed_compactions[1].user_notice().is_some());
     // A later physical exchange/recovery may repeat an already observed C1.
     // Conversion must deduplicate evidence, not ordinary equal-text messages.
     let replay = result

@@ -382,7 +382,7 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Shared mechanical operations. The ordered pipeline and character-budget
+// Shared mechanical operations. The ordered pipeline and request-budget
 // policy select different candidates, but edit the same canonical Values here.
 // ---------------------------------------------------------------------------
 
@@ -407,37 +407,8 @@ fn serialized_value_size(value: &impl Serialize) -> (usize, usize) {
     }
 }
 
-// The character budget measures model-visible history. Borrow the other
-// fields to avoid cloning retained messages.
-struct MessageForCharBudget<'a>(&'a Value);
-
-impl Serialize for MessageForCharBudget<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use astra_turn_types::RUN_USER_INPUT_PROVENANCE_FIELD;
-        let Some(object) = self
-            .0
-            .as_object()
-            .filter(|object| object.contains_key(RUN_USER_INPUT_PROVENANCE_FIELD))
-        else {
-            return self.0.serialize(serializer);
-        };
-        serializer.collect_map(
-            object
-                .iter()
-                .filter(|(key, _)| key.as_str() != RUN_USER_INPUT_PROVENANCE_FIELD),
-        )
-    }
-}
-
-pub(crate) fn serialized_message_chars(messages: &[Value]) -> usize {
-    messages
-        .iter()
-        .map(|message| serialized_value_size(&MessageForCharBudget(message)).0)
-        .sum()
-}
-
 fn message_tokens(message: &Value) -> u64 {
-    crate::prompts::estimate_json_value_tokens(message)
+    crate::prompts::estimate_single_message_tokens(message)
         .saturating_add(crate::prompts::PER_MESSAGE_OVERHEAD) as u64
 }
 
@@ -1233,43 +1204,11 @@ pub(crate) fn prepare_request_summary(
     .then_some(candidate)
 }
 
-/// Test entrypoint for the same tier-aware budget pass used by Memoria.
-#[cfg(test)]
-pub(crate) fn compact_tiered_with_result(
-    messages: &[Value],
-    budget_chars: usize,
-    keep_chars: usize,
-    tier: CompactionTier,
-    keep_recent_turns: usize,
-) -> CompactResult {
-    compact_tiered_impl(messages, budget_chars, keep_chars, tier, keep_recent_turns)
-}
-
+/// Request-local mechanical reduction preserves tool dependencies and current authority.
 pub(crate) fn compact_tiered_impl(
     messages: &[Value],
-    budget_chars: usize,
-    keep_chars: usize,
+    budget_tokens: usize,
     tier: CompactionTier,
-    keep_recent_turns: usize,
-) -> CompactResult {
-    compact_tiered_impl_with_protection(
-        messages,
-        budget_chars,
-        keep_chars,
-        tier,
-        keep_recent_turns,
-        None,
-    )
-}
-
-/// Retry context already contains evidence that ordinary assembly would
-/// rebuild. Preserve it while using the same compaction owner.
-pub(crate) fn compact_tiered_impl_with_protection(
-    messages: &[Value],
-    budget_chars: usize,
-    _keep_chars: usize,
-    tier: CompactionTier,
-    _keep_recent_turns: usize,
     protect: Option<&dyn Fn(&[Value]) -> Vec<bool>>,
 ) -> CompactResult {
     astra_core::history_work::record_serialized_value(
@@ -1277,10 +1216,10 @@ pub(crate) fn compact_tiered_impl_with_protection(
         messages,
     );
     let mut compacted = messages.to_vec();
-    if tier != CompactionTier::Normal
-        && serialized_message_chars(messages) > budget_chars
-        && let Some(authority) = authority_retention(messages, None, protect, true)
-    {
+    let over_budget = tier != CompactionTier::Normal
+        && (budget_tokens == 0
+            || crate::prompts::estimate_message_batch_tokens(messages) > budget_tokens);
+    if over_budget && let Some(authority) = authority_retention(messages, None, protect, true) {
         compact_duplicate_tool_outputs(&mut compacted);
         if authority
             .protected
@@ -1324,7 +1263,7 @@ pub(crate) fn compact_tiered_impl_with_protection(
             });
         }
     }
-    let boundary = (compacted != messages).then(|| {
+    let boundary = (over_budget && compacted != messages).then(|| {
         CompactBoundary::new(CompactTrigger::Auto, tier)
             .with_pre_metrics(0, messages.len())
             .with_post_count(compacted.len())
@@ -1475,8 +1414,7 @@ mod tests {
     #[test]
     fn normal_tier_no_compaction() {
         let msgs = vec![user("hello"), assistant("hi"), tool(&"x".repeat(5000))];
-        let result =
-            compact_tiered_with_result(&msgs, 100, 100, CompactionTier::Normal, 4).messages;
+        let result = compact_tiered_impl(&msgs, 25, CompactionTier::Normal, None).messages;
         assert_eq!(result.len(), 3);
         // Content unchanged
         assert_eq!(
@@ -1489,8 +1427,7 @@ mod tests {
     fn under_budget_no_compaction() {
         let msgs = vec![user("small"), tool("tiny")];
         let result =
-            compact_tiered_with_result(&msgs, 100_000, 100, CompactionTier::AggressivePrune, 4)
-                .messages;
+            compact_tiered_impl(&msgs, 25000, CompactionTier::AggressivePrune, None).messages;
         assert_eq!(result, msgs);
     }
 
@@ -1513,8 +1450,7 @@ mod tests {
             ));
         }
 
-        let result =
-            compact_tiered_with_result(&messages, 1, 100, CompactionTier::AggressivePrune, 2);
+        let result = compact_tiered_impl(&messages, 1, CompactionTier::AggressivePrune, None);
         let retained_call_ids: HashSet<&str> = result
             .messages
             .iter()
@@ -1544,7 +1480,7 @@ mod tests {
     #[test]
     fn with_result_normal_tier_no_boundary() {
         let msgs = vec![user("hello"), tool("world")];
-        let result = compact_tiered_with_result(&msgs, 100, 100, CompactionTier::Normal, 4);
+        let result = compact_tiered_impl(&msgs, 25, CompactionTier::Normal, None);
         assert_eq!(result.tier, CompactionTier::Normal);
         assert!(
             result.boundary.is_none(),
@@ -1556,8 +1492,7 @@ mod tests {
     #[test]
     fn with_result_under_budget_no_boundary() {
         let msgs = vec![user("hello"), tool("world")];
-        let result =
-            compact_tiered_with_result(&msgs, 100_000, 100, CompactionTier::AggressivePrune, 4);
+        let result = compact_tiered_impl(&msgs, 25000, CompactionTier::AggressivePrune, None);
         assert!(
             result.boundary.is_none(),
             "Under-budget should produce no boundary"
@@ -1571,7 +1506,7 @@ mod tests {
             assistant("short reply"),
         ];
 
-        let result = compact_tiered_with_result(&msgs, 1, 100, CompactionTier::CompactHistory, 4);
+        let result = compact_tiered_impl(&msgs, 1, CompactionTier::CompactHistory, None);
 
         assert_eq!(
             result.messages, msgs,
@@ -1593,8 +1528,7 @@ mod tests {
             assistant("latest answer"),
         ];
 
-        let result =
-            compact_tiered_with_result(&msgs, 400, 100, CompactionTier::AggressivePrune, 4);
+        let result = compact_tiered_impl(&msgs, 100, CompactionTier::AggressivePrune, None);
 
         assert_eq!(
             result.messages, msgs,
@@ -1631,8 +1565,7 @@ mod tests {
             }),
         ];
 
-        let result =
-            compact_tiered_with_result(&msgs, 1_000, 100, CompactionTier::AggressivePrune, 2);
+        let result = compact_tiered_impl(&msgs, 250, CompactionTier::AggressivePrune, None);
 
         assert_eq!(result.messages, msgs);
 
@@ -1667,8 +1600,7 @@ mod tests {
                 astra_turn_types::RuntimeMessageDelivery::EphemeralControl,
             ),
         ];
-        let compacted =
-            compact_tiered_impl(&messages, 1_500, 100, CompactionTier::AggressivePrune, 1);
+        let compacted = compact_tiered_impl(&messages, 375, CompactionTier::AggressivePrune, None);
         let failed = compacted
             .messages
             .iter()
@@ -1727,8 +1659,7 @@ mod tests {
             plain,
         ];
 
-        let result =
-            compact_tiered_with_result(&messages, 1, 80, CompactionTier::CompactHistory, 4);
+        let result = compact_tiered_impl(&messages, 1, CompactionTier::CompactHistory, None);
         let retained = result
             .messages
             .iter()
@@ -1953,16 +1884,12 @@ mod tests {
         }
     }
 
-    /// Scenario 2: Tiered compaction after micro-compact further reduces
-    /// context, and the two layers compose correctly.
-
-    /// Scenario 5: Full pipeline — micro-compact → tiered → boundary metadata
-    /// proves the complete chain produces valid, bounded output.
+    /// Exercise microcompaction and the tiered pass against the same window.
     #[test]
     fn scenario_full_pipeline_bounds_context() {
         let msgs = build_long_conversation(30, 2500);
         let budget = crate::prompts::budget_for_model(Some("gpt-4o"));
-        let budget_chars = budget.effective_input_limit() * 4;
+        let budget_tokens = budget.effective_input_limit();
 
         // Step 1: micro-compact
         let dir = tempfile::tempdir().expect("session artifacts");
@@ -1981,13 +1908,7 @@ mod tests {
         let tier = budget.compaction_tier(est);
 
         // Step 3: tiered compaction
-        let result = compact_tiered_with_result(
-            &after_micro,
-            budget_chars,
-            2000,
-            tier,
-            budget.keep_recent_turns,
-        );
+        let result = compact_tiered_impl(&after_micro, budget_tokens, tier, None);
 
         // Verify: output is bounded
         let final_tokens = crate::prompts::estimate_tokens(&result.messages, 0, 0);
@@ -2062,8 +1983,7 @@ mod tests {
                 asst_call("c3", "read_file", r#"{"path":"other.rs"}"#),
                 tool_result("c3", "latest observation"),
             ];
-            let result =
-                compact_tiered_with_result(&msgs, 10, 100, CompactionTier::CompactHistory, 4);
+            let result = compact_tiered_impl(&msgs, 2, CompactionTier::CompactHistory, None);
             assert_eq!(result.messages[2], msgs[2]);
             assert_eq!(result.messages[4], msgs[4]);
             assert_eq!(result.messages[6], msgs[6]);
@@ -2081,13 +2001,7 @@ mod tests {
                 messages.push(asst_call(&format!("c{index}"), "custom", "{}"));
                 messages.push(tool_result(&format!("c{index}"), &"evidence\n".repeat(100)));
             }
-            let result = compact_tiered_with_result(
-                &messages,
-                2_000,
-                100,
-                CompactionTier::AggressivePrune,
-                1,
-            );
+            let result = compact_tiered_impl(&messages, 500, CompactionTier::AggressivePrune, None);
             assert!(result.boundary.is_some());
             assert_eq!(
                 result
@@ -2157,8 +2071,7 @@ mod tests {
         assert!(stats.results_compacted > 0);
 
         // Then aggressive prune (keep 4 recent turns)
-        let result =
-            compact_tiered_with_result(&after_micro, 5000, 500, CompactionTier::AggressivePrune, 4);
+        let result = compact_tiered_impl(&after_micro, 1250, CompactionTier::AggressivePrune, None);
 
         // An old instruction may be removed by tiered pruning, unlike tool compaction.
         let has_critical = result.messages.iter().any(|m| {
@@ -2246,8 +2159,7 @@ mod tests {
             "bash evidence must remain inline"
         );
         assert_eq!(after_micro, owned_tool_history(&msgs));
-        let result =
-            compact_tiered_with_result(&after_micro, 5000, 500, CompactionTier::AggressivePrune, 6);
+        let result = compact_tiered_impl(&after_micro, 1250, CompactionTier::AggressivePrune, None);
 
         // Count references to old vs new tech
         let python_refs = count_containing(&result.messages, "Python");
@@ -2287,16 +2199,14 @@ mod tests {
 
     #[test]
     fn compact_tiered_empty_messages() {
-        let result =
-            compact_tiered_with_result(&[], 100, 100, CompactionTier::CompactHistory, 4).messages;
+        let result = compact_tiered_impl(&[], 25, CompactionTier::CompactHistory, None).messages;
         assert!(result.is_empty());
     }
 
     #[test]
     fn compact_tiered_single_system_message() {
         let msgs = vec![json!({"role": "system", "content": "You are helpful"})];
-        let result =
-            compact_tiered_with_result(&msgs, 0, 0, CompactionTier::AggressivePrune, 4).messages;
+        let result = compact_tiered_impl(&msgs, 0, CompactionTier::AggressivePrune, None).messages;
         // System message should always survive
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["role"], "system");
@@ -2305,42 +2215,10 @@ mod tests {
     #[test]
     fn compact_tiered_under_budget_no_change() {
         let msgs = vec![user("hello"), assistant("hi")];
-        let result = compact_tiered_with_result(&msgs, 1000, 500, CompactionTier::TrimSchemas, 4);
+        let result = compact_tiered_impl(&msgs, 250, CompactionTier::TrimSchemas, None);
         assert_eq!(result.messages.len(), 2);
         // Under budget → no boundary emitted
         assert!(result.boundary.is_none());
-    }
-
-    #[test]
-    fn compact_tiered_zero_budget_triggers_compaction() {
-        let msgs = vec![
-            user("hello"),
-            assistant("world"),
-            tool_with_id("c1", &"x".repeat(1000)),
-        ];
-        let result = compact_tiered_with_result(
-            &msgs,
-            0,   // budget_chars = 0
-            100, // keep_chars
-            CompactionTier::CompactHistory,
-            4,
-        );
-        // Should compact since total_chars > 0 = budget_chars
-        assert!(result.boundary.is_some() || result.messages.len() <= msgs.len());
-    }
-
-    #[test]
-    fn compact_tiered_messages_without_content() {
-        // Messages with only role, no content field
-        let msgs = vec![
-            json!({"role": "user"}),
-            json!({"role": "assistant"}),
-            json!({"role": "tool", "tool_call_id": "c1"}),
-        ];
-        // Should not panic even with missing content
-        let result =
-            compact_tiered_with_result(&msgs, 0, 0, CompactionTier::AggressivePrune, 4).messages;
-        assert!(!result.is_empty() || msgs.is_empty());
     }
 
     #[test]
@@ -2370,15 +2248,6 @@ mod tests {
     fn compact_tier_empty_string_deserialization() {
         let result: Result<CompactionTier, _> = serde_json::from_str(r#""""#);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn keep_recent_turns_larger_than_message_count() {
-        let msgs = vec![user("hello"), assistant("hi")];
-        let result =
-            compact_tiered_with_result(&msgs, 0, 0, CompactionTier::CompactHistory, 100).messages;
-        // keep_recent_turns=100 > 2 messages → all kept
-        assert_eq!(result.len(), 2);
     }
 
     // --- CompactBoundary builder & serde edge cases ---
@@ -2511,14 +2380,8 @@ mod mechanical_owner_tests {
         ]);
         let protected = messages.last().unwrap().clone();
         let protect = |rows: &[Value]| rows.iter().map(|row| row == &protected).collect();
-        let result = compact_tiered_impl_with_protection(
-            &messages,
-            1,
-            100,
-            CompactionTier::CompactHistory,
-            1,
-            Some(&protect),
-        );
+        let result =
+            compact_tiered_impl(&messages, 1, CompactionTier::CompactHistory, Some(&protect));
         assert!(!result.messages.contains(&obsolete));
         assert!(result.messages.contains(&protected));
         for frame in semantic {
@@ -2527,15 +2390,8 @@ mod mechanical_owner_tests {
         astra_turn_types::validate_canonical_tool_pairing(&result.messages).unwrap();
         let invalid = |_: &[Value]| Vec::new();
         assert_eq!(
-            compact_tiered_impl_with_protection(
-                &messages,
-                1,
-                100,
-                CompactionTier::CompactHistory,
-                1,
-                Some(&invalid)
-            )
-            .messages,
+            compact_tiered_impl(&messages, 1, CompactionTier::CompactHistory, Some(&invalid))
+                .messages,
             messages
         );
 
@@ -2546,7 +2402,7 @@ mod mechanical_owner_tests {
             protected,
             snapshot("replacement"),
         ];
-        let result = compact_tiered_impl(&crossing, 1, 100, CompactionTier::CompactHistory, 1);
+        let result = compact_tiered_impl(&crossing, 1, CompactionTier::CompactHistory, None);
         assert_eq!(
             result.messages, crossing,
             "an interleaved tool-pair dependency retains its control witness"
@@ -2590,8 +2446,7 @@ mod mechanical_owner_tests {
         }
         astra_turn_types::validate_canonical_tool_pairing(&messages).unwrap();
 
-        let result =
-            compact_tiered_impl(&messages, 12_000, 200, CompactionTier::AggressivePrune, 2);
+        let result = compact_tiered_impl(&messages, 3000, CompactionTier::AggressivePrune, None);
 
         assert!(result.messages.contains(&work));
         assert!(result.messages.contains(&snapshot));
@@ -2636,8 +2491,7 @@ mod mechanical_owner_tests {
             );
         }
         messages.extend([partial.clone(), retry.clone()]);
-        let result =
-            compact_tiered_impl(&messages, 12_000, 200, CompactionTier::AggressivePrune, 1);
+        let result = compact_tiered_impl(&messages, 3000, CompactionTier::AggressivePrune, None);
 
         let retry_index = result
             .messages
@@ -2690,8 +2544,7 @@ mod mechanical_owner_tests {
                 json!({"role":"tool", "tool_call_id":id, "content":"other evidence ".repeat(800)}),
             );
         }
-        let compacted =
-            compact_tiered_impl(&messages, 12_000, 200, CompactionTier::AggressivePrune, 1);
+        let compacted = compact_tiered_impl(&messages, 3000, CompactionTier::AggressivePrune, None);
         assert!(compacted.messages.contains(&result));
         assert!(compacted.messages.contains(&frame));
         astra_turn_types::validate_canonical_tool_pairing(&compacted.messages).unwrap();
@@ -2734,7 +2587,7 @@ mod mechanical_owner_tests {
             messages.extend([assistant.clone(), work.clone(), retry.clone()]);
             astra_turn_types::validate_canonical_tool_pairing(&messages).unwrap();
             let result =
-                compact_tiered_impl(&messages, 12_000, 200, CompactionTier::AggressivePrune, 2);
+                compact_tiered_impl(&messages, 3000, CompactionTier::AggressivePrune, None);
             assert!(result.messages.ends_with(&[assistant, work, retry]));
             astra_turn_types::validate_canonical_tool_pairing(&result.messages).unwrap();
         }
@@ -2758,7 +2611,7 @@ mod mechanical_owner_tests {
             );
         }
         messages.push(json!({"role":"assistant", "content":"latest response"}));
-        let result = compact_tiered_impl(&messages, 1, 100, CompactionTier::CompactHistory, 1);
+        let result = compact_tiered_impl(&messages, 1, CompactionTier::CompactHistory, None);
         assert!(result.boundary.is_some());
         assert!(result.messages.contains(&old));
         let request = astra_core::model_wire::responses::request(
@@ -2791,7 +2644,7 @@ mod mechanical_owner_tests {
             vec![json!({"role":"user", "content":"goal"}), malformed],
             vec![frame],
         ] {
-            let result = compact_tiered_impl(&messages, 1, 100, CompactionTier::AggressivePrune, 1);
+            let result = compact_tiered_impl(&messages, 1, CompactionTier::AggressivePrune, None);
             assert_eq!(result.messages, messages);
             assert!(result.boundary.is_none());
         }
@@ -2828,7 +2681,7 @@ mod mechanical_owner_tests {
                     "tool_calls":[{"id":format!("c{index}"), "type":"function", "function":{"name":"read", "arguments":"{}"}}]}));
                 messages.push(json!({"role":"tool", "tool_call_id":format!("c{index}"), "content":"current evidence ".repeat(500)}));
             }
-            let result = compact_tiered_impl(&messages, 1, 100, tier, 1);
+            let result = compact_tiered_impl(&messages, 1, tier, None);
             let anchor = result
                 .messages
                 .iter()
@@ -2836,7 +2689,8 @@ mod mechanical_owner_tests {
                 .unwrap();
             assert_eq!(result.messages[anchor + 1], authority);
             assert!(
-                serialized_message_chars(&result.messages) < serialized_message_chars(&messages)
+                crate::prompts::estimate_message_batch_tokens(&result.messages)
+                    < crate::prompts::estimate_message_batch_tokens(&messages)
             );
             astra_turn_types::validate_canonical_tool_pairing(&result.messages).unwrap();
         }
@@ -2869,7 +2723,7 @@ mod mechanical_owner_tests {
                 result("b"),
             ];
             let compacted =
-                compact_tiered_impl(&messages, 1, 100, CompactionTier::AggressivePrune, 1);
+                compact_tiered_impl(&messages, 1, CompactionTier::AggressivePrune, None);
             for message in &messages[2..] {
                 assert!(
                     compacted.messages.contains(message),

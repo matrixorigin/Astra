@@ -489,7 +489,7 @@ fn agent_lifecycle_progress_event_from_state(
     use crate::orchestration::spawner::agent_status_to_progress_event;
 
     let event_type =
-        agent_status_to_progress_event(&state.status, &state.metrics, state.started_at)?;
+        agent_status_to_progress_event(&state.status, &state.metrics, state.duration_ms())?;
     if !event_type.is_terminal() && !matches!(event_type, ProgressEventType::Waiting { .. }) {
         return None;
     }
@@ -498,10 +498,7 @@ fn agent_lifecycle_progress_event_from_state(
         run_id: state.run_id.clone(),
         parent_run_id: state.parent_run_id.clone(),
         event_type,
-        timestamp_epoch_ms: SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0),
+        timestamp_epoch_ms: system_time_epoch_ms(state.ended_at.unwrap_or_else(SystemTime::now)),
         metadata: state.execution_metadata.clone(),
     })
 }

@@ -3289,7 +3289,9 @@ impl ChatWidget {
             WireEvent::ExplainAnalyzeGap => self.explain_analyze_snapshot_pending = true,
             WireEvent::VerdictReport(items) => self.on_verdict_report(items),
             WireEvent::Compaction(event) => {
-                self.commit_system(SystemCell::info(event.summary));
+                if let Some(notice) = event.user_notice() {
+                    self.commit_system(SystemCell::info(notice.to_owned()));
+                }
             }
         }
     }

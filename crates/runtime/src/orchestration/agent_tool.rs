@@ -3423,6 +3423,7 @@ async fn enrich_collected_agent_result(
     if let Some(state) = ctx.spawner.get_agent_state_any(agent_id).await
         && retained.is_none_or(|child| child.run_id == state.run_id)
     {
+        object.insert("duration_ms".into(), json!(state.duration_ms()));
         object.insert("run_id".into(), json!(state.run_id));
         if retained.is_none() {
             object.insert(
@@ -3438,13 +3439,6 @@ async fn enrich_collected_agent_result(
         if let Some(identity) = state.prepared_execution {
             object.insert("prepared_execution".into(), json!(identity));
         }
-        let duration_ms = state
-            .ended_at
-            .unwrap_or_else(std::time::SystemTime::now)
-            .duration_since(state.started_at)
-            .map(|duration| duration.as_millis() as u64)
-            .unwrap_or(0);
-        object.insert("duration_ms".into(), json!(duration_ms));
     }
     if object.get("status").and_then(Value::as_str) == Some("failed")
         && object.get("finish_reason").and_then(Value::as_str) == Some("executor_dropped")

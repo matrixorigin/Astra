@@ -17,10 +17,24 @@ Responses inference owner first authorizes and opens route-bound continuation
 items and applies the selected reasoning-retention policy. Replay is measured
 once instead of adding both canonical content and its private saved wrapper.
 Diagnostics separate provider-visible text, tool schemas, opaque reasoning
-bytes and transport metadata. Encoded ciphertext has an unknown token
-conversion; its rough encoded-text estimate is diagnostic and cannot alone
-justify local rejection or destructive compaction. Provider tokenization remains
-authoritative; request/body byte limits remain independent.
+bytes and transport metadata. Opaque data has no known token conversion. The
+runtime records its byte length and leaves its token contribution to the
+provider. Request body byte limits remain independent.
+
+History reduction uses the same message token estimator as request preparation.
+Reserve the actual system, schema, framing and retrieved memory costs once.
+After a response, context pressure and the introspection budget use the last
+physical request's input, including cache reads and writes. Missing input usage
+falls back to the labeled wire estimate. The run total never measures occupancy.
+
+Request preparation can omit superseded controls without changing stored
+history. Its observations remain available in structured diagnostics. The CLI
+keeps those observations out of the transcript. The server reports a summary
+as such only when it installs the canonical rewrite. Summary preparation and
+installation use the same mechanically reduced history, keeping references to
+duplicate observations and their evidence together. A summary must preserve
+the protected suffix and distinguish previous results, their scope and
+outstanding gaps from the most recent attempt.
 
 Preparation-time and streamed context-window errors enter the same bounded
 request-loop recovery. A rewrite installs only a useful isolated candidate;

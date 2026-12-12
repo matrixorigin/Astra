@@ -937,7 +937,6 @@ fn feedback_has_persistent_round_activity(set: &RuntimePolicyFeedbackSet) -> boo
 /// heuristic observations, never an execution command.
 pub fn policy_advisory_payload(set: &RuntimePolicyFeedbackSet) -> Option<serde_json::Value> {
     let RuntimePolicyFeedbackSet::Evaluated {
-        revision,
         subject,
         entries,
         recovery,
@@ -949,9 +948,29 @@ pub fn policy_advisory_payload(set: &RuntimePolicyFeedbackSet) -> Option<serde_j
     if entries.is_empty() && recovery.is_none() {
         return None;
     }
+    // The audit frame retains exact activity counters, rounds and revision.
+    // Keep the append-only advisory stable until the model has new evidence.
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let mut evidence = serde_json::json!({
+                "signal": entry.signal,
+                "stage": entry.stage,
+                "recommendation": entry.recommendation,
+            });
+            if matches!(
+                entry.signal,
+                RuntimePolicySignal::UnresolvedToolOutcomes
+                    | RuntimePolicySignal::RejectedToolRequests
+                    | RuntimePolicySignal::RepeatedOperation
+                    | RuntimePolicySignal::NoNewObservationEvidence
+            ) {
+                evidence["evidence_count"] = entry.evidence_count.into();
+            }
+            evidence
+        })
+        .collect();
     Some(serde_json::json!({
-        "schema": format!("runtime_policy_feedback.v{}", RuntimePolicyFeedbackSet::SCHEMA_VERSION),
-        "revision": revision,
         "subject": subject,
         "entries": entries,
         "recovery": recovery,
@@ -3142,7 +3161,22 @@ mod tests {
             let activity = &payload["entries"][0];
             assert_eq!(activity["signal"], "round_activity");
             assert_eq!(activity["recommendation"], "review_task_progress");
-            assert_eq!(activity["evidence_count"], 12);
+            let mut later = set.clone();
+            if let RuntimePolicyFeedbackSet::Evaluated {
+                revision,
+                evaluated_at_round,
+                entries,
+                ..
+            } = &mut later
+            {
+                *revision += 1;
+                *evaluated_at_round += 1;
+                for entry in entries {
+                    entry.observed_at_round += 1;
+                    entry.evidence_count += 1;
+                }
+            }
+            assert_eq!(policy_advisory_payload(&later).as_ref(), Some(&payload));
             let search = &payload["entries"][1];
             assert_eq!(search["signal"], "search_fanout");
             assert_eq!(search["recommendation"], "narrow_evidence_search");

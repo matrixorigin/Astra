@@ -628,11 +628,10 @@ async fn canonical_commit_and_restore_keep_duplicate_evidence_for_later_compacti
         None,
         &MemoriaCompactConfig::default(),
         &MemoriaCompactParams {
-            budget_chars: 1000,
-            keep_chars: 100,
+            budget_tokens: 250,
             tier: CompactionTier::TrimSchemas,
             keep_recent_turns: 4,
-            current_tokens: 30_000,
+            fixed_tokens: 30_000,
         },
         None,
         None,

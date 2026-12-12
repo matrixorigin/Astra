@@ -46,6 +46,10 @@ The server default runtime must not imply:
 
 Server may expose a tool only when a provider contract explicitly grants that capability and safety policy permits it.
 
+CLI-local and Edge providers omit `publish_artifact` from discovery. The
+server workspace adapter requires an artifact store and cannot implicitly
+publish a path owned by a remote executor.
+
 A skill fork isolates model context while inheriting the parent's selected
 execution boundary. For a selected Server sandbox, its file executor and
 sandbox policy use that exact root; a missing or relative root is rejected.
@@ -90,6 +94,16 @@ it provides the task ID for `task_output` if those controls are available.
 Timeout, cancellation and capture failures identify output as incomplete while
 preserving the observed execution result. The task's output can be evicted
 under the existing retention budget or become unavailable after session close.
+
+When a different run queues independently executable work on the same stream,
+the CLI can release a retained foreground wait. The same rule applies when
+the work arrives in one read or during command preparation, including for
+child runs without foreground UI. A batch with multiple wait owners cannot
+be released as a group. The original command keeps its task ID, owner and
+deadline. Each request still passes the ordinary approval
+and execution gates. A release never grants permission or cancels a command.
+Large task output previews put observation status, the cursor if available,
+and other control fields before a bounded log sample.
 
 The foreground Edge executor has no task reader. It returns a bounded, redacted
 preview and states when output is truncated or incomplete. Neither executor

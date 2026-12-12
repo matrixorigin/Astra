@@ -81,11 +81,10 @@ async fn assert_no_summary(port: &dyn MemoriaPort) {
             ..Default::default()
         },
         &MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
+            budget_tokens: 2500,
             tier: CompactionTier::AggressivePrune,
             keep_recent_turns: 4,
-            current_tokens: 6000,
+            fixed_tokens: 6000,
         },
         Some(port),
         Some(&CompactConfig {

@@ -68,7 +68,8 @@ pub struct RuntimeContextFeedback {
     /// caches exactly this many tokens; provider usage remains authoritative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cache_eligible_tokens: Option<u64>,
-    /// Ratio of estimated outgoing input to the effective input limit.
+    /// Last physical request input over its effective limit. Fall back to
+    /// the wire estimate only when provider input usage is unavailable.
     /// Values above 1.0 are meaningful pressure evidence, not invalid data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_pressure: Option<f64>,

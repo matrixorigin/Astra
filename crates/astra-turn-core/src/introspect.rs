@@ -1249,18 +1249,22 @@ fn render_summary(s: &IntrospectSnapshot) -> String {
         ));
     }
     if let Some(effective_input_limit_tokens) = frame.context.effective_input_limit_tokens {
-        if let Some(estimated_input_tokens) = frame.context.estimated_input_tokens {
+        let measured = frame
+            .request_usage
+            .map(|usage| usage.total_input())
+            .filter(|&tokens| tokens > 0);
+        if let Some(input) = measured.or(frame.context.estimated_input_tokens) {
+            let source = if measured.is_some() {
+                "last request"
+            } else {
+                "estimate"
+            };
             out.push_str(&format!(
-                "Effective input budget: {}/{} tokens ({:.0}% used)\n",
-                estimated_input_tokens,
-                effective_input_limit_tokens,
-                (estimated_input_tokens as f64 / effective_input_limit_tokens as f64) * 100.0,
+                "Effective input budget: {input}/{effective_input_limit_tokens} tokens ({:.0}% used, {source})\n",
+                input as f64 / effective_input_limit_tokens as f64 * 100.0,
             ));
         } else {
-            out.push_str(&format!(
-                "Effective input budget: {} tokens (usage estimate unavailable)\n",
-                effective_input_limit_tokens,
-            ));
+            out.push_str(&format!("Effective input budget: {effective_input_limit_tokens} tokens (usage unavailable)\n"));
         }
     }
     if !s.capacity_provider_coverage.is_empty() {
@@ -1938,7 +1942,7 @@ pub(crate) fn test_runtime_feedback(
             effective_input_limit_tokens: Some(800_000),
             estimated_input_tokens: Some(132_000),
             estimated_cache_eligible_tokens: Some(95_000),
-            token_pressure: Some(0.72),
+            token_pressure: Some(145_000.0 / 800_000.0),
             compaction_tier: crate::compaction_types::CompactionTier::Normal,
         },
         request_usage: Some(crate::token_accounting::TokenAccounting::from_fields(
@@ -2547,7 +2551,7 @@ mod tests {
             !output.contains('\n'),
             "hint must be a single line: {output}"
         );
-        assert!(output.contains("pressure=72%"));
+        assert!(output.contains("pressure=18%"));
         assert!(output.contains("prompt_cache_read_share=66%"));
         assert!(output.contains("prompt_cache_scope=current_runtime_snapshot"));
         assert!(output.contains("input_total=145000"));
@@ -2691,11 +2695,25 @@ mod tests {
         assert!(output.contains("cache_regression"));
         assert!(output.contains("Current model: deepseek-v4-flash"));
         assert!(output.contains("Provider context window: 1000000 tokens"));
-        assert!(output.contains("Effective input budget: 132000/800000 tokens"));
+        assert!(
+            output
+                .contains("Effective input budget: 145000/800000 tokens (18% used, last request)")
+        );
         assert!(output.contains("Goal: implement streaming resume"));
         assert!(output.contains("### Turn-start session execution state"));
         // Should NOT contain full tool table
         assert!(!output.contains("| Tool |"));
+    }
+
+    #[test]
+    fn missing_request_usage_labels_the_estimate_without_using_the_run_total() {
+        let mut snapshot = sample_snapshot();
+        let frame = snapshot.runtime_feedback.as_mut().unwrap();
+        frame.request_usage = None;
+        frame.context.token_pressure = Some(132_000.0 / 800_000.0);
+        let summary = render_introspect(&snapshot, IntrospectTextDepth::Summary);
+        assert!(summary.contains("132000/800000 tokens"));
+        assert!(summary.contains("used, estimate)"));
     }
 
     #[test]

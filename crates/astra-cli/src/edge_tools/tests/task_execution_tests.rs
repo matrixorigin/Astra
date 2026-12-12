@@ -2942,6 +2942,10 @@ async fn task_execution_parent_guidance_releases_wait_without_timeout_or_input()
     assert!(!observed.is_error);
     let fields = observed.tool_result_fields.unwrap();
     assert_eq!(fields["wait_result"], "released");
+    assert_eq!(
+        serde_json::from_str::<Value>(&observed.output).unwrap()["wait_result"],
+        fields["wait_result"]
+    );
     assert_eq!(fields["task"]["status"], "running");
     assert!(!observed.output.contains("timed out"));
     call(
