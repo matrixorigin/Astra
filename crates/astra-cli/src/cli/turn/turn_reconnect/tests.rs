@@ -125,9 +125,6 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
         )
         .await
         .expect("the newest prompt should be checked");
-        if run == "child" {
-            assert_eq!(checks.root_checked_through, 0);
-        }
         let expected = if follow_up {
             "your answer"
         } else {
@@ -142,6 +139,75 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
             result.unwrap_err(),
             format!("{task} is waiting for {expected}. stop")
         );
+    }
+}
+
+#[test]
+fn child_waits_follow_journal_order_when_a_disconnect_hides_the_resume() {
+    let api = ThinClient::new("http://127.0.0.1:1", None).unwrap();
+    let auth = AdmittedAuth::new("test", None);
+    let mut tree: SessionRunTreeSnapshot = serde_json::from_value(json!({
+        "schema_version":astra_thin_client::SESSION_RUN_TREE_SCHEMA_VERSION,
+        "session_id":"session","snapshot_revision":"rev","observed_at":"2026-12-12T00:00:00Z",
+        "node_limit":200,"truncated":false,
+        "runs":[{"run_id":"child","root_run_id":"root","parent_run_id":"root",
+            "depth":1,"status":"running","run_event_high_watermark":8,"total_tool_calls":0,
+            "available_actions":[],"created_at":"","updated_at":""}]
+    }))
+    .unwrap();
+    // Reattachment reuses the outstanding GET. The child journal is not
+    // replayed on the root stream, so only the two snapshots can settle it.
+    for tree_waits in [false, true] {
+        for (waiting_index, expected) in [
+            (4, None),
+            (8, None),
+            (9, Some("A child task is waiting for your approval.")),
+        ] {
+            let mut checks = InteractionChecks::new(&api, &auth, "session", "root");
+            checks.observe_interaction(
+                "child",
+                Some("child-session"),
+                None,
+                &json!({"type":"approval_required","request_id":"old"}),
+            );
+            let node = &mut tree.runs[0];
+            node.status = if tree_waits {
+                SessionRunLifecycleStatus::Waiting
+            } else {
+                SessionRunLifecycleStatus::Running
+            };
+            node.waiting_for = tree_waits.then(|| "tool_approval".into());
+            node.run_event_high_watermark = if tree_waits { waiting_index } else { 8 };
+            let get = json!({"run_id":"child","session_id":"child-session",
+                "status":if tree_waits {"running"} else {"waiting"},
+                "waiting_for":(!tree_waits).then_some("tool_approval"),
+                "events_count":if tree_waits {9} else {waiting_index+1}});
+            let started = Instant::now();
+            let (first, second) = if tree_waits {
+                (
+                    checks.apply_read(0, Ok(Some(get))).unwrap(),
+                    checks.waits.waiting_task(&tree, "root", started),
+                )
+            } else {
+                let first = checks.waits.waiting_task(&tree, "root", started);
+                // Evict stale siblings while this child's GET is in flight.
+                for i in 0..super::super::SESSION_RUN_NODE_LIMIT {
+                    checks.observe_interaction(
+                        &format!("sibling-{i}"),
+                        None,
+                        None,
+                        &json!({"type":"run_resumed"}),
+                    );
+                }
+                (first, checks.apply_read(0, Ok(Some(get))).unwrap())
+            };
+            assert_eq!(first, None);
+            assert_eq!(
+                second.as_deref(),
+                expected,
+                "tree_waits={tree_waits}, waiting_index={waiting_index}"
+            );
+        }
     }
 }
 

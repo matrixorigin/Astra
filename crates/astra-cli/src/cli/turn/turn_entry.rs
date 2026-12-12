@@ -177,7 +177,7 @@ pub(crate) trait SessionRunObserver: Send + Sync {
         &self,
         session_id: &str,
         root_id: &str,
-        filter: &super::RunWaitFilter,
+        filter: &mut super::RunWaitFilter,
     ) -> Option<String>;
     fn retry_hint_after(&self, session_id: &str, after: Instant) -> SessionRunRetryHint;
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool;

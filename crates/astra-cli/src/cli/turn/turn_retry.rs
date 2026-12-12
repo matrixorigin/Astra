@@ -772,7 +772,7 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: &crate::cli::turn::RunWaitFilter,
+            _: &mut crate::cli::turn::RunWaitFilter,
         ) -> Option<String> {
             None
         }

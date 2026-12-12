@@ -405,7 +405,7 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
         &self,
         session_id: &str,
         root_id: &str,
-        filter: &RunWaitFilter,
+        filter: &mut RunWaitFilter,
     ) -> Option<String> {
         let state = lock_state(&self.inner, "waiting_task");
         let tree = state.confirmed_tree_after(session_id, filter.since)?;
@@ -2283,42 +2283,43 @@ mod tests {
                 }),
             );
         };
-        let wait = |root, filter: &RunWaitFilter| observer.waiting_task("session-1", root, filter);
+        let wait =
+            |root, filter: &mut RunWaitFilter| observer.waiting_task("session-1", root, filter);
         publish(after - Duration::from_secs(1));
-        assert_eq!(wait("root-1", &filter), None);
+        assert_eq!(wait("root-1", &mut filter), None);
         publish(after);
         assert_eq!(
-            wait("root-1", &filter).as_deref(),
+            wait("root-1", &mut filter).as_deref(),
             Some("A child task is waiting for your approval.")
         );
         assert_eq!(
-            wait("child-1", &filter).as_deref(),
+            wait("child-1", &mut filter).as_deref(),
             Some("The original task is waiting for your approval.")
         );
-        assert_eq!(wait("other", &filter), None);
-        assert_eq!(observer.waiting_task("other", "root-1", &filter), None);
+        assert_eq!(wait("other", &mut filter), None);
+        assert_eq!(observer.waiting_task("other", "root-1", &mut filter), None);
 
         // The older read is still authoritative for the sibling. A newer
         // read of the same revision can confirm a subsequent approval.
         filter.resumed("child-1", None);
-        assert_eq!(wait("child-1", &filter), None);
+        assert_eq!(wait("child-1", &mut filter), None);
         assert_eq!(
-            wait("root-1", &filter).as_deref(),
+            wait("root-1", &mut filter).as_deref(),
             Some("A child task is waiting for your answer.")
         );
         publish(Instant::now());
         assert_eq!(
-            wait("child-1", &filter).as_deref(),
+            wait("child-1", &mut filter).as_deref(),
             Some("The original task is waiting for your approval.")
         );
         // When replay carries a journal index it takes precedence over
         // arrival time. This snapshot includes event 1.
         filter.resumed("child-1", Some(0));
-        assert!(wait("child-1", &filter).is_some());
+        assert!(wait("child-1", &mut filter).is_some());
         filter.resumed("child-1", Some(1));
-        assert_eq!(wait("child-1", &filter), None);
+        assert_eq!(wait("child-1", &mut filter), None);
         observer.request_session_refresh("session-1");
-        assert_eq!(wait("root-1", &filter), None);
+        assert_eq!(wait("root-1", &mut filter), None);
     }
 
     #[test]
