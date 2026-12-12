@@ -106,7 +106,7 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
         let auth = AdmittedAuth::new("test", None);
         let mut checks = InteractionChecks::new(&api, &auth, "session", "root");
         checks.token = "test".into();
-        checks.request(run, Some("session"), first, initial);
+        checks.observe_interaction(run, Some("session"), first, initial);
         tokio::time::timeout(
             Duration::from_secs(5),
             checks.during(entered.notified(), "stop"),
@@ -114,10 +114,10 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
         .await
         .unwrap()
         .unwrap();
-        checks.request(run, Some("session"), next, later);
+        checks.observe_interaction(run, Some("session"), next, later);
         if run == "child" {
-            checks.request(run, Some("session"), next, initial);
-            checks.request(run, Some("session"), next, later);
+            checks.observe_interaction(run, Some("session"), next, initial);
+            checks.observe_interaction(run, Some("session"), next, later);
         }
         let result = tokio::time::timeout(
             Duration::from_secs(5),
@@ -224,6 +224,12 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
     let cases: &[(&[&str], &str, &str)] = &[
         (&["approval_required"], "tool_approval", "your approval"),
         (&["run_waiting"], "tool_approval", "your approval"),
+        // One resolution need not release the Run's current wait.
+        (
+            &["approval_batch_required", "approval_resolved"],
+            "tool_approval",
+            "your approval",
+        ),
         (&["user_prompt_required"], "user_input", "your answer"),
         (
             &["provider_interaction_required"],
@@ -284,38 +290,57 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
 }
 
 #[tokio::test]
-async fn a_historical_root_prompt_cannot_block_the_terminal_when_status_is_unavailable() {
-    let server = MockServer::start().await;
+async fn a_resumed_wait_cannot_interrupt_the_next_attachment() {
     let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
-    let approval = json!({"type":"approval_required","run_id":"root","index":0});
-    let resolved = json!({"type":"approval_resolved","run_id":"root","index":1});
-    let text = json!({"type":"text_done","run_id":"root","index":2,"full_text":"Finished"});
-    let terminal = json!({"type":"run_finished","run_id":"root","index":3,"status":"completed","owner_generation":1});
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/root/stream"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            format!("data: {binding}\n\ndata: {approval}\n\ndata: {resolved}\n\ndata: {text}\n\ndata: {terminal}\n\n"),
-            "text/event-stream",
-        ))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/root"))
-        .respond_with(ResponseTemplate::new(503))
-        .mount(&server)
-        .await;
-    let api = ThinClient::new(&server.uri(), None).unwrap();
-    let auth = AdmittedAuth::new("test", None);
-    let run = tokio::time::timeout(
-        Duration::from_secs(5),
-        observe(&api, "session", "root", &auth),
-    )
-    .await
-    .expect("root status must not stall replay")
-    .unwrap();
-    assert_eq!(run.terminal.status, DurableRunTerminalStatus::Completed);
-    assert_eq!(run.answer.as_deref(), Some("Finished"));
+    for id in ["root", "child"] {
+        let server = MockServer::start().await;
+        let mut first = format!("data: {binding}\n\n");
+        for (i, kind) in ["approval_required", "approval_resolved", "run_resumed"]
+            .iter()
+            .enumerate()
+        {
+            let mut event = json!({"type":kind,"run_id":id,"request_id":"old"});
+            if id == "root" {
+                event["index"] = json!(i);
+            }
+            first.push_str(&format!("data: {event}\n\n"));
+        }
+        // EOF puts a gap between the resume and the answer. A stale check
+        // left alive here can win during backoff even with biased selection.
+        let next = if id == "root" { 3 } else { 0 };
+        let text = json!({"type":"text_done","run_id":"root","index":next,"full_text":"Finished"});
+        let terminal = json!({"type":"run_finished","run_id":"root","index":next+1,
+            "status":"completed","owner_generation":1});
+        for body in [
+            first,
+            format!("data: {binding}\n\ndata: {text}\n\ndata: {terminal}\n\n"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/chat/runs/root/stream"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!("/chat/runs/{id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "session_id":"session","run_id":id,"status":"waiting",
+                "waiting_for":"tool_approval","events_count":1
+            })))
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let run = tokio::time::timeout(
+            Duration::from_secs(5),
+            observe(&api, "session", "root", &AdmittedAuth::new("test", None)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(run.answer.as_deref(), Some("Finished"));
+    }
 }
 
 #[tokio::test]

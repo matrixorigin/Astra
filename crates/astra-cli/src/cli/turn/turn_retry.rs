@@ -768,7 +768,12 @@ mod tests {
             }
         }
 
-        fn waiting_task_after(&self, _: &str, _: &str, _: Instant) -> Option<String> {
+        fn waiting_task(
+            &self,
+            _: &str,
+            _: &str,
+            _: &crate::cli::turn::RunWaitFilter,
+        ) -> Option<String> {
             None
         }
 

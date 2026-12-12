@@ -561,6 +561,10 @@ Run's current wait. Child prompts may be absent from the root journal.
 After the first verified attachment, the CLI follows confirmed Session tree
 reads across reconnects and backoff. Ready root frames take priority over
 status checks, so a historical prompt cannot hold up a buffered answer.
+A `run_resumed` event retires earlier checks for that Run. A waiting tree
+entry must advance past the resume's journal index or, for an unindexed
+child event, come from a read started after the resume. Other Runs in the
+same snapshot can still require input.
 The CLI coalesces pending hints by Run within the Session tree limit and
 checks up to two Runs concurrently. Inconclusive reads, overflow and stream
 gaps use the existing Session observer's coalesced refresh.

@@ -173,8 +173,12 @@ pub(crate) enum SessionRunRetryHint {
 pub(crate) trait SessionRunObserver: Send + Sync {
     fn set_waiting(&self, session_id: &str, waiting: bool);
     fn request_session_refresh(&self, session_id: &str);
-    fn waiting_task_after(&self, session_id: &str, root_id: &str, after: Instant)
-    -> Option<String>;
+    fn waiting_task(
+        &self,
+        session_id: &str,
+        root_id: &str,
+        filter: &super::RunWaitFilter,
+    ) -> Option<String>;
     fn retry_hint_after(&self, session_id: &str, after: Instant) -> SessionRunRetryHint;
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool;
     fn retry_wakeup(&self) -> &tokio::sync::Notify;

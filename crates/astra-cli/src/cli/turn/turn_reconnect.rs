@@ -1,11 +1,11 @@
 //! Observe an already admitted interactive Run. This lane has no tool executor.
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
 use tokio::time::Instant;
 
-use astra_server_types::{SessionRunLifecycleStatus, SessionRunTreeSnapshot};
+use astra_server_types::{SessionRunLifecycleStatus, SessionRunNode, SessionRunTreeSnapshot};
 use astra_thin_client::{ThinClient, ThinClientError, sse::RunStreamFrame};
 use astra_turn_core::chat_turn_sse_dispatch::{
     ChatTurnSseAccum, DurableRunTerminal, DurableRunTerminalStatus, SseRenderEffect,
@@ -252,37 +252,62 @@ fn wait_message(root: bool, waiting_for: Option<&str>) -> Option<String> {
     Some(format!("{task} is waiting for {action}."))
 }
 
-fn signals_interaction(event: &serde_json::Value) -> bool {
-    match event["type"].as_str() {
-        Some(
-            "approval_required"
-            | "approval_batch_required"
-            | "user_prompt_required"
-            | "provider_interaction_required",
-        ) => true,
-        Some("run_waiting") => waiting_action(event["waiting_for"].as_str()).is_some(),
-        _ => false,
-    }
+/// A snapshot can predate a resume on one Run and still report a valid
+/// wait on another. Scope the comparison to the Run that resumed.
+pub(crate) struct RunWaitFilter {
+    pub(crate) since: std::time::Instant,
+    resumed_at: HashMap<String, (Option<u32>, std::time::Instant)>,
 }
 
-pub(crate) fn waiting_task(tree: &SessionRunTreeSnapshot, root_id: &str) -> Option<String> {
-    if let Some(root) = tree.runs.iter().find(|node| node.run_id == root_id) {
-        if root.status.is_terminal() {
-            return None;
-        }
-        if root.status == SessionRunLifecycleStatus::Waiting
-            && let Some(message) = wait_message(true, root.waiting_for.as_deref())
-        {
-            return Some(message);
+impl RunWaitFilter {
+    pub(crate) fn new(since: std::time::Instant) -> Self {
+        Self {
+            since,
+            resumed_at: HashMap::new(),
         }
     }
-    tree.runs
-        .iter()
-        .filter(|node| {
-            node.root_run_id.as_deref() == Some(root_id)
-                && node.status == SessionRunLifecycleStatus::Waiting
-        })
-        .find_map(|node| wait_message(false, node.waiting_for.as_deref()))
+
+    pub(crate) fn resumed(&mut self, id: &str, index: Option<u32>) {
+        let now = std::time::Instant::now();
+        self.resumed_at.insert(id.to_owned(), (index, now));
+        if self.resumed_at.len() > super::SESSION_RUN_NODE_LIMIT as usize {
+            // Beyond one tree, require a newer snapshot rather than keeping history.
+            self.since = now;
+            self.resumed_at.clear();
+        }
+    }
+
+    pub(crate) fn waiting_task(
+        &self,
+        tree: &SessionRunTreeSnapshot,
+        root_id: &str,
+        started_at: std::time::Instant,
+    ) -> Option<String> {
+        let waiting = |node: &SessionRunNode| {
+            node.status == SessionRunLifecycleStatus::Waiting
+                && match self.resumed_at.get(&node.run_id) {
+                    // Replay can deliver an old resume after a newer read began.
+                    Some((Some(index), _)) => node.run_event_high_watermark > i64::from(*index),
+                    // The parent stream omits child journal indexes.
+                    Some((None, at)) => started_at >= *at,
+                    None => true,
+                }
+        };
+        if let Some(root) = tree.runs.iter().find(|node| node.run_id == root_id) {
+            if root.status.is_terminal() {
+                return None;
+            }
+            if waiting(root)
+                && let Some(message) = wait_message(true, root.waiting_for.as_deref())
+            {
+                return Some(message);
+            }
+        }
+        tree.runs
+            .iter()
+            .filter(|node| node.root_run_id.as_deref() == Some(root_id) && waiting(node))
+            .find_map(|node| wait_message(false, node.waiting_for.as_deref()))
+    }
 }
 
 type StatusRead<'a> = Fuse<BoxFuture<'a, Result<Option<serde_json::Value>, String>>>;
@@ -321,7 +346,7 @@ impl<'a> PendingInteraction<'a> {
 // over both sources of interaction evidence, including a buffered terminal.
 struct InteractionChecks<'a> {
     auth: &'a AdmittedAuth,
-    tree: Option<(&'a dyn SessionRunObserver, std::time::Instant)>,
+    tree: Option<(&'a dyn SessionRunObserver, RunWaitFilter)>,
     pending: VecDeque<PendingInteraction<'a>>,
     api: &'a ThinClient,
     token: String,
@@ -350,18 +375,40 @@ impl<'a> InteractionChecks<'a> {
     }
 
     fn refresh(&self) {
-        if let Some((observer, _)) = self.tree {
+        if let Some((observer, _)) = &self.tree {
             observer.request_session_refresh(self.session_id);
         }
     }
 
-    fn request(
+    fn observe_interaction(
         &mut self,
         id: &str,
         session: Option<&str>,
         index: Option<u32>,
         event: &serde_json::Value,
     ) {
+        match event["type"].as_str() {
+            Some("run_resumed") => {
+                // A resolution alone may cover just one member of a batch.
+                // A Run resume retires its earlier checks, including in-flight GETs.
+                self.pending.retain(|check| check.id != id);
+                if let Some((_, filter)) = &mut self.tree {
+                    filter.resumed(id, index);
+                }
+                return;
+            }
+            Some(
+                "approval_required"
+                | "approval_batch_required"
+                | "user_prompt_required"
+                | "provider_interaction_required",
+            ) => {}
+            Some("run_waiting") if waiting_action(event["waiting_for"].as_str()).is_some() => {}
+            _ => return,
+        }
+        if id == self.root_id && index.is_some_and(|i| i < self.root_checked_through) {
+            return;
+        }
         let check = if let Some(check) = self.pending.iter_mut().find(|check| check.id == id) {
             check
         } else {
@@ -445,9 +492,9 @@ impl<'a> InteractionChecks<'a> {
                 biased;
                 value = &mut future => return Ok(value),
                 message = async {
-                    let (observer, since) = self.tree?;
+                    let (observer, filter) = self.tree.as_ref()?;
                     observer.retry_wakeup().notified().await;
-                    observer.waiting_task_after(self.session_id, self.root_id, since)
+                    observer.waiting_task(self.session_id, self.root_id, filter)
                 }, if self.tree.is_some() => {
                     if let Some(message) = message {
                         break message;
@@ -748,7 +795,8 @@ async fn observe(
                     if checks.tree.is_none()
                         && let Some(observer) = projection.observer
                     {
-                        checks.tree = Some((observer, std::time::Instant::now()));
+                        checks.tree =
+                            Some((observer, RunWaitFilter::new(std::time::Instant::now())));
                         checks.refresh();
                     }
                 }
@@ -805,11 +853,9 @@ async fn observe(
             let index = event["index"].as_u64().and_then(|i| u32::try_from(i).ok());
             if projection.pending_explain.is_none()
                 && let Some(id) = event_run
-                && signals_interaction(&event)
-                && (child.is_some()
-                    || index.is_none_or(|i| i >= cursor.max(checks.root_checked_through)))
+                && (child.is_some() || index.is_none_or(|i| i >= cursor))
             {
-                checks.request(id, event_session, index, &event);
+                checks.observe_interaction(id, event_session, index, &event);
             }
             if child.is_some() {
                 continue;

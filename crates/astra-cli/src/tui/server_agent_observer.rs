@@ -13,7 +13,7 @@ use astra_thin_client::{
 };
 use futures_util::{FutureExt, StreamExt};
 
-use crate::cli::turn::SESSION_RUN_NODE_LIMIT;
+use crate::cli::turn::{RunWaitFilter, SESSION_RUN_NODE_LIMIT};
 
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ROOT_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -401,14 +401,15 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
         self.schedule_refresh(false, Some(session_id));
     }
 
-    fn waiting_task_after(
+    fn waiting_task(
         &self,
         session_id: &str,
         root_id: &str,
-        after: Instant,
+        filter: &RunWaitFilter,
     ) -> Option<String> {
         let state = lock_state(&self.inner, "waiting_task");
-        crate::cli::turn::waiting_task(state.confirmed_tree_after(session_id, after)?, root_id)
+        let tree = state.confirmed_tree_after(session_id, filter.since)?;
+        filter.waiting_task(tree, root_id, state.last_successful_fetch_started_at?)
     }
 
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool {
@@ -2261,12 +2262,16 @@ mod tests {
         use crate::cli::turn::turn_entry::SessionRunObserver;
 
         let observer = observer("session-1");
-        let after = Instant::now();
+        let after = Instant::now() - Duration::from_secs(1);
         let mut tree = snapshot("session-1", "waiting");
         tree.runs[0].status = SessionRunLifecycleStatus::Waiting;
         tree.runs[0].waiting_for = Some("tool_approval".into());
-        let action = || observer.waiting_task_after("session-1", "root-1", after);
-        for started_at in [after - Duration::from_secs(1), after] {
+        let mut filter = RunWaitFilter::new(after);
+        let mut sibling = tree.runs[0].clone();
+        sibling.run_id = "child-2".into();
+        sibling.waiting_for = Some("user_input".into());
+        tree.runs.push(sibling);
+        let publish = |started_at| {
             apply_fetch_result(
                 &observer.inner,
                 0,
@@ -2277,27 +2282,43 @@ mod tests {
                     started_at,
                 }),
             );
-            if started_at < after {
-                assert_eq!(action(), None);
-            }
-        }
+        };
+        let wait = |root, filter: &RunWaitFilter| observer.waiting_task("session-1", root, filter);
+        publish(after - Duration::from_secs(1));
+        assert_eq!(wait("root-1", &filter), None);
+        publish(after);
         assert_eq!(
-            action().as_deref(),
+            wait("root-1", &filter).as_deref(),
             Some("A child task is waiting for your approval.")
         );
         assert_eq!(
-            observer
-                .waiting_task_after("session-1", "child-1", after)
-                .as_deref(),
+            wait("child-1", &filter).as_deref(),
             Some("The original task is waiting for your approval.")
         );
+        assert_eq!(wait("other", &filter), None);
+        assert_eq!(observer.waiting_task("other", "root-1", &filter), None);
+
+        // The older read is still authoritative for the sibling. A newer
+        // read of the same revision can confirm a subsequent approval.
+        filter.resumed("child-1", None);
+        assert_eq!(wait("child-1", &filter), None);
         assert_eq!(
-            observer.waiting_task_after("session-1", "other", after),
-            None
+            wait("root-1", &filter).as_deref(),
+            Some("A child task is waiting for your answer.")
         );
-        assert_eq!(observer.waiting_task_after("other", "root-1", after), None);
+        publish(Instant::now());
+        assert_eq!(
+            wait("child-1", &filter).as_deref(),
+            Some("The original task is waiting for your approval.")
+        );
+        // When replay carries a journal index it takes precedence over
+        // arrival time. This snapshot includes event 1.
+        filter.resumed("child-1", Some(0));
+        assert!(wait("child-1", &filter).is_some());
+        filter.resumed("child-1", Some(1));
+        assert_eq!(wait("child-1", &filter), None);
         observer.request_session_refresh("session-1");
-        assert_eq!(action(), None);
+        assert_eq!(wait("root-1", &filter), None);
     }
 
     #[test]
