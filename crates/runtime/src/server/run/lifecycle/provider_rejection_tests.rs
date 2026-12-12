@@ -178,7 +178,7 @@ async fn provider_rejection_http_to_run_terminal_contract() {
                 tools: Default::default(),
             };
             let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-            let result = run_agentic_loop_with_host_panic_safe(&mut host, &mut state).await;
+            let result = run_owned_operation(&mut host, &mut state, false).await;
             let error = result
                 .as_ref()
                 .expect_err("provider rejection must fail the loop");

@@ -1,27 +1,10 @@
-//! Message-Level Compaction (Overflow Recovery)
+//! Recovery after a typed context-window rejection.
 //!
-//! When a context window overflow (413 / prompt-too-long) is detected during
-//! the agentic loop, this module runs the message compression pipeline and
-//! allows the turn to retry with a compacted message list.
-//!
-//! This is complementary to, not replaced by, the Context Pipeline's
-//! preemptive compaction tier system (`astra_turn_core::CompactionTier`,
-//! which handles prompt-level work: schema pruning, section reduction).
-//! This module handles message-level compaction — removing old turns,
-//! summarizing tool results, truncating large outputs — and only triggers
-//! AFTER a 413 has been observed. The [`CompactionKind`] variants
-//! `RetryDefault`/`RetryAggressive`/`RetryEmergency` represent
-//! escalation across retry attempts, not preemptive pressure bands.
-//!
-//! The pipeline's `RecoveryState` is informed of PTL errors and compaction
-//! outcomes via `record_ptl_error()` / `record_reactive_compact()` in
-//! `agentic_loop::execution_phase.rs`, ensuring the planner can escalate its
-//! own tier on the next turn.
-//!
-//! Design: tiered escalation (default → aggressive → emergency) gated by
-//! `consecutive_context_window_errors`. After MAX_COMPACT_RETRIES the error
-//! propagates as a structured `InterruptionRecord` requiring user intervention,
-//! while preserving progress for a future request.
+//! Every retry applies the same exact-duplicate rule. The caller can use
+//! authorized artifact recovery when no duplicates remain. A new provider
+//! attempt requires a useful rewrite, and the current turn bounds retries.
+//! Retry labels describe the attempt number. They grant no additional
+//! authority to discard evidence.
 
 use super::{CompactionEngine, PipelineOutcome, TokenBudget};
 use astra_turn_core::compaction_types::CompactionKind;
@@ -50,7 +33,7 @@ pub struct CompactionReplayResult {
     pub budget_likely_satisfied: bool,
     /// Full pipeline outcome (for trace/journal).
     pub pipeline_outcome: PipelineOutcome,
-    /// Which compaction tier was used.
+    /// Diagnostic label for the current retry attempt.
     pub tier: CompactionKind,
 }
 
@@ -184,14 +167,14 @@ impl CompactionEffectivenessTracker {
     }
 }
 
-/// Test-only helper: calls `try_compact_for_retry_tiered` with retry_count=1.
+/// Test-only helper: calls `try_compact_for_retry_attempt` with retry_count=1.
 #[cfg(test)]
 pub(crate) fn try_compact_for_retry(
     messages: &mut Vec<Value>,
     last_measured_tokens: Option<u64>,
     model_context_limit: u64,
 ) -> Option<CompactionReplayResult> {
-    try_compact_for_retry_tiered(messages, last_measured_tokens, model_context_limit, 1)
+    try_compact_for_retry_attempt(messages, last_measured_tokens, model_context_limit, 1)
 }
 
 /// Run the compression pipeline on the message list after a context-window error.
@@ -199,11 +182,7 @@ pub(crate) fn try_compact_for_retry(
 /// Returns `None` for an empty history or if no tokens were
 /// freed (compaction is futile). Returns `Some(result)` with details on success.
 ///
-/// The `retry_count` parameter enables tiered escalation:
-/// - retry 1: default pipeline (balanced thresholds)
-/// - retry 2: aggressive pipeline (lower thresholds, fewer preserved turns)
-/// - retry 3+: emergency pipeline (absolute last resort)
-pub(crate) fn try_compact_for_retry_tiered(
+pub(crate) fn try_compact_for_retry_attempt(
     messages: &mut Vec<Value>,
     last_measured_tokens: Option<u64>,
     model_context_limit: u64,
@@ -275,7 +254,7 @@ impl PartialEq for CompactionReplayOutcome {
     }
 }
 
-/// Record the result of [`try_compact_for_retry_tiered`].
+/// Record the result of [`try_compact_for_retry_attempt`].
 ///
 /// The caller supplies the tracker by mutable reference; this function
 /// updates attempt statistics; historical failure never disables future recovery.
@@ -286,7 +265,7 @@ pub fn try_compact_for_retry_checked(
     model_context_limit: u64,
     retry_count: u32,
 ) -> CompactionReplayOutcome {
-    if let Some(result) = try_compact_for_retry_tiered(
+    if let Some(result) = try_compact_for_retry_attempt(
         messages,
         last_measured_tokens,
         model_context_limit,
@@ -403,43 +382,21 @@ mod tests {
     }
 
     #[test]
-    fn max_compact_retries_is_reasonable() {
-        const { assert!(MAX_COMPACT_RETRIES >= 1) };
-        const { assert!(MAX_COMPACT_RETRIES <= 5) };
-    }
-
-    #[test]
-    fn tiered_escalation_uses_aggressive_on_retry_2() {
-        let mut msgs1 = make_messages(20);
-        let mut msgs2 = msgs1.clone();
-
-        let r1 = try_compact_for_retry_tiered(&mut msgs1, Some(200_000), 100_000, 1);
-        let r2 = try_compact_for_retry_tiered(&mut msgs2, Some(200_000), 100_000, 2);
-
-        assert!(r1.is_some(), "tier-1 should compact");
-        assert!(r2.is_some(), "tier-2 should compact");
-
-        let r1 = r1.unwrap();
-        let r2 = r2.unwrap();
-        assert_eq!(r1.tier, CompactionKind::RetryDefault);
-        assert_eq!(r2.tier, CompactionKind::RetryAggressive);
-
-        // Aggressive pipeline should free at least as many tokens
-        assert!(
-            r2.tokens_freed >= r1.tokens_freed,
-            "aggressive tier ({}) should free >= default ({})",
-            r2.tokens_freed,
-            r1.tokens_freed,
-        );
-    }
-
-    #[test]
-    fn emergency_tier_on_retry_3() {
-        let mut msgs = make_messages(20);
-        let r = try_compact_for_retry_tiered(&mut msgs, Some(200_000), 100_000, 3);
-        assert!(r.is_some(), "emergency tier should compact");
-        let r = r.unwrap();
-        assert_eq!(r.tier, CompactionKind::RetryEmergency);
+    fn later_retries_cannot_trade_unique_evidence_for_more_space() {
+        let mut messages = make_messages(20);
+        let unique = "verified unique evidence ".repeat(200);
+        messages[3]["content"] = json!(unique);
+        let first = try_compact_for_retry(&mut messages, Some(200_000), 100_000).unwrap();
+        assert!(first.tokens_freed > 0);
+        let retained = messages.clone();
+        assert_eq!(retained[3]["content"], unique);
+        for attempt in 2..=MAX_COMPACT_RETRIES {
+            assert!(
+                try_compact_for_retry_attempt(&mut messages, Some(200_000), 100_000, attempt)
+                    .is_none()
+            );
+            assert_eq!(messages, retained);
+        }
     }
 
     #[test]

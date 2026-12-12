@@ -88,6 +88,7 @@ dispatch; a rejected native token never falls back to legacy profile refresh.
 | --- | --- |
 | `/clear` | Start a fresh conversation. |
 | `/history` | Open the complete conversation transcript. |
+| `/compact` | Compact the current session's context on the Server. This is an explicit operation; it does not send a chat message. |
 | `/resume [session_id]` | Choose a recent session or resume a specific session. |
 | `/rename <name>` | Save a local display name and update the interactive terminal title. |
 | `/timeline` | Browse this session's turn-by-turn journal. |
@@ -111,6 +112,17 @@ their own binding and history; they do not take over one another. Physical
 workspace operations are serialized by the executor-owned lease, and a
 temporarily unavailable lease returns a typed retryable result. Use `/resume`
 only when you intend to continue the existing session.
+
+`/compact` accepts no arguments and operates only on the idle session currently
+bound to this TUI. It uses the selected model offering and attached Server
+cursor, then reports the committed result (`applied` or `unchanged`) with the
+estimated history token counts. If a turn is running, wait for it to finish.
+During compaction, you can still use local commands such as `/help` and
+`/exit`. A chat message for that session stays in the composer until you
+send it again. If the response is lost or a gateway times out, Astra retries
+the same action once. Use `/resume` to refresh the session if the outcome
+remains unknown. Switching sessions keeps the old result out of the new chat.
+Type `//compact` to send literal `/compact` text to the model.
 
 ## Work
 

@@ -456,6 +456,14 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
+        "/compact",
+        "Compact this session's context",
+        CommandGroup::Sessions,
+    )
+    .with_usage_examples(&["compact"])
+    .with_tui_route(TuiCommandRoute::Native)
+    .primary(),
+    CommandMeta::new(
         "/copy",
         "Copy the latest assistant response",
         CommandGroup::Common,
@@ -1032,7 +1040,8 @@ mod tests {
     #[test]
     fn native_routes_cover_inline_panels_and_selectors_without_decorative_subtypes() {
         for command in [
-            "/help", "/model", "/clear", "/stop", "/context", "/mcp", "/agent", "/reflect",
+            "/help", "/model", "/clear", "/compact", "/stop", "/context", "/mcp", "/agent",
+            "/reflect",
         ] {
             let meta = resolve_command_meta(command).unwrap_or_else(|| panic!("missing {command}"));
             assert_eq!(meta.tui_route, TuiCommandRoute::Native, "{command}");
@@ -1041,7 +1050,7 @@ mod tests {
 
     #[test]
     fn retired_history_edit_commands_are_not_registered() {
-        for command in ["/undo", "/redo", "/checkpoint", "/compact"] {
+        for command in ["/undo", "/redo", "/checkpoint"] {
             assert!(resolve_command_meta(command).is_none(), "{command}");
         }
     }
@@ -1071,8 +1080,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "/help", "/model", "/clear", "/history", "/resume", "/stop", "/plan", "/work",
-                "/context", "/agent",
+                "/help", "/model", "/clear", "/history", "/compact", "/resume", "/stop", "/plan",
+                "/work", "/context", "/agent",
             ]
         );
         assert!(
@@ -1098,6 +1107,7 @@ mod tests {
                 "/model",
                 "/clear",
                 "/history",
+                "/compact",
                 "/copy",
                 "/resume",
                 "/rename",

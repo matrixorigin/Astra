@@ -2071,6 +2071,7 @@ mod tests {
             for sample in samples {
                 let error = failed.then_some("stream stopped");
                 let receipt = CanonicalRunTerminalReceipt {
+                    context_compaction: None,
                     schema_version: 1,
                     user_id: "owner".into(),
                     session_id: "session".into(),
@@ -2185,6 +2186,7 @@ mod tests {
             (Some("stream_transport"), None),
         ] {
             let receipt = CanonicalRunTerminalReceipt {
+                context_compaction: None,
                 schema_version: 1,
                 user_id: "owner".into(),
                 session_id: "session".into(),

@@ -79,6 +79,15 @@ pub struct CanonicalTerminalTranscript {
     pub assistant_source_event_id: Option<String>,
 }
 
+/// Comparable estimates over the admitted and installed conversation alone.
+/// The terminal Context disposition owns whether a replacement was committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCompactionStats {
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub messages_removed: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalRunTerminalReceipt {
@@ -99,6 +108,8 @@ pub struct CanonicalRunTerminalReceipt {
     pub error_metadata: Option<crate::models::ModelErrorMetadata>,
     pub interruption: Option<InterruptionRecord>,
     pub context: CanonicalTerminalContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_compaction: Option<ContextCompactionStats>,
     pub transcript: CanonicalTerminalTranscript,
     /// None means unavailable evidence. Never manufacture measured zeros.
     pub usage: Option<CanonicalTokenUsage>,
@@ -241,6 +252,15 @@ impl CanonicalRunTerminalReceipt {
             }
             if let Some(rounds) = self.llm_rounds {
                 data["llm_rounds"] = rounds.into();
+            }
+            if let Some(stats) = self.context_compaction
+                && matches!(self.outcome, CanonicalTerminalOutcome::Completed)
+                && matches!(
+                    self.context,
+                    CanonicalTerminalContext::Advanced { .. } | CanonicalTerminalContext::Unchanged
+                )
+            {
+                data["context_compaction"] = serde_json::json!(stats);
             }
             if let Some(ledger) = &self.tool_ledger {
                 data["tool_call_count"] = ledger.attempted.into();
@@ -1281,6 +1301,7 @@ mod tests {
         });
         CommittedRunTerminalReceipt {
             receipt: CanonicalRunTerminalReceipt {
+                context_compaction: None,
                 schema_version: 1,
                 user_id: "owner".into(),
                 session_id: "session".into(),

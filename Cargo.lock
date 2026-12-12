@@ -471,12 +471,6 @@ dependencies = [
 [[package]]
 name = "astra-prompts"
 version = "0.2.17"
-dependencies = [
- "astra-core",
- "serde",
- "serde_json",
- "tokio",
-]
 
 [[package]]
 name = "astra-runtime"

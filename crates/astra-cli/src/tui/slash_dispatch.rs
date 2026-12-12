@@ -209,6 +209,17 @@ pub(crate) enum SlashBackgroundRead {
         session_id: Option<String>,
         journal_dir_override: Option<std::path::PathBuf>,
     },
+    /// Compact the currently bound Server session. This is a durable action,
+    /// not a chat turn: the event loop owns its background task and only
+    /// presents the result after the Server confirms the canonical commit.
+    Compact {
+        api: astra_thin_client::ThinClient,
+        auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
+        owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
+        request: astra_server_types::CompactSessionRequest,
+        session_id: String,
+        attachment_epoch: u64,
+    },
 }
 
 /// A Work turn whose transport ended before the Server proved a terminal
@@ -1044,6 +1055,74 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 );
                 SlashResult::Handled
             }
+        }
+
+        // ── Explicit context compaction ────────────────────────────
+        //
+        // `/compact` is deliberately a typed Server action. It must never be
+        // projected as a normal user message (or as the model-facing
+        // `compress_context` tool), because only the Server owns the canonical
+        // conversation rewrite.
+        "/compact" => {
+            if !args.trim().is_empty() {
+                ctx.show_error("Usage: /compact (this command takes no arguments)".into());
+                return SlashResult::Handled;
+            }
+            if ctx.bottom_pane.footer.is_turn_active {
+                ctx.show_error(
+                    "The current turn is still running. `/compact` was not queued; wait for it to settle and try again."
+                        .into(),
+                );
+                return SlashResult::Handled;
+            }
+            let Some(session_id) = ctx
+                .state
+                .session_id
+                .as_deref()
+                .filter(|session_id| !session_id.trim().is_empty())
+                .map(str::to_owned)
+            else {
+                ctx.show_error(
+                    "There is no bound Server session to compact. Send a message first or use `/resume`."
+                        .into(),
+                );
+                return SlashResult::Handled;
+            };
+
+            let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+            let Some(auth) =
+                crate::cli::session::session_runtime::capture_presented_auth(ctx.profile, &owner)
+            else {
+                ctx.show_error("Sign in with `/login` before compacting this session.".into());
+                return SlashResult::Handled;
+            };
+
+            let attached_session_cursor = match ctx.state.server_resume_attachment.as_ref() {
+                None => None,
+                Some((cursor, epoch))
+                    if *epoch == ctx.state.session_attachment_epoch
+                        && cursor.session_id == session_id =>
+                {
+                    Some(cursor.clone())
+                }
+                Some(_) => {
+                    ctx.show_error(
+                        "The Server session attachment is stale. Use `/resume` before compacting it."
+                            .into(),
+                    );
+                    return SlashResult::Handled;
+                }
+            };
+            let request = compact_request(ctx.state, attached_session_cursor);
+            ctx.show_response("Compacting context…".into());
+            SlashResult::background_read(SlashBackgroundRead::Compact {
+                api: ctx.api.clone().without_bearer_provider(),
+                auth: Box::new(auth),
+                owner: Box::new(owner),
+                request,
+                session_id,
+                attachment_epoch: ctx.state.session_attachment_epoch,
+            })
         }
 
         // ── /config (the workbench editor) ────────────────────────────
@@ -3254,6 +3333,79 @@ pub(crate) fn active_model_override(text: &str) -> Option<Option<String>> {
     Some(crate::cli::cli_config::cli_utils::normalize_model_override(Some(args)).map(str::to_owned))
 }
 
+fn compact_request(
+    state: &SessionState,
+    attached_session_cursor: Option<astra_turn_types::SessionCursorV1>,
+) -> astra_server_types::CompactSessionRequest {
+    let offering = state
+        .model
+        .as_ref()
+        .and_then(|model| model.offering_id())
+        .or_else(|| state.pinned_model_offering());
+    astra_server_types::CompactSessionRequest {
+        client_action_id: uuid::Uuid::new_v4(),
+        model_selection: offering.map(|id| astra_turn_types::ModelSelection {
+            offering_id: id.to_owned(),
+        }),
+        requested_model_policy: state.cli_context.requested_model_policy.clone(),
+        attached_session_cursor,
+    }
+}
+
+/// Resolve an unselected name or default once, before sending the bound action.
+/// A resumed session may already have the exact Offering in its saved policy.
+pub(super) async fn resolve_compact_model(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    request: &mut astra_server_types::CompactSessionRequest,
+) -> Result<(), String> {
+    use crate::cli::session::session_runtime::{
+        ServerDefaultModel, resolve_server_default_model, resolve_server_model_selection,
+    };
+    use astra_turn_types::{ModelSelector, RequestedModelPolicy};
+
+    if request.model_selection.is_some() {
+        return Ok(());
+    }
+    let selection = match request.requested_model_policy.as_ref() {
+        Some(RequestedModelPolicy::Fixed {
+            selector: ModelSelector::ConfiguredName { model_name, .. },
+        }) => resolve_server_model_selection(
+            api,
+            token,
+            model_name,
+            astra_core::model_wire::purpose::ModelCatalogPurpose::Chat,
+        )
+        .await
+        .map_err(|error| error.to_string())?,
+        None | Some(RequestedModelPolicy::Inherit) => {
+            match resolve_server_default_model(api, token).await {
+                ServerDefaultModel::Selected(selected) => selected,
+                ServerDefaultModel::Unavailable(error) => return Err(error.to_string()),
+                ServerDefaultModel::NoModels => {
+                    return Err("Choose a model with /model first.".into());
+                }
+            }
+        }
+        _ => return Err("Choose a model with /model before compacting this session.".into()),
+    };
+    request.model_selection = Some(astra_turn_types::ModelSelection {
+        offering_id: selection.offering_id,
+    });
+    Ok(())
+}
+
+/// Whether an input is the explicit `/compact` action. The event loop uses
+/// this while a foreground turn owns the session so the action is rejected
+/// with a busy message instead of entering the conversational next-turn FIFO.
+pub(crate) fn is_compact_command(text: &str) -> bool {
+    let SubmissionInput::Command(text) = parse_submission(text) else {
+        return false;
+    };
+    let (command, _args) = parse_slash(text);
+    matches!(command_registry::resolve_command(command), Ok("/compact"))
+}
+
 /// Build the model picker view from a fetched model list and push it.
 ///
 /// This is deliberately a synchronous UI projection: networking belongs to
@@ -4291,8 +4443,8 @@ mod routing_tests {
         MemoryCommandRoute, SkillCommandRoute, WorkCommandRoute, background_tasks_command_route,
         config_command_route, context_breakdown_for_panel, context_dump_argument,
         explain_command_for_command, explain_mode_for_command, help_command_route,
-        history_command_route, is_model_picker_request, keyboard_shortcut_pairs,
-        memory_command_route, skill_command_route, work_command_route,
+        history_command_route, is_compact_command, is_model_picker_request,
+        keyboard_shortcut_pairs, memory_command_route, skill_command_route, work_command_route,
     };
     use crate::cli::command_registry;
     use crate::cli::session::session_state::{ExplainMode, SessionState};
@@ -4352,6 +4504,74 @@ mod routing_tests {
             history_command_route(" grep old text "),
             HistoryCommandRoute::Unsupported
         );
+    }
+
+    #[tokio::test]
+    async fn compact_resolves_restored_preferences_before_the_first_chat() {
+        use astra_turn_types::{ModelSelector, RequestedModelPolicy};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let mut state = SessionState::default();
+        state.model = Some("chosen".into());
+        state.cli_context.requested_model_policy = Some(RequestedModelPolicy::Fixed {
+            selector: ModelSelector::OfferingId {
+                offering_id: "pinned".into(),
+            },
+        });
+        let mut request = super::compact_request(&state, None);
+        super::resolve_compact_model(&api, "token", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(request.model_selection.unwrap().offering_id, "pinned");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let model = serde_json::json!({
+            "offering_id": "named", "access_id": "self-hosted", "access_kind": "self_hosted",
+            "access_label": "Self-hosted", "execution_placement": "server", "name": "chosen",
+            "provider": "openai", "is_active": true, "context_window": 8192,
+            "supports_image_input": false
+        });
+        Mock::given(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"items":[model], "limit":200, "total":1,
+                "next_cursor":null, "catalog_revision":"sha256:catalog"})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        state.cli_context.select_model(Some("chosen"));
+        let mut named = super::compact_request(&state, None);
+        super::resolve_compact_model(&api, "token", &mut named)
+            .await
+            .unwrap();
+        assert_eq!(named.model_selection.unwrap().offering_id, "named");
+
+        Mock::given(path("/model-access"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"accesses":[], "offerings":[model],
+                "default_offering_id":"named", "next_cursor":null, "total":1, "limit":50,
+                "default_resolution": {"state":"selected", "offering_id":"named",
+                    "source":"astra", "scope":"effective_catalog"},
+                "observed_at":"2026-09-21T00:00:00Z", "catalog_revision":"sha256:catalog"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut default = super::compact_request(&SessionState::default(), None);
+        super::resolve_compact_model(&api, "token", &mut default)
+            .await
+            .unwrap();
+        assert_eq!(default.model_selection.unwrap().offering_id, "named");
+    }
+
+    #[test]
+    fn compact_is_a_real_command_but_literal_escape_stays_conversation() {
+        assert!(is_compact_command("/compact"));
+        assert!(is_compact_command("/compact extra"));
+        assert!(!is_compact_command("//compact"));
+        assert!(!is_compact_command("talk about /compact"));
     }
 
     #[test]
