@@ -680,13 +680,53 @@ fn restore_login_identity_services(
     }
 }
 
+fn clipboard_notice(
+    result: Result<crate::cli::clipboard::ClipboardDelivery, String>,
+    success_message: String,
+) -> history_cell::system::SystemCell {
+    use super::history_cell::system::SystemCell;
+    use crate::cli::clipboard::ClipboardDelivery;
+    use crate::cli::stream::output_sink::{OutputWriteStatus, write_stdout};
+    use std::io::IsTerminal;
+
+    match result {
+        Ok(ClipboardDelivery::Native) => SystemCell::response(success_message),
+        Ok(ClipboardDelivery::Terminal(sequence)) => {
+            if std::io::stdout().is_terminal()
+                && matches!(
+                    write_stdout(sequence.as_bytes()),
+                    Ok(OutputWriteStatus::Written)
+                )
+            {
+                SystemCell::info(
+                    "Sent to terminal clipboard. Try pasting. If blocked, use /session export.",
+                )
+            } else {
+                SystemCell::error("Could not reach the terminal clipboard. Use /session export.")
+            }
+        }
+        Err(error) => SystemCell::error(format!("Copy failed: {error}")),
+    }
+}
+
 /// A completed background slash action. The payload stays structured until it
 /// reaches the workbench, so the UI decides how to present an empty result,
 /// a load failure, or an interactive view without parsing display strings.
 enum SlashBackgroundReadEffect {
+    Config(Result<Box<astra_config::RuntimeConfig>, String>),
+    Stats {
+        attachment_epoch: u64,
+        result: Result<Box<bottom_pane::info_view::InfoView>, String>,
+    },
+    ModelInfo {
+        owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
+        attachment_epoch: u64,
+        result: Result<Box<bottom_pane::info_view::InfoView>, String>,
+    },
+    Diff(Result<(crate::cli::diff_presenter::DiffScope, String), String>),
     Clipboard {
         success_message: String,
-        result: Result<(), String>,
+        result: Result<crate::cli::clipboard::ClipboardDelivery, String>,
     },
     SaveSessionContinuation {
         session_id: String,
@@ -701,8 +741,12 @@ enum SlashBackgroundReadEffect {
         session_id: String,
         timeline: crate::tui::timeline::Timeline,
     },
-    WorkExecution(Result<WorkExecutionSurface, WorkExecutionLoadError>),
+    WorkExecution {
+        scope: Arc<slash_dispatch::PanelReadScope>,
+        result: Result<WorkExecutionSurface, WorkExecutionLoadError>,
+    },
     WorkCatalog {
+        scope: Arc<slash_dispatch::PanelReadScope>,
         result: Result<astra_thin_client::WorkCatalogPageV1, String>,
         cursor: Option<astra_thin_client::WorkCatalogCursorV1>,
     },
@@ -719,13 +763,16 @@ enum SlashBackgroundReadEffect {
         result: Result<Vec<astra_services::session_journal::JournalEvent>, String>,
     },
     Reflection(Result<crate::cli::slash::slash_state::ReflectSurface, String>),
-    Memory(MemoryReadEffect),
+    Memory {
+        scope: Arc<slash_dispatch::PanelReadScope>,
+        result: MemoryReadEffect,
+    },
     MemoryForget {
         owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
         memory_id: String,
         result: Result<String, String>,
     },
-    Mcp(String),
+    Mcp(&'static str, String),
     Context(Box<crate::tui::context_panel::ContextBreakdown>),
     Compact {
         session_id: String,
@@ -1349,6 +1396,9 @@ impl SlashBackgroundReadCompletion {
     ) -> Option<SlashBackgroundReadEffect> {
         if self.generation == reads.generation {
             reads.in_flight = reads.in_flight.saturating_sub(1);
+            if matches!(self.effect, SlashBackgroundReadEffect::Config(_)) {
+                reads.settings_loading = false;
+            }
             if let SlashBackgroundReadEffect::SessionStatus {
                 attachment_epoch, ..
             } = &self.effect
@@ -1707,6 +1757,12 @@ fn apply_model_catalog_effect_for_choice(
                 .map(ToOwned::to_owned)
                 .collect();
             bottom_pane.cache_model_catalog(catalog);
+            if !read_panel_can_open(bottom_pane) {
+                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
+                    "Kept your input in focus. Run /model again to choose a model.",
+                ));
+                return false;
+            }
             slash_dispatch::push_model_picker_for_choice(
                 model,
                 bottom_pane,
@@ -1804,20 +1860,17 @@ fn load_session_picker() -> crate::tui::session_picker::SessionDiscovery {
 }
 
 async fn load_memory_search(
-    api: astra_thin_client::ThinClient,
-    profile: Option<String>,
-    query: String,
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    query: &str,
     top_k: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let token = crate::cli::session::session_runtime::fresh_access_token(&api, profile.as_deref())
-        .await
-        .ok_or_else(|| "Not logged in. Use /login.".to_string())?;
     let payload = serde_json::json!({
         "query": query,
         "top_k": top_k,
     });
     let response = api
-        .post_memory_search_json(&token, &payload)
+        .post_memory_search_json(token, &payload)
         .await
         .map_err(|error| format!("Memory unreachable: {error}"))?;
     let status = response.status();
@@ -1910,6 +1963,7 @@ struct SlashBackgroundReads {
     /// read generation and fence submissions carrying the same attachment
     /// until its receipt has been observed.
     compact_writes: BTreeSet<(String, u64)>,
+    settings_loading: bool,
 }
 
 impl SlashBackgroundReads {
@@ -1918,6 +1972,7 @@ impl SlashBackgroundReads {
         self.generation = self.generation.wrapping_add(1);
         self.in_flight = 0;
         self.status_attachment = None;
+        self.settings_loading = false;
     }
 
     fn compact_write_pending(&self, session_id: Option<&str>, attachment_epoch: u64) -> bool {
@@ -1946,6 +2001,14 @@ impl SlashBackgroundReads {
         durable_action_tasks: &mut tokio::task::JoinSet<()>,
         chat: &mut chat_widget::ChatWidget,
     ) {
+        // Opening a second editor from the same stale defaults could
+        // overwrite the changes made in the first one.
+        if matches!(action, slash_dispatch::SlashBackgroundRead::Config) {
+            if self.settings_loading {
+                return;
+            }
+            self.settings_loading = true;
+        }
         if let slash_dispatch::SlashBackgroundRead::SessionStatus {
             session_id,
             attachment_epoch,
@@ -2124,7 +2187,6 @@ fn compact_write_blocks_input(pending: bool, text: &str, continuation: bool) -> 
     // slash actions and local shell commands do not consume the Session cursor.
     pending
         && (continuation
-            || active_plan_command(text).is_some()
             || (crate::cli::turn::turn_entry::shell_input_body(text).is_none()
                 && matches!(
                     submission_projection(text),
@@ -2255,6 +2317,41 @@ fn dispatch_slash_background_read(
 ) {
     tasks.spawn(async move {
         let effect = match action {
+            slash_dispatch::SlashBackgroundRead::Config => SlashBackgroundReadEffect::Config(
+                tokio::task::spawn_blocking(astra_config::RuntimeConfig::load)
+                    .await
+                    .map(Box::new)
+                    .map_err(|error| format!("Could not open settings: {error}")),
+            ),
+            slash_dispatch::SlashBackgroundRead::Stats { panel, session_id, rows, at_turn_start, attachment_epoch } => {
+                let result = tokio::task::spawn_blocking(move || {
+                    Box::new(slash_dispatch::stats_view(panel, &session_id, rows, at_turn_start))
+                })
+                .await
+                .map_err(|error| format!("Could not load statistics: {error}"));
+                SlashBackgroundReadEffect::Stats { attachment_epoch, result }
+            }
+            slash_dispatch::SlashBackgroundRead::Diff { root, args } => {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::cli::diff_presenter::fetch_diff_for_tui(&root, &args)
+                })
+                .await
+                .map_err(|error| format!("Git diff task failed: {error}"))
+                .and_then(|result| result);
+                SlashBackgroundReadEffect::Diff(result)
+            }
+            slash_dispatch::SlashBackgroundRead::ModelInfo { api, auth, owner, name, current, attachment_epoch } => {
+                let result = tokio::time::timeout(
+                    astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT,
+                    crate::cli::session::session_runtime::fetch_admitted_model_catalog(&api, &auth),
+                ).await
+                    .map_err(|_| "Model lookup timed out. Try /model info again.".to_string())
+                    .and_then(|result| result.map_err(|error| format!("Could not load model details. {error}")))
+                    .and_then(|catalog| slash_dispatch::find_model_info(&catalog, &name)
+                        .ok_or_else(|| format!("Could not identify a unique model for '{name}'. Choose one with /model.")))
+                    .map(|model| Box::new(slash_dispatch::model_info_view(&model, current.as_deref())));
+                SlashBackgroundReadEffect::ModelInfo { owner, attachment_epoch, result }
+            }
             slash_dispatch::SlashBackgroundRead::Clipboard {
                 text,
                 success_message,
@@ -2308,18 +2405,10 @@ fn dispatch_slash_background_read(
                     },
                 }
             }
-            slash_dispatch::SlashBackgroundRead::WorkExecution {
-                api,
-                profile,
-                session_id,
-            } => {
-                let token = crate::cli::session::session_runtime::fresh_access_token(
-                    &api,
-                    profile.as_deref(),
-                )
-                .await;
-                let result = match token {
-                    Some(token) => match api.get_work_session_binding(&token, &session_id).await {
+            slash_dispatch::SlashBackgroundRead::WorkExecution { read, session_id } => {
+                let api = &read.api;
+                let result = match read.token().await {
+                    Ok(token) => match api.get_work_session_binding(&token, &session_id).await {
                         Ok(binding) => match api
                             .get_work_branch_execution(&token, &binding.work_id, &binding.branch_id)
                             .await
@@ -2343,30 +2432,19 @@ fn dispatch_slash_background_read(
                         },
                         Err(error) => Err(classify_work_execution_error(error)),
                     },
-                    None => Err(WorkExecutionLoadError::Request(
-                        "Not logged in. Use /login.".to_string(),
-                    )),
+                    Err(error) => Err(WorkExecutionLoadError::Request(error)),
                 };
-                SlashBackgroundReadEffect::WorkExecution(result)
+                SlashBackgroundReadEffect::WorkExecution { scope: read.scope, result }
             }
-            slash_dispatch::SlashBackgroundRead::WorkCatalog {
-                api,
-                profile,
-                cursor,
-            } => {
-                let result = match crate::cli::session::session_runtime::fresh_access_token(
-                    &api,
-                    profile.as_deref(),
-                )
-                .await
-                {
-                    Some(token) => api
+            slash_dispatch::SlashBackgroundRead::WorkCatalog { read, cursor } => {
+                let result = match read.token().await {
+                    Ok(token) => read.api
                         .list_works(&token, cursor.as_ref(), 50)
                         .await
                         .map_err(|error| error.to_string()),
-                    None => Err("Not logged in. Use /login to browse your Work.".to_string()),
+                    Err(error) => Err(error),
                 };
-                SlashBackgroundReadEffect::WorkCatalog { result, cursor }
+                SlashBackgroundReadEffect::WorkCatalog { scope: read.scope, result, cursor }
             }
             slash_dispatch::SlashBackgroundRead::WorkContinue { .. } => {
                 unreachable!("Work continuation is dispatched on its cleanup-aware task set")
@@ -2431,88 +2509,60 @@ fn dispatch_slash_background_read(
                 )
                 .await,
             ),
-            slash_dispatch::SlashBackgroundRead::Memory(request) => match request {
-                slash_dispatch::MemoryReadRequest::Health { api, auth } => {
-                    SlashBackgroundReadEffect::Memory(MemoryReadEffect::Health(
-                        crate::cli::slash::slash_memory::load_memory_health(&api, &auth).await,
-                    ))
-                }
-                slash_dispatch::MemoryReadRequest::List { api, profile, args } => {
-                    let token = crate::cli::session::session_runtime::fresh_access_token(
-                        &api,
-                        profile.as_deref(),
-                    )
-                    .await;
-                    let result = match token {
-                        Some(token) => crate::cli::slash::slash_memory::load_memory_list(
-                            &api, &token, &args,
-                        )
-                        .await,
-                        None => Err("Not logged in. Use /login.".to_string()),
-                    };
-                    SlashBackgroundReadEffect::Memory(MemoryReadEffect::List { args, result })
-                }
-                slash_dispatch::MemoryReadRequest::Show { api, profile, memory_id } => {
-                    let token = crate::cli::session::session_runtime::fresh_access_token(&api, profile.as_deref()).await;
-                    let result = match token {
-                        Some(token) => crate::cli::slash::slash_memory::load_memory_detail(&api, &token, &memory_id).await,
-                        None => Err("Not logged in. Use /login.".to_string()),
-                    };
-                    SlashBackgroundReadEffect::Memory(MemoryReadEffect::Show(result))
-                }
-                slash_dispatch::MemoryReadRequest::Search {
-                    api,
-                    profile,
-                    query,
-                    top_k,
-                } => {
-                    let result = load_memory_search(api, profile, query.clone(), top_k).await;
-                    SlashBackgroundReadEffect::Memory(MemoryReadEffect::Search {
-                        query,
-                        result,
-                    })
-                }
-            },
+            slash_dispatch::SlashBackgroundRead::Memory { read, request } => {
+                use crate::cli::slash::slash_memory;
+                use slash_dispatch::MemoryReadRequest;
+
+                let result = match request {
+                    MemoryReadRequest::Health => MemoryReadEffect::Health(
+                        slash_memory::load_memory_health(&read.api, &read.auth).await,
+                    ),
+                    MemoryReadRequest::List(args) => {
+                        let result = match read.token().await {
+                            Ok(token) => slash_memory::load_memory_list(&read.api, &token, &args).await,
+                            Err(error) => Err(error),
+                        };
+                        MemoryReadEffect::List { args, result }
+                    }
+                    MemoryReadRequest::Show(id) => MemoryReadEffect::Show(match read.token().await {
+                        Ok(token) => slash_memory::load_memory_detail(&read.api, &token, &id).await,
+                        Err(error) => Err(error),
+                    }),
+                    MemoryReadRequest::Search { query, top_k } => {
+                        let result = match read.token().await {
+                            Ok(token) => load_memory_search(&read.api, &token, &query, top_k).await,
+                            Err(error) => Err(error),
+                        };
+                        MemoryReadEffect::Search { query, result }
+                    }
+                };
+                SlashBackgroundReadEffect::Memory { scope: read.scope, result }
+            }
             slash_dispatch::SlashBackgroundRead::MemoryForget { .. } => unreachable!("handled by the durable action owner"),
             slash_dispatch::SlashBackgroundRead::Mcp { manager, action } => {
                 SlashBackgroundReadEffect::Mcp(
-                    slash_dispatch::execute_mcp_read(manager, action).await,
+                    action.command(), slash_dispatch::execute_mcp_read(manager, action).await,
                 )
             }
             slash_dispatch::SlashBackgroundRead::Context {
-                mut breakdown,
-                session_id,
-                journal_dir_override,
+                mut breakdown, history, session_id, journal_dir_override,
             } => {
-                let read_activity = match session_id {
-                    Some(session_id) => {
-                        let result = tokio::task::spawn_blocking(move || {
-                            let _scope = journal_dir_override
-                                .as_deref()
-                                .map(astra_services::session_journal::JournalDirGuard::new);
-                            astra_services::session_journal::read_journal_append_order(&session_id)
-                        })
-                        .await;
-                        match result {
-                            Ok(Ok(events)) => crate::tui::context_panel::model::ReadActivity::Available(
-                                crate::tui::context_panel::model::summarize_session_read_activity(
-                                    &events,
-                                ),
-                            ),
-                            Ok(Err(error)) => crate::tui::context_panel::model::ReadActivity::Unavailable(
-                                format!("local journal could not be read: {error}"),
-                            ),
-                            Err(error) => crate::tui::context_panel::model::ReadActivity::Unavailable(
-                                format!("journal read task failed: {error}"),
-                            ),
-                        }
+                tokio::task::spawn_blocking(move || {
+                    use crate::tui::context_panel::model::{ReadActivity, local_turns, summarize_session_read_activity};
+                    if !history.is_empty() {
+                        breakdown.history.turns = local_turns(slash_dispatch::collect_visible_conversation(&history));
                     }
-                    None => crate::tui::context_panel::model::ReadActivity::Unavailable(
-                        "no durable local session".to_string(),
-                    ),
-                };
-                breakdown.set_read_activity(read_activity);
-                SlashBackgroundReadEffect::Context(breakdown)
+                    let _scope = journal_dir_override.as_deref().map(astra_services::session_journal::JournalDirGuard::new);
+                    let activity = match session_id {
+                        Some(id) => match astra_services::session_journal::read_journal_append_order(&id) {
+                            Ok(events) => ReadActivity::Available(summarize_session_read_activity(&events)),
+                            Err(error) => ReadActivity::Unavailable(format!("local journal could not be read: {error}")),
+                        },
+                        None => ReadActivity::Unavailable("no durable local session".into()),
+                    };
+                    breakdown.set_read_activity(activity);
+                    SlashBackgroundReadEffect::Context(breakdown)
+                }).await.unwrap_or_else(|error| SlashBackgroundReadEffect::Failed { action: "/context", error: error.to_string() })
             }
             slash_dispatch::SlashBackgroundRead::Compact { .. } => {
                 unreachable!("handled by the durable action owner")
@@ -2541,10 +2591,14 @@ fn apply_memory_read_effect(
                     return;
                 }
             };
-            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                "Opened memory health",
-            ));
-            bottom_pane.push_view(Box::new(InfoView::from_plain("Memory Health", lines)));
+            show_read_panel(
+                Box::new(
+                    InfoView::from_plain("Memory Health", lines).with_command("/memory health"),
+                ),
+                "/memory health",
+                bottom_pane,
+                chat_widget,
+            );
         }
         MemoryReadEffect::Health(Err(error)) => {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(format!(
@@ -2578,12 +2632,12 @@ fn apply_memory_read_effect(
                     ));
                     return;
                 };
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    "Opened memory",
-                ));
-                bottom_pane.push_view(Box::new(slash_dispatch::memory_detail_view(
-                    id, content, None,
-                )));
+                show_read_panel(
+                    Box::new(slash_dispatch::memory_detail_view(id, content, None)),
+                    "/memory show",
+                    bottom_pane,
+                    chat_widget,
+                );
             }
             Err(error) => {
                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
@@ -2624,6 +2678,7 @@ fn show_memory_browser(
     let reopen = page
         .as_ref()
         .map(|(args, _)| memory_list_command(args, args.cursor.as_deref()))
+        .or_else(|| query.map(|q| format!("/memory search {q}")))
         .unwrap_or_else(|| "/memory".into());
     for memory in &memories {
         let content = memory
@@ -2660,8 +2715,12 @@ fn show_memory_browser(
         )));
     }
     if items.is_empty() {
-        chat_widget
-            .commit_concurrent_system(history_cell::system::SystemCell::info("No memories found."));
+        let message = if query.is_some() {
+            "No matching memories. Try a shorter query or /memory list."
+        } else {
+            "No memories on this page. Use /memory list to start from the first page."
+        };
+        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
         return;
     }
     let mut header = format!(
@@ -2671,16 +2730,19 @@ fn show_memory_browser(
     if let Some(query) = query {
         header.push_str(&format!(" for: {query}"));
     }
-    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-        "Opened memory browser",
-    ));
-    bottom_pane.push_view(Box::new(
-        ListSelectionView::new(items, Some(header))
-            .with_results(results)
-            .with_footer_hint(
-                "↑↓ select · Enter open or prepare next · Esc close · Type to filter",
-            ),
-    ));
+    show_read_panel(
+        Box::new(
+            ListSelectionView::new(items, Some(header))
+                .with_command("/memory")
+                .with_results(results)
+                .with_footer_hint(
+                    "↑↓ select · Enter open or prepare next · Esc close · Type to filter",
+                ),
+        ),
+        "/memory",
+        bottom_pane,
+        chat_widget,
+    );
 }
 
 fn memory_list_command(
@@ -2698,6 +2760,31 @@ fn memory_list_command(
     command
 }
 
+fn read_panel_can_open(pane: &BottomPane) -> bool {
+    pane.composer.is_empty()
+        && !pane.composer.paste_burst_active()
+        && !pane.has_pending_approvals()
+        && !pane.composer.is_history_search_active()
+        && !pane.has_active_view()
+}
+
+/// A slow read can outlive the gesture that opened it. Never consume
+/// keystrokes intended for a new draft, a picker or an approval.
+fn show_read_panel(
+    view: Box<dyn bottom_pane::view::BottomPaneView>,
+    command: &str,
+    bottom_pane: &mut BottomPane,
+    chat: &mut chat_widget::ChatWidget,
+) {
+    if !read_panel_can_open(bottom_pane) {
+        chat.commit_concurrent_system(history_cell::system::SystemCell::info(format!(
+            "Kept your input in focus. Run {command} again to open the result."
+        )));
+    } else {
+        bottom_pane.push_workbench_input(view);
+    }
+}
+
 fn apply_slash_background_read_effect(
     _selection_available: bool,
     current_attachment_epoch: u64,
@@ -2706,7 +2793,69 @@ fn apply_slash_background_read_effect(
     bottom_pane: &mut BottomPane,
     chat_widget: &mut chat_widget::ChatWidget,
 ) {
+    if let SlashBackgroundReadEffect::WorkExecution { scope, .. }
+    | SlashBackgroundReadEffect::WorkCatalog { scope, .. }
+    | SlashBackgroundReadEffect::Memory { scope, .. } = &effect
+        && !scope.is_current(current_attachment_epoch)
+    {
+        return;
+    }
     match effect {
+        SlashBackgroundReadEffect::Config(Err(error)) => {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error));
+        }
+        SlashBackgroundReadEffect::Config(Ok(config)) => show_read_panel(
+            Box::new(bottom_pane::config_edit_view::ConfigEditView::new(*config)),
+            "/config",
+            bottom_pane,
+            chat_widget,
+        ),
+        SlashBackgroundReadEffect::Stats {
+            attachment_epoch,
+            result,
+        } => {
+            if attachment_epoch != current_attachment_epoch {
+                return;
+            }
+            match result {
+                Ok(view) => show_read_panel(view, "/stats", bottom_pane, chat_widget),
+                Err(error) => chat_widget
+                    .commit_concurrent_system(history_cell::system::SystemCell::error(error)),
+            }
+        }
+        SlashBackgroundReadEffect::ModelInfo {
+            owner,
+            attachment_epoch,
+            result,
+        } => {
+            if attachment_epoch != current_attachment_epoch || !owner.is_current() {
+                return;
+            }
+            match result {
+                Ok(view) => show_read_panel(view, "/model info", bottom_pane, chat_widget),
+                Err(error) => chat_widget
+                    .commit_concurrent_system(history_cell::system::SystemCell::error(error)),
+            }
+        }
+        SlashBackgroundReadEffect::Diff(Ok((scope, text))) => {
+            if text.trim().is_empty() {
+                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
+                    "No Git changes in this scope.",
+                ));
+            } else {
+                show_read_panel(
+                    Box::new(slash_dispatch::diff_info_view(&scope, &text)),
+                    "/diff",
+                    bottom_pane,
+                    chat_widget,
+                );
+            }
+        }
+        SlashBackgroundReadEffect::Diff(Err(error)) => {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(format!(
+                "Git diff unavailable: {error}"
+            )));
+        }
         SlashBackgroundReadEffect::SessionStatus {
             attachment_epoch,
             result,
@@ -2734,14 +2883,7 @@ fn apply_slash_background_read_effect(
         SlashBackgroundReadEffect::Clipboard {
             success_message,
             result,
-        } => match result {
-            Ok(()) => chat_widget.commit_concurrent_system(
-                history_cell::system::SystemCell::response(success_message),
-            ),
-            Err(error) => chat_widget.commit_concurrent_system(
-                history_cell::system::SystemCell::error(format!("Copy failed: {error}")),
-            ),
-        },
+        } => chat_widget.commit_concurrent_system(clipboard_notice(result, success_message)),
         SlashBackgroundReadEffect::Worktrees(entries) if entries.is_empty() => {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
                 "No worktrees found (or `git worktree list` failed).",
@@ -2749,12 +2891,14 @@ fn apply_slash_background_read_effect(
         }
         SlashBackgroundReadEffect::Worktrees(entries) => {
             use crate::tui::bottom_pane::worktrees_view::WorktreesView;
-            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                "Opened worktrees",
-            ));
-            bottom_pane.push_view(Box::new(WorktreesView::new(
-                crate::tui::worktrees::WorktreeList::new(entries),
-            )));
+            show_read_panel(
+                Box::new(WorktreesView::new(
+                    crate::tui::worktrees::WorktreeList::new(entries),
+                )),
+                "/worktrees",
+                bottom_pane,
+                chat_widget,
+            );
         }
         SlashBackgroundReadEffect::Timeline {
             session_id,
@@ -2768,22 +2912,26 @@ fn apply_slash_background_read_effect(
                 ));
             } else {
                 use crate::tui::bottom_pane::timeline_view::TimelineView;
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    "Opened timeline",
-                ));
-                bottom_pane.push_view(Box::new(TimelineView::new(timeline)));
+                show_read_panel(
+                    Box::new(TimelineView::new(timeline)),
+                    "/timeline",
+                    bottom_pane,
+                    chat_widget,
+                );
             }
         }
-        SlashBackgroundReadEffect::WorkExecution(result) => match result {
+        SlashBackgroundReadEffect::WorkExecution { result, .. } => match result {
             Ok(surface) => {
                 let title = format!(
                     "Work execution · {}",
                     &surface.session_id[..surface.session_id.len().min(8)]
                 );
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    "Opened Work execution",
-                ));
-                bottom_pane.push_view(Box::new(work_execution_view(surface, &title)));
+                show_read_panel(
+                    Box::new(work_execution_view(surface, &title)),
+                    "/work execution",
+                    bottom_pane,
+                    chat_widget,
+                );
             }
             Err(WorkExecutionLoadError::SessionNotBound) => {
                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
@@ -2796,7 +2944,11 @@ fn apply_slash_background_read_effect(
                 ));
             }
         },
-        SlashBackgroundReadEffect::WorkCatalog { result, cursor } => match result {
+        SlashBackgroundReadEffect::WorkCatalog {
+            scope,
+            result,
+            cursor,
+        } => match result {
             Ok(page) if page.entries.is_empty() => {
                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
                     "No tracked Work yet. Start one here with `/work start <goal>` — for example, `/work start Fix the flaky API test`.",
@@ -2832,26 +2984,31 @@ fn apply_slash_background_read_effect(
                         is_current: false,
                     });
                     results.push(bottom_pane::view::ViewResult::WorkCatalogNextPage {
+                        scope,
                         cursor: next_cursor,
                     });
                 }
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    if cursor.is_some() {
-                        "Opened older Work · choose a task to view or continue"
-                    } else {
-                        "Opened Work · choose a task to view or continue"
-                    },
-                ));
-                bottom_pane.push_view(Box::new(
-                    ListSelectionView::new(
-                        items,
-                        Some("Your Work · choose a task, then View or Continue".to_string()),
-                    )
-                    .with_results(results)
-                    .with_footer_hint(
-                        "↑↓ choose · type to filter · Enter view actions · Esc close",
+                let title = if cursor.is_some() {
+                    "Older Work"
+                } else {
+                    "Your Work"
+                };
+                show_read_panel(
+                    Box::new(
+                        ListSelectionView::new(
+                            items,
+                            Some(format!("{title} · choose a task, then View or Continue")),
+                        )
+                        .with_command("/work")
+                        .with_results(results)
+                        .with_footer_hint(
+                            "↑↓ choose · type to filter · Enter view actions · Esc close",
+                        ),
                     ),
-                ));
+                    "/work",
+                    bottom_pane,
+                    chat_widget,
+                );
             }
             Err(error) => {
                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
@@ -2939,22 +3096,24 @@ fn apply_slash_background_read_effect(
                 ));
             } else {
                 use crate::tui::bottom_pane::session_picker_view::SessionPickerView;
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    "Opened session picker",
-                ));
-                bottom_pane.push_view(Box::new(SessionPickerView::new(discovery)));
+                show_read_panel(
+                    Box::new(SessionPickerView::new(discovery)),
+                    "/resume",
+                    bottom_pane,
+                    chat_widget,
+                );
             }
         }
         SlashBackgroundReadEffect::SessionHub {
             snapshot,
             workspace,
         } => {
-            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                "Opened session overview",
-            ));
-            bottom_pane.push_view(Box::new(slash_dispatch::session_hub_view(
-                *snapshot, *workspace,
-            )));
+            show_read_panel(
+                Box::new(slash_dispatch::session_hub_view(*snapshot, *workspace)),
+                "/session",
+                bottom_pane,
+                chat_widget,
+            );
         }
         SlashBackgroundReadEffect::SessionAnalysis { session_id, result } => match result {
             Ok(events) if events.is_empty() => {
@@ -2963,14 +3122,12 @@ fn apply_slash_background_read_effect(
                 ));
             }
             Ok(events) => {
-                let session_short = &session_id[..session_id.len().min(8)];
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    format!("Opened session analysis · {session_short}"),
-                ));
-                bottom_pane.push_view(Box::new(slash_dispatch::session_analysis_view(
-                    &session_id,
-                    &events,
-                )));
+                show_read_panel(
+                    Box::new(slash_dispatch::session_analysis_view(&session_id, &events)),
+                    "/session analyze",
+                    bottom_pane,
+                    chat_widget,
+                );
             }
             Err(error) => {
                 chat_widget
@@ -2980,16 +3137,19 @@ fn apply_slash_background_read_effect(
         SlashBackgroundReadEffect::Reflection(result) => match result {
             Ok(crate::cli::slash::slash_state::ReflectSurface::Diff { body }) => {
                 use crate::tui::bottom_pane::info_view::InfoView;
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                    "Opened session reflection delta",
-                ));
-                bottom_pane.push_view(Box::new(
-                    InfoView::from_plain(
-                        "Reflection · Session Delta",
-                        body.lines().map(str::to_owned).collect(),
-                    )
-                    .with_primary_workspace(),
-                ));
+                show_read_panel(
+                    Box::new(
+                        InfoView::from_plain(
+                            "Reflection · Session Delta",
+                            body.lines().map(str::to_owned).collect(),
+                        )
+                        .with_command("/reflect diff")
+                        .with_primary_workspace(),
+                    ),
+                    "/reflect diff",
+                    bottom_pane,
+                    chat_widget,
+                );
             }
             Ok(crate::cli::slash::slash_state::ReflectSurface::Report { source, body, .. }) => {
                 match crate::cli::slash::slash_state::parse_reflection_report(&body) {
@@ -3003,13 +3163,16 @@ fn apply_slash_background_read_effect(
                             "durable server observation"
                         }
                     };
-                        chat_widget.commit_concurrent_system(
-                            history_cell::system::SystemCell::response("Opened session reflection"),
+                        show_read_panel(
+                            Box::new(
+                                InfoView::from_reflection("Reflection", provenance, report)
+                                    .with_command("/reflect")
+                                    .with_primary_workspace(),
+                            ),
+                            "/reflect",
+                            bottom_pane,
+                            chat_widget,
                         );
-                        bottom_pane.push_view(Box::new(
-                            InfoView::from_reflection("Reflection", provenance, report)
-                                .with_primary_workspace(),
-                        ));
                     }
                     Err(error) => {
                         chat_widget.commit_concurrent_system(
@@ -3023,7 +3186,7 @@ fn apply_slash_background_read_effect(
                     .commit_concurrent_system(history_cell::system::SystemCell::error(error));
             }
         },
-        SlashBackgroundReadEffect::Memory(effect) => {
+        SlashBackgroundReadEffect::Memory { result: effect, .. } => {
             apply_memory_read_effect(effect, bottom_pane, chat_widget);
         }
         SlashBackgroundReadEffect::MemoryForget {
@@ -3045,16 +3208,23 @@ fn apply_slash_background_read_effect(
             };
             chat_widget.commit_concurrent_system(cell);
         }
-        SlashBackgroundReadEffect::Mcp(body) => {
-            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(body));
+        SlashBackgroundReadEffect::Mcp(command, body) => {
+            let view = bottom_pane::info_view::InfoView::from_plain(
+                "Model Context Protocol",
+                body.lines().map(|line| format!("  {line}")).collect(),
+            )
+            .with_command(command);
+            show_read_panel(Box::new(view), command, bottom_pane, chat_widget);
         }
         SlashBackgroundReadEffect::Context(breakdown) => {
             use crate::tui::bottom_pane::context_panel_view::ContextPanelView;
 
-            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                "Opened context panel",
-            ));
-            bottom_pane.push_view(Box::new(ContextPanelView::new(*breakdown)));
+            show_read_panel(
+                Box::new(ContextPanelView::new(*breakdown)),
+                "/context",
+                bottom_pane,
+                chat_widget,
+            );
         }
         SlashBackgroundReadEffect::Compact {
             session_id,
@@ -3131,6 +3301,116 @@ fn apply_slash_background_read_effect(
             )));
         }
     }
+}
+
+fn handle_work_selection(
+    result: &bottom_pane::view::ViewResult,
+    plan_task_observer: &mut crate::tui::plan_task_observer::PlanTaskObserver,
+    task_board: &task_board_observer::TaskBoardObserver,
+    board_user_pin: &mut Option<bool>,
+    board_expanded: &mut bool,
+    bottom_pane: &mut BottomPane,
+    chat_widget: &mut chat_widget::ChatWidget,
+) -> bool {
+    // Work catalog result → ask for an explicit action. Opening a
+    // Work never resumes its hidden Session or changes the
+    // current conversation; the user chooses observation or a
+    // canonical Work continuation as a separate step.
+    if let bottom_pane::view::ViewResult::WorkSelection {
+        work_id,
+        branch_id,
+        goal,
+        graph_revision,
+    } = result
+    {
+        use crate::tui::bottom_pane::list_selection_view::{ListSelectionView, SelectionItem};
+        let action_items = vec![
+            SelectionItem {
+                name: "Observe Work".to_string(),
+                description: Some(
+                    "Show its task graph here; keep this Session unchanged".to_string(),
+                ),
+                is_current: true,
+            },
+            SelectionItem {
+                name: "Continue this Work".to_string(),
+                description: Some("Send a new instruction to the Work branch".to_string()),
+                is_current: false,
+            },
+        ];
+        let action_results = vec![
+            bottom_pane::view::ViewResult::WorkAction {
+                work_id: work_id.clone(),
+                branch_id: branch_id.clone(),
+                goal: goal.clone(),
+                graph_revision: *graph_revision,
+                action: bottom_pane::view::WorkSelectionAction::Observe,
+            },
+            bottom_pane::view::ViewResult::WorkAction {
+                work_id: work_id.clone(),
+                branch_id: branch_id.clone(),
+                goal: goal.clone(),
+                graph_revision: *graph_revision,
+                action: bottom_pane::view::WorkSelectionAction::Continue,
+            },
+        ];
+        bottom_pane.push_view(Box::new(
+            ListSelectionView::new(
+                action_items,
+                Some(format!(
+                    "Work {} · branch {}",
+                    crate::tui::truncate_ellipsis(work_id, 16),
+                    crate::tui::truncate_ellipsis(branch_id, 16),
+                )),
+            )
+            .with_results(action_results)
+            .with_command("/work")
+            .with_footer_hint("↑↓ choose · Enter confirm · Esc back"),
+        ));
+    } else if let bottom_pane::view::ViewResult::WorkAction {
+        work_id,
+        branch_id,
+        goal,
+        graph_revision,
+        action,
+    } = result
+    {
+        match action {
+            bottom_pane::view::WorkSelectionAction::Observe => {
+                if plan_task_observer.select_work(work_id, branch_id, *graph_revision) {
+                    task_board.reveal_completed_for_review();
+                    *board_user_pin = Some(true);
+                    *board_expanded = true;
+                    chat_widget.commit_concurrent_system(
+                        history_cell::system::SystemCell::response(format!(
+                            "Observing Work · {} · read-only",
+                            goal
+                        )),
+                    );
+                    plan_task_observer.maybe_refresh();
+                } else {
+                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
+                        "This Work selection was incomplete. Open `/work` and choose it again.",
+                    ));
+                }
+            }
+            bottom_pane::view::WorkSelectionAction::Continue => {
+                // Keep the continuation explicit and editable. The
+                // actual Work turn is submitted only after the user
+                // writes a message and presses Enter.
+                bottom_pane.start_composer_draft(&format!("/work continue {} ", work_id));
+                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
+                    format!(
+                        "Continue Work · {} · write the next instruction, then press Enter",
+                        goal
+                    ),
+                ));
+            }
+        }
+    } else {
+        return false;
+    }
+    true
 }
 
 fn format_work_catalog_entry(entry: &astra_thin_client::WorkCatalogEntryV1) -> String {
@@ -3239,7 +3519,9 @@ fn work_execution_view(
         "handoff",
         "Use the Web Work card to move to another Edge.".into(),
     ));
-    InfoView::from_key_value(title, pairs).with_primary_workspace()
+    InfoView::from_key_value(title, pairs)
+        .with_primary_workspace()
+        .with_command("/work execution")
 }
 
 fn should_reset_agent_scope(previous: Option<&str>, next: Option<&str>) -> bool {
@@ -3847,7 +4129,9 @@ fn should_start_queued_followups(
 fn slash_result_releases_followups(result: &slash_dispatch::SlashResult) -> bool {
     matches!(
         result,
-        slash_dispatch::SlashResult::Handled | slash_dispatch::SlashResult::OpenWorkTasks
+        slash_dispatch::SlashResult::Handled
+            | slash_dispatch::SlashResult::OpenWorkTasks
+            | slash_dispatch::SlashResult::RefreshSkills
     )
 }
 
@@ -5374,13 +5658,21 @@ fn handle_agent_monitor_shortcut(
     {
         return false;
     }
+    open_live_agents(chat_widget, bottom_pane, frame_requester);
+    true
+}
+
+fn open_live_agents(
+    chat_widget: &mut chat_widget::ChatWidget,
+    bottom_pane: &mut BottomPane,
+    frame_requester: &FrameRequester,
+) {
     if !reopen_agents_view(chat_widget, bottom_pane, frame_requester) {
         chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
             "No agent runs yet. Active and recent delegated work will appear here.".to_string(),
         ));
     }
     frame_requester.schedule_frame();
-    true
 }
 
 /// Switch retained root/agent conversations without first reopening the run
@@ -5442,8 +5734,8 @@ fn refresh_open_transcript_view(
 fn refresh_skill_popup(
     registry: &astra_runtime::skills::UnifiedSkillRegistry,
     bottom_pane: &mut BottomPane,
-) {
-    let skill_items = registry
+) -> usize {
+    let mut skill_items: Vec<_> = registry
         .all_manifests()
         .into_iter()
         .filter(|manifest| manifest.user_invocable)
@@ -5453,7 +5745,10 @@ fn refresh_skill_popup(
             source: manifest.source.as_str().to_string(),
         })
         .collect();
+    skill_items.sort_by(|a, b| a.name.cmp(&b.name));
+    let count = skill_items.len();
     bottom_pane.set_skill_items(skill_items);
+    count
 }
 
 fn apply_external_capability_discovery(
@@ -5464,12 +5759,13 @@ fn apply_external_capability_discovery(
     registry: &astra_runtime::skills::UnifiedSkillRegistry,
     bottom_pane: &mut BottomPane,
     chat_widget: &mut chat_widget::ChatWidget,
+    requested: bool,
 ) {
-    refresh_skill_popup(registry, bottom_pane);
+    let ready = refresh_skill_popup(registry, bottom_pane);
     match completion {
         Ok(report) => {
             let mut sources = std::collections::BTreeSet::new();
-            let ready = match report.skills {
+            match report.skills {
                 Ok(skills) => {
                     for failure in skills.failures {
                         sources.insert(failure.source.as_str().to_string());
@@ -5479,12 +5775,10 @@ fn apply_external_capability_discovery(
                             "external skill provider unavailable"
                         );
                     }
-                    skills.registered.len()
                 }
                 Err(error) => {
                     sources.insert("catalog".to_string());
                     tracing::warn!(%error, "external skill discovery could not update");
-                    registry.len()
                 }
             };
             if !report.mcp_failures.is_empty() {
@@ -5498,6 +5792,18 @@ fn apply_external_capability_discovery(
                 }
             }
             if sources.is_empty() {
+                if requested {
+                    let summary = match ready {
+                        0 => "No skills available to activate in this workspace.".to_owned(),
+                        1 => "1 skill available. Open /skill to use it.".to_owned(),
+                        n => format!("{n} skills available. Open /skill to browse."),
+                    };
+                    chat_widget.commit_concurrent_system(
+                        history_cell::system::SystemCell::response(format!(
+                            "Skill catalog refreshed. {summary} Connected MCP sources use cached skills."
+                        )),
+                    );
+                }
                 return;
             }
             let sources = sources.into_iter().collect::<Vec<_>>().join(", ");
@@ -5506,7 +5812,7 @@ fn apply_external_capability_discovery(
             ));
         }
         Err(error) => chat_widget.commit_ephemeral_warning(format!(
-            "Skill discovery task stopped unexpectedly · existing local skills remain ready · {error}"
+            "Skill discovery task stopped unexpectedly · retry with /skill refresh · {error}"
         )),
     }
 }
@@ -5951,7 +6257,7 @@ enum AgentWorkbenchOutcome {
     },
     Clipboard {
         success_message: String,
-        result: Result<(), String>,
+        result: Result<crate::cli::clipboard::ClipboardDelivery, String>,
     },
     LocalJournalRuns {
         session_id: String,
@@ -6612,14 +6918,7 @@ fn drain_agent_workbench_outcomes(
             AgentWorkbenchOutcome::Clipboard {
                 success_message,
                 result,
-            } => match result {
-                Ok(()) => chat_widget.commit_concurrent_system(
-                    history_cell::system::SystemCell::response(success_message),
-                ),
-                Err(error) => chat_widget.commit_concurrent_system(
-                    history_cell::system::SystemCell::error(format!("Copy failed: {error}")),
-                ),
-            },
+            } => chat_widget.commit_concurrent_system(clipboard_notice(result, success_message)),
             AgentWorkbenchOutcome::LocalJournalRuns { session_id, runs } => {
                 if active_session_id == Some(session_id.as_str()) {
                     chat_widget.reconcile_local_agent_journal_runs(&runs);
@@ -7004,23 +7303,11 @@ impl PendingActivePlan {
     }
 }
 
-fn active_plan_command(text: &str) -> Option<&str> {
-    let slash_dispatch::SubmissionInput::Command(command) = slash_dispatch::parse_submission(text)
-    else {
-        return None;
-    };
-    if command.trim() == "/plan" {
-        Some("")
-    } else {
-        slash_plan_goal(command)
-    }
-}
-
 /// Preserve the user's command locally, and translate it only at the model
 /// boundary after Plan mode has actually been applied.
 fn active_plan_guidance(text: &str) -> Option<String> {
     Some(crate::cli::slash::slash_plan::planning_guidance(
-        active_plan_command(text)?,
+        slash_plan_goal(text)?,
     ))
 }
 
@@ -9530,6 +9817,7 @@ enum SubmissionProjection<'a> {
 fn submission_projection(text: &str) -> SubmissionProjection<'_> {
     match slash_dispatch::parse_submission(text) {
         slash_dispatch::SubmissionInput::Command(text) => match slash_plan_goal(text) {
+            Some("") => SubmissionProjection::Conversation(text.trim()),
             Some(goal) => SubmissionProjection::Conversation(goal),
             None => SubmissionProjection::LocalAction(text),
         },
@@ -10151,6 +10439,9 @@ pub(crate) async fn run_tui_session(
         .await
     });
     let mut external_skill_discovery_pending = true;
+    // Only explicit refreshes should announce success. Binding feedback to
+    // this task ID prevents a later sign-in from inheriting the request.
+    let mut skill_refresh_request = None;
 
     // ── TUI mode overrides ──────────────────────────────────────────────
     let (tui_tx, mut tui_rx) = stream_bridge::create_channels();
@@ -10350,10 +10641,6 @@ pub(crate) async fn run_tui_session(
     // staleness window that the tick-based self-healing had.
     bottom_pane.footer.set_mode_mirror(perm_mode_mirror.clone());
 
-    // Seed the popup from the process-local baseline. External results update
-    // this same projection through the event loop when they converge.
-    refresh_skill_popup(&skill_registry, &mut bottom_pane);
-
     // Load slash-command catalog for the inline `/` menu.
     {
         let slash_items: Vec<slash_menu::SlashItem> = crate::cli::command_registry::tui_commands()
@@ -10369,6 +10656,8 @@ pub(crate) async fn run_tui_session(
             })
             .collect();
         bottom_pane.set_slash_items(slash_items);
+        // Seed both the `$` popup and /skill info with the local baseline.
+        refresh_skill_popup(&skill_registry, &mut bottom_pane);
 
         // Dynamic MCP completions arrive through `StartupUiEffect` once the
         // manager lock is available. The static command catalog is enough to
@@ -11966,7 +12255,7 @@ pub(crate) async fn run_tui_session(
                                 }
 
                                 let mut inline_chat_submit = None;
-                                if let Some(plan_goal) = continuation.is_none().then(|| active_plan_command(&text)).flatten() {
+                                if let Some(plan_goal) = continuation.is_none().then(|| slash_plan_goal(&text)).flatten() {
                                     let before = capture_plan_mode_ui_snapshot(&state);
                                     crate::cli::slash::slash_plan::ensure_local_plan_mode(
                                         &mut state,
@@ -12020,6 +12309,21 @@ pub(crate) async fn run_tui_session(
                                     match result {
                                         slash_dispatch::SlashResult::Handled => {}
                                         slash_dispatch::SlashResult::Deferred => {}
+                                        slash_dispatch::SlashResult::RefreshSkills => {
+                                            let message = if external_skill_discovery_pending {
+                                                "Skill discovery already in progress…"
+                                            } else {
+                                                external_skill_discovery = tokio::spawn(
+                                                    crate::cli::session::session_runtime::discover_external_pipeline_capabilities(
+                                                        skill_registry.clone(), mcp_manager.clone(),
+                                                    ),
+                                                );
+                                                external_skill_discovery_pending = true;
+                                                "Refreshing skill catalog…"
+                                            };
+                                            skill_refresh_request = Some(external_skill_discovery.id());
+                                            chat_widget.commit_system(history_cell::system::SystemCell::response(message));
+                                        }
                                         slash_dispatch::SlashResult::Authenticate { register } => {
                                             if background_registry.running_count() > 0 || work_start_in_flight
                                                 || crate::cli::auth_flow::ensure_authentication_can_rebind(&state).is_err() {
@@ -12363,6 +12667,8 @@ pub(crate) async fn run_tui_session(
                                     let turn_model_epoch = state.session_attachment_epoch;
                                     let turn_model_owner = queued_owner.unwrap_or_else(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot);
                                     let mut staged_model: Option<NextModelSelection> = None;
+                                    // Only the last saved defaults apply to the next turn.
+                                    let mut saved_defaults = None;
                                     let mut pending_active_plan: Option<PendingActivePlan> = None;
                                     let mut applied_active_plan = false;
                                     let mut delivery_details_requested = false;
@@ -12411,6 +12717,15 @@ pub(crate) async fn run_tui_session(
                                             state.active_work_registry.clone();
                                         let active_session_hub_snapshot =
                                             slash_dispatch::session_hub_snapshot(&state);
+                                        let active_skills = state.unified_skill_registry.clone();
+                                        let active_mcp = state.mcp_manager.clone();
+                                        // Hold immutable text by reference, even when streaming starts
+                                        // before the UI can service the next command.
+                                        let completed_reply = state.last_response.clone();
+                                        let active_instructions = state.project_instructions.clone();
+                                        let active_rules = state.perm_manager.rules_summary();
+                                        let active_inspection = crate::tui::inspection::inspect_workbench(&state);
+                                        let active_stats = slash_dispatch::turn_stats(&state);
                                         let turn_session_id = state.session_id.clone();
                                         let turn_worktree_owner = state.worktree_owner.clone();
                                         let turn_session_attachment_epoch = state.session_attachment_epoch;
@@ -12608,12 +12923,7 @@ pub(crate) async fn run_tui_session(
                                                     &intent,
                                                     &mut bottom_pane, &mut chat_widget, &mut permission_control,
                                                 ));
-                                                foreground_wait_control_for_ctrl_b.release_dispatched();
-                                                set_bash_background_hint_enabled(
-                                                    &mut chat_widget,
-                                                    &mut status_indicator,
-                                                    should_show_ctrl_b_background_hint(foreground_wait_control_for_ctrl_b.is_active()),
-                                                );
+                                                // Changing mode must not detach a running tool. Ctrl+B owns that gesture.
                                                 guidance_dispatch_needed = true;
                                                 frame_requester.schedule_frame();
                                             }
@@ -12939,18 +13249,11 @@ pub(crate) async fn run_tui_session(
                                                                 frame_requester.schedule_frame();
                                                                 continue;
                                                             }
-                                                            match handle_global_key_action(
-                                                                k,
-                                                                &mut guard,
-                                                                &mut bottom_pane,
-                                                                &frame_requester,
-                                                            ) {
-                                                                Some(GlobalKeyHandling::Handled) => continue,
-                                                                Some(GlobalKeyHandling::OpenRootTranscript) => {
-                                                                    let terminal_size = guard.terminal.size().ok();
+                                                            let open_live_transcript = |guard: &mut TerminalGuard, chat_widget: &chat_widget::ChatWidget, bottom_pane: &mut BottomPane| {
+                                                                let terminal_size = guard.terminal.size().ok();
                                                                     open_root_transcript_workspace(
-                                                                        &chat_widget,
-                                                                        &mut bottom_pane,
+                                                                        chat_widget,
+                                                                        bottom_pane,
                                                                         terminal_size.map(|size| size.width).unwrap_or(80),
                                                                         terminal_size.map(|size| size.height).unwrap_or(0),
                                                                         ViewActionBackends {
@@ -12966,6 +13269,16 @@ pub(crate) async fn run_tui_session(
                                                                         },
                                                                         &frame_requester,
                                                                     );
+                                                            };
+                                                            match handle_global_key_action(
+                                                                k,
+                                                                &mut guard,
+                                                                &mut bottom_pane,
+                                                                &frame_requester,
+                                                            ) {
+                                                                Some(GlobalKeyHandling::Handled) => continue,
+                                                                Some(GlobalKeyHandling::OpenRootTranscript) => {
+                                                                    open_live_transcript(&mut guard, &chat_widget, &mut bottom_pane);
                                                                     continue;
                                                                 }
                                                                 None => {}
@@ -13051,6 +13364,13 @@ pub(crate) async fn run_tui_session(
                                                             // Enter queues a user intent against the active run.
                                                             // Ctrl+C interrupts.
                                                             let action = bottom_pane.handle_session_key_at(k, input_at, chat_widget.history());
+                                                            // Reopen read-only parents through the same dispatcher.
+                                                            let action = match action {
+                                                                BottomPaneAction::ViewCompleted { result: None, reopen: Some(cmd) }
+                                                                    if matches!(slash_dispatch::resolved_slash(&cmd), ("/memory" | "/instructions", _)) =>
+                                                                        BottomPaneAction::SubmitInput(cmd),
+                                                                action => action,
+                                                            };
                                                             if queue_explicit_active_followup(
                                                                 &action,
                                                                 &mut bottom_pane
@@ -13188,6 +13508,30 @@ pub(crate) async fn run_tui_session(
                                                                                 continue;
                                                                             }
                                                                         }
+                                                                        if let ("/stats", args) = slash_dispatch::resolved_slash(&queued_text) {
+                                                                            if let Some(action) = slash_dispatch::stats_command(
+                                                                                args,
+                                                                                slash_dispatch::StatsSource::Active {
+                                                                                    snapshot: &active_session_hub_snapshot,
+                                                                                    stats: &active_stats,
+                                                                                    session_id: chat_widget.session_id().to_owned(),
+                                                                                    attachment_epoch: live_session_attachment_epoch,
+                                                                                },
+                                                                                &mut bottom_pane,
+                                                                                &mut chat_widget,
+                                                                            ) {
+                                                                                background_reads.dispatch(
+                                                                                    action,
+                                                                                    slash_background_read_tx.clone(),
+                                                                                    work_continue_progress_tx.clone(),
+                                                                                    &mut durable_action_tasks,
+                                                                                    &mut chat_widget,
+                                                                                );
+                                                                            }
+                                                                            flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                                                            frame_requester.schedule_frame();
+                                                                            continue;
+                                                                        }
                                                                         if slash_dispatch::requests_tool_delivery_details(&queued_text) {
                                                                             if !delivery_details_requested {
                                                                                 delivery_details_requested = true;
@@ -13200,37 +13544,40 @@ pub(crate) async fn run_tui_session(
                                                                             }
                                                                             continue;
                                                                         }
-                                                                        if let Some(action) =
-                                                                            slash_dispatch::active_run_concurrent_read(
-                                                                                &queued_text,
-                                                                                &active_session_hub_snapshot,
-                                                                                || {
-                                                                                    let session_id = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone().unwrap_or_default();
-                                                                                    let auth = preinstalled_run_control.admitted_auth().borrow().clone()
-                                                                                        .or_else(|| crate::cli::session::session_runtime::capture_presented_auth(profile, &turn_model_owner));
-                                                                                    slash_dispatch::session_status_read(api, session_id, live_session_attachment_epoch, profile, auth)
-                                                                                },
-                                                                            )
-                                                                        {
-                                                                            commit_submission_projection(
-                                                                                &mut chat_widget,
-                                                                                &queued_text,
-                                                                                0,
-                                                                            );
-                                                                            background_reads.dispatch(
-                                                                                action,
-                                                                                slash_background_read_tx.clone(),
-                                                                                work_continue_progress_tx.clone(),
-                                                                                &mut durable_action_tasks,
-                                                                                &mut chat_widget,
-                                                                            );
-                                                                            flush_chat_widget(
-                                                                                &mut guard,
-                                                                                &mut chat_widget,
-                                                                                w,
-                                                                            );
-                                                                            frame_requester.schedule_frame();
-                                                                            continue;
+                                                                        let (command, args) = slash_dispatch::resolved_slash(&queued_text);
+                                                                        if !command.is_empty() {
+                                                                            let bound_session = astra_core::sync_poison::recover_mutex_lock(&turn_bound_session).clone();
+                                                                            let session_id = bound_session.as_deref().or(turn_session_id.as_deref());
+                                                                            let result = slash_dispatch::dispatch_panel(command, args, &mut slash_dispatch::PanelContext {
+                                                                                api: turn_api, profile, session_id, attachment_epoch: live_session_attachment_epoch, owner: &turn_model_owner,
+                                                                                auth: &|| preinstalled_run_control.admitted_auth().borrow().clone()
+                                                                                    .or_else(|| crate::cli::session::session_runtime::capture_presented_auth(profile, &turn_model_owner)),
+                                                                                during_turn: true, hub: &|| active_session_hub_snapshot.during_turn(session_id),
+                                                                                skills: &active_skills, mcp_manager: &active_mcp, model: turn_model_choice.as_ref(),
+                                                                                last_response: completed_reply.as_deref(),
+                                                                                instructions: active_instructions.as_deref(),
+                                                                                rules: &|| active_rules.clone(),
+                                                                                inspection: &|| active_inspection.clone(),
+                                                                                bottom_pane: &mut bottom_pane, chat_widget: &mut chat_widget, width: w,
+                                                                            });
+                                                                            if let Some(result) = result {
+                                                                                match result {
+                                                                                    slash_dispatch::SlashResult::BackgroundRead(action) => background_reads.dispatch(
+                                                                                        *action, slash_background_read_tx.clone(), work_continue_progress_tx.clone(),
+                                                                                        &mut durable_action_tasks, &mut chat_widget,
+                                                                                    ),
+                                                                                    slash_dispatch::SlashResult::OpenWorkTasks => {
+                                                                                        plan_task_observer.rebind_session(session_id);
+                                                                                        open_work_task_surface(&task_board, Some(&plan_task_observer), &mut board_expanded, &mut board_user_pin, &frame_requester);
+                                                                                    }
+                                                                                    slash_dispatch::SlashResult::Handled => {}
+                                                                                    _ => unreachable!("panel dispatch cannot change the active session"),
+                                                                                }
+                                                                                bottom_pane.sync_popups();
+                                                                                flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                                                                frame_requester.schedule_frame();
+                                                                                continue;
+                                                                            }
                                                                         }
                                                                         if handle_active_run_background_tasks_command(
                                                                             &queued_text,
@@ -13251,13 +13598,27 @@ pub(crate) async fn run_tui_session(
                                                                             frame_requester.schedule_frame();
                                                                             continue;
                                                                         }
-                                                                        if slash_dispatch::open_active_help(&queued_text, &mut bottom_pane, &mut chat_widget) {
+                                                                        // These views already follow the live turn via their keyboard shortcuts.
+                                                                        match slash_dispatch::resolved_slash(&queued_text) {
+                                                                            ("/history", "") | ("/session", "history") => {
+                                                                                open_live_transcript(&mut guard, &chat_widget, &mut bottom_pane);
+                                                                                continue;
+                                                                            }
+                                                                            ("/agent", "" | "list") => {
+                                                                                open_live_agents(&mut chat_widget, &mut bottom_pane, &frame_requester);
+                                                                                continue;
+                                                                            }
+                                                                            _ => {}
+                                                                        }
+                                                                        if slash_dispatch::open_active_local_view(
+                                                                            &queued_text, &mut bottom_pane, &mut chat_widget, &active_session_hub_snapshot, w,
+                                                                        ) {
                                                                             bottom_pane.sync_popups();
                                                                             flush_chat_widget(&mut guard, &mut chat_widget, w);
                                                                             frame_requester.schedule_frame();
                                                                             continue;
                                                                         }
-                                                                        if let Some(wire_text) = active_plan_guidance(&queued_text) {
+                                                                        if output_settled_at.is_none() && !guidance_admission_closed && let Some(wire_text) = active_plan_guidance(&queued_text) {
                                                                             let waits_for_earlier = bottom_pane.has_pending_turn_guidance(&turn_submission_id)
                                                                                 || bottom_pane.queued_next_turn_submission_count() > 0;
                                                                             let intent_id = format!("intent_{}", uuid::Uuid::now_v7().simple());
@@ -13451,6 +13812,56 @@ pub(crate) async fn run_tui_session(
                                                                         guidance_dispatch_needed = true;
                                                                     }
                                                                     BottomPaneAction::ViewCompleted {
+                                                                        result: Some(bottom_pane::view::ViewResult::Stats(panel)), ..
+                                                                    } => {
+                                                                        background_reads.dispatch(
+                                                                            slash_dispatch::stats_read(
+                                                                                panel,
+                                                                                slash_dispatch::StatsSource::Active {
+                                                                                    snapshot: &active_session_hub_snapshot,
+                                                                                    stats: &active_stats,
+                                                                                    session_id: chat_widget.session_id().to_owned(),
+                                                                                    attachment_epoch: live_session_attachment_epoch,
+                                                                                },
+                                                                            ),
+                                                                            slash_background_read_tx.clone(),
+                                                                            work_continue_progress_tx.clone(),
+                                                                            &mut durable_action_tasks,
+                                                                            &mut chat_widget,
+                                                                        );
+                                                                        frame_requester.schedule_frame();
+                                                                    }
+                                                                    BottomPaneAction::ViewCompleted {
+                                                                        result: None,
+                                                                        reopen: Some(cmd),
+                                                                    } if cmd == "/stats" => {
+                                                                        bottom_pane.push_view(Box::new(slash_dispatch::stats_picker()));
+                                                                        frame_requester.schedule_frame();
+                                                                    }
+                                                                    BottomPaneAction::ViewCompleted {
+                                                                        result: Some(bottom_pane::view::ViewResult::ConfigEdit { disposition, toml_body }), ..
+                                                                    } => {
+                                                                        use bottom_pane::view::ConfigEditDisposition;
+                                                                        if !matches!(disposition, ConfigEditDisposition::Cancel) {
+                                                                            let msg = match super::config_edit_router::persist_async(disposition, toml_body).await {
+                                                                                Ok(outcome) => {
+                                                                                    if let Some(enabled) = outcome.show_tips {
+                                                                                        bottom_pane.set_tips_enabled(enabled);
+                                                                                    }
+                                                                                    if let Some(save) = outcome.save {
+                                                                                        saved_defaults = Some(save);
+                                                                                    }
+                                                                                    history_cell::system::SystemCell::response(outcome.message)
+                                                                                }
+                                                                                Err(error) => history_cell::system::SystemCell::error(error),
+                                                                            };
+                                                                            chat_widget.commit_concurrent_system(msg);
+                                                                            flush_chat_widget(&mut guard, &mut chat_widget, w);
+                                                                        }
+                                                                        bottom_pane.sync_popups();
+                                                                        frame_requester.schedule_frame();
+                                                                    }
+                                                                    BottomPaneAction::ViewCompleted {
                                                                         result: Some(result @ (bottom_pane::view::ViewResult::Model { .. }
                                                                             | bottom_pane::view::ViewResult::ModelThinking { .. })), ..
                                                                     } => {
@@ -13533,11 +13944,51 @@ pub(crate) async fn run_tui_session(
                                                                         }),
                                                                         ..
                                                                     } => {}
-                                                                    BottomPaneAction::ViewCompleted { result: Some(result), reopen: _ } => {
-                                                                        slash_dispatch::handle_display_view_result(
-                                                                            result,
-                                                                            &mut bottom_pane,
-                                                                        );
+                                                                    BottomPaneAction::ViewCompleted { result: Some(result), .. } => {
+                                                                        use bottom_pane::view::ViewResult;
+                                                                        match result {
+                                                                            ViewResult::Instructions(action) => {
+                                                                                use bottom_pane::view::ProjectInstructionsAction;
+                                                                                match action {
+                                                                                    ProjectInstructionsAction::Show => slash_dispatch::show_instructions(active_instructions.as_deref(), &mut bottom_pane),
+                                                                                    ProjectInstructionsAction::Reload => { bottom_pane.queue_next_turn_submission("/instructions reload".into()); }
+                                                                                    ProjectInstructionsAction::Disable => { bottom_pane.queue_next_turn_submission("/instructions off".into()); }
+                                                                                }
+                                                                            }
+                                                                            ViewResult::Session { session_id } => {
+                                                                                if let Err(error) = crate::cli::cli_config::cli_utils::validate_cli_session_id(&session_id) {
+                                                                                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error));
+                                                                                } else {
+                                                                                    bottom_pane.queue_next_turn_submission(format!("/resume {session_id}"));
+                                                                                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info("Session switch queued until this task finishes."));
+                                                                                }
+                                                                            }
+                                                                            ViewResult::WorkCatalogNextPage { scope, cursor } => {
+                                                                                match slash_dispatch::next_work_page(
+                                                                                    scope, cursor, turn_api, live_session_attachment_epoch,
+                                                                                    || preinstalled_run_control.admitted_auth().borrow().clone()
+                                                                                        .or_else(|| crate::cli::session::session_runtime::capture_presented_auth(profile, &turn_model_owner)),
+                                                                                ) {
+                                                                                    Ok(action) => background_reads.dispatch(
+                                                                                        action, slash_background_read_tx.clone(), work_continue_progress_tx.clone(),
+                                                                                        &mut durable_action_tasks, &mut chat_widget,
+                                                                                    ),
+                                                                                    Err(error) => chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error)),
+                                                                                }
+                                                                            }
+                                                                            ViewResult::Memory(_) | ViewResult::InsertCommand(_) => {
+                                                                                slash_dispatch::handle_display_view_result(result, &mut bottom_pane);
+                                                                            }
+                                                                            _ => {
+                                                                                if !handle_work_selection(
+                                                                                    &result, &mut plan_task_observer, &task_board, &mut board_user_pin,
+                                                                                    &mut board_expanded, &mut bottom_pane, &mut chat_widget,
+                                                                                ) {
+                                                                                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::warning("This action is unavailable during a turn. Try again after the task finishes."));
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        bottom_pane.sync_popups();
                                                                         frame_requester.schedule_frame();
                                                                     }
                                                                     BottomPaneAction::ViewCompleted {
@@ -13971,6 +14422,7 @@ pub(crate) async fn run_tui_session(
                                                         &skill_registry,
                                                         &mut bottom_pane,
                                                         &mut chat_widget,
+                                                        skill_refresh_request.take() == Some(external_skill_discovery.id()),
                                                     );
                                                     let mcp_extras = {
                                                         let manager = mcp_manager.read().await;
@@ -14224,6 +14676,10 @@ pub(crate) async fn run_tui_session(
                                                         != Some(live_mode)
                                                     {
                                                         bottom_pane.footer.permission_mode = Some(live_mode);
+                                                        control_notice = true;
+                                                        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
+                                                            slash_dispatch::permission_mode_feedback(live_mode),
+                                                        ));
                                                     }
                                                     let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
                                                     if control_notice || (workbench_processed
@@ -14276,6 +14732,19 @@ pub(crate) async fn run_tui_session(
                                         state.session_id.as_deref(), state.session_attachment_epoch,
                                         first_bound_session.as_deref().unwrap_or(""),
                                     );
+                                    if same_turn_scope && let Some(save) = saved_defaults {
+                                        match super::config_edit_router::apply_saved_defaults(&mut state, &save) {
+                                            Ok(note) => {
+                                                sync_explain_presentation(&mut chat_widget, &state);
+                                                if let Some(note) = note {
+                                                    chat_widget.commit_system(history_cell::system::SystemCell::info(note));
+                                                }
+                                            }
+                                            Err(error) => chat_widget.commit_system(history_cell::system::SystemCell::error(
+                                                format!("Defaults saved. Could not refresh this session: {error}"),
+                                            )),
+                                        }
+                                    }
                                     if delivery_details_requested && same_turn_scope {
                                         chat_widget.commit_concurrent_system(slash_dispatch::tool_delivery_details_cell(&state));
                                     }
@@ -14846,152 +15315,23 @@ pub(crate) async fn run_tui_session(
                                         continue;
                                     }
 
-                                    if let bottom_pane::view::ViewResult::WorkCatalogNextPage {
-                                        cursor,
-                                    } = &result
-                                    {
-                                        chat_widget.commit_system(
-                                            history_cell::system::SystemCell::response(
-                                                "Loading older Work…",
+                                    if let bottom_pane::view::ViewResult::WorkCatalogNextPage { scope, cursor } = &result {
+                                        match slash_dispatch::next_work_page(
+                                            scope.clone(), cursor.clone(), api, state.session_attachment_epoch,
+                                            || crate::cli::session::session_runtime::capture_presented_auth(profile, &scope.owner),
+                                        ) {
+                                            Ok(action) => background_reads.dispatch(
+                                                action, slash_background_read_tx.clone(), work_continue_progress_tx.clone(),
+                                                &mut durable_action_tasks, &mut chat_widget,
                                             ),
-                                        );
-                                        background_reads.dispatch(
-                                            slash_dispatch::SlashBackgroundRead::WorkCatalog {
-                                                api: api.clone(),
-                                                profile: profile.map(str::to_owned),
-                                                cursor: Some(cursor.clone()),
-                                            },
-                                            slash_background_read_tx.clone(),
-                                            work_continue_progress_tx.clone(),
-                                            &mut durable_action_tasks,
-                                            &mut chat_widget,
-                                        );
-                                        bottom_pane.sync_popups();
-                                        frame_requester.schedule_frame();
-                                        continue;
-                                    }
-
-                                    // Work catalog result → ask for an explicit action. Opening a
-                                    // Work never resumes its hidden Session or changes the
-                                    // current conversation; the user chooses observation or a
-                                    // canonical Work continuation as a separate step.
-                                    if let bottom_pane::view::ViewResult::WorkSelection {
-                                        work_id,
-                                        branch_id,
-                                        goal,
-                                        graph_revision,
-                                    } = &result
-                                    {
-                                        use crate::tui::bottom_pane::list_selection_view::{
-                                            ListSelectionView, SelectionItem,
-                                        };
-                                        let action_items = vec![
-                                            SelectionItem {
-                                                name: "Observe Work".to_string(),
-                                                description: Some(
-                                                    "Show its task graph here; keep this Session unchanged"
-                                                        .to_string(),
-                                                ),
-                                                is_current: true,
-                                            },
-                                            SelectionItem {
-                                                name: "Continue this Work".to_string(),
-                                                description: Some(
-                                                    "Send a new instruction to the Work branch"
-                                                        .to_string(),
-                                                ),
-                                                is_current: false,
-                                            },
-                                        ];
-                                        let action_results = vec![
-                                            bottom_pane::view::ViewResult::WorkAction {
-                                                work_id: work_id.clone(),
-                                                branch_id: branch_id.clone(),
-                                                goal: goal.clone(),
-                                                graph_revision: *graph_revision,
-                                                action: bottom_pane::view::WorkSelectionAction::Observe,
-                                            },
-                                            bottom_pane::view::ViewResult::WorkAction {
-                                                work_id: work_id.clone(),
-                                                branch_id: branch_id.clone(),
-                                                goal: goal.clone(),
-                                                graph_revision: *graph_revision,
-                                                action: bottom_pane::view::WorkSelectionAction::Continue,
-                                            },
-                                        ];
-                                        chat_widget.commit_system(
-                                            history_cell::system::SystemCell::response(format!(
-                                                "Selected Work · {} · choose what to do",
-                                                goal
-                                            )),
-                                        );
-                                        bottom_pane.push_view(Box::new(
-                                            ListSelectionView::new(
-                                                action_items,
-                                                Some(format!(
-                                                    "Work {} · branch {}",
-                                                    crate::tui::truncate_ellipsis(work_id, 16),
-                                                    crate::tui::truncate_ellipsis(branch_id, 16),
-                                                )),
-                                            )
-                                            .with_results(action_results)
-                                            .with_footer_hint(
-                                                "↑↓ choose · Enter confirm · Esc back",
-                                            ),
-                                        ));
-                                        frame_requester.schedule_frame();
-                                    } else if let bottom_pane::view::ViewResult::WorkAction {
-                                        work_id,
-                                        branch_id,
-                                        goal,
-                                        graph_revision,
-                                        action,
-                                    } = &result
-                                    {
-                                        match action {
-                                            bottom_pane::view::WorkSelectionAction::Observe => {
-                                                if plan_task_observer.select_work(
-                                                    work_id,
-                                                    branch_id,
-                                                    *graph_revision,
-                                                ) {
-                                                    task_board.reveal_completed_for_review();
-                                                    board_user_pin = Some(true);
-                                                    board_expanded = true;
-                                                    chat_widget.commit_system(
-                                                        history_cell::system::SystemCell::response(
-                                                            format!(
-                                                                "Observing Work · {} · read-only",
-                                                                goal
-                                                            ),
-                                                        ),
-                                                    );
-                                                    plan_task_observer.maybe_refresh();
-                                                    frame_requester.schedule_frame();
-                                                } else {
-                                                    chat_widget.commit_system(
-                                                        history_cell::system::SystemCell::error(
-                                                            "This Work selection was incomplete. Open `/work` and choose it again.",
-                                                        ),
-                                                    );
-                                                }
-                                            }
-                                            bottom_pane::view::WorkSelectionAction::Continue => {
-                                                // Keep the continuation explicit and editable. The
-                                                // actual Work turn is submitted only after the user
-                                                // writes a message and presses Enter.
-                                                bottom_pane.start_composer_draft(&format!(
-                                                    "/work continue {} ",
-                                                    work_id
-                                                ));
-                                                chat_widget.commit_system(
-                                                    history_cell::system::SystemCell::info(format!(
-                                                        "Continue Work · {} · write the next instruction, then press Enter",
-                                                        goal
-                                                    )),
-                                                );
-                                            }
+                                            Err(error) => chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error)),
                                         }
+                                        frame_requester.schedule_frame();
+                                    } else if handle_work_selection(
+                                        &result, &mut plan_task_observer, &task_board, &mut board_user_pin, &mut board_expanded,
+                                        &mut bottom_pane, &mut chat_widget,
+                                    ) {
+                                        frame_requester.schedule_frame();
                                     }
                                     // Session picker result → restore the selected session
                                     // in-place. Session selection has one product meaning:
@@ -15082,6 +15422,14 @@ pub(crate) async fn run_tui_session(
                                                 ),
                                             );
                                         }
+                                    } else if let bottom_pane::view::ViewResult::Stats(panel) = result {
+                                        background_reads.dispatch(
+                                            slash_dispatch::stats_read(panel, slash_dispatch::StatsSource::Idle(&state)),
+                                            slash_background_read_tx.clone(),
+                                            work_continue_progress_tx.clone(),
+                                            &mut durable_action_tasks,
+                                            &mut chat_widget,
+                                        );
                                     } else {
                                         slash_dispatch::handle_view_result(
                                             result,
@@ -15106,6 +15454,10 @@ pub(crate) async fn run_tui_session(
                                     // ambient TUI flushes stay suppressed
                                     // for the rest of the session.
                                     pending_deferred_slash_flush = false;
+                                } else if reopen.as_deref() == Some("/stats") {
+                                    bottom_pane.push_view(Box::new(slash_dispatch::stats_picker()));
+                                    pending_deferred_slash_flush = false;
+                                    frame_requester.schedule_frame();
                                 } else if pending_deferred_slash_flush {
                                     // The deferred view returned with no
                                     // result name (typically an Esc-cancel
@@ -15338,6 +15690,7 @@ pub(crate) async fn run_tui_session(
                     &skill_registry,
                     &mut bottom_pane,
                     &mut chat_widget,
+                    skill_refresh_request.take() == Some(external_skill_discovery.id()),
                 );
                 let mcp_extras = {
                     let manager = mcp_manager.read().await;
@@ -16394,7 +16747,12 @@ mod tests {
             );
         }
         assert!(!super::compact_write_blocks_input(true, "!pwd", false));
-        assert!(super::compact_write_blocks_input(true, "/plan", false));
+        for command in ["/plan", "/pla", "/pla follow up", "//compact"] {
+            assert!(
+                super::compact_write_blocks_input(true, command, false),
+                "{command}"
+            );
+        }
         assert!(super::compact_write_blocks_input(
             true,
             "/plan inspect",
@@ -19604,14 +19962,16 @@ mod tests {
             Some(4),
             4,
         ));
-        assert!(should_queue_work_start_submission(
-            "/plan inspect the branch",
-            false,
-            true,
-            None,
-            Some(4),
-            4,
-        ));
+        for command in ["/plan", "/pla", "/plan inspect the branch", "/pla inspect"] {
+            assert!(should_queue_work_start_submission(
+                command,
+                false,
+                true,
+                None,
+                Some(4),
+                4,
+            ));
+        }
         assert!(!should_queue_work_start_submission(
             "/session",
             false,
@@ -20771,18 +21131,30 @@ mod tests {
 
     #[test]
     fn active_slash_commands_never_enter_model_guidance() {
-        for command in [
-            "/session",
-            "  /model",
-            "/plan inspect it",
-            "/agent",
-            "/work status",
-            "/instructions",
-        ] {
-            assert!(
-                active_submission_belongs_to_next_turn(command, false),
-                "active slash command must be queued for local dispatch: {command:?}"
-            );
+        for meta in crate::cli::command_registry::COMMANDS {
+            for command in std::iter::once(meta.name.to_string())
+                .chain(
+                    meta.visible_tui_subcommands()
+                        .iter()
+                        .map(|(sub, _)| format!("{} {sub}", meta.name)),
+                )
+                .chain(
+                    meta.usage_examples
+                        .iter()
+                        .map(|example| format!("/{example}")),
+                )
+            {
+                assert!(
+                    active_submission_routes_to_next_turn(&command, false, false),
+                    "{command:?} fell through to the active model"
+                );
+                if !matches!(meta.name, "/stop" | "/exit") {
+                    assert!(
+                        slash_dispatch::immediate_control(&command).is_none(),
+                        "{command:?}"
+                    );
+                }
+            }
         }
         // Unregistered slash input is conversation, including pasted paths.
         for text in ["/unknown-command", "/Users/example/Library/screenshot.jpg"] {
@@ -20805,13 +21177,17 @@ mod tests {
     fn active_plan_waits_for_its_exact_permission_ack_and_restores_superseded_input() {
         use crate::cli::permission_manager::PermissionMode;
 
-        assert_eq!(active_plan_command("/plan"), Some(""));
-        assert_eq!(
-            active_plan_command("/plan inspect the failures"),
-            Some("inspect the failures")
-        );
-        assert_eq!(active_plan_command("//plan inspect"), None);
-        assert_eq!(active_plan_command("/planner"), None);
+        for goal in ["", "inspect the failures"] {
+            let expected = crate::cli::slash::slash_plan::planning_guidance(goal);
+            for command in ["/plan", "/pla"] {
+                assert_eq!(
+                    active_plan_guidance(&format!("{command} {goal}")),
+                    Some(expected.clone())
+                );
+            }
+        }
+        assert_eq!(active_plan_guidance("//plan inspect"), None);
+        assert_eq!(active_plan_guidance("/planner"), None);
         let mut plan = PendingActivePlan {
             request_id: "permission-1".into(),
             intent_id: "intent-1".into(),
@@ -21435,6 +21811,27 @@ mod tests {
         assert_eq!(
             interactive_texts(pane.take_queued_next_turn_submissions()),
             vec!["older guidance", "later explicit follow-up"]
+        );
+    }
+
+    #[test]
+    fn explicit_plan_followups_keep_the_command_for_replay_and_a_visible_user_turn() {
+        let mut pane = explicit_followup_pane();
+        for (command, visible) in [
+            ("/plan", "/plan"),
+            ("/pla", "/pla"),
+            ("/pla check", "check"),
+        ] {
+            let action = explicit_followup_action(&mut pane, command);
+            assert!(queue_explicit_active_followup(&action, &mut pane));
+            assert_eq!(
+                submission_projection(command),
+                SubmissionProjection::Conversation(visible)
+            );
+        }
+        assert_eq!(
+            interactive_texts(pane.take_queued_next_turn_submissions()),
+            vec!["/plan", "/pla", "/pla check"]
         );
     }
 
@@ -30114,9 +30511,72 @@ mod tests {
         );
     }
 
-    #[test]
-    fn external_skill_discovery_failure_keeps_local_ui_usable() {
+    #[tokio::test]
+    async fn manual_skill_refresh_updates_both_menus_and_only_announces_requested_results() {
+        use crate::tui::slash_menu::SlashItem;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
         let registry = astra_runtime::skills::UnifiedSkillRegistry::new();
+        let mut pane = BottomPane::new();
+        let mut chat = chat_widget::ChatWidget::new(String::new());
+        let meta = crate::cli::command_registry::resolve_command_meta("/skill").unwrap();
+        pane.set_slash_items(vec![SlashItem {
+            subcommands: meta.visible_tui_subcommands(),
+            ..SlashItem::simple(meta.name, meta.description)
+        }]);
+        for (name, requested) in [("initial", false), ("replacement", true)] {
+            registry.mcp_provider().remove_server_skills("fixture");
+            registry
+                .mcp_provider()
+                .register_mcp_skill(
+                    "fixture",
+                    &format!("---\nname: {name}\ndescription: Test skill\n---\nTest body"),
+                )
+                .unwrap();
+            let report = crate::cli::session::session_runtime::ExternalPipelineDiscoveryReport {
+                skills: registry.discover_all_report().await,
+                mcp_failures: Vec::new(),
+            };
+            apply_external_capability_discovery(
+                Ok(report),
+                &registry,
+                &mut pane,
+                &mut chat,
+                requested,
+            );
+            if !requested {
+                assert!(chat.history().is_empty());
+                pane.replace_composer_text("$");
+            }
+        }
+        assert!(rendered_transcript_overlay(&chat, 100).contains("1 skill available"));
+        pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            pane.composer.text(),
+            "$",
+            "a removed selection must not silently activate its replacement"
+        );
+        pane.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(pane.composer.text(), "$replacement ");
+        pane.replace_composer_text("/skill info ");
+        let names = pane.slash_menu_names();
+        assert!(names.iter().any(|name| name == "/skill info replacement"));
+        assert!(!names.iter().any(|name| name == "/skill info initial"));
+    }
+
+    #[tokio::test]
+    async fn external_skill_discovery_failure_keeps_local_ui_usable() {
+        let registry = astra_runtime::skills::UnifiedSkillRegistry::new();
+        for name in ["local-skill", "bundled-skill"] {
+            registry
+                .register_mcp_skill(
+                    "fixture",
+                    &format!("---\nname: {name}\ndescription: Test skill\n---\nTest body"),
+                )
+                .await
+                .unwrap();
+        }
         let mut bottom_pane = BottomPane::new();
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
         let report = crate::cli::session::session_runtime::ExternalPipelineDiscoveryReport {
@@ -30135,6 +30595,7 @@ mod tests {
             &registry,
             &mut bottom_pane,
             &mut chat_widget,
+            true,
         );
 
         let rendered = rendered_transcript_overlay(&chat_widget, 100);
@@ -30382,7 +30843,7 @@ mod tests {
         let pane_text = crate::tui::testing::render::buffer_to_string(&buf);
         assert!(bottom_pane.footer.is_turn_active);
         assert!(
-            pane_text.contains("Message Astra"),
+            pane_text.contains("│› Message Astra"),
             "dispatch feedback must not displace the composer: {pane_text:?}"
         );
         assert!(
@@ -30707,6 +31168,10 @@ mod tests {
         use crate::tui::inspection::{InspectorFactStatus, inspect_workbench};
         use astra_services::SessionArtifactStore;
 
+        // Other tests can rebind the process sessions directory between
+        // reporting a write failure and looking up that same workspace.
+        let root = crate::tests::test_temp_dir();
+        let _journal = astra_services::session_journal::JournalDirGuard::new(root.path());
         let mut state = crate::cli::session::session_state::SessionState::default();
         state.session_id = Some("projection-recovery-test".into());
         let path = astra_services::local_session_artifact_store()
@@ -31980,16 +32445,65 @@ mod tests {
         );
 
         assert!(bottom_pane.has_active_view());
-        assert!(matches!(
-            widget.history()[0].to_persist(),
-            Some(crate::tui::turn_event::TurnEvent::System {
-                level: crate::tui::turn_event::SystemLevel::Response,
-                text,
-                ..
-            }) if text == "Opened worktrees"
-        ));
+        assert!(
+            widget.history().is_empty(),
+            "opening a panel should not add chat messages"
+        );
     }
 
+    #[test]
+    fn late_read_panel_never_steals_a_new_draft() {
+        let mut pane = BottomPane::new();
+        pane.composer.set_text("draft in progress");
+        let mut chat = chat_widget::ChatWidget::new("");
+        show_read_panel(
+            Box::new(bottom_pane::info_view::InfoView::new("Info".into(), vec![])),
+            "/model info",
+            &mut pane,
+            &mut chat,
+        );
+        assert!(!pane.has_active_view());
+        assert_eq!(pane.composer.text(), "draft in progress");
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn memory_and_work_completions_cannot_cross_owner_or_session_changes() {
+        let mut pane = BottomPane::new();
+        let mut widget = chat_widget::ChatWidget::new("new-session");
+        let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let mut previous = owner.clone();
+        previous.owner_scope = astra_services::OwnerScope::user("previous-panel-owner").unwrap();
+        for (owner, attachment_epoch) in [(owner, 3), (previous, 4)] {
+            let scope = Arc::new(slash_dispatch::PanelReadScope {
+                owner,
+                attachment_epoch,
+            });
+            for effect in [
+                SlashBackgroundReadEffect::Memory {
+                    scope: scope.clone(),
+                    result: MemoryReadEffect::Show(Ok(serde_json::json!({
+                        "memory_id": "mem-old", "content": "old account data"
+                    }))),
+                },
+                SlashBackgroundReadEffect::WorkCatalog {
+                    scope: scope.clone(),
+                    result: Err("old catalog".into()),
+                    cursor: None,
+                },
+                SlashBackgroundReadEffect::WorkExecution {
+                    scope,
+                    result: Err(WorkExecutionLoadError::Request("old execution".into())),
+                },
+            ] {
+                apply_slash_background_read_effect(true, 4, effect, None, &mut pane, &mut widget);
+                assert!(!pane.has_active_view());
+                assert!(widget.history().is_empty());
+            }
+        }
+    }
+
+    #[serial_test::serial]
     #[test]
     fn background_memory_search_projects_a_typed_payload_into_the_browser() {
         let mut bottom_pane = BottomPane::new();
@@ -32004,10 +32518,16 @@ mod tests {
         apply_slash_background_read_effect(
             true,
             0,
-            SlashBackgroundReadEffect::Memory(MemoryReadEffect::Search {
-                query: "review preferences".into(),
-                result: Ok(payload),
-            }),
+            SlashBackgroundReadEffect::Memory {
+                scope: Arc::new(slash_dispatch::PanelReadScope {
+                    owner: crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
+                    attachment_epoch: 0,
+                }),
+                result: MemoryReadEffect::Search {
+                    query: "review preferences".into(),
+                    result: Ok(payload),
+                },
+            },
             None,
             &mut bottom_pane,
             &mut widget,
@@ -32017,14 +32537,10 @@ mod tests {
         let rendered = render_bottom_pane_text(&bottom_pane, 100, 12);
         assert!(rendered.contains("review preferences"), "{rendered}");
         assert!(rendered.contains("mem-123"), "{rendered}");
-        assert!(matches!(
-            widget.history()[0].to_persist(),
-            Some(crate::tui::turn_event::TurnEvent::System {
-                level: crate::tui::turn_event::SystemLevel::Response,
-                text,
-                ..
-            }) if text == "Opened memory browser"
-        ));
+        assert!(
+            widget.history().is_empty(),
+            "opening a panel should not add chat messages"
+        );
     }
 
     #[serial_test::serial]
@@ -32236,10 +32752,41 @@ mod tests {
             panic!("memory must open its details")
         };
         assert_eq!(memory.reopen, command);
+        slash_dispatch::handle_display_view_result(
+            bottom_pane::view::ViewResult::Memory(memory),
+            &mut bottom_pane,
+        );
+        assert!(render_bottom_pane_text(&bottom_pane, 100, 12).contains("Memory detail"));
+        let closed = bottom_pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(
+            closed,
+            BottomPaneAction::ViewCompleted {
+                result: None,
+                reopen: None
+            }
+        ));
+        assert!(render_bottom_pane_text(&bottom_pane, 100, 12).contains("older user memory"));
+        let BottomPaneAction::ViewCompleted {
+            result: Some(selection),
+            ..
+        } = bottom_pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("the prior page must remain actionable");
+        };
+        slash_dispatch::handle_display_view_result(selection, &mut bottom_pane);
+        let start = std::time::Instant::now();
+        for (index, ch) in "/help".chars().enumerate() {
+            bottom_pane.handle_key_at(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                start + Duration::from_millis(index as u64 * 100),
+            );
+        }
+        assert!(!bottom_pane.has_active_view());
+        assert_eq!(bottom_pane.composer.text(), "/help");
     }
 
     #[tokio::test]
-    async fn background_mcp_read_projects_a_worker_result_without_a_modal_wait() {
+    async fn background_mcp_read_opens_a_browsable_panel_without_flooding_history() {
         let manager = std::sync::Arc::new(tokio::sync::RwLock::new(
             crate::mcp_client::McpClientManager::new(),
         ));
@@ -32253,21 +32800,16 @@ mod tests {
         apply_slash_background_read_effect(
             true,
             0,
-            SlashBackgroundReadEffect::Mcp(body.clone()),
+            SlashBackgroundReadEffect::Mcp("/mcp", body),
             None,
             &mut bottom_pane,
             &mut widget,
         );
 
-        assert!(!bottom_pane.has_active_view());
-        assert!(matches!(
-            widget.history()[0].to_persist(),
-            Some(crate::tui::turn_event::TurnEvent::System {
-                level: crate::tui::turn_event::SystemLevel::Response,
-                text,
-                ..
-            }) if text == body
-        ));
+        assert!(bottom_pane.has_active_view());
+        assert!(widget.history().is_empty());
+        let screen = render_bottom_pane_text(&bottom_pane, 100, 14);
+        assert!(screen.contains("No MCP servers connected"), "{screen}");
     }
 
     #[test]
@@ -32298,13 +32840,104 @@ mod tests {
             &mut analysis_widget,
         );
         assert!(analysis_pane.has_active_view());
+        assert!(
+            analysis_widget.history().is_empty(),
+            "opening a panel should not add chat messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_loads_coalesce_and_release_after_completion_or_reset() {
+        let mut reads = SlashBackgroundReads::default();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (progress, _rx) = tokio::sync::mpsc::channel(1);
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut chat = chat_widget::ChatWidget::new("settings");
+        let dispatch = |reads: &mut SlashBackgroundReads,
+                        tasks: &mut tokio::task::JoinSet<()>,
+                        chat: &mut chat_widget::ChatWidget| {
+            reads.dispatch(
+                slash_dispatch::SlashBackgroundRead::Config,
+                tx.clone(),
+                progress.clone(),
+                tasks,
+                chat,
+            );
+        };
+        dispatch(&mut reads, &mut tasks, &mut chat);
+        dispatch(&mut reads, &mut tasks, &mut chat);
+        assert_eq!(reads.in_flight, 1);
+        let effect = rx
+            .recv()
+            .await
+            .unwrap()
+            .accept(&mut reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+            .unwrap();
+        assert!(matches!(effect, SlashBackgroundReadEffect::Config(Ok(_))));
+        assert!(!reads.settings_loading);
+        let mut pane = BottomPane::new();
+        pane.replace_composer_text("keep my draft");
+        apply_slash_background_read_effect(true, 0, effect, None, &mut pane, &mut chat);
+        assert!(!pane.has_active_view());
+        assert_eq!(pane.composer.text(), "keep my draft");
+        dispatch(&mut reads, &mut tasks, &mut chat);
+        let stale = rx.recv().await.unwrap();
+        reads.invalidate();
+        assert!(!reads.settings_loading);
+        dispatch(&mut reads, &mut tasks, &mut chat);
+        assert!(
+            stale
+                .accept(&mut reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+                .is_none()
+        );
+        assert!(reads.settings_loading);
+        assert_eq!(reads.in_flight, 1);
+    }
+
+    #[tokio::test]
+    async fn stats_worker_respects_attachment_draft_and_picker_return() {
+        use bottom_pane::view::StatsPanel;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let state = crate::cli::session::session_state::SessionState::default();
+        let snapshot = slash_dispatch::session_hub_snapshot(&state);
+        let stats = slash_dispatch::turn_stats(&state);
+        let mut pane = BottomPane::new();
+        let mut chat = chat_widget::ChatWidget::new("bound-session");
+        for (epoch, draft) in [(2, ""), (1, "keep this draft"), (1, "")] {
+            let read = slash_dispatch::stats_read(
+                StatsPanel::Cost,
+                slash_dispatch::StatsSource::Active {
+                    snapshot: &snapshot,
+                    stats: &stats,
+                    session_id: "bound-session".into(),
+                    attachment_epoch: 1,
+                },
+            );
+            let mut tasks = tokio::task::JoinSet::new();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            dispatch_slash_background_read(read, 4, tx, &mut tasks);
+            let completion = rx.recv().await.expect("statistics worker completed");
+            assert_eq!(completion.generation, 4);
+            pane.replace_composer_text(draft);
+            apply_slash_background_read_effect(
+                false,
+                epoch,
+                completion.effect,
+                None,
+                &mut pane,
+                &mut chat,
+            );
+            assert_eq!(pane.composer.text(), draft);
+            assert_eq!(pane.has_active_view(), epoch == 1 && draft.is_empty());
+        }
+        let text = render_bottom_pane_text(&pane, 100, 20);
+        assert!(
+            text.contains("Cost at current rates") && text.contains("At turn start"),
+            "{text}"
+        );
         assert!(matches!(
-            analysis_widget.history()[0].to_persist(),
-            Some(crate::tui::turn_event::TurnEvent::System {
-                level: crate::tui::turn_event::SystemLevel::Response,
-                text,
-                ..
-            }) if text == "Opened session analysis · session-"
+            pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            bottom_pane::BottomPaneAction::ViewCompleted { result: None, reopen: Some(cmd) } if cmd == "/stats"
         ));
     }
 
@@ -32341,14 +32974,11 @@ mod tests {
         assert!(rendered.contains("model-before"), "{rendered}");
         assert!(!rendered.contains("session-after"), "{rendered}");
         assert!(!rendered.contains("model-after"), "{rendered}");
-        assert!(matches!(
-            widget.history()[0].to_persist(),
-            Some(crate::tui::turn_event::TurnEvent::System {
-                level: crate::tui::turn_event::SystemLevel::Response,
-                text,
-                ..
-            }) if text == "Opened session overview"
-        ));
+        assert!(rendered.contains("/session status"), "{rendered}");
+        assert!(
+            widget.history().is_empty(),
+            "opening a panel should not add a receipt"
+        );
     }
 
     #[test]
@@ -32397,14 +33027,10 @@ mod tests {
         );
 
         assert!(bottom_pane.has_active_view());
-        assert!(matches!(
-            widget.history()[0].to_persist(),
-            Some(crate::tui::turn_event::TurnEvent::System {
-                level: crate::tui::turn_event::SystemLevel::Response,
-                text,
-                ..
-            }) if text == "Opened session reflection"
-        ));
+        assert!(
+            widget.history().is_empty(),
+            "opening a panel should not add chat messages"
+        );
     }
 
     #[test]
@@ -34565,10 +35191,13 @@ mod tests {
                 parent_tool_use_id: None,
             },
         ));
-        assert!(slash_dispatch::open_active_help(
+        let snapshot = slash_dispatch::session_hub_snapshot(&crate::SessionState::default());
+        assert!(slash_dispatch::open_active_local_view(
             "/help",
             &mut pane,
-            &mut widget
+            &mut widget,
+            &snapshot,
+            80
         ));
         stage_permission_mode_for_next_round(
             &mut pane,

@@ -53,3 +53,29 @@ fn update_notice_small_terminal_safety() {
         }
     }
 }
+
+#[test]
+fn upgrade_notice_never_displaces_the_focused_approval() {
+    let mut pane = BottomPane::new();
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    pane.enqueue_approval(
+        "bash".into(),
+        "Review me".into(),
+        None,
+        "testing".into(),
+        serde_json::Value::Null,
+        tx,
+    );
+    pane.update_notice = Some(NOTICE.into());
+    let area = Rect::new(0, 0, 20, 5);
+    let mut buffer = Buffer::empty(area);
+    pane.render(area, &mut buffer);
+    let [approval, _, _, _, composer, _, _, _, notices] = pane.composer_areas(area);
+    assert_eq!(notices.height, 0);
+    assert_eq!(approval.height, 4);
+    assert_eq!(composer.height, 1);
+    assert_eq!(pane.cursor_position(area).unwrap().1, composer.y);
+    let text = buffer_to_string(&buffer);
+    assert!(!text.contains("Update"), "{text}");
+    assert!(text.contains("Yes"), "{text}");
+}

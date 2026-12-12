@@ -141,7 +141,19 @@ pub(crate) async fn discover_external_pipeline_capabilities(
         tokio::task::spawn_blocking(manifest_loader::collect_mcp_server_configs).await;
     let mut mcp_failures = Vec::new();
     match config_result {
-        Ok(configs) => {
+        Ok(mut configs) => {
+            // A user refresh can reuse the live manager. Retry missing or
+            // failed MCP sources without replacing healthy connections.
+            {
+                use mcp_client::ConnectionState;
+                let manager = manager.read().await;
+                configs.retain(|config| {
+                    matches!(
+                        manager.server_state(&config.name),
+                        None | Some(ConnectionState::Failed | ConnectionState::Disconnected)
+                    )
+                });
+            }
             for (name, result) in connect_mcp_configs(configs, &manager, &registry).await {
                 if let Err(error) = result {
                     mcp_failures.push(McpConnectionFailure { name, error });
@@ -2799,6 +2811,8 @@ mod tests {
                 .env("HOME", home.path())
                 .env("ASTRA_CLI_CREDENTIALS_DIR", home.path())
                 .env("TERM", "xterm-256color")
+                .env_remove("ASTRA_ACCESS_TOKEN")
+                .env_remove("ASTRA_TEST_BANNER_AUTH")
                 .env_remove("CI")
                 .env_remove("NO_COLOR");
             // crossterm queries `/dev/tty`; make that the test PTY rather than

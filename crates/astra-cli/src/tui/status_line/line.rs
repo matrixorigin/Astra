@@ -8,6 +8,7 @@ use ratatui::widgets::Widget;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub(crate) use crate::cli::permission_manager::PermissionMode;
+use crate::tui::history_cell::truncate_by_width as truncate_end;
 
 /// Inputs that feed the status line. Owned so the struct is `Clone`
 /// and easy to fixture.
@@ -326,7 +327,7 @@ fn background_task_count_parts(counts: BackgroundTaskCounts) -> Vec<String> {
     parts
 }
 
-/// Max cwd segment width before the middle is elided.
+/// Terminal cell budgets before fitting the two sides to the viewport.
 const MODEL_MAX_WIDTH: usize = 24;
 const BRANCH_MAX_WIDTH: usize = 16;
 const CWD_MAX_WIDTH: usize = 26;
@@ -602,8 +603,18 @@ fn fit_clusters(
         }
     }
 
-    // Keep a recognizable checkout name before taking away Git identity.
-    // If the cwd and branch cannot coexist, keep the branch.
+    // Preserve the model and effort verbatim when there is space. On a
+    // split terminal, "model(max)" can leave room for a whole checkout name.
+    if mode_index > 0
+        && total(left, right) > available
+        && let Some((base, suffix)) = split_model_suffix(&left[0].text)
+        && suffix.starts_with("(thinking:")
+    {
+        left[0].text = format!("{base}{}", compact_model_suffix(suffix));
+    }
+
+    // Retain a recognizable directory and both ends of a long branch
+    // before dropping the directory altogether.
     let excess = total(left, right).saturating_sub(available);
     if excess > 0
         && let Some(cwd) = right.first_mut().filter(|cwd| !cwd.text.starts_with("⎇ "))
@@ -611,7 +622,12 @@ fn fit_clusters(
         let budget = cwd.text.width().saturating_sub(excess).max(8);
         cwd.text = truncate_cwd(&cwd.text, budget);
     }
-    if total(left, right) > available && right.len() == 2 {
+    const MIN_BRANCH_WIDTH: usize = 8;
+    let excess = total(left, right).saturating_sub(available);
+    if excess > 0
+        && right.len() == 2
+        && right[1].text.width().saturating_sub(excess) < MIN_BRANCH_WIDTH + "⎇ ".width()
+    {
         right.remove(0);
     }
     let excess = total(left, right).saturating_sub(available);
@@ -619,7 +635,7 @@ fn fit_clusters(
         && let Some(segment) = right.last_mut()
         && let Some(branch) = segment.text.strip_prefix("⎇ ")
     {
-        let budget = branch.width().saturating_sub(excess).max(8);
+        let budget = branch.width().saturating_sub(excess).max(MIN_BRANCH_WIDTH);
         segment.text = format!("⎇ {}", truncate_middle(branch, budget));
     }
     if total(left, right) > available {
@@ -650,7 +666,7 @@ fn fit_clusters(
     }
 }
 
-/// Shorten `cwd` to at most `max_width` characters by replacing the
+/// Shorten `cwd` to at most `max_width` terminal cells by replacing the
 /// middle with an ellipsis, keeping the meaningful tail visible.
 fn truncate_cwd(cwd: &str, max_width: usize) -> String {
     if cwd.width() <= max_width {
@@ -756,16 +772,4 @@ fn truncate_middle(text: &str, max_width: usize) -> String {
         .scan(0, |used, ch| take(used, &ch, tail_budget).then_some(ch))
         .collect();
     format!("{head}…{}", tail.into_iter().rev().collect::<String>())
-}
-
-fn truncate_end(text: &str, max_width: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_width {
-        return text.to_string();
-    }
-    if max_width <= 1 {
-        return "…".to_string();
-    }
-    let head: String = text.chars().take(max_width - 1).collect();
-    format!("{head}…")
 }

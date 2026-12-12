@@ -234,7 +234,7 @@ struct TurnSuccessLiveSnapshot {
     total_cache_read_tokens: u64,
     total_cache_creation_tokens: u64,
     total_session_cost: Option<f64>,
-    last_response: Option<String>,
+    last_response: Option<std::sync::Arc<str>>,
     continuation_anchor: Option<ContinuationAnchor>,
     pending_followup_suggestion: Option<crate::cli::followup_suggestion::FollowupSuggestion>,
     active_conversation: Option<astra_turn_core::active_conversation::ActiveConversation>,
@@ -430,7 +430,7 @@ fn apply_turn_success_primary_sync(
     }
 
     let recent_tools = recent_tools_after_successful_turn(&state.recent_tools, &result);
-    state.last_response = Some(result.full_text.clone());
+    state.last_response = Some(result.full_text.as_str().into());
     let history = crate::cli::session::session_runtime::successful_turn_history_pairs(
         inputs,
         build_history_text(&result.full_text, &result.tool_call_records),

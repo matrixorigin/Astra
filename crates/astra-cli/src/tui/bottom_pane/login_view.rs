@@ -10,10 +10,10 @@ pub(crate) enum LoginMode {
 }
 
 impl LoginMode {
-    fn title(self) -> &'static str {
+    fn command_path(self) -> &'static str {
         match self {
-            LoginMode::Login => " /login ",
-            LoginMode::Register => " /register ",
+            LoginMode::Login => "/login",
+            LoginMode::Register => "/register",
         }
     }
 
@@ -50,10 +50,8 @@ impl LoginMode {
 pub(crate) struct LoginView(FormView);
 impl LoginView {
     pub fn new(mode: LoginMode) -> Self {
-        Self(FormView::new(
-            mode.title(),
-            mode.fields().to_vec(),
-            move |values| {
+        Self(
+            FormView::new("", mode.fields().to_vec(), move |values| {
                 Ok(match mode {
                     LoginMode::Login => ViewResult::Login {
                         username: values[0].clone(),
@@ -65,8 +63,9 @@ impl LoginView {
                         password: values[2].clone(),
                     },
                 })
-            },
-        ))
+            })
+            .with_command(mode.command_path()),
+        )
     }
 }
 impl std::ops::Deref for LoginView {
@@ -81,6 +80,10 @@ impl std::ops::DerefMut for LoginView {
     }
 }
 impl BottomPaneView for LoginView {
+    fn command_path(&self) -> Option<&str> {
+        self.0.command_path()
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
         self.0.render(area, buf);
     }
@@ -157,15 +160,17 @@ mod tests {
 
     #[test]
     fn renders_login_fields_and_hint() {
-        let v = LoginView::new(LoginMode::Login);
-        let buf = draw_widget(W(&v), 100, 10);
+        let mut pane = crate::tui::bottom_pane::BottomPane::new();
+        pane.push_view(Box::new(LoginView::new(LoginMode::Login)));
+        let area = Rect::new(0, 0, 100, pane.desired_height(100));
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf);
         let s = buffer_to_string(&buf);
         assert!(s.contains("/login"));
         assert!(s.contains("Username"));
         assert!(s.contains("Password"));
-        let hints = v.hint_keys().unwrap();
-        assert!(hints.contains("Enter submit"));
-        assert!(hints.contains("Esc cancel"));
+        assert!(s.contains("Enter submit"));
+        assert!(s.contains("Esc cancel"));
     }
 
     #[test]

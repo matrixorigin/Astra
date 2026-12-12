@@ -56,6 +56,30 @@ impl Default for SlashItem {
 }
 
 impl SlashItem {
+    pub(crate) fn command(
+        &self,
+    ) -> Option<(
+        &'static crate::cli::command_registry::CommandMeta,
+        Option<&str>,
+    )> {
+        let (root, sub) = self
+            .name
+            .split_once(' ')
+            .map_or((self.name.as_ref(), None), |(root, sub)| (root, Some(sub)));
+        crate::cli::command_registry::tui_commands()
+            .find(|meta| meta.name == root)
+            .map(|meta| (meta, sub))
+    }
+
+    pub(crate) fn requires_argument(&self) -> bool {
+        self.command()
+            .is_some_and(|(meta, sub)| meta.tui_requires_argument(sub))
+    }
+
+    pub(crate) fn display_name(&self) -> &str {
+        self.name.split_once(' ').map_or(&self.name, |(_, sub)| sub)
+    }
+
     /// Minimal constructor for the common case.
     pub const fn simple(name: &'static str, description: &'static str) -> Self {
         Self {
@@ -81,6 +105,13 @@ fn is_prospective_command(buffer: &str) -> bool {
     buffer.starts_with('/') && !buffer.starts_with("//")
 }
 
+fn completed_path_prefix(suffix: &str) -> Option<&str> {
+    suffix
+        .char_indices()
+        .rfind(|(_, ch)| ch.is_whitespace())
+        .map(|(index, ch)| &suffix[..index + ch.len_utf8()])
+}
+
 /// Should the menu be open for the given composer buffer?
 pub(crate) fn is_open_for(buffer: &str, items: &[SlashItem]) -> bool {
     if !is_prospective_command(buffer) || buffer.contains(['\n', '\r']) {
@@ -93,9 +124,7 @@ pub(crate) fn is_open_for(buffer: &str, items: &[SlashItem]) -> bool {
         return false;
     };
     let suffix = suffix.trim_start().to_ascii_lowercase();
-    let completed_prefix = suffix
-        .rfind(char::is_whitespace)
-        .map(|index| &suffix[..=index]);
+    let completed_prefix = completed_path_prefix(&suffix);
     item.subcommands
         .iter()
         .map(|(name, _)| *name)
@@ -203,13 +232,13 @@ pub fn score_token(needle: &str, haystack: &str) -> Option<u32> {
 /// Score a single candidate against the token.
 fn score_one(
     matcher: &mut Matcher,
+    atom: &Atom,
     token: &str,
     item_idx: usize,
     item: &SlashItem,
 ) -> Option<ScoredItem> {
-    let atom = fuzzy_atom(token);
-
-    let name_lower = item.name.trim_start_matches('/').to_ascii_lowercase();
+    let name = item.display_name();
+    let name_lower = name.trim_start_matches('/').to_ascii_lowercase();
 
     // Primary: command name (without '/').
     let mut name_buf = Vec::new();
@@ -217,17 +246,13 @@ fn score_one(
     let mut name_indices: Vec<u32> = Vec::new();
     let name_score = atom.indices(name_haystack, matcher, &mut name_indices);
 
-    // Secondary: description.
-    let desc_lower = item.description.to_ascii_lowercase();
-    let mut db = Vec::new();
-    let desc_haystack = Utf32Str::new(desc_lower.as_str(), &mut db);
-    let desc_score = atom.score(desc_haystack, matcher);
-
     let name_hit = name_score.is_some();
-    let base = match (name_score, desc_score) {
-        (Some(ns), _) => ns as u32,
-        (None, Some(ds)) => ds as u32 / 2,
-        (None, None) => return None,
+    let base = if let Some(score) = name_score {
+        u32::from(score)
+    } else {
+        let mut buf = Vec::new();
+        let description = Utf32Str::new(item.description.as_ref(), &mut buf);
+        u32::from(atom.score(description, matcher)?) / 2
     };
 
     let mut bonus = 0u32;
@@ -240,7 +265,10 @@ fn score_one(
     bonus += item.usage_boost.min(150);
 
     let indices = if name_score.is_some() {
-        name_indices.iter().map(|i| i + 1).collect()
+        name_indices
+            .iter()
+            .map(|i| i + u32::from(name.starts_with('/')))
+            .collect()
     } else {
         Vec::new()
     };
@@ -257,58 +285,49 @@ fn score_one(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SlashMenu {
     items: Vec<SlashItem>,
-    /// Pre-built synthetic `SlashItem`s for each parent's subcommands.
-    /// `prebuilt_subs[i]` corresponds to `items[i].subcommands`.
-    /// Built once at construction — avoids per-keystroke allocation.
-    prebuilt_subs: Vec<Vec<SlashItem>>,
+    /// Only materialize the children of the open parent, once per visit.
+    sub_items: Vec<SlashItem>,
     filtered: Vec<usize>,
-    /// Indices into the prebuilt subcommand list for the active parent.
-    sub_filtered: Vec<usize>,
-    /// Index of the parent item whose subcommands are currently shown.
-    sub_parent_idx: Option<usize>,
     highlights: Vec<Vec<u32>>,
     mode: Mode,
-    selected: usize,
+    // None is a search suggestion, Some is a deliberate keyboard selection.
+    selected: Option<usize>,
 }
 
 impl SlashMenu {
-    pub fn new(items: Vec<SlashItem>) -> Self {
-        let prebuilt_subs: Vec<Vec<SlashItem>> = items
+    fn children(item: &SlashItem) -> Vec<SlashItem> {
+        // Static subcommands from the compile-time registry.
+        let static_items = item
+            .subcommands
             .iter()
-            .map(|item| {
-                // Static subcommands from the compile-time registry.
-                let static_items = item
-                    .subcommands
-                    .iter()
-                    .map(|(sub_name, sub_desc)| SlashItem {
-                        name: Cow::Owned(format!("{} {sub_name}", item.name)),
-                        description: Cow::Borrowed(sub_desc),
-                        ..Default::default()
-                    });
-                // Dynamic subcommands injected at runtime (e.g. connected MCP
-                // server names and tool identifiers).
-                let dynamic_items =
-                    item.extra_subcommands
-                        .iter()
-                        .map(|(sub_name, sub_desc)| SlashItem {
-                            name: Cow::Owned(format!("{} {sub_name}", item.name)),
-                            description: Cow::Owned(sub_desc.clone()),
-                            ..Default::default()
-                        });
-                static_items.chain(dynamic_items).collect()
-            })
-            .collect();
+            .map(|(sub_name, sub_desc)| SlashItem {
+                name: Cow::Owned(format!("{} {sub_name}", item.name)),
+                description: Cow::Borrowed(sub_desc),
+                ..Default::default()
+            });
+        // Dynamic subcommands injected at runtime (e.g. connected MCP
+        // server names and tool identifiers).
+        let dynamic_items = item
+            .extra_subcommands
+            .iter()
+            .map(|(sub_name, sub_desc)| SlashItem {
+                name: Cow::Owned(format!("{} {sub_name}", item.name)),
+                description: Cow::Owned(sub_desc.clone()),
+                ..Default::default()
+            });
+        static_items.chain(dynamic_items).collect()
+    }
+
+    pub fn new(items: Vec<SlashItem>) -> Self {
         let mut s = Self {
             items,
-            prebuilt_subs,
+            sub_items: Vec::new(),
             filtered: Vec::new(),
-            sub_filtered: Vec::new(),
-            sub_parent_idx: None,
             highlights: Vec::new(),
             mode: Mode::Command {
                 token: String::new(),
             },
-            selected: 0,
+            selected: None,
         };
         s.reset_to_all();
         s
@@ -329,103 +348,136 @@ impl SlashMenu {
         });
         self.filtered = idx;
         self.highlights = vec![Vec::new(); self.filtered.len()];
-        self.sub_filtered.clear();
-        self.clamp_selected();
+        self.selected = None;
+    }
+
+    /// Discovery can finish between an arrow key and Enter. Keep the
+    /// explicit command identity, never the old position in a reordered list.
+    pub fn refresh_children(&mut self, updated: &SlashItem) {
+        let Some(item) = self.items.iter_mut().find(|item| item.name == updated.name) else {
+            return;
+        };
+        item.extra_subcommands
+            .clone_from(&updated.extra_subcommands);
+        if !matches!(&self.mode, Mode::Subcommand { parent, .. } if parent == updated.name.as_ref())
+        {
+            return;
+        }
+        let selection = self
+            .selected
+            .and_then(|i| self.item(i))
+            .map(|item| item.name.clone());
+        self.sub_items = Self::children(updated);
+        self.refilter();
+        if let Some(name) = selection {
+            self.selected =
+                (0..self.len()).find(|&i| self.item(i).is_some_and(|item| item.name == name));
+        }
     }
 
     /// Update the filter from a composer buffer.
     pub fn set_filter(&mut self, buffer: &str) {
         let new_mode = derive_mode(buffer, &self.items);
-        if std::mem::discriminant(&new_mode) != std::mem::discriminant(&self.mode) {
-            self.selected = 0;
+        if new_mode == self.mode {
+            return;
+        }
+        if let Mode::Subcommand { parent, .. } = &new_mode
+            && !matches!(&self.mode, Mode::Subcommand { parent: old, .. } if old == parent)
+            && let Some(item) = self.items.iter().find(|item| item.name == parent.as_str())
+        {
+            self.sub_items = Self::children(item);
         }
         self.mode = new_mode;
+        self.refilter();
+    }
 
-        match &self.mode {
+    fn refilter(&mut self) {
+        self.selected = None;
+        let (candidates, token) = match &self.mode {
             Mode::Command { token } => {
-                self.sub_filtered.clear();
                 if token.is_empty() {
                     self.reset_to_all();
                     return;
                 }
-
-                let mut matcher = Matcher::new(Config::DEFAULT);
-                let mut scored: Vec<ScoredItem> = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, item)| score_one(&mut matcher, token, i, item))
-                    .collect();
-
-                scored.sort_by(|a, b| {
-                    b.name_hit
-                        .cmp(&a.name_hit)
-                        .then(b.score.cmp(&a.score))
-                        .then(
-                            self.items[b.item_idx]
-                                .usage_boost
-                                .cmp(&self.items[a.item_idx].usage_boost),
-                        )
-                        .then(a.item_idx.cmp(&b.item_idx))
-                });
-
-                self.highlights = scored.iter().map(|s| s.indices.clone()).collect();
-                self.filtered = scored.into_iter().map(|s| s.item_idx).collect();
-                self.clamp_selected();
+                (&self.items, token)
             }
-            Mode::Subcommand { parent, token } => {
-                self.filtered.clear();
-                let parent_idx = self.items.iter().position(|it| it.name == parent.as_str());
-                self.sub_parent_idx = parent_idx;
-
-                let prebuilt = parent_idx
-                    .map(|i| self.prebuilt_subs[i].as_slice())
-                    .unwrap_or(&[]);
-
-                self.sub_filtered = if token.is_empty() {
-                    (0..prebuilt.len()).collect()
-                } else {
-                    let parent_prefix = format!("{parent} ");
-                    let mut scored: Vec<(usize, u32)> = prebuilt
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, item)| {
-                            // Match the full suffix (e.g. "tools github") so that
-                            // multi-word dynamic entries like "inspect server:tool"
-                            // are reachable by typing the full prefix.
-                            let sub_suffix = item
-                                .name
-                                .strip_prefix(parent_prefix.as_str())
-                                .unwrap_or(item.name.as_ref());
-                            score_token(token, sub_suffix).map(|s| (i, s))
-                        })
-                        .collect();
-                    scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-                    scored.into_iter().map(|(i, _)| i).collect()
-                };
-                self.highlights = vec![Vec::new(); self.sub_filtered.len()];
-                self.clamp_selected();
+            Mode::Subcommand { token, .. } => {
+                let candidates = &self.sub_items;
+                if token.is_empty() {
+                    self.filtered = (0..candidates.len()).collect();
+                    self.highlights.clear();
+                    return;
+                }
+                (candidates, token)
             }
-        }
+        };
+
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let atom = fuzzy_atom(token);
+        // A completed word fixes a subcommand path. Free-text matches in
+        // sibling descriptions must not reintroduce unrelated actions.
+        let prefix = completed_path_prefix(token);
+        let mut scored: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                prefix.is_none_or(|p| {
+                    item.display_name()
+                        .get(..p.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(p))
+                })
+            })
+            .filter_map(|(i, item)| score_one(&mut matcher, &atom, token, i, item))
+            .collect();
+        scored.sort_by(|a, b| {
+            b.name_hit
+                .cmp(&a.name_hit)
+                .then(b.score.cmp(&a.score))
+                .then(
+                    candidates[b.item_idx]
+                        .usage_boost
+                        .cmp(&candidates[a.item_idx].usage_boost),
+                )
+                .then(a.item_idx.cmp(&b.item_idx))
+        });
+        (self.filtered, self.highlights) =
+            scored.into_iter().map(|s| (s.item_idx, s.indices)).unzip();
     }
 
-    /// Ordered, filtered view into items.
+    pub fn item(&self, index: usize) -> Option<&SlashItem> {
+        let items = if self.is_subcommand_mode() {
+            &self.sub_items
+        } else {
+            &self.items
+        };
+        items.get(*self.filtered.get(index)?)
+    }
+
+    #[cfg(test)]
     pub fn matches(&self) -> Vec<&SlashItem> {
-        match &self.mode {
-            Mode::Command { .. } => self.filtered.iter().map(|&i| &self.items[i]).collect(),
-            Mode::Subcommand { .. } => {
-                let prebuilt = self
-                    .sub_parent_idx
-                    .map(|i| self.prebuilt_subs[i].as_slice())
-                    .unwrap_or(&[]);
-                self.sub_filtered.iter().map(|&i| &prebuilt[i]).collect()
-            }
-        }
+        (0..self.len())
+            .filter_map(|index| self.item(index))
+            .collect()
     }
 
-    /// `true` when the menu is currently filtering subcommands.
     pub fn is_subcommand_mode(&self) -> bool {
         matches!(self.mode, Mode::Subcommand { .. })
+    }
+
+    /// A completion suggestion alone must never substitute a different
+    /// operation or an argument, e.g. "/allow " must not select "auto".
+    pub fn enter_item(&self, draft: &str) -> Option<&SlashItem> {
+        let item = self.selected_item()?;
+        if self.selected.is_some() || draft == item.name {
+            return Some(item);
+        }
+        if self.is_subcommand_mode() {
+            return None;
+        }
+        // Keep unique registered abbreviations. Ambiguous input is
+        // handled by the dispatcher, never resolved by fuzzy ranking.
+        (crate::cli::command_registry::resolve_command(draft).ok() == Some(&*item.name))
+            .then_some(item)
     }
 
     /// Per-match highlight indices.
@@ -434,104 +486,61 @@ impl SlashMenu {
     }
 
     pub fn move_up(&mut self) {
-        let n = self.match_count();
-        if n == 0 {
-            return;
+        if let Some(i) = self.selected() {
+            self.selected = Some(if i == 0 { self.len() - 1 } else { i - 1 });
         }
-        self.selected = if self.selected == 0 {
-            n - 1
-        } else {
-            self.selected - 1
-        };
     }
 
-    pub fn move_down(&mut self) {
-        let n = self.match_count();
-        if n == 0 {
-            return;
+    pub fn move_down(&mut self, draft: &str) {
+        // On an open parent or an incomplete path, the first child is only
+        // a Tab suggestion. The first Down must land on it, not skip it.
+        if self.is_subcommand_mode() && self.enter_item(draft).is_none() {
+            self.go_first();
+        } else if let Some(i) = self.selected() {
+            self.selected = Some((i + 1) % self.len());
         }
-        self.selected = (self.selected + 1) % n;
     }
 
     pub fn page_down(&mut self, n: usize) {
-        if self.filtered.is_empty() {
-            return;
-        }
-        self.selected = (self.selected + n).min(self.match_count().saturating_sub(1));
+        self.selected = self
+            .selected()
+            .map(|i| i.saturating_add(n).min(self.len() - 1));
     }
 
     pub fn page_up(&mut self, n: usize) {
-        if self.filtered.is_empty() {
-            return;
-        }
-        self.selected = self.selected.saturating_sub(n);
+        self.selected = self.selected().map(|i| i.saturating_sub(n));
     }
 
     pub fn go_first(&mut self) {
-        if self.match_count() > 0 {
-            self.selected = 0;
-        }
+        self.select(0);
     }
 
     pub fn go_last(&mut self) {
-        let n = self.match_count();
-        if n > 0 {
-            self.selected = n - 1;
-        }
+        self.select(self.len().saturating_sub(1));
     }
 
     pub fn selected(&self) -> Option<usize> {
-        if self.match_count() == 0 {
-            None
-        } else {
-            Some(self.selected)
-        }
+        (!self.is_empty()).then_some(self.selected.unwrap_or(0))
     }
 
     pub fn select(&mut self, index: usize) -> bool {
-        if index < self.match_count() {
-            self.selected = index;
-            true
-        } else {
-            false
+        if index >= self.len() {
+            return false;
         }
+        self.selected = Some(index);
+        true
     }
 
     pub fn selected_item(&self) -> Option<&SlashItem> {
-        match &self.mode {
-            Mode::Command { .. } => self.filtered.get(self.selected).map(|&i| &self.items[i]),
-            Mode::Subcommand { .. } => {
-                let prebuilt = self
-                    .sub_parent_idx
-                    .map(|i| self.prebuilt_subs[i].as_slice())
-                    .unwrap_or(&[]);
-                self.sub_filtered.get(self.selected).map(|&i| &prebuilt[i])
-            }
-        }
+        self.item(self.selected()?)
     }
 
     pub fn len(&self) -> usize {
-        self.match_count()
+        self.filtered.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.match_count() == 0
-    }
-
-    fn match_count(&self) -> usize {
-        match &self.mode {
-            Mode::Command { .. } => self.filtered.len(),
-            Mode::Subcommand { .. } => self.sub_filtered.len(),
-        }
-    }
-
-    fn clamp_selected(&mut self) {
-        let n = self.match_count();
-        if n == 0 {
-            self.selected = 0;
-        } else if self.selected >= n {
-            self.selected = n - 1;
-        }
+        self.filtered.is_empty()
     }
 }
 

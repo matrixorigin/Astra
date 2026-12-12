@@ -15,6 +15,8 @@
 //!   Enter          submit current choice
 //!   Esc            cancel (= keep planning)
 
+use std::cell::Cell;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
@@ -34,12 +36,12 @@ const CHOICES: &[(&str, PlanChoice, &str)] = &[
     (
         "Approve · keep permissions",
         PlanChoice::ApproveRetain,
-        "Continue with the current execution permissions",
+        "Leave Plan in Ask mode, otherwise keep access",
     ),
     (
         "Approve · edit",
         PlanChoice::ApproveEdit,
-        "Auto-approve workspace edits; ask for shell + external writes",
+        "Allow workspace edits, ask for other writes",
     ),
     (
         "Approve · default",
@@ -49,7 +51,7 @@ const CHOICES: &[(&str, PlanChoice, &str)] = &[
     (
         "Keep planning",
         PlanChoice::KeepPlanning,
-        "Plan stays open; provide feedback on the next turn",
+        "Leave this plan open for feedback",
     ),
 ];
 
@@ -79,6 +81,7 @@ impl PlanChoice {
 pub(crate) struct PlanReviewView {
     plan_markdown: String,
     scroll: u16,
+    max_scroll: Cell<u16>,
     selected: usize,
     response_tx: Option<oneshot::Sender<PlanReviewDecision>>,
     completed: bool,
@@ -89,6 +92,7 @@ impl PlanReviewView {
         Self {
             plan_markdown,
             scroll: 0,
+            max_scroll: Cell::new(0),
             selected: 0,
             response_tx: Some(response_tx),
             completed: false,
@@ -124,39 +128,41 @@ impl PlanReviewView {
     }
 
     fn scroll_down(&mut self, amount: u16) {
-        let max = self.max_scroll();
+        let max = self.max_scroll.get();
         self.scroll = self.scroll.saturating_add(amount).min(max);
     }
 
     fn scroll_up(&mut self, amount: u16) {
-        self.scroll = self.scroll.saturating_sub(amount);
-    }
-
-    fn max_scroll(&self) -> u16 {
-        // The markdown renderer wraps long logical lines. Raw line count can
-        // therefore under-estimate scrollable content and trap the user at the
-        // top of a long one-line plan. Use character count as a conservative
-        // upper bound; Paragraph clamps during render.
-        let len = self.plan_markdown.chars().count().min(u16::MAX as usize) as u16;
-        len.saturating_sub(1)
+        self.scroll = self
+            .scroll
+            .min(self.max_scroll.get())
+            .saturating_sub(amount);
     }
 
     fn render_plan_body(&self, area: Rect, buf: &mut Buffer) {
         let theme = crate::tui::theme::current();
+        let inner_width = area.width.saturating_sub(2).max(1);
         let md_body =
-            render_markdown_text_with_width(&self.plan_markdown, Some(area.width as usize));
+            render_markdown_text_with_width(&self.plan_markdown, Some(usize::from(inner_width)));
+        let rows = u16::try_from(md_body.height()).unwrap_or(u16::MAX);
+        let max_scroll = rows.saturating_sub(area.height.saturating_sub(2));
+        self.max_scroll.set(max_scroll);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(theme.dim))
             .title(Span::styled(
-                " Plan ",
+                if area.width >= 42 {
+                    " Plan review · confirmation required "
+                } else {
+                    " Review plan "
+                },
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD),
             ));
         Paragraph::new(md_body)
             .block(block)
-            .scroll((self.scroll, 0))
+            .scroll((self.scroll.min(max_scroll), 0))
             .render(area, buf);
     }
 
@@ -166,7 +172,11 @@ impl PlanReviewView {
             .iter()
             .enumerate()
             .map(|(idx, (label, _, desc))| {
-                let marker = if idx == self.selected { "●" } else { "○" };
+                let marker = if idx == self.selected {
+                    crate::tui::glyphs::current().prompt
+                } else {
+                    "  "
+                };
                 let style = if idx == self.selected {
                     Style::default()
                         .fg(theme.selected_fg)
@@ -176,9 +186,8 @@ impl PlanReviewView {
                     Style::default().fg(theme.fg)
                 };
                 Line::from(vec![
-                    Span::raw("  "),
                     Span::styled(marker, style),
-                    Span::raw(" "),
+                    Span::styled(format!("{} ", idx + 1), style),
                     Span::styled(*label, style),
                     Span::styled(format!("   {desc}"), Style::default().fg(theme.dim)),
                 ])
@@ -237,7 +246,7 @@ impl BottomPaneView for PlanReviewView {
             KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_down(8),
             KeyCode::PageUp => self.scroll_up(8),
             KeyCode::Home => self.scroll = 0,
-            KeyCode::End => self.scroll = self.max_scroll(),
+            KeyCode::End => self.scroll = self.max_scroll.get(),
             KeyCode::Tab if !shift => self.next_choice(),
             KeyCode::Right => self.next_choice(),
             KeyCode::BackTab => self.prev_choice(),
@@ -270,7 +279,7 @@ impl BottomPaneView for PlanReviewView {
     }
 
     fn hint_keys(&self) -> Option<String> {
-        Some("j/k scroll · Tab/← → choice · 1..4 jump · Enter submit · Esc cancel".to_string())
+        Some("Enter confirm · 1–4 select · j/k scroll · Esc cancel".to_string())
     }
 }
 
@@ -358,10 +367,18 @@ mod tests {
     #[test]
     fn long_single_line_plan_can_scroll_after_markdown_wrapping() {
         let (tx, _rx) = oneshot::channel();
-        let mut view = PlanReviewView::new(format!("1. {}", "long step ".repeat(200)), tx);
+        let mut view = PlanReviewView::new(format!("1. {}END", "long step ".repeat(200)), tx);
 
+        let area = ratatui::layout::Rect::new(0, 0, 52, 14);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        view.render(area, &mut buffer);
         view.handle_key(key(KeyCode::End));
-
+        view.render(area, &mut buffer);
+        let output = crate::tui::testing::render::buffer_to_string(&buffer);
+        assert!(
+            output.contains("END"),
+            "the last page must contain plan text: {output}"
+        );
         assert!(
             view.scroll > 0,
             "wrapped single-line markdown must have a non-zero scroll bound"

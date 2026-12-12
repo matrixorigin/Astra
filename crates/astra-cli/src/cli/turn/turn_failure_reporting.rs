@@ -478,7 +478,7 @@ pub(crate) fn report_turn_failure(
     state.turn += 1;
 
     if !failure.partial.partial_text.is_empty() {
-        state.last_response = Some(failure.partial.partial_text.clone());
+        state.last_response = Some(failure.partial.partial_text.as_str().into());
     }
 }
 

@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -9,6 +9,8 @@ use ratatui::{
     widgets::Widget,
 };
 
+use unicode_width::UnicodeWidthStr;
+
 use super::view::{BottomPaneView, CancellationEvent, ViewCompletion};
 use crate::tui::{
     inspection::{InspectorFactStatus, WorkbenchInspection},
@@ -17,27 +19,52 @@ use crate::tui::{
 
 const MAX_VISIBLE: usize = 14;
 
+#[derive(Default)]
+struct Reflow {
+    width: u16,
+    rows: Vec<Line<'static>>,
+    // Visual row where each source line starts, for width changes.
+    starts: Vec<usize>,
+}
+
+fn label_column(label: &str, width: usize) -> String {
+    let gap = width.saturating_sub(label.width()).max(1);
+    format!("{label}{}", " ".repeat(gap))
+}
+
 /// A read-only scrollable text view for displaying command output inline.
 pub(crate) struct InfoView {
+    command: Option<String>,
     title: String,
     lines: Vec<Line<'static>>,
-    scroll: usize,
+    scroll: Cell<usize>,
     completed: bool,
     reopen: Option<String>,
     primary_workspace: bool,
-    primary_visible_rows: Cell<usize>,
+    data_rows: bool,
+    // Immutable source lines need reflow only when the terminal width changes.
+    layout: RefCell<Reflow>,
+    visible_rows: Cell<usize>,
 }
 
 impl InfoView {
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
     pub fn new(title: String, lines: Vec<Line<'static>>) -> Self {
         Self {
+            command: None,
             title,
             lines,
-            scroll: 0,
+            scroll: Cell::new(0),
             completed: false,
             reopen: None,
             primary_workspace: false,
-            primary_visible_rows: Cell::new(MAX_VISIBLE),
+            data_rows: false,
+            layout: RefCell::default(),
+            visible_rows: Cell::new(MAX_VISIBLE),
         }
     }
 
@@ -46,9 +73,13 @@ impl InfoView {
         self
     }
 
-    /// Promote a dense, user-requested evidence report into the workbench's
-    /// primary canvas. Short confirmations and pickers remain bounded
-    /// overlays; this is for reports that need room to be read and compared.
+    /// Raw data such as a patch contains significant tabs and spaces.
+    pub fn with_data_rows(mut self) -> Self {
+        self.data_rows = true;
+        self
+    }
+
+    /// Give a dense evidence report the full reading area.
     pub fn with_primary_workspace(mut self) -> Self {
         self.primary_workspace = true;
         self
@@ -71,11 +102,20 @@ impl InfoView {
         let theme = theme::current();
         let dim = Style::default().fg(theme.dim);
         let val_style = Style::default().fg(theme.fg);
+        let column = pairs
+            .iter()
+            .map(|(key, _)| key.width() + 3)
+            .max()
+            .unwrap_or(0)
+            .min(16);
         let lines: Vec<Line<'static>> = pairs
             .into_iter()
             .map(|(key, val)| {
                 Line::from(vec![
-                    Span::styled(format!("  {:<16}", format!("{key}:")), dim),
+                    Span::styled(
+                        format!("  {}", label_column(&format!("{key}:"), column)),
+                        dim,
+                    ),
                     Span::styled(val, val_style),
                 ])
             })
@@ -119,7 +159,7 @@ impl InfoView {
                 };
                 lines.push(Line::from(vec![
                     Span::styled(marker, dim),
-                    Span::styled(format!("{:<22}", fact.label), dim),
+                    Span::styled(label_column(&fact.label, 22), dim),
                     Span::styled(fact.value, value_style),
                 ]));
             }
@@ -302,16 +342,85 @@ impl InfoView {
         Self::new(title.to_string(), lines)
     }
 
-    fn max_visible_rows(&self) -> usize {
-        if self.primary_workspace {
-            self.primary_visible_rows.get().max(1)
-        } else {
-            MAX_VISIBLE
+    fn wrapped_lines(&self, width: u16) -> Ref<'_, [Line<'static>]> {
+        let width = width.max(1);
+        if self.layout.borrow().width != width {
+            let mut next = Reflow {
+                width,
+                ..Reflow::default()
+            };
+            for line in &self.lines {
+                next.starts.push(next.rows.len());
+                if self.data_rows {
+                    let (parts, clipped) = crate::tui::wrapping::wrap_data_line(
+                        &line.to_string(),
+                        usize::from(width),
+                        32_000usize.saturating_sub(next.rows.len()),
+                    );
+                    let style = line.spans.first().map_or(line.style, |span| span.style);
+                    next.rows
+                        .extend(parts.into_iter().map(|part| Line::styled(part, style)));
+                    if clipped {
+                        next.rows.push(Line::from(
+                            "… Preview clipped. Narrow the path or widen the terminal.",
+                        ));
+                        break;
+                    }
+                } else {
+                    let cols = usize::from(width);
+                    let mut opts = crate::tui::wrapping::RtOptions::new(cols);
+                    // Key/value and command/description rows have a padded
+                    // first span. Drop excess padding before breaking a
+                    // model id, path or CJK word in a narrow terminal.
+                    let compact;
+                    let line = if let [key, value] = &line.spans[..]
+                        && key.content.starts_with("  ")
+                        && key.content.ends_with(' ')
+                        && line.width() > cols
+                        && cols >= 12
+                    {
+                        let label = format!("{}  ", key.content.trim_end());
+                        if label.width() + value.width() > cols {
+                            next.rows.extend(crate::tui::wrapping::word_wrap_lines(
+                                [Line::styled(key.content.trim_end().to_owned(), key.style)],
+                                cols,
+                            ));
+                            let indent = Line::raw("    ");
+                            opts = opts
+                                .initial_indent(indent.clone())
+                                .subsequent_indent(indent);
+                            compact = Line::from(value.clone());
+                        } else {
+                            compact =
+                                Line::from(vec![Span::styled(label, key.style), value.clone()]);
+                        }
+                        &compact
+                    } else {
+                        line
+                    };
+                    next.rows
+                        .extend(crate::tui::wrapping::word_wrap_lines([line], opts));
+                }
+            }
+            let mut old = self.layout.borrow_mut();
+            let top = self.scroll.get();
+            if top > 0 {
+                // Keep the same source record in view. An explicit jump to
+                // the bottom follows the end even if the new width wraps it.
+                let source = old
+                    .starts
+                    .partition_point(|&start| start <= top)
+                    .saturating_sub(1);
+                let anchor = if top.saturating_add(self.visible_rows.get()) >= old.rows.len() {
+                    usize::MAX
+                } else {
+                    next.starts.get(source).copied().unwrap_or(usize::MAX)
+                };
+                self.scroll.set(anchor);
+            }
+            *old = next;
         }
-    }
-
-    fn visible_count(&self) -> usize {
-        self.lines.len().min(self.max_visible_rows())
+        Ref::map(self.layout.borrow(), |layout| layout.rows.as_slice())
     }
 }
 
@@ -324,104 +433,107 @@ fn compact_refs(refs: &[String]) -> String {
 }
 
 impl BottomPaneView for InfoView {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        if area.width < 10 || area.height < 3 {
+    fn command_path(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
+    fn render(&self, mut area: Rect, buf: &mut Buffer) {
+        if area.is_empty() {
             return;
         }
-
         let theme = theme::current();
         let dim = Style::default().fg(theme.dim);
-        let title_style = Style::default().fg(theme.fg).add_modifier(Modifier::BOLD);
-        let mut y = area.y;
-        if self.primary_workspace {
-            // Reserve title, spacer, scroll indicator, spacer, and hint.
-            // The compact overlay keeps its fixed 14-row contract.
-            self.primary_visible_rows
-                .set(usize::from(area.height.saturating_sub(5)).max(1));
+        let lines = self.wrapped_lines(area.width);
+        let header = area.height > 1;
+        let mut capacity = usize::from(area.height - u16::from(header));
+        if !self.primary_workspace {
+            capacity = capacity.min(MAX_VISIBLE);
         }
-        let max_visible = self.max_visible_rows();
+        let last = lines.len().saturating_sub(capacity);
+        let scroll = self.scroll.get().min(last);
+        self.scroll.set(scroll);
+        self.visible_rows.set(capacity);
+        let end = (scroll + capacity).min(lines.len());
 
-        // Title
-        if y < area.bottom() {
-            let line = Line::from(Span::styled(format!("  {}", self.title), title_style));
-            Widget::render(line, Rect::new(area.x, y, area.width, 1), buf);
-            y += 1;
+        if header {
+            let width = usize::from(area.width);
+            let position = if last == 0 {
+                String::new()
+            } else if width >= 32 {
+                format!("  {}–{end} of {}", scroll + 1, lines.len())
+            } else {
+                format!(" {end}/{}", lines.len())
+            };
+            let title = crate::tui::history_cell::truncate_by_width(
+                &self.title,
+                width.saturating_sub(2 + position.width()),
+            );
+            let gap = width.saturating_sub(2 + title.width() + position.width());
+            Line::from(vec![
+                Span::styled(format!("  {title}"), Style::default().fg(theme.fg).bold()),
+                Span::styled(format!("{}{position}", " ".repeat(gap)), dim),
+            ])
+            .render(Rect::new(area.x, area.y, area.width, 1), buf);
+            area.y += 1;
+            area.height -= 1;
         }
-
-        // Blank
-        if y < area.bottom() {
-            y += 1;
+        if lines.is_empty() {
+            Line::styled("  No results", dim).render(area, buf);
+            return;
         }
-
-        // Content
-        let visible_end = (self.scroll + self.visible_count()).min(self.lines.len());
-        for i in self.scroll..visible_end {
-            if y >= area.bottom() {
-                break;
-            }
-            Widget::render(
-                self.lines[i].clone(),
-                Rect::new(area.x, y, area.width, 1),
+        for (offset, line) in lines[scroll..end].iter().enumerate() {
+            line.render(
+                Rect::new(area.x, area.y + offset as u16, area.width, 1),
                 buf,
             );
-            y += 1;
-        }
-
-        // Scroll indicator if needed
-        if self.lines.len() > max_visible && y < area.bottom() {
-            let pos = self.scroll + 1;
-            let total = self.lines.len();
-            let indicator = Line::from(Span::styled(
-                format!("  ({pos}–{visible_end} of {total})"),
-                dim,
-            ));
-            Widget::render(indicator, Rect::new(area.x, y, area.width, 1), buf);
-            y += 1;
-        }
-
-        // Hint
-        if y < area.bottom() {
-            y += 1;
-        }
-        if y < area.bottom() {
-            let hint = if self.lines.len() > max_visible {
-                "↑↓ scroll · Esc close"
-            } else {
-                "Esc close"
-            };
-            super::render_hint_bar(hint, Rect::new(area.x, y, area.width, 1), buf);
         }
     }
 
-    fn desired_height(&self, _width: u16) -> u16 {
-        let title_h = 2; // title + blank
-        let content_h = self.visible_count() as u16;
-        let scroll_h = if self.lines.len() > MAX_VISIBLE { 1 } else { 0 };
-        let hint_h = 2; // blank + hint
-        title_h + content_h + scroll_h + hint_h
+    fn desired_height(&self, width: u16) -> u16 {
+        let rows = self.wrapped_lines(width).len().clamp(1, MAX_VISIBLE);
+        1 + rows as u16
+    }
+
+    fn hint_keys(&self) -> Option<String> {
+        let back = if self.reopen.is_some() {
+            "Esc back"
+        } else {
+            "Esc close"
+        };
+        let rows = self.layout.borrow().rows.len().max(self.lines.len());
+        if rows > 1 {
+            Some(format!("{back} · ↑↓ scroll · PgUp/PgDn page"))
+        } else {
+            Some(back.into())
+        }
+    }
+
+    fn reserve_status_footer(&self) -> bool {
+        true
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
-        let max_visible = self.max_visible_rows();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.scroll = self.scroll.saturating_sub(1);
-            }
-            KeyCode::Down | KeyCode::Char('j') if self.scroll + max_visible < self.lines.len() => {
-                self.scroll += 1;
-            }
-            KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_sub(max_visible);
-            }
-            KeyCode::PageDown => {
-                self.scroll =
-                    (self.scroll + max_visible).min(self.lines.len().saturating_sub(max_visible));
-            }
+        let page = self.visible_rows.get().max(1);
+        let width = self.layout.get_mut().width;
+        let last = self
+            .wrapped_lines(if width == 0 { 80 } else { width })
+            .len()
+            .saturating_sub(page);
+        let scroll = self.scroll.get().min(last);
+        let next = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => (scroll + 1).min(last),
+            KeyCode::PageUp => scroll.saturating_sub(page),
+            KeyCode::PageDown => (scroll + page).min(last),
+            KeyCode::Home => 0,
+            KeyCode::End => last,
             KeyCode::Enter | KeyCode::Esc => {
                 self.completed = true;
+                return;
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        self.scroll.set(next);
     }
 
     fn cursor_pos(&self, _area: Rect) -> Option<(u16, u16)> {
@@ -465,6 +577,7 @@ mod tests {
         inspection::{InspectorFact, InspectorFactStatus, InspectorSection, WorkbenchInspection},
         theme,
     };
+    use crossterm::event::{KeyCode, KeyEvent};
 
     #[test]
     fn cost_scenario_qualification_survives_narrow_render() {
@@ -496,10 +609,57 @@ mod tests {
     }
 
     #[test]
+    fn narrow_key_values_drop_padding_before_wrapping_the_value() {
+        let view = InfoView::from_key_value(
+            "Session",
+            vec![
+                ("Model", "gpt-6-luna(thinking:max)".into()),
+                ("Terminal width", "42".into()),
+                (
+                    "Workspace",
+                    "中文目录在很窄的窗口里也应该保留一段完整的说明".into(),
+                ),
+            ],
+        );
+        let rows: Vec<String> = view
+            .wrapped_lines(40)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(rows[0].contains("gpt-6-luna(thinking:max)"), "{rows:?}");
+        assert!(rows.last().unwrap().starts_with("    "), "{rows:?}");
+    }
+
+    #[test]
     fn plain_info_content_uses_primary_reading_contrast() {
         let view = InfoView::from_plain("Info", vec!["actual content".into()]);
 
         assert_eq!(view.lines[0].spans[0].style.fg, Some(theme::current().fg));
+    }
+
+    #[test]
+    fn long_mixed_content_wraps_by_display_cells_and_scrolls_by_rows() {
+        let mut view = InfoView::from_plain(
+            "Info",
+            vec!["路径 src/输入.rs：这是一个很长的说明，继续读取结果。".into()],
+        );
+        let wrapped = view.wrapped_lines(12);
+        assert!(wrapped.len() > 2, "content should wrap: {wrapped:?}");
+        assert!(wrapped.iter().all(|line| line.width() <= 12));
+        drop(wrapped);
+
+        let area = ratatui::layout::Rect::new(0, 0, 12, 3);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        view.render(area, &mut buffer);
+        view.handle_key(KeyEvent::new(
+            KeyCode::Down,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert_eq!(view.scroll.get(), 1, "Down should advance one visible row");
+        assert_eq!(
+            usize::from(view.desired_height(12)),
+            view.wrapped_lines(12).len() + 1
+        );
     }
 
     #[test]
@@ -515,6 +675,7 @@ mod tests {
             "Inspector",
             WorkbenchInspection {
                 sections: vec![InspectorSection {
+                    key: "state",
                     title: "State".into(),
                     source: "test evidence".into(),
                     facts: vec![
@@ -624,5 +785,44 @@ mod tests {
         assert!(rendered.iter().any(|line| {
             line.contains("supported by · urn:astra:observation:local:reflect:session:0")
         }));
+    }
+    #[test]
+    fn reports_show_content_in_one_row_and_follow_the_end_on_reflow() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let mut view = InfoView::from_plain(
+            "Report",
+            vec!["start".into(), "很长的状态值".repeat(8), "last".into()],
+        );
+        let render = |view: &InfoView, width, height| {
+            let area = Rect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut buf);
+            crate::tui::testing::render::buffer_to_string(&buf)
+        };
+        assert!(render(&view, 40, 1).contains("start"));
+        view.handle_key(crate::tui::testing::keys::key(KeyCode::End));
+        assert!(render(&view, 12, 3).contains("last"));
+        assert!(render(&view, 60, 3).contains("last"));
+        view.handle_key(crate::tui::testing::keys::key(KeyCode::Home));
+        assert!(render(&view, 20, 2).contains("start"));
+        assert!(view.reserve_status_footer());
+        assert!(view.hint_keys().unwrap().contains("Esc close"));
+    }
+
+    #[test]
+    fn wide_keys_have_a_separator_and_empty_reports_have_an_explanation() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let view =
+            InfoView::from_key_value("Report", vec![("非常长的中文配置名称", "value".into())]);
+        assert!(view.lines[0].to_string().contains(": value"));
+        let view = InfoView::from_plain("Empty", vec![]);
+        let area = Rect::new(0, 0, 40, view.desired_height(40));
+        let mut buffer = Buffer::empty(area);
+        view.render(area, &mut buffer);
+        let text = crate::tui::testing::render::buffer_to_string(&buffer);
+        assert!(
+            text.contains("Empty") && text.contains("No results"),
+            "{text}"
+        );
     }
 }

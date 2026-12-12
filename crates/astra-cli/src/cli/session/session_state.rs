@@ -294,7 +294,7 @@ pub(crate) struct SessionState {
     pub(crate) model_preference_warning: Option<String>,
     pub(crate) model_preferences: Option<super::model_preferences::InteractiveModelPreferences>,
     pub turn: u32,
-    pub last_response: Option<String>,
+    pub last_response: Option<std::sync::Arc<str>>,
     /// Session-scoped file edit journal — shared with ToolExecutors for undo.
     pub file_journal:
         std::sync::Arc<std::sync::Mutex<astra_turn_core::file_edit_journal::FileEditJournal>>,
@@ -437,7 +437,7 @@ pub(crate) struct SessionState {
     pub mcp_manager: std::sync::Arc<tokio::sync::RwLock<mcp_client::McpClientManager>>,
     /// Project-level instructions loaded from `.astra/instructions.md`.
     /// Injected into every turn's effective message as `<project_instructions>`.
-    pub project_instructions: Option<String>,
+    pub project_instructions: Option<std::sync::Arc<str>>,
     /// Session-local recovery and observation projection for child runs.
     pub agent_spawner: Option<std::sync::Arc<astra_runtime::orchestration::DynamicAgentSpawner>>,
     /// Session-scoped typed authority for every asynchronous work kind. Model

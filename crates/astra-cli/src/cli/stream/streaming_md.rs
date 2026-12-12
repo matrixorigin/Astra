@@ -166,6 +166,21 @@ const SUPPRESSED_TAGS: &[SuppressedTag] = &[
     SuppressedTag::Simple("inner_monologue"),
 ];
 
+/// Match a Markdown delimiter against the same private tags as the
+/// stream filter. Code examples and escaped text never reach this check.
+pub(crate) fn suppressed_tag_at_start(text: &str) -> Option<&'static str> {
+    let text = text.strip_prefix('<')?;
+    SUPPRESSED_TAGS.iter().find_map(|tag| {
+        let (name, attributes) = match tag {
+            SuppressedTag::Simple(name) => (*name, false),
+            SuppressedTag::WithAttrs(name) => (*name, true),
+        };
+        let rest = text.strip_prefix(name)?;
+        (rest.starts_with('>') || attributes && rest.starts_with(char::is_whitespace))
+            .then_some(name)
+    })
+}
+
 /// Tags that should be held back during streaming (buffered, not rendered) but
 /// NOT stripped by `strip_xml_tags_inplace`. These are cleaned up post-stream
 /// by `strip_degraded_tool_calls` in `consume_turn_sse` when tool calls are

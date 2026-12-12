@@ -2967,6 +2967,24 @@ impl ChatWidget {
         self.active_cell.as_deref()
     }
 
+    /// The most recent root output can be visible before the session
+    /// commits it. Do not walk past another tool, thought or user prompt.
+    pub(crate) fn current_reply_body(&self) -> Option<String> {
+        let cell = self.active_cell().or_else(|| {
+            self.history
+                .iter()
+                .skip(self.root_stream_history_start)
+                .rev()
+                .map(Arc::as_ref)
+                .find(|cell| cell_kind(*cell) != CellKind::System)
+        })?;
+        let text = cell
+            .as_any_ref()
+            .downcast_ref::<AssistantCell>()?
+            .clipboard_body();
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     pub(crate) fn latest_parked_tool(&self) -> Option<&dyn HistoryCell> {
         let id = self.parked_tool_order.last()?;
         self.parked_tools.get(id).map(|parked| parked.cell.as_ref())
@@ -6247,6 +6265,33 @@ mod tests {
             .expect("should be AssistantCell");
         assert_eq!(cell.source(), "Hello world");
         assert!(cell.is_live());
+    }
+
+    #[test]
+    fn copy_reads_only_the_current_visible_answer_even_between_thought_deltas() {
+        let mut w = fresh();
+        w.commit_work_response("previous work");
+        w.begin_root_stream();
+        assert_eq!(w.current_reply_body(), None);
+        for (delta, expected) in [
+            ("结果<think>private", "结果"),
+            (" draft</think>", "结果"),
+            ("正文", "结果正文"),
+        ] {
+            w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+                model_item_id: None,
+                text: delta.into(),
+            }));
+            assert_eq!(w.current_reply_body().as_deref(), Some(expected));
+        }
+        w.finish_stream_projection();
+        w.commit_concurrent_system(SystemCell::info("status"));
+        assert_eq!(w.current_reply_body().as_deref(), Some("结果正文"));
+        w.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: None,
+            text: "private reasoning".into(),
+        }));
+        assert_eq!(w.current_reply_body(), None);
     }
 
     #[test]

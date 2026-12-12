@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
@@ -8,18 +10,14 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use super::list_selection_view::selection_window;
 use super::view::{BottomPaneView, CancellationEvent, ViewCompletion};
 use crate::cli::command_registry::{self, CommandGroup, CommandMeta};
 
 const MAX_CMD_ROWS: usize = 10;
-const TAB_ROWS: u16 = 1;
-const COMMAND_SPACER_ROWS: u16 = 1;
-const MIN_VIEW_HEIGHT: u16 = TAB_ROWS + COMMAND_SPACER_ROWS + 1;
-
-fn visible_command_rows(height: u16, command_count: usize) -> usize {
-    usize::from(height.saturating_sub(TAB_ROWS + COMMAND_SPACER_ROWS))
-        .min(MAX_CMD_ROWS)
-        .min(command_count)
+// A single available row always belongs to the selected action.
+fn visible_command_rows(height: u16) -> usize {
+    usize::from(height.saturating_sub(2).max(1)).min(MAX_CMD_ROWS)
 }
 
 struct GroupData {
@@ -31,6 +29,7 @@ pub(crate) struct HelpView {
     groups: Vec<GroupData>,
     active_tab: usize,
     selected_cmd: usize,
+    page_rows: Cell<usize>,
     completed: bool,
     accepted: Option<String>,
 }
@@ -60,6 +59,7 @@ impl HelpView {
             groups,
             active_tab: 0,
             selected_cmd: 0,
+            page_rows: Cell::new(MAX_CMD_ROWS),
             completed: false,
             accepted: None,
         }
@@ -68,24 +68,15 @@ impl HelpView {
     fn active_commands(&self) -> &[&'static CommandMeta] {
         &self.groups[self.active_tab].commands
     }
-
-    fn visible_command_range(&self, height: u16) -> std::ops::Range<usize> {
-        let commands = self.active_commands();
-        let visible_rows = visible_command_rows(height, commands.len());
-        let visible_start = self
-            .selected_cmd
-            .saturating_add(1)
-            .saturating_sub(visible_rows);
-        visible_start
-            ..visible_start
-                .saturating_add(visible_rows)
-                .min(commands.len())
-    }
 }
 
 impl BottomPaneView for HelpView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/help")
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        if area.width < 10 || area.height < MIN_VIEW_HEIGHT {
+        if area.is_empty() {
             return;
         }
 
@@ -98,32 +89,64 @@ impl BottomPaneView for HelpView {
             .fg(theme.selected_fg)
             .bg(theme.selected_bg)
             .add_modifier(Modifier::BOLD);
-        // Plain semantic tabs stay aligned across fonts and terminals.
+        let width = usize::from(area.width);
+        let group = &self.groups[self.active_tab];
+        let total_width: usize = self.groups.iter().map(|g| g.title.width() + 2).sum();
+        let heading = if total_width + 2 <= width {
+            Line::from(
+                self.groups
+                    .iter()
+                    .enumerate()
+                    .map(|(index, g)| {
+                        if index == self.active_tab {
+                            Span::styled(format!("[{}]", g.title), tab)
+                        } else {
+                            Span::styled(format!(" {} ", g.title), dim)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            Line::styled(
+                format!(
+                    "{}  {}/{}",
+                    group.title,
+                    self.active_tab + 1,
+                    self.groups.len()
+                ),
+                tab,
+            )
+        };
+        let show_heading = area.height > 1;
+        if show_heading {
+            buf.set_line(area.x, area.y, &heading, area.width);
+        }
+        let cmds = self.active_commands();
+        let rows = visible_command_rows(area.height);
+        self.page_rows.set(rows);
+        let visible = selection_window(self.selected_cmd, cmds.len(), rows);
+        let command_y = area.y + u16::from(show_heading);
+        let name_width = cmds
+            .iter()
+            .map(|meta| meta.name.width())
+            .max()
+            .unwrap_or_default()
+            .min(width.saturating_sub(2));
+        let desc_width = width.saturating_sub(name_width + 4);
+        if area.height >= 3
+            && width > 2
+            && let Some(meta) = cmds.get(self.selected_cmd)
         {
-            let mut spans: Vec<Span> = vec![Span::raw("  ")];
-            for (i, gd) in self.groups.iter().enumerate() {
-                let label = gd.title.to_string();
-                if i == self.active_tab {
-                    spans.push(Span::styled(label, tab));
-                } else {
-                    spans.push(Span::styled(label, dim));
-                }
-                spans.push(Span::raw("  "));
-            }
-            Widget::render(
-                Line::from(spans),
-                Rect::new(area.x, area.y, area.width, TAB_ROWS),
-                buf,
+            let usage =
+                crate::tui::slash_menu::popup::command_detail(meta, None, width.saturating_sub(2));
+            buf.set_stringn(
+                area.x + 2,
+                command_y + visible.len() as u16,
+                crate::tui::history_cell::truncate_by_width(&usage, width - 2),
+                width - 2,
+                dim,
             );
         }
-
-        // Commands in active group
-        let cmds = self.active_commands();
-        let visible = self.visible_command_range(area.height);
-        let command_y = area.y + TAB_ROWS + COMMAND_SPACER_ROWS;
-        let name_width = usize::from(area.width.saturating_sub(4)).min(30);
-        let desc_width = usize::from(area.width).saturating_sub(4 + name_width);
-
         for (i, &meta) in cmds
             .iter()
             .enumerate()
@@ -133,16 +156,14 @@ impl BottomPaneView for HelpView {
             let y = command_y + (i - visible.start) as u16;
             let is_sel = i == self.selected_cmd;
 
-            let cmd_display = if let Some(hint) = meta.arg_hint {
-                format!("{} {}", meta.name, hint)
-            } else {
-                meta.name.to_string()
-            };
-
-            let name = crate::tui::history_cell::truncate_by_width(&cmd_display, name_width);
-            let gap = " ".repeat(name_width.saturating_sub(name.width()));
+            let name = crate::tui::history_cell::truncate_by_width(meta.name, name_width);
+            let gap = " ".repeat(name_width.saturating_sub(name.width()) + 2);
             let desc = crate::tui::history_cell::truncate_by_width(meta.description, desc_width);
-            let marker = if is_sel { "  › " } else { "    " };
+            let marker = if is_sel {
+                crate::tui::glyphs::current().prompt
+            } else {
+                "  "
+            };
             let name_style = if is_sel { selected } else { Style::default() };
             let desc_style = if is_sel { selected } else { dim };
             let row = Rect::new(area.x, y, area.width, 1);
@@ -162,7 +183,7 @@ impl BottomPaneView for HelpView {
 
     fn desired_height(&self, _width: u16) -> u16 {
         let cmds_h = self.active_commands().len().min(MAX_CMD_ROWS) as u16;
-        TAB_ROWS + COMMAND_SPACER_ROWS + cmds_h
+        2 + cmds_h
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -190,7 +211,16 @@ impl BottomPaneView for HelpView {
             KeyCode::Down if cmd_count > 0 => {
                 self.selected_cmd = (self.selected_cmd + 1) % cmd_count;
             }
-            KeyCode::Enter => {
+            KeyCode::PageUp => {
+                self.selected_cmd = self.selected_cmd.saturating_sub(self.page_rows.get())
+            }
+            KeyCode::PageDown => {
+                self.selected_cmd =
+                    (self.selected_cmd + self.page_rows.get()).min(cmd_count.saturating_sub(1))
+            }
+            KeyCode::Home => self.selected_cmd = 0,
+            KeyCode::End => self.selected_cmd = cmd_count.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Tab if key.modifiers.is_empty() => {
                 if let Some(meta) = self.active_commands().get(self.selected_cmd) {
                     self.accepted = Some(meta.name.to_string());
                     self.completed = true;
@@ -234,9 +264,13 @@ impl BottomPaneView for HelpView {
         true
     }
 
+    fn reserve_status_footer(&self) -> bool {
+        true
+    }
+
     fn hint_keys(&self) -> Option<String> {
         Some(format!(
-            "↑↓ select · ←/→ section · Enter insert · Esc close · / commands · {} background",
+            "Enter insert · Esc close · ←/→ section · ↑↓ select · / commands · {} background",
             crate::tui::background_shortcut::ctrl_b_background_shortcut()
         ))
     }
@@ -252,7 +286,7 @@ mod tests {
         view.render(area, &mut buffer);
 
         let selected_bg = crate::tui::theme::current().selected_bg;
-        let selected_y = (area.y..area.bottom())
+        let selected_y = (area.y + 1..area.bottom())
             .find(|&y| {
                 let cell = &buffer[(area.x, y)];
                 cell.bg == selected_bg && cell.modifier.contains(Modifier::BOLD)
@@ -341,5 +375,20 @@ mod tests {
             view.completion().and_then(|completion| completion.result),
             Some(ViewResult::InsertCommand(featured[6].to_string()))
         );
+    }
+    #[test]
+    fn very_short_help_keeps_the_selected_command_visible_and_actionable() {
+        let mut view = HelpView::new();
+        view.handle_key(crate::tui::testing::keys::key(KeyCode::End));
+        for height in [1, 2, 4, 1] {
+            let area = Rect::new(0, 0, 24, height);
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut buf);
+            let screen = crate::tui::testing::render::buffer_to_string(&buf);
+            assert!(screen.contains("› /agent"), "{screen}");
+        }
+        view.handle_key(crate::tui::testing::keys::key(KeyCode::PageUp));
+        assert_eq!(view.active_commands()[view.selected_cmd].name, "/context");
+        assert!(view.reserve_status_footer());
     }
 }

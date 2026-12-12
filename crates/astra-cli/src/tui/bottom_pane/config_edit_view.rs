@@ -5,18 +5,20 @@ use astra_config::config_overlay::{
     SettingItem, SettingKind, apply_edit, build_settings_catalog, filter_settings,
 };
 use astra_config::runtime_config::RuntimeConfig;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    layout::Rect,
+    style::Style,
     text::{Line, Span},
     widgets::{Paragraph, Widget, Wrap},
 };
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::{event::is_text_key, history_cell::truncate_by_width};
+use super::command_panel::tail_by_width;
+
+use crate::tui::{event::is_text_key, glyphs, history_cell::truncate_by_width, theme};
 
 use super::view::{
     BottomPaneView, CancellationEvent, ConfigEditDisposition, ViewCompletion, ViewResult,
@@ -43,44 +45,45 @@ pub(crate) enum ConfigEditAction {
     Discarded,
 }
 
-/// Outer view. Owns the working RuntimeConfig, the original snapshot
-/// (for revert), filter state, selection index, and an optional inner
-/// editor view.
+struct Change {
+    id: String,
+    before: String,
+    after: String,
+}
+
 pub(crate) struct ConfigEditView {
-    /// Pre-edit snapshot. Keeping this lets us expose a "Discard" path
-    /// that doesn't require a reload pass on the caller side: we hand
-    /// it back unchanged and the caller knows nothing shipped.
     original: RuntimeConfig,
-    /// Current edited state. `apply_edit` writes into this; `is_dirty`
-    /// compares it against `original`.
     working: RuntimeConfig,
+    // The catalog may change in several places at once (e.g. trace profiles).
+    // Refresh the diff on accepted edits and the visible rows on filter changes.
+    catalog: Vec<SettingItem>,
+    visible: Vec<SettingItem>,
+    changes: Vec<Change>,
     filter: String,
     selected: usize,
-    /// Inline per-kind editor. `Some` means the parent passes keys
-    /// down to the inner widget instead of handling them itself.
     inner: Option<Box<dyn InnerEditor>>,
-    /// Dirty-esc save prompt. `Some` means the outer view is in
-    /// "confirm what to do" mode; the list/detail drop and we render a
-    /// 4-way choice instead.
     save_prompt: Option<SavePrompt>,
-    /// Save-prompt → Preview sub-state. `true` means we render the
-    /// diff view instead of the prompt; any key (including Esc)
-    /// returns to the prompt with state preserved.
-    preview: bool,
+    preview: Option<usize>,
+    save_body: Option<String>,
     completed: bool,
     action: ConfigEditAction,
 }
 
 impl ConfigEditView {
     pub(crate) fn new(config: RuntimeConfig) -> Self {
+        let catalog = build_settings_catalog(&config);
         Self {
+            visible: catalog.clone(),
+            catalog,
+            changes: Vec::new(),
             original: config.clone(),
             working: config,
             filter: String::new(),
             selected: 0,
             inner: None,
             save_prompt: None,
-            preview: false,
+            preview: None,
+            save_body: None,
             completed: false,
             action: ConfigEditAction::None,
         }
@@ -98,44 +101,30 @@ impl ConfigEditView {
     }
 
     pub(crate) fn is_dirty(&self) -> bool {
-        // Structural comparison via TOML serialization. Comparing the
-        // struct itself would require `PartialEq` on RuntimeConfig and
-        // all its sub-configs; serialising to TOML and comparing string
-        // output is exact enough and avoids that blast radius.
-        match (
-            toml::to_string(&self.original),
-            toml::to_string(&self.working),
-        ) {
-            (Ok(a), Ok(b)) => a != b,
-            _ => true, // if either fails to serialise, play it safe
-        }
+        !self.changes.is_empty()
     }
 
     // ── test-only accessors ────────────────────────────────────────
 
     #[cfg(test)]
     pub(crate) fn visible_ids(&self) -> Vec<String> {
-        self.filtered_catalog()
-            .iter()
-            .map(|i| i.id.clone())
-            .collect()
+        self.visible.iter().map(|i| i.id.clone()).collect()
     }
 
     #[cfg(test)]
     pub(crate) fn selected_id_for_test(&self) -> Option<String> {
-        self.current_item().map(|i| i.id)
+        self.current_item().map(|i| i.id.clone())
     }
 
     #[cfg(test)]
     pub(crate) fn select_by_id(&mut self, id: &str) {
-        let catalog = build_settings_catalog(&self.working);
-        let target = catalog.iter().position(|i| i.id == id);
-        if let Some(pos) = target {
-            // The view's `selected` indexes the *filtered* list; clear
-            // the filter so the catalog and the filtered list are 1:1.
-            self.filter.clear();
-            self.selected = pos;
-        }
+        self.filter.clear();
+        self.refilter();
+        self.selected = self
+            .visible
+            .iter()
+            .position(|i| i.id == id)
+            .expect("unknown setting");
     }
 
     #[cfg(test)]
@@ -160,19 +149,63 @@ impl ConfigEditView {
 
     #[cfg(test)]
     pub(crate) fn preview_open_for_test(&self) -> bool {
-        self.preview
+        self.preview.is_some()
     }
 
-    // ── internal ───────────────────────────────────────────────────
-
-    fn filtered_catalog(&self) -> Vec<SettingItem> {
-        let catalog = build_settings_catalog(&self.working);
-        filter_settings(&catalog, &self.filter)
+    fn current_item(&self) -> Option<&SettingItem> {
+        self.visible.get(self.selected)
     }
 
-    fn current_item(&self) -> Option<SettingItem> {
-        let filtered = self.filtered_catalog();
-        filtered.get(self.selected).cloned()
+    fn refilter(&mut self) {
+        let filtered = filter_settings(&self.catalog, &self.filter);
+        self.selected = self
+            .current_item()
+            .and_then(|previous| filtered.iter().position(|item| item.id == previous.id))
+            .unwrap_or(0);
+        self.visible = filtered;
+    }
+
+    fn update_working(&mut self, mut config: RuntimeConfig) {
+        self.catalog = build_settings_catalog(&config);
+        self.changes = build_settings_catalog(&self.original)
+            .into_iter()
+            .zip(&self.catalog)
+            .filter(|(before, after)| before.id == after.id && before.value != after.value)
+            .map(|(before, after)| Change {
+                id: before.id,
+                before: render_value_short(&before.value),
+                after: render_value_short(&after.value),
+            })
+            .collect();
+        // The catalog shows effective values. Reverting a single option
+        // must also restore inheritance, even while other edits are pending.
+        let changed = |id: &str| self.changes.iter().any(|change| change.id == id);
+        if !changed("tui.show_tips") {
+            config.tui.show_tips = self.original.tui.show_tips;
+        }
+        if !changed("tui.theme") {
+            config.tui.theme = self.original.tui.theme;
+        }
+        if !changed("tui.glyphs") {
+            config.tui.glyphs = self.original.tui.glyphs;
+        }
+        if !changed("tui.background") {
+            config.tui.background = self.original.tui.background;
+        }
+        if !changed("explain.report_format") {
+            config.explain.report_format = self.original.explain.report_format;
+        }
+        if !changed("compression.compression_threshold")
+            && !changed("compression.preserve_recent_turns")
+        {
+            config.compression.strategy = self.original.compression.strategy.clone();
+        }
+        self.working = if self.changes.is_empty() {
+            self.original.clone()
+        } else {
+            config
+        };
+        self.refilter();
     }
 
     fn open_editor_for(&mut self, item: SettingItem) {
@@ -185,8 +218,7 @@ impl ConfigEditView {
     }
 
     fn handle_outer_key(&mut self, key: KeyEvent) {
-        let filtered = self.filtered_catalog();
-        let len = filtered.len().max(1);
+        let len = self.visible.len().max(1);
         match key.code {
             KeyCode::Up => {
                 self.selected = if self.selected == 0 {
@@ -198,8 +230,10 @@ impl ConfigEditView {
             KeyCode::Down => {
                 self.selected = (self.selected + 1) % len;
             }
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = len - 1,
             KeyCode::Enter => {
-                if let Some(item) = self.current_item() {
+                if let Some(item) = self.current_item().cloned() {
                     self.open_editor_for(item);
                 }
             }
@@ -213,16 +247,16 @@ impl ConfigEditView {
                 }
             }
             KeyCode::Backspace => {
-                let previous_id = self.current_item().map(|i| i.id);
                 self.filter.pop();
-                let filtered = self.filtered_catalog();
-                self.selected = previous_id
-                    .and_then(|id| filtered.iter().position(|item| item.id == id))
-                    .unwrap_or(0);
+                self.refilter();
             }
-            KeyCode::Char(c) if is_text_key(&key) => {
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                self.filter.clear();
+                self.refilter();
+            }
+            KeyCode::Char(c) if is_text_key(&key) && self.filter.len() < 256 => {
                 self.filter.push(c);
-                self.selected = 0;
+                self.refilter();
             }
             _ => {}
         }
@@ -230,91 +264,125 @@ impl ConfigEditView {
 }
 
 impl BottomPaneView for ConfigEditView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/config")
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
             return;
         }
 
-        // Preview layer — rendered on top of the (still-alive) save
-        // prompt state so returning to the prompt is just a flag flip.
-        if self.preview {
-            render_preview(&self.original, &self.working, area, buf);
+        if let Some(selected) = self.preview {
+            self.render_preview(selected, area, buf);
             return;
         }
-        // Save prompt takes over the whole area when active.
-        if let Some(ref prompt) = self.save_prompt {
-            render_save_prompt(prompt, area, buf);
+        if let Some(prompt) = &self.save_prompt {
+            self.render_save_prompt(prompt, area, buf);
             return;
         }
 
-        // Two-column split on sufficient width, single-column otherwise.
-        let split_at_col = 74;
-        let two_col = area.width >= split_at_col;
-        let layout = if two_col {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .split(area)
-        } else {
-            Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(100)])
-                .split(area)
-        };
-
-        let list_area = layout[0];
-        self.render_list(list_area, buf);
-
-        if two_col && layout.len() > 1 {
-            self.render_detail(layout[1], buf);
-        }
-
-        // Inner editor (if any) pins to the bottom of the list area,
-        // overlaying its last rows. This matches the reference Pane
-        // layout where the active editor sits in place of the footer.
-        if let Some(ref inner) = self.inner {
-            let h = inner.desired_height(list_area.width).min(list_area.height);
-            let editor_area = Rect::new(
-                list_area.x,
-                list_area.y + list_area.height.saturating_sub(h),
-                list_area.width,
-                h,
-            );
-            // Clear the overlay region by overpainting blanks first.
-            for y in editor_area.y..editor_area.y + editor_area.height {
-                for x in editor_area.x..editor_area.x + editor_area.width {
-                    buf[(x, y)].set_symbol(" ");
+        // Reserve the editor's rows before laying out the list. Opening an
+        // editor on the last visible item must never cover the selection.
+        let mut list = area;
+        if let Some(width) = detail_width(area.width) {
+            list.width -= width + 2;
+            if let Some(detail) = self.detail() {
+                let edge = glyphs::current().panel_border.vertical_left;
+                let style = Style::default().fg(theme::current().gutter_frozen);
+                for y in area.y..area.bottom() {
+                    buf.set_string(list.right(), y, edge, style);
                 }
+                detail.render(Rect::new(list.right() + 2, area.y, width, area.height), buf);
             }
-            inner.render(editor_area, buf);
         }
+        // When filtering leaves only a few rows, keep the focused control
+        // next to the result instead of stranding it at the bottom.
+        let content_height = self.visible.len() as u16 + 2;
+        if let Some(inner) = &self.inner {
+            let height = inner.desired_height(list.width).min(list.height);
+            list.height = (list.height - height).min(content_height);
+            inner.render(Rect::new(list.x, list.bottom(), list.width, height), buf);
+        } else if area.width < 74
+            && area.height >= 5
+            && let Some(item) = self.current_item()
+        {
+            list.height = (list.height - 2).min(content_height);
+            let dim = Style::default().fg(theme::current().dim);
+            let timing = timing_label(&item.id);
+            Line::styled(
+                format!("  {timing}"),
+                Style::default().fg(theme::current().accent),
+            )
+            .render(Rect::new(area.x, list.bottom(), area.width, 1), buf);
+            let help = truncate_by_width(
+                setting_help(item),
+                usize::from(area.width.saturating_sub(2)),
+            );
+            Line::styled(format!("  {help}"), dim)
+                .render(Rect::new(area.x, list.bottom() + 1, area.width, 1), buf);
+        }
+        self.render_list(list, buf);
     }
 
     fn handle_paste(&mut self, text: &str) -> bool {
-        self.inner
-            .as_mut()
-            .is_some_and(|editor| editor.handle_paste(text))
+        // A paste belongs to this modal, even when the focused control
+        // cannot accept text. Never let it leak into the parked composer.
+        if let Some(inner) = &mut self.inner {
+            inner.handle_paste(text);
+        } else if self.save_prompt.is_none() {
+            for c in text.trim().chars().filter(|c| !c.is_control()) {
+                if self.filter.len() >= 256 {
+                    break;
+                }
+                self.filter.push(c);
+            }
+            self.refilter();
+        }
+        true
     }
 
-    fn desired_height(&self, _width: u16) -> u16 {
-        // Enough for:
-        //   1 search line
-        //   12 list rows (same MAX_VISIBLE as ListSelectionView)
-        //   1 blank
-        //   1 hint
-        // Total = 15. The save prompt needs only ~6 rows and reuses
-        // this height; the difference is padding at the bottom, no
-        // harm done.
-        15
+    fn desired_height(&self, width: u16) -> u16 {
+        const MAX_ROWS: u16 = 15;
+        if self.preview.is_some() {
+            let rows = if width < 64 { 2 } else { 1 };
+            return (1 + self.changes.len() as u16 * rows).clamp(3, MAX_ROWS);
+        }
+        if self.save_prompt.is_some() {
+            return if width < 74 { 10 } else { 7 };
+        }
+        if self.visible.is_empty() {
+            return 3;
+        }
+        let mut rows = 1 + self.visible.len() as u16;
+        if rows >= MAX_ROWS {
+            return MAX_ROWS;
+        }
+        let detail = detail_width(width);
+        if let Some(editor) = &self.inner {
+            let list_width = detail.map_or(width, |w| width - w - 2);
+            rows += 1 + editor.desired_height(list_width);
+        } else if detail.is_none() {
+            rows += 3; // gap, timing and compact explanation
+        }
+        if let Some(width) = detail
+            && let Some(text) = self.detail()
+        {
+            rows = rows.max(text.line_count(width) as u16);
+        }
+        rows.clamp(5, MAX_ROWS)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
-        // Preview absorbs everything — any key returns to the prompt
-        // without committing. This mirrors `context_panel_view`'s
-        // "press anything to close" semantics and keeps the diff view
-        // strictly read-only.
-        if self.preview {
-            self.preview = false;
+        if let Some(selected) = self.preview {
+            let last = self.changes.len().saturating_sub(1);
+            self.preview = match key.code {
+                KeyCode::Up => Some(selected.saturating_sub(1)),
+                KeyCode::Down => Some((selected + 1).min(last)),
+                KeyCode::Home => Some(0),
+                KeyCode::End => Some(last),
+                _ => None,
+            };
             return;
         }
 
@@ -322,24 +390,29 @@ impl BottomPaneView for ConfigEditView {
         if let Some(ref mut prompt) = self.save_prompt {
             match prompt.handle_key(key) {
                 SavePromptOutcome::Pending => {}
-                SavePromptOutcome::SaveToUser => {
+                choice @ (SavePromptOutcome::SaveToUser | SavePromptOutcome::SaveToProject) => {
+                    // An empty TOML document would silently save built-in
+                    // defaults. Keep the draft open if serialization fails.
+                    match toml::to_string(&self.working) {
+                        Ok(body) => self.save_body = Some(body),
+                        Err(error) => {
+                            prompt.error = Some(format!("Could not prepare settings. {error}"));
+                            return;
+                        }
+                    }
+                    self.action = if matches!(choice, SavePromptOutcome::SaveToUser) {
+                        ConfigEditAction::SaveToUser
+                    } else {
+                        ConfigEditAction::SaveToProject
+                    };
                     self.save_prompt = None;
-                    self.action = ConfigEditAction::SaveToUser;
-                    self.completed = true;
-                }
-                SavePromptOutcome::SaveToProject => {
-                    self.save_prompt = None;
-                    self.action = ConfigEditAction::SaveToProject;
                     self.completed = true;
                 }
                 SavePromptOutcome::OpenPreview => {
-                    // Prompt stays open under the preview layer;
-                    // handle_key will flip `preview` back off on any
-                    // key press.
-                    self.preview = true;
+                    self.preview = Some(0);
                 }
                 SavePromptOutcome::Discard => {
-                    self.working = self.original.clone();
+                    self.update_working(self.original.clone());
                     self.save_prompt = None;
                     self.action = ConfigEditAction::Discarded;
                     self.completed = true;
@@ -361,9 +434,19 @@ impl BottomPaneView for ConfigEditView {
                 }
                 InnerOutcome::Accept(value) => {
                     let id = inner.item_id().to_string();
+                    // Re-applying an unchanged trace option can implicitly
+                    // switch the whole profile to custom.
+                    if self
+                        .visible
+                        .get(self.selected)
+                        .is_some_and(|item| item.value == value)
+                    {
+                        self.inner = None;
+                        return;
+                    }
                     match apply_edit(self.working.clone(), &id, value) {
                         Ok(next) => {
-                            self.working = next;
+                            self.update_working(next);
                             self.inner = None;
                         }
                         Err(err) => {
@@ -383,7 +466,7 @@ impl BottomPaneView for ConfigEditView {
     }
 
     fn on_ctrl_c(&mut self) -> CancellationEvent {
-        self.working = self.original.clone();
+        self.update_working(self.original.clone());
         self.completed = true;
         self.action = ConfigEditAction::Cancelled;
         CancellationEvent::Consumed
@@ -397,19 +480,16 @@ impl BottomPaneView for ConfigEditView {
         if !self.completed {
             return None;
         }
-        // TOML stays inline because `completion()` only has `&self`; cloning
-        // this small snapshot is preferable to inventing a textual protocol.
-        let (disposition, want_toml) = match self.action {
-            ConfigEditAction::SaveToUser => (ConfigEditDisposition::SaveUser, true),
-            ConfigEditAction::SaveToProject => (ConfigEditDisposition::SaveProject, true),
-            ConfigEditAction::Discarded => (ConfigEditDisposition::Discard, false),
-            ConfigEditAction::Cancelled => (ConfigEditDisposition::Cancel, false),
+        let (disposition, body) = match self.action {
+            ConfigEditAction::SaveToUser => {
+                (ConfigEditDisposition::SaveUser, self.save_body.clone()?)
+            }
+            ConfigEditAction::SaveToProject => {
+                (ConfigEditDisposition::SaveProject, self.save_body.clone()?)
+            }
+            ConfigEditAction::Discarded => (ConfigEditDisposition::Discard, String::new()),
+            ConfigEditAction::Cancelled => (ConfigEditDisposition::Cancel, String::new()),
             _ => return None,
-        };
-        let body = if want_toml {
-            toml::to_string(&self.working).unwrap_or_default()
-        } else {
-            String::new()
         };
         Some(ViewCompletion {
             result: Some(ViewResult::ConfigEdit {
@@ -427,16 +507,26 @@ impl BottomPaneView for ConfigEditView {
     }
 
     fn hint_keys(&self) -> Option<String> {
-        if self.preview {
-            return Some("Esc back".into());
+        if self.preview.is_some() {
+            return Some("↑↓ review · Esc back".into());
         }
         if self.save_prompt.is_some() {
             return Some("↑↓ select · Enter confirm · Esc back".into());
         }
-        if let Some(ref inner) = self.inner {
+        if let Some(inner) = &self.inner {
             return Some(inner.hint_keys().to_string());
         }
-        Some("↑↓ select · Enter edit · Esc finish editing · Type to filter".into())
+        let esc = if self.is_dirty() {
+            "Esc review"
+        } else {
+            "Esc close"
+        };
+        let filter = if self.filter.is_empty() {
+            ""
+        } else {
+            " · Ctrl+U clear filter"
+        };
+        Some(format!("↑↓ select · Enter edit · {esc}{filter}"))
     }
 
     fn reserve_status_footer(&self) -> bool {
@@ -445,82 +535,181 @@ impl BottomPaneView for ConfigEditView {
 }
 
 impl ConfigEditView {
-    fn render_list(&self, area: Rect, buf: &mut Buffer) {
-        let theme = crate::tui::theme::current();
+    fn render_list(&self, mut area: Rect, buf: &mut Buffer) {
+        if area.height == 0 {
+            return;
+        }
+        let theme = theme::current();
         let dim = Style::default().fg(theme.dim);
-        let selected = Style::default()
-            .fg(theme.selected_fg)
-            .bg(theme.selected_bg)
-            .bold();
-        let width = usize::from(area.width.saturating_sub(2));
-        let mut y = area.y;
-        if area.height >= 3 {
-            let label = if self.filter.is_empty() {
-                "  Settings · type to filter".to_string()
+        if area.height >= 2 {
+            let sep = glyphs::current().status_separator;
+            let count = self.visible.len();
+            let status = if self.is_dirty() {
+                format!("{} changed", self.changes.len())
             } else {
-                format!("  Filter · {}", self.filter)
+                format!("{}/{}", (self.selected + 1).min(count), count)
             };
-            Line::styled(label, dim).render(Rect::new(area.x, y, area.width, 1), buf);
-            y += 1;
+            let width = usize::from(area.width);
+            let room = width.saturating_sub(status.width() + 1);
+            let label = if self.filter.is_empty() {
+                let title = format!("  Settings{sep}type to filter");
+                if title.width() <= room {
+                    title
+                } else {
+                    "  Settings".into()
+                }
+            } else {
+                format!(
+                    "  Filter{sep}{}",
+                    tail_by_width(&self.filter, room.saturating_sub(8 + sep.width()))
+                )
+            };
+            let gap = width.saturating_sub(label.width() + status.width());
+            let status_style = if self.is_dirty() {
+                Style::default().fg(theme.warn)
+            } else {
+                dim
+            };
+            Line::from(vec![
+                Span::styled(label, dim),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(status, status_style),
+            ])
+            .render(take_line(&mut area), buf);
+        }
+        if self.visible.is_empty() {
+            Line::styled("  No matching settings", dim).render(take_line(&mut area), buf);
+            if area.height > 0 {
+                Line::styled("  Ctrl+U clears the filter", dim).render(take_line(&mut area), buf);
+            }
+            return;
         }
 
-        let filtered = self.filtered_catalog();
-        let visible = usize::from(area.bottom().saturating_sub(y)).min(12);
-        let start = self.selected.saturating_add(1).saturating_sub(visible);
-        for (offset, item) in filtered.iter().skip(start).take(visible).enumerate() {
-            let focused = start + offset == self.selected;
+        let width = usize::from(area.width.saturating_sub(2));
+        let rows = usize::from(area.height);
+        let start = (self.selected + 1).saturating_sub(rows);
+        for (index, item) in self.visible.iter().enumerate().skip(start).take(rows) {
+            let focused = self.inner.is_none() && index == self.selected;
+            let changed = self.changes.iter().any(|change| change.id == item.id);
             let value = render_value_short(&item.value);
-            let available = width.saturating_sub(value.width() + 2);
-            let label = truncate_by_width(&item.label, available);
-            let gap = " ".repeat(width.saturating_sub(label.width() + value.width()));
-            let marker = if focused { "› " } else { "  " };
-            let style = if focused { selected } else { Style::default() };
-            let line = Line::styled(format!("{marker}{label}{gap}{value}"), style);
-            line.render(Rect::new(area.x, y, area.width, 1), buf);
-            y += 1;
-        }
-        if filtered.is_empty() && y < area.bottom() {
-            Line::styled("  No matching settings", dim)
-                .render(Rect::new(area.x, y, area.width, 1), buf);
+            let value = truncate_by_width(&value, (width / 2).max(3));
+            let space = width.saturating_sub(value.width() + usize::from(changed) + 1);
+            let label = truncate_by_width(short_label(item), space);
+            let gap = width.saturating_sub(label.width() + value.width() + usize::from(changed));
+            let marker = if focused {
+                glyphs::current().prompt
+            } else {
+                "  "
+            };
+            let value_style = if focused {
+                selected_style()
+            } else if changed {
+                Style::default().fg(theme.warn)
+            } else {
+                dim
+            };
+            let star = if changed { "*" } else { "" };
+            Line::from(vec![
+                Span::raw(format!("{marker}{label}{}", " ".repeat(gap))),
+                Span::styled(format!("{star}{value}"), value_style),
+            ])
+            .style(if focused {
+                selected_style()
+            } else {
+                Style::default()
+            })
+            .render(take_line(&mut area), buf);
         }
     }
 
-    fn render_detail(&self, area: Rect, buf: &mut Buffer) {
-        let dim = Style::default().fg(crate::tui::theme::current().dim);
-        let head = Style::default().add_modifier(Modifier::BOLD);
-
-        let item = match self.current_item() {
-            Some(i) => i,
-            None => return,
-        };
-
-        let value = render_value_short(&item.value);
+    fn detail(&self) -> Option<Paragraph<'_>> {
+        let item = self.current_item()?;
+        let theme = theme::current();
+        let dim = Style::default().fg(theme.dim);
+        let accent = Style::default().fg(theme.accent);
         let mut lines = vec![
-            Line::styled(format!("  {}", item.label), head),
-            Line::styled(
-                format!("  {value}"),
-                Style::default().fg(crate::tui::theme::current().accent),
-            ),
-            Line::styled(format!("  {}", item.id), dim),
+            Line::styled(short_label(item), Style::default().bold()),
+            Line::styled(item.id.as_str(), dim),
+            Line::styled(timing_label(&item.id), accent),
+            Line::raw(""),
+            Line::from(setting_help(item)),
         ];
-        match item.kind {
+        match &item.kind {
             SettingKind::Number { min, max, .. } => {
-                lines.push(Line::styled(format!("  Range {min}–{max}"), dim));
+                lines.push(Line::styled(format!("Range {min}–{max}"), dim))
             }
-            SettingKind::Enum { options } => {
-                lines.push(Line::styled(format!("  {}", options.join(" · ")), dim));
-            }
-            SettingKind::Bool | SettingKind::Text => {}
+            SettingKind::Enum { options } => lines.push(Line::styled(
+                options.join(glyphs::current().status_separator),
+                dim,
+            )),
+            SettingKind::Text => lines.push(Line::styled("#RRGGBB or auto", dim)),
+            SettingKind::Bool => {}
         }
-        if self.is_dirty() {
+        if let Some(change) = self.changes.iter().find(|change| change.id == item.id) {
+            lines.push(Line::raw(""));
             lines.push(Line::styled(
-                "  Unsaved changes",
-                Style::default().fg(crate::tui::theme::current().warn),
+                format!("Unsaved   {} → {}", change.before, change.after),
+                Style::default().fg(theme.warn),
             ));
         }
+        Some(Paragraph::new(lines).wrap(Wrap { trim: true }))
+    }
+}
 
-        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
-        Widget::render(para, area, buf);
+fn detail_width(width: u16) -> Option<u16> {
+    (width >= 74).then(|| width - (u32::from(width) * 55 / 100) as u16 - 2)
+}
+
+fn take_line(area: &mut Rect) -> Rect {
+    let line = Rect::new(area.x, area.y, area.width, 1);
+    area.y += 1;
+    area.height -= 1;
+    line
+}
+
+fn selected_style() -> Style {
+    let theme = theme::current();
+    Style::default()
+        .fg(theme.selected_fg)
+        .bg(theme.selected_bg)
+        .bold()
+}
+
+fn short_label(item: &SettingItem) -> &str {
+    item.label
+        .split_once(" (")
+        .map_or(&item.label, |(label, _)| label)
+}
+
+fn timing_label(id: &str) -> &'static str {
+    match id {
+        "tui.show_tips" => "Immediately on save",
+        "tui.theme" | "tui.glyphs" | "tui.background" => "Next launch",
+        _ => "Next turn unless overridden",
+    }
+}
+
+fn setting_help(item: &SettingItem) -> &str {
+    match item.id.as_str() {
+        "compression.compression_threshold" => {
+            "Compact at this fraction of the context window. Editing selects custom compression."
+        }
+        "compression.preserve_recent_turns" => {
+            "Keep this many recent turns intact. Editing selects custom compression."
+        }
+        "compression.preserve_tool_calls" => "Keep tool calls when summarizing older turns.",
+        "memory.retrieval_top_k" => "Limit how many memories a search returns.",
+        "trace.profile" => "A preset can change trace levels, categories and destinations.",
+        "trace.min_level" => "Record events at this severity or higher.",
+        "trace.tool_calls" => "Include tool calls in traces.",
+        "trace.llm_exchanges" => "Full payloads may include private messages and tool output.",
+        "trace.thinking" => "Include model reasoning in traces.",
+        "tui.show_tips" => "Show tips in the input box.",
+        "tui.theme" => "Choose a palette or match the terminal automatically.",
+        "tui.glyphs" => "Use ASCII if symbols display incorrectly.",
+        "tui.background" => "Help the auto theme match the terminal background.",
+        "explain.report_format" => "Choose the output format for Explain Analyze.",
+        _ => &item.label,
     }
 }
 
@@ -577,7 +766,7 @@ impl BoolEditor {
         let current = item.value_as_bool().unwrap_or(false);
         Self {
             id: item.id.clone(),
-            label: item.label.clone(),
+            label: short_label(item).to_owned(),
             selected: if current { 1 } else { 0 },
         }
     }
@@ -587,32 +776,33 @@ impl BoolEditor {
     }
 }
 
+fn render_choices(
+    label: &str,
+    options: &[impl AsRef<str>],
+    selected: usize,
+    mut area: Rect,
+    buf: &mut Buffer,
+) {
+    if area.height > 1 {
+        Line::styled(format!("  {label}"), Style::default().bold())
+            .render(take_line(&mut area), buf);
+    }
+    let rows = usize::from(area.height);
+    let start = (selected + 1).saturating_sub(rows);
+    for (index, option) in options.iter().enumerate().skip(start).take(rows) {
+        let (marker, style) = if index == selected {
+            (glyphs::current().prompt, selected_style())
+        } else {
+            ("  ", Style::default().fg(theme::current().dim))
+        };
+        Line::styled(format!("{marker}{}", option.as_ref()), style)
+            .render(take_line(&mut area), buf);
+    }
+}
+
 impl InnerEditor for BoolEditor {
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        let hint = Style::default().fg(crate::tui::theme::current().dim);
-        let sel = Style::default()
-            .fg(crate::tui::theme::current().accent)
-            .add_modifier(Modifier::BOLD);
-        let mut lines = vec![Line::from(Span::styled(
-            format!("  ▶ {} ", self.label),
-            Style::default().add_modifier(Modifier::BOLD),
-        ))];
-        for (i, label) in ["Off", "On"].iter().enumerate() {
-            let marker = if i == self.selected { "› " } else { "  " };
-            let line = Line::from(vec![
-                Span::styled("  ", hint),
-                Span::styled(
-                    format!("{}{}", marker, label),
-                    if i == self.selected { sel } else { hint },
-                ),
-            ]);
-            lines.push(line);
-        }
-        Widget::render(Paragraph::new(lines), area, buf);
-    }
-
-    fn desired_height(&self, _width: u16) -> u16 {
-        3
+        render_choices(&self.label, &["Off", "On"], self.selected, area, buf);
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> InnerOutcome {
@@ -674,7 +864,7 @@ impl ValueEditor {
             .unwrap_or_default();
         Self {
             id: item.id.clone(),
-            label: item.label.clone(),
+            label: short_label(item).to_owned(),
             buffer,
             error: None,
             number,
@@ -745,37 +935,33 @@ impl ValueEditor {
 }
 
 impl InnerEditor for ValueEditor {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        let hint = Style::default().fg(crate::tui::theme::current().dim);
-        let val_style = Style::default()
-            .fg(crate::tui::theme::current().accent)
-            .add_modifier(Modifier::BOLD);
-        let mut lines = vec![
-            Line::from(Span::styled(
-                format!("  ▶ {} ", self.label),
-                Style::default().add_modifier(Modifier::BOLD),
-            )),
-            Line::from(vec![
-                Span::styled("  value: ", hint),
-                Span::styled(self.buffer.clone(), val_style),
-                Span::styled(
-                    match self.number {
-                        Some((min, max, _)) => {
-                            format!("    range {min}..={max}")
-                        }
-                        None => "    #RRGGBB or auto".to_string(),
-                    },
-                    hint,
-                ),
-            ]),
-        ];
-        if let Some(ref err) = self.error {
-            lines.push(Line::from(Span::styled(
-                format!("  {err}"),
-                Style::default().fg(crate::tui::theme::current().error),
-            )));
+    fn render(&self, mut area: Rect, buf: &mut Buffer) {
+        let theme = theme::current();
+        if area.height >= 3 {
+            Line::styled(format!("  {}", self.label), Style::default().bold())
+                .render(take_line(&mut area), buf);
         }
-        Widget::render(Paragraph::new(lines), area, buf);
+        let value = tail_by_width(&self.buffer, usize::from(area.width.saturating_sub(3)));
+        Line::styled(
+            format!("{}{value}_", glyphs::current().prompt),
+            Style::default().fg(theme.accent).bold(),
+        )
+        .render(take_line(&mut area), buf);
+        if area.height == 0 {
+            return;
+        }
+        if let Some(err) = &self.error {
+            Paragraph::new(err.as_str())
+                .style(Style::default().fg(theme.error))
+                .wrap(Wrap { trim: true })
+                .render(area, buf);
+        } else {
+            let hint = match self.number {
+                Some((min, max, _)) => format!("  Range {min}–{max}"),
+                None => "  #RRGGBB or auto".into(),
+            };
+            Line::styled(hint, Style::default().fg(theme.dim)).render(area, buf);
+        }
     }
 
     fn desired_height(&self, _width: u16) -> u16 {
@@ -789,6 +975,11 @@ impl InnerEditor for ValueEditor {
                 Some(v) => InnerOutcome::Accept(v),
                 None => InnerOutcome::Pending,
             },
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                self.buffer.clear();
+                self.error = None;
+                InnerOutcome::Pending
+            }
             KeyCode::Backspace => {
                 self.buffer.pop();
                 self.refresh_inline_error();
@@ -801,7 +992,11 @@ impl InnerEditor for ValueEditor {
                 }
                 InnerOutcome::Pending
             }
-            KeyCode::Char(c) if is_text_key(&key) && (c.is_ascii_digit() || c == '-') => {
+            KeyCode::Char(c)
+                if is_text_key(&key)
+                    && self.buffer.len() < 64
+                    && (c.is_ascii_digit() || c == '-') =>
+            {
                 if c != '-'
                     || (self.number.is_some_and(|(min, _, _)| min < 0.0) && self.buffer.is_empty())
                 {
@@ -827,7 +1022,7 @@ impl InnerEditor for ValueEditor {
         &self.id
     }
     fn hint_keys(&self) -> &'static str {
-        "Enter apply · Esc back · Backspace erase"
+        "Enter apply · Esc back · Ctrl+U clear"
     }
     fn kind_label(&self) -> &'static str {
         if self.number.is_some() {
@@ -866,7 +1061,7 @@ impl EnumEditor {
         let selected = options.iter().position(|o| o == &current).unwrap_or(0);
         Self {
             id: item.id.clone(),
-            label: item.label.clone(),
+            label: short_label(item).to_owned(),
             options,
             selected,
         }
@@ -875,26 +1070,7 @@ impl EnumEditor {
 
 impl InnerEditor for EnumEditor {
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        let hint = Style::default().fg(crate::tui::theme::current().dim);
-        let sel = Style::default()
-            .fg(crate::tui::theme::current().accent)
-            .add_modifier(Modifier::BOLD);
-        let mut lines = vec![Line::from(Span::styled(
-            format!("  ▶ {} ", self.label),
-            Style::default().add_modifier(Modifier::BOLD),
-        ))];
-        for (i, o) in self.options.iter().enumerate() {
-            let marker = if i == self.selected { "› " } else { "  " };
-            let line = Line::from(vec![
-                Span::styled("  ", hint),
-                Span::styled(
-                    format!("{}{}", marker, o),
-                    if i == self.selected { sel } else { hint },
-                ),
-            ]);
-            lines.push(line);
-        }
-        Widget::render(Paragraph::new(lines), area, buf);
+        render_choices(&self.label, &self.options, self.selected, area, buf);
     }
 
     fn desired_height(&self, _width: u16) -> u16 {
@@ -943,10 +1119,6 @@ impl InnerEditor for EnumEditor {
 // the highlighted row; numeric/letter shortcuts bypass navigation for
 // muscle memory.
 //
-// "Preview" doesn't commit — it flips an internal `preview` flag on the
-// outer view that swaps the render to a diff list. Any key returns to
-// the prompt with state intact (filter position, selection).
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SavePromptRow {
     SaveUser,
@@ -964,14 +1136,27 @@ const SAVE_PROMPT_ROWS: [SavePromptRow; 4] = [
 
 struct SavePrompt {
     selected: usize,
+    user_path: String,
+    project_path: String,
+    error: Option<String>,
 }
 
 impl SavePrompt {
     fn new() -> Self {
-        Self { selected: 0 }
+        Self {
+            selected: 0,
+            user_path: user_path_label(),
+            project_path: project_path_label(),
+            error: None,
+        }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> SavePromptOutcome {
+        if !key.modifiers.is_empty()
+            && !(key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Char(_)))
+        {
+            return SavePromptOutcome::Pending;
+        }
         match key.code {
             // Arrow navigation + Enter — primary UX.
             KeyCode::Up => {
@@ -1035,88 +1220,130 @@ fn project_path_label() -> String {
         .unwrap_or_else(|_| "./.astra/config/runtime.toml".to_string())
 }
 
-fn render_save_prompt(p: &SavePrompt, area: Rect, buf: &mut Buffer) {
-    let theme = crate::tui::theme::current();
-    let head = Style::default().fg(theme.fg).add_modifier(Modifier::BOLD);
-    let dim = Style::default().fg(theme.dim);
-    let sel = Style::default()
-        .fg(theme.selected_fg)
-        .bg(theme.selected_bg)
-        .add_modifier(Modifier::BOLD);
-
-    let rows: [(&str, String); 4] = [
-        ("[1]", format!("Save for user · {}", user_path_label())),
-        (
-            "[2]",
-            format!("Save for project · {}", project_path_label()),
-        ),
-        ("[v]", "Preview changes".to_string()),
-        ("[d]", "Discard changes".to_string()),
-    ];
-
-    let mut lines = vec![
-        Line::from(Span::styled("  Save changes?", head)),
-        Line::from(Span::raw("")),
-    ];
-    for (idx, (key_hint, label)) in rows.iter().enumerate() {
-        let is_sel = idx == p.selected;
-        let marker = if is_sel { "› " } else { "  " };
-        let row_style = if is_sel { sel } else { dim };
-        let label_style = if is_sel { sel } else { Style::default() };
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {marker}"), row_style),
-            Span::styled(format!("{key_hint} "), dim),
-            Span::styled(label.clone(), label_style),
-        ]));
-    }
-    Widget::render(Paragraph::new(lines), area, buf);
-}
-
-// ─── Preview ────────────────────────────────────────────────────────────
-//
-// Rendered when `preview` is on. Walks the catalog comparing the
-// `original` snapshot against `working`, lists each differing row as
-// `id: old → new`. Any key returns to the prompt; no commit, no I/O.
-
-fn render_preview(original: &RuntimeConfig, working: &RuntimeConfig, area: Rect, buf: &mut Buffer) {
-    let head = Style::default()
-        .fg(crate::tui::theme::current().accent)
-        .add_modifier(Modifier::BOLD);
-    let dim = Style::default().fg(crate::tui::theme::current().dim);
-    let before = Style::default().fg(crate::tui::theme::current().dim);
-    let after = Style::default()
-        .fg(crate::tui::theme::current().accent)
-        .add_modifier(Modifier::BOLD);
-
-    let before_cat = build_settings_catalog(original);
-    let after_cat = build_settings_catalog(working);
-    // Catalogs are built from the same function so the id order matches;
-    // zip is safe. Guard anyway.
-    let mut lines = vec![
-        Line::from(Span::styled("  Preview changes", head)),
-        Line::from(Span::raw("")),
-    ];
-    let mut any = false;
-    for (a, b) in before_cat.iter().zip(after_cat.iter()) {
-        if a.id != b.id {
-            continue; // shape drift, skip row
+impl ConfigEditView {
+    fn render_save_prompt(&self, prompt: &SavePrompt, mut area: Rect, buf: &mut Buffer) {
+        let theme = theme::current();
+        let dim = Style::default().fg(theme.dim);
+        let sep = glyphs::current().status_separator;
+        if area.height > 1 {
+            Line::from(vec![
+                Span::styled("  Save changes?", Style::default().bold()),
+                Span::styled(format!("{sep}{} changed", self.changes.len()), dim),
+            ])
+            .render(take_line(&mut area), buf);
         }
-        if a.value != b.value {
-            any = true;
-            lines.push(Line::from(vec![
-                Span::styled("  ", dim),
-                Span::raw(a.id.clone()),
-                Span::styled(": ", dim),
-                Span::styled(render_value_short(&a.value), before),
-                Span::styled(" → ", dim),
-                Span::styled(render_value_short(&b.value), after),
-            ]));
+        let choices = [
+            ("[1] Save for user", Some(&prompt.user_path)),
+            ("[2] Save for project", Some(&prompt.project_path)),
+            ("[v] Preview changes", None),
+            ("[d] Discard changes", None),
+        ];
+        let rows = usize::from(area.height).min(choices.len());
+        let start = (prompt.selected + 1).saturating_sub(rows);
+        // Use separate lines when the full path would crowd the scope.
+        let separate_paths = area.height >= 7 && area.width < 74;
+        for (index, (label, path)) in choices.into_iter().enumerate().skip(start).take(rows) {
+            let focused = index == prompt.selected;
+            let (marker, style) = if focused {
+                (glyphs::current().prompt, selected_style())
+            } else {
+                ("  ", Style::default())
+            };
+            let mut line = Line::styled(format!("{marker}{label}"), style);
+            if !separate_paths && let Some(path) = path {
+                let remaining = usize::from(area.width).saturating_sub(line.width() + sep.width());
+                if remaining >= 12 {
+                    line.push_span(Span::styled(
+                        format!("{sep}{}", tail_by_width(path, remaining)),
+                        dim,
+                    ));
+                }
+            }
+            line.render(take_line(&mut area), buf);
+            if separate_paths && let Some(path) = path {
+                let path = tail_by_width(path, usize::from(area.width.saturating_sub(4)));
+                Line::styled(format!("    {path}"), dim).render(take_line(&mut area), buf);
+            }
+        }
+        if area.height > 0 {
+            if let Some(error) = &prompt.error {
+                Paragraph::new(error.as_str())
+                    .style(Style::default().fg(theme.error))
+                    .wrap(Wrap { trim: true })
+                    .render(area, buf);
+                return;
+            }
+            let hint = match SAVE_PROMPT_ROWS[prompt.selected] {
+                SavePromptRow::SaveUser => {
+                    "Replaces user defaults. Project settings take priority."
+                }
+                SavePromptRow::SaveProject => "Replaces project defaults for this directory.",
+                SavePromptRow::Preview => "Review the edited settings before saving.",
+                SavePromptRow::Discard => "Lose all unsaved edits and close settings.",
+            };
+            if area.height >= 3 {
+                take_line(&mut area);
+            }
+            area.x += 2.min(area.width);
+            area.width = area.width.saturating_sub(2);
+            Paragraph::new(hint)
+                .style(dim)
+                .wrap(Wrap { trim: true })
+                .render(area, buf);
         }
     }
-    if !any {
-        lines.push(Line::from(Span::styled("  (no changes)", dim)));
+
+    fn render_preview(&self, selected: usize, mut area: Rect, buf: &mut Buffer) {
+        let theme = theme::current();
+        let dim = Style::default().fg(theme.dim);
+        if area.height > 1 {
+            Line::styled(
+                format!(
+                    "  Preview changes{}{} / {}",
+                    glyphs::current().status_separator,
+                    selected + 1,
+                    self.changes.len()
+                ),
+                Style::default().bold(),
+            )
+            .render(take_line(&mut area), buf);
+        }
+        let two_lines = area.width < 64 && area.height >= 2;
+        let rows = usize::from(area.height) / if two_lines { 2 } else { 1 };
+        let start = (selected + 1).saturating_sub(rows);
+        for (index, change) in self.changes.iter().enumerate().skip(start).take(rows) {
+            let focused = index == selected;
+            let marker = if focused {
+                glyphs::current().prompt
+            } else {
+                "  "
+            };
+            let before = format!("{} → ", change.before);
+            let width = usize::from(area.width.saturating_sub(2));
+            let id_width = if two_lines {
+                width
+            } else {
+                width
+                    .saturating_sub(before.width() + change.after.width() + 2)
+                    .max(width / 3)
+            };
+            let id = truncate_by_width(&change.id, id_width);
+            let style = if focused {
+                selected_style()
+            } else {
+                Style::default()
+            };
+            let mut line = Line::styled(format!("{marker}{id}"), style);
+            if two_lines {
+                line.render(take_line(&mut area), buf);
+                line = Line::default();
+            }
+            line.push_span(Span::styled(format!("  {before}"), dim));
+            line.push_span(Span::styled(
+                change.after.as_str(),
+                Style::default().fg(theme.accent).bold(),
+            ));
+            line.render(take_line(&mut area), buf);
+        }
     }
-    lines.push(Line::from(Span::raw("")));
-    lines.push(Line::from(Span::styled("  any key returns to prompt", dim)));
-    Widget::render(Paragraph::new(lines), area, buf);
 }

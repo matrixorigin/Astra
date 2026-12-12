@@ -611,7 +611,10 @@ TUI before recent local inputs. The original draft stays in Unsent drafts after
 recall. Esc cancels search and leaves the original draft in place.
 Slash escapes are preserved, so resending `/exit` text keeps it a message; the
 transcript shows the original conversation text without the composer escape.
-Unknown or ambiguous single-slash actions still report a command error.
+An ambiguous command prefix stays local and reports the matching commands.
+Unregistered input, including absolute paths, is conversation text. Use Tab to
+complete a fuzzy suggestion before editing, or use the arrow keys to choose
+one explicitly. See the [workbench command reference](slash-commands.md).
 
 Older clients that always send a completion temperature must be upgraded before
 using an API-key Responses Offering.

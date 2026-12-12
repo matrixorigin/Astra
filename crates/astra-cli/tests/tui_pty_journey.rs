@@ -117,6 +117,10 @@ impl PtyAstra {
             .env("ASTRA_API_URL", api_url)
             .env("TERM", "xterm-256color")
             .env_remove("ASTRA_CLI_CREDENTIALS_DIR")
+            .env_remove("STY")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
+            .env_remove("WAYLAND_SOCKET")
             .env_remove("TMUX")
             .env_remove("ZELLIJ_SESSION_NAME")
             .envs(extra_env.iter().copied())
@@ -219,7 +223,7 @@ impl PtyAstra {
         self.wait_for_screen(&selected_row, UI_TRANSITION_TIMEOUT, |screen| {
             screen
                 .lines()
-                .any(|line| line.trim_start().starts_with('›') && line.contains(&selected_row))
+                .any(|line| panel_row(line).starts_with('›') && line.contains(&selected_row))
         });
         self.write(b"\r");
     }
@@ -231,7 +235,7 @@ impl PtyAstra {
         let selected = |screen: &str| {
             let lines: Vec<_> = screen.lines().collect();
             let header = lines.iter().rposition(|line| {
-                let line = line.trim_start();
+                let line = panel_row(line);
                 line.starts_with("Conversations") || line.starts_with("Agent runs")
             })?;
             lines[header + 1..].iter().rev().find_map(|line| {
@@ -475,9 +479,15 @@ fn required_live_env(name: &str) -> String {
         .unwrap_or_else(|| panic!("ignored live PTY journey requires {name}"))
 }
 
+// Ignore only the command panel's outer border. Keep row contents and
+// selection markers exact so a neighboring row can never satisfy the test.
+fn panel_row(line: &str) -> &str {
+    line.trim().trim_matches('│').trim()
+}
+
 fn selected_task_slot(screen: &str) -> Option<usize> {
     screen.lines().find_map(|line| {
-        let numbered = line.trim_start().strip_prefix('›')?.trim_start();
+        let numbered = panel_row(line).strip_prefix('›')?.trim_start();
         let (_, slot) = numbered.split_once(". slot ")?;
         slot.split_once(':')?.0.parse().ok()
     })
@@ -606,7 +616,7 @@ async fn completed_turn_does_not_restart_when_background_shell_finishes() {
             screen.contains("Latest output")
                 && screen
                     .lines()
-                    .any(|line| line.trim() == "background-task-finished")
+                    .any(|line| panel_row(line) == "background-task-finished")
                 && screen
                     .lines()
                     .any(|line| line.contains("Esc list") && !line.contains("S stop"))
@@ -1062,7 +1072,8 @@ async fn active_turn_guidance_preserves_order_and_steers_queued_turns() {
                 && screen
                     .lines()
                     .any(|line| line.starts_with('╭') && line.ends_with('╮'))
-                && screen.contains("Enter guide · Ctrl+Q queue")
+                && screen.contains("│↳ Message Astra")
+                && !screen.contains("Enter guide · Ctrl+Q queue")
         },
     );
     astra.record_frame("Queue and live composer");
@@ -2136,6 +2147,18 @@ async fn active_model_picker_does_not_finalize_a_running_shell() {
     .unwrap();
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(home.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(home.path().join("review file.txt"), "before\n").unwrap();
+    git(&["add", "--", "review file.txt"]);
+    std::fs::write(home.path().join("review file.txt"), "after\n").unwrap();
     let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Run the gated task.");
@@ -2143,6 +2166,53 @@ async fn active_model_picker_does_not_finalize_a_running_shell() {
     astra.write(b"\r");
     astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
     assert!(mock.tool_results().is_empty());
+    // Each command must remain local, even while a foreground tool holds
+    // the turn. Closing a panel must return to that same running shell.
+    for (command, title, close) in [
+        ("/help", "Featured", b"\x1b"),
+        ("/info", "System info", b"\x1b"),
+        ("/session", "Snapshot at turn start", b"\x1b"),
+        ("/config", "Settings · type to filter", b"\x1b"),
+        ("/context", "Tab focus", b"\x1b"),
+        ("/instructions", "Project Instructions", b"\x1b"),
+        ("/inspect state", "Runtime Inspector", b"\x1b"),
+        ("/allow rules", "Permission Rules", b"\x1b"),
+        ("/allow trace", "Permission Trace", b"\x1b"),
+        ("/mcp", "No MCP servers connected", b"\x1b"),
+        ("/worktrees", "Worktrees (", b"\x1b"),
+        ("/history", "Transcript · Root", b"\x0f"),
+        ("/diff unstaged \"review file.txt\"", "+after", b"\x1b"),
+    ] {
+        astra.paste_and_submit(command);
+        astra.wait_for(title, UI_TRANSITION_TIMEOUT);
+        if matches!(
+            command,
+            "/config" | "/session" | "/allow rules" | "/inspect state" | "/mcp"
+        ) {
+            astra.wait_for("Esc close", UI_TRANSITION_TIMEOUT);
+            astra.record_frame(&format!("Running tool with {command}"));
+        }
+        astra.write(close);
+        astra.wait_for_absent(title, UI_TRANSITION_TIMEOUT);
+        astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+        assert!(mock.tool_results().is_empty(), "{command}");
+        assert!(mock.cancellation_requests().is_empty(), "{command}");
+    }
+    astra.paste_and_submit("/stats");
+    astra.wait_for("╭─ /stats ─", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~cost\x1b[201~\r");
+    astra.wait_for("╭─ /stats cost ", UI_TRANSITION_TIMEOUT);
+    astra.record_frame("Running tool with statistics detail");
+    astra.write(b"\x1b");
+    astra.wait_for("╭─ /stats ─", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("╭─ /stats ", UI_TRANSITION_TIMEOUT);
+    disable_tips_in_settings(&mut astra, home.path());
+    astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+    astra.record_frame("Running tool after saving settings");
+    assert!(mock.tool_results().is_empty());
+    assert!(mock.cancellation_requests().is_empty());
+    assert_eq!(mock.received_requests().len(), 1);
     astra.paste_and_submit("/model");
     astra.wait_for("Select model", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b");
@@ -2598,7 +2668,7 @@ async fn guidance_releases_foreground_shell_and_reply_arrives_before_it_finishes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn active_plan_releases_only_the_current_foreground_tool_wait() {
+async fn active_plan_preserves_the_current_foreground_tool_wait() {
     use axum::{Json, extract::Path, routing::post};
     let _journey = pty_journey_lock().lock().await;
     let (permissions, mut permission_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2639,21 +2709,18 @@ async fn active_plan_releases_only_the_current_foreground_tool_wait() {
         .unwrap()
         .unwrap();
     assert_eq!(request["mode"], "plan");
-    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
-    while mock.tool_results().is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "plan request did not release the foreground wait\n{}",
-            astra.screen_diagnostic()
-        );
-        astra.receive(Duration::from_millis(25));
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        !home.path().join("release-background").exists(),
-        "the foreground process must still be running"
-    );
+    // Use another command as a round trip through the UI loop after the
+    // permission request. Neither command releases the foreground wait.
+    astra.paste_and_submit("/help");
+    astra.wait_for("Featured", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("Featured", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+    assert!(mock.tool_results().is_empty());
+    assert!(mock.cancellation_requests().is_empty());
     std::fs::write(home.path().join("release-background"), "go").unwrap();
+    astra.wait_for("Which option should I choose?", UI_TRANSITION_TIMEOUT);
+    assert!(!mock.tool_results().is_empty());
     astra.signal(nix::sys::signal::Signal::SIGHUP);
     assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
@@ -3095,7 +3162,7 @@ async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
     assert_eq!(mock.received_requests()[0]["message"], message);
     astra.paste_and_submit("/session");
     astra.wait_for("Session ·", UI_TRANSITION_TIMEOUT);
-    astra.wait_for("session id", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Session ID", UI_TRANSITION_TIMEOUT);
     assert_eq!(
         mock.received_requests().len(),
         1,
@@ -3128,18 +3195,17 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
     let server = MockServer::start().await;
-    for (cursor, items, next, calls) in [
+    // Returning from details keeps the page and does not refetch it.
+    for (cursor, items, next) in [
         (
             None,
             serde_json::json!([{"memory_id":CURSOR, "memory_type":"working", "content":"current working note"}]),
             Some(CURSOR),
-            2,
         ),
         (
             Some(CURSOR),
             serde_json::json!([{"memory_id":"older", "memory_type":"working", "content":"older user memory"}]),
             None,
-            2,
         ),
     ] {
         let mut mock = Mock::given(method("GET"))
@@ -3153,7 +3219,7 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
         mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "items":items,"next_cursor":next
         })))
-        .expect(calls)
+        .expect(1)
         .mount(&server)
         .await;
     }
@@ -3370,11 +3436,11 @@ async fn ctrl_o_round_trip_preserves_composer_draft_in_a_real_pty() {
     });
     astra.record_frame("Context inspector");
     astra.write(b"\x1b");
-    astra.wait_for_screen("chat restored after context", UI_TRANSITION_TIMEOUT, |screen| {
-        let note = screen.lines().position(|line| line.contains("Opened context panel"));
-        let prompt = screen.lines().position(|line| line.contains("Message Astra"));
-        matches!((note, prompt), (Some(note), Some(prompt)) if prompt > note && prompt - note <= 4)
-    });
+    astra.wait_for_screen(
+        "chat restored after context",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("Message Astra") && !screen.contains("Context · partial evidence"),
+    );
     astra.record_frame("Chat after closing context inspector");
     astra.paste_and_submit("/exit");
     let status = astra.wait_for_exit(Duration::from_secs(10));
@@ -3388,6 +3454,12 @@ async fn config_save_updates_composer_tips_in_the_current_terminal() {
     seed_trusted_workspace(home.path());
     let mut astra = PtyAstra::spawn(home.path(), "http://127.0.0.1:9");
     astra.wait_for("· Tip", UI_TRANSITION_TIMEOUT);
+    disable_tips_in_settings(&mut astra, home.path());
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+fn disable_tips_in_settings(astra: &mut PtyAstra, home: &std::path::Path) {
     astra.paste_and_submit("/config");
     astra.wait_for("Settings · type to filter", UI_TRANSITION_TIMEOUT);
     astra.write(b"tips");
@@ -3412,10 +3484,8 @@ async fn config_save_updates_composer_tips_in_the_current_terminal() {
                 .any(|line| line.contains("Message Astra") && !line.contains("· Tip"))
         },
     );
-    let config = std::fs::read_to_string(home.path().join(".astra/config/runtime.toml")).unwrap();
+    let config = std::fs::read_to_string(home.join(".astra/config/runtime.toml")).unwrap();
     assert!(config.contains("show_tips = false"));
-    astra.signal(nix::sys::signal::Signal::SIGHUP);
-    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4116,6 +4186,7 @@ fn spawn_with_clipboard(
     api_url: &str,
     command: &str,
     script: &str,
+    ssh: bool,
 ) -> PtyAstra {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
@@ -4137,6 +4208,7 @@ fn spawn_with_clipboard(
         &[
             ("PATH", path.as_os_str()),
             ("WAYLAND_DISPLAY", OsStr::new("test")),
+            ("SSH_TTY", OsStr::new(if ssh { "/dev/pts/1" } else { "" })),
         ],
     )
 }
@@ -4155,6 +4227,7 @@ async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
         &mock.base_url,
         "wl-paste",
         "#!/bin/sh\nexec /bin/sleep 10\n",
+        false,
     );
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.write(b"/");
@@ -4197,6 +4270,7 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
         &mock.base_url,
         "wl-copy",
         "#!/bin/sh\nexec /bin/cat > \"$HOME/copied-answer\"\n",
+        false,
     );
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Report the saved result.");
@@ -4213,6 +4287,97 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
         std::fs::read(home.path().join("copied-answer")).unwrap(),
         b"Visible completed answer."
     );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let answer = "SSH 复制成功。";
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
+        axum::Router::new(),
+        "SSH 复制成功。<think>hidden</think>",
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    // A working remote desktop helper must not swallow the user's copy.
+    let mut astra = spawn_with_clipboard(
+        home.path(),
+        &mock.base_url,
+        "wl-copy",
+        "#!/bin/sh\nexec /bin/cat > \"$HOME/wrong-desktop\"\n",
+        true,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Report the saved result.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for(answer, UI_TRANSITION_TIMEOUT);
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    assert!(!astra.output.windows(5).any(|b| b == b"\x1b]52;"));
+    astra.paste_and_submit("/copy");
+    astra.wait_for("Sent to terminal clipboard", UI_TRANSITION_TIMEOUT);
+    let sequence = format!("\x1b]52;c;{}\x07", STANDARD.encode(answer));
+    let raw = String::from_utf8_lossy(&astra.output);
+    assert_eq!(raw.matches("\x1b]52;").count(), 1);
+    assert!(raw.contains(&sequence));
+    assert!(!home.path().join("wrong-desktop").exists());
+    let screen = astra.current_screen();
+    assert!(
+        !screen.contains("Copied the") && !screen.contains("hidden"),
+        "{screen}"
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_distinguishes_idle_command_feedback_from_a_running_turn() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _journey = pty_journey_lock().lock().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let routes = axum::Router::new().route(
+        "/sessions/mock-session/context:compact",
+        axum::routing::post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(serde_json::json!({
+                    "run_id": "manual-compact", "status": "unchanged",
+                    "tokens_before": 123, "tokens_after": 123, "messages_removed": 0,
+                    "canonical_context_cursor": null
+                }))
+            }
+        }),
+    );
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("no bound Server session", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Open a session.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("was not queued", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("Context already compact", UI_TRANSITION_TIMEOUT);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.received_requests().len(), 1);
+    assert!(mock.cancellation_requests().is_empty());
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
@@ -5654,9 +5819,9 @@ async fn ctrl_g_reopens_a_child_transcript_after_completion() {
     astra.write(b"\x1b");
     astra.wait_for_screen("return to selected run", UI_TRANSITION_TIMEOUT, |screen| {
         screen.contains("Last activity")
-            && screen.lines().any(|line| {
-                line.trim_start().starts_with('›') && line.contains("Mock child review")
-            })
+            && screen
+                .lines()
+                .any(|line| panel_row(line).starts_with('›') && line.contains("Mock child review"))
     });
     astra.write(b"\r");
     astra.wait_for("child_evidence_visible", UI_TRANSITION_TIMEOUT);
@@ -5951,7 +6116,10 @@ async fn new_plan_goal_keeps_prior_snapshot_as_reference() {
         let completed_turn = format!("turn {}", index + 1);
         // A streamed reply can appear while the composer still routes input as guidance.
         astra.wait_for_screen("plan turn settled", UI_TRANSITION_TIMEOUT, |screen| {
-            screen.contains(&completed_turn) && screen.contains("Ctrl+T tasks · / commands")
+            screen.contains(&completed_turn)
+                && screen.contains("│› Message Astra")
+                && !screen.contains("Working")
+                && !screen.contains("Ctrl+C to stop")
         });
     }
     astra.signal(nix::sys::signal::Signal::SIGHUP);

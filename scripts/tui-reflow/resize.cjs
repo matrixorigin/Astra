@@ -154,18 +154,16 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
     assert.equal(prompts.length, 1, 'composer missing or duplicated: ' + context);
     assert(visible.some(line => line.includes(draft ? 'DRAFT_SENTINEL' : 'Message Astra')), 'live composer not visible: ' + context);
     const tips = all.filter(line => line.includes('· Tip'));
-    const shortcuts = all.filter(line => line.startsWith('  Ctrl+G agents · Ctrl+O transcript'));
-    assert.equal(shortcuts.length, visible.filter(line => shortcuts.includes(line)).length,
-      'keyboard shortcuts leaked into scrollback: ' + context);
+    assert(!all.some(line => line.startsWith('  Ctrl+G agents · Ctrl+O transcript')),
+      'permanent shortcut row appeared in the viewport or scrollback: ' + context);
     if (terminal.cols >= 80 && terminal.rows >= 15) {
-      assert.equal(shortcuts.length, 1, 'missing shortcut footer: ' + context);
-      assert(visible.indexOf(footers[0]) < visible.indexOf(shortcuts[0]),
-        'shortcuts should follow the model and permission footer: ' + context);
       const edge = '─'.repeat(terminal.cols - 2);
       const frameStart = visible.indexOf('╭' + edge + '╮');
       const frameEnd = visible.indexOf('╰' + edge + '╯');
       assert(frameStart >= 0 && frameEnd > frameStart + 1,
         'composer frame does not reach both terminal edges: ' + context);
+      assert.equal(visible.indexOf(footers[0]), frameEnd + 1,
+        'workspace status must sit directly below the input frame: ' + context);
       assert(visible.slice(frameStart + 1, frameEnd).every(line => line.startsWith('│') && line.endsWith('│')),
         'composer side border was displaced: ' + context);
     }
@@ -217,24 +215,30 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
       const visible = () => lines().slice(terminal.buffer.active.baseY);
       assert(visible().some(line => line.includes('RESIZE_HISTORY_SENTINEL')),
         'baseline history must be visible before opening the panel');
+      const isContextCommand = line => line.trim() === '› /context';
+      let expectedCommands = lines().filter(isContextCommand).length;
       const openContext = async () => {
+        expectedCommands++;
         send({ input: '\x1b[200~/context\x1b[201~\r' });
         await waitFor(() => terminal.buffer.active.type === 'alternate' &&
-          visible().some(line => line.startsWith('┌ Context')));
+          visible().some(line => line.startsWith('╭─ /context ')));
         await settle();
+        const panel = visible();
+        assert(panel.some(line => line.startsWith('╰─') && line.includes('Esc close')),
+          'context panel lost its keyboard hints');
+        assert(panel.some(line => line.includes('resize-model') && line.includes('Ask')),
+          'context panel lost the model or permission mode');
       };
       const closeContext = async (label) => {
-        const isContextNote = line => line.includes('Opened context panel');
-        const previousNotes = lines(terminal.buffer.normal).filter(isContextNote).length;
         send({ input: '\x1b' });
         await waitFor(() => terminal.buffer.active.type === 'normal' &&
-          lines().filter(isContextNote).length > previousNotes &&
+          lines().filter(isContextCommand).length === expectedCommands &&
           visible().some(line => line.includes('Message Astra')));
         await settle();
         const screen = visible();
-        const note = screen.findLastIndex(isContextNote);
+        const command = screen.findLastIndex(isContextCommand);
         const prompt = screen.findIndex(line => line.includes('Message Astra'));
-        assert(note >= 0 && prompt > note && prompt - note <= 4,
+        assert(command >= 0 && prompt > command && prompt - command <= 4,
           'blank gap on return:\n' + screen.join('\n'));
         check(label);
       };

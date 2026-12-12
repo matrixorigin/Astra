@@ -28,6 +28,9 @@ pub(crate) struct FinalizeOutcome {
 
 #[derive(Debug)]
 pub(crate) struct SaveRecord {
+    /// Effective local defaults after layering user and project settings.
+    /// An active turn keeps its own configuration until settlement.
+    defaults: Box<RuntimeConfig>,
     pub new_version_id: String,
     pub source: &'static str,
 }
@@ -56,40 +59,40 @@ pub(crate) fn finalize(
     }
 }
 
+/// Save local preferences independently of the session borrowed by a running turn.
+pub(crate) async fn persist_async(
+    disposition: ConfigEditDisposition,
+    toml_body: String,
+) -> Result<FinalizeOutcome, String> {
+    tokio::task::spawn_blocking(move || finalize(disposition, &toml_body))
+        .await
+        .map_err(|error| format!("config save task failed: {error}"))?
+}
+
 pub(crate) async fn finalize_async(
     disposition: ConfigEditDisposition,
     toml_body: String,
     state: &mut SessionState,
 ) -> Result<FinalizeOutcome, String> {
-    let mut outcome = tokio::task::spawn_blocking(move || finalize(disposition, &toml_body))
-        .await
-        .map_err(|error| format!("config save task failed: {error}"))??;
+    let mut outcome = persist_async(disposition, toml_body).await?;
     if let Some(save) = &outcome.save {
-        let defaults = RuntimeConfig::load();
-        let show_tips = defaults.tui.show_tips();
-        let (has_snapshot, warning) =
-            refresh_session_after_save(state, save, defaults).map_err(|error| {
-                format!(
-                    "{}. Current session configuration was not changed: {error}",
-                    outcome.message
-                )
-            })?;
-        outcome.show_tips = Some(show_tips);
-        if has_snapshot {
-            outcome.message.push_str(". This session retains its saved configuration; new conversations use the updated defaults.");
-        }
-        if let Some(warning) = warning {
-            outcome.message.push_str(&format!(". Warning: {warning}"));
+        let note = apply_saved_defaults(state, save).map_err(|error| {
+            format!(
+                "{}. Current session configuration was not changed: {error}",
+                outcome.message
+            )
+        })?;
+        if let Some(note) = note {
+            outcome.message.push_str(&format!(". {note}"));
         }
     }
     Ok(outcome)
 }
 
-fn refresh_session_after_save(
+pub(crate) fn apply_saved_defaults(
     state: &mut SessionState,
     save: &SaveRecord,
-    defaults: RuntimeConfig,
-) -> Result<(bool, Option<String>), String> {
+) -> Result<Option<String>, String> {
     let workspace = state
         .session_id
         .as_deref()
@@ -104,8 +107,10 @@ fn refresh_session_after_save(
         .transpose()
         .map_err(|error| format!("invalid saved configuration: {error}"))?;
     let has_snapshot = saved.is_some();
-    let (config, version) =
-        session_startup::prepare_session_runtime_config(state, saved.or(Some(defaults)))?;
+    let (config, version) = session_startup::prepare_session_runtime_config(
+        state,
+        Some(saved.unwrap_or_else(|| (*save.defaults).clone())),
+    )?;
     if version != save.new_version_id
         && let Some(store) = LocalFileStore::at_default_root()
     {
@@ -142,7 +147,14 @@ fn refresh_session_after_save(
             warning = Some(detail);
         }
     }
-    Ok((has_snapshot, warning))
+    let mut notes = Vec::new();
+    if has_snapshot {
+        notes.push("This session retains its saved configuration. New conversations use the updated defaults.".to_owned());
+    }
+    if let Some(warning) = warning {
+        notes.push(format!("Warning: {warning}"));
+    }
+    Ok((!notes.is_empty()).then(|| notes.join(" ")))
 }
 
 fn save_and_report(
@@ -230,10 +242,12 @@ fn save_and_report(
             .to_string(),
     };
 
+    let defaults = Box::new(RuntimeConfig::load());
     Ok(FinalizeOutcome {
         message: format!("Saved config to {}", path.display()),
-        show_tips: None,
+        show_tips: Some(defaults.tui.show_tips()),
         save: Some(SaveRecord {
+            defaults,
             new_version_id: new_id,
             source,
         }),

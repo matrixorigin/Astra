@@ -586,7 +586,7 @@ fn explicit_followup_accepts_additional_control_modifiers() {
 }
 
 #[test]
-fn explicit_followup_uses_the_highlighted_slash_completion() {
+fn explicit_followup_only_completes_an_ambiguous_prefix_after_navigation() {
     for modifiers in [
         KeyModifiers::CONTROL,
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
@@ -596,7 +596,7 @@ fn explicit_followup_uses_the_highlighted_slash_completion() {
             pane.composer = super::chat_composer::ChatComposer::new_ephemeral();
             pane.set_slash_items(vec![
                 crate::tui::slash_menu::SlashItem::simple("/work", "work hub"),
-                crate::tui::slash_menu::SlashItem::simple("/workspace", "workspace"),
+                crate::tui::slash_menu::SlashItem::simple("/worktrees", "workspace"),
             ]);
             pane.composer.set_text("/wor");
             pane.sync_popups();
@@ -604,8 +604,10 @@ fn explicit_followup_uses_the_highlighted_slash_completion() {
             if select_second {
                 pane.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
             }
-            let expected = if select_second { "/workspace" } else { "/work" };
-            assert_eq!(pane.slash_menu_selected_name(), Some(expected));
+            let expected = if select_second { "/worktrees" } else { "/wor" };
+            if select_second {
+                assert_eq!(pane.slash_menu_selected_name(), Some(expected));
+            }
             assert!(matches!(
                 pane.handle_key(KeyEvent::new(KeyCode::Char('q'), modifiers)),
                 BottomPaneAction::QueueFollowUp(text) if text == expected

@@ -1065,7 +1065,7 @@ mod tests {
     #[test]
     fn prepare_input_routes_project_instructions_out_of_user_message() {
         let mut state = SessionState::default();
-        state.project_instructions = Some("Always use Rust.".to_string());
+        state.project_instructions = Some("Always use Rust.".into());
         let result = crate::cli::session::session_input::prepare_input("hello", &state);
         assert!(
             result.runtime_required_texts[0].contains("<project_instructions>"),

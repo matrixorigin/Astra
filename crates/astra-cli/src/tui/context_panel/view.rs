@@ -26,7 +26,7 @@
 //! │ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶     ⛁ Current turn   1.0k   (1.0%)      │
 //! │                           ⛶ Free          54.8k  (54.8%)      │
 //! │                                                                │
-//! │ Tools · /tool                                                  │
+//! │ Tools · /stats tools                                           │
 //! │   └ read_file           1.2k tokens                            │
 //! │   └ write_file          0.9k tokens                            │
 //! │                                                                │
@@ -45,7 +45,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 
 use super::model::{
     Category, CategoryKind, ContextBreakdown, HistoryEvidenceSource, HistorySummary, MemoryItem,
-    PressureBand, Section, SkillItem, ToolItem, TurnDetail,
+    Section, SkillItem, ToolItem, TurnDetail,
 };
 
 /// Grid geometry. The grid lives in the left column of the two-pane
@@ -172,15 +172,27 @@ pub(crate) fn render_with(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let band = b.band();
     let theme = crate::tui::theme::current();
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.gutter_frozen))
-        .title(title_line(b, band));
+        .title(title_line(b));
     let inner = outer.inner(area);
     outer.render(area, buf);
+    render_content(b, inner, buf, scroll, state);
+}
 
+pub(crate) fn render_content(
+    b: &ContextBreakdown,
+    inner: Rect,
+    buf: &mut Buffer,
+    scroll: u16,
+    state: ViewState,
+) {
+    if inner.is_empty() {
+        return;
+    }
+    let theme = crate::tui::theme::current();
     if !b.has_observable_data() {
         let msg = Line::from(Span::styled(
             "  no context trace yet — run a turn first",
@@ -667,12 +679,15 @@ fn append_skill_section(
         return;
     }
     let all_zero = skills.iter().all(|s| s.tokens == 0);
-    let heading = if all_zero {
-        "Skills · /skills (no token breakdown)"
+    out.push(if all_zero {
+        section_heading_raw(
+            &format!("{} (no token breakdown)", Section::Skills.label()),
+            focused,
+            expanded,
+        )
     } else {
-        "Skills · /skills"
-    };
-    out.push(section_heading_raw(heading, focused, expanded));
+        section_heading_for(Section::Skills, focused, expanded)
+    });
     for s in skills {
         if s.tokens == 0 {
             out.push(Line::from(vec![
@@ -1619,7 +1634,8 @@ fn section_row(label: &str, tokens: u32) -> Line<'static> {
     ])
 }
 
-fn title_line(b: &ContextBreakdown, band: PressureBand) -> Line<'static> {
+pub(crate) fn title_line(b: &ContextBreakdown) -> Line<'static> {
+    let band = b.band();
     if !b.has_observable_data() {
         return Line::from(Span::styled(
             " Context · no evidence yet ",
@@ -2886,7 +2902,7 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(!text.contains("Tools · /tool"));
+        assert!(!text.contains("Tools · /stats tools"));
         assert!(!text.contains("Memory · /memory"));
         assert!(!text.contains("Skills"));
     }

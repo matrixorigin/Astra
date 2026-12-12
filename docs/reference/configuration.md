@@ -327,6 +327,27 @@ The same settings are available under `[tui]` in `runtime.toml`.
 | Terminal glyphs | `glyphs = "unicode"` (default) or `ascii` | Next launch |
 | Terminal background hint | `background` accepts `"#RRGGBB"` or `"auto"` (default) | Next launch |
 
+Open `/config` during a run to filter settings, inspect their current values and
+preview changes. Esc opens the save choices if you edited a setting. Choose
+user or project scope to write the defaults. Saving does not change the
+configuration of work already running. The current session picks up eligible
+defaults when the turn settles. Saved session settings and invocation
+overrides retain priority.
+
+Editing the compression threshold or the number of recent turns to preserve
+selects the `custom` compression strategy so the saved values survive reload.
+Confirming an unchanged value keeps its preset. Reverting both limits before
+saving restores the original strategy.
+
+Astra uses your terminal's font. On macOS or Linux, choose a monospace font
+with a CJK fallback for Chinese text. Use ASCII glyphs if the prompt or
+selection markers render as missing characters. The empty composer shows a
+single optional Tip when it fits. Typing hides it. Turning off tips leaves
+command usage, required arguments and approval controls available. The status
+line below the input shows the model, thinking effort, permission mode,
+working directory and Git branch when available. On narrow terminals use
+`/info` for details and `/context` for the full budget.
+
 With the auto theme, Astra uses configured colors first, then the terminal's
 OSC 10/11 response, then `COLORFGBG`. A manual background or explicit theme
 skips color queries. The hint helps select the theme and blend its surfaces.

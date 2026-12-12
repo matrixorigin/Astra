@@ -9,6 +9,8 @@ pub(crate) use astra_config::runtime_config::TuiGlyphProfile as GlyphProfile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Glyphs {
+    pub prompt: &'static str,
+    pub queued_prompt: &'static str,
     pub agent_fanout: &'static str,
     pub agent_unconfirmed: &'static str,
     pub agent_stale: &'static str,
@@ -24,11 +26,14 @@ pub(crate) struct Glyphs {
     pub detail_last: &'static str,
     pub activity_frames: [&'static str; 4],
     pub live_gutter: char,
+    pub panel_border: ratatui::symbols::border::Set<'static>,
     pub status_separator: &'static str,
     pub truncation: &'static str,
 }
 
 const UNICODE: Glyphs = Glyphs {
+    prompt: "› ",
+    queued_prompt: "↳ ",
     agent_fanout: "▶",
     agent_unconfirmed: "?",
     agent_stale: "≈",
@@ -44,11 +49,14 @@ const UNICODE: Glyphs = Glyphs {
     detail_last: "╰─",
     activity_frames: ["·", "•", "●", "•"],
     live_gutter: '▏',
+    panel_border: ratatui::symbols::border::ROUNDED,
     status_separator: " · ",
     truncation: "…",
 };
 
 const ASCII: Glyphs = Glyphs {
+    prompt: "> ",
+    queued_prompt: "+ ",
     agent_fanout: ">",
     agent_unconfirmed: "?",
     agent_stale: "~",
@@ -64,6 +72,16 @@ const ASCII: Glyphs = Glyphs {
     detail_last: "`-",
     activity_frames: [".", "o", "O", "o"],
     live_gutter: '|',
+    panel_border: ratatui::symbols::border::Set {
+        top_left: "+",
+        top_right: "+",
+        bottom_left: "+",
+        bottom_right: "+",
+        vertical_left: "|",
+        vertical_right: "|",
+        horizontal_top: "-",
+        horizontal_bottom: "-",
+    },
     status_separator: " | ",
     truncation: "~",
 };

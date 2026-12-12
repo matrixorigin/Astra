@@ -1,4 +1,6 @@
-use crossterm::event::{KeyCode, KeyEvent};
+use std::cell::Cell;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
@@ -6,7 +8,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::Widget,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+use crate::tui::{glyphs, history_cell::truncate_by_width};
 
 use super::view::{BottomPaneView, CancellationEvent, ViewCompletion, ViewResult};
 
@@ -17,10 +22,13 @@ pub(crate) struct SelectionItem {
 }
 
 pub(crate) struct ListSelectionView {
+    command: Option<String>,
     items: Vec<SelectionItem>,
     header: Option<String>,
     footer_hint: String,
     selected: usize,
+    matches: Vec<usize>,
+    page_rows: Cell<usize>,
     filter: String,
     completed: bool,
     /// Semantic outcomes indexed by the immutable source order. Filtering and
@@ -31,11 +39,19 @@ pub(crate) struct ListSelectionView {
 }
 
 impl ListSelectionView {
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
     const DEFAULT_FOOTER_HINT: &str = "↑↓ select · Enter choose · Esc close · Type to filter";
 
     pub fn new(items: Vec<SelectionItem>, header: Option<String>) -> Self {
         let initial_sel = items.iter().position(|i| i.is_current).unwrap_or(0);
         Self {
+            command: None,
+            matches: (0..items.len()).collect(),
+            page_rows: Cell::new(MAX_VISIBLE),
             items,
             header,
             footer_hint: Self::DEFAULT_FOOTER_HINT.into(),
@@ -65,137 +81,251 @@ impl ListSelectionView {
         self
     }
 
-    fn filtered_items(&self) -> Vec<(usize, &SelectionItem)> {
-        if self.filter.is_empty() {
-            self.items.iter().enumerate().collect()
+    fn refilter(&mut self, preserve_selection: bool) {
+        let previous = self.matches.get(self.selected).copied();
+        let needle = self.filter.to_lowercase();
+        self.matches.clear();
+        self.matches
+            .extend(self.items.iter().enumerate().filter_map(|(index, item)| {
+                (needle.is_empty() || item.name.to_lowercase().contains(&needle)).then_some(index)
+            }));
+        self.selected = if preserve_selection {
+            previous
+                .and_then(|source| self.matches.iter().position(|idx| *idx == source))
+                .unwrap_or(0)
         } else {
-            let f = self.filter.to_lowercase();
-            self.items
-                .iter()
-                .enumerate()
-                .filter(|(_, item)| item.name.to_lowercase().contains(&f))
-                .collect()
+            0
+        };
+    }
+
+    fn current_suffix(item: &SelectionItem, width: u16) -> &'static str {
+        if !item.is_current {
+            ""
+        } else if width < 32 {
+            " *"
+        } else {
+            " (current)"
         }
     }
 
+    // Move a clipped description to its own row only for the focused item.
+    fn detail(&self, width: u16) -> Option<&str> {
+        let item = &self.items[*self.matches.get(self.selected)?];
+        let description = item.description.as_deref().filter(|s| !s.is_empty())?;
+        let cells =
+            6 + item.name.width() + Self::current_suffix(item, width).width() + description.width();
+        (cells > usize::from(width)).then_some(description)
+    }
+
     fn accept(&mut self) {
-        let filtered = self.filtered_items();
-        let accepted = filtered
+        if let Some(result) = self
+            .matches
             .get(self.selected)
-            .map(|(source_index, _)| *source_index);
-        if let Some(source_index) = accepted {
-            if let Some(result) = self.results.get(source_index).cloned() {
-                self.accepted_result = Some(result);
-                self.completed = true;
-            }
+            .and_then(|&idx| self.results.get(idx))
+        {
+            self.accepted_result = Some(result.clone());
+            self.completed = true;
         }
     }
 }
 
 const MAX_VISIBLE: usize = 12;
+const FILTER_LIMIT: usize = 256;
+
+pub(super) fn selection_window(
+    selected: usize,
+    count: usize,
+    rows: usize,
+) -> std::ops::Range<usize> {
+    let start = selected
+        .saturating_sub(rows / 2)
+        .min(count.saturating_sub(rows));
+    start..(start + rows).min(count)
+}
+
+// Long model names and paths often differ only in their final component.
+fn compact_name(name: &str, width: usize) -> String {
+    if width < 6 || name.width() <= width {
+        return truncate_by_width(name, width);
+    }
+    let mut tail = 0;
+    let mut start = name.len();
+    for (idx, grapheme) in name.grapheme_indices(true).rev() {
+        if tail + grapheme.width() > width / 3 {
+            break;
+        }
+        tail += grapheme.width();
+        start = idx;
+    }
+    format!(
+        "{}{}",
+        truncate_by_width(name, width - tail),
+        &name[start..]
+    )
+}
 
 impl BottomPaneView for ListSelectionView {
-    fn render(&self, area: Rect, buf: &mut Buffer) {
-        if area.width == 0 || area.height == 0 {
+    fn command_path(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
+    fn render(&self, mut area: Rect, buf: &mut Buffer) {
+        if area.is_empty() {
             return;
         }
-
         let theme = crate::tui::theme::current();
         let dim = Style::default().fg(theme.dim);
-        let mut y = area.y;
-
+        let width = usize::from(area.width);
+        let count = self.matches.len();
         if area.height > 1 && (self.header.is_some() || !self.filter.is_empty()) {
-            let mut heading = vec![Span::raw("  ")];
-            if let Some(title) = &self.header {
-                let title_style = Style::default().fg(theme.fg).add_modifier(Modifier::BOLD);
-                heading.push(Span::styled(title.as_str(), title_style));
-            }
-            if !self.filter.is_empty() {
-                let separator = if self.header.is_some() { " · " } else { "" };
-                heading.push(Span::styled(
-                    format!("{separator}Filter · {}", self.filter),
-                    dim,
-                ));
-            }
-            buf.set_line(area.x, y, &Line::from(heading), area.width);
-            y += 1;
+            let title = self.header.as_deref().unwrap_or_default();
+            let right = if !self.filter.is_empty() {
+                format!(
+                    "Filter · {}",
+                    compact_name(&self.filter, width.saturating_sub(11))
+                )
+            } else if count > MAX_VISIBLE || count >= usize::from(area.height) {
+                format!("{}/{}", (self.selected + 1).min(count), count)
+            } else {
+                String::new()
+            };
+            let available =
+                width.saturating_sub(2 + right.width() + usize::from(!right.is_empty()));
+            let title = truncate_by_width(title, available);
+            let gap = width.saturating_sub(2 + title.width() + right.width());
+            Line::from(vec![
+                Span::styled(format!("  {title}"), Style::default().fg(theme.fg).bold()),
+                Span::styled(format!("{}{right}", " ".repeat(gap)), dim),
+            ])
+            .render(Rect::new(area.x, area.y, area.width, 1), buf);
+            area.y += 1;
+            area.height -= 1;
         }
 
-        let filtered = self.filtered_items();
-        if filtered.is_empty() && y < area.bottom() {
-            buf.set_line(area.x, y, &Line::styled("  No matches", dim), area.width);
+        if count == 0 {
+            let message = if self.items.is_empty() {
+                "  No options available"
+            } else {
+                "  No matches · Ctrl+U clear"
+            };
+            Line::styled(message, dim).render(area, buf);
             return;
         }
 
-        let rows = usize::from(area.bottom().saturating_sub(y)).min(MAX_VISIBLE);
-        let start = self.selected.saturating_add(1).saturating_sub(rows);
+        let detail = self.detail(area.width).filter(|_| area.height > 1);
+        let rows = usize::from(area.height - u16::from(detail.is_some())).min(MAX_VISIBLE);
+        self.page_rows.set(rows);
         let selected_style = Style::default()
             .fg(theme.selected_fg)
             .bg(theme.selected_bg)
             .add_modifier(Modifier::BOLD);
-
-        for (row, &(_, item)) in filtered.iter().skip(start).take(rows).enumerate() {
-            let selected = row + start == self.selected;
-            let marker = if selected { "› " } else { "  " };
-            let current = if item.is_current { " (current)" } else { "" };
-            let label = format!("  {marker}{}{current}", item.name);
-            let label_style = if selected {
-                selected_style
+        let range = selection_window(self.selected, count, rows);
+        let detail_y = area.y + range.len() as u16;
+        for (row, index) in range.enumerate() {
+            let item = &self.items[self.matches[index]];
+            let selected = index == self.selected;
+            let marker = if selected {
+                glyphs::current().prompt
             } else {
-                Style::default()
+                "  "
             };
-            let description_style = if selected { selected_style } else { dim };
-            let remaining = usize::from(area.width).saturating_sub(label.width() + 2);
-            let mut spans = vec![Span::styled(label, label_style)];
+            let current = Self::current_suffix(item, area.width);
+            let indent = if width < 24 { "" } else { "  " };
+            let budget = width.saturating_sub(indent.len() + marker.width() + current.width());
+            let name = compact_name(&item.name, budget);
+            let label = format!("{indent}{marker}{name}{current}");
+            let available = width.saturating_sub(label.width() + 2);
+            let mut line = Line::from(label);
             if let Some(description) = &item.description
-                && remaining > 5
+                && (!selected || detail.is_none())
+                && available >= 5
             {
-                let description =
-                    crate::tui::history_cell::truncate_by_width(description, remaining);
-                spans.push(Span::styled(format!("  {description}"), description_style));
+                let description = truncate_by_width(description, available);
+                line.push_span(Span::styled(
+                    format!("  {description}"),
+                    if selected { selected_style } else { dim },
+                ));
             }
-            let row_area = Rect::new(area.x, y + row as u16, area.width, 1);
+            let row_area = Rect::new(area.x, area.y + row as u16, area.width, 1);
             if selected {
                 buf.set_style(row_area, selected_style);
+                line = line.style(selected_style);
             }
-            Widget::render(Line::from(spans), row_area, buf);
+            line.render(row_area, buf);
+        }
+        if let Some(detail) = detail {
+            let text = truncate_by_width(detail, width.saturating_sub(2));
+            Line::styled(format!("  {text}"), Style::default().fg(theme.fg))
+                .render(Rect::new(area.x, detail_y, area.width, 1), buf);
         }
     }
 
-    fn desired_height(&self, _width: u16) -> u16 {
-        let heading = u16::from(self.header.is_some() || !self.filter.is_empty());
-        let rows = self.filtered_items().len().clamp(1, MAX_VISIBLE) as u16;
-        heading + rows
+    fn desired_height(&self, width: u16) -> u16 {
+        let header = u16::from(self.header.is_some() || !self.filter.is_empty());
+        header
+            + self.matches.len().clamp(1, MAX_VISIBLE) as u16
+            + u16::from(self.detail(width).is_some())
     }
 
     fn hint_keys(&self) -> Option<String> {
+        if self.items.is_empty() {
+            return Some("Esc close".into());
+        }
+        if self.matches.is_empty() {
+            return Some("Ctrl+U clear filter · Esc close".into());
+        }
+        if !self.filter.is_empty() {
+            return Some(self.footer_hint.replace("Type to filter", "Ctrl+U clear"));
+        }
         Some(self.footer_hint.clone())
     }
 
+    fn reserve_status_footer(&self) -> bool {
+        true
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        if !self.items.is_empty() {
+            self.filter.extend(
+                text.trim()
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(FILTER_LIMIT.saturating_sub(self.filter.chars().count())),
+            );
+            self.refilter(false);
+        }
+        true
+    }
+
     fn handle_key(&mut self, key: KeyEvent) {
-        let filtered_len = self.filtered_items().len();
+        let len = self.matches.len();
         match key.code {
-            KeyCode::Up if filtered_len > 0 => {
-                self.selected = if self.selected == 0 {
-                    filtered_len - 1
-                } else {
-                    self.selected - 1
-                };
+            KeyCode::Up if len > 0 => self.selected = (self.selected + len - 1) % len,
+            KeyCode::Down if len > 0 => self.selected = (self.selected + 1) % len,
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = len.saturating_sub(1),
+            KeyCode::PageUp => self.selected = self.selected.saturating_sub(self.page_rows.get()),
+            KeyCode::PageDown => {
+                self.selected = (self.selected + self.page_rows.get()).min(len.saturating_sub(1))
             }
-            KeyCode::Down if filtered_len > 0 => {
-                self.selected = (self.selected + 1) % filtered_len;
-            }
-            KeyCode::Enter => self.accept(),
-            KeyCode::Esc => {
-                self.completed = true;
-            }
+            KeyCode::Enter if key.modifiers.is_empty() => self.accept(),
+            KeyCode::Esc => self.completed = true,
             KeyCode::Backspace => {
-                self.filter.pop();
-                self.selected = 0;
+                if self.filter.pop().is_some() {
+                    self.refilter(true);
+                }
             }
-            KeyCode::Char(c) if crate::tui::event::is_text_key(&key) => {
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                self.filter.clear();
+                self.refilter(true);
+            }
+            KeyCode::Char(c)
+                if !self.items.is_empty()
+                    && crate::tui::event::is_text_key(&key)
+                    && self.filter.chars().count() < FILTER_LIMIT =>
+            {
                 self.filter.push(c);
-                self.selected = 0;
+                self.refilter(false);
             }
             _ => {}
         }
@@ -212,6 +342,25 @@ impl BottomPaneView for ListSelectionView {
     fn on_ctrl_c(&mut self) -> CancellationEvent {
         self.completed = true;
         CancellationEvent::Consumed
+    }
+
+    fn take_detail_selection(&mut self) -> Option<ViewResult> {
+        if matches!(
+            self.accepted_result,
+            Some(ViewResult::Memory(_) | ViewResult::WorkSelection { .. })
+        ) {
+            self.completed = false;
+            self.accepted_result.take()
+        } else {
+            None
+        }
+    }
+
+    fn dismiss_after_child_accept(&self) -> bool {
+        matches!(
+            self.results.first(),
+            Some(ViewResult::Memory(_) | ViewResult::WorkSelection { .. })
+        )
     }
 
     fn is_complete(&self) -> bool {
@@ -235,18 +384,44 @@ mod tests {
     use super::{ListSelectionView, SelectionItem};
     use crate::tui::bottom_pane::view::{BottomPaneView, ViewResult};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use unicode_width::UnicodeWidthStr;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    // A wide grapheme owns the following terminal cell. Counting that
+    // cell's blank placeholder again corrupts both display width and CJK text.
+    fn visible_text(buf: &ratatui::buffer::Buffer) -> String {
+        let area = buf.area();
+        let mut out = String::new();
+        for y in area.y..area.bottom() {
+            let mut x = area.x;
+            while x < area.right() {
+                let symbol = buf[(x, y)].symbol();
+                out.push_str(symbol);
+                x += symbol.width().max(1) as u16;
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     #[test]
     fn default_footer_explains_filtering() {
         let view = ListSelectionView::new(vec![], Some("Pick one".into()));
-        assert_eq!(
-            view.hint_keys().as_deref(),
-            Some(ListSelectionView::DEFAULT_FOOTER_HINT)
-        );
+        assert_eq!(view.hint_keys().as_deref(), Some("Esc close"));
+    }
+
+    #[test]
+    fn empty_picker_explains_that_there_are_no_options() {
+        let view = ListSelectionView::new(vec![], Some("Pick one".into()));
+        let area = ratatui::layout::Rect::new(0, 0, 24, 2);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        view.render(area, &mut buffer);
+        let screen = visible_text(&buffer);
+        assert!(screen.contains("No options available"), "{screen}");
+        assert_eq!(view.hint_keys().as_deref(), Some("Esc close"));
     }
 
     #[test]
@@ -265,8 +440,29 @@ mod tests {
         let area = ratatui::layout::Rect::new(0, 0, 28, 2);
         let mut buffer = ratatui::buffer::Buffer::empty(area);
         view.render(area, &mut buffer);
-        let screen = crate::tui::testing::render::buffer_to_string(&buffer);
+        let screen = visible_text(&buffer);
         assert!(screen.contains("› Last"), "{screen}");
+    }
+
+    #[test]
+    fn long_cjk_names_are_truncated_to_the_visible_row_width() {
+        let view = ListSelectionView::new(
+            vec![SelectionItem {
+                name: "模型选择与上下文窗口配置".into(),
+                description: Some("描述也很长".into()),
+                is_current: true,
+            }],
+            Some("Select model".into()),
+        );
+        let area = ratatui::layout::Rect::new(0, 0, 18, 2);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        view.render(area, &mut buffer);
+        let screen = visible_text(&buffer);
+        assert!(
+            screen.contains('…'),
+            "long CJK name should be marked: {screen}"
+        );
+        assert!(screen.lines().all(|line| line.width() <= 18), "{screen}");
     }
 
     #[test]
@@ -306,5 +502,71 @@ mod tests {
                 name: "deepseek-v4-flash-anthropic".into(),
             })
         );
+    }
+    #[test]
+    fn pasted_filter_resets_highlight_and_backspace_keeps_the_source_row() {
+        let names = ["First", "模型甲", "模型乙", "Last"];
+        let items = names
+            .iter()
+            .map(|&name| SelectionItem {
+                name: name.into(),
+                description: None,
+                is_current: false,
+            })
+            .collect();
+        let mut view = ListSelectionView::new(items, Some("A long picker title".into()))
+            .with_results(
+                names
+                    .iter()
+                    .map(|&name| ViewResult::Model { name: name.into() })
+                    .collect(),
+            )
+            .with_footer_hint("Enter choose · Esc close");
+        view.handle_key(key(KeyCode::End));
+        assert!(view.handle_paste("not-found"));
+        assert!(view.hint_keys().unwrap().contains("Ctrl+U"));
+        view.handle_key(key(KeyCode::Enter));
+        assert!(!view.is_complete());
+        view.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        view.handle_key(key(KeyCode::End));
+        assert!(view.handle_paste("模型\n"));
+        assert_eq!(view.selected, 0);
+        view.handle_key(key(KeyCode::Down));
+        view.handle_key(key(KeyCode::Backspace));
+        view.handle_key(key(KeyCode::Backspace));
+        view.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            view.completion().unwrap().result,
+            Some(ViewResult::Model {
+                name: "模型乙".into()
+            })
+        );
+    }
+
+    #[test]
+    fn short_pages_show_distinct_name_suffixes_and_the_selected_description() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let items = (0..8)
+            .map(|i| SelectionItem {
+                name: format!("very-long-model-name-with-shared-prefix-{i}"),
+                description: Some(format!("模型选项 {i}")),
+                is_current: false,
+            })
+            .collect();
+        let mut view = ListSelectionView::new(items, Some("Select".into()));
+        let area = Rect::new(0, 0, 24, 4);
+        let mut buffer = Buffer::empty(area);
+        view.render(area, &mut buffer);
+        view.handle_key(key(KeyCode::PageDown));
+        let mut buffer = Buffer::empty(area);
+        view.render(area, &mut buffer);
+        let screen = visible_text(&buffer);
+        assert_eq!(view.selected, 2);
+        assert!(
+            screen.contains("prefix-2") || screen.contains("fix-2"),
+            "{screen}"
+        );
+        assert!(screen.contains("模型选项 2"), "{screen}");
+        assert!(view.reserve_status_footer());
     }
 }

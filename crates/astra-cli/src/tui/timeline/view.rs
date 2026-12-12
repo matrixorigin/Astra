@@ -45,11 +45,6 @@ pub(crate) fn render(tl: &Timeline, area: Rect, buf: &mut Buffer) {
         return;
     }
 
-    if tl.is_drilled() {
-        render_drill(tl, area, buf);
-        return;
-    }
-
     let theme = crate::tui::theme::current();
     let outer = Block::default()
         .borders(Borders::ALL)
@@ -57,7 +52,17 @@ pub(crate) fn render(tl: &Timeline, area: Rect, buf: &mut Buffer) {
         .title(title_line(tl));
     let inner = outer.inner(area);
     outer.render(area, buf);
+    render_content(tl, inner, buf);
+}
 
+pub(crate) fn render_content(tl: &Timeline, inner: Rect, buf: &mut Buffer) {
+    if inner.is_empty() {
+        return;
+    }
+    if tl.is_drilled() {
+        render_drill(tl, inner, buf);
+        return;
+    }
     if tl.is_empty() {
         Paragraph::new(Line::from(Span::styled(
             "  no turns recorded yet for this session",
@@ -78,7 +83,17 @@ pub(crate) fn render(tl: &Timeline, area: Rect, buf: &mut Buffer) {
     render_detail(tl, chunks[1], buf);
 }
 
-fn title_line(tl: &Timeline) -> Line<'static> {
+pub(crate) fn title_line(tl: &Timeline) -> Line<'static> {
+    if tl.is_drilled()
+        && let Some(turn) = tl.selected_turn()
+    {
+        return Line::styled(
+            format!(" Turn {} · trace ", turn.turn),
+            Style::default()
+                .fg(crate::tui::theme::current().accent)
+                .bold(),
+        );
+    }
     let n = tl.total();
     let tin = tl.grand_total_tokens_in();
     let tout = tl.grand_total_tokens_out();
@@ -277,25 +292,12 @@ fn fmt_tokens_u64(n: u64) -> String {
 
 // ─── Drill view (full turn trace) ──────────────────────────────────────
 
-fn render_drill(tl: &Timeline, area: Rect, buf: &mut Buffer) {
+fn render_drill(tl: &Timeline, inner: Rect, buf: &mut Buffer) {
     let Some(t) = tl.selected_turn() else { return };
     let theme = crate::tui::theme::current();
     let dim = Style::default().fg(theme.dim);
     let label = Style::default().fg(theme.accent);
     let bold = Style::default().add_modifier(Modifier::BOLD);
-
-    let title = format!(" Turn {} · trace ", t.turn);
-    let outer = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.gutter_frozen))
-        .title(Line::from(Span::styled(
-            title,
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )));
-    let inner = outer.inner(area);
-    outer.render(area, buf);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
 

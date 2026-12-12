@@ -51,7 +51,9 @@ pub(crate) fn choices(
         })
         .unzip();
     pane.push_view(Box::new(
-        ListSelectionView::new(items, Some(title.into())).with_results(results),
+        ListSelectionView::new(items, Some(title.into()))
+            .with_command("/model")
+            .with_results(results),
     ));
 }
 
@@ -76,6 +78,7 @@ pub(crate) fn open(pane: &mut BottomPane, action: Action) {
         ];
         pane.push_view(Box::new(
             ListSelectionView::new(items, Some("Sign in to configure your models".into()))
+                .with_command("/model")
                 .with_results(vec![
                     ViewResult::InsertCommand("/register".into()),
                     ViewResult::InsertCommand("/login".into()),
@@ -84,7 +87,7 @@ pub(crate) fn open(pane: &mut BottomPane, action: Action) {
         return;
     }
     if owner.native_binding.is_some() {
-        pane.push_view(Box::new(super::bottom_pane::info_view::InfoView::from_plain("Model access", vec!["Your models are managed by this deployment. Use /model to select an available model.".into()])));
+        pane.push_view(Box::new(super::bottom_pane::info_view::InfoView::from_plain("Model access", vec!["Your models are managed by this deployment. Use /model to select an available model.".into()]).with_command("/model")));
         return;
     }
 
@@ -277,6 +280,7 @@ fn model_form_with_values(
                 }))
             },
         )
+        .with_command("/model add")
         .with_initial_values(values)
         .while_valid(move || form_owner.is_current()),
     ));

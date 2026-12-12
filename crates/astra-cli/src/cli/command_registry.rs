@@ -19,7 +19,7 @@ pub enum CommandGroup {
     Inspect,
     Tools,
     Settings,
-    /// Non-interactive workspace commands, hidden from TUI discovery.
+    /// Local workspace operations. Only native routes appear in the workbench.
     Workspace,
 }
 
@@ -124,9 +124,8 @@ impl CommandMeta {
         self
     }
 
-    /// Narrow subcommand discovery to actions with a real in-workbench
-    /// interaction. The command remains available to non-interactive CLI
-    /// callers through [`Self::subcommands`].
+    /// Select the native actions for this command. The terminal and
+    /// non-interactive CLI can offer different actions and descriptions.
     pub const fn with_tui_subcommands(
         mut self,
         subcommands: &'static [(&'static str, &'static str)],
@@ -140,6 +139,79 @@ impl CommandMeta {
             Some(subcommands) => subcommands,
             None => self.subcommands,
         }
+    }
+
+    /// Arguments still needed after completing a menu row. Match the entire
+    /// suffix so a dynamic entry such as "inspect docs:search" is complete.
+    /// The first argument uses the usual <required> or [optional] notation.
+    pub(crate) fn tui_argument_hint(&self, subcommand: Option<&str>) -> Option<&'static str> {
+        match (self.name, subcommand) {
+            ("/help", None) => Some("[keys]"),
+            ("/plan", None) => Some("[goal]"),
+            ("/model", Some("info")) => Some("[name]"),
+            ("/skill", Some("search")) => Some("<query>"),
+            ("/skill", Some("info")) => Some("<name>"),
+            ("/session", Some("analyze" | "export" | "history")) => Some("[session-id]"),
+            ("/work", None) => Some("[action]"),
+            ("/work", Some("start")) => Some("<goal>"),
+            ("/work", Some("continue")) => Some("<work-id> <message>"),
+            ("/work", Some(suffix))
+                if suffix.split_whitespace().next() == Some("continue")
+                    && suffix.split_whitespace().take(3).count() == 2 =>
+            {
+                Some("<message>")
+            }
+            ("/work", Some("retry")) => Some("<request-id>"),
+            ("/memory", Some("list")) => Some("[--type <type>] [--limit <n>] [--cursor <cursor>]"),
+            ("/memory", Some("search")) => Some("<query>"),
+            ("/inspect", None) => Some("[state | capability | context | harness]"),
+            ("/memory", Some("show")) => Some("<id>"),
+            ("/memory", Some("forget")) => Some("<id> [--reason <text>]"),
+            ("/memory", Some(suffix)) => {
+                let mut words = suffix.split_whitespace();
+                match (words.next()?, words.next_back()?) {
+                    ("list" | "ls", "--type") => Some("<type> [--limit <n>] [--cursor <cursor>]"),
+                    ("list" | "ls", "--limit") => Some("<n>"),
+                    ("list" | "ls", "--cursor") => Some("<cursor>"),
+                    ("forget", "--reason") => Some("<text>"),
+                    _ => None,
+                }
+            }
+            ("/diff", Some("show")) => Some("<rev> [path…]"),
+            ("/mcp", Some("inspect")) => Some("<server>:<tool>"),
+            ("/mcp", Some("read")) => Some("<server>:<uri>"),
+            ("/mcp", Some("ping" | "tools")) => Some("[server]"),
+            ("/context", Some("dump")) => Some("[path]"),
+            ("/allow", Some("trace --export")) => Some("<path>"),
+            ("/reflect", None) => Some("[question | diff]"),
+            ("/explain", None) => Some("[on | verbose | off | report | --format <format>]"),
+            ("/explain", Some("on" | "verbose" | "off")) => Some("[--format html|markdown|text]"),
+            ("/explain", Some(suffix)) => match suffix.split_whitespace().next_back()? {
+                "--format" | "format" => Some("<html|markdown|text>"),
+                _ => None,
+            },
+            (_, None) => self.arg_hint,
+            (_, Some(_)) => None,
+        }
+    }
+
+    /// Display syntax only. Placeholders never become part of a draft.
+    pub fn tui_usage(&self, subcommand: Option<&str>) -> String {
+        let mut usage = self.name.to_owned();
+        for part in [subcommand, self.tui_argument_hint(subcommand)]
+            .into_iter()
+            .flatten()
+        {
+            usage.push(' ');
+            usage.push_str(part);
+        }
+        usage
+    }
+
+    /// Selection of an incomplete command should keep the composer open.
+    pub fn tui_requires_argument(&self, subcommand: Option<&str>) -> bool {
+        self.tui_argument_hint(subcommand)
+            .is_some_and(|hint| hint.starts_with('<'))
     }
 
     /// Add argument hint.
@@ -190,10 +262,10 @@ const MODEL_SUBCOMMANDS: &[(&str, &str)] = &[
 // The picker is the default `/model` action, so its `list` alias is accepted
 // but does not need a second completion row.
 const TUI_MODEL_SUBCOMMANDS: &[(&str, &str)] = &[
-    ("add", "Add a personal API key or ChatGPT model"),
-    ("manage", "Manage personal models and connections"),
-    ("info", "Show details for the current model"),
-    ("clear", "Clear the active model selection"),
+    ("add", "Connect a model account"),
+    ("manage", "Manage connections"),
+    ("info", "Pricing and token limits"),
+    ("clear", "Use the default model"),
 ];
 
 const STATS_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -202,6 +274,15 @@ const STATS_SUBCOMMANDS: &[(&str, &str)] = &[
     ("history", "Compare usage across recent sessions"),
     ("learn", "Review patterns and changes across sessions"),
     ("tools", "Compare tool calls, latency, and success rates"),
+];
+
+const TUI_STATS_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("overview", "Turns, tokens and cost"),
+    ("history", "Last ten sessions"),
+    ("tools", "Calls, time and errors"),
+    ("cost", "Cost at current rates"),
+    ("health", "Recent errors"),
+    ("learn", "Feedback and corrections"),
 ];
 
 const EXPLAIN_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -217,16 +298,13 @@ const EXPLAIN_SUBCOMMANDS: &[(&str, &str)] = &[
 ];
 
 const TUI_EXPLAIN_SUBCOMMANDS: &[(&str, &str)] = &[
-    (
-        "report",
-        "Inspect the latest settled run and ask about its evidence",
-    ),
-    ("on", "Show the execution tree after each run"),
-    ("verbose", "Include execution evidence and coverage"),
-    ("off", "Hide reports for future runs"),
-    ("--format html", "Write a standalone HTML report"),
-    ("--format markdown", "Write the report as Markdown"),
-    ("--format text", "Write the report as plain text"),
+    ("report", "Open the last completed report"),
+    ("on", "Show a report after each turn"),
+    ("verbose", "Include evidence and coverage details"),
+    ("off", "Stop reports for future turns"),
+    ("--format html", "Use HTML for future reports"),
+    ("--format markdown", "Use Markdown for future reports"),
+    ("--format text", "Use plain text for future reports"),
 ];
 
 const REVIEW_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -274,15 +352,15 @@ const MCP_SUBCOMMANDS: &[(&str, &str)] = &[
 // `/mcp` and `/mcp help` both show command guidance; `/mcp status` is an
 // alias for `/mcp list`. Keep one discoverable entry for each distinct action.
 const TUI_MCP_SUBCOMMANDS: &[(&str, &str)] = &[
-    ("list", "Overview of connected servers and capabilities"),
-    ("servers", "Server details and tool counts"),
-    ("tools", "List callable tools, optionally for one server"),
-    ("inspect", "Inspect a tool schema"),
-    ("prompts", "List prompt templates"),
-    ("resources", "List readable resources"),
-    ("read", "Read one resource"),
-    ("ping", "Check server connectivity"),
-    ("history", "Recent MCP tool-call history"),
+    ("list", "Connected servers"),
+    ("servers", "Status and tool counts"),
+    ("tools", "Browse server tools"),
+    ("inspect", "Tool inputs and schema"),
+    ("prompts", "Prompt templates"),
+    ("resources", "Resources and URIs"),
+    ("read", "Open a resource URI"),
+    ("ping", "Test connectivity"),
+    ("history", "Recent tool calls"),
 ];
 
 const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -314,13 +392,17 @@ const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("health", "Memory hygiene status"),
 ];
 
-// The default `/memory` action lists memories. Hide that alias and expose only
-// the other distinct actions with a complete workbench interaction.
+// List options are separate completions so a filter or cursor can be
+// entered without knowing the underlying CLI spelling.
 const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
-    ("search", "Search remembered facts (needs a query)"),
-    ("show", "Show a memory by its full ID"),
-    ("forget", "Delete a memory by its full ID"),
-    ("health", "Open memory statistics"),
+    ("list", "Browse saved memories"),
+    ("list --type", "Filter by memory type"),
+    ("list --limit", "Page size (1–500)"),
+    ("list --cursor", "Continue from a cursor"),
+    ("search", "Find by topic or phrase"),
+    ("show", "Read a memory by ID"),
+    ("forget", "Delete a memory by ID"),
+    ("health", "Counts and health"),
 ];
 
 // `/session list` is a native alias for the resume picker. Keep it accepted
@@ -334,11 +416,12 @@ const SESSION_SUBCOMMANDS: &[(&str, &str)] = &[
 
 // Surface only actions that add a distinct workbench flow.
 const TUI_SESSION_SUBCOMMANDS: &[(&str, &str)] = &[
-    ("analyze", "Inspect turns, tool calls, and token usage"),
-    ("export", "Export a session transcript to Markdown"),
-    ("history", "Open a session transcript"),
-    ("save", "Save a cloud continuation for another device"),
-    ("status", "Check whether you can send your next message"),
+    ("analyze", "Turns, tools and tokens"),
+    ("export", "Export Markdown"),
+    ("history", "Read a transcript"),
+    ("save", "Continue on a new device"),
+    ("status", "Can you send a message?"),
+    ("status details", "Last turn’s tool results"),
 ];
 
 const DIFF_SUBCOMMANDS: &[(&str, &str)] = &[
@@ -348,6 +431,13 @@ const DIFF_SUBCOMMANDS: &[(&str, &str)] = &[
     ("staged", "Staged vs HEAD"),
     ("stat", "Diff stat vs HEAD"),
     ("unstaged", "Unstaged only"),
+];
+
+const TUI_DIFF_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("staged", "Staged changes vs HEAD"),
+    ("unstaged", "Unstaged changes"),
+    ("stat", "Files and line counts"),
+    ("show", "Patch for a Git revision"),
 ];
 
 // TURN_SUBCOMMANDS removed — /turn merged into /timeline
@@ -379,15 +469,32 @@ const ALLOW_SUBCOMMANDS: &[(&str, &str)] = &[
     ("trace", "Show recent permission audit events"),
 ];
 
+const TUI_ALLOW_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("prompt", "Ask before writing or running commands"),
+    (
+        "accept_edits",
+        "Allow workspace edits, ask for shell or external writes",
+    ),
+    ("read_only", "Limit tools to read-only access"),
+    ("auto", "Approve normal tool risk, keep sensitive checks"),
+    ("bypass", "Skip prompts, keep mandatory policy checks"),
+    ("deny", "Block all tool calls"),
+    ("rules", "Review the active permission rules"),
+    ("trust", "Enable saved rules for this workspace"),
+    ("untrust", "Turn off trust for this workspace"),
+    ("trace", "Read recent permission decisions"),
+    ("trace --export", "Save redacted decisions as JSON Lines"),
+];
+
 const INSTRUCTIONS_SUBCOMMANDS: &[(&str, &str)] = &[
-    ("off", "Disable project instructions for this session"),
-    ("reload", "Reload from .astra/instructions.md"),
-    ("show", "Show loaded project instructions"),
+    ("off", "Disable instructions for this session"),
+    ("reload", "Reload workspace and user instructions"),
+    ("show", "Read the active project instructions"),
 ];
 
 const CONFIG_SUBCOMMANDS: &[(&str, &str)] = &[("edit", "Open the runtime configuration editor")];
 
-const HELP_SUBCOMMANDS: &[(&str, &str)] = &[("keys", "Keyboard shortcuts")];
+const HELP_SUBCOMMANDS: &[(&str, &str)] = &[("keys", "Find keyboard shortcuts")];
 
 // The bare command opens the agent workbench; `list` is only an alias.
 const TUI_AGENT_SUBCOMMANDS: &[(&str, &str)] = &[];
@@ -396,15 +503,12 @@ const TUI_AGENT_SUBCOMMANDS: &[(&str, &str)] = &[];
 // `status` stays focused on the current conversation's task board; discovery
 // and execution are separate actions.
 const TUI_WORK_SUBCOMMANDS: &[(&str, &str)] = &[
-    ("start", "Track a goal as durable Work"),
-    ("list", "Browse Work you can view or continue"),
-    ("status", "See this task's plan and progress"),
-    ("continue", "Send the next instruction to a saved Work item"),
-    (
-        "execution",
-        "Inspect or change the Edge that runs this Work",
-    ),
-    ("retry", "Retry an unconfirmed Work request"),
+    ("start", "Track a new goal"),
+    ("list", "Browse saved Work"),
+    ("status", "Plan and task progress"),
+    ("continue", "Message saved Work"),
+    ("execution", "View execution targets"),
+    ("retry", "Retry a request by ID"),
 ];
 // The bare command opens the editor; `edit` is only an alias.
 const TUI_CONFIG_SUBCOMMANDS: &[(&str, &str)] = &[];
@@ -414,9 +518,13 @@ const WORK_SUBCOMMANDS: &[(&str, &str)] = &[
     ("status", "Open the canonical Work task board"),
 ];
 
-// `/skill` itself opens the `$` skill browser. Do not advertise marketplace
-// management commands in the TUI until they have a first-class native flow.
-const TUI_SKILL_SUBCOMMANDS: &[(&str, &str)] = &[];
+// `/skill` opens the inline `$` browser. These actions use the same catalog.
+const TUI_SKILL_SUBCOMMANDS: &[(&str, &str)] = &[
+    ("list", "Browse and insert skills"),
+    ("search", "Find by name or topic"),
+    ("info", "Source and arguments"),
+    ("refresh", "Reload skill sources"),
+];
 
 // ── The unified command registry ────────────────────────────────────────────
 
@@ -425,10 +533,11 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Common and session commands ───────────────────────────────────────
     CommandMeta::new(
         "/help",
-        "Find commands and keyboard shortcuts",
+        "Browse commands and keyboard shortcuts",
         CommandGroup::Common,
     )
     .with_subcommands(HELP_SUBCOMMANDS)
+    .with_usage_examples(&["help keys"])
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
@@ -439,6 +548,7 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_subcommands(MODEL_SUBCOMMANDS)
     .with_tui_subcommands(TUI_MODEL_SUBCOMMANDS)
     .with_arg_hint("[add | manage | info | clear | <name>]")
+    .with_usage_examples(&["model info", "model add", "model clear"])
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
@@ -446,13 +556,15 @@ pub static COMMANDS: &[CommandMeta] = &[
         "Start a new session in this workspace",
         CommandGroup::Sessions,
     )
+    .with_usage_examples(&["clear"])
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
         "/history",
-        "Read and search this session's transcript",
+        "Search the current conversation",
         CommandGroup::Sessions,
     )
+    .with_usage_examples(&["history"])
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
@@ -465,40 +577,47 @@ pub static COMMANDS: &[CommandMeta] = &[
     .primary(),
     CommandMeta::new(
         "/copy",
-        "Copy the latest assistant response",
+        "Copy the last assistant reply",
         CommandGroup::Common,
     )
+    .with_usage_examples(&["copy"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/resume",
-        "Continue a previous session",
+        "Find and resume a previous session",
         CommandGroup::Sessions,
     )
     .with_arg_hint("[session_id]")
+    .with_usage_examples(&["resume", "resume <session-id>"])
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
         "/rename",
-        "Rename this session and its terminal title",
+        "Rename this session and terminal title",
         CommandGroup::Sessions,
     )
     .with_arg_hint("<name>")
+    .with_usage_examples(&["rename Release checklist"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/timeline",
-        "Review turns, outcomes, and timing",
+        "Review turn outcomes and durations",
         CommandGroup::Sessions,
     )
+    .with_usage_examples(&["timeline"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/worktrees",
-        "Browse worktrees and their session counts",
+        "See Git worktrees and session counts",
         CommandGroup::Work,
     )
+    .with_usage_examples(&["worktrees"])
     .with_tui_route(TuiCommandRoute::Native),
-    CommandMeta::new("/exit", "Exit Astra", CommandGroup::Common)
+    CommandMeta::new("/exit", "Close Astra", CommandGroup::Common)
+        .with_usage_examples(&["exit"])
         .with_tui_route(TuiCommandRoute::Native),
-    CommandMeta::new("/stop", "Stop the active run", CommandGroup::Work)
+    CommandMeta::new("/stop", "Stop the current run", CommandGroup::Work)
+        .with_usage_examples(&["stop"])
         .with_tui_route(TuiCommandRoute::Native)
         .primary(),
     // ── Workspace-only CLI commands ────────────────────────────────────────
@@ -511,12 +630,14 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_tui_route(TuiCommandRoute::Unavailable),
     CommandMeta::new(
         "/diff",
-        "Colored git diff (staged, stat, show <rev>, …)",
+        "Review local Git changes or a commit patch",
         CommandGroup::Workspace,
     )
     .with_subcommands(DIFF_SUBCOMMANDS)
+    .with_tui_subcommands(TUI_DIFF_SUBCOMMANDS)
     .with_arg_hint("[staged|unstaged|stat|show <rev>]")
-    .with_tui_route(TuiCommandRoute::Unavailable),
+    .with_usage_examples(&["diff", "diff staged", "diff stat", "diff show <rev>"])
+    .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/review",
         "LLM review of git changes: /review [latest|<rev>|working]",
@@ -528,18 +649,20 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Sessions and work ─────────────────────────────────────────────────
     CommandMeta::new(
         "/session",
-        "Inspect, export, or save the current session",
+        "View session details, export or save progress",
         CommandGroup::Sessions,
     )
     .with_subcommands(SESSION_SUBCOMMANDS)
     .with_tui_subcommands(TUI_SESSION_SUBCOMMANDS)
     .with_arg_hint("[action]")
+    .with_usage_examples(&["session status", "session export", "session save"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/plan",
-        "Enter plan mode and request a plan",
+        "Ask for a read-only plan before making changes",
         CommandGroup::Work,
     )
+    .with_usage_examples(&["plan Investigate the failing tests"])
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
@@ -551,27 +674,34 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Tools and durable work ────────────────────────────────────────────
     CommandMeta::new(
         "/memory",
-        "Browse and manage saved memories",
+        "Find, read or delete saved memories",
         CommandGroup::Tools,
     )
     .with_subcommands(MEMORY_SUBCOMMANDS)
     .with_tui_subcommands(TUI_MEMORY_SUBCOMMANDS)
     .with_arg_hint("[action]")
+    .with_usage_examples(&[
+        "memory search test setup",
+        "memory list --type working --limit 10",
+        "memory show mem_123",
+        "memory forget mem_123 --reason 'Outdated'",
+    ])
     .with_tui_route(TuiCommandRoute::Native),
-    CommandMeta::new(
-        "/work",
-        "Open this session's Work board",
-        CommandGroup::Work,
-    )
-    .with_subcommands(WORK_SUBCOMMANDS)
-    .with_tui_subcommands(TUI_WORK_SUBCOMMANDS)
-    .with_arg_hint("[start <goal> | list | status | continue <work-id> <message>]")
-    .with_usage_examples(&["work start Fix the flaky API test", "work list"])
-    .with_tui_route(TuiCommandRoute::Native)
-    .primary(),
+    CommandMeta::new("/work", "Browse or continue saved Work", CommandGroup::Work)
+        .with_subcommands(WORK_SUBCOMMANDS)
+        .with_tui_subcommands(TUI_WORK_SUBCOMMANDS)
+        .with_arg_hint("[start <goal> | list | status | continue <work-id> <message>]")
+        .with_usage_examples(&[
+            "work start Fix the flaky API test",
+            "work status",
+            "work continue work-123 Run the tests",
+            "work retry tui-work-turn-123",
+        ])
+        .with_tui_route(TuiCommandRoute::Native)
+        .primary(),
     CommandMeta::new(
         "/tasks",
-        "View, inspect, or stop background tasks",
+        "Manage background tasks and local agents",
         CommandGroup::Work,
     )
     .with_usage_examples(&["tasks"])
@@ -579,20 +709,26 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Inspect and settings ───────────────────────────────────────────────
     CommandMeta::new(
         "/explain",
-        "Show call timing, outcomes, and tokens",
+        "Enable turn reports or review the last report",
         CommandGroup::Inspect,
     )
     .with_subcommands(EXPLAIN_SUBCOMMANDS)
     .with_tui_subcommands(TUI_EXPLAIN_SUBCOMMANDS)
     .with_arg_hint("[on|verbose|off] [--format html|markdown|text]")
-    .with_usage_examples(&["explain", "explain verbose", "explain off"])
+    .with_usage_examples(&[
+        "explain report",
+        "explain verbose --format markdown",
+        "explain off",
+    ])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/reflect",
-        "Ask a read-only question about session evidence",
+        "Ask about the evidence from this session",
         CommandGroup::Inspect,
     )
     .with_arg_hint("[topic | diff]")
+    .with_tui_subcommands(&[("diff", "Compare tool health since the last sync")])
+    .with_usage_examples(&["reflect Why did the tests fail?", "reflect diff"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/debug",
@@ -602,17 +738,29 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_tui_route(TuiCommandRoute::Unavailable),
     CommandMeta::new(
         "/inspect",
-        "Open the runtime inspector",
+        "Check runtime state and diagnostic evidence",
         CommandGroup::Inspect,
     )
+    .with_tui_subcommands(&[
+        (
+            "state",
+            "Check the model, permissions and session persistence",
+        ),
+        ("capability", "See provider connections and deferred tools"),
+        ("context", "Review usage and context assembly evidence"),
+        ("harness", "Check the latest runtime snapshot"),
+    ])
+    .with_usage_examples(&["inspect", "inspect context", "inspect capability"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/stats",
-        "Compare cost, tool performance, and session metrics",
+        "Review session usage, costs and tool health",
         CommandGroup::Inspect,
     )
     .with_subcommands(STATS_SUBCOMMANDS)
+    .with_tui_subcommands(TUI_STATS_SUBCOMMANDS)
     .with_arg_hint("[subcommand]")
+    .with_usage_examples(&["stats overview", "stats tools", "stats cost"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/lsp",
@@ -629,19 +777,21 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_tui_route(TuiCommandRoute::Unavailable),
     CommandMeta::new(
         "/config",
-        "Edit runtime configuration",
+        "Edit user or project settings",
         CommandGroup::Settings,
     )
     .with_subcommands(CONFIG_SUBCOMMANDS)
     .with_tui_subcommands(TUI_CONFIG_SUBCOMMANDS)
+    .with_usage_examples(&["config"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/context",
-        "Inspect the context window or export a JSON snapshot",
+        "Review context usage or save a snapshot",
         CommandGroup::Inspect,
     )
-    .with_subcommands(&[("dump", "Write a JSON snapshot of the live context to disk")])
+    .with_subcommands(&[("dump", "Save a JSON snapshot to disk")])
     .with_arg_hint("[dump [path]]")
+    .with_usage_examples(&["context dump context.json"])
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
     CommandMeta::new(
@@ -653,22 +803,29 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_tui_route(TuiCommandRoute::Unavailable),
     CommandMeta::new(
         "/info",
-        "View version, session, model, permissions, and skill status",
+        "Check the model, permissions and workspace",
         CommandGroup::Inspect,
     )
+    .with_usage_examples(&["info"])
     .with_tui_route(TuiCommandRoute::Native),
     // ── Tool discovery ─────────────────────────────────────────────────────
     CommandMeta::new(
         "/skill",
-        "Browse available skills and activate one",
+        "Find, inspect or activate a skill",
         CommandGroup::Tools,
     )
     .with_subcommands(SKILL_SUBCOMMANDS)
     .with_tui_subcommands(TUI_SKILL_SUBCOMMANDS)
+    .with_usage_examples(&[
+        "skill",
+        "skill search review",
+        "skill info <name>",
+        "skill refresh",
+    ])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/mcp",
-        "Explore connected MCP servers, tools, prompts, and resources",
+        "Explore connected servers, tools and resources",
         CommandGroup::Tools,
     )
     .with_subcommands(MCP_SUBCOMMANDS)
@@ -676,32 +833,30 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_arg_hint("[subcommand]")
     .with_usage_examples(&[
         "mcp list",
-        "mcp tools",
-        "mcp tools <server>",
-        "mcp inspect <server>:<tool>",
-        "mcp read <server>:<uri>",
-        "mcp ping [server]",
+        "mcp tools docs",
+        "mcp inspect docs:search",
+        "mcp read docs:file:///README.md",
+        "mcp ping docs",
     ])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/agent",
-        "Inspect the root run and delegated agents",
+        "Open the main run and delegated agents",
         CommandGroup::Work,
     )
     .with_tui_subcommands(TUI_AGENT_SUBCOMMANDS)
+    .with_usage_examples(&["agent"])
     .with_tui_route(TuiCommandRoute::Native)
     .primary(),
-    CommandMeta::new(
-        "/login",
-        "Sign in to your Astra account",
-        CommandGroup::Settings,
-    )
-    .with_tui_route(TuiCommandRoute::Native),
+    CommandMeta::new("/login", "Sign in to your account", CommandGroup::Settings)
+        .with_usage_examples(&["login"])
+        .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/register",
-        "Create a new Astra account",
+        "Create an Astra account",
         CommandGroup::Settings,
     )
+    .with_usage_examples(&["register"])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new("/logout", "Logout from the API", CommandGroup::Settings)
         .with_tui_route(TuiCommandRoute::Unavailable),
@@ -714,19 +869,30 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Settings and policy ────────────────────────────────────────────────
     CommandMeta::new(
         "/allow",
-        "Choose a permission mode and manage workspace trust",
+        "Choose tool permissions and workspace trust",
         CommandGroup::Settings,
     )
     .with_subcommands(ALLOW_SUBCOMMANDS)
+    .with_tui_subcommands(TUI_ALLOW_SUBCOMMANDS)
     .with_arg_hint("[subcommand]")
+    .with_usage_examples(&[
+        "allow rules",
+        "allow read_only",
+        "allow trace --export decisions.jsonl",
+    ])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/instructions",
-        "View, reload, or disable project instructions",
+        "Read, reload or disable project instructions",
         CommandGroup::Settings,
     )
     .with_subcommands(INSTRUCTIONS_SUBCOMMANDS)
     .with_arg_hint("[action]")
+    .with_usage_examples(&[
+        "instructions show",
+        "instructions reload",
+        "instructions off",
+    ])
     .with_tui_route(TuiCommandRoute::Native),
     CommandMeta::new(
         "/diagnostics",
@@ -841,6 +1007,106 @@ mod tests {
     }
 
     #[test]
+    fn native_menu_rows_have_unique_paths_and_complete_usage() {
+        let mut paths = std::collections::BTreeSet::new();
+        let mut required = Vec::new();
+        for command in tui_commands() {
+            assert!(!command.usage_examples.is_empty(), "{}", command.name);
+            for example in command.usage_examples {
+                assert_eq!(
+                    example.split_whitespace().next(),
+                    command.name.strip_prefix('/'),
+                    "{example}"
+                );
+            }
+            for (subcommand, description) in std::iter::once((None, command.description)).chain(
+                command
+                    .visible_tui_subcommands()
+                    .iter()
+                    .map(|&(token, description)| {
+                        assert_eq!(token.trim(), token);
+                        assert!(!token.is_empty() && !token.contains(['<', '[']), "{token}");
+                        (Some(token), description)
+                    }),
+            ) {
+                let path = match subcommand {
+                    Some(token) => format!("{} {token}", command.name),
+                    None => command.name.to_owned(),
+                };
+                assert!(!description.trim().is_empty(), "{path}");
+                let usage = command.tui_usage(subcommand);
+                assert!(
+                    usage == path || usage.starts_with(&format!("{path} ")),
+                    "{usage}"
+                );
+                assert!(paths.insert(path), "duplicate completion {usage}");
+                if command.tui_requires_argument(subcommand) {
+                    required.push(usage);
+                }
+            }
+        }
+        required.sort();
+        assert_eq!(
+            required,
+            [
+                "/allow trace --export <path>",
+                "/diff show <rev> [path…]",
+                "/mcp inspect <server>:<tool>",
+                "/mcp read <server>:<uri>",
+                "/memory forget <id> [--reason <text>]",
+                "/memory list --cursor <cursor>",
+                "/memory list --limit <n>",
+                "/memory list --type <type> [--limit <n>] [--cursor <cursor>]",
+                "/memory search <query>",
+                "/memory show <id>",
+                "/rename <name>",
+                "/skill info <name>",
+                "/skill search <query>",
+                "/work continue <work-id> <message>",
+                "/work retry <request-id>",
+                "/work start <goal>",
+            ]
+        );
+    }
+
+    #[test]
+    fn native_optional_and_dynamic_arguments_do_not_block_default_actions() {
+        for (command, subcommand, usage) in [
+            ("/plan", None, "/plan [goal]"),
+            ("/model", Some("info"), "/model info [name]"),
+            ("/session", Some("export"), "/session export [session-id]"),
+            (
+                "/session",
+                Some("status details"),
+                "/session status details",
+            ),
+            ("/context", Some("dump"), "/context dump [path]"),
+            ("/mcp", Some("tools"), "/mcp tools [server]"),
+            (
+                "/mcp",
+                Some("inspect docs:search"),
+                "/mcp inspect docs:search",
+            ),
+            ("/explain", Some("--format text"), "/explain --format text"),
+        ] {
+            let meta = resolve_command_meta(command).unwrap();
+            assert_eq!(meta.tui_usage(subcommand), usage);
+            assert!(!meta.tui_requires_argument(subcommand), "{usage}");
+        }
+    }
+
+    #[test]
+    fn work_continuation_remains_editable_until_it_has_a_message() {
+        let work = resolve_command_meta("/work").unwrap();
+        assert!(work.tui_requires_argument(Some("continue work-123")));
+        assert_eq!(
+            work.tui_usage(Some("continue work-123")),
+            "/work continue work-123 <message>"
+        );
+        assert!(!work.tui_requires_argument(Some("continue work-123 继续检查")));
+    }
+
+    #[test]
     fn no_duplicate_command_names() {
         let mut names: Vec<_> = COMMANDS.iter().map(|m| m.name).collect();
         names.sort();
@@ -937,7 +1203,14 @@ mod tests {
         assert!(agent.visible_tui_subcommands().is_empty());
 
         let inspect = resolve_command_meta("/inspect").expect("inspect command registered");
-        assert!(inspect.visible_tui_subcommands().is_empty());
+        assert_eq!(
+            inspect
+                .visible_tui_subcommands()
+                .iter()
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>(),
+            ["state", "capability", "context", "harness"],
+        );
         assert_eq!(inspect.arg_hint, None);
 
         let plan = resolve_command_meta("/plan").expect("plan command registered");
@@ -950,7 +1223,14 @@ mod tests {
                 .iter()
                 .map(|(name, _)| *name)
                 .collect::<Vec<_>>(),
-            vec!["analyze", "export", "history", "save", "status"]
+            vec![
+                "analyze",
+                "export",
+                "history",
+                "save",
+                "status",
+                "status details"
+            ]
         );
         assert_eq!(session.arg_hint, Some("[action]"));
 
@@ -1115,6 +1395,7 @@ mod tests {
                 "/worktrees",
                 "/exit",
                 "/stop",
+                "/diff",
                 "/session",
                 "/plan",
                 "/memory",
@@ -1152,14 +1433,30 @@ mod tests {
             .collect();
         assert_eq!(
             memory_subcommands,
-            vec!["search", "show", "forget", "health"]
+            vec![
+                "list",
+                "list --type",
+                "list --limit",
+                "list --cursor",
+                "search",
+                "show",
+                "forget",
+                "health"
+            ]
         );
 
         let skill = resolve_command_meta("/skill").expect("skill command");
-        assert!(
-            skill.visible_tui_subcommands().is_empty(),
-            "the workbench skill browser is the only native skill action"
+        assert_eq!(
+            skill
+                .visible_tui_subcommands()
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            vec!["list", "search", "info", "refresh"]
         );
+        assert!(skill.tui_requires_argument(Some("search")));
+        assert!(skill.tui_requires_argument(Some("info")));
+        assert!(!skill.tui_requires_argument(Some("info code-review")));
 
         let mcp = resolve_command_meta("/mcp").expect("MCP command");
         let mcp_subcommands: Vec<_> = mcp

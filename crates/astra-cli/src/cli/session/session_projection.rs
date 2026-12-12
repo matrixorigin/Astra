@@ -253,7 +253,10 @@ pub(crate) fn build_continuation_anchor(
 }
 
 fn rebuild_continuation_anchor_from_state(state: &mut SessionState) {
-    state.last_response = state.history.last().map(|(_, assistant)| assistant.clone());
+    state.last_response = state
+        .history
+        .last()
+        .map(|(_, assistant)| assistant.as_str().into());
 
     let objective_context = state
         .continuation_anchor
