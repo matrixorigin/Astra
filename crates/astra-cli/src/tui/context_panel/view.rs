@@ -45,7 +45,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 
 use super::model::{
     Category, CategoryKind, ContextBreakdown, HistoryEvidenceSource, HistorySummary, MemoryItem,
-    PressureBand, Section, SkillItem, ToolItem, TurnDetail,
+    Section, SkillItem, ToolItem, TurnDetail,
 };
 
 /// Grid geometry. The grid lives in the left column of the two-pane
@@ -172,15 +172,27 @@ pub(crate) fn render_with(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let band = b.band();
     let theme = crate::tui::theme::current();
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.gutter_frozen))
-        .title(title_line(b, band));
+        .title(title_line(b));
     let inner = outer.inner(area);
     outer.render(area, buf);
+    render_content(b, inner, buf, scroll, state);
+}
 
+pub(crate) fn render_content(
+    b: &ContextBreakdown,
+    inner: Rect,
+    buf: &mut Buffer,
+    scroll: u16,
+    state: ViewState,
+) {
+    if inner.is_empty() {
+        return;
+    }
+    let theme = crate::tui::theme::current();
     if !b.has_observable_data() {
         let msg = Line::from(Span::styled(
             "  no context trace yet — run a turn first",
@@ -1622,7 +1634,8 @@ fn section_row(label: &str, tokens: u32) -> Line<'static> {
     ])
 }
 
-fn title_line(b: &ContextBreakdown, band: PressureBand) -> Line<'static> {
+pub(crate) fn title_line(b: &ContextBreakdown) -> Line<'static> {
+    let band = b.band();
     if !b.has_observable_data() {
         return Line::from(Span::styled(
             " Context · no evidence yet ",

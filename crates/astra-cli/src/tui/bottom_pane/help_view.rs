@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     buffer::Buffer,
@@ -8,18 +10,14 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use super::list_selection_view::selection_window;
 use super::view::{BottomPaneView, CancellationEvent, ViewCompletion};
 use crate::cli::command_registry::{self, CommandGroup, CommandMeta};
 
 const MAX_CMD_ROWS: usize = 10;
-const TAB_ROWS: u16 = 1;
-const DETAIL_ROWS: u16 = 1;
-const MIN_VIEW_HEIGHT: u16 = TAB_ROWS + DETAIL_ROWS + 1;
-
-fn visible_command_rows(height: u16, command_count: usize) -> usize {
-    usize::from(height.saturating_sub(TAB_ROWS + DETAIL_ROWS))
-        .min(MAX_CMD_ROWS)
-        .min(command_count)
+// A single available row always belongs to the selected action.
+fn visible_command_rows(height: u16) -> usize {
+    usize::from(height.saturating_sub(2).max(1)).min(MAX_CMD_ROWS)
 }
 
 struct GroupData {
@@ -31,6 +29,7 @@ pub(crate) struct HelpView {
     groups: Vec<GroupData>,
     active_tab: usize,
     selected_cmd: usize,
+    page_rows: Cell<usize>,
     completed: bool,
     accepted: Option<String>,
 }
@@ -60,6 +59,7 @@ impl HelpView {
             groups,
             active_tab: 0,
             selected_cmd: 0,
+            page_rows: Cell::new(MAX_CMD_ROWS),
             completed: false,
             accepted: None,
         }
@@ -68,24 +68,15 @@ impl HelpView {
     fn active_commands(&self) -> &[&'static CommandMeta] {
         &self.groups[self.active_tab].commands
     }
-
-    fn visible_command_range(&self, height: u16) -> std::ops::Range<usize> {
-        let commands = self.active_commands();
-        let visible_rows = visible_command_rows(height, commands.len());
-        let visible_start = self
-            .selected_cmd
-            .saturating_add(1)
-            .saturating_sub(visible_rows);
-        visible_start
-            ..visible_start
-                .saturating_add(visible_rows)
-                .min(commands.len())
-    }
 }
 
 impl BottomPaneView for HelpView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/help")
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        if area.width < 10 || area.height < MIN_VIEW_HEIGHT {
+        if area.is_empty() {
             return;
         }
 
@@ -126,25 +117,33 @@ impl BottomPaneView for HelpView {
                 tab,
             )
         };
-        buf.set_line(area.x, area.y, &heading, area.width);
+        let show_heading = area.height > 1;
+        if show_heading {
+            buf.set_line(area.x, area.y, &heading, area.width);
+        }
         let cmds = self.active_commands();
-        let visible = self.visible_command_range(area.height);
-        let command_y = area.y + TAB_ROWS;
+        let rows = visible_command_rows(area.height);
+        self.page_rows.set(rows);
+        let visible = selection_window(self.selected_cmd, cmds.len(), rows);
+        let command_y = area.y + u16::from(show_heading);
         let name_width = cmds
             .iter()
             .map(|meta| meta.name.width())
             .max()
             .unwrap_or_default()
-            .min(width.saturating_sub(4));
+            .min(width.saturating_sub(2));
         let desc_width = width.saturating_sub(name_width + 4);
-        if let Some(meta) = cmds.get(self.selected_cmd) {
+        if area.height >= 3
+            && width > 2
+            && let Some(meta) = cmds.get(self.selected_cmd)
+        {
             let usage =
                 crate::tui::slash_menu::popup::command_detail(meta, None, width.saturating_sub(2));
             buf.set_stringn(
                 area.x + 2,
                 command_y + visible.len() as u16,
-                usage,
-                width.saturating_sub(2),
+                crate::tui::history_cell::truncate_by_width(&usage, width - 2),
+                width - 2,
                 dim,
             );
         }
@@ -184,7 +183,7 @@ impl BottomPaneView for HelpView {
 
     fn desired_height(&self, _width: u16) -> u16 {
         let cmds_h = self.active_commands().len().min(MAX_CMD_ROWS) as u16;
-        TAB_ROWS + DETAIL_ROWS + cmds_h
+        2 + cmds_h
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -212,9 +211,16 @@ impl BottomPaneView for HelpView {
             KeyCode::Down if cmd_count > 0 => {
                 self.selected_cmd = (self.selected_cmd + 1) % cmd_count;
             }
+            KeyCode::PageUp => {
+                self.selected_cmd = self.selected_cmd.saturating_sub(self.page_rows.get())
+            }
+            KeyCode::PageDown => {
+                self.selected_cmd =
+                    (self.selected_cmd + self.page_rows.get()).min(cmd_count.saturating_sub(1))
+            }
             KeyCode::Home => self.selected_cmd = 0,
             KeyCode::End => self.selected_cmd = cmd_count.saturating_sub(1),
-            KeyCode::Enter | KeyCode::Tab => {
+            KeyCode::Enter | KeyCode::Tab if key.modifiers.is_empty() => {
                 if let Some(meta) = self.active_commands().get(self.selected_cmd) {
                     self.accepted = Some(meta.name.to_string());
                     self.completed = true;
@@ -258,9 +264,13 @@ impl BottomPaneView for HelpView {
         true
     }
 
+    fn reserve_status_footer(&self) -> bool {
+        true
+    }
+
     fn hint_keys(&self) -> Option<String> {
         Some(format!(
-            "↑↓ select · ←/→ section · Enter insert · Esc close · / commands · {} background",
+            "Enter insert · Esc close · ←/→ section · ↑↓ select · / commands · {} background",
             crate::tui::background_shortcut::ctrl_b_background_shortcut()
         ))
     }
@@ -365,5 +375,20 @@ mod tests {
             view.completion().and_then(|completion| completion.result),
             Some(ViewResult::InsertCommand(featured[6].to_string()))
         );
+    }
+    #[test]
+    fn very_short_help_keeps_the_selected_command_visible_and_actionable() {
+        let mut view = HelpView::new();
+        view.handle_key(crate::tui::testing::keys::key(KeyCode::End));
+        for height in [1, 2, 4, 1] {
+            let area = Rect::new(0, 0, 24, height);
+            let mut buf = Buffer::empty(area);
+            view.render(area, &mut buf);
+            let screen = crate::tui::testing::render::buffer_to_string(&buf);
+            assert!(screen.contains("› /agent"), "{screen}");
+        }
+        view.handle_key(crate::tui::testing::keys::key(KeyCode::PageUp));
+        assert_eq!(view.active_commands()[view.selected_cmd].name, "/context");
+        assert!(view.reserve_status_footer());
     }
 }

@@ -286,6 +286,38 @@ impl AssistantCell {
         &self.source
     }
 
+    /// While streaming, an inline thought can still be missing its closing
+    /// tag. Keep literal examples inside Markdown code and escaped prose.
+    pub(crate) fn clipboard_body(&self) -> String {
+        let body = self.split_think().2;
+        if !body.contains('<') {
+            return body.to_owned();
+        }
+        let mut output = String::new();
+        let mut start = 0;
+        for (event, range) in Parser::new(body).into_offset_iter() {
+            // Markdown emits a bare '<' for names containing underscores,
+            // e.g. inner_monologue. Code and escaped spans stay intact.
+            let delimiter = matches!(event, Event::Html(_) | Event::InlineHtml(_))
+                || matches!(event, Event::Text(ref text) if text.as_ref() == "<");
+            if range.start < start || !delimiter {
+                continue;
+            }
+            let remaining = &body[range.start..];
+            if let Some(tag) = crate::cli::stream::streaming_md::suppressed_tag_at_start(remaining)
+            {
+                let close = format!("</{tag}>");
+                output.push_str(&body[start..range.start]);
+                let Some(end) = remaining.find(&close) else {
+                    return output;
+                };
+                start = range.start + end + close.len();
+            }
+        }
+        output.push_str(&body[start..]);
+        output
+    }
+
     pub(crate) fn refresh_live_viewport(&self) {
         *astra_core::sync_poison::recover_mutex_lock(&self.live_render_cache) = None;
     }
@@ -1725,13 +1757,28 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_excludes_open_and_closed_private_tags_between_answer_fragments() {
+        for tag in ["think", "thinking", "reflect", "inner_monologue"] {
+            let mut cell = AssistantCell::new_streaming();
+            cell.push_delta(&format!("visible<{tag}>private"));
+            assert_eq!(cell.clipboard_body(), "visible");
+            cell.push_delta(&format!("</{tag}> reply"));
+            assert_eq!(cell.clipboard_body(), "visible reply");
+        }
+    }
+
+    #[test]
     fn escaped_and_code_think_examples_remain_visible() {
         for source in [
+            r"Visible example. \<inner_monologue>literal example",
+            "Visible example. \x60<inner_monologue>literal example\x60",
+            "Visible example.\n\n\x60\x60\x60xml\n<inner_monologue>literal example",
             r"Visible example. \<think>literal example\</think>",
             "Visible example. \x60<think>literal example</think>\x60",
             "Visible example.\n\n\x60\x60\x60xml\n<think>literal example</think>",
         ] {
             let cell = AssistantCell::from_markdown(source);
+            assert_eq!(cell.clipboard_body(), source);
             let rendered = render(&cell, 80, 6);
             assert!(rendered.contains("literal example"), "{rendered}");
             assert!(!rendered.contains("Thought"), "{rendered}");

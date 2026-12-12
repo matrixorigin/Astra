@@ -123,8 +123,31 @@ pub(crate) fn render_composer(menu: &SlashMenu, draft: &str, area: Rect, buf: &m
                 buf.set_string(area.right() - range.width() as u16, row, range, dim);
             }
         }
-        let hint = action_hint(item, draft, enter.is_some(), available);
-        buf.set_line(area.x + 2, row, &hint, available as u16);
+        // The popup stays attached to the editor. Echo the same command
+        // label as an opened panel without taking another line from chat.
+        let badge = if menu.is_subcommand_mode() {
+            " Actions "
+        } else {
+            " Commands "
+        };
+        let full_hint = action_hint(item, draft, enter.is_some(), usize::MAX);
+        let mut x = area.x + 2;
+        if full_hint.width() + badge.width() + 2 <= available {
+            buf.set_string(
+                x,
+                row,
+                badge,
+                Style::default().fg(theme.accent).bold().reversed(),
+            );
+            x += badge.width() as u16 + 2;
+            available -= badge.width() + 2;
+        }
+        let hint = if full_hint.width() <= available {
+            full_hint
+        } else {
+            action_hint(item, draft, enter.is_some(), available)
+        };
+        buf.set_line(x, row, &hint, available as u16);
     }
 }
 
@@ -320,6 +343,31 @@ mod tests {
         fn render(self, area: Rect, buf: &mut Buffer) {
             render_composer(self.0, self.1, area, buf);
         }
+    }
+
+    #[test]
+    fn command_and_action_labels_yield_to_the_actual_enter_target() {
+        let mut menu = SlashMenu::new(vec![SlashItem {
+            subcommands: &[("list", "Show sessions")],
+            ..SlashItem::simple("/session", "This session")
+        }]);
+        menu.go_first();
+        let root = buffer_to_string(&draw_widget(Picker(&menu, "/"), 80, 2));
+        assert!(
+            root.contains("Commands") && root.contains("Enter run /session"),
+            "{root}"
+        );
+        menu.set_filter("/session ");
+        let child = buffer_to_string(&draw_widget(Picker(&menu, "/session "), 80, 2));
+        assert!(
+            child.contains("Actions") && child.contains("Enter run /session"),
+            "{child}"
+        );
+        let tiny = buffer_to_string(&draw_widget(Picker(&menu, "/session "), 22, 2));
+        assert!(
+            tiny.contains("Enter run /session") && !tiny.contains("Actions"),
+            "{tiny}"
+        );
     }
 
     #[test]

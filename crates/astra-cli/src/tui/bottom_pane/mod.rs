@@ -2,6 +2,7 @@ pub(crate) mod agent_transcript_view;
 pub(crate) mod ask_user_view;
 pub(crate) mod background_task_view;
 pub(crate) mod chat_composer;
+mod command_panel;
 pub(crate) mod config_edit_view;
 pub(crate) mod context_panel_view;
 pub(crate) mod footer;
@@ -856,10 +857,9 @@ impl BottomPane {
             // composer's old unbracketed tail must not capture later keys.
             self.composer.release_paste_focus_at(now);
         }
-        if self
-            .active_view_mut()
-            .is_some_and(|view| view.handle_paste(text))
-        {
+        if let Some(view) = self.active_view_mut() {
+            // A panel without a text field must never paste into a hidden editor.
+            view.handle_paste(text);
             return;
         }
         self.composer.handle_paste(text);
@@ -2384,16 +2384,13 @@ impl BottomPane {
         if let Some(view) = self.active_view_mut()
             && view.is_transcript_view()
         {
-            let (approval, hint, status) = visible_view_footers(
-                terminal_height,
-                view.conversation_tab_id().is_some(),
+            let layout = command_panel::ViewLayout::new(
+                Rect::new(0, 0, width, terminal_height),
+                view.as_ref(),
                 has_approvals,
                 view.hint_keys().is_some(),
-                view.reserve_status_footer(),
             );
-            let content_height = terminal_height
-                .saturating_sub(u16::from(approval) + u16::from(hint) + u16::from(status));
-            view.fit_conversation_workspace(content_height, width);
+            view.fit_conversation_workspace(layout.body.height, layout.body.width);
         }
     }
 
@@ -2697,17 +2694,17 @@ impl BottomPane {
         &'static crate::cli::command_registry::CommandMeta,
         Option<&str>,
     )> {
-        let draft = self.composer.draft_text();
-        if !draft.starts_with('/') || draft.contains(['\n', '\r']) {
+        let command = self.composer.draft_text().trim();
+        if !command.starts_with('/') || command.contains(['\n', '\r']) {
             return None;
         }
-        let command = draft.trim_end();
         let (root, sub) = command
             .split_once(char::is_whitespace)
             .map_or((command, None), |(root, rest)| {
                 (root, Some(rest.trim_start()))
             });
-        let meta = crate::cli::command_registry::tui_commands().find(|meta| meta.name == root)?;
+        let meta = crate::cli::command_registry::resolve_command_meta(root)
+            .filter(|meta| meta.is_available_in_tui())?;
         Some((meta, sub))
     }
 
@@ -3126,23 +3123,7 @@ impl BottomPane {
 
     pub fn desired_height(&self, width: u16) -> u16 {
         if let Some(view) = self.active_view() {
-            let mut h = view.desired_height(width);
-            // A modal owns input focus, but pending approvals still need a
-            // visible, non-interactive signal so they do not disappear from
-            // the user's mental model while the card itself is hidden.
-            if self.has_pending_approvals() {
-                h = h.saturating_add(1);
-            }
-            // Reserve a 1-row footer when the view advertises a hint.
-            if view.hint_keys().is_some() {
-                h = h.saturating_add(1);
-            }
-            // …and another row for the status line when the view
-            // opts in (panels that want context preserved).
-            if view.reserve_status_footer() {
-                h = h.saturating_add(1);
-            }
-            return h;
+            return command_panel::desired_height(view, width, self.has_pending_approvals());
         }
         let content_h = self.composer.desired_height(width);
         let approval_h = self.focused_approval_height(width);
@@ -3309,6 +3290,12 @@ impl BottomPane {
                 .is_some_and(|view| view.slash_reclaims_focus())
         {
             self.pop_active_view_at(now);
+            if self
+                .active_view()
+                .is_some_and(|parent| parent.dismiss_after_child_accept())
+            {
+                self.pop_active_view_at(now);
+            }
             self.start_composer_draft("/");
             return BottomPaneAction::Consumed;
         }
@@ -3574,9 +3561,27 @@ impl BottomPane {
             }
             return Some(BottomPaneAction::ViewAction(request.action));
         }
+        if let Some(selection) = view.take_detail_selection() {
+            return Some(BottomPaneAction::ViewCompleted {
+                result: Some(selection),
+                reopen: None,
+            });
+        }
         if view.is_complete() {
-            let completion = view.completion();
+            let mut completion = view.completion();
             self.pop_active_view_at(now);
+            if let Some(outcome) = &mut completion
+                && self
+                    .active_view()
+                    .is_some_and(|parent| parent.dismiss_after_child_accept())
+            {
+                // A detail already has a live parent. Esc reveals it without
+                // reloading. A committed Work action leaves both panels.
+                outcome.reopen = None;
+                if matches!(outcome.result, Some(view::ViewResult::WorkAction { .. })) {
+                    self.pop_active_view_at(now);
+                }
+            }
             return Some(match completion {
                 Some(vc) => BottomPaneAction::ViewCompleted {
                     result: vc.result,
@@ -4006,45 +4011,26 @@ impl BottomPane {
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
         self.composer.clear_painted_history_suggestions();
         if let Some(view) = self.active_view() {
-            // Stack optional footers under the view area:
-            //   [view]
-            //   [status line]     — when reserve_status_footer()
-            //   [hint bar]        — when hint_keys() is Some
-            let want_status = view.reserve_status_footer();
             let hint = view.hint_keys();
-            let hidden_approvals = self.approval_queue.len();
-            let (show_approval, show_hint, show_status) = visible_view_footers(
-                area.height,
-                view.conversation_tab_id().is_some(),
-                hidden_approvals > 0,
+            let layout = command_panel::ViewLayout::new(
+                area,
+                view,
+                self.has_pending_approvals(),
                 hint.is_some(),
-                want_status,
             );
-            let footer_rows =
-                u16::from(show_approval) + u16::from(show_hint) + u16::from(show_status);
-            if footer_rows > 0 {
-                let view_h = area.height - footer_rows;
-                let view_rect = Rect::new(area.x, area.y, area.width, view_h);
-                view.render(view_rect, buf);
-                let mut y = area.y + view_h;
-                if show_approval {
-                    render_hidden_approval_attention(
-                        hidden_approvals,
-                        Rect::new(area.x, y, area.width, 1),
-                        buf,
-                    );
-                    y += 1;
-                }
-                if show_status {
-                    self.footer.render(Rect::new(area.x, y, area.width, 1), buf);
-                    y += 1;
-                }
-                if let Some(h) = hint.filter(|_| show_hint) {
-                    render_hint_bar(&h, Rect::new(area.x, y, area.width, 1), buf);
-                }
-                return;
+            if let Some(frame) = layout.frame {
+                command_panel::render_frame(view, frame, hint.as_deref(), &self.task_status, buf);
             }
-            view.render(area, buf);
+            view.render(layout.body, buf);
+            if let Some(row) = layout.approval {
+                render_hidden_approval_attention(self.approval_queue.len(), row, buf);
+            }
+            if let Some(row) = layout.status {
+                self.footer.render(row, buf);
+            }
+            if let (Some(row), Some(hint)) = (layout.hint, hint) {
+                render_hint_bar(&hint, row, buf);
+            }
             return;
         }
 
@@ -4276,45 +4262,18 @@ impl BottomPane {
 
     pub fn cursor_position(&self, area: Rect) -> Option<(u16, u16)> {
         if let Some(view) = self.active_view() {
-            let (approval, hint, status) = visible_view_footers(
-                area.height,
-                view.conversation_tab_id().is_some(),
+            let layout = command_panel::ViewLayout::new(
+                area,
+                view,
                 self.has_pending_approvals(),
                 view.hint_keys().is_some(),
-                view.reserve_status_footer(),
             );
-            let footer_rows = u16::from(approval) + u16::from(hint) + u16::from(status);
-            let content = Rect::new(
-                area.x,
-                area.y,
-                area.width,
-                area.height.saturating_sub(footer_rows),
-            );
-            return view.cursor_pos(content);
+            return view.cursor_pos(layout.body);
         }
 
         let [_, _, _, _, composer, ..] = self.composer_areas(area);
         self.composer.cursor_position(composer)
     }
-}
-
-fn visible_view_footers(
-    height: u16,
-    conversation: bool,
-    approval: bool,
-    hint: bool,
-    status: bool,
-) -> (bool, bool, bool) {
-    let mut remaining = height.saturating_sub(if conversation { 3 } else { 1 });
-    let mut take = |wanted: bool| {
-        if wanted && remaining > 0 {
-            remaining -= 1;
-            true
-        } else {
-            false
-        }
-    };
-    (take(approval), take(hint), take(status))
 }
 
 /// A pending conversation can acquire its canonical run identity while its
@@ -4394,18 +4353,26 @@ fn render_hint_bar(hint: &str, area: Rect, buf: &mut Buffer) {
     if area.is_empty() || area.width <= 2 {
         return;
     }
-    use ratatui::widgets::Widget;
-    use unicode_width::UnicodeWidthStr;
+    Widget::render(hint_line(hint, usize::from(area.width) - 2), area, buf);
+}
 
+fn hint_line(hint: &str, mut remaining: usize) -> Line<'_> {
     let theme = super::theme::current();
     let dim = Style::default().fg(theme.dim);
     let key = Style::default().fg(theme.accent_dim());
-    let mut remaining = usize::from(area.width) - 2;
     let mut spans = vec![Span::raw("  ")];
+    // Preserve the way out on narrow screens without reordering actions.
+    let mut escape = hint
+        .split(" · ")
+        .find(|item| item.starts_with("Esc ") && item.width() <= remaining);
     for item in hint.split(" · ") {
+        if escape == Some(item) {
+            escape = None;
+        }
         let gap = if spans.len() > 1 { " · " } else { "" };
         let width = gap.width() + item.width();
-        if width > remaining {
+        let reserved = escape.map_or(0, |action| " · ".width() + action.width());
+        if width + reserved > remaining {
             continue;
         }
         remaining -= width;
@@ -4419,7 +4386,7 @@ fn render_hint_bar(hint: &str, area: Rect, buf: &mut Buffer) {
             spans.push(Span::styled(item, key));
         }
     }
-    Widget::render(Line::from(spans), area, buf);
+    Line::from(spans)
 }
 
 /// Keep hidden approvals observable without competing with the modal for

@@ -348,6 +348,22 @@ pub(crate) enum HistoryEvidenceSource {
     LocalVisibleConversation,
 }
 
+pub(crate) fn local_turns(
+    items: impl IntoIterator<Item = VisibleConversationItem>,
+) -> Vec<TurnDetail> {
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| TurnDetail {
+            index: index as u32,
+            role: item.role,
+            tokens: 0,
+            has_tool_calls: false,
+            preview: item.preview,
+            body: item.body,
+        })
+        .collect()
+}
 impl HistorySummary {
     pub fn is_empty(&self) -> bool {
         match self.evidence_source {
@@ -638,19 +654,7 @@ impl ContextBreakdown {
     /// conversation, loaded skills and compaction facts that the client
     /// already owns; it must not fabricate per-category token counts.
     pub fn from_snapshot_without_trace(snap: &ContextSnapshot<'_>) -> Self {
-        let turns = snap
-            .visible_conversation
-            .iter()
-            .enumerate()
-            .map(|(index, item)| TurnDetail {
-                index: index as u32,
-                role: item.role.clone(),
-                tokens: 0,
-                has_tool_calls: false,
-                preview: item.preview.clone(),
-                body: item.body.clone(),
-            })
-            .collect::<Vec<_>>();
+        let turns = local_turns(snap.visible_conversation.iter().cloned());
         let skills = snap
             .selected_skills
             .iter()

@@ -42,6 +42,15 @@ pub(crate) fn render(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer) {
         return;
     }
 
+    // At one or two rows the current choice matters more than a border.
+    if area.height < 3 {
+        if disco.is_empty() {
+            Paragraph::new("No matches · Ctrl+U clear").render(area, buf);
+        } else {
+            render_list(disco, area, buf, false);
+        }
+        return;
+    }
     let title = title_line(disco);
     let outer = Block::default()
         .borders(Borders::ALL)
@@ -49,7 +58,13 @@ pub(crate) fn render(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer) {
         .border_style(Style::default().fg(Color::DarkGray));
     let inner = outer.inner(area);
     outer.render(area, buf);
+    render_content(disco, inner, buf);
+}
 
+pub(crate) fn render_content(disco: &SessionDiscovery, inner: Rect, buf: &mut Buffer) {
+    if inner.is_empty() {
+        return;
+    }
     if disco.is_empty() {
         let msg = if disco.filter().is_empty() {
             "  no previous sessions yet — run one to resume it later"
@@ -75,7 +90,7 @@ pub(crate) fn render(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer) {
     render_detail(disco, chunks[1], buf);
 }
 
-fn title_line(disco: &SessionDiscovery) -> Line<'static> {
+pub(crate) fn title_line(disco: &SessionDiscovery) -> Line<'static> {
     let total = format!(" Recent sessions · {} ", disco.len());
     let mut spans = vec![Span::styled(
         total,
@@ -98,7 +113,7 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, two_pane:
     let selected = disco.selected().unwrap_or(0);
 
     // Window around selection so it stays visible.
-    let rows_per_entry = 2; // header + summary
+    let rows_per_entry = if area.height < 4 { 1 } else { 2 };
     let max_rows = area.height as usize;
     let entries_visible = (max_rows / rows_per_entry).max(1);
     let (start, end) = window_around(selected, matches.len(), entries_visible);
@@ -169,10 +184,11 @@ fn render_list(disco: &SessionDiscovery, area: Rect, buf: &mut Buffer, two_pane:
             summary_line = summary_line.style(bg);
         }
         lines.push(header_line);
-        lines.push(summary_line);
+        if rows_per_entry == 2 {
+            lines.push(summary_line);
+        }
     }
 
-    // The navigation window allocates exactly two rows to each entry.
     Paragraph::new(lines).render(area, buf);
 }
 

@@ -14,7 +14,9 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 use serde_json::Value;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
+
+use super::command_panel::tail_by_width;
 
 use crate::tui::{event::is_text_key, glyphs, history_cell::truncate_by_width, theme};
 
@@ -262,6 +264,10 @@ impl ConfigEditView {
 }
 
 impl BottomPaneView for ConfigEditView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/config")
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
             return;
@@ -282,6 +288,11 @@ impl BottomPaneView for ConfigEditView {
         if let Some(width) = detail_width(area.width) {
             list.width -= width + 2;
             if let Some(detail) = self.detail() {
+                let edge = glyphs::current().panel_border.vertical_left;
+                let style = Style::default().fg(theme::current().gutter_frozen);
+                for y in area.y..area.bottom() {
+                    buf.set_string(list.right(), y, edge, style);
+                }
                 detail.render(Rect::new(list.right() + 2, area.y, width, area.height), buf);
             }
         }
@@ -662,27 +673,6 @@ fn selected_style() -> Style {
         .fg(theme.selected_fg)
         .bg(theme.selected_bg)
         .bold()
-}
-
-// Keep the editable end of a long query, value, or path in view.
-fn tail_by_width(text: &str, width: usize) -> String {
-    if text.width() <= width {
-        return text.into();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut remaining = width - 1;
-    let mut start = text.len();
-    for (idx, c) in text.char_indices().rev() {
-        let n = c.width().unwrap_or(0);
-        if n > remaining {
-            break;
-        }
-        remaining -= n;
-        start = idx;
-    }
-    format!("{}{}", glyphs::current().truncation, &text[start..])
 }
 
 fn short_label(item: &SettingItem) -> &str {

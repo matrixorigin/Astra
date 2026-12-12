@@ -21,6 +21,18 @@ interaction. The canonical metadata lives in
   Select an entry to insert it into the composer.
 - Run `/help keys` for the current workbench keyboard shortcuts.
 
+The menu marks **Commands** and **Actions** separately. An open command
+panel shows its path at the upper left, current activity at the right and
+relevant keys along the lower edge. The model, permission mode and workspace
+stay below the panel. On small screens the selected item or editor gets
+priority over the frame.
+
+In searchable lists, type or paste to filter. **Ctrl+U** clears the filter.
+**Enter** with no matches keeps the filter editable. Use **Home**, **End**,
+**PgUp** and **PgDn** for long lists. **Esc** from a memory or Work detail
+returns to the same page, filter and selection. Pasting into a panel leaves
+the underlying message draft alone.
+
 Commands without a native workbench action are omitted from TUI completion.
 Typing one shows an unavailable message. There is no separate console slash
 frontend; non-interactive commands use the [CLI routes](cli-commands.md).
@@ -39,20 +51,33 @@ existing lifecycle permits a safe handoff. Failed/interrupted turns, session
 changes, or a draft being edited retain input for review instead of sending it
 automatically. Queueing is local to this client process; it is not a durable
 Server acknowledgement and does not survive closing the client. When idle,
-Ctrl+Q submits normally. Slash/shell controls keep their ordinary dispatcher
-semantics, and a focused modal retains its keyboard input. Neither Enter nor
-Ctrl+Q silently substitutes the first fuzzy match for a partially typed argument.
+Ctrl+Q submits normally. During a run, Ctrl+Q queues both `/plan` and
+`/plan <goal>` for the next turn. Local slash and shell controls keep their
+ordinary behavior, and a focused modal retains its keyboard input. Neither
+Enter nor Ctrl+Q substitutes the first fuzzy match for a partially typed argument.
 
-During a turn, /history and /agent use the same live views as Ctrl+O and Ctrl+G.
-You can also open /tasks, /help, /config, /session and /info. The session and
-information panels label their turn-start snapshot. Settings can be filtered,
-edited and saved during a run. Saving applies the Tip preference immediately
-and leaves the running turn's configuration intact. Changes to session defaults
-are reconciled after settlement, subject to saved and invocation overrides.
-Other commands that require exclusive session access
-wait in the local queue. Browsing or changing the plan mode leaves running
-tools in the foreground. Ctrl+B explicitly backgrounds work. Use /stop to
-cancel the current run or /exit to close Astra after the run settles.
+### While a task is running
+
+Opening a panel leaves tools running in the foreground. You can close the
+panel and return to the task. A delayed result cannot replace a new draft,
+picker or approval.
+
+| What you need | What to open |
+| --- | --- |
+| Watch progress | `/history` or **Ctrl+O**, `/agent` or **Ctrl+G**, `/tasks` and `/work status` show live activity. |
+| Check the session | `/session`, `/session status`, `/session analyze`, `/timeline`, `/info`, `/inspect`, `/stats` and `/context`. Panels label turn-start data. Context shows available request usage while assembly details are pending. |
+| Browse | `/help`, `/resume`, `/work`, `/memory`, `/skill`, `/mcp`, `/diff`, `/worktrees` and `/explain report`. Choosing another session queues the switch. |
+| Review settings | `/model info`, `/instructions show`, `/allow rules` and `/allow trace`. Use `/config` to filter, edit and save defaults. |
+
+The Tip preference takes effect immediately. The current run keeps its
+configuration. After the turn, Astra applies defaults subject to saved and
+invocation overrides. Commands that need exclusive session access, including
+`/clear`, `/resume <id>` and `/reflect`, wait in the local queue.
+`/session status details` reports delivery once the turn finishes.
+
+Use **Ctrl+B** to background foreground work, `/stop` to cancel the current
+run or `/exit` to close Astra after the run settles. The [settings](#settings)
+section describes live permission and planning controls.
 
 ## Common
 
@@ -63,10 +88,21 @@ cancel the current run or /exit to close Astra after the run settles.
 | `/copy` | Copy the latest assistant response. |
 | `/exit` | Exit Astra. |
 
+`/copy` uses the visible reply, which may still be streaming. If the model
+has not started answering, it uses the last available reply. The command
+copies the Markdown source, excluding hidden thoughts.
+
+On macOS, Astra uses `pbcopy`. On Linux it tries `wl-copy` on Wayland and
+`xclip` or `xsel` on X11. Over SSH or without a working desktop helper,
+Astra sends an OSC 52 request to the terminal. Try pasting to confirm.
+Your terminal must allow clipboard writes and a terminal multiplexer may
+need passthrough enabled. For text over 100,000 bytes or a blocked request,
+select fewer lines in the transcript or use `/session export`.
+
 `/model` opens the picker with no arguments. Use `/model info` to inspect the
 current model, `/model clear` to clear the selection, or `/model <name>` to
-switch directly. `/model list` remains accepted as an alias for the picker,
-but the bare command is the suggested form.
+switch directly. `/model list` also opens the picker. Use `/model add` to
+connect a personal model and `/model manage` to manage connections.
 
 For an admitted effort-capable model, `/model <name>(thinking:low)` and
 `/model <name>(thinking:high)` request a thinking depth; `/model <name>` keeps
@@ -78,8 +114,8 @@ model check; see [model management](cli-commands.md#astra-admin).
 The selected model name, Offering identity and catalog pricing form one session
 selection. Switching or clearing it replaces that selection; unknown catalog
 prices stay unknown, while explicit zero prices remain zero. `/model info <name>`
-shows that model's catalog prices. `/cost` evaluates usage at the current model's
-rates; it is not a historical invoice across model switches.
+shows that model's catalog prices. `/stats cost` estimates session usage at
+the current model's rates, including usage before a model switch.
 
 Without an explicit model, Astra loads the server's configured default. Model
 catalog requests allow up to 30 seconds per page. If that lookup fails, the turn
@@ -116,10 +152,15 @@ redirected and machine-readable output does not receive title escape sequences.
 An unnamed session preserves a pre-existing title. Once Astra sets a named
 title, it clears that title when the session becomes unnamed or the TUI exits.
 
-`/session analyze [id]` opens a concise session summary; `/session history [id]`
-opens that transcript; and `/session export [id]` writes it as Markdown in the
-current working directory without replacing an existing export. `/session list` remains accepted as an alias for
-`/resume`. `/session fork` is not supported by the workbench.
+`/session status` checks whether you can send a message. Use
+`/session status details` to see the last turn's tool delivery details.
+`/session save` saves the committed cloud continuation and shows the
+`/resume <session-id>` command to use on another device.
+
+`/session analyze [id]` opens a concise session summary. `/session history [id]`
+opens its transcript, and `/session export [id]` writes it as Markdown in the
+current working directory without replacing an existing export. `/session list`
+also opens the `/resume` picker. The workbench does not support `/session fork`.
 
 Starting a new session in a directory already used by another session is
 allowed when the new session has no unresolved execution debt. Sessions keep
@@ -157,21 +198,23 @@ Git reads run locally in the background. Use a path to narrow a large patch.
 | `/worktrees` | Browse repository worktrees and their session counts. |
 | `/stop` | Stop the active run. |
 | `/plan [goal]` | Enter plan mode and request a plan. Use `/allow auto` or the permission picker to leave plan mode. |
-| `/work` | Open the Work board or start durable work. |
+| `/work` | Browse saved Work and choose an item to inspect or continue. |
+| `/work start <goal>` | Track this conversation as durable Work. |
+| `/work status` | Open the current conversation's plan and task board. |
+| `/work continue <work-id> <message>` | Send a message to saved Work. |
+| `/work execution` | View the current executor and available targets. Use the Web Work card to switch Edges. |
+| `/work retry <request-id>` | Retry a pending Work request in this client. |
 | `/tasks` | Open the live background task panel. |
 | `/agent` | Open the agent monitor for active and recent runs. |
 
-`/work` opens the canonical durable Work board. Use `/work start <goal>` to track the
-current conversation as durable Work. If this TUI has not sent a message yet,
-the command creates and binds its durable Session automatically; no throwaway
-message or `/resume` is required. `/work status` remains accepted as an alias
-for the board. If you press Enter with a normal message while that first Work
-action is still starting, the message is shown in the queue and sent after the
-same Session is attached. A deliberate Session switch leaves the message in
-the composer for review instead of sending it to the wrong conversation. `/tasks`
-opens the live shell and local-agent task panel. Shift+Down/Ctrl+B detaches
-foreground shell work; agents already run asynchronously. The panel reuses the
-same session-bound registry and controls.
+If this TUI has not sent a message yet, `/work start <goal>` creates and
+attaches a durable session automatically. Messages submitted while that first
+Work action starts appear in the queue and run once the same session is
+attached. Switching sessions leaves the message in the composer for review.
+
+`/tasks` and **Shift+Down** open the live shell and local-agent task panel.
+Use **Ctrl+B** to move foreground shell work to the background. Agents
+already run asynchronously.
 
 Selecting an agent in `/agent` opens its conversation and work record, where
 you can inspect, guide, pause, resume, or stop the run. `/agent list` remains
@@ -214,7 +257,7 @@ token usage, and failure reasons appear as gaps in the record.
 | Command | What it does |
 | --- | --- |
 | `/memory` | Browse and search saved memories. |
-| `/skill` | Browse available skills and activate one. |
+| `/skill` | Browse available skills and insert one into your draft. |
 | `/mcp` | Explore connected MCP servers, tools, prompts, and resources. |
 
 `/memory` lists saved memories. Other TUI actions are `/memory search <query>`,
@@ -227,6 +270,7 @@ if its outcome is unknown, inspect the memory before trying again. Deleting a
 memory removes that record, not conversation history; a later explicit memory write can create a similar fact.
 
 Use `/memory list --type <type>` or `--limit <n>` to narrow the list.
+Use `/memory list --cursor <cursor>` to continue from a previous page.
 Closing a detail view returns to the same search or page.
 
 `/skill` and `$` open quick insertion. `/skill list` opens a searchable catalog.
@@ -280,7 +324,7 @@ redundant completion rows:
 | Suggested form | Also accepted |
 | --- | --- |
 | `/model` | `/model list` |
-| `/work` | `/work status` |
+| `/work` | `/work list` |
 | `/memory` | `/memory list`, `/memory ls` |
 | `/agent` | `/agent list` |
 | `/config` | `/config edit` |

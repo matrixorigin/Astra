@@ -1561,7 +1561,7 @@ async fn apply_restored_session(
                 state.session_attachment_epoch,
             )
         });
-    state.last_response = state.history.last().map(|(_, resp)| resp.clone());
+    state.last_response = state.history.last().map(|(_, resp)| resp.as_str().into());
     state.last_turn_event = last_turn_event;
     let fallback_resume_messages;
     let canonical_resume_messages = if !restored_resume_messages.is_empty() {

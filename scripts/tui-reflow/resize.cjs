@@ -215,24 +215,30 @@ async function journey(sizes, { draft = false, rapid = false, displacedCursor = 
       const visible = () => lines().slice(terminal.buffer.active.baseY);
       assert(visible().some(line => line.includes('RESIZE_HISTORY_SENTINEL')),
         'baseline history must be visible before opening the panel');
+      const isContextCommand = line => line.trim() === '› /context';
+      let expectedCommands = lines().filter(isContextCommand).length;
       const openContext = async () => {
+        expectedCommands++;
         send({ input: '\x1b[200~/context\x1b[201~\r' });
         await waitFor(() => terminal.buffer.active.type === 'alternate' &&
-          visible().some(line => line.startsWith('┌ Context')));
+          visible().some(line => line.startsWith('╭─ /context ')));
         await settle();
+        const panel = visible();
+        assert(panel.some(line => line.startsWith('╰─') && line.includes('Esc close')),
+          'context panel lost its keyboard hints');
+        assert(panel.some(line => line.includes('resize-model') && line.includes('Ask')),
+          'context panel lost the model or permission mode');
       };
       const closeContext = async (label) => {
-        const isContextNote = line => line.includes('Opened context panel');
-        const previousNotes = lines(terminal.buffer.normal).filter(isContextNote).length;
         send({ input: '\x1b' });
         await waitFor(() => terminal.buffer.active.type === 'normal' &&
-          lines().filter(isContextNote).length > previousNotes &&
+          lines().filter(isContextCommand).length === expectedCommands &&
           visible().some(line => line.includes('Message Astra')));
         await settle();
         const screen = visible();
-        const note = screen.findLastIndex(isContextNote);
+        const command = screen.findLastIndex(isContextCommand);
         const prompt = screen.findIndex(line => line.includes('Message Astra'));
-        assert(note >= 0 && prompt > note && prompt - note <= 4,
+        assert(command >= 0 && prompt > command && prompt - command <= 4,
           'blank gap on return:\n' + screen.join('\n'));
         check(label);
       };

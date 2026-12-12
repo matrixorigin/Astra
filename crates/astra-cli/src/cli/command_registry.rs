@@ -156,20 +156,27 @@ impl CommandMeta {
             ("/work", Some("start")) => Some("<goal>"),
             ("/work", Some("continue")) => Some("<work-id> <message>"),
             ("/work", Some(suffix))
-                if suffix.starts_with("continue ")
+                if suffix.split_whitespace().next() == Some("continue")
                     && suffix.split_whitespace().take(3).count() == 2 =>
             {
                 Some("<message>")
             }
             ("/work", Some("retry")) => Some("<request-id>"),
             ("/memory", Some("list")) => Some("[--type <type>] [--limit <n>] [--cursor <cursor>]"),
-            ("/memory", Some("list --type")) => Some("<type> [--limit <n>] [--cursor <cursor>]"),
-            ("/memory", Some("list --limit")) => Some("<n>"),
-            ("/memory", Some("list --cursor")) => Some("<cursor>"),
             ("/memory", Some("search")) => Some("<query>"),
             ("/inspect", None) => Some("[state | capability | context | harness]"),
             ("/memory", Some("show")) => Some("<id>"),
             ("/memory", Some("forget")) => Some("<id> [--reason <text>]"),
+            ("/memory", Some(suffix)) => {
+                let mut words = suffix.split_whitespace();
+                match (words.next()?, words.next_back()?) {
+                    ("list" | "ls", "--type") => Some("<type> [--limit <n>] [--cursor <cursor>]"),
+                    ("list" | "ls", "--limit") => Some("<n>"),
+                    ("list" | "ls", "--cursor") => Some("<cursor>"),
+                    ("forget", "--reason") => Some("<text>"),
+                    _ => None,
+                }
+            }
             ("/diff", Some("show")) => Some("<rev> [path…]"),
             ("/mcp", Some("inspect")) => Some("<server>:<tool>"),
             ("/mcp", Some("read")) => Some("<server>:<uri>"),
@@ -179,6 +186,10 @@ impl CommandMeta {
             ("/reflect", None) => Some("[question | diff]"),
             ("/explain", None) => Some("[on | verbose | off | report | --format <format>]"),
             ("/explain", Some("on" | "verbose" | "off")) => Some("[--format html|markdown|text]"),
+            ("/explain", Some(suffix)) => match suffix.split_whitespace().next_back()? {
+                "--format" | "format" => Some("<html|markdown|text>"),
+                _ => None,
+            },
             (_, None) => self.arg_hint,
             (_, Some(_)) => None,
         }
@@ -496,7 +507,7 @@ const TUI_WORK_SUBCOMMANDS: &[(&str, &str)] = &[
     ("list", "Browse saved Work"),
     ("status", "Plan and task progress"),
     ("continue", "Message saved Work"),
-    ("execution", "View or change the Edge"),
+    ("execution", "View execution targets"),
     ("retry", "Retry a request by ID"),
 ];
 // The bare command opens the editor; `edit` is only an alias.

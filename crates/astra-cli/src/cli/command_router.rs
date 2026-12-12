@@ -409,7 +409,7 @@ impl From<ExitCode> for i32 {
 }
 
 fn maybe_load_project_instructions(state: &mut SessionState) {
-    state.project_instructions = discover_project_instructions();
+    state.project_instructions = discover_project_instructions().map(Into::into);
 }
 
 fn validated_cli_session_arg(session_id: &str) -> Result<&str, String> {

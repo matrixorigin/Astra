@@ -117,6 +117,10 @@ impl PtyAstra {
             .env("ASTRA_API_URL", api_url)
             .env("TERM", "xterm-256color")
             .env_remove("ASTRA_CLI_CREDENTIALS_DIR")
+            .env_remove("STY")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
+            .env_remove("WAYLAND_SOCKET")
             .env_remove("TMUX")
             .env_remove("ZELLIJ_SESSION_NAME")
             .envs(extra_env.iter().copied())
@@ -219,7 +223,7 @@ impl PtyAstra {
         self.wait_for_screen(&selected_row, UI_TRANSITION_TIMEOUT, |screen| {
             screen
                 .lines()
-                .any(|line| line.trim_start().starts_with('›') && line.contains(&selected_row))
+                .any(|line| panel_row(line).starts_with('›') && line.contains(&selected_row))
         });
         self.write(b"\r");
     }
@@ -231,7 +235,7 @@ impl PtyAstra {
         let selected = |screen: &str| {
             let lines: Vec<_> = screen.lines().collect();
             let header = lines.iter().rposition(|line| {
-                let line = line.trim_start();
+                let line = panel_row(line);
                 line.starts_with("Conversations") || line.starts_with("Agent runs")
             })?;
             lines[header + 1..].iter().rev().find_map(|line| {
@@ -475,9 +479,15 @@ fn required_live_env(name: &str) -> String {
         .unwrap_or_else(|| panic!("ignored live PTY journey requires {name}"))
 }
 
+// Ignore only the command panel's outer border. Keep row contents and
+// selection markers exact so a neighboring row can never satisfy the test.
+fn panel_row(line: &str) -> &str {
+    line.trim().trim_matches('│').trim()
+}
+
 fn selected_task_slot(screen: &str) -> Option<usize> {
     screen.lines().find_map(|line| {
-        let numbered = line.trim_start().strip_prefix('›')?.trim_start();
+        let numbered = panel_row(line).strip_prefix('›')?.trim_start();
         let (_, slot) = numbered.split_once(". slot ")?;
         slot.split_once(':')?.0.parse().ok()
     })
@@ -606,7 +616,7 @@ async fn completed_turn_does_not_restart_when_background_shell_finishes() {
             screen.contains("Latest output")
                 && screen
                     .lines()
-                    .any(|line| line.trim() == "background-task-finished")
+                    .any(|line| panel_row(line) == "background-task-finished")
                 && screen
                     .lines()
                     .any(|line| line.contains("Esc list") && !line.contains("S stop"))
@@ -2163,12 +2173,22 @@ async fn active_model_picker_does_not_finalize_a_running_shell() {
         ("/info", "System info", b"\x1b"),
         ("/session", "Snapshot at turn start", b"\x1b"),
         ("/config", "Settings · type to filter", b"\x1b"),
+        ("/context", "Tab focus", b"\x1b"),
+        ("/instructions", "Project Instructions", b"\x1b"),
+        ("/inspect state", "Runtime Inspector", b"\x1b"),
+        ("/allow rules", "Permission Rules", b"\x1b"),
+        ("/allow trace", "Permission Trace", b"\x1b"),
+        ("/mcp", "No MCP servers connected", b"\x1b"),
+        ("/worktrees", "Worktrees (", b"\x1b"),
         ("/history", "Transcript · Root", b"\x0f"),
         ("/diff unstaged \"review file.txt\"", "+after", b"\x1b"),
     ] {
         astra.paste_and_submit(command);
         astra.wait_for(title, UI_TRANSITION_TIMEOUT);
-        if matches!(command, "/config" | "/session") {
+        if matches!(
+            command,
+            "/config" | "/session" | "/allow rules" | "/inspect state" | "/mcp"
+        ) {
             astra.wait_for("Esc close", UI_TRANSITION_TIMEOUT);
             astra.record_frame(&format!("Running tool with {command}"));
         }
@@ -2178,6 +2198,15 @@ async fn active_model_picker_does_not_finalize_a_running_shell() {
         assert!(mock.tool_results().is_empty(), "{command}");
         assert!(mock.cancellation_requests().is_empty(), "{command}");
     }
+    astra.paste_and_submit("/stats");
+    astra.wait_for("╭─ /stats ─", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~cost\x1b[201~\r");
+    astra.wait_for("╭─ /stats cost ", UI_TRANSITION_TIMEOUT);
+    astra.record_frame("Running tool with statistics detail");
+    astra.write(b"\x1b");
+    astra.wait_for("╭─ /stats ─", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("╭─ /stats ", UI_TRANSITION_TIMEOUT);
     disable_tips_in_settings(&mut astra, home.path());
     astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
     astra.record_frame("Running tool after saving settings");
@@ -3166,18 +3195,17 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
     let server = MockServer::start().await;
-    for (cursor, items, next, calls) in [
+    // Returning from details keeps the page and does not refetch it.
+    for (cursor, items, next) in [
         (
             None,
             serde_json::json!([{"memory_id":CURSOR, "memory_type":"working", "content":"current working note"}]),
             Some(CURSOR),
-            2,
         ),
         (
             Some(CURSOR),
             serde_json::json!([{"memory_id":"older", "memory_type":"working", "content":"older user memory"}]),
             None,
-            2,
         ),
     ] {
         let mut mock = Mock::given(method("GET"))
@@ -3191,7 +3219,7 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
         mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "items":items,"next_cursor":next
         })))
-        .expect(calls)
+        .expect(1)
         .mount(&server)
         .await;
     }
@@ -3408,11 +3436,11 @@ async fn ctrl_o_round_trip_preserves_composer_draft_in_a_real_pty() {
     });
     astra.record_frame("Context inspector");
     astra.write(b"\x1b");
-    astra.wait_for_screen("chat restored after context", UI_TRANSITION_TIMEOUT, |screen| {
-        let note = screen.lines().position(|line| line.contains("Opened context panel"));
-        let prompt = screen.lines().position(|line| line.contains("Message Astra"));
-        matches!((note, prompt), (Some(note), Some(prompt)) if prompt > note && prompt - note <= 4)
-    });
+    astra.wait_for_screen(
+        "chat restored after context",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("Message Astra") && !screen.contains("Context · partial evidence"),
+    );
     astra.record_frame("Chat after closing context inspector");
     astra.paste_and_submit("/exit");
     let status = astra.wait_for_exit(Duration::from_secs(10));
@@ -4158,6 +4186,7 @@ fn spawn_with_clipboard(
     api_url: &str,
     command: &str,
     script: &str,
+    ssh: bool,
 ) -> PtyAstra {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
@@ -4179,6 +4208,7 @@ fn spawn_with_clipboard(
         &[
             ("PATH", path.as_os_str()),
             ("WAYLAND_DISPLAY", OsStr::new("test")),
+            ("SSH_TTY", OsStr::new(if ssh { "/dev/pts/1" } else { "" })),
         ],
     )
 }
@@ -4197,6 +4227,7 @@ async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
         &mock.base_url,
         "wl-paste",
         "#!/bin/sh\nexec /bin/sleep 10\n",
+        false,
     );
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.write(b"/");
@@ -4239,6 +4270,7 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
         &mock.base_url,
         "wl-copy",
         "#!/bin/sh\nexec /bin/cat > \"$HOME/copied-answer\"\n",
+        false,
     );
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Report the saved result.");
@@ -4254,6 +4286,51 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
     assert_eq!(
         std::fs::read(home.path().join("copied-answer")).unwrap(),
         b"Visible completed answer."
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let answer = "SSH 复制成功。";
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
+        axum::Router::new(),
+        "SSH 复制成功。<think>hidden</think>",
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    // A working remote desktop helper must not swallow the user's copy.
+    let mut astra = spawn_with_clipboard(
+        home.path(),
+        &mock.base_url,
+        "wl-copy",
+        "#!/bin/sh\nexec /bin/cat > \"$HOME/wrong-desktop\"\n",
+        true,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Report the saved result.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for(answer, UI_TRANSITION_TIMEOUT);
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    assert!(!astra.output.windows(5).any(|b| b == b"\x1b]52;"));
+    astra.paste_and_submit("/copy");
+    astra.wait_for("Sent to terminal clipboard", UI_TRANSITION_TIMEOUT);
+    let sequence = format!("\x1b]52;c;{}\x07", STANDARD.encode(answer));
+    let raw = String::from_utf8_lossy(&astra.output);
+    assert_eq!(raw.matches("\x1b]52;").count(), 1);
+    assert!(raw.contains(&sequence));
+    assert!(!home.path().join("wrong-desktop").exists());
+    let screen = astra.current_screen();
+    assert!(
+        !screen.contains("Copied the") && !screen.contains("hidden"),
+        "{screen}"
     );
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
@@ -5696,9 +5773,9 @@ async fn ctrl_g_reopens_a_child_transcript_after_completion() {
     astra.write(b"\x1b");
     astra.wait_for_screen("return to selected run", UI_TRANSITION_TIMEOUT, |screen| {
         screen.contains("Last activity")
-            && screen.lines().any(|line| {
-                line.trim_start().starts_with('›') && line.contains("Mock child review")
-            })
+            && screen
+                .lines()
+                .any(|line| panel_row(line).starts_with('›') && line.contains("Mock child review"))
     });
     astra.write(b"\r");
     astra.wait_for("child_evidence_visible", UI_TRANSITION_TIMEOUT);

@@ -612,6 +612,55 @@ fn inferred_actions_never_replace_an_argument_or_a_parent_default() {
 }
 
 #[test]
+fn incomplete_prefixed_commands_and_options_stay_editable_on_enter_and_ctrl_q() {
+    for draft in [
+        "/ski search",
+        "  /ren",
+        "/work continue　work-123",
+        "/memory list --type working --limit",
+        "/memory ls --cursor",
+        "/memory forget mem_123 --reason",
+        "/explain --format",
+        "/explain verbose --format",
+    ] {
+        for key in [
+            special(KeyCode::Enter),
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL),
+        ] {
+            let mut pane = registered();
+            pane.composer.set_text(draft);
+            pane.sync_popups();
+            assert!(
+                matches!(pane.handle_key(key), BottomPaneAction::Consumed),
+                "{draft}"
+            );
+            assert_eq!(pane.composer.draft_text().trim_end(), draft);
+        }
+    }
+}
+
+#[test]
+fn completed_arguments_literals_and_ambiguous_roots_do_not_require_more_input() {
+    for draft in [
+        "/ski search projects",
+        "/memory list --type working --limit 3",
+        "/memory search --limit",
+        "/memory forget mem_123 --reason 'old data'",
+        "/explain verbose --format html",
+        "//ski search",
+        "/s search",
+    ] {
+        let mut pane = registered();
+        pane.composer.set_text(draft);
+        pane.sync_popups();
+        assert!(
+            matches!(pane.handle_key(special(KeyCode::Enter)), BottomPaneAction::SubmitInput(text) if text == draft),
+            "{draft}"
+        );
+    }
+}
+
+#[test]
 fn full_width_spaces_in_arguments_keep_the_composer_editable() {
     let mut pane = registered();
     for text in [

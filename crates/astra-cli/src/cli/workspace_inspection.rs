@@ -470,7 +470,7 @@ pub(crate) async fn handle_review_command(
         crate::cli::session::session_startup::initialize_journal_pub(state, session_id);
         state.set_session_id(session_id.to_string());
     }
-    state.last_response = Some(sr.full_text.clone());
+    state.last_response = Some(sr.full_text.as_str().into());
     let review_input = format!("/review {arg}").trim().to_string();
     state
         .history

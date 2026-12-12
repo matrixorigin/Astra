@@ -24,14 +24,16 @@ fn hint_contains(view: &dyn BottomPaneView, needles: &[&str]) {
 // ─── Session picker ───────────────────────────────────────────────
 
 #[test]
-fn session_picker_hint_mentions_navigation_and_close() {
+fn empty_session_picker_hint_offers_recovery_and_close() {
     use super::session_picker_view::SessionPickerView;
     use crate::tui::session_picker::SessionDiscovery;
     use crate::tui::session_picker::discovery::StaticSessionSource;
 
     let src = StaticSessionSource::new(vec![]);
-    let v = SessionPickerView::new(SessionDiscovery::new(src, 0));
-    hint_contains(&v, &["↑", "↓", "Esc"]);
+    let mut v = SessionPickerView::new(SessionDiscovery::new(src, 0));
+    assert_eq!(v.hint_keys().as_deref(), Some("Esc close"));
+    v.handle_paste("no match");
+    hint_contains(&v, &["Ctrl+U", "Esc"]);
 }
 
 // ─── Context panel ────────────────────────────────────────────────
@@ -42,6 +44,18 @@ fn context_panel_hint_mentions_close() {
     use crate::tui::context_panel::ContextBreakdown;
     let v = ContextPanelView::new(ContextBreakdown::empty());
     hint_contains(&v, &["Esc"]);
+    let hint = v.hint_keys().unwrap();
+    let compact = super::hint_line(&hint, 36).to_string();
+    assert!(
+        compact.contains("Tab focus") && compact.contains("Esc close"),
+        "{compact}"
+    );
+    assert_eq!(
+        super::hint_line("Enter open · Esc back", 8)
+            .to_string()
+            .trim(),
+        "Esc back"
+    );
 }
 
 // ─── Help ─────────────────────────────────────────────────────────

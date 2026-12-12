@@ -38,15 +38,25 @@ pub(crate) fn render(list: &WorktreeList, area: Rect, buf: &mut Buffer) {
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
-        .title(Line::from(Span::styled(
-            format!(" Worktrees ({}) ", list.len()),
-            Style::default()
-                .fg(crate::tui::theme::current().accent)
-                .add_modifier(Modifier::BOLD),
-        )));
+        .title(title_line(list));
     let inner = outer.inner(area);
     outer.render(area, buf);
+    render_content(list, inner, buf);
+}
 
+pub(crate) fn title_line(list: &WorktreeList) -> Line<'static> {
+    Line::styled(
+        format!(" Worktrees ({}) ", list.len()),
+        Style::default()
+            .fg(crate::tui::theme::current().accent)
+            .bold(),
+    )
+}
+
+pub(crate) fn render_content(list: &WorktreeList, inner: Rect, buf: &mut Buffer) {
+    if inner.is_empty() {
+        return;
+    }
     if list.is_empty() {
         Paragraph::new(Line::from(Span::styled(
             "  no worktrees for this repo",

@@ -218,6 +218,30 @@ fn active_view_receives_ctrl_d_before_hidden_approval() {
 }
 
 #[test]
+fn command_panel_keeps_hidden_approval_attention_outside_its_actions() {
+    let mut pane = BottomPane::new();
+    pane.footer.cwd = None;
+    pane.footer.git_branch = None;
+    let mut receiver = enqueue(&mut pane, "bash");
+    pane.push_view(Box::new(
+        super::info_view::InfoView::from_plain("Summary", vec!["7 turns".into()])
+            .with_command("/session"),
+    ));
+    let text = render_text(&pane, 80, pane.desired_height(80));
+    let rows: Vec<_> = text.lines().collect();
+    assert!(rows[0].contains("/session"), "{text}");
+    assert!(rows[3].contains("Esc close"), "{text}");
+    assert!(rows[4].contains("1 approval request waiting"), "{text}");
+    assert!(rows[5].contains("pending"), "{text}");
+    pane.handle_key(special(KeyCode::Esc));
+    assert!(!pane.has_active_view());
+    assert!(matches!(
+        receiver.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+}
+
+#[test]
 fn transcript_owns_focus_while_hidden_approval_stays_pending_and_observable() {
     let mut base = BottomPane::new();
     push_empty_transcript(&mut base);

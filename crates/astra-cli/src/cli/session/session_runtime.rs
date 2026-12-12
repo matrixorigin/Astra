@@ -2811,6 +2811,8 @@ mod tests {
                 .env("HOME", home.path())
                 .env("ASTRA_CLI_CREDENTIALS_DIR", home.path())
                 .env("TERM", "xterm-256color")
+                .env_remove("ASTRA_ACCESS_TOKEN")
+                .env_remove("ASTRA_TEST_BANNER_AUTH")
                 .env_remove("CI")
                 .env_remove("NO_COLOR");
             // crossterm queries `/dev/tty`; make that the test PTY rather than
