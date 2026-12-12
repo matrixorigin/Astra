@@ -7,6 +7,44 @@ use wiremock::{
     matchers::{method, path},
 };
 
+#[test]
+fn replayed_agent_completion_reconciles_the_task_cell() {
+    let event = json!({
+        "type":"tool_call_end",
+        "call_id":"agent-call",
+        "tool":"agent",
+        "arguments":{"action":"spawn","name":"worker"},
+        "result":"{\"agent_id\":\"child\"}",
+        "success":true,
+        "duration_ms":12
+    });
+    let events = super::recovered_tool_completion_events(&event);
+
+    assert!(matches!(
+        events.first(),
+        Some(StreamEvent::AgentControlCompleted {
+            action,
+            tool_use_id,
+            agent_id: Some(agent_id),
+            ..
+        }) if action == "spawn" && tool_use_id == "agent-call" && agent_id == "child"
+    ));
+    assert!(matches!(
+        events.get(1),
+        Some(StreamEvent::ToolCompleted { tool_use_id, .. }) if tool_use_id == "agent-call"
+    ));
+}
+
+#[test]
+fn each_distinct_rejected_bearer_can_be_refreshed_once() {
+    let mut rejected = None;
+    check_http_status(401, "first", &mut rejected).unwrap();
+    assert_eq!(rejected.as_deref(), Some("first"));
+    check_http_status(401, "rotated", &mut rejected).unwrap();
+    assert_eq!(rejected.as_deref(), Some("rotated"));
+    assert!(check_http_status(401, "rotated", &mut rejected).is_err());
+}
+
 async fn observe(
     api: &ThinClient,
     session_id: &str,
@@ -134,50 +172,120 @@ async fn reattach_detects_child_wait_absent_from_root_replay() {
 }
 
 #[tokio::test]
-async fn reattach_reconciles_observed_tool_requests_without_running_them() {
-    for settled in [false, true] {
-        let server = MockServer::start().await;
-        let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
-        let request = json!({"type":"tool_request","run_id":"root","index":0,
-            "request_id":"read","tool":"read_file"});
-        let result = json!({"type":"tool_call_end","index":1,"call_id":"read"});
-        let terminal = json!({"type":"run_finished","run_id":"root","index":2,
-            "status":"completed","owner_generation":1});
-        let tail = if settled {
-            format!("data: {result}\n\ndata: {terminal}\n\n")
-        } else {
-            String::new()
-        };
+async fn reattach_confirms_observed_child_wait_when_run_tree_is_unavailable() {
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let request = json!({
+        "type":"approval_required", "session_id":"child-session", "run_id":"child",
+        "request_id":"approval-before-tool"
+    });
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {request}\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/child"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "run_id":"child", "session_id":"child-session",
+            "status":"waiting", "waiting_for":"tool_approval"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let result = observe(&api, "session", "root", &AdmittedAuth::new("test", None)).await;
+    assert!(
+        matches!(result, Err(reason) if reason.contains("A child task is waiting for your approval")
+        && reason.contains("session cancel session") && reason.contains("--resume session"))
+    );
+}
+
+#[tokio::test]
+async fn reattach_waits_for_pending_tool_result_without_running_it() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let request = json!({"type":"tool_request","run_id":"root","index":0,
+        "request_id":"read","tool":"read_file"});
+    let result = json!({"type":"tool_call_end","index":1,"call_id":"read",
+        "tool":"read_file","arguments":"{}","result":"done","success":true,"duration_ms":17});
+    let terminal = json!({"type":"run_finished","run_id":"root","index":2,
+        "status":"completed","owner_generation":1});
+    for (cursor, body) in [
+        (
+            "0",
+            format!("data: {binding}\n\ndata: {request}\n\ndata: [DONE]\n\n"),
+        ),
+        (
+            "1",
+            format!("data: {binding}\n\ndata: {result}\n\ndata: {terminal}\n\ndata: [DONE]\n\n"),
+        ),
+    ] {
         Mock::given(method("GET"))
             .and(path("/chat/runs/root/stream"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                format!("data: {binding}\n\ndata: {request}\n\n{tail}data: [DONE]\n\n"),
-                "text/event-stream",
-            ))
+            .and(query_param("last_index", cursor))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
             .expect(1)
             .mount(&server)
             .await;
-        let api = ThinClient::new(&server.uri(), None).unwrap();
-        let outcome = observe(&api, "session", "root", &AdmittedAuth::new("test", None)).await;
-        if settled {
-            assert!(
-                matches!(outcome, Ok(recovered) if recovered.terminal.status == DurableRunTerminalStatus::Completed)
-            );
-        } else {
-            assert!(
-                matches!(outcome, Err(reason) if reason.contains("A local tool result could not be confirmed")
-                && reason.contains("session cancel session") && reason.contains("--resume session"))
-            );
-        }
-        assert!(
-            server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .all(|r| r.method.as_str() == "GET")
-        );
     }
+
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let mut projection = ReconnectProjection {
+        stop_hint: super::stop_interaction_hint(&api, None, "session"),
+        tx: Some(&tx),
+        ..Default::default()
+    };
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        super::observe(
+            &api,
+            "session",
+            "root",
+            &AdmittedAuth::new("test", None),
+            &mut projection,
+        ),
+    )
+    .await
+    .expect("the observer should reattach after EOF")
+    .expect("the existing run should settle after its tool result is replayed");
+    assert_eq!(outcome.terminal.status, DurableRunTerminalStatus::Completed);
+    let completion = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            StreamEvent::ToolCompleted {
+                tool_use_id,
+                status,
+                output,
+                ..
+            } => Some((tool_use_id, status, output)),
+            _ => None,
+        })
+        .expect("the replayed terminal tool event must complete the existing UI cell");
+    assert_eq!(completion.0, "read");
+    assert_eq!(completion.1, "completed");
+    assert_eq!(completion.2.as_deref(), Some("done"));
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/chat/runs/root/stream")
+            .count(),
+        2
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method.as_str() == "GET")
+    );
 }
 
 #[tokio::test]
@@ -318,7 +426,313 @@ async fn readonly_events_and_explain_publication_survive_root_settlement() {
 }
 
 #[tokio::test]
-async fn missing_explain_publication_preserves_the_run_result_and_reports_the_gap() {
+async fn reconnects_after_post_terminal_disconnect_for_explain_publication() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let analysis = json!({
+        "type":"explain_analyze","schema_version":1,"index":0,"event_id":"clock-1:1","run_id":"root",
+        "turn_id":"turn-1","node_id":"turn-1/admission","producer_id":"server-loop","clock_domain_id":"clock-1",
+        "kind":"admission","label":"Semantic admission","transition":"started","elapsed_ms":12
+    });
+    let done = json!({"type":"run_finished","index":1,"run_id":"root","status":"completed","owner_generation":1});
+    let published = ArtifactPublicationV1 {
+        schema_version: 1,
+        run_id: "root".into(),
+        turn_id: "turn-1".into(),
+        execution_owner_generation: 1,
+        artifact_type: "explain_analyze_snapshot".into(),
+        recorded: true,
+        result: ArtifactPublicationResult::Published {
+            handle: format!("artifact://session/explain-analyze/{}", "a".repeat(64)),
+        },
+    };
+    let marker = published.to_wire();
+    for (cursor, body) in [
+        (
+            "0",
+            format!("data: {binding}\n\ndata: {analysis}\n\ndata: {done}\n\n"),
+        ),
+        ("2", format!("data: {binding}\n\ndata: {marker}\n\n")),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/root/stream"))
+            .and(query_param("last_index", cursor))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let auth = AdmittedAuth::new("test", None);
+    let (tx, mut rx) = crate::cli::chat_stream::stream_event_channel();
+    let mut projection = ReconnectProjection {
+        tx: Some(&tx),
+        explain_requested: true,
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        super::observe(&api, "session", "root", &auth, &mut projection),
+    )
+    .await
+    .expect("report publication should be observed within the grace period")
+    .unwrap();
+    projection
+        .finish_explain(Some(&result.terminal))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(StreamEvent::ExplainAnalyzeRecovery { events, complete: true, .. })
+            if events.iter().map(|fact| fact.event_id.as_str()).eq(["clock-1:1"])
+    ));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(StreamEvent::ArtifactPublication(fact)) if fact == published
+    ));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn post_terminal_401_refreshes_the_admitted_owner_for_explain_publication() {
+    use crate::cli::cli_config::cli_utils::{
+        CredentialsFile, Profile, install_cli_profile_identity_for_test, save_credentials,
+    };
+    use crate::cli::session::session_runtime::capture_admitted_auth_owner;
+    use wiremock::matchers::{header, query_param};
+
+    let _store = crate::tests::isolate_credentials();
+    let _identity = install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+    let mut credentials = CredentialsFile::default();
+    credentials.profiles.insert(
+        "default".into(),
+        Profile {
+            account_id: Some("owner".into()),
+            access_token: Some("old".into()),
+            refresh_token: Some("refresh".into()),
+            ..Default::default()
+        },
+    );
+    save_credentials(&credentials).unwrap();
+
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let terminal = json!({"type":"run_finished","run_id":"root","index":0,
+        "status":"completed","owner_generation":1});
+    let published = ArtifactPublicationV1 {
+        schema_version: 1,
+        run_id: "root".into(),
+        turn_id: "turn-1".into(),
+        execution_owner_generation: 1,
+        artifact_type: "explain_analyze_snapshot".into(),
+        recorded: true,
+        result: ArtifactPublicationResult::Published {
+            handle: format!("artifact://session/explain-analyze/{}", "a".repeat(64)),
+        },
+    };
+    let marker = published.to_wire();
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .and(query_param("last_index", "0"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {terminal}\n\nid: 1\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .and(query_param("last_index", "1"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "type": "error",
+                    "run_id": "root",
+                    "code": "unauthorized",
+                    "http_status": 401
+                })
+            ),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/auth/refresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id":"owner",
+            "access_token":"new",
+            "refresh_token":"rotated"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .and(query_param("last_index", "1"))
+        .and(header("authorization", "Bearer new"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {marker}\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let auth = AdmittedAuth::Owner(
+        capture_admitted_auth_owner(&api, Some("default"), "old")
+            .await
+            .unwrap(),
+    );
+    let mut projection = ReconnectProjection {
+        explain_requested: true,
+        ..Default::default()
+    };
+    let recovered = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        super::observe(&api, "session", "root", &auth, &mut projection),
+    )
+    .await
+    .expect("a post-terminal 401 should refresh within the Explain grace")
+    .unwrap();
+    assert_eq!(
+        recovered.terminal.status,
+        DurableRunTerminalStatus::Completed
+    );
+    assert_eq!(
+        projection.publication_for(&recovered.terminal),
+        Some(&published)
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/chat/runs/root/stream")
+            .count(),
+        3
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/auth/refresh")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+#[serial_test::serial]
+async fn transient_owner_refresh_failure_cannot_outlive_explain_grace() {
+    use crate::cli::cli_config::cli_utils::{
+        CredentialsFile, Profile, install_cli_profile_identity_for_test, save_credentials,
+    };
+    use crate::cli::session::session_runtime::capture_admitted_auth_owner;
+    use wiremock::matchers::{header, query_param};
+
+    let _store = crate::tests::isolate_credentials();
+    let _identity = install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+    let mut credentials = CredentialsFile::default();
+    credentials.profiles.insert(
+        "default".into(),
+        Profile {
+            account_id: Some("owner".into()),
+            access_token: Some("old".into()),
+            refresh_token: Some("refresh".into()),
+            ..Default::default()
+        },
+    );
+    save_credentials(&credentials).unwrap();
+
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let terminal = json!({"type":"run_finished","run_id":"root","index":0,
+        "status":"completed","owner_generation":1});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .and(query_param("last_index", "0"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {terminal}\n\nid: 1\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .and(query_param("last_index", "1"))
+        .and(header("authorization", "Bearer old"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/auth/refresh"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let auth = AdmittedAuth::Owner(
+        capture_admitted_auth_owner(&api, Some("default"), "old")
+            .await
+            .unwrap(),
+    );
+    let observe = tokio::spawn(async move {
+        let mut projection = ReconnectProjection {
+            explain_requested: true,
+            ..Default::default()
+        };
+        let result = super::observe(&api, "session", "root", &auth, &mut projection).await;
+        (result, projection.publication.is_some())
+    });
+    let mut saw_refresh = false;
+    for _ in 0..1_000 {
+        if server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.url.path() == "/auth/refresh")
+        {
+            saw_refresh = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+        tokio::time::advance(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        saw_refresh,
+        "the rejected owner token should attempt refresh"
+    );
+    for _ in 0..12 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        observe.is_finished(),
+        "transient auth failures must not hold a confirmed terminal beyond the report grace"
+    );
+    let (result, has_publication) = observe.await.unwrap();
+    assert_eq!(
+        result.unwrap().terminal.status,
+        DurableRunTerminalStatus::Completed
+    );
+    assert!(!has_publication);
+}
+
+#[tokio::test]
+async fn missing_explain_publication_retries_through_the_grace_and_preserves_result() {
     let server = MockServer::start().await;
     let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
     let done = json!({"type":"run_finished","index":0,"run_id":"root","status":"completed","owner_generation":1});
@@ -328,7 +742,6 @@ async fn missing_explain_publication_preserves_the_run_result_and_reports_the_ga
             format!("data: {binding}\n\ndata: {done}\n\nid: 1\ndata: [DONE]\n\n"),
             "text/event-stream",
         ))
-        .expect(1)
         .mount(&server)
         .await;
     let api = ThinClient::new(&server.uri(), None).unwrap();
@@ -347,6 +760,15 @@ async fn missing_explain_publication_preserves_the_run_result_and_reports_the_ga
     )
     .await
     .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/chat/runs/root/stream")
+            .count()
+            > 1,
+        "the observer should reattach while the publication grace remains",
+    );
     assert_eq!(result.terminal.status, DurableRunTerminalStatus::Completed);
     projection
         .finish_explain(Some(&result.terminal))
@@ -618,7 +1040,7 @@ async fn check_recovered_turn(
         json!({"type":"run_finished","index":20,"run_id":"child","status":"failed","owner_generation":1}),
         json!({"type":"run_finished","index":2,"run_id":run_id,"status":"paused","owner_generation":1}),
         json!({"type":"run_resumed","index":3,"run_id":run_id}),
-        json!({"type":"text_done","index":4,"run_id":run_id,"full_text":"Checks finished","partial":failed}),
+        json!({"type":"text_done","index":4,"run_id":run_id,"full_text":"Checks finished","partial":failed,"model_item_id":"item-1"}),
         usage_frame,
         json!({"type":"run_finished","index":5,"run_id":run_id,
                 "status":if failed {"failed"} else {"completed"},"owner_generation":1,
@@ -730,7 +1152,7 @@ async fn check_recovered_turn(
         assert_eq!(failure.partial.tool_outcomes.unwrap().started_unknown, 1);
         assert!(matches!(
             rendered.try_recv(),
-            Ok(StreamEvent::RecoveredAnswer { text, .. }) if text == "Checks finished"
+            Ok(StreamEvent::RecoveredAnswer { model_item_id: Some(model_item_id), text }) if model_item_id == "item-1" && text == "Checks finished"
         ));
         assert!(matches!(
             rendered.try_recv(),
@@ -753,7 +1175,7 @@ async fn check_recovered_turn(
         ui.errors
     );
     assert!(
-        matches!(rendered.try_recv(),Ok(crate::cli::chat_stream::StreamEvent::RecoveredAnswer { text, .. }) if text == "Checks finished")
+        matches!(rendered.try_recv(),Ok(crate::cli::chat_stream::StreamEvent::RecoveredAnswer { model_item_id: Some(model_item_id), text }) if model_item_id == "item-1" && text == "Checks finished")
     );
     if stop_after_completion {
         assert!(
@@ -892,6 +1314,95 @@ async fn check_reconnect_refresh(uncertain_rotation: bool) {
             DurableRunTerminalStatus::Completed
         );
     }
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn reconnects_again_after_a_second_owner_bearer_rejection() {
+    use crate::cli::cli_config::cli_utils::{
+        CredentialsFile, Profile, install_cli_profile_identity_for_test, save_credentials,
+    };
+    use crate::cli::session::session_runtime::capture_admitted_auth_owner;
+    use wiremock::matchers::{body_json, header};
+
+    let _store = crate::tests::isolate_credentials();
+    let _identity = install_cli_profile_identity_for_test("default", Some("owner")).unwrap();
+    let mut credentials = CredentialsFile::default();
+    credentials.profiles.insert(
+        "default".into(),
+        Profile {
+            account_id: Some("owner".into()),
+            access_token: Some("old".into()),
+            refresh_token: Some("refresh-1".into()),
+            ..Default::default()
+        },
+    );
+    save_credentials(&credentials).unwrap();
+
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"s","run_id":"r"});
+    let terminal = json!({"type":"run_finished","run_id":"r","status":"completed",
+        "index":0,"owner_generation":1});
+    for (token, status) in [("old", 401), ("new", 401), ("newer", 200)] {
+        let response = if status == 200 {
+            ResponseTemplate::new(status).set_body_raw(
+                format!("data: {binding}\n\ndata: {terminal}\n\n"),
+                "text/event-stream",
+            )
+        } else {
+            ResponseTemplate::new(status)
+        };
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/r/stream"))
+            .and(header("authorization", format!("Bearer {token}")))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    for (refresh_token, access_token, next_refresh_token) in [
+        ("refresh-1", "new", "refresh-2"),
+        ("refresh-2", "newer", "refresh-3"),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .and(body_json(json!({"refresh_token":refresh_token})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "user_id":"owner",
+                "access_token":access_token,
+                "refresh_token":next_refresh_token
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let owner = capture_admitted_auth_owner(&api, Some("default"), "old")
+        .await
+        .unwrap();
+    let recovered = observe(&api, "s", "r", &AdmittedAuth::Owner(owner))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered.terminal.status,
+        DurableRunTerminalStatus::Completed
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/chat/runs/r/stream")
+            .count(),
+        3
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/auth/refresh")
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]

@@ -3400,28 +3400,41 @@ impl ChatWidget {
     }
 
     fn on_recovered_answer(&mut self, text: &str, id: Option<&str>) {
-        // Compare with the bytes the view actually received. Producer-side partial
-        // output can include deltas that were still queued when transport failed.
         let mut remaining = text;
-        // Legacy streams have no item IDs. Only a live unkeyed answer can be
-        // reconciled safely; a previous anonymous answer may be a different item.
-        if id.is_some() {
+        if let Some(id) = id {
+            // The durable projection preserves the model item identity. Only
+            // reconcile bytes already rendered for that exact item.
             for cell in self.history.iter().skip(self.root_stream_history_start) {
                 if let Some(answer) = cell.as_any_ref().downcast_ref::<AssistantCell>()
-                    && answer.model_item_id.as_deref() == id
+                    && answer.model_item_id.as_deref() == Some(id)
                 {
                     remaining = remaining.strip_prefix(answer.source()).unwrap_or(remaining);
                 }
             }
+        } else if !text.is_empty()
+            && self.active_cell.as_deref().is_some_and(|cell| {
+                cell.as_any_ref().is::<AssistantCell>() && cell.model_item_id().is_none()
+            })
+        {
+            // Without identity, preserve the partial cell and recovered answer
+            // separately instead of guessing from their text.
+            self.commit_active();
         }
-        if let Some(answer) = self
+
+        let active_reconciled = self
             .active_cell
             .as_mut()
             .and_then(|cell| cell.as_any_mut().downcast_mut::<AssistantCell>())
-            && answer.model_item_id.as_deref() == id
-        {
-            answer.reconcile_text(remaining);
-        } else if !remaining.is_empty() {
+            .is_some_and(|answer| {
+                let same_item = id.is_some_and(|id| answer.model_item_id.as_deref() == Some(id));
+                if same_item {
+                    answer.reconcile_text(remaining);
+                    true
+                } else {
+                    false
+                }
+            });
+        if !active_reconciled && !remaining.is_empty() {
             self.on_answer_delta(remaining, id);
         }
     }
@@ -5554,6 +5567,242 @@ mod tests {
             .map(|cell| cell.source())
             .collect();
         assert_eq!(answers, ["Checking", "Checks finished"]);
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_same_item_after_reasoning() {
+        let mut widget = fresh();
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: None,
+            text: "Check".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Che".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: None,
+            text: "late reasoning".into(),
+        }));
+        for _ in 0..2 {
+            let event = crate::tui::stream_bridge::map_stream_event(
+                crate::cli::chat_stream::StreamEvent::RecoveredAnswer {
+                    model_item_id: Some("item-1".into()),
+                    text: "Checks finished".into(),
+                },
+            )
+            .unwrap();
+            widget.handle_event(translate(event, TurnContext::default()).unwrap());
+        }
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answer: String = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answer, "Checks finished");
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_keyed_active_prefix() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Che".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id: Some("item-1".into()),
+            text: "Checks finished".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Checks finished"]);
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_keyed_committed_prefix() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Che".into(),
+        }));
+        widget.commit_active();
+        widget.handle_event(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id: Some("item-1".into()),
+            text: "Checks finished".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers.concat(), "Checks finished");
+    }
+
+    #[test]
+    fn recovered_answer_does_not_trim_across_agent_task() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Check".into(),
+        }));
+        widget.commit_active();
+        widget.commit_cell(Box::new(TaskCell::new_running("task-1", "Agent")));
+        widget.handle_event(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id: Some("item-2".into()),
+            text: "Checks finished".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Check", "Checks finished"]);
+    }
+
+    #[test]
+    fn recovered_answer_does_not_trim_prior_item_across_tool() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Check".into(),
+        }));
+        widget.handle_event(AppEvent::wire(tool_started("read_file", "before tool")));
+        widget.handle_event(AppEvent::wire(tool_completed(
+            "read_file",
+            "",
+            "completed",
+            1,
+            Some("done"),
+        )));
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-2".into()),
+            text: "Che".into(),
+        }));
+
+        let event = crate::tui::stream_bridge::map_stream_event(
+            crate::cli::chat_stream::StreamEvent::RecoveredAnswer {
+                model_item_id: Some("item-2".into()),
+                text: "Checks finished".into(),
+            },
+        )
+        .unwrap();
+        widget.handle_event(translate(event, TurnContext::default()).unwrap());
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Check", "Checks finished"]);
+    }
+
+    #[test]
+    fn recovered_answer_reconciles_same_item_after_tool_and_reasoning() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-1".into()),
+            text: "Check".into(),
+        }));
+        widget.handle_event(AppEvent::wire(tool_started("read_file", "before tool")));
+        widget.handle_event(AppEvent::wire(tool_completed(
+            "read_file",
+            "",
+            "completed",
+            1,
+            Some("done"),
+        )));
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: Some("item-2".into()),
+            text: "Che".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: None,
+            text: "late reasoning".into(),
+        }));
+
+        let event = crate::tui::stream_bridge::map_stream_event(
+            crate::cli::chat_stream::StreamEvent::RecoveredAnswer {
+                model_item_id: Some("item-2".into()),
+                text: "Checks finished".into(),
+            },
+        )
+        .unwrap();
+        widget.handle_event(translate(event, TurnContext::default()).unwrap());
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers.first(), Some(&"Check"));
+        assert_eq!(
+            answers.get(1..).unwrap_or_default().concat(),
+            "Checks finished"
+        );
+    }
+
+    #[test]
+    fn anonymous_recovery_does_not_infer_identity_from_matching_prefix() {
+        let mut widget = fresh();
+        widget.begin_root_stream();
+        let root_start = widget.root_stream_history_start;
+        widget.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+            model_item_id: None,
+            text: "Che".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id: None,
+            text: "Checks finished".into(),
+        }));
+        widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));
+
+        let answers: Vec<_> = widget
+            .history
+            .iter()
+            .skip(root_start)
+            .filter_map(|cell| cell.as_any_ref().downcast_ref::<AssistantCell>())
+            .map(|cell| cell.source())
+            .collect();
+        assert_eq!(answers, ["Che", "Checks finished"]);
     }
 
     #[test]

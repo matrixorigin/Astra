@@ -19,6 +19,11 @@ use crate::cli::session::{
     session_continuation, session_restore_client, session_runtime::AdmittedAuth,
     session_state::SessionState,
 };
+use crate::cli::stream::stream_render::{
+    agent_control_action, agent_control_label, agent_id_from_args, agent_id_from_output,
+    normalized_server_tool_completion_status, server_tool_completion_output,
+    server_tool_start_fields,
+};
 
 use astra_turn_types::{ArtifactPublicationResult, ArtifactPublicationV1, CanonicalTokenUsage};
 
@@ -106,6 +111,17 @@ impl ReconnectProjection<'_> {
         self.pending_explain.take().map(|(_, run)| run)
     }
 
+    fn take_pending_run_if_ready(&mut self) -> Option<RecoveredRun> {
+        let now = tokio::time::Instant::now();
+        let ready = self
+            .pending_explain
+            .as_ref()
+            .is_some_and(|(deadline, run)| {
+                *deadline <= now || self.publication_for(&run.terminal).is_some()
+            });
+        if ready { self.take_pending_run() } else { None }
+    }
+
     async fn finish_explain(
         &mut self,
         terminal: Option<&DurableRunTerminal>,
@@ -153,7 +169,9 @@ fn check_http_status(
     token: &str,
     rejected: &mut Option<String>,
 ) -> Result<(), String> {
-    if status == 401 && rejected.is_none() {
+    // Refresh once per rejected bearer. Keeping the last token allows a later
+    // rotation to be rejected and refreshed without retrying the same token.
+    if status == 401 && rejected.as_deref() != Some(token) {
         *rejected = Some(token.to_owned());
         Ok(())
     } else if matches!(status, 408 | 429 | 500..=599) {
@@ -165,7 +183,7 @@ fn check_http_status(
     }
 }
 
-const RECONNECT_STATE_INTERVAL: Duration = Duration::from_secs(5);
+const DESCENDANT_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OBSERVATION_TIME: Duration = Duration::from_secs(10 * 60);
 // The Server's live attachment waits up to five seconds for publication.
 const EXPLAIN_RECONNECT_GRACE: Duration = Duration::from_secs(10);
@@ -233,7 +251,7 @@ async fn reconcile_descendant_waits(
     stop_hint: &str,
 ) -> Result<bool, String> {
     let Ok(Ok(tree)) = tokio::time::timeout(
-        RECONNECT_STATE_INTERVAL,
+        DESCENDANT_STATE_TIMEOUT,
         api.get_session_run_tree(Some(token), session_id, 200),
     )
     .await
@@ -261,6 +279,68 @@ async fn retry_after_disconnect(delay: &mut Duration) {
     *delay = (*delay * 2).min(Duration::from_secs(5));
 }
 
+async fn retry_before_report_deadline(delay: &mut Duration, projection: &ReconnectProjection<'_>) {
+    if let Some((deadline, _)) = projection.pending_explain.as_ref() {
+        let _ = tokio::time::timeout_at(*deadline, retry_after_disconnect(delay)).await;
+    } else {
+        retry_after_disconnect(delay).await;
+    }
+}
+
+fn commit_root_cursor(cursor: &mut u32, delay: &mut Duration, index: u32) -> Result<(), String> {
+    *cursor = index
+        .checked_add(1)
+        .ok_or_else(|| "The task event cursor overflowed.".to_owned())?;
+    *delay = Duration::from_millis(250);
+    Ok(())
+}
+
+fn recovered_tool_completion_events(event: &serde_json::Value) -> Vec<StreamEvent> {
+    let Some((Some(tool_use_id), name, args)) = server_tool_start_fields(event) else {
+        return Vec::new();
+    };
+    let output = server_tool_completion_output(event);
+    let status = normalized_server_tool_completion_status(&name, &args, event, &output);
+    let duration_ms = event
+        .get("duration_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let description = name.clone();
+    let parent_tool_use_id = event
+        .get("parent_tool_use_id")
+        .and_then(serde_json::Value::as_str)
+        .map(ToString::to_string);
+    let mut recovered = Vec::with_capacity(2);
+
+    if parent_tool_use_id.is_none()
+        && name == "agent"
+        && let Some(action) = agent_control_action(&args)
+    {
+        recovered.push(StreamEvent::AgentControlCompleted {
+            action: action.to_string(),
+            label: agent_control_label(&args, description.clone()),
+            status: status.clone(),
+            duration_ms,
+            output: Some(output.clone()),
+            tool_use_id: tool_use_id.clone(),
+            agent_id: agent_id_from_output(&output).or_else(|| agent_id_from_args(&args)),
+        });
+    }
+
+    recovered.push(StreamEvent::ToolCompleted {
+        name,
+        description,
+        status,
+        duration_ms,
+        output_summary: None,
+        output: Some(output),
+        tool_use_id,
+        parent_tool_use_id,
+        server_terminal: None,
+    });
+    recovered
+}
+
 async fn observe(
     api: &ThinClient,
     session_id: &str,
@@ -278,27 +358,46 @@ async fn observe(
     let mut paused = false;
     let mut usage = None;
     let mut checked_interactions_through = 0;
-    let mut next_state_check = tokio::time::Instant::now();
-    let mut unchecked_tree = false;
     let mut pending_tools = HashMap::<String, HashSet<String>>::new();
     loop {
+        if let Some(run) = projection.take_pending_run_if_ready() {
+            return Ok(run);
+        }
+        let token_timeout =
+            projection
+                .pending_explain
+                .as_ref()
+                .map_or(Duration::from_secs(30), |(deadline, _)| {
+                    Duration::from_secs(30)
+                        .min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+                });
         let token = match tokio::time::timeout(
-            Duration::from_secs(30),
+            token_timeout,
             auth.access_token_result(&api, rejected.as_deref()),
         )
         .await
         {
             Ok(Ok(token)) => token,
             Ok(Err(error)) if error.is_transient() => {
-                retry_after_disconnect(&mut delay).await;
+                retry_before_report_deadline(&mut delay, projection).await;
                 continue;
             }
+            Err(_) if projection.pending_explain.is_some() => {
+                return Ok(projection
+                    .take_pending_run()
+                    .expect("pending Explain retains the confirmed terminal"));
+            }
             Err(_) if matches!(tokio::time::timeout(Duration::from_secs(1), auth.can_retry_after_timeout()).await, Ok(true)) => {
-                retry_after_disconnect(&mut delay).await;
+                retry_before_report_deadline(&mut delay, projection).await;
                 continue;
             }
             Err(_) => return Err("Could not confirm sign-in for the original task. Use /session status after checking your connection.".into()),
-            Ok(Err(error)) => return Err(error.user_warning().trim().to_owned()),
+            Ok(Err(error)) => {
+                if let Some(run) = projection.take_pending_run() {
+                    return Ok(run);
+                }
+                return Err(error.user_warning().trim().to_owned());
+            }
         };
         let starting_cursor = cursor;
         let mut stream = Box::pin(api.observe_run(run_id, cursor, &token));
@@ -314,45 +413,27 @@ async fn observe(
             if wait.is_zero() {
                 break;
             }
-            let frame = if connected && projection.pending_explain.is_none() {
-                match tokio::time::timeout_at(next_state_check.min(idle_deadline), stream.next())
-                    .await
-                {
-                    Ok(frame) => frame,
-                    Err(_) if tokio::time::Instant::now() >= idle_deadline => break,
-                    Err(_) => {
-                        if pending_tools.values().any(|requests| !requests.is_empty()) {
-                            return Err(unconfirmed_tool_hint(projection));
-                        }
-                        let verified = reconcile_descendant_waits(
-                            &api,
-                            &token,
-                            session_id,
-                            run_id,
-                            &projection.stop_hint,
-                        )
-                        .await?;
-                        if unchecked_tree && !verified {
-                            return Err(format!(
-                                "Astra could not verify whether a child task needs your input. {}",
-                                projection.stop_hint,
-                            ));
-                        }
-                        unchecked_tree = !verified;
-                        next_state_check = tokio::time::Instant::now() + RECONNECT_STATE_INTERVAL;
-                        continue;
-                    }
+            let (frame, timed_out) = if connected && projection.pending_explain.is_none() {
+                match tokio::time::timeout_at(idle_deadline, stream.next()).await {
+                    Ok(frame) => (frame, false),
+                    Err(_) => (None, true),
                 }
             } else {
-                tokio::time::timeout(wait, stream.next())
-                    .await
-                    .ok()
-                    .flatten()
+                match tokio::time::timeout(wait, stream.next()).await {
+                    Ok(frame) => (frame, false),
+                    Err(_) => (None, true),
+                }
             };
             let Some(frame) = frame else {
-                if connected && pending_tools.values().any(|requests| !requests.is_empty()) {
+                if timed_out
+                    && connected
+                    && projection.pending_explain.is_none()
+                    && pending_tools.values().any(|requests| !requests.is_empty())
+                {
                     return Err(unconfirmed_tool_hint(projection));
                 }
+                // EOF only ends this attachment. Keep the durable tool request and
+                // committed cursor for a read-only reattachment of the same run.
                 break;
             };
             idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
@@ -370,17 +451,17 @@ async fn observe(
                             .into(),
                     );
                 }
-                Ok(RunStreamFrame::End { .. })
-                    if pending_tools.values().any(|requests| !requests.is_empty()) =>
-                {
-                    return Err(unconfirmed_tool_hint(projection));
-                }
                 Ok(RunStreamFrame::End { .. }) | Err(ThinClientError::Http(_)) => break,
-                Err(_) if projection.pending_explain.is_some() => break,
                 Err(ThinClientError::Api { status, .. }) => {
-                    check_http_status(status.as_u16(), &token, &mut rejected)?;
+                    if let Err(error) = check_http_status(status.as_u16(), &token, &mut rejected) {
+                        if let Some(run) = projection.take_pending_run() {
+                            return Ok(run);
+                        }
+                        return Err(error);
+                    }
                     break;
                 }
+                Err(_) if projection.pending_explain.is_some() => break,
                 Err(_) => {
                     return Err("The Server returned an unreadable task observation. Use /session status for the original task.".into());
                 }
@@ -390,9 +471,8 @@ async fn observe(
                 if event["session_id"] != session_id || event["run_id"] != run_id {
                     return Err("The Server returned a different task while reconnecting.".into());
                 }
-                connected = true;
-                if tokio::time::Instant::now() >= next_state_check {
-                    unchecked_tree = !reconcile_descendant_waits(
+                if !connected {
+                    let tree_complete = reconcile_descendant_waits(
                         &api,
                         &token,
                         session_id,
@@ -400,19 +480,38 @@ async fn observe(
                         &projection.stop_hint,
                     )
                     .await?;
-                    next_state_check = tokio::time::Instant::now() + RECONNECT_STATE_INTERVAL;
+                    if !tree_complete {
+                        tracing::debug!(
+                            session_id,
+                            run_id,
+                            "child task snapshot unavailable or truncated; relying on observed interactions"
+                        );
+                    }
+                    connected = true;
                 }
                 continue;
             }
             let event_run = event["run_id"].as_str();
             let child_event = event_run.is_some_and(|id| id != run_id);
             if kind == Some("error") && !child_event {
+                let status = event["http_status"]
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok());
+                if status == Some(401) {
+                    if let Err(error) = check_http_status(401, &token, &mut rejected) {
+                        if let Some(run) = projection.take_pending_run() {
+                            return Ok(run);
+                        }
+                        return Err(error);
+                    }
+                    break;
+                }
                 if projection.pending_explain.is_some() {
                     break;
                 }
                 if event["code"] == "stream_observation_interrupted"
                     && event["error_kind"] == "stream_transport"
-                    && event.get("http_status").is_none()
+                    && status.is_none()
                     && event["run_id"] == run_id
                 {
                     let diagnostic = astra_logging::redact_known_secret_patterns(
@@ -426,12 +525,9 @@ async fn observe(
                     );
                     break;
                 }
-                let status = event["http_status"]
-                    .as_u64()
-                    .and_then(|n| u16::try_from(n).ok())
-                    .ok_or(
-                        "The Server could not reopen this task. Use /session status for details.",
-                    )?;
+                let status = status.ok_or(
+                    "The Server could not reopen this task. Use /session status for details.",
+                )?;
                 check_http_status(status, &token, &mut rejected)?;
                 break;
             }
@@ -551,6 +647,11 @@ async fn observe(
                     {
                         requests.remove(call_id);
                     }
+                    if !child_event {
+                        for completion in recovered_tool_completion_events(&event) {
+                            projection.send(completion).await?;
+                        }
+                    }
                 }
                 Some("run_finished" | "run_resumed") => {
                     if let Some(owner) = event_run {
@@ -561,12 +662,6 @@ async fn observe(
             }
             if child_event {
                 continue;
-            }
-            if let Some(index) = index {
-                cursor = index
-                    .checked_add(1)
-                    .ok_or("The task event cursor overflowed.")?;
-                delay = Duration::from_millis(250);
             }
             match kind {
                 Some("warning" | "user_intent_applied" | "user_intent_returned") => {
@@ -612,6 +707,9 @@ async fn observe(
             }
             if event_run != Some(run_id) || index.is_none() || projection.pending_explain.is_some()
             {
+                if let Some(index) = index {
+                    commit_root_cursor(&mut cursor, &mut delay, index)?;
+                }
                 continue;
             }
             match kind {
@@ -633,6 +731,9 @@ async fn observe(
                         .ok_or("The Server did not confirm the task outcome.")?;
                     if outcome.status == DurableRunTerminalStatus::Paused {
                         paused = true;
+                        let index =
+                            index.ok_or("The Server returned an unindexed task terminal.")?;
+                        commit_root_cursor(&mut cursor, &mut delay, index)?;
                         continue;
                     }
                     if outcome.owner_generation.is_none() {
@@ -658,9 +759,29 @@ async fn observe(
                 Some("run_waiting") if event["execution_live"] == false => paused = true,
                 _ => {}
             }
+            if let Some(index) = index {
+                commit_root_cursor(&mut cursor, &mut delay, index)?;
+            }
         }
-        if let Some(run) = projection.take_pending_run() {
-            return Ok(run);
+        // An EOF after the terminal is not publication proof. Reattach until the
+        // matching report arrives or the bounded grace period expires.
+        let pending_report_deadline = projection
+            .pending_explain
+            .as_ref()
+            .map(|(deadline, _)| *deadline);
+        let pending_report_ready = projection
+            .pending_explain
+            .as_ref()
+            .is_some_and(|(_, run)| projection.publication_for(&run.terminal).is_some());
+        let now = tokio::time::Instant::now();
+        if pending_report_ready || pending_report_deadline.is_some_and(|deadline| deadline <= now) {
+            return projection.take_pending_run().ok_or_else(|| {
+                "The confirmed task result was lost while waiting for its report.".into()
+            });
+        }
+        if let Some(deadline) = pending_report_deadline {
+            let _ = tokio::time::timeout_at(deadline, retry_after_disconnect(&mut delay)).await;
+            continue;
         }
         if cursor > starting_cursor {
             continue;
