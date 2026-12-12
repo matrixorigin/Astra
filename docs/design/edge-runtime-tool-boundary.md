@@ -96,8 +96,11 @@ preserving the observed execution result. The task's output can be evicted
 under the existing retention budget or become unavailable after session close.
 
 When a different run queues independently executable work on the same stream,
-the CLI can release a retained foreground wait. The original command keeps its
-task ID, owner and deadline. Each request still passes the ordinary approval
+the CLI can release a retained foreground wait. The same rule applies when
+the work arrives in one read or during command preparation, including for
+child runs without foreground UI. A batch with multiple wait owners cannot
+be released as a group. The original command keeps its task ID, owner and
+deadline. Each request still passes the ordinary approval
 and execution gates. A release never grants permission or cancels a command.
 Large task output previews put observation status, the cursor if available,
 and other control fields before a bounded log sample.
