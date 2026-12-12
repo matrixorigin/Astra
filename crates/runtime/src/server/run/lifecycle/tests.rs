@@ -1795,6 +1795,7 @@ async fn run_admission_preserves_mixed_capabilities_and_resolved_executor() {
                 None,
                 Some(&bindings),
                 &constraints,
+                None,
             )
             .unwrap();
         let initial = (bindings, facts);
@@ -13851,6 +13852,31 @@ async fn retained_context_capacity_failure_replays_the_admitted_stream_terminal(
 
     let mut service = db_backed_test_service(&pool, "capacity-pod");
     let llm = spawn_gated_terminal_test_llm().await;
+    let malformed_input = "Reject this workspace-backed input.";
+    let mut invalid = test_request(malformed_input);
+    invalid.session_id = Some(session.clone());
+    invalid.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
+        kind: astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox,
+        display_name: None,
+        root: None,
+        source: None,
+        authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
+    });
+    invalid.parts =
+        vec![json!({"type":"image_url","image_url":{"url":"data:image/png;base64,!!"}})];
+    let invalid_error = err(service.stream_chat(user.clone(), invalid).await);
+    assert_eq!(
+        invalid_error.1.0.error_code.as_deref(),
+        Some("invalid_image_part")
+    );
+    assert!(
+        service
+            .list_session_runs(user.clone(), session.clone(), 5)
+            .await
+            .unwrap()
+            .runs
+            .is_empty()
+    );
     let first_input = "Recover this accepted input.";
     let request = gated_chat_request(&llm, first_input, &session);
     let mut limits = super::canonical_session_admission_limits();
@@ -13890,6 +13916,21 @@ async fn retained_context_capacity_failure_replays_the_admitted_stream_terminal(
         "capacity rejection precedes provider I/O"
     );
 
+    let background_input = "Remember the accepted background input.";
+    let background_request = gated_chat_request(&llm, background_input, &session);
+    let mut background_limits = super::canonical_session_admission_limits();
+    background_limits.per_owner.context_tokens = super::root_admission_work(
+        0,
+        super::fresh_request_admission_bytes(&background_request).unwrap(),
+        0,
+    )
+    .context_tokens;
+    service.weighted_admission =
+        astra_services::WeightedAdmissionController::new(background_limits).unwrap();
+    let background = ok(service.create_run(user.clone(), background_request).await);
+    assert_eq!(background.session_id, session);
+    assert_eq!(background.status, "failed");
+    assert_ne!(background.run_id, attached.run_id);
     service.weighted_admission = astra_services::WeightedAdmissionController::new(
         super::canonical_session_admission_limits(),
     )
@@ -13925,7 +13966,12 @@ async fn retained_context_capacity_failure_replays_the_admitted_stream_terminal(
         .filter(|message| message["role"] == "user")
         .map(|message| message["content"].clone())
         .collect();
-    let expected = [json!(first_input), json!(follow_up_text)];
+    let expected = [
+        json!(first_input),
+        json!(background_input),
+        json!(follow_up_text),
+    ];
+    assert!(recovered.iter().all(|content| content != malformed_input));
     assert!(
         recovered
             .iter()
@@ -13934,6 +13980,7 @@ async fn retained_context_capacity_failure_replays_the_admitted_stream_terminal(
         "{recovered:?}"
     );
     cleanup_lifecycle_run_fixture(&pool, &user, &follow_up_id).await;
+    cleanup_lifecycle_run_fixture(&pool, &user, &background.run_id).await;
     cleanup_lifecycle_run_fixture(&pool, &user, &attached.run_id).await;
     cleanup_lifecycle_execution_binding(&pool, &key).await;
     crate::server::run::cleanup_run_session_fixture(&pool, &user, &session).await;
@@ -22468,6 +22515,7 @@ fn restored_measured_input_wait_state(
             None,
             None,
             &constraints,
+            None,
         )
         .unwrap();
     facts.original = serde_json::from_value(wire).unwrap();
@@ -32580,6 +32628,7 @@ fn build_initial_state_shared_assembly_preserves_supplied_execution_facts() {
             None,
             None,
             &constraints,
+            None,
         )
         .unwrap();
     let messages = vec![
@@ -34206,6 +34255,7 @@ fn execution_preparation_rejects_invalid_verification_configuration() {
         Some(dir.path()),
         Some(&bindings),
         &RequestConstraints::default(),
+        None,
     );
 
     let (status, Json(error)) = result.err().expect("invalid hooks must stop preparation");
@@ -34319,6 +34369,7 @@ fn execution_preparation_rejects_unbound_or_conflicting_completion_sources() {
             workspace,
             bindings,
             &RequestConstraints::default(),
+            None,
         );
         let (status, Json(error)) = result.err().unwrap_or_else(|| panic!("{name} accepted"));
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");

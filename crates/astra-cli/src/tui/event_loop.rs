@@ -11203,7 +11203,8 @@ pub(crate) async fn run_tui_session(
                                 continue;
                             }
                             let request_id = uuid::Uuid::now_v7().to_string();
-                            state.clipboard_image_request_id = Some(request_id.clone());
+                            let draft_revision = bottom_pane.composer.draft_revision();
+                            state.clipboard_image_request_id = Some((request_id.clone(), draft_revision));
                             let session_id = state.session_id.clone();
                             let attachment_epoch = state.session_attachment_epoch;
                             let draft_text = bottom_pane.composer.text().to_string();
@@ -11237,7 +11238,7 @@ pub(crate) async fn run_tui_session(
                                     request_id,
                                     session_id,
                                     attachment_epoch,
-                                    draft_text,
+                                    draft_revision,
                                     original_parts,
                                     model_name,
                                     offering_id,
@@ -11359,6 +11360,15 @@ pub(crate) async fn run_tui_session(
                             &mut bottom_pane,
                             &frame_requester,
                         ) {
+                            continue;
+                        }
+                        if crate::tui::multimodal::clipboard_image_paste_blocks_submission(state.clipboard_image_request_id.as_ref().map(|(_, revision)| *revision), &bottom_pane, key) {
+                            chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                "Wait for the clipboard image to finish loading, then send your draft.",
+                            ));
+                            let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                            flush_chat_widget(&mut guard, &mut chat_widget, width);
+                            frame_requester.schedule_frame();
                             continue;
                         }
                         let bottom_pane_action = if runtime_notification_submission
@@ -12089,6 +12099,7 @@ pub(crate) async fn run_tui_session(
                                         let turn_session_id = state.session_id.clone();
                                         let turn_worktree_owner = state.worktree_owner.clone();
                                         let turn_session_attachment_epoch = state.session_attachment_epoch;
+                                        let pending_clipboard_draft_revision = state.clipboard_image_request_id.as_ref().map(|(_, revision)| *revision);
                                         let mut live_session_attachment_epoch = turn_session_attachment_epoch;
                                         let native_delivery_refresh = state.native_delivery_refresh_handle();
                                         let turn_permission_policy = state.perm_manager.subscribe_permission_policy();
@@ -12721,6 +12732,15 @@ pub(crate) async fn run_tui_session(
                                                             // During turn: composer stays usable.
                                                             // Enter queues a user intent against the active run.
                                                             // Ctrl+C interrupts.
+                                                            if crate::tui::multimodal::clipboard_image_paste_blocks_submission(pending_clipboard_draft_revision, &bottom_pane, k) {
+                                                                chat_widget.commit_system(history_cell::system::SystemCell::info(
+                                                                    "Wait for the clipboard image to finish loading, then send your draft.",
+                                                                ));
+                                                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+                                                                flush_chat_widget(&mut guard, &mut chat_widget, width);
+                                                                frame_requester.schedule_frame();
+                                                                continue;
+                                                            }
                                                             let action = bottom_pane.handle_session_key_at(k, input_at, chat_widget.history());
                                                             if queue_explicit_active_followup(
                                                                 &action,

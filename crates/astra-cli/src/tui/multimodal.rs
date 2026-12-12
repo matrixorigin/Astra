@@ -100,6 +100,27 @@ pub(crate) async fn attach_clipboard_image(
     ))
 }
 
+/// Refuse explicit submission while this composer draft still owns an
+/// outstanding image paste. The key is consumed before moving text to history.
+pub(crate) fn clipboard_image_paste_blocks_submission(
+    draft_revision: Option<u64>,
+    pane: &crate::tui::bottom_pane::BottomPane,
+    key: crossterm::event::KeyEvent,
+) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let submit = match key.code {
+        KeyCode::Enter => !key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT),
+        KeyCode::Char('q' | 'Q') => key.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
+    };
+    submit
+        && !pane.has_active_view()
+        && !pane.composer.is_browsing_history()
+        && draft_revision == Some(pane.composer.draft_revision())
+}
+
 pub(crate) fn apply_clipboard_image_read(
     state: &mut crate::cli::session::session_state::SessionState,
     pane: &mut crate::tui::bottom_pane::BottomPane,
@@ -114,12 +135,19 @@ pub(crate) fn apply_clipboard_image_read(
         || !event.is_current(
             state.session_id.as_deref(),
             state.session_attachment_epoch,
-            &pane.composer.text(),
+            pane.composer.draft_revision(),
             &state.pending_image_parts,
-            state.clipboard_image_request_id.as_deref(),
+            state
+                .clipboard_image_request_id
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
         )
     {
-        if state.clipboard_image_request_id.as_deref() == Some(event.request_id.as_str()) {
+        if state
+            .clipboard_image_request_id
+            .as_ref()
+            .is_some_and(|(id, _)| id == &event.request_id)
+        {
             state.clipboard_image_request_id = None;
         }
         return crate::tui::history_cell::system::SystemCell::info(
@@ -313,12 +341,12 @@ mod review_tests {
         let mut pane = crate::tui::bottom_pane::BottomPane::new();
         let part =
             json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
-        state.clipboard_image_request_id = Some("paste".into());
+        state.clipboard_image_request_id = Some(("paste".into(), pane.composer.draft_revision()));
         let event = crate::tui::event::ClipboardImageReadEvent {
             request_id: "paste".into(),
             session_id: None,
             attachment_epoch: state.session_attachment_epoch,
-            draft_text: String::new(),
+            draft_revision: pane.composer.draft_revision(),
             original_parts: Vec::new(),
             model_name: None,
             offering_id: None,
@@ -330,7 +358,7 @@ mod review_tests {
             request_id: "paste".into(),
             session_id: None,
             attachment_epoch: state.session_attachment_epoch,
-            draft_text: String::new(),
+            draft_revision: pane.composer.draft_revision(),
             original_parts: Vec::new(),
             model_name: None,
             offering_id: None,
@@ -339,7 +367,7 @@ mod review_tests {
         assert!(state.pending_image_parts.is_empty());
         assert!(state.draft_image_marker.is_none());
         state.model = None;
-        state.clipboard_image_request_id = Some("paste".into());
+        state.clipboard_image_request_id = Some(("paste".into(), pane.composer.draft_revision()));
         let _ = apply_clipboard_image_read(&mut state, &mut pane, event);
         let draft = pane.composer.clear_and_submit();
         assert!(draft.contains(state.draft_image_marker.as_deref().unwrap()));
@@ -360,6 +388,57 @@ mod review_tests {
         assert_eq!(pane.composer.text(), draft);
         state.bind_image_submission_for_turn(Some("retry"));
         assert_eq!(state.image_parts_for_turn(), vec![part]);
+    }
+
+    #[test]
+    fn pending_image_paste_follows_edits_and_blocks_submit_until_it_finishes() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut state = crate::SessionState::default();
+        let mut pane = crate::tui::bottom_pane::BottomPane::new();
+        pane.composer.set_text("Describe");
+        let revision = pane.composer.draft_revision();
+        state.clipboard_image_request_id = Some(("paste".into(), revision));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        pane.composer.handle_paste(" this");
+        assert_eq!(pane.composer.text(), "Describe this");
+        assert!(clipboard_image_paste_blocks_submission(
+            Some(revision),
+            &pane,
+            enter
+        ));
+        assert!(!clipboard_image_paste_blocks_submission(
+            Some(revision),
+            &pane,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+        ));
+        let part =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        let part_event = || crate::tui::event::ClipboardImageReadEvent {
+            request_id: "paste".into(),
+            session_id: None,
+            attachment_epoch: 0,
+            draft_revision: revision,
+            original_parts: Vec::new(),
+            model_name: None,
+            offering_id: None,
+            result: Ok((vec![part.clone()], "attached".into())),
+        };
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, part_event());
+        assert_eq!(state.pending_image_parts, vec![part.clone()]);
+        assert!(pane.composer.text().contains("Describe this"));
+        assert!(state.clipboard_image_request_id.is_none());
+
+        state.pending_image_parts.clear();
+        state.clipboard_image_request_id = Some(("paste".into(), revision));
+        pane.composer.set_text("A replacement draft");
+        assert!(!clipboard_image_paste_blocks_submission(
+            Some(revision),
+            &pane,
+            enter
+        ));
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, part_event());
+        assert!(state.pending_image_parts.is_empty());
+        assert_eq!(pane.composer.text(), "A replacement draft");
     }
 
     #[test]

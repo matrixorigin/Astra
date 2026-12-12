@@ -77,6 +77,7 @@ pub(crate) struct ChatComposer {
     /// color so the user gets instant visual feedback that the message
     /// was accepted.
     last_submit_at: Option<Instant>,
+    draft_revision: u64,
     /// On-disk history file. `None` when the home dir is undetermined
     /// (keeps the struct usable in tests without touching the FS).
     history_path: Option<PathBuf>,
@@ -116,6 +117,7 @@ impl ChatComposer {
             pasted_blobs: Vec::new(),
             paste_counter: 0,
             last_submit_at: None,
+            draft_revision: 0,
             history_path,
             file_writer: None,
         }
@@ -188,6 +190,10 @@ impl ChatComposer {
             .is_some_and(|search| search.query.is_some())
     }
 
+    pub(crate) fn draft_revision(&self) -> u64 {
+        self.draft_revision
+    }
+
     pub fn clear_and_submit(&mut self) -> String {
         let raw = self.textarea.text().to_string();
         let expanded = self.expand_pastes(&raw).into_owned();
@@ -203,6 +209,7 @@ impl ChatComposer {
             self.history.push(expanded.clone());
             self.persist_entry(&expanded);
         }
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.textarea.clear();
         self.history_search = None;
         self.history_entry = None;
@@ -221,6 +228,7 @@ impl ChatComposer {
     /// Transfer all unsent editing content before clearing its history/paste
     /// state. An unchanged recalled entry remains available in history.
     pub(crate) fn take_recoverable_drafts(&mut self) -> Vec<String> {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.cancel_history_search();
         let raw = self.textarea.take_text();
         let visible = self.expand_pastes(&raw).into_owned();
@@ -246,6 +254,7 @@ impl ChatComposer {
     pub(super) fn clear_draft_at(&mut self, now: Instant) {
         self.cancel_history_search_at(now);
         self.textarea.cancel_pending_paste_at(now);
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.textarea.clear();
         self.history_entry = None;
         self.draft = None;
@@ -441,6 +450,7 @@ impl ChatComposer {
     }
 
     pub fn set_text(&mut self, text: &str) {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.cancel_history_search();
         self.textarea.set_text(text);
     }
@@ -815,6 +825,7 @@ impl ChatComposer {
                 .into_iter()
                 .collect()
         };
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.textarea.set_text(&text);
         self.history_entry = Some(entry);
         Some(drafts)
@@ -1015,6 +1026,7 @@ impl ChatComposer {
         };
         self.history_search = None;
         self.history_entry = Some(HistoryEntry::Local(index));
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.textarea.set_text(&self.history[index]);
     }
 
@@ -1022,6 +1034,7 @@ impl ChatComposer {
         let Some(index) = self.browsed_history_index().map(|index| index + 1) else {
             return;
         };
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         if let Some(text) = self.history.get(index) {
             self.history_entry = Some(HistoryEntry::Local(index));
             self.textarea.set_text(text);

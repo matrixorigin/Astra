@@ -18,7 +18,7 @@ pub(crate) struct ClipboardImageReadEvent {
     pub(crate) request_id: String,
     pub(crate) session_id: Option<String>,
     pub(crate) attachment_epoch: u64,
-    pub(crate) draft_text: String,
+    pub(crate) draft_revision: u64,
     pub(crate) original_parts: Vec<serde_json::Value>,
     pub(crate) model_name: Option<String>,
     pub(crate) offering_id: Option<String>,
@@ -30,14 +30,14 @@ impl ClipboardImageReadEvent {
         &self,
         session_id: Option<&str>,
         attachment_epoch: u64,
-        draft_text: &str,
+        draft_revision: u64,
         pending_parts: &[serde_json::Value],
         active_request_id: Option<&str>,
     ) -> bool {
         active_request_id == Some(self.request_id.as_str())
             && self.session_id.as_deref() == session_id
             && self.attachment_epoch == attachment_epoch
-            && self.draft_text == draft_text
+            && self.draft_revision == draft_revision
             && self.original_parts == pending_parts
     }
 }
@@ -385,7 +385,7 @@ mod clipboard_image_event_tests {
             request_id: "request-a".into(),
             session_id: Some("session-a".into()),
             attachment_epoch: 1,
-            draft_text: "describe this".into(),
+            draft_revision: 2,
             original_parts: Vec::new(),
             model_name: None,
             offering_id: None,
@@ -418,27 +418,9 @@ mod clipboard_image_event_tests {
     #[test]
     fn stale_clipboard_completion_does_not_match_a_changed_draft_or_session() {
         let event = event();
-        assert!(event.is_current(
-            Some("session-a"),
-            1,
-            "describe this",
-            &[],
-            Some("request-a")
-        ));
-        assert!(!event.is_current(Some("session-a"), 1, "changed", &[], Some("request-a")));
-        assert!(!event.is_current(
-            Some("session-b"),
-            1,
-            "describe this",
-            &[],
-            Some("request-a")
-        ));
-        assert!(!event.is_current(
-            Some("session-a"),
-            1,
-            "describe this",
-            &[],
-            Some("request-b")
-        ));
+        assert!(event.is_current(Some("session-a"), 1, 2, &[], Some("request-a")));
+        assert!(!event.is_current(Some("session-a"), 1, 3, &[], Some("request-a")));
+        assert!(!event.is_current(Some("session-b"), 1, 2, &[], Some("request-a")));
+        assert!(!event.is_current(Some("session-a"), 1, 2, &[], Some("request-b")));
     }
 }

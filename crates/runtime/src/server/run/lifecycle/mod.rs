@@ -5423,6 +5423,7 @@ enum NewRunPreparation {
     Existing {
         run_id: String,
     },
+    Failed(ChatRunRecord),
 }
 
 type SpawnToolExecutorPublication =
@@ -12707,6 +12708,7 @@ impl AgenticRunLifecycleService {
             workspace_override,
             execution_bindings,
             &request_constraints,
+            None,
         )?;
         let environment = self.assemble_loop_environment(
             user_id,
@@ -12736,6 +12738,7 @@ impl AgenticRunLifecycleService {
         workspace_override: Option<&std::path::Path>,
         execution_bindings: Option<&ExecutionBindingSnapshot>,
         request_constraints: &RequestConstraints,
+        initial_user_content: Option<Value>,
     ) -> Result<LoopExecutionFacts, (StatusCode, Json<ErrorResponse>)> {
         use astra_turn_core::chat_turn_heuristics::infer_task_execution_profile;
         use astra_turn_core::stop_hooks_yaml::{
@@ -12743,11 +12746,14 @@ impl AgenticRunLifecycleService {
         };
 
         let prompt_user_message = request.message.trim().to_string();
-        let prompt_user_content = crate::server::model_execution_admission::initial_user_content(
-            &prompt_user_message,
-            &request.parts,
-            request.admitted_model_execution.as_ref(),
-        )?;
+        let prompt_user_content = match initial_user_content {
+            Some(content) => content,
+            None => crate::server::model_execution_admission::initial_user_content(
+                &prompt_user_message,
+                &request.parts,
+                request.admitted_model_execution.as_ref(),
+            )?,
+        };
         let prompt_user_intent = request
             .user_intent
             .as_deref()
@@ -16109,11 +16115,15 @@ impl AgenticRunLifecycleService {
         create_session: Option<astra_services::runs::ChatSessionCreation<'_>>,
     ) -> Result<ChatRunRecord, (StatusCode, Json<ErrorResponse>)> {
         self.validate_attached_session_cursor(&user_id, &request)?;
-        let NewRunPreparation::Owned { execution, .. } = self
+        let execution = match self
             .prepare_new_owned_execution(user_id, request, None, false, create_session)
             .await?
-        else {
-            unreachable!("insert-only background start cannot replay")
+        {
+            NewRunPreparation::Owned { execution, .. } => execution,
+            NewRunPreparation::Failed(record) => return Ok(record),
+            NewRunPreparation::Existing { .. } => {
+                unreachable!("insert-only background start cannot replay")
+            }
         };
         let record = ChatRunRecord {
             session_id: execution.session_id.clone(),
@@ -16243,10 +16253,13 @@ impl AgenticRunLifecycleService {
             }
         };
         match prepared {
-            NewRunPreparation::Existing { .. } if chat_action.is_some() => {
+            NewRunPreparation::Existing { .. } | NewRunPreparation::Failed(_)
+                if chat_action.is_some() =>
+            {
                 Err(chat_action_already_admitted())
             }
-            NewRunPreparation::Existing { run_id } => {
+            NewRunPreparation::Existing { run_id }
+            | NewRunPreparation::Failed(ChatRunRecord { run_id, .. }) => {
                 self.stream_run_live(run_id, user_id, 0, RunAttachmentMode::UntilPause)
                     .await
             }
@@ -16312,6 +16325,16 @@ impl AgenticRunLifecycleService {
                 .is_some_and(|identity| identity.kind() == RunStartIdempotencyKind::ProviderTask))
         .then(|| request.clone());
         let request = self.prepare_chat_request(&user_id, request).await?;
+        // Image decoding and model capability validation precede the durable
+        // opening even when the execution environment is provisioned later.
+        let mut initial_user_content = Some(
+            crate::server::model_execution_admission::initial_user_content(
+                request.message.trim(),
+                &request.parts,
+                request.admitted_model_execution.as_ref(),
+            )?,
+        );
+
         let request_constraints = self
             .validate_request_constraints(&user_id, &request)
             .await?;
@@ -16421,6 +16444,7 @@ impl AgenticRunLifecycleService {
                             None,
                             Some(&bindings),
                             &request_constraints,
+                            initial_user_content.take(),
                         )?;
                         Some((bindings, facts))
                     }
@@ -16759,6 +16783,7 @@ impl AgenticRunLifecycleService {
                     cloud_workspace.as_deref().or(server_workspace.as_deref()),
                     execution_bindings.as_ref(),
                     &request_constraints,
+                    initial_user_content.take(),
                 )?;
                 (execution_bindings, facts)
             };
@@ -17465,7 +17490,7 @@ impl AgenticRunLifecycleService {
                     )
                     .await;
                 }
-                if committed && weighted_admission_rejected {
+                if committed {
                     // Preparation rejected the Run before any executor launched.
                     // The terminal event commit leaves its opening lease in
                     // place, so explicitly release this exact generation
@@ -17478,16 +17503,16 @@ impl AgenticRunLifecycleService {
                         .await
                     {
                         tracing::warn!(target: "astra_runtime::run_lifecycle", %run_id,
-                            error = %error, "failed to release lease after weighted admission rejection");
+                            error = %error, "failed to release lease after run preparation failure");
                     }
                 }
-                if committed
-                    && streaming
-                    && (weighted_admission_rejected || (attached && needs_context_repair))
-                {
-                    // This was an admitted Run. Replay its exact durable terminal
-                    // instead of returning a pre-admission-shaped SSE error.
-                    return Ok(NewRunPreparation::Existing { run_id });
+                if committed {
+                    return Ok(NewRunPreparation::Failed(ChatRunRecord {
+                        session_id,
+                        run_id,
+                        status: STATUS_FAILED.to_owned(),
+                        explain: None,
+                    }));
                 }
                 Err(error)
             }

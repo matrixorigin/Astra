@@ -486,7 +486,7 @@ pub(crate) struct SessionState {
     /// Attachments bound to one exact submission and its same-input retries.
     pub image_submission: Option<ImageSubmission>,
     pub turn_image_submission_id: Option<String>,
-    pub clipboard_image_request_id: Option<String>,
+    pub clipboard_image_request_id: Option<(String, u64)>,
     /// When set, `run_chat_turn` injects this channel into ChatTurnParams.
     pub tui_stream_event_tx: Option<crate::cli::chat_stream::StreamEventTx>,
     /// Live child-agent event lane; does not gate parent TurnComplete.
@@ -862,12 +862,12 @@ impl SessionState {
     /// session boundary to clear the asynchronously shared background-task view.
     pub fn reset_for_new_session(&mut self) {
         self.advance_session_attachment();
-        self.session_name = None;
         self.draft_image_marker = None;
         self.pending_image_parts.clear();
         self.image_submission = None;
         self.turn_image_submission_id = None;
         self.clipboard_image_request_id = None;
+        self.session_name = None;
         // A registry generation belongs to exactly one session. Old producers
         // may still be retiring after the bounded rebind deadline; replacing
         // the Arc keeps their late observations isolated from the new model
@@ -1425,7 +1425,7 @@ mod image_submission_reset_tests {
             parts: vec![serde_json::json!({"type": "image_url"})],
         });
         state.turn_image_submission_id = Some("turn-a".into());
-        state.clipboard_image_request_id = Some("request-a".into());
+        state.clipboard_image_request_id = Some(("request-a".into(), 0));
 
         state.reset_for_new_session();
         assert!(state.pending_image_parts.is_empty());
