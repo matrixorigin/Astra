@@ -705,3 +705,45 @@ test("a cancelled HTTP error decoder cannot publish into a later observation", a
   await connected;
   expect(events).toEqual([]);
 });
+
+test.each(["close", "abort", "heartbeat"])(
+  "%s releases an idle custom SSE response even when another consumer stays open",
+  async mode => {
+    vi.useFakeTimers();
+    const source = new ReadableStream<Uint8Array>();
+    const [body, other] = source.tee();
+    const external = new AbortController();
+    const events: StreamEvent[] = [];
+    const client = new SSEClient({
+      url: "https://example.test/events",
+      transport: async () => new Response(body),
+      signal: external.signal,
+      onEvent: event => events.push(event),
+      heartbeatTimeoutMs: 100,
+      maxRetries: 0,
+      requireTerminalEvent: true,
+    });
+    const settled = vi.fn();
+    const connected = client.connect().then(settled);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(body.locked).toBe(true);
+      if (mode === "close") client.close();
+      if (mode === "abort") external.abort();
+      await vi.advanceTimersByTimeAsync(mode === "heartbeat" ? 100 : 0);
+      expect(body.locked).toBe(false);
+      expect(settled).toHaveBeenCalledOnce();
+      if (mode === "heartbeat") {
+        expect(events).toMatchObject([{ type: "error", retryable: false,
+          message: "Connection timed out after 100ms without heartbeat" }]);
+      } else {
+        expect(events).toEqual([]);
+      }
+      await connected;
+    } finally {
+      client.close();
+      void other.cancel();
+      vi.useRealTimers();
+    }
+  },
+);
