@@ -173,12 +173,8 @@ pub(crate) enum SessionRunRetryHint {
 pub(crate) trait SessionRunObserver: Send + Sync {
     fn set_waiting(&self, session_id: &str, waiting: bool);
     fn request_session_refresh(&self, session_id: &str);
-    fn waiting_child_action_after(
-        &self,
-        session_id: &str,
-        root_id: &str,
-        after: Instant,
-    ) -> Option<&'static str>;
+    fn waiting_task_after(&self, session_id: &str, root_id: &str, after: Instant)
+    -> Option<String>;
     fn retry_hint_after(&self, session_id: &str, after: Instant) -> SessionRunRetryHint;
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool;
     fn retry_wakeup(&self) -> &tokio::sync::Notify;
@@ -221,7 +217,7 @@ pub(crate) struct TurnUsage {
     /// A provider usage attempt or unavailable capture was observed even if
     /// no numeric lane survived into the attribution projection.
     pub(crate) usage_observed: bool,
-    /// Complete server tool count for the root Run, including replayed calls.
+    /// Executions confirmed by the root Run ledger, including work missed during detach.
     pub(crate) confirmed_tool_count: Option<u32>,
 }
 
@@ -239,7 +235,7 @@ impl TurnUsage {
                 .observed_run_terminal
                 .as_ref()
                 .and_then(|_| result.canonical_tool_outcomes())
-                .map(|outcomes| outcomes.requested),
+                .map(|outcomes| outcomes.executed),
         };
         let usage_observed = result.token_usage_coverage.attempts > 0
             || result.token_usage_coverage.unavailable > 0
@@ -263,9 +259,8 @@ impl TurnUsage {
             confirmed_tool_count: partial
                 .observed_run_terminal
                 .as_ref()
-                .and(partial.tool_outcomes.as_ref())
-                .filter(|outcomes| outcomes.is_consistent())
-                .map(|outcomes| outcomes.requested),
+                .and_then(|_| partial.canonical_tool_outcomes())
+                .map(|outcomes| outcomes.executed),
         };
         let usage_observed = partial.token_usage_coverage.attempts > 0
             || partial.token_usage_coverage.unavailable > 0

@@ -13971,12 +13971,16 @@ pub(crate) async fn run_tui_session(
                                             | crate::cli::turn::turn_entry::InteractiveTurnOutcome::Failed(
                                                 usage,
                                             ),
-                                        ) => usage.clone().map(|usage| *usage),
+                                        ) => usage.as_deref(),
                                         _ => None,
                                     };
-                                    let primary_usage = turn_usage.as_ref().map_or_else(
+                                    let turn_tool_count = turn_usage
+                                        .and_then(|usage| usage.confirmed_tool_count)
+                                        .unwrap_or(turn_tool_count);
+                                    let turn_usage = turn_usage.filter(|usage| usage.usage_observed);
+                                    let primary_usage = turn_usage.map_or_else(
                                         Default::default,
-                                            |usage| {
+                                        |usage| {
                                             crate::cli::turn::turn_reporting::project_turn_usage(
                                                 &usage.usage_attribution,
                                                 usage.usage_observed,
@@ -14016,26 +14020,22 @@ pub(crate) async fn run_tui_session(
                                             // rewritten to zero.
                                             cache_read_tokens: turn_cache_read,
                                             cache_creation_tokens: turn_cache_creation,
-                                            model_name: turn_usage.as_ref().and_then(|usage| {
+                                            model_name: turn_usage.and_then(|usage| {
                                                 usage
                                                     .usage_attribution
                                                     .primary_model
                                                     .clone()
                                             }),
-                                            auxiliary_summary: turn_usage.as_ref().and_then(
+                                            auxiliary_summary: turn_usage.and_then(
                                                 |usage| usage.usage_attribution.auxiliary_summary(),
                                             ),
                                             input_usage_complete: primary_usage.input_complete,
                                             usage_partial: turn_usage
-                                                .as_ref()
                                                 .is_some_and(|_| {
                                                     primary_usage.observed && !primary_usage.complete
                                                 }),
-                                            tools: turn_usage.as_ref()
-                                                .and_then(|usage| usage.confirmed_tool_count)
-                                                .unwrap_or(turn_tool_count),
-                                            cumulative_tokens: turn_usage.as_ref()
-                                                .filter(|usage| usage.usage_observed).map(|_| {
+                                            tools: turn_tool_count,
+                                            cumulative_tokens: turn_usage.map(|_| {
                                                 state
                                                     .total_prompt_tokens
                                                     .saturating_add(state.total_completion_tokens)
@@ -14045,8 +14045,6 @@ pub(crate) async fn run_tui_session(
                                                     .saturating_add(state.total_cache_read_tokens)
                                             }),
                                             cumulative_cost_usd: turn_usage
-                                                .as_ref()
-                                                .filter(|usage| usage.usage_observed)
                                                 .and(state.total_session_cost),
                                         };
                                         if let Some(ev) = chat_widget::translate(

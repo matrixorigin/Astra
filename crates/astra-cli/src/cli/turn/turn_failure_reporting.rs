@@ -732,7 +732,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial] // The writer and the journal read both resolve the process-wide owner.
     fn report_turn_failure_persists_filtered_partial_metrics() {
         let qualified = session_journal::ToolOutcomeSummary {
             requested: 2,
@@ -841,7 +840,11 @@ mod tests {
             );
             assert_eq!(state.last_response.as_deref(), Some("Partial analysis"));
 
-            let events = session_journal::read_journal(&sid).unwrap();
+            let events = session_journal::read_journal_for_owner(
+                state.journal.as_ref().unwrap().owner_scope(),
+                &sid,
+            )
+            .unwrap();
             let persisted = events.last().expect("persisted turn_error");
             assert_eq!(persisted.tool_count, expected_count);
             assert_eq!(persisted.tool_outcomes, expected_outcomes);
@@ -894,11 +897,14 @@ mod tests {
             &mut crate::cli::ui_adapter::LineUiAdapter,
         );
 
-        let items = session_journal::read_journal(&sid)
-            .expect("journal should be readable")
-            .into_iter()
-            .filter_map(|event| event.transcript_item)
-            .collect::<Vec<_>>();
+        let items = session_journal::read_journal_for_owner(
+            state.journal.as_ref().unwrap().owner_scope(),
+            &sid,
+        )
+        .expect("journal should be readable")
+        .into_iter()
+        .filter_map(|event| event.transcript_item)
+        .collect::<Vec<_>>();
         assert_eq!(items.len(), 3);
         assert!(items.iter().all(|item| item.run_id == "run-root-failure-1"));
         assert_eq!(

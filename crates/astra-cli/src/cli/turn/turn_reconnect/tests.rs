@@ -236,11 +236,16 @@ async fn overlapping_child_hints_can_each_be_confirmed_without_a_tree() {
 }
 
 #[tokio::test]
-async fn failed_or_pending_child_read_cannot_block_root_recovery() {
+async fn failed_or_pending_status_read_cannot_block_root_recovery() {
     let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
-    let request = json!({"type":"approval_required","session_id":"child-session","run_id":"child"});
     let done = json!({"type":"run_finished","index":0,"run_id":"root","status":"completed","owner_generation":1});
-    for delay in [Duration::ZERO, Duration::from_secs(30)] {
+    for (id, delay) in [
+        ("root", Duration::ZERO),
+        ("root", Duration::from_secs(30)),
+        ("child", Duration::ZERO),
+        ("child", Duration::from_secs(30)),
+    ] {
+        let request = json!({"type":"approval_required","run_id":id});
         let server = MockServer::start().await;
         // Closing the first attachment gives the lookup a chance to start
         // during backoff. The next attachment must not wait for that lookup.
@@ -257,7 +262,7 @@ async fn failed_or_pending_child_read_cannot_block_root_recovery() {
                 .await;
         }
         Mock::given(method("GET"))
-            .and(path("/chat/runs/child"))
+            .and(path(format!("/chat/runs/{id}")))
             .respond_with(ResponseTemplate::new(503).set_delay(delay))
             .expect(1)
             .mount(&server)
@@ -268,7 +273,7 @@ async fn failed_or_pending_child_read_cannot_block_root_recovery() {
             observe(&api, "session", "root", &AdmittedAuth::new("test", None)),
         )
         .await
-        .expect("child read blocked the root")
+        .expect("status read blocked the root")
         .unwrap();
         assert_eq!(run.terminal.status, DurableRunTerminalStatus::Completed);
     }
@@ -1254,14 +1259,15 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     let ledger = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::new(
         run_id,
         1,
-        1,
-        1,
+        2,
+        2,
         0,
         astra_turn_types::tool_ledger_receipt::ToolLedgerResultClassCounts {
+            suppressed: 1,
             started_unknown: 1,
             ..Default::default()
         },
-        1,
+        2,
         "a".repeat(64),
         true,
     );

@@ -559,12 +559,15 @@ failure and retains its local exclusion until its own authority settles.
 During interactive CLI recovery, replayed requests prompt a check of the
 Run's current wait. Child prompts may be absent from the root journal.
 After the first verified attachment, the CLI follows confirmed Session tree
-reads across reconnects and backoff. A live child prompt can trigger one
-in-flight status check alongside the root stream. A slow or failed child
-read cannot delay the root answer. Overlapping hints, inconclusive reads and
-stream gaps request a coalesced refresh from the existing Session observer.
+reads across reconnects and backoff. Ready root frames take priority over
+status checks, so a historical prompt cannot hold up a buffered answer.
+The CLI coalesces pending hints by Run within the Session tree limit and
+checks up to two Runs concurrently. Inconclusive reads, overflow and stream
+gaps use the existing Session observer's coalesced refresh.
 
 Confirmed Run totals replace provisional counts on success and failure.
+The footer uses executed calls from a complete tool receipt when available
+and otherwise retains the count observed live.
 When a matching Explain Analyze publication confirms a complete replay,
 the turn footer derives primary and auxiliary usage from the replayed facts.
 The CLI preserves the completed reply, validated tool outcomes and applied

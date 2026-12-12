@@ -1857,8 +1857,12 @@ pub(super) mod tests {
             state.session_persistence_error.is_none(),
             "clean commit should clear stale persistence errors"
         );
-        let persisted = astra_services::session_workspace::read_workspace(&sid)
-            .expect("clean commit should refresh workspace metadata");
+        let persisted = astra_services::session_workspace::read_workspace_optional_for_owner(
+            state.journal.as_ref().unwrap().owner_scope(),
+            &sid,
+        )
+        .unwrap()
+        .expect("clean commit should refresh workspace metadata");
         assert!(
             persisted.last_persistence_error.is_none(),
             "successful commit should clear persisted degradation state"

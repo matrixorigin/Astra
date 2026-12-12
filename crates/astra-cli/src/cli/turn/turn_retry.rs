@@ -768,7 +768,7 @@ mod tests {
             }
         }
 
-        fn waiting_child_action_after(&self, _: &str, _: &str, _: Instant) -> Option<&'static str> {
+        fn waiting_task_after(&self, _: &str, _: &str, _: Instant) -> Option<String> {
             None
         }
 

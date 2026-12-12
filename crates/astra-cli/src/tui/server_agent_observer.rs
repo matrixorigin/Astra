@@ -13,6 +13,8 @@ use astra_thin_client::{
 };
 use futures_util::{FutureExt, StreamExt};
 
+use crate::cli::turn::SESSION_RUN_NODE_LIMIT;
+
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ROOT_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const QUIET_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -21,7 +23,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_FRAME_TIMEOUT: Duration = Duration::from_secs(45);
 const NOTICE_CAPABILITY_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
-const SESSION_RUN_NODE_LIMIT: u32 = 200;
+
 static CREDENTIAL_CAPTURE: LazyLock<Arc<tokio::sync::Mutex<()>>> =
     LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
@@ -399,17 +401,14 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
         self.schedule_refresh(false, Some(session_id));
     }
 
-    fn waiting_child_action_after(
+    fn waiting_task_after(
         &self,
         session_id: &str,
         root_id: &str,
         after: Instant,
-    ) -> Option<&'static str> {
-        let state = lock_state(&self.inner, "waiting_child_action");
-        crate::cli::turn::waiting_descendant(
-            state.confirmed_tree_after(session_id, after)?,
-            root_id,
-        )
+    ) -> Option<String> {
+        let state = lock_state(&self.inner, "waiting_task");
+        crate::cli::turn::waiting_task(state.confirmed_tree_after(session_id, after)?, root_id)
     }
 
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool {
@@ -2266,7 +2265,7 @@ mod tests {
         let mut tree = snapshot("session-1", "waiting");
         tree.runs[0].status = SessionRunLifecycleStatus::Waiting;
         tree.runs[0].waiting_for = Some("tool_approval".into());
-        let action = || observer.waiting_child_action_after("session-1", "root-1", after);
+        let action = || observer.waiting_task_after("session-1", "root-1", after);
         for started_at in [after - Duration::from_secs(1), after] {
             apply_fetch_result(
                 &observer.inner,
@@ -2282,15 +2281,21 @@ mod tests {
                 assert_eq!(action(), None);
             }
         }
-        assert_eq!(action(), Some("your approval"));
         assert_eq!(
-            observer.waiting_child_action_after("session-1", "other", after),
-            None
+            action().as_deref(),
+            Some("A child task is waiting for your approval.")
         );
         assert_eq!(
-            observer.waiting_child_action_after("other", "root-1", after),
+            observer
+                .waiting_task_after("session-1", "child-1", after)
+                .as_deref(),
+            Some("The original task is waiting for your approval.")
+        );
+        assert_eq!(
+            observer.waiting_task_after("session-1", "other", after),
             None
         );
+        assert_eq!(observer.waiting_task_after("other", "root-1", after), None);
         observer.request_session_refresh("session-1");
         assert_eq!(action(), None);
     }

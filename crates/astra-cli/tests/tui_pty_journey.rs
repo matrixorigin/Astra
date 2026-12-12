@@ -2830,7 +2830,12 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reconnected_child_approval_offers_an_actionable_stop_command() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
-    use axum::{Json, routing::get};
+    use axum::{
+        Json,
+        response::sse::{Event, Sse},
+        routing::get,
+    };
+    use futures_util::{StreamExt, stream};
     let _journey = pty_journey_lock().lock().await;
     let routes = axum::Router::new()
         .route(
@@ -2841,9 +2846,18 @@ async fn reconnected_child_approval_offers_an_actionable_stop_command() {
                     "type":"approval_required","session_id":"mock-child-session",
                     "run_id":"mock-child","request_id":"approval-before-tool"
                 });
-                ([ ("content-type", "text/event-stream") ], format!("data: {binding}\n\ndata: {request}\n\n"))
+                let earlier = serde_json::json!({
+                    "type":"approval_required","session_id":"other-session",
+                    "run_id":"other-child","request_id":"other-approval"
+                });
+                let frames = stream::iter([binding, earlier, request])
+                    .map(|frame| Ok::<_, std::convert::Infallible>(Event::default().data(frame.to_string())))
+                    .chain(stream::pending());
+                Sse::new(frames)
             }),
         )
+        .route("/sessions/mock-session/runs", get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }))
+        .route("/chat/runs/other-child", get(std::future::pending::<String>))
         .route(
             "/chat/runs/mock-child",
             get(|| async {

@@ -759,6 +759,18 @@ impl std::fmt::Display for TurnFailure {
 
 impl std::error::Error for TurnFailure {}
 
+impl PartialTurnData {
+    // Partial records can be a lower bound. Only a consistent Run total
+    // distinguishes calls that executed from those suppressed or reused.
+    pub(crate) fn canonical_tool_outcomes(
+        &self,
+    ) -> Option<&astra_services::session_journal::ToolOutcomeSummary> {
+        self.tool_outcomes.as_ref().filter(|outcomes| {
+            outcomes.is_consistent() && outcomes.requested == self.tool_calls_count
+        })
+    }
+}
+
 pub(crate) fn apply_partial_turn_data_to_error_event(
     event: &mut astra_services::session_journal::JournalEvent,
     partial: &PartialTurnData,
@@ -770,11 +782,7 @@ pub(crate) fn apply_partial_turn_data_to_error_event(
     if !partial.tool_call_records.is_empty() {
         event.tool_calls = Some(partial.tool_call_records.clone());
     }
-    // The CLI count is attempted calls (possibly a lower bound); the journal
-    // count means executed calls. Only qualified outcomes can bridge them.
-    event.tool_outcomes = partial.tool_outcomes.clone().filter(|outcomes| {
-        outcomes.is_consistent() && outcomes.requested == partial.tool_calls_count
-    });
+    event.tool_outcomes = partial.canonical_tool_outcomes().cloned();
     event.tool_count = event
         .tool_outcomes
         .as_ref()
