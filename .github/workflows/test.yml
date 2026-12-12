@@ -31,6 +31,7 @@ jobs:
     outputs:
       macos_runner: ${{ steps.scope.outputs.macos_runner }}
       test_cli: ${{ steps.scope.outputs.test_cli }}
+      desktop_stdio: ${{ steps.scope.outputs.desktop_stdio }}
       test_runtime: ${{ steps.scope.outputs.test_runtime }}
       test_services: ${{ steps.scope.outputs.test_services }}
       test_macos: ${{ steps.scope.outputs.test_macos }}
@@ -130,6 +131,14 @@ jobs:
             cli::edge_lifecycle::native_delivery::tests::authenticated_shared_ws_executes_native_provider_through_cli_entrypoint \
             edge_tools::native_codex::tests::discovery_preserves_the_whole_budget_across_protocol_phases \
             cli::edge_lifecycle::native_delivery::tests::discovery_publishes_only_the_first_verified_path_client
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        name: Set up Node for the desktop stdio check
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.desktop_stdio == 'true' }}
+        with:
+          node-version: '26.11.1'
+      - name: Verify desktop stdio against the current CLI
+        if: ${{ needs.scope.result != 'success' || needs.scope.outputs.desktop_stdio == 'true' }}
+        run: node desktop/scripts/verify-stdio.mjs target/debug/astra
       - name: Build the current Edge
         run: cargo build --locked -p astra-edge --bin astra-edge
       - name: Start isolated candidate-client dependencies
