@@ -164,18 +164,21 @@ fn error_turns_are_flagged() {
 fn journal_views_preserve_guidance_identity_and_bound_previews() {
     use super::model::{JournalTurnSource, TurnSource};
     use crate::cli::journal_digest::{DigestFocus, build_digest};
+    use crate::test_utils::applied_guidance;
     use astra_services::session_journal::{JournalEvent, JournalWriter};
-    use astra_turn_types::{UserIntentDelivery::GuideCurrentRun, UserIntentStatus::Applied};
     let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
     let sid = uuid::Uuid::new_v4().to_string();
     let opening = "x".repeat(300);
     let event = JournalEvent::turn(Some(&sid), 1, None, &opening, "ok", 0, 0, 0, 0)
-        .with_applied_user_intents([
-            ("second", GuideCurrentRun, Applied, 2, "again"),
-            ("first", GuideCurrentRun, Applied, 1, "first"),
-            ("second", GuideCurrentRun, Applied, 2, "again"),
-            ("third", GuideCurrentRun, Applied, 3, "again"),
-        ]);
+        .with_turn_inputs(
+            &[],
+            &[
+                applied_guidance("second", 2, "again"),
+                applied_guidance("first", 1, "first"),
+                applied_guidance("second", 2, "again"),
+                applied_guidance("third", 3, "again"),
+            ],
+        );
     JournalWriter::new(&sid).unwrap().append(&event).unwrap();
     let turns = JournalTurnSource::new().load(&sid).unwrap();
     assert_eq!(turns[0].user_inputs, [&opening, "first", "again", "again"]);

@@ -2491,7 +2491,9 @@ pub(crate) fn successful_turn_history_pairs(
     mut inputs: Vec<String>,
     assistant: String,
 ) -> Vec<(String, String)> {
-    let last = inputs.pop().unwrap_or_default();
+    let Some(last) = inputs.pop() else {
+        return Vec::new();
+    };
     inputs
         .into_iter()
         .map(|input| (input, String::new()))
@@ -3702,13 +3704,10 @@ mod tests {
                     5,
                     100,
                 )
-                .with_applied_user_intents([(
-                    "intent-2",
-                    astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                    astra_turn_types::UserIntentStatus::Applied,
-                    2,
-                    "2",
-                )]),
+                .with_turn_inputs(
+                    &[],
+                    &[crate::test_utils::applied_guidance("intent-2", 2, "2")],
+                ),
             )
             .unwrap();
 
@@ -3741,22 +3740,13 @@ mod tests {
                     5,
                     100,
                 )
-                .with_applied_user_intents([
-                    (
-                        "intent-retry-1",
-                        astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                        astra_turn_types::UserIntentStatus::Applied,
-                        2,
-                        "retry",
-                    ),
-                    (
-                        "intent-retry-2",
-                        astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                        astra_turn_types::UserIntentStatus::Applied,
-                        3,
-                        "retry",
-                    ),
-                ]),
+                .with_turn_inputs(
+                    &[],
+                    &[
+                        crate::test_utils::applied_guidance("intent-retry-1", 2, "retry"),
+                        crate::test_utils::applied_guidance("intent-retry-2", 3, "retry"),
+                    ],
+                ),
             )
             .unwrap();
 
@@ -4208,13 +4198,14 @@ mod tests {
             "approval callback failed",
             10,
         )
-        .with_applied_user_intents([(
-            "intent-recovered",
-            astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-            astra_turn_types::UserIntentStatus::Applied,
-            17,
-            "do not modify",
-        )]);
+        .with_turn_inputs(
+            &[],
+            &[crate::test_utils::applied_guidance(
+                "intent-recovered",
+                17,
+                "do not modify",
+            )],
+        );
         event.tokens_in = Some(80);
         event.tokens_out = Some(6);
         event.cache_read_tokens = Some(70);

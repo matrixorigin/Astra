@@ -416,20 +416,17 @@ fn apply_turn_success_primary_sync(
     // Aggregate counters and the currently selected price do not attribute
     // primary, auxiliary, retry and delegated work to their actual rates.
     state.total_session_cost = None;
-    let inputs = session_journal::ordered_user_inputs(Some(line), &result.applied_user_intents);
-    let latest_user_input = inputs.last().map(String::as_str).unwrap_or_default();
-    if !latest_user_input.trim().is_empty() {
-        state.continuation_anchor = build_continuation_anchor(state, latest_user_input, &result);
-        state.pending_followup_suggestion =
-            crate::cli::followup_suggestion::suggest_followup(latest_user_input, state, &result);
-    } else if result
-        .run_transcript_messages
-        .first()
-        .is_some_and(astra_turn_types::is_human_user_message)
-    {
-        // A textless human turn supersedes the previous hints. A background wake has no opening user row.
-        state.continuation_anchor = None;
-        state.pending_followup_suggestion = None;
+    let opening = session_journal::opening_user_input(line, &result.run_transcript_messages);
+    let inputs = session_journal::ordered_user_inputs(opening, &result.applied_user_intents);
+    if let Some(latest) = inputs.last() {
+        if latest.is_empty() {
+            state.continuation_anchor = None;
+            state.pending_followup_suggestion = None;
+        } else {
+            state.continuation_anchor = build_continuation_anchor(state, latest, &result);
+            state.pending_followup_suggestion =
+                crate::cli::followup_suggestion::suggest_followup(latest, state, &result);
+        }
     }
 
     let recent_tools = recent_tools_after_successful_turn(&state.recent_tools, &result);
@@ -579,8 +576,10 @@ mod tests {
         let mut first = crate::tests::stub_stream_result("Updated the code.");
         first.tools_used = vec!["str_replace".to_string()];
         apply_turn_success(&mut state, None, "fix the bug", first, Instant::now());
+        let before_wake = state.history.clone();
         let wake = crate::tests::stub_stream_result("background update");
         apply_turn_success(&mut state, None, "", wake, Instant::now());
+        assert_eq!(state.history, before_wake);
         assert!(state.continuation_anchor.is_some());
         assert!(state.pending_followup_suggestion.is_some());
 
@@ -591,6 +590,38 @@ mod tests {
         apply_turn_success(&mut state, None, "", image, Instant::now());
         assert!(state.continuation_anchor.is_none());
         assert!(state.pending_followup_suggestion.is_none());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn image_opening_precedes_guidance_in_live_and_restored_history() {
+        let (_tmp, _g) = crate::tests::isolated_sessions_dir();
+        let sid = uuid::Uuid::new_v4().to_string();
+        let mut state = SessionState::default();
+        let mut result = crate::tests::stub_stream_result("answer");
+        result.session_id = Some(sid.clone());
+        result.run_id = Some("image-guidance".into());
+        result.final_messages = vec![
+            serde_json::json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]}),
+            serde_json::json!({"role":"user","content":"zoom in"}),
+            serde_json::json!({"role":"assistant","content":"answer"}),
+        ];
+        result.run_transcript_messages =
+            vec![serde_json::json!({"role":"user","content":"","image_count":1})];
+        result.applied_user_intents =
+            vec![crate::test_utils::applied_guidance("guide", 3, "zoom in")];
+        apply_turn_success(&mut state, None, "", result, Instant::now());
+        assert_eq!(
+            state.history,
+            vec![
+                (String::new(), String::new()),
+                ("zoom in".into(), "answer".into())
+            ]
+        );
+        assert_eq!(
+            crate::cli::session::session_runtime::restore_history_from_journal(&sid).unwrap(),
+            state.history
+        );
     }
 
     #[test]
