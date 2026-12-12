@@ -27,33 +27,6 @@ async fn cancel_exact_run_until_settled(
     .map(|_| ())
 }
 
-/// Resolve the cancellation bearer for one captured owner. `rejected` is
-/// `Some` only for the single reactive refresh after a 401 so the checked
-/// refresh persistence cannot loop. Every wait uses the same absolute deadline.
-/// Owner drift or an unrefreshable source fails closed: never fall back to
-/// another binding, profile, or environment bearer.
-async fn owner_cancel_bearer(
-    api: &astra_thin_client::ThinClient,
-    owner: &crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
-    rejected: Option<&str>,
-    deadline: tokio::time::Instant,
-) -> Result<String, String> {
-    if !owner.is_current() {
-        return Err("captured owner is no longer current".to_string());
-    }
-    let resolved = tokio::time::timeout_at(
-        deadline,
-        crate::cli::session::session_runtime::owner_access_token(api, owner, rejected),
-    )
-    .await
-    .map_err(|_| "bearer resolution timed out".to_string())?;
-    if !owner.is_current() {
-        return Err("captured owner changed during bearer resolution".to_string());
-    }
-    resolved
-        .ok_or_else(|| "captured owner credentials are unavailable or unrefreshable".to_string())
-}
-
 pub(crate) async fn cancel_exact_run_until_settled_with_deadline(
     api: &astra_thin_client::ThinClient,
     token: &str,
@@ -83,34 +56,42 @@ pub(super) async fn cancel_exact_run_settlement(
     // it with another binding at dispatch. A `None` owner keeps the original
     // explicit token and cannot borrow a profile.
     let api = api.clone().without_bearer_provider();
+    let auth = crate::cli::session::session_runtime::AdmittedAuth::new(token, owner.cloned());
     let mut last_error = None;
-    // At most one reactive refresh/repost after a 401 across the whole loop.
-    let mut reactive_refresh_used = false;
+    // Keep one owner and at most one rejected bearer for this exact stop.
+    let mut rejected = None;
     let mut cancellation_accepted = false;
     let mut poll_delay = std::time::Duration::from_millis(100);
+    let timeout = || format!("exact-run cancellation timed out for run {run_id}");
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            let suffix = last_error
-                .map(|error: String| format!("; last cancellation error: {error}"))
-                .unwrap_or_default();
-            return Err(format!(
-                "exact-run cancellation did not settle run {run_id}{suffix}"
-            ));
+        if tokio::time::Instant::now() >= deadline {
+            return Err(match last_error {
+                Some(error) => format!("{}. Last error was {error}", timeout()),
+                None => timeout(),
+            });
         }
-        let attempt_token = match owner {
-            Some(owner) => match owner_cancel_bearer(&api, owner, None, deadline).await {
-                Ok(resolved) => resolved,
-                Err(reason) => {
-                    return Err(format!(
-                        "exact-run cancellation for run {run_id} failed closed: {reason}"
-                    ));
-                }
-            },
-            None => token.to_owned(),
+        let attempt_token = match tokio::time::timeout_at(
+            deadline,
+            auth.access_token_result(&api, rejected.as_deref()),
+        )
+        .await
+        {
+            Ok(Ok(token)) => token,
+            Ok(Err(miss)) if miss.is_transient() => {
+                last_error = Some(miss.user_warning().trim().to_owned());
+                wait_for_cancel_retry(&mut poll_delay, deadline, false).await;
+                continue;
+            }
+            Ok(Err(miss)) => {
+                return Err(format!(
+                    "exact-run cancellation for run {run_id} remains unsettled. {}",
+                    miss.user_warning().trim()
+                ));
+            }
+            Err(_) => return Err(timeout()),
         };
         if tokio::time::Instant::now() >= deadline {
-            return Err(format!("cancellation timed out for run {run_id}"));
+            return Err(timeout());
         }
         let request = async {
             if cancellation_accepted {
@@ -158,57 +139,56 @@ pub(super) async fn cancel_exact_run_settlement(
                 astra_thin_client::ThinClientError::Api { status, .. }
                     if *status == reqwest::StatusCode::UNAUTHORIZED =>
                 {
-                    let Some(owner) = owner else {
+                    if owner.is_none() || rejected.is_some() {
                         return Err(format!(
-                            "exact-run cancellation for run {run_id} was rejected with 401 and remains unsettled; last error: {error}"
-                        ));
-                    };
-                    if reactive_refresh_used {
-                        return Err(format!(
-                            "exact-run cancellation for run {run_id} was rejected with 401 again after its one refresh and remains unsettled; last error: {error}"
+                            "exact-run cancellation for run {run_id} was rejected with 401 and remains unsettled"
                         ));
                     }
-                    reactive_refresh_used = true;
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        return Err(format!(
-                            "exact-run cancellation did not settle run {run_id}; last cancellation error: {error}"
-                        ));
-                    }
-                    match owner_cancel_bearer(&api, owner, Some(&attempt_token), deadline).await {
-                        // One repost of the same exact cancellation, within
-                        // the same deadline and run id; nothing else replays.
-                        Ok(_) => {}
-                        Err(reason) => {
-                            return Err(format!(
-                                "exact-run cancellation for run {run_id} failed closed after its one refresh attempt ({reason}); last error: {error}"
-                            ));
-                        }
-                    }
+                    rejected = Some(attempt_token);
+                    continue;
                 }
                 astra_thin_client::ThinClientError::Api { status, .. }
-                    if *status == reqwest::StatusCode::FORBIDDEN =>
+                    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) =>
                 {
+                    last_error = Some(format!("HTTP {status}"));
+                }
+                astra_thin_client::ThinClientError::Http(_) => {
+                    last_error = Some("connection unavailable".to_owned());
+                }
+                astra_thin_client::ThinClientError::Api { status, .. } => {
                     return Err(format!(
-                        "exact-run cancellation for run {run_id} was rejected with 403 and remains unsettled; last error: {error}"
+                        "exact-run cancellation for run {run_id} was rejected with {status} and remains unsettled"
                     ));
                 }
                 _ => {
-                    // DELETE is the idempotent cancellation operation for one
-                    // exact durable run. A transport/5xx failure is not proof
-                    // that execution is settled, so keep the lease and retry
-                    // within the bounded request settlement window.
-                    last_error = Some(error.to_string());
+                    return Err(format!(
+                        "The Server did not confirm cancellation of run {run_id}. It remains unsettled."
+                    ));
                 }
             },
             Err(_) => {
                 last_error = Some("request timed out".to_owned());
             }
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        tokio::time::sleep(remaining.min(poll_delay)).await;
-        poll_delay = (poll_delay * 2).min(std::time::Duration::from_secs(1));
+        wait_for_cancel_retry(&mut poll_delay, deadline, last_error.is_none()).await;
     }
+}
+
+async fn wait_for_cancel_retry(
+    delay: &mut std::time::Duration,
+    deadline: tokio::time::Instant,
+    accepted: bool,
+) {
+    use std::time::Duration;
+    // Stay responsive while awaiting a receipt. Spread retries during an outage.
+    let cap = Duration::from_secs(if accepted { 1 } else { 5 });
+    let wait = if accepted {
+        (*delay).min(cap)
+    } else {
+        crate::cli::edge_lifecycle::jitter(*delay)
+    };
+    tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + wait)).await;
+    *delay = (*delay * 2).min(cap);
 }
 
 fn exact_run_id_from_turn_result(
@@ -667,7 +647,13 @@ mod tests {
             Some("cancel-owner"),
         )
         .unwrap();
-        for (second_status, settles) in [(200, true), (401, false), (403, false), (200, false)] {
+        for (second_status, settles) in [
+            (200, true),
+            (401, false),
+            (403, false),
+            (404, false),
+            (200, false),
+        ] {
             let admitted_token = "old-cancel";
             let mut creds = CredentialsFile::default();
             creds.profiles.insert(
@@ -734,7 +720,7 @@ mod tests {
             assert!(requests.iter().all(|r| r.url.path() == "/auth/refresh"
                 || r.url.path() == "/chat/runs/exact-owner-run"
                 || r.url.path() == "/chat/runs/exact-owner-run/cancel"));
-            if second_status == 401 || second_status == 403 {
+            if second_status != 200 {
                 let error = result.as_ref().unwrap_err();
                 assert!(error.contains(&second_status.to_string()), "{error}");
                 assert!(error.contains("remains unsettled"), "{error}");

@@ -19,7 +19,7 @@ use crate::cli::session::{
 use crate::cli::stream::stream_render::{
     agent_control_action, agent_control_label, agent_id_from_args, agent_id_from_output,
     normalized_server_tool_completion_status, server_tool_completion_output,
-    server_tool_start_fields,
+    server_tool_start_fields, work_task_board_update_from_server_event,
 };
 
 use astra_turn_types::{ArtifactPublicationResult, ArtifactPublicationV1, CanonicalTokenUsage};
@@ -49,6 +49,9 @@ struct ReconnectProjection<'a> {
     // while we are still waiting for the report publication.
     pending_explain: Option<(tokio::time::Instant, RecoveredRun)>,
     stop_hint: String,
+    // A physical stream can reopen many times during one recovery.
+    checked_descendants: bool,
+    shown_tool_scope: bool,
 }
 
 impl ReconnectProjection<'_> {
@@ -68,10 +71,14 @@ impl ReconnectProjection<'_> {
         event: &serde_json::Value,
         indexed: bool,
     ) -> Result<(), String> {
-        if let Some(update) =
-            crate::cli::stream::stream_render::work_task_board_update_from_server_event(event)
-        {
+        if let Some(update) = work_task_board_update_from_server_event(event) {
             return self.send(StreamEvent::WorkTaskBoardUpdate(update)).await;
+        }
+        if event["type"] == "tool_call_end" {
+            for completion in recovered_tool_completion_events(event) {
+                self.send(completion).await?;
+            }
+            return Ok(());
         }
         // Only pass presentation facts to the shared SSE parser. Tool and
         // interaction work must never reach an executor from replay.
@@ -251,22 +258,26 @@ async fn reconcile_descendant_waits(
     session_id: &str,
     run_id: &str,
     stop_hint: &str,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let Ok(Ok(tree)) = tokio::time::timeout(
         DESCENDANT_STATE_TIMEOUT,
         api.get_session_run_tree(Some(token), session_id, 200),
     )
     .await
     else {
-        return Ok(false);
+        tracing::debug!(session_id, run_id, "child task snapshot unavailable");
+        return Ok(());
     };
     if tree.session_id != session_id {
         return Err("The Server returned a different session while checking child tasks.".into());
     }
+    if tree.truncated {
+        tracing::debug!(session_id, run_id, "child task snapshot truncated");
+    }
     if let Some(action) = waiting_descendant(&tree, run_id) {
         return Err(format!("A child task is waiting for {action}. {stop_hint}"));
     }
-    Ok(!tree.truncated)
+    Ok(())
 }
 
 async fn retry_after_disconnect(delay: &mut Duration) {
@@ -353,7 +364,6 @@ async fn observe(
     let mut paused = false;
     let mut usage = None;
     let mut checked_interactions_through = 0;
-    let mut queried_descendant_waits = false;
     loop {
         if let Some(run) = projection.take_pending_run_if_ready() {
             return Ok(run);
@@ -397,7 +407,6 @@ async fn observe(
         let starting_cursor = cursor;
         let mut stream = Box::pin(api.observe_run(run_id, cursor, &token));
         let mut connected = false;
-        let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         loop {
             let wait = projection
                 .pending_explain
@@ -408,17 +417,11 @@ async fn observe(
             if wait.is_zero() {
                 break;
             }
-            let deadline = if connected && projection.pending_explain.is_none() {
-                idle_deadline
-            } else {
-                tokio::time::Instant::now() + wait
-            };
-            let Ok(Some(frame)) = tokio::time::timeout_at(deadline, stream.next()).await else {
-                // EOF or idle ends the attachment, not the Run. Tool-card
-                // events are optional and their absence proves no outcome.
+            // EOF and silence end only this attachment. Optional tool cards
+            // cannot establish whether an earlier callback is still pending.
+            let Ok(Some(frame)) = tokio::time::timeout(wait, stream.next()).await else {
                 break;
             };
-            idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
             let event = match frame {
                 Ok(RunStreamFrame::Event(event)) => event,
                 Ok(RunStreamFrame::End {
@@ -449,13 +452,19 @@ async fn observe(
                 }
             };
             let kind = event["type"].as_str();
+            if matches!(auth, AdmittedAuth::Owner(owner) if !owner.is_current()) {
+                return Err("The account changed while reconnecting.".into());
+            }
             if kind == Some("session_info") {
                 if event["session_id"] != session_id || event["run_id"] != run_id {
                     return Err("The Server returned a different task while reconnecting.".into());
                 }
-                if !queried_descendant_waits {
-                    queried_descendant_waits = true;
-                    let tree_complete = reconcile_descendant_waits(
+                // Only the opening snapshot can reveal a child that was
+                // already waiting before subscription. Subsequent live
+                // interaction events carry the exact run to check.
+                if !projection.checked_descendants && projection.pending_explain.is_none() {
+                    projection.checked_descendants = true;
+                    reconcile_descendant_waits(
                         &api,
                         &token,
                         session_id,
@@ -463,13 +472,6 @@ async fn observe(
                         &projection.stop_hint,
                     )
                     .await?;
-                    if !tree_complete {
-                        tracing::debug!(
-                            session_id,
-                            run_id,
-                            "child task snapshot unavailable or truncated; relying on observed interactions"
-                        );
-                    }
                 }
                 connected = true;
                 continue;
@@ -610,10 +612,17 @@ async fn observe(
                         .unwrap_or(0);
                 }
             }
-            if !child_event && kind == Some("tool_call_end") {
-                for completion in recovered_tool_completion_events(&event) {
-                    projection.send(completion).await?;
-                }
+            // Request replay is evidence of a request only. The existing
+            // executor owns its receipt. Surface the boundary once without
+            // predicting the outcome or dispatching a duplicate.
+            if kind == Some("tool_request")
+                && !projection.shown_tool_scope
+                && projection.pending_explain.is_none()
+            {
+                projection.shown_tool_scope = true;
+                projection.send(StreamEvent::SystemInfo(
+                    "Reconnected in read-only mode. Local tools cannot run here. Press Ctrl+C to stop the original task.".into(),
+                )).await?;
             }
             if child_event {
                 continue;
@@ -623,11 +632,9 @@ async fn observe(
                     "warning"
                     | "user_intent_applied"
                     | "user_intent_returned"
-                    | "work_task_board_update",
+                    | "tool_call_end"
+                    | astra_server_types::WORK_TASK_BOARD_UPDATE_EVENT_TYPE,
                 ) => {
-                    if matches!(auth, AdmittedAuth::Owner(owner) if !owner.is_current()) {
-                        return Err("The account changed while reconnecting.".into());
-                    }
                     // A confirmed Stop can race a completed Run and open a
                     // fresh observation from zero. Keep UI delivery idempotent.
                     if index.is_none_or(|index| {
@@ -723,30 +730,13 @@ async fn observe(
                 commit_root_cursor(&mut cursor, &mut delay, index)?;
             }
         }
-        // An EOF after the terminal is not publication proof. Reattach until the
-        // matching report arrives or the bounded grace period expires.
-        let pending_report_deadline = projection
-            .pending_explain
-            .as_ref()
-            .map(|(deadline, _)| *deadline);
-        let pending_report_ready = projection
-            .pending_explain
-            .as_ref()
-            .is_some_and(|(_, run)| projection.publication_for(&run.terminal).is_some());
-        let now = tokio::time::Instant::now();
-        if pending_report_ready || pending_report_deadline.is_some_and(|deadline| deadline <= now) {
-            return projection.take_pending_run().ok_or_else(|| {
-                "The confirmed task result was lost while waiting for its report.".into()
-            });
+        // A publication can arrive after the terminal on a later attachment.
+        if let Some(run) = projection.take_pending_run_if_ready() {
+            return Ok(run);
         }
-        if let Some(deadline) = pending_report_deadline {
-            let _ = tokio::time::timeout_at(deadline, retry_after_disconnect(&mut delay)).await;
-            continue;
+        if projection.pending_explain.is_some() || cursor == starting_cursor {
+            retry_before_report_deadline(&mut delay, projection).await;
         }
-        if cursor > starting_cursor {
-            continue;
-        }
-        retry_after_disconnect(&mut delay).await;
     }
 }
 
@@ -806,42 +796,53 @@ pub(super) async fn recover_interactive_attempt(
         };
     dispatch
         .ui
-        .show_status("Connection interrupted. Reconnecting to the original task…");
-    let recovered = tokio::select! {
+        .show_info("Connection interrupted. Reconnecting to the original task…");
+    let mut recovered = tokio::select! {
         biased;
-        _ = stop.cancelled() => {
-            if let Some(run) = projection.take_pending_run() {
-                Ok(run)
-            } else {
-                dispatch.ui.show_status("Stop requested. Waiting for the Server to confirm it…");
-                let deadline = tokio::time::Instant::now() + MAX_OBSERVATION_TIME;
-                match super::turn_facade::cancel_exact_run_settlement(api, dispatch.token, run_id, dispatch.auth_owner, deadline).await {
-                Ok(receipt) if receipt.status == Some(DurableRunTerminalStatus::Cancelled) => {
-                    failure.partial.remote_cancel_required = false;
+        _ = stop.cancelled() => projection.take_pending_run().map(Ok),
+        observed = tokio::time::timeout(MAX_OBSERVATION_TIME, observe(api, dispatch.session_id, run_id, &auth, &mut projection)) =>
+            Some(observed.unwrap_or_else(|_| projection.take_pending_run().ok_or_else(|| "Could not confirm the original task within ten minutes. Open /session status to check it.".into()))),
+    };
+    if recovered.is_none() {
+        dispatch
+            .ui
+            .show_info("Stop requested. Waiting for the Server to confirm…");
+        let deadline = tokio::time::Instant::now() + MAX_OBSERVATION_TIME;
+        match super::turn_facade::cancel_exact_run_settlement(
+            api,
+            dispatch.token,
+            run_id,
+            dispatch.auth_owner,
+            deadline,
+        )
+        .await
+        {
+            Ok(receipt) => {
+                failure.partial.remote_cancel_required = false;
+                if receipt.status == Some(DurableRunTerminalStatus::Cancelled) {
                     failure.partial.cancel_context_not_saved = Some(receipt.context_not_saved);
                     failure.partial.failure_kind = Some(astra_core::ErrorKind::Cancelled);
-                    failure.error = "Stop requested; the original task has settled.".into();
-                    return TurnAttempt::Interrupted(result);
-                }
-                Ok(_) => {
-                    // Completion can win the race with Stop. Read the durable outcome even
-                    // when an older settlement endpoint omits the status.
-                    failure.partial.remote_cancel_required = false;
-                    match tokio::time::timeout(stop_observation_timeout, observe(api, dispatch.session_id, run_id, &auth, &mut projection)).await {
+                    failure.error = "Stop confirmed for the original task.".into();
+                } else {
+                    // Completion can win the race with Stop. Read the durable outcome.
+                    recovered = Some(match tokio::time::timeout(
+                        stop_observation_timeout,
+                        observe(api, dispatch.session_id, run_id, &auth, &mut projection),
+                    ).await {
                         Ok(outcome) => outcome,
                         Err(_) => projection.take_pending_run().ok_or_else(|| "The original task settled, but its result could not be read. Use /resume to inspect its history.".into()),
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(%error, run_id, "could not confirm reconnect stop");
-                    Err(format!("The Server did not confirm the stop request. {}", projection.stop_hint))
-                },
+                    });
                 }
             }
+            Err(error) => {
+                tracing::debug!(%error, run_id, "could not confirm reconnect stop");
+                recovered = Some(Err(format!(
+                    "The Server did not confirm the stop request. {}",
+                    projection.stop_hint
+                )));
+            }
         }
-        observed = tokio::time::timeout(MAX_OBSERVATION_TIME, observe(api, dispatch.session_id, run_id, &auth, &mut projection)) =>
-            observed.unwrap_or_else(|_| projection.take_pending_run().ok_or_else(|| "Could not confirm the original task within ten minutes. Open /session status to check it.".into())),
-    };
+    }
     if !dispatch.ctx.permits_admission(state)
         || dispatch.auth_owner.is_some_and(|owner| !owner.is_current())
     {
@@ -864,6 +865,10 @@ pub(super) async fn recover_interactive_attempt(
             })
             .collect(),
     );
+    // A confirmed cancellation still journals guidance applied before Stop.
+    let Some(recovered) = recovered else {
+        return TurnAttempt::Interrupted(result);
+    };
     if let Err(diagnostic) = projection
         .finish_explain(recovered.as_ref().ok().map(|run| &run.terminal))
         .await

@@ -232,7 +232,7 @@ async fn reattach_waits_for_pending_tool_result_without_running_it() {
             .and(path("/chat/runs/root/stream"))
             .and(query_param("last_index", cursor))
             .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
     }
@@ -244,34 +244,33 @@ async fn reattach_waits_for_pending_tool_result_without_running_it() {
         tx: Some(&tx),
         ..Default::default()
     };
-    let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        super::observe(
-            &api,
-            "session",
-            "root",
-            &AdmittedAuth::new("test", None),
-            &mut projection,
-        ),
-    )
-    .await
-    .expect("the observer should reattach after EOF")
-    .expect("the existing run should settle after its tool result is replayed");
-    assert_eq!(outcome.terminal.status, DurableRunTerminalStatus::Completed);
-    let completion = std::iter::from_fn(|| rx.try_recv().ok())
-        .find_map(|event| match event {
-            StreamEvent::ToolCompleted {
-                tool_use_id,
-                status,
-                output,
-                ..
-            } => Some((tool_use_id, status, output)),
-            _ => None,
-        })
-        .expect("the replayed terminal tool event must complete the existing UI cell");
-    assert_eq!(completion.0, "read");
-    assert_eq!(completion.1, "completed");
-    assert_eq!(completion.2.as_deref(), Some("done"));
+    // When completion wins a Stop race, recovery may reopen from zero.
+    for _ in 0..2 {
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            super::observe(
+                &api,
+                "session",
+                "root",
+                &AdmittedAuth::new("test", None),
+                &mut projection,
+            ),
+        )
+        .await
+        .expect("the observer should reattach after EOF")
+        .expect("the existing run should settle after its tool result is replayed");
+        assert_eq!(outcome.terminal.status, DurableRunTerminalStatus::Completed);
+    }
+    assert!(matches!(rx.try_recv(), Ok(StreamEvent::SystemInfo(_))));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(StreamEvent::ToolCompleted { tool_use_id, status, output, .. })
+            if tool_use_id == "read" && status == "completed" && output.as_deref() == Some("done")
+    ));
+    assert!(
+        rx.try_recv().is_err(),
+        "reopening duplicated a tool card or notice"
+    );
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(
@@ -286,13 +285,80 @@ async fn reattach_waits_for_pending_tool_result_without_running_it() {
             .iter()
             .filter(|request| request.url.path() == "/chat/runs/root/stream")
             .count(),
-        2
+        4
     );
     assert!(
         requests
             .iter()
             .all(|request| request.method.as_str() == "GET")
     );
+}
+
+#[tokio::test]
+async fn quiet_replay_without_a_tool_card_keeps_following_and_restores_the_work_board() {
+    use crate::cli::mock_llm::{MockLlmServer, MockScenario};
+    use crate::tui::{TuiAppEvent, create_channels, create_controlled_per_turn_bridge};
+    use axum::response::sse::{Event, Sse};
+    use std::convert::Infallible;
+
+    let routes = axum::Router::new().route(
+        "/chat/runs/root/stream",
+        axum::routing::get(|uri: axum::http::Uri| async move {
+            let mut frames = vec![json!({"type":"session_info","session_id":"session","run_id":"root"})];
+            match uri.query() {
+                Some("last_index=0") => frames.push(json!({
+                    "type":"tool_request","index":0,"run_id":"root","request_id":"old","tool":"read_file"
+                })),
+                Some("last_index=1") => {
+                    // Work updates on the root stream need not carry run_id.
+                    frames.push(json!({"type":"work_task_board_update","session_id":"session","index":1,
+                        "task_board_update":{"schema_version":1,"work_id":"work-1","branch_id":"branch",
+                            "kind":"snapshot","graph_revision":2,"tasks":[]}}));
+                    frames.push(json!({"type":"run_finished","index":2,"run_id":"root","status":"completed","owner_generation":1}));
+                }
+                other => panic!("unexpected cursor: {other:?}"),
+            }
+            Sse::new(futures_util::stream::iter(frames.into_iter().map(|frame| {
+                Ok::<_, Infallible>(Event::default().data(frame.to_string()))
+            })).chain(futures_util::stream::pending()))
+        }),
+    );
+    let server = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let api = ThinClient::new(&server.base_url, None).unwrap();
+    let (ui, mut events) = create_channels();
+    let (tx, _bridge) = create_controlled_per_turn_bridge(ui);
+    let mut projection = ReconnectProjection {
+        tx: Some(&tx),
+        ..Default::default()
+    };
+    let auth = AdmittedAuth::new("test", None);
+    let mut observation = std::pin::pin!(super::observe(
+        &api,
+        "session",
+        "root",
+        &auth,
+        &mut projection
+    ));
+    tokio::select! {
+        _ = &mut observation => panic!("a historical request is not a terminal"),
+        event = tokio::time::timeout(Duration::from_secs(5), events.recv()) => {
+            assert!(matches!(event, Ok(Some(TuiAppEvent::SystemInfo(text))) if text.contains("Local tools")));
+        }
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(46)).await;
+    tokio::time::resume();
+    let run = tokio::time::timeout(Duration::from_secs(5), observation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.terminal.status, DurableRunTerminalStatus::Completed);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), events.recv()).await,
+        Ok(Some(TuiAppEvent::WorkTaskBoardUpdate(update))) if update["work_id"] == "work-1" && update["graph_revision"] == 2
+    ));
 }
 
 #[tokio::test]
@@ -688,17 +754,11 @@ async fn transient_owner_refresh_failure_cannot_outlive_explain_grace() {
         .expect(1)
         .mount(&server)
         .await;
-    let (refresh_entered, refresh_started) = tokio::sync::oneshot::channel();
-    let refresh_entered = std::sync::Mutex::new(Some(refresh_entered));
-    Mock::given(method("POST"))
+    let refresh = Mock::given(method("POST"))
         .and(path("/auth/refresh"))
-        .respond_with(move |_: &wiremock::Request| {
-            if let Some(entered) = refresh_entered.lock().unwrap().take() {
-                let _ = entered.send(());
-            }
-            ResponseTemplate::new(503)
-        })
-        .mount(&server)
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1..)
+        .mount_as_scoped(&server)
         .await;
 
     let api = ThinClient::new(&server.uri(), None).unwrap();
@@ -715,17 +775,18 @@ async fn transient_owner_refresh_failure_cannot_outlive_explain_grace() {
         let result = super::observe(&api, "session", "root", &auth, &mut projection).await;
         (result, projection.publication.is_some())
     });
-    // Real HTTP must reach the mock before moving virtual time past the report grace.
-    tokio::time::timeout(Duration::from_secs(3), refresh_started)
+    // Socket I/O and credential storage use real time. Start the simulated
+    // outage only once the owner has actually attempted the refresh.
+    tokio::time::timeout(Duration::from_secs(5), refresh.wait_until_satisfied())
         .await
-        .expect("the rejected owner token should attempt refresh")
-        .unwrap();
+        .expect("the rejected owner token should attempt refresh");
     tokio::time::pause();
-    tokio::time::advance(EXPLAIN_RECONNECT_GRACE + Duration::from_secs(1)).await;
+    tokio::time::advance(EXPLAIN_RECONNECT_GRACE).await;
     let (result, has_publication) = tokio::time::timeout(Duration::from_secs(1), observe)
         .await
-        .expect("auth retries cannot outlive the report grace")
+        .expect("auth retries must not outlive the confirmed terminal's publication grace")
         .unwrap();
+    tokio::time::resume();
     assert_eq!(
         result.unwrap().terminal.status,
         DurableRunTerminalStatus::Completed
@@ -892,11 +953,30 @@ async fn concurrent_observers_reconnect_at_their_own_durable_cursors() {
         }
     });
     futures_util::future::join_all(observers).await;
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.url.path().ends_with("/runs"))
+            .count(),
+        16,
+        "one descendant snapshot per recovery, independent of stream retries",
+    );
 }
 
 #[tokio::test]
 async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
     let server = MockServer::start().await;
+    let bind = json!({"type":"session_info","session_id":"session","run_id":"original"});
+    let applied = json!({"type":"user_intent_applied","index":0,"run_id":"original","intent_id":"first","delivery":"guide_current_run","status":"applied","event_index":0,"content":"Check the result"});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/original/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {bind}\n\ndata: {applied}\n\n"),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
     let online = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server_online = online.clone();
     let (stop_attempted, attempted) = tokio::sync::oneshot::channel();
@@ -920,7 +1000,9 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
     let api = ThinClient::new(&server.uri(), None).unwrap();
     let mut state = SessionState::default();
     state.set_session_id("session");
-    state.reset_tui_turn_cancel_token().cancel();
+    let stop = state.reset_tui_turn_cancel_token();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    state.tui_stream_event_tx = Some(tx);
     let ctx = TurnContext {
         api: &api,
         profile: None,
@@ -961,6 +1043,13 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
     let recovery = recover_interactive_attempt(&mut state, &mut dispatch, attempt);
     tokio::pin!(recovery);
     tokio::select! {
+        event = tokio::time::timeout(Duration::from_secs(3), rx.recv()) => {
+            assert!(matches!(event.unwrap(), Some(StreamEvent::UserIntentApplied { .. })));
+            stop.cancel();
+        }
+        _ = &mut recovery => panic!("recovery ended before Stop"),
+    }
+    tokio::select! {
         observed = tokio::time::timeout(Duration::from_secs(3), attempted) => {
             observed.expect("Stop must reach the unavailable Server").unwrap();
         }
@@ -978,14 +1067,29 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
         panic!("stop did not settle")
     };
     let requests = server.received_requests().await.unwrap();
-    assert!(requests.len() >= 2);
     assert!(
         requests
             .iter()
-            .all(|request| request.method.as_str() == "DELETE"
-                && request.url.path() == "/chat/runs/original")
+            .all(|request| match request.method.as_str() {
+                "GET" => matches!(
+                    request.url.path(),
+                    "/chat/runs/original/stream" | "/sessions/session/runs"
+                ),
+                "DELETE" => request.url.path() == "/chat/runs/original",
+                _ => false,
+            }),
+        "unexpected request during exact-run recovery"
+    );
+    assert!(
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "DELETE")
+            .count()
+            >= 2
     );
     let failure = result.unwrap_err();
+    assert_eq!(failure.partial.applied_user_intents.len(), 1);
+    assert_eq!(failure.partial.applied_user_intents[0].intent_id, "first");
     assert!(failure.is_clean_local_cancel());
     assert_eq!(failure.partial.cancel_context_not_saved, Some(Some(false)));
 }

@@ -2724,6 +2724,7 @@ async fn ctrl_c_after_transport_disconnect_stops_the_observed_run() {
     tokio::time::timeout(UI_TRANSITION_TIMEOUT, attached.notified())
         .await
         .expect("original run reattached");
+    astra.wait_for("Reconnecting to the original task", UI_TRANSITION_TIMEOUT);
     astra.write(&[0x03]);
     astra.wait_for_screen(
         "cancelled original run and available composer",
