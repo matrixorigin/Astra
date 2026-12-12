@@ -25,6 +25,122 @@ struct Attempts {
     snapshots: Mutex<Vec<super::UsageSnapshot>>,
 }
 
+fn test_responses_route() -> LlmExecutionRoute<'static> {
+    LlmExecutionRoute {
+        usage_attestation: None,
+        inference_protocol: Some(LlmProviderProtocol::OpenAiResponses),
+        response_scope: Some("scope"),
+        subscription: None,
+        fixed_temperature: None,
+        supported_reasoning_efforts: None,
+        thinking_protocol: None,
+        model_name: "model",
+        wire_model_name: None,
+        api_key: "key",
+        base_url: "http://localhost",
+        provider: "openai",
+        header_overrides: None,
+        request_body_overrides: None,
+        completions_url_override: None,
+        request_timeout: None,
+    }
+}
+
+#[tokio::test]
+async fn interrupted_responses_report_transport_and_in_flight_output_without_replay() {
+    use std::io::{Error, ErrorKind};
+    let created = json!({"type":"response.created","response":{"id":"resp-1","output":[]}});
+    for (event, before_output) in [
+        (
+            json!({"type":"response.reasoning_text.delta","delta":"private"}),
+            true,
+        ),
+        (
+            json!({"type":"response.output_item.added","item":{"type":"reasoning"}}),
+            true,
+        ),
+        (
+            json!({"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}),
+            false,
+        ),
+        (
+            json!({"type":"response.function_call_arguments.delta","delta":"{"}),
+            false,
+        ),
+        (
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","name":"lookup","arguments":"{}"}}),
+            false,
+        ),
+        (
+            json!({"type":"response.output_text.delta","delta":"answer"}),
+            false,
+        ),
+        (json!({"type":"response.unknown"}), false),
+        (
+            json!({"type":"response.in_progress","response":{"output":{}}}),
+            false,
+        ),
+    ] {
+        for (reset, tail) in [(false, ""), (true, ""), (true, "data: {")] {
+            let body = format!("data: {created}\n\ndata: {event}\n\n{tail}");
+            let frames = std::iter::once(Ok(body)).chain(reset.then(|| {
+                Err(Error::new(
+                    ErrorKind::ConnectionReset,
+                    "private network detail",
+                ))
+            }));
+            let response = reqwest::Response::from(
+                axum::http::Response::builder()
+                    .status(200)
+                    .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+                        frames,
+                    )))
+                    .unwrap(),
+            );
+            let result = collect(
+                response,
+                &test_responses_route(),
+                &HashSet::from(["lookup".into()]),
+                LlmCancel::None,
+                None,
+                Instant::now(),
+                None,
+                None,
+                None,
+            )
+            .await;
+            let Err(StreamCollectError::Provider {
+                error,
+                partial,
+                rejected: false,
+            }) = result
+            else {
+                panic!("expected interrupted stream, got {result:?}");
+            };
+            assert!(partial.tool_calls.is_empty());
+            assert_eq!(error.kind, astra_core::ErrorKind::StreamTransport);
+            let error = attach_llm_result_details(error, &partial);
+            let raw = error.details_json.unwrap();
+            assert!(!raw.contains("private"));
+            let details: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(details["provider_response_id"], "resp-1");
+            assert_eq!(
+                details["stream_before_output"],
+                before_output && tail.is_empty(),
+                "{event}"
+            );
+            assert_eq!(
+                details["stream_failure_reason"],
+                if reset {
+                    "connection_reset"
+                } else {
+                    "eof_before_terminal"
+                }
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn raw_reasoning_is_private_but_keeps_the_stream_alive() {
     use futures_util::{StreamExt, stream};
@@ -89,24 +205,7 @@ async fn raw_reasoning_is_private_but_keeps_the_stream_alive() {
                 .body(reqwest::Body::wrap_stream(stream))
                 .unwrap(),
         );
-        let route = LlmExecutionRoute {
-            usage_attestation: None,
-            inference_protocol: Some(LlmProviderProtocol::OpenAiResponses),
-            response_scope: Some("scope"),
-            subscription: None,
-            fixed_temperature: None,
-            supported_reasoning_efforts: None,
-            thinking_protocol: None,
-            model_name: "model",
-            wire_model_name: None,
-            api_key: "key",
-            base_url: "http://localhost",
-            provider: "openai",
-            header_overrides: None,
-            request_body_overrides: None,
-            completions_url_override: None,
-            request_timeout: None,
-        };
+        let route = test_responses_route();
         let mut updates = Vec::new();
         let mut callback = |update| updates.push(update);
         let result = collect(
@@ -124,7 +223,7 @@ async fn raw_reasoning_is_private_but_keeps_the_stream_alive() {
         assert_eq!(result.is_ok(), should_succeed);
         if done_first {
             assert!(
-                matches!(&result, Err(StreamCollectError::Provider { error, .. }) if error.message.contains("response_completion_missing"))
+                matches!(&result, Err(StreamCollectError::Provider { error, .. }) if error.details_json.as_ref().is_some_and(|raw| raw.contains("response_completion_missing")))
             );
         }
         if let Ok(result) = result {
@@ -160,24 +259,7 @@ async fn clean_eof_responses_requires_a_valid_semantic_terminal() {
                 .body(reqwest::Body::from(body))
                 .unwrap(),
         );
-        let route = LlmExecutionRoute {
-            usage_attestation: None,
-            inference_protocol: Some(LlmProviderProtocol::OpenAiResponses),
-            response_scope: Some("scope"),
-            subscription: None,
-            fixed_temperature: None,
-            supported_reasoning_efforts: None,
-            thinking_protocol: None,
-            model_name: "model",
-            wire_model_name: None,
-            api_key: "key",
-            base_url: "http://localhost",
-            provider: "openai",
-            header_overrides: None,
-            request_body_overrides: None,
-            completions_url_override: None,
-            request_timeout: None,
-        };
+        let route = test_responses_route();
         let result = collect(
             response,
             &route,

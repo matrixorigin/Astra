@@ -137,9 +137,11 @@ If required context alone exceeds the window, the result remains truthfully
 over budget; compaction cannot delete controls to manufacture progress. Tool-call identities,
 opaque extension fields, ordered non-text blocks and artifact recovery handles
 survive every mechanical path. A no-op cannot silently normalize these fields.
-Each physical provider retry is measured again after its response and retry
-control are appended. Request-local compaction preserves that pair; if required
-input alone cannot fit, the request fails without installing a partial rewrite.
+Each physical provider retry is measured again after appending its retry
+control and any replayable response. Request-local compaction preserves that
+pair. Only an output-cap control explicitly marked `has_partial_response=false`
+can stand alone with its human input anchor. If required input alone cannot
+fit, the request fails without installing a partial rewrite.
 
 Typed duplicate-output dependencies survive canonical commit and continuation
 restore. The shared validator checks unique invocation identity and
@@ -193,8 +195,11 @@ including after resume. The preamble is never persisted as
 human conversation history. Stable instructions and
 runtime-owned controls never qualify as historical summaries. Resume also
 recognizes the exact pre-marker compaction envelopes already persisted by Astra.
-Summary requests use the complete supported public history, without ordinary
-message excerpt caps. A context-limit rejection returns without retrying on a
+Both summary prompts ask for verified findings with their supporting evidence,
+the revision or scope checked when known, open questions and the next useful
+step. The summarizer can return the structured handoff directly. Summary
+requests use the complete supported public history, without ordinary message
+excerpt caps. A context-limit rejection returns without retrying on a
 history with dropped rounds. An unsupported or omitted semantic row cannot be
 certified by a successful partial-input summary. Successful summaries carry
 forward typed history-summary artifact handles deterministically; the model

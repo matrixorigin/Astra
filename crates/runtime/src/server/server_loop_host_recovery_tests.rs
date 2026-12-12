@@ -566,6 +566,129 @@ async fn completed_empty_response_uses_loop_settlement_once() {
     }
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+async fn responses_without_public_output_get_one_bounded_request_with_no_fake_history() {
+    let stream = |event: Value| ProviderResponse::Stream {
+        content_type: "text/event-stream",
+        chunks: vec![format!("data: {event}\n\n").into_bytes()],
+        release_before_chunk: None,
+    };
+    let interrupted = json!({"type":"response.created", "response":{"id":"resp-1","output":[]}});
+    let capped = json!({"type":"response.incomplete","response":{
+        "id":"resp-1", "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+        "usage":{"input_tokens":40,"output_tokens":1024},
+        "output":[{"type":"reasoning","encrypted_content":"do-not-replay","summary":[]}]
+    }});
+    let complete = json!({"type":"response.completed","response":{
+        "id":"resp-2","status":"completed","usage":{"input_tokens":50,"output_tokens":3},
+        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]
+    }});
+    for (first, second) in [
+        (&interrupted, &complete),
+        (&capped, &complete),
+        (&capped, &capped),
+        (&interrupted, &interrupted),
+    ] {
+        let provider = ProviderGateway::start(vec![ProviderScript::new(
+            "responses before delivery",
+            |request| request.path == "/v1/responses",
+            vec![stream(first.clone()), stream(second.clone())],
+        )])
+        .await;
+        let mut execution = test_gateway_execution("unused", Some(2000));
+        execution.inference_protocol =
+            Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+        execution.response_scope = Some(format!("sha256:{}", "a".repeat(64)));
+        execution.thinking_protocol =
+            Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
+        execution.max_completion_tokens = Some(1024);
+        execution.base_url = format!("{}/v1", provider.base_url);
+        execution.completions_url_override = None;
+        if first == &capped && second == &complete {
+            use astra_services::models::{
+                PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheReuseScopeData,
+                PromptCacheVolatileDeliveryData, PromptCacheVolatilePlacementData,
+            };
+            execution.cache_capability = Some(PromptCacheCapabilityData {
+                protocol: PromptCacheProtocolData::OpenAiAutoPrefix,
+                volatile_placement: PromptCacheVolatilePlacementData::AppendOnlyUserTail,
+                volatile_delivery: PromptCacheVolatileDeliveryData::RequiredOnly,
+                reuse_scope: Some(PromptCacheReuseScopeData::ConversationTurns),
+            });
+        }
+        let ledger = crate::server::provider_test_support::ProviderObservationsFixture::default();
+        let mut host = test_host_builder("recovery-user", "responses-recovery")
+            .with_provider_observations(ledger.clone())
+            .with_admitted_model_execution(Some(execution))
+            .build();
+        let mut state = create_durable_execution_test_state("responses-recovery");
+        state.thinking = ThinkingConfig::ModelDefault;
+        state.message = "answer from available evidence".into();
+        state.user_intent = state.message.clone();
+        state
+            .messages
+            .push(json!({"role":"user","content":state.message}));
+        let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 2, "{first:?} -> {outcome:?}");
+        let input = &requests[1].body["input"];
+        assert!(input.to_string().contains("answer from available evidence"));
+        assert!(!input.to_string().contains("do-not-replay"));
+        assert!(
+            input
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["role"] != "assistant")
+        );
+        let events = host.take_emitted_events();
+        let mut recoveries = events
+            .iter()
+            .filter(|event| event["code"] == "provider_recovery");
+        let recovery = recoveries.next().expect("visible recovery");
+        assert!(recoveries.next().is_none());
+        if first == &capped {
+            assert!(input.to_string().contains("output_cap_continuation"));
+            assert!(input.to_string().contains("has_partial_response"));
+            assert_eq!(recovery["reason"], "output_limit");
+            if second == &complete {
+                assert_eq!(state.total_completion, 1027);
+            }
+        } else {
+            assert_eq!(recovery["error_kind"], "stream_transport");
+        }
+        if second == &complete {
+            assert!(outcome.is_ok(), "{outcome:?}");
+            assert!(state.interruption.is_none());
+            assert_eq!(state.final_text, "done");
+        } else if second == &capped {
+            let interruption = state.interruption.as_ref().unwrap();
+            assert_eq!(interruption.reason.as_deref(), Some("output_limit"));
+            assert!(
+                interruption
+                    .error_detail
+                    .as_deref()
+                    .unwrap()
+                    .contains("Continuations used: 1. Visible text received: false")
+            );
+        } else {
+            assert!(outcome.is_err());
+            assert!(
+                state
+                    .interruption
+                    .as_ref()
+                    .unwrap()
+                    .user_message
+                    .contains("after one recovery")
+            );
+        }
+        drop(requests);
+        ledger.assert_quiescent();
+        provider.assert_complete();
+    }
+}
+
 #[tokio::test]
 async fn length_continuation_failure_keeps_inclusive_input_when_cache_lane_becomes_unknown() {
     let temp = tempfile::tempdir().unwrap();

@@ -2588,6 +2588,22 @@ fn recovery_log_identity(id: Option<&str>) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A selected tool can be visible to a stream decoder before it has enough
+/// arguments to appear in tool_calls. Never infer safety from that array alone.
+fn partial_allows_provider_recovery(details: &serde_json::Value) -> bool {
+    details.is_object()
+        && details
+            .get("stream_before_output")
+            .is_none_or(|v| v == true)
+        && details.get("partial_full_text").is_none_or(|v| {
+            v.as_str()
+                .is_some_and(|text| !crate::turn::llm::client::text_has_actionable_content(text))
+        })
+        && details
+            .get("tool_calls")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+}
+
 /// Admit one logical recovery round after a provider attempt failed before it
 /// produced an executable or user-visible action. This is deliberately
 /// outside the physical transport retry loop: the prior attempt is settled
@@ -2595,13 +2611,14 @@ fn recovery_log_identity(id: Option<&str>) -> std::borrow::Cow<'_, str> {
 ///
 /// A partial provider delivery is never replayed blindly. Visible text can be
 /// an externally observable deliverable, and a selected tool can be a pending
-/// side effect, so either one makes a new provider attempt unsafe. The only
-/// recoverable shape is provisional reasoning with no text and no tool call.
+/// side effect, so either one makes a new provider attempt unsafe. A provider
+/// can acknowledge the request without exposing any reasoning to the client.
 fn schedule_safe_provider_recovery(
     state: &mut AgenticLoopState,
     error: &astra_core::ClassifiedError,
 ) -> bool {
-    if state.provider_adaptation.safe_recovery_attempted
+    if state.remaining_turns == 0
+        || state.provider_adaptation.safe_recovery_attempted
         || !matches!(
             error.kind,
             astra_core::ErrorKind::ProviderDeadline
@@ -2619,85 +2636,37 @@ fn schedule_safe_provider_recovery(
     else {
         return false;
     };
-    let transient_provider_event = error.kind == astra_core::ErrorKind::ServerError
-        && details
-            .get("provider_response_observed")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
-        && details
-            .get("stream_failure_reason")
-            .and_then(serde_json::Value::as_str)
-            == Some("provider_error_event");
-    if error.kind == astra_core::ErrorKind::ServerError && !transient_provider_event {
+    if !partial_allows_provider_recovery(&details) {
         return false;
     }
-    let no_visible_text = details
-        .get("partial_full_text")
-        .and_then(serde_json::Value::as_str)
-        .is_none_or(|text| !crate::turn::llm::client::text_has_actionable_content(text));
-    let no_selected_tool = details
-        .get("tool_calls")
-        .and_then(serde_json::Value::as_array)
-        .is_none_or(Vec::is_empty);
-    let observed_provisional_reasoning = details
-        .get("partial_reasoning")
-        .and_then(serde_json::Value::as_str)
+    let observed_provisional_reasoning = details["partial_reasoning"]
+        .as_str()
         .is_some_and(|reasoning| !reasoning.is_empty());
-    let explicit_transport_partial = details
-        .get("partial_full_text")
-        .and_then(serde_json::Value::as_str)
-        .is_some()
-        && details
-            .get("partial_reasoning")
-            .and_then(serde_json::Value::as_str)
-            .is_some()
-        && details
-            .get("tool_calls")
-            .and_then(serde_json::Value::as_array)
-            .is_some();
-    let semantic_progress_deadline = details
-        .pointer("/deadline/phase")
-        .and_then(serde_json::Value::as_str)
-        == Some("semantic_progress");
-    let provider_completed_without_delivery = details
-        .pointer("/deadline/scope")
-        .and_then(serde_json::Value::as_str)
-        == Some("provider_completion")
-        && details
-            .pointer("/deadline/phase")
-            .and_then(serde_json::Value::as_str)
-            == Some("actionable_output");
-    let transport_success_empty_completion = error.kind == astra_core::ErrorKind::ProviderDeadline
-        && is_transport_success_empty_completion(&details);
-    let terminal_text_only_recovery = state.remaining_turns == 0
-        && state.hooks.completion_settlement.text_only
-        && transport_success_empty_completion;
-    if state.remaining_turns == 0 && !terminal_text_only_recovery {
-        return false;
-    }
-    // A semantic-progress deadline is a known safe convergence boundary even
-    // when the provider did not expose reasoning. Stream failures need
-    // affirmative partial-attempt evidence: otherwise an error from before
-    // delivery must remain fail-closed rather than becoming a retry loop.
-    let stream_failure = transient_provider_event
-        || matches!(
-            error.kind,
-            astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle
-        );
-    let recovery_evidence = observed_provisional_reasoning
-        || (error.kind == astra_core::ErrorKind::ProviderDeadline
-            && (semantic_progress_deadline
-                || provider_completed_without_delivery
-                || transport_success_empty_completion));
-    if !no_visible_text
-        || !no_selected_tool
-        || !recovery_evidence
-        || (stream_failure && !explicit_transport_partial)
-    {
-        return false;
-    }
-
-    if terminal_text_only_recovery && state.remaining_turns == 0 {
+    let recovery_evidence = if error.kind == astra_core::ErrorKind::ProviderDeadline {
+        let deadline = &details["deadline"];
+        observed_provisional_reasoning
+            || deadline["phase"] == "semantic_progress"
+            || (deadline["scope"] == "provider_completion"
+                && deadline["phase"] == "actionable_output")
+            || is_transport_success_empty_completion(&details)
+    } else {
+        // A disconnect needs affirmative evidence that the request began.
+        // Some Responses models never expose a reasoning summary.
+        let acknowledged = error.kind == astra_core::ErrorKind::StreamTransport
+            && details["stream_before_output"] == true
+            && details["provider_response_id"]
+                .as_str()
+                .is_some_and(|id| !id.trim().is_empty());
+        let transient = error.kind != astra_core::ErrorKind::ServerError
+            || (details["provider_response_observed"] == true
+                && details["stream_failure_reason"] == "provider_error_event");
+        transient
+            && (observed_provisional_reasoning || acknowledged)
+            && details["partial_full_text"].is_string()
+            && details["partial_reasoning"].is_string()
+            && details["tool_calls"].is_array()
+    };
+    if !recovery_evidence {
         return false;
     }
 
@@ -2713,11 +2682,11 @@ fn schedule_safe_provider_recovery(
     };
     let instruction = if text_only {
         format!(
-            "The previous inference {interruption} without producing a deliverable or selecting a tool. Do not restart or narrate the analysis, and do not call tools. Use the retained conversation and evidence to return the concise final answer now."
+            "The previous inference {interruption} before delivery. Use the retained evidence for a concise final answer and do not call tools."
         )
     } else {
         format!(
-            "The previous inference {interruption} without producing a deliverable or selecting a tool. Do not restart or narrate the analysis. Use the retained conversation and evidence to make the next concrete tool call now, or return a concise final answer if no execution is needed."
+            "The previous inference {interruption} before delivery. Continue from the retained conversation and tool results."
         )
     };
     state.push_volatile_payload(
@@ -2771,20 +2740,7 @@ fn provider_deadline_has_no_actionable_delivery(error: &astra_core::ClassifiedEr
         // received; that shape has no partial response to replay or discard.
         return true;
     };
-    let Ok(serde_json::Value::Object(details)) = serde_json::from_str(raw) else {
-        return false;
-    };
-    if details.get("partial_full_text").is_some_and(|value| {
-        !value
-            .as_str()
-            .is_some_and(|text| !crate::turn::llm::client::text_has_actionable_content(text))
-    }) || details
-        .get("tool_calls")
-        .is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
-    {
-        return false;
-    }
-    true
+    serde_json::from_str(raw).is_ok_and(|details| partial_allows_provider_recovery(&details))
 }
 
 /// A completed local tool execution changes the evidence available to the
@@ -13036,6 +12992,10 @@ mod tests {
 
     #[test]
     fn provider_recovery_log_preserves_generated_identities_without_leaking_custom_names() {
+        // Other tests can register the same callsite on a thread without a
+        // subscriber. Keep both dispatchers registered so tracing computes
+        // interest across threads instead of caching only the first thread's.
+        let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let log = tempfile::NamedTempFile::new().unwrap();
         let writer = log.reopen().unwrap();
         let subscriber = tracing_subscriber::fmt()
@@ -13769,6 +13729,49 @@ mod tests {
             !schedule_safe_provider_recovery(&mut state, &error),
             "a transport failure has at most one safe logical recovery"
         );
+    }
+
+    #[test]
+    fn acknowledged_stream_without_public_reasoning_recovers_only_before_output() {
+        let base = serde_json::json!({
+            "source":"responses", "code":"response_interrupted", "http_status":200,
+            "provider_response_id":"resp-1", "stream_before_output":true,
+            "partial_full_text":"", "partial_reasoning":"", "tool_calls":[]
+        });
+        for (patch, expected) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"provider_response_id":" "}), false),
+            (serde_json::json!({"stream_before_output":null}), false),
+            (
+                serde_json::json!({"stream_before_output":false, "partial_reasoning":"summary"}),
+                false,
+            ),
+            (serde_json::json!({"partial_full_text":"answer"}), false),
+            (serde_json::json!({"tool_calls":[{"id":"call"}]}), false),
+            (serde_json::json!({"tool_calls":null}), false),
+            (serde_json::json!({"partial_reasoning":null}), false),
+        ] {
+            let mut details = base.clone();
+            details
+                .as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            let error = astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::StreamTransport,
+                "interrupted",
+            )
+            .with_details_json(details.to_string());
+            let mut state = make_state();
+            state.remaining_turns = 0;
+            assert!(!schedule_safe_provider_recovery(&mut state, &error));
+            state.remaining_turns = 3;
+            assert_eq!(
+                schedule_safe_provider_recovery(&mut state, &error),
+                expected,
+                "{details}"
+            );
+            assert!(!schedule_safe_provider_recovery(&mut state, &error));
+        }
     }
 
     #[test]

@@ -213,6 +213,56 @@ fn admission_rejection_message(draft_restored: bool) -> String {
     message
 }
 
+fn stopped_model_stream(failure: &crate::TurnFailure) -> Option<String> {
+    use astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus;
+    let partial = &failure.partial;
+    let terminal = partial.observed_run_terminal.as_ref()?;
+    if terminal.status != DurableRunTerminalStatus::Failed
+        || partial.run_id.as_deref() != Some(terminal.run_id.as_str())
+        || !matches!(
+            terminal.error_kind,
+            Some(astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle)
+        )
+    {
+        return None;
+    }
+    let mut message = String::from("The model response was interrupted and this run stopped.");
+    // A failed root can carry only the local tool receipts. Label those
+    // observations without turning an incomplete list into a run total.
+    let ledger = partial.canonical_tool_outcomes();
+    let tools = ledger.cloned().unwrap_or_else(|| {
+        session_journal::ToolOutcomeSummary::from_records(&partial.tool_call_records)
+    });
+    let unknown = tools.unknown.saturating_add(tools.started_unknown);
+    if tools.executed > 0 || unknown > 0 {
+        let label = if ledger.is_some() {
+            "Tool calls"
+        } else {
+            "Observed tool calls"
+        };
+        message.push_str(&format!(
+            "\n{label} · {} succeeded · {} failed",
+            tools.succeeded, tools.failed
+        ));
+        if ledger.is_some() || unknown > 0 {
+            message.push_str(&format!(" · {unknown} unconfirmed"));
+        }
+    }
+    if unknown > 0 {
+        message.push_str("\nCheck the effects of unconfirmed calls before repeating them.");
+    } else if ledger.is_none() && partial.tool_calls_count > 0 {
+        message.push_str("\nCheck prior tool results before repeating any actions.");
+    }
+    message.push('\n');
+    message.push_str(terminal.interruption.as_ref().map_or(
+        "Ask Astra to continue in this session. If it keeps happening, try another model.",
+        |interruption| interruption.user_message.as_str(),
+    ));
+    message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
+    message.push_str(&failure.error);
+    Some(message)
+}
+
 pub(crate) fn report_turn_failure(
     state: &mut SessionState,
     profile: Option<&str>,
@@ -269,6 +319,8 @@ pub(crate) fn report_turn_failure(
         ui.show_error("  LLM provider credentials invalid — check model API key configuration.");
     } else if is_auth_error(&failure.error) {
         ui.show_error("  Session expired. Run /login to refresh.");
+    } else if let Some(message) = stopped_model_stream(failure) {
+        ui.show_error(&message);
     } else if failure.partial.observed_run_terminal.is_none()
         && failure.partial.run_id.is_some()
         && matches!(
@@ -437,6 +489,74 @@ mod tests {
     use crate::tests::heavy_checkpoint_with_runtime_state;
     use astra_services::session_journal;
     use std::time::Instant;
+
+    #[test]
+    fn stopped_stream_preserves_diagnostics_and_uses_only_confirmed_tool_counts() {
+        use astra_turn_core::chat_turn_sse_dispatch::{
+            DurableRunTerminal, DurableRunTerminalStatus,
+        };
+        let mut failure = crate::TurnFailure {
+            error: "[stream_transport] model stream ended (request_id=req_test)".into(),
+            partial: crate::PartialTurnData {
+                run_id: Some("run-1".into()),
+                observed_run_terminal: Some(DurableRunTerminal {
+                    run_id: "run-1".into(),
+                    status: DurableRunTerminalStatus::Failed,
+                    error_kind: Some(astra_core::ErrorKind::StreamTransport),
+                    error: None,
+                    owner_generation: None,
+                    last_request_context: None,
+                    canonical_context_cursor: None,
+                    interruption: None,
+                }),
+                tool_calls_count: 68,
+                tool_outcomes: Some(session_journal::ToolOutcomeSummary {
+                    requested: 68,
+                    executed: 68,
+                    succeeded: 64,
+                    failed: 4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        let message = super::stopped_model_stream(&failure).unwrap();
+        assert!(message.contains("run stopped"));
+        assert!(message.contains("64 succeeded · 4 failed · 0 unconfirmed"));
+        assert!(message.contains("continue in this session"));
+        assert!(message.ends_with(&failure.error));
+        let tools = failure.partial.tool_outcomes.as_mut().unwrap();
+        tools.started_unknown = 1;
+        tools.succeeded -= 1;
+        assert!(
+            super::stopped_model_stream(&failure)
+                .unwrap()
+                .contains("before repeating")
+        );
+        failure.partial.tool_calls_count = 69;
+        assert!(
+            !super::stopped_model_stream(&failure)
+                .unwrap()
+                .contains("succeeded")
+        );
+        failure.partial.tool_outcomes = None;
+        failure.partial.tool_call_records = [true, false]
+            .map(|ok| session_journal::ToolCallRecord {
+                name: "bash".into(),
+                ok,
+                disposition: Some(session_journal::ToolCallDisposition::Executed),
+                ..Default::default()
+            })
+            .to_vec();
+        let observed = super::stopped_model_stream(&failure).unwrap();
+        assert!(observed.contains("Observed tool calls · 1 succeeded · 1 failed"));
+        assert!(!observed.contains("0 unconfirmed"));
+        assert!(failure.partial.canonical_tool_outcomes().is_none());
+        failure.partial.run_id = Some("other".into());
+        assert!(super::stopped_model_stream(&failure).is_none());
+        failure.partial.observed_run_terminal = None;
+        assert!(super::stopped_model_stream(&failure).is_none());
+    }
 
     #[tokio::test]
     #[serial_test::serial]

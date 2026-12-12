@@ -638,8 +638,9 @@ fn authority_retention(
             return None;
         }
         if delivery == Some(astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext) {
-            astra_turn_types::parse_append_only_runtime_authority_frame(message).ok()?;
-            let kind = astra_turn_types::runtime_authority_kind(message)?;
+            let frame =
+                astra_turn_types::parse_append_only_runtime_authority_frame(message).ok()?;
+            let kind = frame.kind.as_str();
             if plan.active[index] {
                 match human.filter(|anchor| *anchor < index) {
                     Some(anchor) => plan.protected[anchor] = true,
@@ -647,6 +648,16 @@ fn authority_retention(
                     None => {}
                 }
                 plan.protected[index] = true;
+                // Only a typed textless cap can have no preceding assistant.
+                // Older continuation frames still require their entire pair.
+                if kind == "output_cap_continuation"
+                    && serde_json::from_str::<Value>(&frame.payload).is_ok_and(|facts| {
+                        facts["schema"] == "output_cap_continuation.v1"
+                            && facts["has_partial_response"] == false
+                    })
+                {
+                    continue;
+                }
                 if matches!(
                     kind,
                     "output_cap_continuation" | "canonical_work_establishment_retry"
@@ -2548,6 +2559,31 @@ mod mechanical_owner_tests {
         assert!(compacted.messages.contains(&result));
         assert!(compacted.messages.contains(&frame));
         astra_turn_types::validate_canonical_tool_pairing(&compacted.messages).unwrap();
+    }
+
+    #[test]
+    fn textless_output_cap_preserves_the_human_anchor_without_inventing_an_assistant() {
+        use crate::turn::wire_assembly::{
+            RuntimeAuthorityKind, required_append_only_runtime_authority_message,
+        };
+        for (has_partial, accepted) in [(false, true), (true, false)] {
+            let content = json!({
+                "schema":"output_cap_continuation.v1", "has_partial_response":has_partial, "instruction":"continue"
+            });
+            let frame = required_append_only_runtime_authority_message(
+                &content.to_string(),
+                RuntimeAuthorityKind::OutputCapContinuation,
+                astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
+            )
+            .unwrap()
+            .unwrap();
+            let messages = [json!({"role":"user","content":"goal"}), frame];
+            let plan = authority_retention(&messages, None, None, true);
+            assert_eq!(plan.is_some(), accepted);
+            if let Some(plan) = plan {
+                assert_eq!(plan.protected, [true, true]);
+            }
+        }
     }
 
     #[test]
