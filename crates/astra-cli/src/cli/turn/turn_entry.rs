@@ -155,7 +155,7 @@ pub(crate) struct TurnContext<'a> {
     /// Shared outer-turn marker used to keep a TUI Explain Analyze projection
     /// incomplete when terminal repair cannot reach its stream consumer.
     pub(crate) explain_analyze_terminal_degraded: Option<&'a std::sync::atomic::AtomicBool>,
-    /// Existing surface observation, used only after a definite busy rejection.
+    /// Shared observation for queued admission and read-only recovery.
     pub(crate) run_observer: Option<(
         &'a dyn SessionRunObserver,
         &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -172,7 +172,13 @@ pub(crate) enum SessionRunRetryHint {
 
 pub(crate) trait SessionRunObserver: Send + Sync {
     fn set_waiting(&self, session_id: &str, waiting: bool);
-    fn notify_busy(&self, session_id: &str);
+    fn request_session_refresh(&self, session_id: &str);
+    fn waiting_task(
+        &self,
+        session_id: &str,
+        root_id: &str,
+        filter: &mut super::RunWaitFilter,
+    ) -> Option<String>;
     fn retry_hint_after(&self, session_id: &str, after: Instant) -> SessionRunRetryHint;
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool;
     fn retry_wakeup(&self) -> &tokio::sync::Notify;
@@ -215,6 +221,10 @@ pub(crate) struct TurnUsage {
     /// A provider usage attempt or unavailable capture was observed even if
     /// no numeric lane survived into the attribution projection.
     pub(crate) usage_observed: bool,
+    /// Executions confirmed by the root Run ledger, including work missed during detach.
+    pub(crate) confirmed_tool_count: Option<u32>,
+    /// Last physical request, independent of cumulative billing coverage.
+    pub(crate) terminal_context: Option<astra_turn_types::ContextWindowUsage>,
 }
 
 impl TurnUsage {
@@ -227,15 +237,17 @@ impl TurnUsage {
             usage_attribution: result.usage_attribution.clone(),
             qualified_usage: result.qualified_usage,
             usage_observed: false,
+            terminal_context: None,
+            confirmed_tool_count: result
+                .observed_run_terminal
+                .as_ref()
+                .and_then(|_| result.canonical_tool_outcomes())
+                .map(|outcomes| outcomes.executed),
         };
-        let usage_observed = result.token_usage_coverage.attempts > 0
-            || result.token_usage_coverage.unavailable > 0
-            || usage.has_values()
-            || usage.usage_attribution.has_observed_state();
-        usage_observed.then_some(Self {
-            usage_observed,
-            ..usage
-        })
+        usage.with_evidence(
+            &result.token_usage_coverage,
+            result.observed_run_terminal.as_deref(),
+        )
     }
 
     pub(crate) fn from_partial(partial: &crate::PartialTurnData) -> Option<Self> {
@@ -247,15 +259,35 @@ impl TurnUsage {
             usage_attribution: partial.usage_attribution.clone(),
             qualified_usage: partial.qualified_usage,
             usage_observed: false,
+            terminal_context: None,
+            confirmed_tool_count: partial
+                .observed_run_terminal
+                .as_ref()
+                .and_then(|_| partial.canonical_tool_outcomes())
+                .map(|outcomes| outcomes.executed),
         };
-        let usage_observed = partial.token_usage_coverage.attempts > 0
-            || partial.token_usage_coverage.unavailable > 0
-            || usage.has_values()
-            || usage.usage_attribution.has_observed_state();
-        usage_observed.then_some(Self {
-            usage_observed,
-            ..usage
-        })
+        usage.with_evidence(
+            &partial.token_usage_coverage,
+            partial.observed_run_terminal.as_ref(),
+        )
+    }
+
+    fn with_evidence(
+        mut self,
+        coverage: &astra_turn_core::chat_turn_sse_dispatch::TokenUsageCoverage,
+        terminal: Option<&astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal>,
+    ) -> Option<Self> {
+        self.terminal_context = terminal
+            .and_then(|run| run.last_request_context.as_ref())
+            .map(|context| context.window);
+        self.usage_observed = coverage.attempts > 0
+            || coverage.unavailable > 0
+            || self.has_values()
+            || self.usage_attribution.has_observed_state();
+        (self.usage_observed
+            || self.confirmed_tool_count.is_some()
+            || self.terminal_context.is_some())
+        .then_some(self)
     }
 
     pub(crate) fn has_values(&self) -> bool {
@@ -1983,6 +2015,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial] // Both lease attempts must see the same process-wide owner.
     async fn interactive_turn_loses_to_headless_before_any_llm_invocation() {
         let server = wiremock::MockServer::start().await;
         let tmp = tempfile::tempdir().unwrap();

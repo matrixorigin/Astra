@@ -819,16 +819,27 @@ async fn stream_chat_sse_inner(
             || state.telemetry.explain_analyze_degraded;
         let effective_explain_analyze_degraded = explain_analyze_repair_needed;
         if p.explain != crate::ExplainMode::Off && explain_analyze_repair_needed {
-            // The snapshot below deliberately carries a degraded delivery
-            // marker because the logical turn failed before its normal
-            // settlement boundary. Use that same effective fact when
-            // building usage attribution; otherwise a raw `false` telemetry
-            // flag can make the persisted partial result look complete.
-            let snapshot = StreamEvent::ExplainAnalyzeSnapshot {
-                events: state.telemetry.explain_analyze_events.clone(),
-                // A logical failure leaves coverage/settlement unresolved even
-                // when the last physical exchange itself had no stream gap.
-                delivery_degraded: true,
+            // The logical failure stays provisional for a bound transport
+            // interruption. An exact durable replay can repair that Run,
+            // while independently reported integrity faults remain sticky.
+            let events = state.telemetry.explain_analyze_events.clone();
+            let snapshot = match (failure_kind, host.last_physical_run_id.as_ref()) {
+                (
+                    Some(
+                        astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle,
+                    ),
+                    Some(run_id),
+                ) if host.callback_failure.is_none() && host.observed_run_terminal.is_none() => {
+                    StreamEvent::ExplainAnalyzeRecovery {
+                        run_id: run_id.clone(),
+                        events,
+                        complete: false,
+                    }
+                }
+                _ => StreamEvent::ExplainAnalyzeSnapshot {
+                    events,
+                    delivery_degraded: true,
+                },
             };
             if let Some(tx) = p.stream_event_tx.clone() {
                 let delivered = tokio::time::timeout(Duration::from_secs(2), tx.send(snapshot))

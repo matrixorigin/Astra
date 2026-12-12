@@ -556,6 +556,36 @@ remote run remains protected by Server session-slot admission. An unconfirmed
 local execution or failed owner cleanup is not treated as a clean stream
 failure and retains its local exclusion until its own authority settles.
 
+During interactive CLI recovery, replayed requests prompt a check of the
+Run's current wait. Child prompts may be absent from the root journal.
+After the first verified attachment, the CLI follows confirmed Session tree
+reads across reconnects and backoff. Ready root frames take priority over
+status checks, so a historical prompt cannot hold up a buffered answer.
+For each observed interaction the CLI compares the Run GET's event count
+minus one with the Session tree's journal watermark. A Run's own status
+that needs no input supersedes waits through that index, even if the
+stream missed the resume. An inherited pause only masks the child's
+status and cannot retire its approval. Later and sibling waits remain visible.
+A confirmed terminal root ends interaction checks, including pending child
+reads, even in a truncated tree. The CLI continues reading the original
+stream for the reply and terminal receipt.
+A `run_resumed` event retires earlier checks for that Run. For child events
+without an index, tree reads that started before the resume are ignored
+for that child.
+The CLI coalesces pending hints by Run within the Session tree limit and
+checks up to two Runs concurrently. Inconclusive reads, overflow and stream
+gaps use the existing Session observer's coalesced refresh.
+
+Confirmed Run totals replace provisional counts on success and failure.
+The footer uses executed calls from a complete tool receipt when available
+and otherwise retains the count observed live.
+When a matching Explain Analyze publication confirms a complete replay,
+the turn footer derives primary and auxiliary usage from the replayed facts.
+The CLI preserves the completed reply, validated tool outcomes and applied
+guidance in the local transcript and journal even if continuation fails.
+Only a matching Server revision can advance the active conversation, with
+the Server's messages and cursor including any compaction.
+
 When the Server definitively rejects a new TUI message because a Run or a
 transient writer still owns the Session, the TUI holds that unadmitted message in
 memory and signals its existing Session observer to refresh. This coalesced wake

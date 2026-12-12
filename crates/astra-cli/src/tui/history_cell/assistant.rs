@@ -273,6 +273,15 @@ impl AssistantCell {
         *astra_core::sync_poison::recover_mutex_lock(&self.render_cache) = None;
     }
 
+    pub(crate) fn reconcile_text(&mut self, text: &str) {
+        if text != self.source {
+            self.source.clear();
+            self.think_envelope = ThinkEnvelope::new("");
+            self.push_delta(text);
+            self.refresh_live_viewport();
+        }
+    }
+
     pub fn source(&self) -> &str {
         &self.source
     }

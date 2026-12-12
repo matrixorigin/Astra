@@ -436,7 +436,7 @@ pub(crate) fn tool_output_event_text(_tool: &str, output: &str) -> String {
 /// Extract a server-authored task-board projection from an accepted SSE
 /// event. The payload is validated at the TUI projection boundary; this
 /// transport step only recognizes the versioned event envelope.
-fn work_task_board_update_from_server_event(event: &Value) -> Option<Value> {
+pub(crate) fn work_task_board_update_from_server_event(event: &Value) -> Option<Value> {
     (event.get("type").and_then(Value::as_str)
         == Some(astra_server_types::WORK_TASK_BOARD_UPDATE_EVENT_TYPE))
     .then(|| event.get("task_board_update").cloned())
@@ -2639,7 +2639,8 @@ impl CliSseObserver<'_> {
             return;
         }
         let slot = match &event {
-            chat_stream::StreamEvent::ExplainAnalyzeSnapshot { .. } => {
+            chat_stream::StreamEvent::ExplainAnalyzeSnapshot { .. }
+            | chat_stream::StreamEvent::ExplainAnalyzeRecovery { .. } => {
                 &mut self.pending_explain_analyze_snapshot
             }
             _ => &mut self.pending_reliable_stream_event,
@@ -5602,31 +5603,7 @@ impl SseStreamObserver for CliSseObserver<'_> {
                         Some(StreamEvent::RuntimeWait { waiting: *waiting })
                     }
                     SseRenderEffect::GuidanceDisposition { intent, status } => {
-                        let intent_id = intent.intent_id.clone();
-                        let delivery = intent.delivery;
-                        let event_index = intent.event_index;
-                        let content = intent.content.clone();
-                        match status {
-                            astra_turn_types::UserIntentStatus::Applied => {
-                                Some(StreamEvent::UserIntentApplied {
-                                    intent_id,
-                                    delivery,
-                                    status: *status,
-                                    event_index,
-                                    content,
-                                })
-                            }
-                            astra_turn_types::UserIntentStatus::Returned => {
-                                Some(StreamEvent::UserIntentReturned {
-                                    intent_id,
-                                    delivery,
-                                    status: *status,
-                                    event_index,
-                                    content,
-                                })
-                            }
-                            _ => None,
-                        }
+                        guidance_disposition_event(intent.clone(), *status)
                     }
                     SseRenderEffect::StreamText {
                         model_item_id,
@@ -9226,13 +9203,27 @@ pub(crate) async fn consume_turn_sse(
             // Explain Analyze coverage. Mark that fact explicitly and emit a
             // terminal snapshot even when the accumulator is empty, so a
             // TUI that saw only a live prefix never freezes it as complete.
-            result.accum.explain_analyze_degraded = true;
-            host.observer
-                .emit_reliable_stream_event(chat_stream::StreamEvent::ExplainAnalyzeSnapshot {
-                    events: result.accum.explain_analyze_events.clone(),
+            let events = result.accum.explain_analyze_events.clone();
+            let snapshot = match (abort, result.accum.run_id.as_ref()) {
+                (
+                    Some(
+                        astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle,
+                    ),
+                    Some(run_id),
+                ) if !result.accum.explain_analyze_degraded => {
+                    chat_stream::StreamEvent::ExplainAnalyzeRecovery {
+                        run_id: run_id.clone(),
+                        events,
+                        complete: false,
+                    }
+                }
+                _ => chat_stream::StreamEvent::ExplainAnalyzeSnapshot {
+                    events,
                     delivery_degraded: true,
-                })
-                .await;
+                },
+            };
+            result.accum.explain_analyze_degraded = true;
+            host.observer.emit_reliable_stream_event(snapshot).await;
         }
         // The consumer owns every local result together with its producer
         // scope. Child observations and the foreground turn borrow from that
@@ -9470,7 +9461,7 @@ fn sanitize_final_stream_text(result: &mut TurnResult, chat_action_admitted: boo
     sanitize_observed_stream_text(&mut result.full_text, has_tool_work);
 }
 
-fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
+pub(crate) fn sanitize_observed_stream_text(text: &mut String, has_tool_work: bool) {
     if !text.contains('<') {
         return;
     }
@@ -9550,6 +9541,37 @@ fn append_skill_loaded_marker(result: &str, skill_name: &str) -> String {
 #[cfg(test)]
 #[path = "mcp_result_tests.rs"]
 mod mcp_result_tests;
+
+pub(crate) fn guidance_disposition_event(
+    intent: astra_turn_core::chat_turn_sse_dispatch::StreamAppliedUserIntent,
+    status: astra_turn_types::UserIntentStatus,
+) -> Option<crate::cli::chat_stream::StreamEvent> {
+    use crate::cli::chat_stream::StreamEvent;
+    use astra_turn_types::UserIntentStatus;
+    let astra_turn_core::chat_turn_sse_dispatch::StreamAppliedUserIntent {
+        intent_id,
+        delivery,
+        event_index,
+        content,
+    } = intent;
+    match status {
+        UserIntentStatus::Applied => Some(StreamEvent::UserIntentApplied {
+            intent_id,
+            delivery,
+            status,
+            event_index,
+            content,
+        }),
+        UserIntentStatus::Returned => Some(StreamEvent::UserIntentReturned {
+            intent_id,
+            delivery,
+            status,
+            event_index,
+            content,
+        }),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 mod tests {

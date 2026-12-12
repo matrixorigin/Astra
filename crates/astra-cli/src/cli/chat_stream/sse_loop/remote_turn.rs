@@ -662,7 +662,7 @@ async fn consume_remote_turn_inner(
         let guidance = remote_guidance_messages(run_id, &intents);
         state.remote_guidance_projection = Some(RemoteGuidanceProjection {
             run_id: run_id.to_string(),
-            message_start: state.messages.len(),
+            message_start: Some(state.messages.len()),
             transcript_start: state.run_transcript_capture.len(),
             projected_count: guidance.len(),
         });
@@ -744,7 +744,12 @@ async fn consume_remote_turn_inner(
         }
     }
     if let Some(collector) = state.telemetry.turn_trace_collector.as_ref() {
-        if let Some(context) = turn.core.last_request_context.as_ref() {
+        if let Some(context) = turn
+            .core
+            .run_terminal
+            .as_ref()
+            .and_then(|terminal| terminal.last_request_context.as_ref())
+        {
             collector.record_terminal_request_context(context);
         } else {
             collector.record_request_manifest(turn.core.context_manifest_trace.as_ref());

@@ -5604,6 +5604,9 @@ fn reconcile_footer_context(
     baseline_cached_turn_id: Option<&str>,
     baseline_observed_timestamp: Option<std::time::SystemTime>,
 ) {
+    if footer.recovered_request_context {
+        return;
+    }
     if let Some(usage) =
         latest_context_window_since(state, baseline_cached_turn_id, baseline_observed_timestamp)
     {
@@ -9483,7 +9486,7 @@ fn turn_counter_delta(current: u64, baseline: u64) -> u64 {
 }
 
 fn take_restore_input_request(queue: &RestoreInputQueue) -> Option<RestoreInputRequest> {
-    queue.lock().ok()?.pop_front()
+    astra_core::sync_poison::recover_mutex_lock(queue).pop_front()
 }
 
 fn discard_restore_input_request(queue: &RestoreInputQueue, request: &RestoreInputRequest) {
@@ -12090,20 +12093,6 @@ pub(crate) async fn run_tui_session(
                                             crate::cli::turn::turn_entry::InteractiveTurnOutcome,
                                             String,
                                         > = loop {
-                                            if let Some(request) =
-                                                take_restore_input_request(&restore_input_queue)
-                                            {
-                                                if apply_restore_input_request(
-                                                    &request,
-                                                    turn_session_id.as_deref(),
-                                                    Some(&turn_submission_id),
-                                                    &mut bottom_pane,
-                                                    &mut restored_input_submission_ids,
-                                                ) {
-                                                    frame_requester.schedule_frame();
-                                                }
-                                                continue;
-                                            }
                                             if !terminal_mode_closure_started
                                                 && let Err(e) = guard.ensure_tui_modes()
                                             {
@@ -13193,24 +13182,9 @@ pub(crate) async fn run_tui_session(
                                                         }
                                                         continue;
                                                     }
-                                                    if let TuiAppEvent::RestoreInput(request) = &ae {
-                                                        // A queue-full fallback may contain the
-                                                        // same request if a retry raced the normal
-                                                        // lane. Remove it before applying the event
-                                                        // so the draft is restored exactly once.
-                                                        discard_restore_input_request(
-                                                            &restore_input_queue,
-                                                            request,
-                                                        );
-                                                        if apply_restore_input_request(
-                                                            request,
-                                                            turn_session_id.as_deref(),
-                                                            Some(&turn_submission_id),
-                                                            &mut bottom_pane,
-                                                            &mut restored_input_submission_ids,
-                                                        ) {
-                                                            frame_requester.schedule_frame();
-                                                        }
+                                                    if matches!(&ae, TuiAppEvent::RestoreInput(_)) {
+                                                        // The adapter already queued this draft. Restore it
+                                                        // in the outer loop after Enter can submit a new turn.
                                                         continue;
                                                     }
                                                     if let TuiAppEvent::SessionBound(session_id) = &ae {
@@ -13342,6 +13316,7 @@ pub(crate) async fn run_tui_session(
                                                         !matches!(
                                                             &ae,
                                                             TuiAppEvent::ExplainAnalyze(_)
+                                                                | TuiAppEvent::ExplainAnalyzeRecovery { .. }
                                                                 | TuiAppEvent::ExplainAnalyzeSnapshot { .. }
                                                                 | TuiAppEvent::ExplainAnalyzeGap
                                                         )
@@ -13999,12 +13974,17 @@ pub(crate) async fn run_tui_session(
                                             | crate::cli::turn::turn_entry::InteractiveTurnOutcome::Failed(
                                                 usage,
                                             ),
-                                        ) => usage.clone().map(|usage| *usage),
+                                        ) => usage.as_deref(),
                                         _ => None,
                                     };
-                                    let primary_usage = turn_usage.as_ref().map_or_else(
+                                    let turn_tool_count = turn_usage
+                                        .and_then(|usage| usage.confirmed_tool_count)
+                                        .unwrap_or(turn_tool_count);
+                                    let terminal_context = turn_usage.and_then(|usage| usage.terminal_context);
+                                    let turn_usage = turn_usage.filter(|usage| usage.usage_observed);
+                                    let primary_usage = turn_usage.map_or_else(
                                         Default::default,
-                                            |usage| {
+                                        |usage| {
                                             crate::cli::turn::turn_reporting::project_turn_usage(
                                                 &usage.usage_attribution,
                                                 usage.usage_observed,
@@ -14017,12 +13997,16 @@ pub(crate) async fn run_tui_session(
                                     let turn_cache_read = primary_usage.cache_read_tokens;
                                     let turn_cache_creation =
                                         primary_usage.cache_creation_tokens;
-                                    reconcile_footer_context(
-                                        &mut bottom_pane.footer,
-                                        &state,
-                                        pre_cached_context_trace_turn_id.as_deref(),
-                                        pre_context_trace_timestamp,
-                                    );
+                                    if let Some(context) = terminal_context {
+                                        bottom_pane.footer.settle_context_window(context);
+                                    } else {
+                                        reconcile_footer_context(
+                                            &mut bottom_pane.footer,
+                                            &state,
+                                            pre_cached_context_trace_turn_id.as_deref(),
+                                            pre_context_trace_timestamp,
+                                        );
+                                    }
 
                                     // Turn summary: dispatch to ChatWidget,
                                     // which builds the TurnSummaryCell and
@@ -14044,23 +14028,22 @@ pub(crate) async fn run_tui_session(
                                             // rewritten to zero.
                                             cache_read_tokens: turn_cache_read,
                                             cache_creation_tokens: turn_cache_creation,
-                                            model_name: turn_usage.as_ref().and_then(|usage| {
+                                            model_name: turn_usage.and_then(|usage| {
                                                 usage
                                                     .usage_attribution
                                                     .primary_model
                                                     .clone()
                                             }),
-                                            auxiliary_summary: turn_usage.as_ref().and_then(
+                                            auxiliary_summary: turn_usage.and_then(
                                                 |usage| usage.usage_attribution.auxiliary_summary(),
                                             ),
                                             input_usage_complete: primary_usage.input_complete,
                                             usage_partial: turn_usage
-                                                .as_ref()
                                                 .is_some_and(|_| {
                                                     primary_usage.observed && !primary_usage.complete
                                                 }),
                                             tools: turn_tool_count,
-                                            cumulative_tokens: turn_usage.as_ref().map(|_| {
+                                            cumulative_tokens: turn_usage.map(|_| {
                                                 state
                                                     .total_prompt_tokens
                                                     .saturating_add(state.total_completion_tokens)
@@ -14070,7 +14053,6 @@ pub(crate) async fn run_tui_session(
                                                     .saturating_add(state.total_cache_read_tokens)
                                             }),
                                             cumulative_cost_usd: turn_usage
-                                                .as_ref()
                                                 .and(state.total_session_cost),
                                         };
                                         if let Some(ev) = chat_widget::translate(
@@ -15625,10 +15607,15 @@ fn handle_app_event(
         TuiAppEvent::RequestTokenUsage(usage) => {
             bottom_pane.footer.set_request_token_usage(*usage);
         }
+        TuiAppEvent::RecoveredRequestContext { window, usage } => {
+            bottom_pane
+                .footer
+                .settle_recovered_request_context(*window, *usage);
+        }
         TuiAppEvent::ReportedRunUsage(usage) => {
             status_indicator.set_reported_usage(*usage);
         }
-        TuiAppEvent::Token { .. } => {
+        TuiAppEvent::Token { .. } | TuiAppEvent::RecoveredAnswer { .. } => {
             bottom_pane.set_task_status(TaskStatus::TurnRunning { started_at: now });
             // A provider may stream its first token without a distinct
             // ModelResponding event. Promote Dispatching directly so the
@@ -15724,6 +15711,7 @@ fn handle_app_event(
         | TuiAppEvent::RunModelOutcome { .. }
         | TuiAppEvent::Compaction(_)
         | TuiAppEvent::ExplainAnalyze(_)
+        | TuiAppEvent::ExplainAnalyzeRecovery { .. }
         | TuiAppEvent::ExplainAnalyzeSnapshot { .. }
         | TuiAppEvent::ExplainAnalyzeGap
         | TuiAppEvent::VerdictReport(_)

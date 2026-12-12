@@ -156,12 +156,21 @@ pub enum StreamEvent {
     /// Provider-normalized lanes for the same physical request as
     /// `ContextWindowMeasured`.
     RequestTokenUsage(Option<astra_turn_types::RequestTokenUsage>),
+    RecoveredRequestContext {
+        window: Option<astra_turn_types::ContextWindowUsage>,
+        usage: Option<astra_turn_types::RequestTokenUsage>,
+    },
     /// Canonical, bounded runtime observation produced after one provider
     /// round. Consumers may display or persist it, but never treat this live
     /// projection as policy authority.
     RuntimeFeedback(Box<astra_turn_core::context_feedback::RuntimeFeedbackFrame>),
     /// LLM token chunk.
     Token {
+        model_item_id: Option<String>,
+        text: String,
+    },
+    /// Complete assistant text confirmed by the exact reattached run.
+    RecoveredAnswer {
         model_item_id: Option<String>,
         text: String,
     },
@@ -306,6 +315,11 @@ pub enum StreamEvent {
     /// a slow renderer cannot stall the SSE reader. This bounded snapshot is
     /// the repair boundary: consumers replace their live projection with the
     /// complete accumulator before treating the turn as settled.
+    ExplainAnalyzeRecovery {
+        run_id: String,
+        events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
+        complete: bool,
+    },
     ExplainAnalyzeSnapshot {
         events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
         delivery_degraded: bool,

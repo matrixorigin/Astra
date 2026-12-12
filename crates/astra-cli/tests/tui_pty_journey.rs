@@ -2701,6 +2701,366 @@ async fn sighup_during_an_active_turn_detaches_without_cancelling_the_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_after_transport_disconnect_stops_the_observed_run() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let attached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let observed = attached.clone();
+    let routes = axum::Router::new().route(
+        "/chat/runs/mock-run-1/stream",
+        axum::routing::get(move || async move {
+            observed.notify_one();
+            std::future::pending::<String>().await
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("keep this exact run");
+    tokio::time::timeout(UI_TRANSITION_TIMEOUT, attached.notified())
+        .await
+        .expect("original run reattached");
+    astra.wait_for("Reconnecting to the original task", UI_TRANSITION_TIMEOUT);
+    astra.write(&[0x03]);
+    astra.wait_for_screen(
+        "cancelled original run and available composer",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("Message Astra") && !mock.cancellation_requests().is_empty(),
+    );
+    assert_eq!(mock.cancellation_requests(), ["mock-run-1"]);
+    assert_eq!(mock.received_requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use astra_turn_types::tool_ledger_receipt::{ToolLedgerReceipt, ToolLedgerResultClassCounts};
+    use axum::routing::get;
+    let _journey = pty_journey_lock().lock().await;
+    let attached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let observed = attached.clone();
+    let root = get(move || {
+        let observed = observed.clone();
+        async move {
+            observed.notify_one();
+            let binding = serde_json::json!({
+                "type":"session_info","session_id":"mock-session","run_id":"mock-run-1"
+            });
+            let child = serde_json::json!({
+                "type":"approval_required", "session_id":"mock-child-session",
+                "run_id":"mock-child", "request_id":"old-approval"
+            });
+            let answer = serde_json::json!({
+                "type":"text_done","index":0,"run_id":"mock-run-1",
+                "full_text":"partial answer recovered"
+            });
+            let ledger = ToolLedgerReceipt::new(
+                "mock-run-1",
+                1,
+                2,
+                2,
+                0,
+                ToolLedgerResultClassCounts {
+                    succeeded: 2,
+                    ..Default::default()
+                },
+                2,
+                "a".repeat(64),
+                true,
+            );
+            ledger
+                .validate()
+                .expect("verified root tool ledger fixture");
+            let usage = serde_json::json!({
+                "type":"usage","usage_scope":"run_total","input_tokens":100000,"output_tokens":72
+            });
+            let context = serde_json::json!({
+                "type":"context_usage","input_tokens":88000,
+                "cached_input_tokens":0,"cache_creation_tokens":0,"output_tokens":60
+            });
+            let terminal = serde_json::json!({
+                "type":"run_finished","index":1,"run_id":"mock-run-1",
+                "status":"completed","owner_generation":1,"tool_ledger_receipt":ledger,
+                "last_request_context":{
+                    "window":{"used_tokens":88000,"limit_tokens":120000,"source":"provider_reported"},
+                    "request_identity":null
+                }
+            });
+            (
+                [("content-type", "text/event-stream")],
+                format!(
+                    "data: {binding}\n\ndata: {child}\n\ndata: {answer}\n\ndata: {usage}\n\ndata: {context}\n\ndata: {terminal}\n\n"
+                ),
+            )
+        }
+    });
+    let routes = axum::Router::new()
+        .route("/chat/runs/mock-run-1/stream", root)
+        .route(
+            "/chat/runs/mock-child",
+            get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("recover this same run");
+    tokio::time::timeout(UI_TRANSITION_TIMEOUT, attached.notified())
+        .await
+        .expect("the original run was observed after its stream disconnected");
+    astra.wait_for_screen(
+        "recovered answer, confirmed tool count, context and available composer",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("Message Astra")
+                && screen.contains("partial answer recovered")
+                && screen.contains("2 tools")
+                && screen.contains("ctx 88k / 120k")
+        },
+    );
+
+    let screen = astra.current_screen();
+    assert!(
+        !screen.contains("partialpartial answer recovered"),
+        "replayed answer must reconcile the rendered prefix\n{screen}"
+    );
+    assert_eq!(
+        mock.received_requests().len(),
+        1,
+        "do not submit the prompt again"
+    );
+    assert!(mock.cancellation_requests().is_empty());
+
+    astra.paste_and_submit("/context");
+    astra.wait_for_screen(
+        "recovered provider measurement and request lanes",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("88.0k used")
+                && screen.contains("fresh 88.0k")
+                && screen.contains("output 60")
+                && !screen.contains("current prompt")
+        },
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnected_child_approval_offers_an_actionable_stop_command() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::{
+        Json,
+        response::sse::{Event, Sse},
+        routing::get,
+    };
+    use futures_util::{StreamExt, stream};
+    let _journey = pty_journey_lock().lock().await;
+    let routes = axum::Router::new()
+        .route(
+            "/chat/runs/mock-run-1/stream",
+            get(|| async {
+                let binding = serde_json::json!({"type":"session_info","session_id":"mock-session","run_id":"mock-run-1"});
+                let request = serde_json::json!({
+                    "type":"approval_required","session_id":"mock-child-session",
+                    "run_id":"mock-child","request_id":"approval-before-tool"
+                });
+                let earlier = serde_json::json!({
+                    "type":"approval_required","session_id":"other-session",
+                    "run_id":"other-child","request_id":"other-approval"
+                });
+                let frames = stream::iter([binding, earlier, request])
+                    .map(|frame| Ok::<_, std::convert::Infallible>(Event::default().data(frame.to_string())))
+                    .chain(stream::pending());
+                Sse::new(frames)
+            }),
+        )
+        .route("/sessions/mock-session/runs", get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }))
+        .route("/chat/runs/other-child", get(std::future::pending::<String>))
+        .route(
+            "/chat/runs/mock-child",
+            get(|| async {
+                Json(serde_json::json!({
+                    "run_id":"mock-child","session_id":"mock-child-session",
+                    "status":"waiting","waiting_for":"tool_approval",
+                }))
+            }),
+        );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Wait for the child");
+    astra.wait_for(
+        "child task is waiting for your approval",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for_screen(
+        "stop and resume commands",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.contains("session cancel mock-session")
+                && text.contains("--resume mock-session")
+                && screen.contains("Message Astra")
+        },
+    );
+    assert!(mock.cancellation_requests().is_empty());
+    assert_eq!(mock.received_requests().len(), 1);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildPrompt {
+    DuringDisconnect,
+    RepeatedDisconnects,
+    DuringGap,
+    AfterReadFailure,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnected_root_surfaces_child_input_across_disconnects() {
+    check_reconnected_child_prompt(ChildPrompt::DuringDisconnect).await;
+    check_reconnected_child_prompt(ChildPrompt::RepeatedDisconnects).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnected_quiet_root_recovers_child_input_after_a_gap_or_failed_read() {
+    check_reconnected_child_prompt(ChildPrompt::DuringGap).await;
+    check_reconnected_child_prompt(ChildPrompt::AfterReadFailure).await;
+}
+
+async fn check_reconnected_child_prompt(case: ChildPrompt) {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::{
+        Json,
+        http::StatusCode,
+        response::{
+            IntoResponse,
+            sse::{Event, Sse},
+        },
+        routing::get,
+    };
+    use futures_util::{StreamExt, stream};
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let _journey = pty_journey_lock().lock().await;
+    let attachments = Arc::new(AtomicUsize::new(0));
+    let streams = attachments.clone();
+    let current = attachments.clone();
+    let first_read = Arc::new(tokio::sync::Notify::new());
+    let read = first_read.clone();
+    let read_after_bind = Arc::new(AtomicBool::new(false));
+
+    // The child prompt never appears on the root stream. Wait for a tree
+    // read before the first interruption. Later attachments may fail immediately.
+    let run_stream = get(move || {
+        let first = streams.fetch_add(1, Ordering::SeqCst) == 0;
+        let read = read.clone();
+        async move {
+            let binding =
+                json!({"type":"session_info","session_id":"mock-session","run_id":"mock-run-1"});
+            let interruption = stream::once(async move {
+                if first {
+                    read.notified().await;
+                }
+                match (case, first) {
+                    (ChildPrompt::RepeatedDisconnects, _)
+                    | (ChildPrompt::DuringDisconnect, true) => {
+                        json!({
+                            "type":"error", "code":"stream_observation_interrupted",
+                            "error_kind":"stream_transport", "run_id":"mock-run-1"
+                        })
+                    }
+                    (ChildPrompt::DuringGap, _) => json!({
+                        "type":"stream_gap", "run_id":"mock-run-1", "dropped_event_count":1,
+                        "repair":"refresh_run_snapshot"
+                    }),
+                    _ => std::future::pending().await,
+                }
+            });
+            let events = stream::iter([binding])
+                .chain(interruption)
+                .chain(stream::pending())
+                .map(|frame| {
+                    Ok::<_, std::convert::Infallible>(Event::default().data(frame.to_string()))
+                });
+            Sse::new(events)
+        }
+    });
+    let tree = get(move || {
+        let count = current.load(Ordering::SeqCst);
+        let first = count > 0 && !read_after_bind.swap(true, Ordering::SeqCst);
+        if first {
+            first_read.notify_one();
+        }
+        async move {
+            if first && case == ChildPrompt::AfterReadFailure {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let waiting = match case {
+                ChildPrompt::DuringDisconnect | ChildPrompt::RepeatedDisconnects => count > 1,
+                _ => count > 0 && !first,
+            };
+            let mut snapshot = json!({
+                "schema_version": astra_thin_client::SESSION_RUN_TREE_SCHEMA_VERSION,
+                "session_id": "mock-session", "snapshot_revision": if waiting { "waiting" } else { "running" },
+                "observed_at": "2026-12-11T00:00:00Z", "node_limit": 200, "truncated": false,
+                "runs": [{
+                    "run_id": "child", "root_run_id": "mock-run-1", "parent_run_id": "mock-run-1",
+                    "depth": 1, "status": if waiting { "waiting" } else { "running" },
+                    "waiting_for": waiting.then_some("user_input"),
+                    "run_event_high_watermark": 1, "total_tool_calls": 0,
+                    "available_actions": [], "created_at": "", "updated_at": ""
+                }],
+            });
+            if case == ChildPrompt::DuringGap && !waiting {
+                // A quiet tree has no fast poll. Only the gap signals a refresh.
+                snapshot["runs"] = json!([]);
+            }
+            Json(snapshot).into_response()
+        }
+    });
+    let routes = axum::Router::new()
+        .route("/chat/runs/mock-run-1/stream", run_stream)
+        .route("/sessions/mock-session/runs", tree);
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Wait for child input");
+    astra.wait_for_screen(
+        "child prompt and available composer",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("child task is waiting for your answer")
+                && screen.contains("Message Astra")
+        },
+    );
+    let count = attachments.load(Ordering::SeqCst);
+    match case {
+        ChildPrompt::RepeatedDisconnects => assert!(count >= 2),
+        ChildPrompt::DuringDisconnect => assert_eq!(count, 2),
+        _ => assert_eq!(count, 1),
+    }
+    assert!(mock.cancellation_requests().is_empty());
+    assert_eq!(mock.received_requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
     let _journey = pty_journey_lock().lock().await;
     let mock =

@@ -579,6 +579,42 @@ Unknown or ambiguous single-slash actions still report a command error.
 Older clients that always send a completion temperature must be upgraded before
 using an API-key Responses Offering.
 
+## Recovering an interrupted terminal connection
+
+If the interactive terminal loses its network connection after the Server has
+accepted a turn, keep the terminal open. Astra reconnects to the same run and
+checks its recorded result. Tool calls already dispatched are not resubmitted.
+Automatic observation lasts up to ten minutes and backs off between failed
+connections. While reconnecting, Astra continues to check for child tasks
+that need input, even if the main task sends no further updates. If a task
+needs approval or an answer, Astra checks its current status while continuing to
+receive events from the original run. If a status check fails temporarily,
+Astra checks again when the session view refreshes or the stream reconnects.
+A recorded final reply stays available if a status check times out.
+Reconnection restores task board updates, tool results, the confirmed tool
+count, and the last request's context usage when the Server records it.
+`/context` shows the recovered request's usage and includes fresh input,
+cache and output counts when the Server confirms them for that request.
+The reconnected terminal cannot grant approval or execute a local tool.
+A missing tool card alone does not interrupt recovery.
+
+If a recorded tool result has an unknown outcome, verify its effects before
+repeating it. Astra preserves the reported token totals even when the run fails
+and can still show a recovered partial reply. When Explain Analyze was enabled,
+Astra also checks whether the Server published the report.
+
+Press Ctrl+C during recovery to stop the original run. Keep the terminal open
+while Astra waits for confirmation. If the connection is unavailable, Astra
+retries the stop for up to ten minutes using the same account and run.
+Once the Server accepts the stop, Astra checks for settlement. If the run
+already finished, Astra retrieves its recorded reply when available.
+
+If the run was paused or requires an executor that disconnected, use
+`/session status` to inspect it. If the Server confirms completion but cannot
+supply the matching conversation revision, Astra keeps the recovered reply
+and reported tool outcomes locally. Use `/resume` to inspect the saved history
+before continuing.
+
 ## Workspace recovery
 
 If a previous command could not be stopped reliably, check that it has stopped.
