@@ -92,7 +92,7 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
         let auth = AdmittedAuth::new("test", None);
         let mut checks = InteractionChecks::new(&api, &auth, "session", "root");
         checks.token = "test".into();
-        checks.request("root", Some("session"), Some(0));
+        checks.request("root", Some("session"), Some(0), &serde_json::Value::Null);
         tokio::time::timeout(
             Duration::from_secs(5),
             checks.during(entered.notified(), "stop"),
@@ -100,7 +100,7 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
         .await
         .unwrap()
         .unwrap();
-        checks.request("root", Some("session"), Some(2));
+        checks.request("root", Some("session"), Some(2), &serde_json::Value::Null);
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             checks.during(std::future::pending::<()>(), "stop"),
@@ -112,6 +112,46 @@ async fn coalesced_interaction_checks_only_follow_up_on_uncovered_hints() {
             "The original task is waiting for your answer. stop"
         );
     }
+}
+
+#[tokio::test]
+async fn unindexed_child_approval_arriving_during_a_status_read_is_confirmed() {
+    let server = MockServer::start().await;
+    for body in [
+        json!({"session_id":"child-session","run_id":"child","status":"running","events_count":21}),
+        json!({"session_id":"child-session","run_id":"child","status":"waiting","waiting_for":"tool_approval","events_count":22}),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/child"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let auth = AdmittedAuth::new("test", None);
+    let mut checks = InteractionChecks::new(&api, &auth, "session", "root");
+    checks.token = "test".into();
+    let first = json!({"type":"approval_required","request_id":"approval-a"});
+    let second = json!({"type":"approval_required","request_id":"approval-b"});
+    checks.request("child", Some("child-session"), None, &first);
+    // The first read already captured its hint. Receiving B before driving its
+    // response must trigger another read even when the old snapshot has an index.
+    checks.request("child", Some("child-session"), None, &second);
+    checks.request("child", Some("child-session"), None, &first);
+    checks.request("child", Some("child-session"), None, &second);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        checks.during(std::future::pending::<()>(), "stop"),
+    )
+    .await
+    .expect("the newer unindexed approval must be checked");
+    assert_eq!(
+        result.unwrap_err(),
+        "A child task is waiting for your approval. stop"
+    );
+    assert_eq!(checks.root_checked_through, 0);
 }
 
 #[tokio::test]
@@ -1354,6 +1394,13 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     usage_frame["type"] = json!("usage");
     usage_frame["usage_scope"] = json!("run_total");
     usage_frame["qualified_usage"] = usage.to_json();
+    usage_frame["last_request_usage"] = json!({
+        "prompt_tokens": 88000,
+        "cache_read_tokens": 0,
+        "cache_creation_tokens": 0,
+        "completion_tokens": 60,
+        "input_total_tokens": if failed { 87000 } else { 88000 },
+    });
     let ledger = astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt::new(
         run_id,
         1,
@@ -1572,6 +1619,12 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         assert_eq!(footer.output_tokens, Some(7));
         assert_eq!(report.usage_attribution.primary_attempts, 2);
     }
+    assert!(matches!(
+        rendered.try_recv(),
+        Ok(StreamEvent::RecoveredRequestContext { window, usage })
+            if window.map(|window| window.used_tokens) == (explain || failed).then_some(88_000)
+                && usage.map(|usage| usage.output_tokens) == explain.then_some(60)
+    ));
     assert!(matches!(
         rendered.try_recv(),
         Ok(StreamEvent::RecoveredAnswer { model_item_id: Some(id), text })

@@ -43,6 +43,10 @@ pub(crate) enum TuiAppEvent {
     ContextSystemPromptTokens(u32),
     ContextWindowMeasured(Option<u64>),
     RequestTokenUsage(Option<astra_turn_types::RequestTokenUsage>),
+    RecoveredRequestContext {
+        window: Option<astra_turn_types::ContextWindowUsage>,
+        usage: Option<astra_turn_types::RequestTokenUsage>,
+    },
     ReportedRunUsage(astra_turn_core::token_accounting::TokenAccounting),
     Token {
         model_item_id: Option<String>,

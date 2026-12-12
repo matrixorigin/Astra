@@ -593,8 +593,10 @@ Astra checks again when the session view refreshes or the stream reconnects.
 A recorded final reply stays available if a status check times out.
 Reconnection restores task board updates, tool results, the confirmed tool
 count, and the last request's context usage when the Server records it.
-It cannot grant approval or execute a local tool. A missing tool card alone
-does not interrupt recovery.
+`/context` shows the recovered request's usage and includes fresh input,
+cache and output counts when the Server confirms them for that request.
+The reconnected terminal cannot grant approval or execute a local tool.
+A missing tool card alone does not interrupt recovery.
 
 If a recorded tool result has an unknown outcome, verify its effects before
 repeating it. Astra preserves the reported token totals even when the run fails

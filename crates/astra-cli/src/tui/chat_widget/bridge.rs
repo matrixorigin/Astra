@@ -193,6 +193,7 @@ pub(crate) fn translate(ev: TuiAppEvent, ctx: TurnContext) -> Option<AppEvent> {
         | TuiAppEvent::ContextWindowEstimated(_)
         | TuiAppEvent::ContextSystemPromptTokens(_)
         | TuiAppEvent::ContextWindowMeasured(_)
+        | TuiAppEvent::RecoveredRequestContext { .. }
         | TuiAppEvent::RequestTokenUsage(_)
         | TuiAppEvent::ReportedRunUsage(_)
         | TuiAppEvent::RestoreInput(_)

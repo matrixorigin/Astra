@@ -559,6 +559,10 @@ impl BottomPane {
             })
         {
             self.composer.cancel_history_search();
+            if self.footer.recovered_request_context {
+                self.footer.settle_recovered_request_context(None, None);
+                self.footer.recovered_request_context = false;
+            }
         }
         let mut count = 0usize;
         let mut bytes = 0usize;

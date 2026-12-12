@@ -5604,6 +5604,9 @@ fn reconcile_footer_context(
     baseline_cached_turn_id: Option<&str>,
     baseline_observed_timestamp: Option<std::time::SystemTime>,
 ) {
+    if footer.recovered_request_context {
+        return;
+    }
     if let Some(usage) =
         latest_context_window_since(state, baseline_cached_turn_id, baseline_observed_timestamp)
     {
@@ -15603,6 +15606,11 @@ fn handle_app_event(
         }
         TuiAppEvent::RequestTokenUsage(usage) => {
             bottom_pane.footer.set_request_token_usage(*usage);
+        }
+        TuiAppEvent::RecoveredRequestContext { window, usage } => {
+            bottom_pane
+                .footer
+                .settle_recovered_request_context(*window, *usage);
         }
         TuiAppEvent::ReportedRunUsage(usage) => {
             status_indicator.set_reported_usage(*usage);

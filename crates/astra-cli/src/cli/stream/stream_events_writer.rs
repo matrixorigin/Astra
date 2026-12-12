@@ -198,6 +198,11 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
             "cache_creation_tokens": usage.map(|usage| usage.cache_creation_tokens),
             "output_tokens": usage.map(|usage| usage.output_tokens),
         }),
+        StreamEvent::RecoveredRequestContext { window, usage } => serde_json::json!({
+            "type": "recovered_request_context",
+            "window": window,
+            "usage": usage,
+        }),
         StreamEvent::RuntimeFeedback(frame) => serde_json::json!({
             "type": "runtime_feedback",
             "runtime_feedback": frame,

@@ -2775,6 +2775,13 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
             ledger
                 .validate()
                 .expect("verified root tool ledger fixture");
+            let usage = serde_json::json!({
+                "type":"usage","usage_scope":"run_total","input_tokens":100000,"output_tokens":72
+            });
+            let context = serde_json::json!({
+                "type":"context_usage","input_tokens":88000,
+                "cached_input_tokens":0,"cache_creation_tokens":0,"output_tokens":60
+            });
             let terminal = serde_json::json!({
                 "type":"run_finished","index":1,"run_id":"mock-run-1",
                 "status":"completed","owner_generation":1,"tool_ledger_receipt":ledger,
@@ -2786,7 +2793,7 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
             (
                 [("content-type", "text/event-stream")],
                 format!(
-                    "data: {binding}\n\ndata: {child}\n\ndata: {answer}\n\ndata: {terminal}\n\n"
+                    "data: {binding}\n\ndata: {child}\n\ndata: {answer}\n\ndata: {usage}\n\ndata: {context}\n\ndata: {terminal}\n\n"
                 ),
             )
         }
@@ -2830,6 +2837,18 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
         "do not submit the prompt again"
     );
     assert!(mock.cancellation_requests().is_empty());
+
+    astra.paste_and_submit("/context");
+    astra.wait_for_screen(
+        "recovered provider measurement and request lanes",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("88.0k used")
+                && screen.contains("fresh 88.0k")
+                && screen.contains("output 60")
+                && !screen.contains("current prompt")
+        },
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

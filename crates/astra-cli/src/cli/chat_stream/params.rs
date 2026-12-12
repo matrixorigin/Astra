@@ -156,6 +156,10 @@ pub enum StreamEvent {
     /// Provider-normalized lanes for the same physical request as
     /// `ContextWindowMeasured`.
     RequestTokenUsage(Option<astra_turn_types::RequestTokenUsage>),
+    RecoveredRequestContext {
+        window: Option<astra_turn_types::ContextWindowUsage>,
+        usage: Option<astra_turn_types::RequestTokenUsage>,
+    },
     /// Canonical, bounded runtime observation produced after one provider
     /// round. Consumers may display or persist it, but never treat this live
     /// projection as policy authority.

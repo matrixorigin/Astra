@@ -393,6 +393,9 @@ pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
         }
         StreamEvent::ContextWindowMeasured(tokens) => TuiAppEvent::ContextWindowMeasured(tokens),
         StreamEvent::RequestTokenUsage(usage) => TuiAppEvent::RequestTokenUsage(usage),
+        StreamEvent::RecoveredRequestContext { window, usage } => {
+            TuiAppEvent::RecoveredRequestContext { window, usage }
+        }
         StreamEvent::RuntimeFeedback(frame) => TuiAppEvent::ReportedRunUsage(frame.run_usage?),
         StreamEvent::RecoveredAnswer {
             model_item_id,

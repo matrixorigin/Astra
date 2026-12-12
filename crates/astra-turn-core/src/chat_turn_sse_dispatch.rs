@@ -540,7 +540,8 @@ impl ChatTurnSseAccum {
         }
     }
 
-    fn apply_terminal_request_context(
+    /// Reconcile the usage lanes with the terminal evidence of the last physical request.
+    pub fn apply_terminal_request_context(
         &mut self,
         context: &astra_turn_types::TerminalRequestContext,
     ) {

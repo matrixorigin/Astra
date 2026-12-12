@@ -45,6 +45,7 @@ struct RecoveredRun {
     model_item_id: Option<String>,
     ledger: Option<astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt>,
     usage: Option<ReplayedUsage>,
+    request_usage: Option<astra_turn_types::RequestTokenUsage>,
 }
 
 #[derive(Default)]
@@ -284,12 +285,27 @@ pub(crate) fn waiting_task(tree: &SessionRunTreeSnapshot, root_id: &str) -> Opti
         .find_map(|node| wait_message(false, node.waiting_for.as_deref()))
 }
 
-type StatusRead<'a> = Fuse<BoxFuture<'a, (Option<u32>, Result<Option<serde_json::Value>, String>)>>;
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct InteractionWatermark {
+    index: Option<u32>,
+    unindexed: usize,
+}
+
+type StatusRead<'a> = Fuse<
+    BoxFuture<
+        'a,
+        (
+            InteractionWatermark,
+            Result<Option<serde_json::Value>, String>,
+        ),
+    >,
+>;
 
 struct PendingInteraction<'a> {
     id: String,
     session: Option<String>,
-    latest: Option<u32>,
+    latest: InteractionWatermark,
+    unindexed_hints: HashSet<(&'static str, String)>,
     read: StatusRead<'a>,
 }
 
@@ -353,12 +369,14 @@ impl<'a> InteractionChecks<'a> {
         }
     }
 
-    fn request(&mut self, id: &str, session: Option<&str>, index: Option<u32>) {
+    fn request(
+        &mut self,
+        id: &str,
+        session: Option<&str>,
+        index: Option<u32>,
+        event: &serde_json::Value,
+    ) {
         let check = if let Some(check) = self.pending.iter_mut().find(|check| check.id == id) {
-            if index <= check.latest {
-                return;
-            }
-            check.latest = index;
             check
         } else {
             if self.pending.len() >= super::SESSION_RUN_NODE_LIMIT as usize {
@@ -373,10 +391,48 @@ impl<'a> InteractionChecks<'a> {
             self.pending.push_back_mut(PendingInteraction {
                 id: id.to_owned(),
                 session: expected.map(str::to_owned),
-                latest: index,
+                latest: InteractionWatermark::default(),
+                unindexed_hints: HashSet::new(),
                 read: Fuse::terminated(),
             })
         };
+        if let Some(index) = index {
+            if check.latest.index.is_some_and(|latest| index <= latest) {
+                return;
+            }
+            check.latest.index = Some(index);
+        } else {
+            // Child events forwarded on the root stream have no journal index.
+            // Track their request identities so replaying one does not invalidate
+            // a read, while a different interaction forces a follow-up.
+            let mut requests = event["request_id"]
+                .as_str()
+                .into_iter()
+                .chain(
+                    event["requests"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|request| request["request_id"].as_str()),
+                )
+                .peekable();
+            if requests.peek().is_none() {
+                let hint = event["waiting_for"]
+                    .as_str()
+                    .or_else(|| event["type"].as_str())
+                    .unwrap_or_default();
+                check.unindexed_hints.insert(("wait", hint.to_owned()));
+            } else {
+                check
+                    .unindexed_hints
+                    .extend(requests.map(|id| ("request", id.to_owned())));
+            }
+            let distinct = check.unindexed_hints.len();
+            if distinct == check.latest.unindexed {
+                return;
+            }
+            check.latest.unindexed = distinct;
+        }
         if check.read.is_terminated() {
             check.start(self.api, self.auth, &self.token, self.root_id);
         }
@@ -448,10 +504,11 @@ impl<'a> InteractionChecks<'a> {
             // events_count is exclusive. A read in flight may predate the
             // latest prompt even when it reports an older wait on this Run.
             let newer_hint = requested != check.latest;
-            let covered = match (check.latest, count) {
-                (Some(index), Some(count)) => index < count,
-                _ => !newer_hint,
-            };
+            let covered = requested.unindexed == check.latest.unindexed
+                && match (check.latest.index, count) {
+                    (Some(index), Some(count)) => index < count,
+                    _ => requested.index == check.latest.index,
+                };
             if !covered {
                 if newer_hint {
                     check.start(self.api, self.auth, &self.token, self.root_id);
@@ -642,6 +699,10 @@ async fn observe(
             }
         };
         let starting_cursor = cursor;
+        // Terminal usage projections precede their receipt on one attachment.
+        // If those frames are interrupted, the next attachment replays them.
+        projection.accum.current_request_usage = None;
+        projection.accum.current_request_input_tokens = None;
         checks.token = token;
         let mut stream = Box::pin(api.observe_run(run_id, cursor, &checks.token));
         let mut connected = false;
@@ -764,7 +825,7 @@ async fn observe(
                 && (child.is_some()
                     || index.is_none_or(|i| i >= cursor.max(checks.root_checked_through)))
             {
-                checks.request(id, event_session, index);
+                checks.request(id, event_session, index, &event);
             }
             if child.is_some() {
                 continue;
@@ -783,6 +844,11 @@ async fn observe(
                     .map(CanonicalTokenUsage::from_json)
                     .transpose()?;
                 usage = Some(ReplayedUsage { counts, qualified });
+                projection.apply_read_only(&event, false).await?;
+                continue;
+            }
+            if kind == Some("context_usage") {
+                projection.apply_read_only(&event, false).await?;
                 continue;
             }
             if index.is_some_and(|index| index < cursor) {
@@ -864,6 +930,8 @@ async fn observe(
                     model_item_id = None;
                     paused = false;
                     usage = None;
+                    projection.accum.current_request_usage = None;
+                    projection.accum.current_request_input_tokens = None;
                     projection.publication = None;
                     projection.accum.explain_analyze_events.clear();
                     projection.accum.explain_analyze_event_index.clear();
@@ -886,12 +954,20 @@ async fn observe(
                         return Err("The Server did not confirm the task owner.".into());
                     }
                     let ledger = serde_json::from_value(event["tool_ledger_receipt"].clone()).ok();
+                    // The observed endpoint emits these projections only for
+                    // its root, immediately before the durable terminal.
+                    projection.accum.usage_is_run_total = true;
+                    let request_usage = outcome.last_request_context.as_ref().and_then(|context| {
+                        projection.accum.apply_terminal_request_context(context);
+                        projection.accum.current_request_usage
+                    });
                     let run = RecoveredRun {
                         terminal: outcome,
                         answer: answer.take(),
                         model_item_id: model_item_id.take(),
                         ledger,
                         usage: usage.take(),
+                        request_usage,
                     };
                     if !projection.explain_requested
                         || projection.publication_for(&run.terminal).is_some()
@@ -1100,6 +1176,15 @@ pub(super) async fn recover_interactive_attempt(
     // The terminal owns the local evidence even if delivery or the separate
     // continuation read fails. Only a matching cursor may advance history.
     let completed = terminal.status == DurableRunTerminalStatus::Completed;
+    let _ = projection
+        .send(StreamEvent::RecoveredRequestContext {
+            window: terminal
+                .last_request_context
+                .as_ref()
+                .map(|context| context.window),
+            usage: recovered.request_usage,
+        })
+        .await;
     let aggregate = if let Some(receipt) = recovered.ledger.filter(|receipt| {
         Some(receipt.owner_generation) == terminal.owner_generation
             && receipt.run_id == terminal.run_id
