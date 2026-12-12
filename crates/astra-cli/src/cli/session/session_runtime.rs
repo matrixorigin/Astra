@@ -1856,7 +1856,7 @@ async fn fresh_access_token_result(
     profile: Option<&str>,
 ) -> Result<String, AccessMiss> {
     if let Some(binding) = crate::cli::runner_terminal_auth::active() {
-        if api.base_url().as_str().trim_end_matches('/') != binding.api_url.trim_end_matches('/') {
+        if !binding.matches_endpoint(api) {
             return Err(AccessMiss::AccountChanged);
         }
         return active_env_access_token(chrono::Utc::now().timestamp())

@@ -20,7 +20,11 @@ const TEST_SSE_HEADERS: [(&str, &str); 2] = [
 
 #[tokio::test]
 async fn runner_terminal_startup_streams_without_an_edge_materialization() {
-    use crate::cli::{config_manager, native_auth, session::session_runtime};
+    use crate::cli::{
+        cli_config::cli_utils,
+        config_manager, native_auth,
+        session::{session_restore_client, session_runtime},
+    };
     use serde_json::{Value, json};
 
     // Process bindings and the Edge materialization cache live for the
@@ -28,29 +32,45 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
     const CHILD: &str = "ASTRA_TEST_RUNNER_TERMINAL_CHILD";
     let token = "moi-runner-terminal-v1.synthetic";
     if std::env::var_os(CHILD).is_none() {
-        let app = Router::new().route(
-            "/chat/stream",
-            post(|Json(body): Json<Value>| async move {
-                assert_eq!(body["session_id"], "terminal-session");
-                assert_eq!(body["message"], "hello");
-                assert_eq!(body["model_selection"]["offering_id"], "offer-test-model");
-                assert_eq!(body["allow_tools"], json!([]));
-                assert_eq!(body["allow_skills"], json!([]));
-                for key in [
-                    "edge_executor_id",
-                    "executor_binding",
-                    "workspace_binding",
-                    "agent_id",
-                    "context",
-                ] {
-                    assert!(body.get(key).is_none(), "unexpected {key}");
-                }
-                (
-                    TEST_SSE_HEADERS,
-                    sse_text_response("received", "terminal-session"),
-                )
-            }),
-        );
+        let owner = astra_services::auth::runner_terminal_owner_id(token);
+        let bundle = session_restore_client::tests::canonical_bundle(&owner, "terminal-session");
+        let app = Router::new()
+            .route(
+                "/sessions/terminal-session/resume",
+                post(move |headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["authorization"], format!("Bearer {token}"));
+                    Json(astra_services::session_restore::RestoredSession {
+                        session_id: "terminal-session".into(),
+                        turn_count: 1,
+                        resume_bundle: Some(bundle),
+                        ..Default::default()
+                    })
+                }),
+            )
+            .route(
+                "/chat/stream",
+                post(move |Json(body): Json<Value>| async move {
+                    assert_eq!(body["attached_session_cursor"]["owner_id"], owner);
+                    assert_eq!(body["session_id"], "terminal-session");
+                    assert_eq!(body["message"], "hello");
+                    assert_eq!(body["model_selection"]["offering_id"], "offer-test-model");
+                    assert_eq!(body["allow_tools"], json!([]));
+                    assert_eq!(body["allow_skills"], json!([]));
+                    for key in [
+                        "edge_executor_id",
+                        "executor_binding",
+                        "workspace_binding",
+                        "agent_id",
+                        "context",
+                    ] {
+                        assert!(body.get(key).is_none(), "unexpected {key}");
+                    }
+                    (
+                        TEST_SSE_HEADERS,
+                        sse_text_response("received", "terminal-session"),
+                    )
+                }),
+            );
         let base = spawn_mock(app).await;
         let file = tempfile::NamedTempFile::new().unwrap();
         serde_json::to_writer(
@@ -103,13 +123,41 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
     );
     let registry = astra_runtime::skills::empty_unified_registry();
     let context = basic_chat_context(&api, &registry, "hello");
+    cli_utils::configure_cli_profile_identity(
+        None,
+        cli_utils::CliProfileIdentityAdmission::RequireBoundAccount,
+    )
+    .unwrap();
+    let owner = cli_utils::cli_owner_auth_snapshot();
+    assert!(owner.legacy_binding.is_none() && owner.native_binding.is_none());
+    assert!(
+        session_restore_client::restore_session_snapshot_with_client(
+            None,
+            &other,
+            "terminal-session"
+        )
+        .await
+        .unwrap_err()
+        .contains("Runner terminal")
+    );
+    let restored = session_restore_client::restore_session_snapshot_with_client(
+        None,
+        &api,
+        "terminal-session",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let mut cursor = restored.resume_bundle.unwrap().cursor;
+    assert_eq!(Some(&cursor.owner_id), owner.server_account_id.as_ref());
     let mut permission = PermissionManager::new(true);
-    let params = ChatTurnParams::basic_cli(
+    let mut params = ChatTurnParams::basic_cli(
         &context,
         &presented,
-        Some("terminal-session"),
+        Some(&restored.session_id),
         &mut permission,
     );
+    params.attached_session_cursor = Some((&mut cursor, &owner));
     let result = stream_chat_sse(params).await.unwrap();
     assert_eq!(result.full_text, "received");
 }

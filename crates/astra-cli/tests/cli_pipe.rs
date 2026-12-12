@@ -564,6 +564,67 @@ async fn doctor_checks_the_refreshed_native_credential_once() {
 
 #[tokio::test]
 #[cfg(unix)]
+async fn doctor_checks_runner_terminal_model_access_without_a_profile_login() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let startup = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+    serde_json::to_writer(
+        startup.as_file(),
+        &serde_json::json!({
+            "type": "moi_runner_astra_v1", "api_url": server.uri(),
+            "access_token": "moi-runner-terminal-v1.synthetic"
+        }),
+    )
+    .unwrap();
+    for (status, expected) in [
+        (200, "Runner terminal authenticated"),
+        (401, "Start a new terminal"),
+        (503, "HTTP 503"),
+    ] {
+        server.reset().await;
+        mock_doctor_health(&server, 1).await;
+        Mock::given(method("GET"))
+            .and(path("/model-access"))
+            .and(header(
+                "authorization",
+                "Bearer moi-runner-terminal-v1.synthetic",
+            ))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "accesses": [], "offerings": [], "limit": 50, "total": 0,
+                    "catalog_revision": "rev", "observed_at": "2026-01-01T00:00:00Z"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = isolated_cli(root.path())
+            .env("OPENSHELL_TERMINAL_STARTUP_FILE", startup.path())
+            .env("ASTRA_ACCESS_TOKEN", "unrelated")
+            .arg("doctor")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(expected),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !stdout.contains("ASTRA_ACCESS_TOKEN") && !stdout.contains("synthetic"),
+            "{stdout}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn doctor_uses_the_selected_environment_credential() {
     use astra_credentials::{CredentialStore, Profile, native::unix_now};
     use wiremock::{

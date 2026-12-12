@@ -200,10 +200,15 @@ local history. Start a new terminal when the authorization expires.
 
 The CLI skips Edge registration and workspace preparation for these turns.
 Astra revalidates the credential through MOI for model discovery, session
-creation and chat. Each turn gets a new role-bound grant. The Server uses
-only the model gateway and keeps tool and skill selection empty, even when
-MOI returns additional workspace capabilities. Server sessions are scoped
-to the terminal authorization.
+creation, resume and chat. Each turn gets a new role-bound grant. The Server
+uses only the model gateway and keeps tool and skill selection empty, even
+when MOI returns additional workspace capabilities.
+
+The CLI and Server derive the same session owner from the terminal credential.
+This lets a terminal resume its own conversations across requests with different
+authorization IDs. MOI must allow the session lookup, resumable list and resume
+routes. A new credential starts a separate session history. `astra doctor`
+checks the bound terminal through one page of the model catalog.
 
 A session is the continuity boundary for user-visible conversation, context, memory references, provider bindings, and task board projection.
 

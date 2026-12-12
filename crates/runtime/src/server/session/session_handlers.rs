@@ -467,15 +467,55 @@ pub(crate) async fn list_sessions_handler(
     Ok(Json(SessionListResponse::from(sessions)))
 }
 
+/// Only the terminal bearer adds a request-bound identity to the existing
+/// resume surface. Other provider credentials keep their original routes.
+async fn resume_user_id(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+    uri: &Uri,
+    route: &'static str,
+    body: &Bytes,
+) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
+    if astra_core::bearer_token(headers)
+        .is_ok_and(|token| token.starts_with(astra_services::auth::MOI_RUNNER_TERMINAL_PREFIX))
+    {
+        let principal = state
+            .auth_service
+            .current_principal_for_request(
+                headers,
+                external_request_descriptor(method, uri, headers, route, body),
+            )
+            .await?;
+        if !principal.is_runner_terminal() {
+            return Err(error_response(
+                StatusCode::FORBIDDEN,
+                "Expected a Runner terminal identity",
+            ));
+        }
+        return Ok(principal.user.user_id);
+    }
+    Ok(state.auth_service.current_user(headers).await?.user_id)
+}
+
 pub(crate) async fn list_resumable_sessions_handler(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     Query(query): Query<ResumableSessionsQuery>,
 ) -> Result<
     Json<astra_services::session_restore::ResumableSessionsResponse>,
     (StatusCode, Json<ErrorResponse>),
 > {
-    let user = state.auth_service.current_user(&headers).await?;
+    let user_id = resume_user_id(
+        &state,
+        &headers,
+        &Method::GET,
+        &uri,
+        "/sessions/resumable",
+        &Bytes::new(),
+    )
+    .await?;
     let Some(shared_pool) = state.shared_pool.as_ref() else {
         return Err(internal_error("shared MatrixOne pool is not configured"));
     };
@@ -483,7 +523,7 @@ pub(crate) async fn list_resumable_sessions_handler(
     let svc =
         astra_services::session_restore::SessionRestoreService::new(shared_pool.get().clone());
     let mut sessions = svc
-        .list_resumable_sessions(&user.user_id)
+        .list_resumable_sessions(&user_id)
         .await
         .map_err(internal_error)?;
     if sessions.len() > limit as usize {
@@ -497,12 +537,21 @@ pub(crate) async fn list_resumable_sessions_handler(
 pub(crate) async fn get_session_handler(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let user = state.auth_service.current_user(&headers).await?;
+    let user_id = resume_user_id(
+        &state,
+        &headers,
+        &Method::GET,
+        &uri,
+        "/sessions/{session_id}",
+        &Bytes::new(),
+    )
+    .await?;
     let session = state
         .session_service
-        .get_session(session_id, user.user_id)
+        .get_session(session_id, user_id)
         .await?;
     Ok(Json(SessionResponse::from(session)))
 }
@@ -2127,10 +2176,19 @@ pub(crate) async fn resume_session_handler(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ResumeSessionQuery>,
+    uri: Uri,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<ResumeSessionResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let user = state.auth_service.current_user(&headers).await?;
-    let user_id = user.user_id.clone();
+    let user_id = resume_user_id(
+        &state,
+        &headers,
+        &Method::POST,
+        &uri,
+        "/sessions/{session_id}/resume",
+        &body,
+    )
+    .await?;
     let session = state
         .session_service
         .get_session(session_id.clone(), user_id.clone())
@@ -4527,6 +4585,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runner_terminal_resume_uses_the_authorized_owner_before_reading_state() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/authorize", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/authorize",
+            post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["action"], "authorize_request");
+                assert_eq!(body["request"]["method"], "POST");
+                assert_eq!(body["request"]["route"], "/sessions/{session_id}/resume");
+                assert_eq!(body["request"]["path"], "/sessions/terminal-session/resume");
+                Json(serde_json::json!({"code":0,"data":{
+                    "ok":true,"external_subject":"user","provider_scope_id":"scope",
+                    "request_authorization_id":"00000000000000000000000000000002"
+                }}))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let auth = astra_services::DatabaseAuthService::new(
+            astra_core::MatrixOneSettings::mock(),
+            astra_core::JwtSettings {
+                secret_key: "unit-test-key".into(),
+                algorithm: "HS256".into(),
+                access_token_expire_minutes: 60,
+                refresh_token_expire_days: 7,
+            },
+        )
+        .with_external_providers(vec![astra_services::ExternalAuthProviderConfig {
+            id: "moi".into(),
+            display_name: "MOI".into(),
+            external_auth_endpoint: endpoint,
+            auth_key: "test-callback-key".into(),
+        }]);
+        let sessions = Arc::new(RecordingSessionService::default());
+        let state = build_state(Arc::new(auth), sessions.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer moi-runner-terminal-v1.synthetic"),
+        );
+        let result = resume_session_handler(
+            State(state),
+            Path("terminal-session".into()),
+            Query(ResumeSessionQuery::default()),
+            "/sessions/terminal-session/resume".parse().unwrap(),
+            headers,
+            Bytes::new(),
+        )
+        .await;
+        server.abort();
+        assert_eq!(result.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            *sessions.get_session_calls.lock().await,
+            vec![(
+                "terminal-session".into(),
+                astra_services::auth::runner_terminal_owner_id("moi-runner-terminal-v1.synthetic")
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn resume_session_does_not_activate_before_restore_is_available() {
         let session_service = Arc::new(RecordingSessionService::with_owned_session());
         let state = build_state(Arc::new(RecordingAuthService), session_service.clone());
@@ -4535,7 +4653,9 @@ mod tests {
             State(state),
             Path("session-resume-order".to_string()),
             Query(ResumeSessionQuery::default()),
+            "/sessions/session-resume-order/resume".parse().unwrap(),
             auth_headers(),
+            Bytes::new(),
         )
         .await
         .expect_err("missing durable restore infrastructure must fail before activation");

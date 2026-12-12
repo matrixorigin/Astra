@@ -1,3 +1,4 @@
+use astra_services::auth::MOI_RUNNER_TERMINAL_PREFIX as TOKEN_PREFIX;
 use std::io::Read;
 use std::sync::OnceLock;
 
@@ -8,7 +9,6 @@ pub(crate) fn active() -> Option<&'static RunnerTerminalAuth> {
 }
 
 const STARTUP_FILE_ENV: &str = "OPENSHELL_TERMINAL_STARTUP_FILE";
-const TOKEN_PREFIX: &str = "moi-runner-terminal-v1.";
 
 pub(crate) fn is_terminal_token(token: &str) -> bool {
     token.starts_with(TOKEN_PREFIX)
@@ -24,6 +24,10 @@ pub(crate) struct RunnerTerminalAuth {
 }
 
 impl RunnerTerminalAuth {
+    pub(crate) fn matches_endpoint(&self, api: &astra_thin_client::ThinClient) -> bool {
+        api.base_url().as_str().trim_end_matches('/') == self.api_url
+    }
+
     pub(crate) fn profile_name(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();

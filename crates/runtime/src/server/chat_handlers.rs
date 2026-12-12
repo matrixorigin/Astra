@@ -103,7 +103,9 @@ pub(super) async fn resolve_or_create_chat_session(
                 )])
             });
 
-            if provider_authorized && user.user_id.starts_with("provider_authorized:") {
+            if provider_authorized
+                && !provider_principal.is_some_and(AuthPrincipal::is_edge_registration)
+            {
                 let principal = provider_principal.ok_or_else(|| {
                     error_response_coded(
                         StatusCode::FORBIDDEN,

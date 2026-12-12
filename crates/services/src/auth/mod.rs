@@ -18,7 +18,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const MOI_USER_TOKEN_PREFIX: &str = "moi-user-token-v1";
-const MOI_RUNNER_TERMINAL_PREFIX: &str = "moi-runner-terminal-v1.";
+pub const MOI_RUNNER_TERMINAL_PREFIX: &str = "moi-runner-terminal-v1.";
+pub(crate) const RUNNER_TERMINAL_OWNER_PREFIX: &str = "external_authorized:moi-terminal:";
+
+/// Stable cursor owner for one terminal credential. This is a storage key,
+/// never proof of authorization. MOI must approve each request independently.
+pub fn runner_terminal_owner_id(token: &str) -> String {
+    use sha2::Digest;
+    let mut digest = Sha256::new();
+    digest.update(b"astra.moi-runner-terminal.v1\0");
+    digest.update(token.as_bytes());
+    format!("{RUNNER_TERMINAL_OWNER_PREFIX}{:x}", digest.finalize())
+}
 
 /// Resolve bcrypt cost from `ASTRA_BCRYPT_COST`, falling back to `bcrypt::DEFAULT_COST` (12).
 /// Tests set a low cost (e.g. `4`) to avoid multi-hundred-millisecond hashing in debug builds;
@@ -1473,12 +1484,8 @@ impl DatabaseAuthService {
                 "Invalid Runner terminal authorization",
             ));
         }
-        // Terminal sessions have their own Astra storage namespace. MOI still
-        // receives the authenticated account and exact role for every model turn.
-        let user_id = format!(
-            "external_authorized:moi-terminal:{}",
-            authorized.request_authorization_id
-        );
+        // A request authorization belongs to this call, not to the conversation.
+        let user_id = runner_terminal_owner_id(token);
         Ok(AuthPrincipal::from_provider_request(
             AuthUserRecord {
                 user_id,
@@ -2899,10 +2906,13 @@ mod tests {
             .unwrap();
         assert!(auth.is_runner_terminal());
         assert!(!auth.is_edge_registration());
-        assert!(
-            auth.user
-                .user_id
-                .starts_with("external_authorized:moi-terminal:")
+        assert_eq!(
+            auth.user.user_id,
+            super::runner_terminal_owner_id("moi-runner-terminal-v1.synthetic")
+        );
+        assert_ne!(
+            auth.user.user_id,
+            super::runner_terminal_owner_id("moi-runner-terminal-v1.other")
         );
         assert!(!format!("{auth:?}").contains("moi-runner-terminal-v1.synthetic"));
         assert!(
