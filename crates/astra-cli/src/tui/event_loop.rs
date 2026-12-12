@@ -31,7 +31,6 @@ use super::bottom_pane::view::BottomPaneViewAction;
 use super::bottom_pane::{
     BottomPane, BottomPaneAction, NextTurnSubmission, UserIntentRejectReason,
 };
-use super::chat_widget::UserEvent;
 use super::draw::{active_viewport, do_draw};
 use super::event::{TuiEvent, TuiEventStream, is_background_task_manage_key};
 use super::frame_requester::FrameRequester;
@@ -1759,9 +1758,12 @@ fn model_selection_attachment_matches(
     observed_session: &str,
 ) -> bool {
     (start_epoch == current_epoch && start_session == current_session)
-        || (start_session.is_none()
-            && current_epoch == start_epoch.saturating_add(1)
-            && current_session.is_some_and(|session| session == observed_session))
+        || (crate::cli::session::session_state::is_initial_session_attachment(
+            start_session,
+            start_epoch,
+            current_session,
+            current_epoch,
+        ) && current_session == Some(observed_session))
 }
 
 fn load_worktree_entries() -> Vec<crate::tui::worktrees::model::WorktreeEntry> {
@@ -3521,7 +3523,7 @@ async fn handle_active_run_background_tasks_command(
     if !slash_dispatch::active_run_opens_background_tasks(queued_text) {
         return false;
     }
-    commit_submission_projection(chat_widget, queued_text);
+    commit_submission_projection(chat_widget, queued_text, 0);
     chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
         "Opened background tasks",
     ));
@@ -9237,11 +9239,15 @@ fn submission_projection(text: &str) -> SubmissionProjection<'_> {
     }
 }
 
-fn commit_submission_projection(chat_widget: &mut chat_widget::ChatWidget, text: &str) {
+fn commit_submission_projection(
+    chat_widget: &mut chat_widget::ChatWidget,
+    text: &str,
+    image_count: usize,
+) {
     match submission_projection(text) {
-        SubmissionProjection::Conversation(text) => chat_widget.handle_event(
-            chat_widget::AppEvent::User(UserEvent::Submit(text.to_string())),
-        ),
+        SubmissionProjection::Conversation(text) => {
+            chat_widget.handle_event(chat_widget::AppEvent::user(text.to_string(), image_count))
+        }
         SubmissionProjection::LocalAction(action) => {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::action(action));
         }
@@ -11539,9 +11545,9 @@ pub(crate) async fn run_tui_session(
                                 // conversational input becomes a User turn.
                                 if !runtime_notification_submission {
                                     if continuation.is_some() {
-                                        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(text.clone())));
+                                        chat_widget.handle_event(chat_widget::AppEvent::user(text.clone(), 0));
                                     } else {
-                                        commit_submission_projection(&mut chat_widget, &text);
+                                        commit_submission_projection(&mut chat_widget, &text, image_draft.as_ref().map_or(0, |draft| draft.images.len()));
                                     }
                                 }
                                 begin_submission_dispatch_feedback(
@@ -12820,7 +12826,7 @@ pub(crate) async fn run_tui_session(
                                                                         if slash_dispatch::requests_tool_delivery_details(&queued_text) {
                                                                             if !delivery_details_requested {
                                                                                 delivery_details_requested = true;
-                                                                                commit_submission_projection(&mut chat_widget, &queued_text);
+                                                                                commit_submission_projection(&mut chat_widget, &queued_text, 0);
                                                                                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
                                                                                     "Delivery details will appear here when this turn finishes.",
                                                                                 ));
@@ -12844,6 +12850,7 @@ pub(crate) async fn run_tui_session(
                                                                             commit_submission_projection(
                                                                                 &mut chat_widget,
                                                                                 &queued_text,
+                                                                                0,
                                                                             );
                                                                             background_reads.dispatch(
                                                                                 action,
@@ -28843,9 +28850,10 @@ mod tests {
         let empty_text = crate::tui::testing::render::buffer_to_string(&empty);
         assert!(empty_text.contains("No conversation yet."));
 
-        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
+        chat_widget.handle_event(chat_widget::AppEvent::user(
             "live transcript message".to_string(),
-        )));
+            0,
+        ));
         assert!(refresh_open_transcript_view(
             &chat_widget,
             &mut bottom_pane,
@@ -29020,9 +29028,7 @@ mod tests {
             widget.active_root_binding(),
             Some(("session-1", "current-root"))
         );
-        widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
-            "next turn".into(),
-        )));
+        widget.handle_event(chat_widget::AppEvent::user("next turn".into(), 0));
         widget.begin_root_stream();
         assert!(widget.active_root_binding().is_none());
         assert!(!refresh_open_transcript_view(&widget, &mut pane, 100));
@@ -29030,7 +29036,7 @@ mod tests {
         assert!(render_bottom_pane_text(&pane, 100, 24).contains("exact_root_live_evidence"));
         for (input, run_id) in [(None, "historical-root"), (Some("/agent"), "child-run")] {
             if let Some(input) = input {
-                commit_submission_projection(&mut widget, input);
+                commit_submission_projection(&mut widget, input, 0);
             }
             widget.begin_root_stream();
             widget.handle_event(chat_widget::AppEvent::wire(
@@ -29362,9 +29368,10 @@ mod tests {
     #[test]
     fn root_conversation_tab_reactivation_preserves_search_over_an_agent_tab() {
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
-        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
+        chat_widget.handle_event(chat_widget::AppEvent::user(
             "root conversation".to_string(),
-        )));
+            0,
+        ));
         let mut bottom_pane = BottomPane::new();
 
         open_transcript_view(&chat_widget, &mut bottom_pane, 80, 24);
@@ -29404,9 +29411,10 @@ mod tests {
     #[test]
     fn hidden_root_conversation_receives_live_updates_while_an_agent_tab_is_active() {
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
-        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
+        chat_widget.handle_event(chat_widget::AppEvent::user(
             "first root message".to_string(),
-        )));
+            0,
+        ));
         let mut bottom_pane = BottomPane::new();
         open_transcript_view(&chat_widget, &mut bottom_pane, 80, 24);
         bottom_pane.push_view(Box::new(
@@ -29421,9 +29429,10 @@ mod tests {
             ),
         ));
 
-        chat_widget.handle_event(chat_widget::AppEvent::User(UserEvent::Submit(
+        chat_widget.handle_event(chat_widget::AppEvent::user(
             "root update while reviewer is open".to_string(),
-        )));
+            0,
+        ));
         assert!(refresh_open_transcript_view(
             &chat_widget,
             &mut bottom_pane,
@@ -31750,7 +31759,7 @@ mod tests {
             else {
                 panic!("initial message must submit: {raw}");
             };
-            commit_submission_projection(&mut widget, &text);
+            commit_submission_projection(&mut widget, &text, 0);
             assert_eq!(widget.last_user_text().as_deref(), Some(semantic));
             widget.handle_event(chat_widget::AppEvent::wire(
                 chat_widget::WireEvent::AnswerDelta {
@@ -31791,7 +31800,7 @@ mod tests {
                 );
                 assert!(slash_dispatch::immediate_control(&retry).is_none());
                 assert!(!slash_dispatch::parse_submission(&retry).is_command());
-                commit_submission_projection(&mut widget, &retry);
+                commit_submission_projection(&mut widget, &retry, 0);
                 assert_eq!(widget.last_user_text().as_deref(), Some(semantic));
             }
             let user_texts: Vec<_> = widget
@@ -31991,7 +32000,7 @@ mod tests {
             let queued = VecDeque::from([NextTurnSubmission::interactive(raw.to_string())]);
             assert_eq!(queued.front().unwrap().text(), raw, "queue keeps raw input");
             let mut widget = chat_widget::ChatWidget::new(String::new());
-            commit_submission_projection(&mut widget, raw);
+            commit_submission_projection(&mut widget, raw, 0);
             let event = widget.history()[0].to_persist().unwrap();
             assert!(matches!(event,
                 crate::tui::turn_event::TurnEvent::User { text, .. } if text == effective
@@ -32123,12 +32132,32 @@ mod tests {
     }
 
     #[test]
+    fn image_submission_shows_counts_without_changing_recalled_text() {
+        let mut widget = chat_widget::ChatWidget::new("session");
+        for (text, count, label) in [("", 1, "1 image"), ("compare", 2, "2 images")] {
+            commit_submission_projection(&mut widget, text, count);
+            let cell = widget.history().last().unwrap();
+            let user = cell
+                .as_any_ref()
+                .downcast_ref::<history_cell::user::UserCell>()
+                .unwrap();
+            assert_eq!(user.text(), text);
+            assert!(cell.display_lines(80)[0].to_string().contains(label));
+            assert!(user.terminal_lines(80)[0].to_string().contains(label));
+            let replay =
+                history_cell::user::UserCell::from_persist(cell.to_persist().unwrap()).unwrap();
+            assert_eq!(replay.text(), text);
+            assert!(replay.terminal_lines(80)[0].to_string().contains(label));
+        }
+    }
+
+    #[test]
     fn submission_projection_separates_local_actions_from_user_turns() {
         let mut widget = chat_widget::ChatWidget::new(String::new());
 
-        commit_submission_projection(&mut widget, "/allow auto");
-        commit_submission_projection(&mut widget, "/plan ship the workbench");
-        commit_submission_projection(&mut widget, "explain the result");
+        commit_submission_projection(&mut widget, "/allow auto", 0);
+        commit_submission_projection(&mut widget, "/plan ship the workbench", 0);
+        commit_submission_projection(&mut widget, "explain the result", 0);
 
         let events = widget
             .history()
@@ -32813,7 +32842,7 @@ mod tests {
                 state.journal = Some(journal);
             }
             let mut widget = chat_widget::ChatWidget::new(sid);
-            commit_submission_projection(&mut widget, "old private prompt");
+            commit_submission_projection(&mut widget, "old private prompt", 0);
             let context = PasswordLoginContext {
                 username: "new".into(),
                 register: false,
@@ -32909,7 +32938,7 @@ mod tests {
     fn authentication_projection_preserves_same_owner_transcript() {
         let state = crate::SessionState::default();
         let mut widget = chat_widget::ChatWidget::new("same-owner-session");
-        commit_submission_projection(&mut widget, "retained prompt");
+        commit_submission_projection(&mut widget, "retained prompt", 0);
         reset_auth_chat_projection(false, &state, &mut widget);
         assert_eq!(widget.last_user_text().as_deref(), Some("retained prompt"));
     }
@@ -33558,9 +33587,7 @@ mod tests {
     #[test]
     fn transcript_view_lines_include_active_cell_output() {
         let mut w = chat_widget::ChatWidget::new("");
-        w.handle_event(chat_widget::AppEvent::User(chat_widget::UserEvent::Submit(
-            "review".into(),
-        )));
+        w.handle_event(chat_widget::AppEvent::user("review".into(), 0));
         w.handle_event(chat_widget::AppEvent::wire(
             chat_widget::WireEvent::AnswerDelta {
                 model_item_id: None,
@@ -33873,7 +33900,7 @@ mod tests {
             &mut widget,
             crate::cli::permission_manager::PermissionMode::Plan,
         );
-        commit_submission_projection(&mut widget, "/tasks");
+        commit_submission_projection(&mut widget, "/tasks", 0);
         let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
         apply_model_catalog_effect_for_choice(
             ModelCatalogEffect::Ready {

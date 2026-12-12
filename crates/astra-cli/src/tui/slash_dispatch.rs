@@ -4708,6 +4708,7 @@ mod context_history_tests {
         let mut chat = ChatWidget::new("");
         chat.replay(vec![
             TurnEvent::User {
+                image_count: 0,
                 ts: None,
                 text: "first user".into(),
             },
@@ -4722,6 +4723,7 @@ mod context_history_tests {
                 markdown: "assistant answer".into(),
             },
             TurnEvent::User {
+                image_count: 0,
                 ts: None,
                 text: "second user".into(),
             },

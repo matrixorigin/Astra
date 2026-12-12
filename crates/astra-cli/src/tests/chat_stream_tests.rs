@@ -1707,7 +1707,7 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
         token: "fake-token",
         auth_owner: None,
         message: "hi",
-        parts: Vec::new(),
+        parts: vec![serde_json::json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}})],
         user_intent: "hi",
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
@@ -1779,6 +1779,16 @@ async fn stream_chat_sse_late_binds_fresh_request_then_persists_canonical_turn()
     .await
     .unwrap();
 
+    let opening = &result.run_transcript_messages[0];
+    assert_eq!(opening["content"], "hi");
+    assert_eq!(opening["image_count"], 1);
+    assert!(!opening.to_string().contains("base64"));
+    assert!(
+        result
+            .final_messages
+            .iter()
+            .all(|message| message.get("image_count").is_none())
+    );
     assert_eq!(result.session_id.as_deref(), Some("sess-step-adopt"));
     let trace = &result
         .pending_context_assembly_trace

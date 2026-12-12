@@ -432,9 +432,19 @@ async fn stream_chat_sse_inner(
     // Only the fresh user suffix starts this root execution transcript. The
     // preceding prompt history is inherited context, not a new conversation
     // item for this run.
-    let root_initial_transcript_item = messages.last().and_then(|message| {
-        astra_turn_types::is_human_user_message(message).then(|| message.clone())
-    });
+    let root_initial_transcript_item = messages
+        .last()
+        .filter(|message| astra_turn_types::is_human_user_message(message))
+        .map(|message| {
+            let mut item = message.clone();
+            // Only the transcript copy needs a count. Keep image bytes on
+            // the request and presentation metadata out of model history.
+            let count = astra_services::image_input::image_parts(&p.parts).count();
+            if count > 0 {
+                item["image_count"] = json!(count);
+            }
+            item
+        });
 
     // ─── Context pre-fetch (disabled) ─────────────────────────────────────
     // Returns (all_schemas, mcp_runtime_schemas) so the edge executor can

@@ -558,7 +558,12 @@ impl BottomPane {
                 self.footer.settle_recovered_request_context(None, None);
                 self.footer.recovered_request_context = false;
             }
-            if id.is_some() || session_id.is_none() {
+            if !crate::cli::session::session_state::is_initial_session_attachment(
+                id.as_deref(),
+                *previous_epoch,
+                session_id,
+                epoch,
+            ) {
                 self.composer.discard_images();
                 self.restored_drafts.retain(|draft| !draft.has_images());
             }

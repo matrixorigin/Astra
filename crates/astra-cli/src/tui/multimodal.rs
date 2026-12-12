@@ -459,6 +459,37 @@ mod tests {
     }
 
     #[test]
+    fn only_first_binding_keeps_images_from_an_unbound_draft() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for restore in [false, true] {
+            let mut state = crate::SessionState::default();
+            let mut pane = test_pane();
+            pane.set_session_attachment(None, state.session_attachment_epoch);
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            pane.composer.set_text("/resume");
+            pane.handle_key(key(KeyCode::Enter));
+            pane.composer.set_text("unfinished");
+            let event = read_event(&mut pane);
+            let _ = apply_clipboard_image_read(&state, &mut pane, event);
+            assert!(pane.composer.has_visible_images());
+            pane.handle_key(key(KeyCode::Up));
+            assert!(pane.has_parked_images());
+            if restore {
+                state.reset_for_session_restore();
+            }
+            state.set_session_id("bound");
+            pane.set_session_attachment(
+                state.session_id.as_deref(),
+                state.session_attachment_epoch,
+            );
+            pane.handle_key(key(KeyCode::Down));
+            assert_eq!(pane.composer.text(), "unfinished");
+            assert_eq!(pane.composer.has_visible_images(), !restore);
+            assert!(!pane.has_parked_images());
+        }
+    }
+
+    #[test]
     fn changing_session_discards_the_parked_image() {
         let state = crate::SessionState::default();
         let mut pane = test_pane();

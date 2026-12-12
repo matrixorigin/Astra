@@ -21,7 +21,7 @@ use std::time::Instant;
 use ratatui::text::Line;
 
 use super::super::history_cell::HistoryCell;
-use super::{AppEvent, ChatWidget, TurnStats, UserEvent, WireEvent};
+use super::{AppEvent, ChatWidget, TurnStats, WireEvent};
 use crate::tui::render::line_utils::history_cell_lines_for_buffer;
 use crate::tui::testing::render::{buffer_to_string, draw_widget};
 
@@ -56,9 +56,7 @@ fn canonical_turn_commits_every_cell_kind_in_order() {
     let _ = Instant::now();
 
     // User kicks off the turn.
-    w.handle_event(AppEvent::User(UserEvent::Submit(
-        "build the plan and run ls".into(),
-    )));
+    w.handle_event(AppEvent::user("build the plan and run ls".into(), 0));
 
     // Model reasons first.
     w.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
@@ -139,7 +137,7 @@ fn canonical_turn_snapshots_full_scrollback() {
     // gutter, backtick strip) surfaces as a file diff.
     let mut w = ChatWidget::new("");
 
-    w.handle_event(AppEvent::User(UserEvent::Submit("run ls".into())));
+    w.handle_event(AppEvent::user("run ls".into(), 0));
     w.handle_event(AppEvent::wire(WireEvent::ToolStarted {
         name: "bash".into(),
         description: "ls /tmp".into(),
@@ -205,7 +203,7 @@ fn interleaved_reasoning_and_answer_collapses_reasoning_first() {
     // the reasoning cell so scrollback shows: Reasoning ✓,
     // Assistant ✓ (not a single mixed cell).
     let mut w = ChatWidget::new("");
-    w.handle_event(AppEvent::User(UserEvent::Submit("hi".into())));
+    w.handle_event(AppEvent::user("hi".into(), 0));
     w.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
         model_item_id: None,
         text: "some thought".into(),
@@ -383,7 +381,7 @@ fn two_back_to_back_tools_both_commit() {
     // Back-to-back tool calls without an Answer in between —
     // each ToolStarted must commit the previous ToolCell.
     let mut w = ChatWidget::new("");
-    w.handle_event(AppEvent::User(UserEvent::Submit("do two things".into())));
+    w.handle_event(AppEvent::user("do two things".into(), 0));
 
     for (i, dur) in [(1u64, 10u64), (2, 20)] {
         let tid = format!("tu_drv_b2b_{i}");
@@ -413,7 +411,7 @@ fn two_back_to_back_tools_both_commit() {
 #[test]
 fn turn_error_mid_stream_commits_partial_assistant_then_error() {
     let mut w = ChatWidget::new("");
-    w.handle_event(AppEvent::User(UserEvent::Submit("hi".into())));
+    w.handle_event(AppEvent::user("hi".into(), 0));
     w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
         model_item_id: None,
         text: "half an answer".into(),
@@ -437,7 +435,7 @@ async fn partial_interruption_keeps_answer_once_and_renders_safe_notice_separate
     use crate::tui::stream_bridge;
 
     let mut w = ChatWidget::new("");
-    w.handle_event(AppEvent::User(UserEvent::Submit("update the file".into())));
+    w.handle_event(AppEvent::user("update the file".into(), 0));
 
     let (tui_tx, mut tui_rx) = stream_bridge::create_channels();
     let (stream_tx, control) = stream_bridge::create_controlled_per_turn_bridge(tui_tx);
@@ -504,7 +502,7 @@ async fn partial_interruption_keeps_answer_once_and_renders_safe_notice_separate
 #[test]
 fn notice_only_interruption_renders_once_without_an_assistant_cell() {
     let mut widget = ChatWidget::new("");
-    widget.handle_event(AppEvent::User(UserEvent::Submit("inspect the turn".into())));
+    widget.handle_event(AppEvent::user("inspect the turn".into(), 0));
     let notice = "The model provider is temporarily rate limited. Please wait before retrying.";
     widget.handle_event(AppEvent::wire(WireEvent::RunInterrupted(notice.into())));
     widget.handle_event(AppEvent::wire(WireEvent::TurnComplete(Box::default())));

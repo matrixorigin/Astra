@@ -302,12 +302,21 @@ fn canonical_root_turn_events(
         }
         match role {
             Some("user") => {
-                if let Some(content) = message.get("content").and_then(serde_json::Value::as_str)
-                    && !content.is_empty()
-                {
+                let content = &message["content"];
+                let image_count = match content.as_array() {
+                    Some(parts) => astra_services::image_input::image_parts(parts).count(),
+                    None => message["image_count"]
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .unwrap_or(0),
+                };
+                let text = astra_turn_core::prompt_facing::extract_text_content(&message)
+                    .unwrap_or_default();
+                if !text.is_empty() || image_count > 0 {
                     out.push(TurnEvent::User {
                         ts: Some(event.ts),
-                        text: content.to_string(),
+                        text,
+                        image_count,
                     });
                 }
                 if let Some(rows) = audit_only.remove(&run_id) {
@@ -533,6 +542,36 @@ mod tests {
         assert!(!text.contains("child-only"), "{text}");
         assert!(!text.contains("retry must not win"), "{text}");
         session_journal::set_journal_content_redact_override(None);
+    }
+
+    #[test]
+    fn canonical_journal_restores_image_only_and_mixed_user_turns() {
+        let messages = [
+            serde_json::json!({"role":"user","content":"","image_count":2}),
+            serde_json::json!({"role":"user","content":[
+                {"type":"text","text":"describe"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}
+            ]}),
+            serde_json::json!({"role":"user","content":""}),
+        ];
+        let journal = messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| {
+                JournalEvent::transcript_item("session", "run", "root", index as u64 + 1, message)
+                    .unwrap()
+            })
+            .collect();
+        let events = canonical_root_turn_events(journal, HashMap::new());
+        assert!(
+            matches!(
+                events.as_slice(),
+                [TurnEvent::User { text: first, image_count: 2, .. },
+                 TurnEvent::User { text: second, image_count: 1, .. }]
+                    if first.is_empty() && second == "describe"
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]

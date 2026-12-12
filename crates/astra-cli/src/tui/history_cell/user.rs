@@ -28,6 +28,7 @@ use crate::tui::turn_event::TurnEvent;
 #[derive(Debug, Clone)]
 pub(crate) struct UserCell {
     text: String,
+    image_count: usize,
     /// Timestamp recorded when the input was submitted, if available.
     ts: Option<String>,
 }
@@ -46,6 +47,7 @@ impl UserCell {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            image_count: 0,
             ts: None,
         }
     }
@@ -53,6 +55,11 @@ impl UserCell {
     pub(crate) fn submitted(text: impl Into<String>) -> Self {
         Self::new(text)
             .with_timestamp(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    }
+
+    pub(crate) fn with_image_count(mut self, count: usize) -> Self {
+        self.image_count = count;
+        self
     }
 
     pub(crate) fn with_timestamp(mut self, timestamp: String) -> Self {
@@ -63,7 +70,15 @@ impl UserCell {
     /// Reconstruct from a persisted event for session resume.
     pub fn from_persist(ev: TurnEvent) -> Option<Self> {
         match ev {
-            TurnEvent::User { text, ts } => Some(Self { text, ts }),
+            TurnEvent::User {
+                text,
+                ts,
+                image_count,
+            } => Some(Self {
+                text,
+                ts,
+                image_count,
+            }),
             _ => None,
         }
     }
@@ -91,10 +106,24 @@ impl UserCell {
             Span::styled("You", Style::default().fg(theme.fg).bold()),
         ])
         .style(bg);
+        if self.image_count > 0 {
+            let noun = if self.image_count == 1 {
+                "image"
+            } else {
+                "images"
+            };
+            heading.spans.push(Span::styled(
+                format!(" · {} {noun}", self.image_count),
+                prefix_style,
+            ));
+        }
         crate::tui::style::append_local_time(&mut heading, self.ts.as_deref(), width);
         let mut lines = vec![heading];
         let mut first_row = true;
         for row in rows {
+            if self.image_count > 0 && self.text.is_empty() {
+                break;
+            }
             let prefix = if prefix_width == 0 {
                 ""
             } else if first_row {
@@ -142,6 +171,7 @@ impl HistoryCell for UserCell {
     fn to_persist(&self) -> Option<TurnEvent> {
         Some(TurnEvent::User {
             ts: self.ts.clone(),
+            image_count: self.image_count,
             text: self.text.clone(),
         })
     }
@@ -235,6 +265,7 @@ mod tests {
     #[test]
     fn persist_roundtrip_preserves_text_and_ts() {
         let persisted = TurnEvent::User {
+            image_count: 0,
             text: "hello world".to_string(),
             ts: Some("2026-05-09T12:00:00Z".to_string()),
         };

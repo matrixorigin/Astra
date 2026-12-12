@@ -694,6 +694,19 @@ fn default_auto_approve_from_env() -> bool {
         .unwrap_or(false)
 }
 
+/// The first server binding advances the epoch once. An explicit restore
+/// resets the session first, even if there was no previous session ID.
+pub(crate) fn is_initial_session_attachment(
+    previous: Option<&str>,
+    previous_epoch: u64,
+    current: Option<&str>,
+    epoch: u64,
+) -> bool {
+    previous.is_none()
+        && current.is_some_and(|id| !id.is_empty())
+        && previous_epoch.checked_add(1) == Some(epoch)
+}
+
 impl SessionState {
     pub(crate) fn reset_tui_turn_cancel_token(
         &mut self,
