@@ -155,7 +155,7 @@ pub(crate) struct TurnContext<'a> {
     /// Shared outer-turn marker used to keep a TUI Explain Analyze projection
     /// incomplete when terminal repair cannot reach its stream consumer.
     pub(crate) explain_analyze_terminal_degraded: Option<&'a std::sync::atomic::AtomicBool>,
-    /// Existing surface observation, used only after a definite busy rejection.
+    /// Shared observation for queued admission and read-only recovery.
     pub(crate) run_observer: Option<(
         &'a dyn SessionRunObserver,
         &'a crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
@@ -172,7 +172,13 @@ pub(crate) enum SessionRunRetryHint {
 
 pub(crate) trait SessionRunObserver: Send + Sync {
     fn set_waiting(&self, session_id: &str, waiting: bool);
-    fn notify_busy(&self, session_id: &str);
+    fn request_session_refresh(&self, session_id: &str);
+    fn waiting_child_action_after(
+        &self,
+        session_id: &str,
+        root_id: &str,
+        after: Instant,
+    ) -> Option<&'static str>;
     fn retry_hint_after(&self, session_id: &str, after: Instant) -> SessionRunRetryHint;
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool;
     fn retry_wakeup(&self) -> &tokio::sync::Notify;

@@ -154,95 +154,6 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
     }
 }
 
-fn child_snapshot(waiting: bool) -> serde_json::Value {
-    json!({
-        "schema_version": 5, "session_id": "session",
-        "snapshot_revision": "fixture", "observed_at": "2026-12-11T00:00:00Z",
-        "node_limit": 200, "truncated": false,
-        "runs": [{
-            "run_id": "child", "root_run_id": "root", "parent_run_id": "root",
-            "depth": 1, "status": if waiting { "waiting" } else { "running" },
-            "waiting_for": waiting.then_some("user_input"),
-            "run_event_high_watermark": 1, "total_tool_calls": 0,
-            "available_actions": [], "created_at": "", "updated_at": ""
-        }],
-    })
-}
-
-#[tokio::test]
-async fn reattach_detects_child_wait_absent_from_root_replay() {
-    let server = MockServer::start().await;
-    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/root/stream"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_raw(format!("data: {binding}\n\n"), "text/event-stream"),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/sessions/session/runs"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(child_snapshot(true)))
-        .expect(1)
-        .mount(&server)
-        .await;
-    let api = ThinClient::new(&server.uri(), None).unwrap();
-    let result = observe(&api, "session", "root", &AdmittedAuth::new("test", None)).await;
-    assert!(
-        matches!(result, Err(reason) if reason.contains("A child task is waiting for your answer")
-        && reason.contains("session cancel session") && reason.contains("--resume session"))
-    );
-}
-
-#[tokio::test]
-async fn a_gap_repairs_child_waits_on_an_otherwise_quiet_stream() {
-    use crate::cli::mock_llm::{MockLlmServer, MockScenario};
-    use axum::response::sse::{Event, Sse};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    let reads = Arc::new(AtomicUsize::new(0));
-    let snapshots = Arc::clone(&reads);
-    let routes = axum::Router::new()
-        .route(
-            "/chat/runs/root/stream",
-            axum::routing::get(|| async {
-                let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
-                let gap = json!({"type":"stream_gap","run_id":"root","dropped_event_count":1,
-                "repair":"refresh_run_snapshot","explain_analyze_recovered":true});
-                let frames = [binding, gap.clone(), gap].into_iter().map(|frame| {
-                    Ok::<_, std::convert::Infallible>(Event::default().data(frame.to_string()))
-                });
-                Sse::new(futures_util::stream::iter(frames).chain(futures_util::stream::pending()))
-            }),
-        )
-        .route(
-            "/sessions/session/runs",
-            axum::routing::get(move || {
-                let waiting = snapshots.fetch_add(1, Ordering::SeqCst) > 0;
-                async move { axum::Json(child_snapshot(waiting)) }
-            }),
-        );
-    let server = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
-        .await
-        .unwrap();
-    let api = ThinClient::new(&server.base_url, None).unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        observe(&api, "session", "root", &AdmittedAuth::new("test", None)),
-    )
-    .await
-    .expect("a lost child request must not wait for more SSE traffic");
-    assert!(
-        matches!(result, Err(reason) if reason.contains("A child task is waiting for your answer"))
-    );
-    assert_eq!(reads.load(Ordering::SeqCst), 2);
-}
-
 #[tokio::test]
 async fn reattach_confirms_observed_child_wait_when_run_tree_is_unavailable() {
     let server = MockServer::start().await;
@@ -345,25 +256,10 @@ async fn reattach_waits_for_pending_tool_result_without_running_it() {
     );
 
     let requests = server.received_requests().await.unwrap();
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|r| r.url.path() == "/sessions/session/runs")
-            .count(),
-        1
-    );
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request.url.path() == "/chat/runs/root/stream")
-            .count(),
-        4
-    );
-    assert!(
-        requests
-            .iter()
-            .all(|request| request.method.as_str() == "GET")
-    );
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|request| {
+        request.method.as_str() == "GET" && request.url.path() == "/chat/runs/root/stream"
+    }));
 }
 
 #[tokio::test]
@@ -1031,8 +927,8 @@ async fn concurrent_observers_reconnect_at_their_own_durable_cursors() {
             .iter()
             .filter(|r| r.url.path().ends_with("/runs"))
             .count(),
-        16,
-        "one descendant snapshot per recovery, independent of stream retries",
+        0,
+        "stream recovery must not issue its own session tree reads",
     );
 }
 
@@ -1143,10 +1039,7 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
         requests
             .iter()
             .all(|request| match request.method.as_str() {
-                "GET" => matches!(
-                    request.url.path(),
-                    "/chat/runs/original/stream" | "/sessions/session/runs"
-                ),
+                "GET" => request.url.path() == "/chat/runs/original/stream",
                 "DELETE" => request.url.path() == "/chat/runs/original",
                 _ => false,
             }),
@@ -1169,38 +1062,64 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
 #[tokio::test]
 #[serial_test::serial]
 async fn interactive_detach_recovers_same_run_and_commits_the_reply_once() {
-    check_recovered_turn(false, false, astra_core::ErrorKind::StreamTransport).await;
+    check_recovered_turn(
+        RecoveryCase::Completed,
+        astra_core::ErrorKind::StreamTransport,
+    )
+    .await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn idle_stream_recovers_same_run_and_commits_the_reply_once() {
-    check_recovered_turn(false, false, astra_core::ErrorKind::StreamIdle).await;
+    check_recovered_turn(RecoveryCase::Completed, astra_core::ErrorKind::StreamIdle).await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn stop_after_server_completion_recovers_the_answer() {
-    check_recovered_turn(true, false, astra_core::ErrorKind::StreamTransport).await;
+    check_recovered_turn(
+        RecoveryCase::StoppedAfterCompletion,
+        astra_core::ErrorKind::StreamTransport,
+    )
+    .await;
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn failed_recovery_keeps_the_partial_reply_and_the_unknown_tool_outcome() {
-    check_recovered_turn(false, true, astra_core::ErrorKind::StreamTransport).await;
+    check_recovered_turn(RecoveryCase::Failed, astra_core::ErrorKind::StreamTransport).await;
 }
 
-async fn check_recovered_turn(
-    stop_after_completion: bool,
-    failed: bool,
-    failure_kind: astra_core::ErrorKind,
-) {
-    use astra_turn_core::active_conversation::ActiveConversation;
-    use serde_json::json;
-    use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{method, path, query_param},
+#[tokio::test]
+#[serial_test::serial]
+async fn completed_reply_survives_unavailable_or_stale_continuation() {
+    for case in [RecoveryCase::Unavailable, RecoveryCase::StaleRevision] {
+        check_recovered_turn(case, astra_core::ErrorKind::StreamTransport).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryCase {
+    Completed,
+    StoppedAfterCompletion,
+    Failed,
+    Unavailable,
+    StaleRevision,
+}
+
+async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::ErrorKind) {
+    let failed = case == RecoveryCase::Failed;
+    let stop_after_completion = case == RecoveryCase::StoppedAfterCompletion;
+    let has_ledger = case != RecoveryCase::Completed;
+    let expected_error = match case {
+        RecoveryCase::Failed => Some("Execution failed"),
+        RecoveryCase::Unavailable => Some("could not be restored"),
+        RecoveryCase::StaleRevision => Some("different conversation revision"),
+        RecoveryCase::Completed | RecoveryCase::StoppedAfterCompletion => None,
     };
+    use astra_turn_core::active_conversation::ActiveConversation;
+    use wiremock::matchers::query_param;
 
     let (_dir, _sessions) = crate::tests::isolated_sessions_dir();
     let owner = crate::cli::cli_config::cli_utils::cli_user_id();
@@ -1261,7 +1180,7 @@ async fn check_recovered_turn(
                 "status":if failed {"failed"} else {"completed"},"owner_generation":1,
                 "error":if failed {Some("Execution failed")} else {None},
                 "canonical_context_cursor":conversation.cursor(),
-                "tool_ledger_receipt":if stop_after_completion || failed {Some(&ledger)} else {None}}),
+                "tool_ledger_receipt":if has_ledger {Some(&ledger)} else {None}}),
     ];
     Mock::given(method("GET"))
         .and(path(format!("/chat/runs/{run_id}")))
@@ -1285,20 +1204,41 @@ async fn check_recovered_turn(
             .await;
     }
     if !failed {
-        Mock::given(method("POST")).and(path(format!("/sessions/{session_id}/resume")))
-            .and(query_param("continuation_only","true"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "session_id":session_id, "resume_bundle":astra_turn_types::ResumeBundleV1 {
+        let response = if case == RecoveryCase::Unavailable {
+            ResponseTemplate::new(503)
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "session_id": session_id,
+                "resume_bundle": astra_turn_types::ResumeBundleV1 {
                     schema_version: astra_turn_types::RESUME_BUNDLE_SCHEMA_VERSION,
                     source: astra_turn_types::ResumeSourceV1::CanonicalJournal,
-                    cursor:conversation.cursor().clone(), conversation_messages:conversation.materialize(),
-                    materialized_conversation_root_hash:None, degraded_reasons:Vec::new(), repair_actions:Vec::new(), projections:Default::default(),
+                    cursor: conversation.cursor().clone(),
+                    conversation_messages: conversation.materialize(),
+                    materialized_conversation_root_hash: None,
+                    degraded_reasons: Vec::new(),
+                    repair_actions: Vec::new(),
+                    projections: Default::default(),
                 }
-            }))).expect(1).mount(&server).await;
+            }))
+        };
+        Mock::given(method("POST"))
+            .and(path(format!("/sessions/{session_id}/resume")))
+            .and(query_param("continuation_only", "true"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
     }
     let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
     let mut state = SessionState::default();
     state.set_session_id(session_id);
+    if case == RecoveryCase::StaleRevision {
+        state.server_resume_attachment = Some((
+            conversation.cursor().clone(),
+            state.session_attachment_epoch,
+        ));
+    }
+    let original_attachment = state.server_resume_attachment.clone();
     state.journal = Some(astra_services::session_journal::JournalWriter::new(session_id).unwrap());
     let (events, mut rendered) = crate::cli::chat_stream::stream_event_channel();
     state.tui_stream_event_tx = Some(events);
@@ -1365,7 +1305,7 @@ async fn check_recovered_turn(
     )
     .await
     .unwrap();
-    let expected = if failed {
+    let expected = if expected_error.is_some() {
         TurnSettlementOutcome::Failed
     } else {
         TurnSettlementOutcome::Succeeded
@@ -1380,7 +1320,7 @@ async fn check_recovered_turn(
         Ok(StreamEvent::RecoveredAnswer { model_item_id: Some(id), text })
             if id == "item-1" && text == "Checks finished"
     ));
-    if stop_after_completion || failed {
+    if has_ledger {
         assert!(
             matches!(rendered.try_recv(), Ok(StreamEvent::SystemWarning(msg))
             if msg.contains("outcome of a tool call is unknown"))
@@ -1414,19 +1354,20 @@ async fn check_recovered_turn(
         .collect();
     if failed {
         assert_eq!(transcript, ["include details"]);
+    } else {
+        assert_eq!(transcript, ["include details", "Checks finished"]);
+    }
+    if let Some(expected_error) = expected_error {
         assert_eq!(state.last_response.as_deref(), Some("Checks finished"));
+        assert_eq!(state.server_resume_attachment, original_attachment);
+        assert!(state.active_conversation.is_none());
         let error = journal
             .iter()
             .find(|event| {
                 event.event_type == astra_services::session_journal::JournalEventType::TurnError
             })
             .expect("the failed run was journaled");
-        assert!(
-            error
-                .error
-                .as_deref()
-                .is_some_and(|e| e.contains("Execution failed"))
-        );
+        assert!(error.error.as_deref().unwrap().contains(expected_error));
         assert_eq!(error.tool_outcomes.as_ref().unwrap().started_unknown, 1);
         assert_eq!(error.tokens_in, usage.input_tokens());
         assert_eq!(error.tokens_out, usage.output_tokens());
@@ -1444,7 +1385,6 @@ async fn check_recovered_turn(
             state.active_conversation.unwrap().messages(),
             conversation.messages()
         );
-        assert_eq!(transcript, ["include details", "Checks finished"]);
     }
     assert!(
         server
@@ -1453,8 +1393,6 @@ async fn check_recovered_turn(
             .unwrap()
             .iter()
             .all(|r| r.url.path() == "/chat/runs/admitted-run/stream"
-                || (r.method.as_str() == "GET"
-                    && r.url.path() == "/sessions/sleep-reconnect/runs")
                 || r.url.path() == "/sessions/sleep-reconnect/resume"
                 || ((r.method.as_str() == "GET"
                     || (stop_after_completion && r.method.as_str() == "DELETE"))

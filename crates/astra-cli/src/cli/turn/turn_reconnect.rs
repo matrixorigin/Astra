@@ -10,6 +10,8 @@ use astra_turn_core::chat_turn_sse_dispatch::{
 };
 use futures_util::StreamExt;
 
+use super::turn_entry::SessionRunObserver;
+use super::turn_retry::turn_retry_scope_current;
 use super::turn_settlement::TurnDispatch;
 use super::turn_stream_runner::TurnAttempt;
 use crate::cli::chat_stream::StreamEvent;
@@ -50,8 +52,7 @@ struct ReconnectProjection<'a> {
     // while we are still waiting for the report publication.
     pending_explain: Option<(Instant, RecoveredRun)>,
     stop_hint: String,
-    // A physical stream can reopen many times during one recovery.
-    checked_descendants: bool,
+    observer: Option<&'a dyn SessionRunObserver>,
     shown_tool_scope: bool,
 }
 
@@ -193,8 +194,6 @@ fn check_http_status(
     }
 }
 
-const GAP_COALESCE_WINDOW: Duration = Duration::from_millis(250);
-const DESCENDANT_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OBSERVATION_TIME: Duration = Duration::from_secs(10 * 60);
 // The Server's live attachment waits up to five seconds for publication.
 const EXPLAIN_RECONNECT_GRACE: Duration = Duration::from_secs(10);
@@ -237,7 +236,10 @@ fn signals_interaction(event: &serde_json::Value) -> bool {
     }
 }
 
-fn waiting_descendant(tree: &SessionRunTreeSnapshot, root_id: &str) -> Option<&'static str> {
+pub(crate) fn waiting_descendant(
+    tree: &SessionRunTreeSnapshot,
+    root_id: &str,
+) -> Option<&'static str> {
     if tree
         .runs
         .iter()
@@ -255,32 +257,23 @@ fn waiting_descendant(tree: &SessionRunTreeSnapshot, root_id: &str) -> Option<&'
         .find_map(|node| waiting_action(node.waiting_for.as_deref()))
 }
 
-async fn reconcile_descendant_waits(
-    api: &ThinClient,
-    token: &str,
+// The root journal does not replay child prompts. Follow the TUI's existing
+// session reads, ignoring any snapshot that predates this attachment.
+async fn wait_for_child(
+    observer: Option<&dyn SessionRunObserver>,
     session_id: &str,
     run_id: &str,
-    stop_hint: &str,
-) -> Result<(), String> {
-    let Ok(Ok(tree)) = tokio::time::timeout(
-        DESCENDANT_STATE_TIMEOUT,
-        api.get_session_run_tree(Some(token), session_id, 200),
-    )
-    .await
-    else {
-        tracing::debug!(session_id, run_id, "child task snapshot unavailable");
-        return Ok(());
+) -> &'static str {
+    let Some(observer) = observer else {
+        return std::future::pending().await;
     };
-    if tree.session_id != session_id {
-        return Err("The Server returned a different session while checking child tasks.".into());
+    let bound_at = std::time::Instant::now();
+    loop {
+        if let Some(action) = observer.waiting_child_action_after(session_id, run_id, bound_at) {
+            return action;
+        }
+        observer.retry_wakeup().notified().await;
     }
-    if tree.truncated {
-        tracing::debug!(session_id, run_id, "child task snapshot truncated");
-    }
-    if let Some(action) = waiting_descendant(&tree, run_id) {
-        return Err(format!("A child task is waiting for {action}. {stop_hint}"));
-    }
-    Ok(())
 }
 
 async fn retry_after_disconnect(delay: &mut Duration) {
@@ -367,9 +360,7 @@ async fn observe(
     let mut paused = false;
     let mut usage = None;
     let mut checked_interactions_through = 0;
-    // Only the initial binding and explicit delivery gaps need a tree read.
-    // Keep the deadline across physical disconnects, just like the cursor.
-    let mut check_descendants_at = (!projection.checked_descendants).then(Instant::now);
+    let mut refresh_on_bind = projection.observer;
     loop {
         if let Some(run) = projection.take_pending_run_if_ready() {
             return Ok(run);
@@ -412,37 +403,26 @@ async fn observe(
         let starting_cursor = cursor;
         let mut stream = Box::pin(api.observe_run(run_id, cursor, &token));
         let mut connected = false;
+        let mut child_wait =
+            std::pin::pin!(wait_for_child(projection.observer, session_id, run_id));
         loop {
-            // A live gap can hide a child interaction absent from the root
-            // journal. Coalesce a burst without postponing repair indefinitely.
-            let now = Instant::now();
             let deadline = if let Some((deadline, _)) = projection.pending_explain.as_ref() {
-                if *deadline <= now {
+                if *deadline <= Instant::now() {
                     break;
                 }
                 *deadline
-            } else if let Some(due) = check_descendants_at.filter(|_| connected) {
-                if due <= now {
-                    reconcile_descendant_waits(
-                        &api,
-                        &token,
-                        session_id,
-                        run_id,
-                        &projection.stop_hint,
-                    )
-                    .await?;
-                    projection.checked_descendants = true;
-                    check_descendants_at = None;
-                    continue;
-                }
-                due
             } else {
-                now + Duration::from_secs(45)
+                Instant::now() + Duration::from_secs(45)
             };
-            let frame = match tokio::time::timeout_at(deadline, stream.next()).await {
-                Ok(Some(frame)) => frame,
-                Err(_) if connected && check_descendants_at.is_some() => continue,
-                Ok(None) | Err(_) => break,
+            let frame = tokio::select! {
+                biased;
+                frame = tokio::time::timeout_at(deadline, stream.next()) => match frame {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) | Err(_) => break,
+                },
+                action = &mut child_wait, if connected && projection.pending_explain.is_none() => {
+                    return Err(format!("A child task is waiting for {action}. {}", projection.stop_hint));
+                }
             };
             let event = match frame {
                 Ok(RunStreamFrame::Event(event)) => event,
@@ -482,6 +462,9 @@ async fn observe(
                     return Err("The Server returned a different task while reconnecting.".into());
                 }
                 connected = true;
+                if let Some(observer) = refresh_on_bind.take() {
+                    observer.request_session_refresh(session_id);
+                }
                 continue;
             }
             let event_run = event["run_id"].as_str();
@@ -639,8 +622,9 @@ async fn observe(
             if kind == Some("stream_gap")
                 && event["repair"] == "refresh_run_snapshot"
                 && projection.pending_explain.is_none()
+                && let Some(observer) = projection.observer
             {
-                check_descendants_at.get_or_insert_with(|| Instant::now() + GAP_COALESCE_WINDOW);
+                observer.request_session_refresh(session_id);
             }
             match kind {
                 Some(
@@ -788,9 +772,9 @@ pub(super) async fn recover_interactive_attempt(
     ) else {
         return TurnAttempt::Completed(result);
     };
+    let attachment_epoch = state.session_attachment_epoch;
     if !reconnectable(failure, dispatch.session_id)
-        || state.session_id.as_deref() != Some(dispatch.session_id)
-        || !dispatch.ctx.permits_admission(state)
+        || !turn_retry_scope_current(state, dispatch, attachment_epoch)
     {
         return TurnAttempt::Completed(result);
     }
@@ -799,6 +783,7 @@ pub(super) async fn recover_interactive_attempt(
     let stream_events = state.tui_stream_event_tx.clone();
     let mut projection = ReconnectProjection {
         tx: stream_events.as_ref(),
+        observer: dispatch.ctx.run_observer.map(|(observer, _)| observer),
         explain_requested: state.explain != crate::ExplainMode::Off,
         stop_hint: stop_interaction_hint(api, dispatch.ctx.profile, dispatch.session_id),
         ..Default::default()
@@ -840,6 +825,7 @@ pub(super) async fn recover_interactive_attempt(
                     failure.error = "Stop confirmed for the original task.".into();
                 } else {
                     // Completion can win the race with Stop. Read the durable outcome.
+                    projection.observer = None;
                     recovered = Some(match tokio::time::timeout(
                         stop_observation_timeout,
                         observe(api, dispatch.session_id, run_id, &auth, &mut projection),
@@ -858,9 +844,7 @@ pub(super) async fn recover_interactive_attempt(
             }
         }
     }
-    if !dispatch.ctx.permits_admission(state)
-        || dispatch.auth_owner.is_some_and(|owner| !owner.is_current())
-    {
+    if !turn_retry_scope_current(state, dispatch, attachment_epoch) {
         failure.error = "The account or conversation changed while reconnecting.".into();
         return TurnAttempt::Completed(result);
     }
@@ -925,32 +909,59 @@ pub(super) async fn recover_interactive_attempt(
         partial.cache_creation_tokens = usage.counts.cache_creation_tokens().unwrap_or(0);
     }
 
-    let mut answer = recovered.answer.unwrap_or_default();
-    let ledger = recovered.ledger.filter(|receipt| {
+    // The terminal owns the local evidence even if delivery or the separate
+    // continuation read fails. Only a matching cursor may advance history.
+    let completed = terminal.status == DurableRunTerminalStatus::Completed;
+    let aggregate = if let Some(receipt) = recovered.ledger.filter(|receipt| {
         Some(receipt.owner_generation) == terminal.owner_generation
             && receipt.run_id == terminal.run_id
             && receipt.validate().is_ok()
-    });
+    }) {
+        let aggregate = receipt.canonical_aggregate();
+        partial.tool_calls_count = aggregate.attempted;
+        partial.tool_outcomes = crate::cli::stream::streaming_types::canonical_tool_outcomes(
+            aggregate,
+            aggregate.attempted,
+        );
+        aggregate
+    } else {
+        astra_turn_types::tool_ledger_receipt::ToolLedgerCanonicalAggregate {
+            consistent: false,
+            ..Default::default()
+        }
+    };
+    let mut answer = recovered.answer.unwrap_or_default();
     crate::cli::stream::stream_render::sanitize_observed_stream_text(
         &mut answer,
-        ledger.as_ref().is_none_or(|receipt| receipt.attempted > 0),
+        !aggregate.consistent || aggregate.attempted > 0,
     );
-    let unknown_tools = ledger.as_ref().is_some_and(|receipt| {
-        receipt.result_classes.unknown > 0 || receipt.result_classes.started_unknown > 0
-    });
+    let has_answer = !answer.is_empty();
+    if completed || has_answer {
+        partial.partial_text = answer;
+        partial.partial_text_model_item_id = recovered.model_item_id;
+    }
+    if completed
+        && let Some(message) =
+            astra_turn_core::agentic_turn_ingest::terminal_assistant_message_to_append(
+                &partial.run_transcript_messages,
+                &partial.partial_text,
+                partial.partial_text_model_item_id.as_deref(),
+            )
+    {
+        partial.run_transcript_messages.push(message);
+    }
+    let unknown_tools =
+        aggregate.result_classes.unknown > 0 || aggregate.result_classes.started_unknown > 0;
     let unknown_warning =
         "The outcome of a tool call is unknown. Verify its effects before repeating it.";
-    let output_error = if answer.is_empty() {
-        None
-    } else {
-        projection
+    let output_failed = has_answer
+        && projection
             .send(StreamEvent::RecoveredAnswer {
-                model_item_id: recovered.model_item_id.clone(),
-                text: answer.clone(),
+                model_item_id: partial.partial_text_model_item_id.clone(),
+                text: partial.partial_text.clone(),
             })
             .await
-            .err()
-    };
+            .is_err();
     let unknown_reported = unknown_tools
         && stream_events.is_some()
         && projection
@@ -958,7 +969,7 @@ pub(super) async fn recover_interactive_attempt(
             .await
             .is_ok();
 
-    if terminal.status != DurableRunTerminalStatus::Completed {
+    if !completed {
         failure.error = format!(
             "The original task is {}. {}",
             terminal.status.as_str(),
@@ -971,17 +982,6 @@ pub(super) async fn recover_interactive_attempt(
             failure.error.push(' ');
             failure.error.push_str(unknown_warning);
         }
-        if !answer.is_empty() {
-            partial.partial_text = answer;
-            partial.partial_text_model_item_id = recovered.model_item_id;
-        }
-        if let Some(ledger) = &ledger {
-            partial.tool_calls_count = ledger.attempted;
-            partial.tool_outcomes = crate::cli::stream::streaming_types::canonical_tool_outcomes(
-                ledger.canonical_aggregate(),
-                ledger.attempted,
-            );
-        }
         partial.failure_kind = terminal.error_kind;
         partial.interruption = terminal
             .interruption
@@ -993,7 +993,7 @@ pub(super) async fn recover_interactive_attempt(
         failure.error = format!("The original task finished. {unknown_warning}");
         return TurnAttempt::Completed(result);
     }
-    if output_error.is_some() {
+    if output_failed {
         failure.error = "The original task finished, but the terminal closed before its reply could be displayed. Use /resume to read it.".into();
         return TurnAttempt::Completed(result);
     }
@@ -1020,10 +1020,9 @@ pub(super) async fn recover_interactive_attempt(
             .await
             .ok()
             .flatten();
-    let Some(continuation) = continuation.filter(|_| {
-        dispatch.ctx.permits_admission(state)
-            && dispatch.auth_owner.is_none_or(|owner| owner.is_current())
-    }) else {
+    let Some(continuation) =
+        continuation.filter(|_| turn_retry_scope_current(state, dispatch, attachment_epoch))
+    else {
         failure.error = "The original task finished. Its conversation could not be restored automatically. Use /resume to reopen its history.".into();
         return TurnAttempt::Completed(result);
     };
@@ -1042,39 +1041,19 @@ pub(super) async fn recover_interactive_attempt(
         *current = next.clone();
     }
     let partial = std::mem::take(partial);
-    let mut aggregate = ledger
-        .as_ref()
-        .map(|receipt| receipt.canonical_aggregate())
-        .unwrap_or_default();
-    if ledger.is_none() {
-        aggregate.consistent = false;
-    }
-    let mut transcript = partial.run_transcript_messages;
-    if let Some(message) =
-        astra_turn_core::agentic_turn_ingest::terminal_assistant_message_to_append(
-            &transcript,
-            &answer,
-            recovered.model_item_id.as_deref(),
-        )
-    {
-        transcript.push(message);
-    }
     *result = Ok(crate::StreamResult {
         session_id: partial.session_id,
         run_id: partial.run_id,
-        full_text: answer,
+        full_text: partial.partial_text,
         qualified_usage: partial.qualified_usage,
         prompt_tokens: partial.prompt_tokens,
         completion_tokens: partial.completion_tokens,
         cache_read_tokens: partial.cache_read_tokens,
         cache_creation_tokens: partial.cache_creation_tokens,
-        tool_calls_count: ledger
-            .as_ref()
-            .map_or(partial.tool_calls_count, |receipt| receipt.attempted),
+        tool_calls_count: partial.tool_calls_count,
         tool_ledger_aggregate: aggregate,
         server_terminal_unverified: !aggregate.is_complete_for(aggregate.attempted)
-            || aggregate.result_classes.unknown > 0
-            || aggregate.result_classes.started_unknown > 0,
+            || unknown_tools,
         tool_record_coverage_partial: true,
         server_terminal_authoritative: true,
         tool_call_records: partial.tool_call_records,
@@ -1087,7 +1066,7 @@ pub(super) async fn recover_interactive_attempt(
         token_usage_coverage: partial.token_usage_coverage,
         applied_user_intents: partial.applied_user_intents,
         remote_guidance_projection: partial.remote_guidance_projection,
-        run_transcript_messages: transcript,
+        run_transcript_messages: partial.run_transcript_messages,
         final_messages: continuation.messages,
         deferred_tool_activations: continuation.deferred_tool_activations,
         observed_run_terminal: Some(Box::new(recovered.terminal)),

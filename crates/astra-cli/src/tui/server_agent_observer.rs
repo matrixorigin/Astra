@@ -121,6 +121,25 @@ struct ObserverState {
     pending_admissions: Vec<String>,
 }
 
+impl ObserverState {
+    fn confirmed_tree_after(
+        &self,
+        session_id: &str,
+        after: Instant,
+    ) -> Option<&SessionRunTreeSnapshot> {
+        if self.session_id != session_id
+            || self.projection.truth_state != ServerAgentTruthState::Confirmed
+            || self.last_successful_fetch_started_at? < after
+        {
+            return None;
+        }
+        self.projection
+            .snapshot
+            .as_ref()
+            .filter(|tree| tree.session_id == session_id)
+    }
+}
+
 impl ServerAgentObserver {
     pub(crate) fn new(api: ThinClient, profile: Option<&str>, session_id: Option<&str>) -> Self {
         let session_id = normalized_session_id(session_id);
@@ -376,8 +395,21 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
         self.maybe_start_notices();
     }
 
-    fn notify_busy(&self, session_id: &str) {
+    fn request_session_refresh(&self, session_id: &str) {
         self.schedule_refresh(false, Some(session_id));
+    }
+
+    fn waiting_child_action_after(
+        &self,
+        session_id: &str,
+        root_id: &str,
+        after: Instant,
+    ) -> Option<&'static str> {
+        let state = lock_state(&self.inner, "waiting_child_action");
+        crate::cli::turn::waiting_descendant(
+            state.confirmed_tree_after(session_id, after)?,
+            root_id,
+        )
     }
 
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool {
@@ -423,17 +455,11 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
             // using the observer's existing coalescing and failure backoff.
             invalidate_observed_tree(&mut state);
         }
-        let projection = &state.projection;
-        // Only a read started after the rejection can provide a fresh hint.
-        // A truncated tree can omit runs, so the Server still decides
-        // admission.
-        if projection.truth_state == ServerAgentTruthState::Confirmed
-            && state
-                .last_successful_fetch_started_at
-                .is_some_and(|started| started >= after)
-            && projection.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.session_id == session_id
-                    && snapshot.run_execution_active != Some(true)
+        // A truncated tree may omit runs, so the Server still decides admission.
+        if state
+            .confirmed_tree_after(session_id, after)
+            .is_some_and(|snapshot| {
+                snapshot.run_execution_active != Some(true)
                     && snapshot.runs.iter().all(|run| {
                         run.status.is_terminal()
                             || (run.status == astra_thin_client::SessionRunLifecycleStatus::Paused
@@ -2232,6 +2258,44 @@ mod tests {
     }
 
     #[test]
+    fn only_a_fresh_confirmed_wait_in_the_attached_tree_can_interrupt_recovery() {
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+
+        let observer = observer("session-1");
+        let after = Instant::now();
+        let mut tree = snapshot("session-1", "waiting");
+        tree.runs[0].status = SessionRunLifecycleStatus::Waiting;
+        tree.runs[0].waiting_for = Some("tool_approval".into());
+        let action = || observer.waiting_child_action_after("session-1", "root-1", after);
+        for started_at in [after - Duration::from_secs(1), after] {
+            apply_fetch_result(
+                &observer.inner,
+                0,
+                "session-1",
+                Ok(SnapshotFetchSuccess {
+                    snapshot: tree.clone(),
+                    access_token: "token".into(),
+                    started_at,
+                }),
+            );
+            if started_at < after {
+                assert_eq!(action(), None);
+            }
+        }
+        assert_eq!(action(), Some("your approval"));
+        assert_eq!(
+            observer.waiting_child_action_after("session-1", "other", after),
+            None
+        );
+        assert_eq!(
+            observer.waiting_child_action_after("other", "root-1", after),
+            None
+        );
+        observer.request_session_refresh("session-1");
+        assert_eq!(action(), None);
+    }
+
+    #[test]
     fn busy_rejection_coalesces_a_fresh_read_for_the_bound_session() {
         use crate::cli::turn::turn_entry::SessionRunObserver;
 
@@ -2247,10 +2311,10 @@ mod tests {
             assert_eq!(refresh_interval(&state, None), COVERED_QUIET_POLL_INTERVAL);
         }
 
-        observer.notify_busy("other-session");
+        observer.request_session_refresh("other-session");
         assert!(!lock_state(&observer.inner, "test").refresh_pending);
-        observer.notify_busy("session-1");
-        observer.notify_busy("session-1");
+        observer.request_session_refresh("session-1");
+        observer.request_session_refresh("session-1");
         let mut state = lock_state(&observer.inner, "test");
         assert!(state.refresh_pending);
         assert_eq!(state.projection.truth_state, ServerAgentTruthState::Stale);
@@ -2278,7 +2342,7 @@ mod tests {
             // even if that result completes after the busy rejection.
             lock_state(&observer.inner, "test").request_in_flight = true;
             let after = Instant::now();
-            observer.notify_busy("session-1");
+            observer.request_session_refresh("session-1");
             let old_result = if old_read_failed {
                 Err(SnapshotFetchError::Transport(ThinClientError::Api {
                     status: reqwest::StatusCode::NOT_FOUND,

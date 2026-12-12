@@ -18,3 +18,4 @@ pub mod turn_stream_runner;
 pub mod turn_success;
 
 pub(crate) use turn_facade::execute_basic_cli_turn;
+pub(crate) use turn_reconnect::waiting_descendant;

@@ -557,13 +557,17 @@ local execution or failed owner cleanup is not treated as a clean stream
 failure and retains its local exclusion until its own authority settles.
 
 During interactive CLI recovery, replayed requests prompt a check of the
-Run's current wait. The CLI checks child waits after the first confirmed
-attachment and coalesces explicit stream gaps into a bounded Run tree
-refresh. Ordinary retries and idle time do not trigger more tree reads.
-When the Server reports a final Run usage total, it replaces provisional
-counts on both success and failure. Applied guidance is reconciled by intent
-ID in the local transcript. The restored conversation retains the Server's
-messages and cursor, including any compaction.
+Run's current wait. Child prompts may be absent from the root journal.
+The first confirmed attachment and explicit stream gaps signal the existing
+Session observer to refresh. Each connection also listens for confirmed tree
+reads started after it bound, so a quiet stream can surface a child prompt
+missed during a disconnect. Recovery has no separate tree polling loop.
+
+Confirmed Run totals replace provisional counts on success and failure.
+The CLI preserves the completed reply, validated tool outcomes and applied
+guidance in the local transcript and journal even if continuation fails.
+Only a matching Server revision can advance the active conversation, with
+the Server's messages and cursor including any compaction.
 
 When the Server definitively rejects a new TUI message because a Run or a
 transient writer still owns the Session, the TUI holds that unadmitted message in

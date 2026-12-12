@@ -88,7 +88,7 @@ pub(crate) async fn settle_turn_attempt(
                             .as_ref()
                             .is_some_and(|token| token.is_cancelled())
                     {
-                        observer.notify_busy(dispatch.session_id);
+                        observer.request_session_refresh(dispatch.session_id);
                     }
                     if busy_rejections == 0 {
                         dispatch.ui.show_info(
@@ -302,7 +302,7 @@ fn can_wait_for_busy_admission(failure: &crate::TurnFailure) -> bool {
     )
 }
 
-fn turn_retry_scope_current(
+pub(super) fn turn_retry_scope_current(
     state: &SessionState,
     dispatch: &TurnDispatch<'_, '_>,
     attachment_epoch: u64,
@@ -762,10 +762,14 @@ mod tests {
             &self.retry_wakeup
         }
 
-        fn notify_busy(&self, session_id: &str) {
+        fn request_session_refresh(&self, session_id: &str) {
             if session_id == self.session_id {
                 self.busy_notifications.fetch_add(1, Ordering::SeqCst);
             }
+        }
+
+        fn waiting_child_action_after(&self, _: &str, _: &str, _: Instant) -> Option<&'static str> {
+            None
         }
 
         fn retry_hint_after(
