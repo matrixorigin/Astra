@@ -14031,8 +14031,11 @@ pub(crate) async fn run_tui_session(
                                                 .is_some_and(|_| {
                                                     primary_usage.observed && !primary_usage.complete
                                                 }),
-                                            tools: turn_tool_count,
-                                            cumulative_tokens: turn_usage.as_ref().map(|_| {
+                                            tools: turn_usage.as_ref()
+                                                .and_then(|usage| usage.confirmed_tool_count)
+                                                .unwrap_or(turn_tool_count),
+                                            cumulative_tokens: turn_usage.as_ref()
+                                                .filter(|usage| usage.usage_observed).map(|_| {
                                                 state
                                                     .total_prompt_tokens
                                                     .saturating_add(state.total_completion_tokens)
@@ -14043,6 +14046,7 @@ pub(crate) async fn run_tui_session(
                                             }),
                                             cumulative_cost_usd: turn_usage
                                                 .as_ref()
+                                                .filter(|usage| usage.usage_observed)
                                                 .and(state.total_session_cost),
                                         };
                                         if let Some(ev) = chat_widget::translate(

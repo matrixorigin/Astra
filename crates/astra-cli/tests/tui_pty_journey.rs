@@ -2738,6 +2738,7 @@ async fn ctrl_c_after_transport_disconnect_stops_the_observed_run() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use astra_turn_types::tool_ledger_receipt::{ToolLedgerReceipt, ToolLedgerResultClassCounts};
     use axum::routing::get;
     let _journey = pty_journey_lock().lock().await;
     let attached = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -2757,9 +2758,26 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
                 "type":"text_done","index":0,"run_id":"mock-run-1",
                 "full_text":"partial answer recovered"
             });
+            let ledger = ToolLedgerReceipt::new(
+                "mock-run-1",
+                1,
+                2,
+                2,
+                0,
+                ToolLedgerResultClassCounts {
+                    succeeded: 2,
+                    ..Default::default()
+                },
+                2,
+                "a".repeat(64),
+                true,
+            );
+            ledger
+                .validate()
+                .expect("verified root tool ledger fixture");
             let terminal = serde_json::json!({
                 "type":"run_finished","index":1,"run_id":"mock-run-1",
-                "status":"completed","owner_generation":1
+                "status":"completed","owner_generation":1,"tool_ledger_receipt":ledger
             });
             (
                 [("content-type", "text/event-stream")],
@@ -2787,9 +2805,13 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
         .await
         .expect("the original run was observed after its stream disconnected");
     astra.wait_for_screen(
-        "recovered answer and available composer",
+        "recovered answer, confirmed tool count and available composer",
         UI_TRANSITION_TIMEOUT,
-        |screen| screen.contains("Message Astra") && screen.contains("partial answer recovered"),
+        |screen| {
+            screen.contains("Message Astra")
+                && screen.contains("partial answer recovered")
+                && screen.contains("2 tools")
+        },
     );
 
     let screen = astra.current_screen();

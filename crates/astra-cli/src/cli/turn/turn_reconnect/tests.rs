@@ -155,6 +155,87 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
 }
 
 #[tokio::test]
+async fn a_historical_root_prompt_cannot_block_the_terminal_when_status_is_unavailable() {
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let approval = json!({"type":"approval_required","run_id":"root","index":0});
+    let resolved = json!({"type":"approval_resolved","run_id":"root","index":1});
+    let text = json!({"type":"text_done","run_id":"root","index":2,"full_text":"Finished"});
+    let terminal = json!({"type":"run_finished","run_id":"root","index":3,"status":"completed","owner_generation":1});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {approval}\n\ndata: {resolved}\n\ndata: {text}\n\ndata: {terminal}\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let auth = AdmittedAuth::new("test", None);
+    let run = tokio::time::timeout(
+        Duration::from_secs(5),
+        observe(&api, "session", "root", &auth),
+    )
+    .await
+    .expect("root status must not stall replay")
+    .unwrap();
+    assert_eq!(run.terminal.status, DurableRunTerminalStatus::Completed);
+    assert_eq!(run.answer.as_deref(), Some("Finished"));
+}
+
+#[tokio::test]
+async fn overlapping_child_hints_can_each_be_confirmed_without_a_tree() {
+    let server = MockServer::start().await;
+    let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
+    let first =
+        json!({"type":"approval_required","session_id":"child-a-session","run_id":"child-a"});
+    let second =
+        json!({"type":"approval_required","session_id":"child-b-session","run_id":"child-b"});
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            format!("data: {binding}\n\ndata: {first}\n\ndata: {second}\n\n"),
+            "text/event-stream",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/child-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "session_id":"child-a-session","run_id":"child-a","status":"completed"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/child-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "session_id":"child-b-session","run_id":"child-b","status":"waiting","waiting_for":"tool_approval"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let auth = AdmittedAuth::new("test", None);
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        observe(&api, "session", "root", &auth),
+    )
+    .await
+    .expect("the second child must still be checked");
+    assert!(
+        matches!(result, Err(reason) if reason.contains("child task is waiting for your approval")
+        && reason.contains("session cancel session"))
+    );
+}
+
+#[tokio::test]
 async fn failed_or_pending_child_read_cannot_block_root_recovery() {
     let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
     let request = json!({"type":"approval_required","session_id":"child-session","run_id":"child"});
@@ -1331,6 +1412,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
             prompt_tokens: 4,
             completion_tokens: 1,
             cache_creation_tokens: 2,
+            tool_calls_count: u32::from(failed),
             session_id: Some(session_id.into()),
             run_id: Some(run_id.into()),
             remote_cancel_required: true,
@@ -1354,6 +1436,8 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         TurnSettlementOutcome::Succeeded
     };
     assert_eq!(outcome, expected, "{:?}", ui.errors);
+    let report = sink.lock().unwrap().take().unwrap();
+    assert_eq!(report.confirmed_tool_count, has_ledger.then_some(1));
     assert!(matches!(
         rendered.try_recv(),
         Ok(StreamEvent::UserIntentApplied { intent_id, .. }) if intent_id == "intent-1"
@@ -1366,7 +1450,6 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
             rendered.try_recv(),
             Ok(StreamEvent::ArtifactPublication(_))
         ));
-        let report = sink.lock().unwrap().take().unwrap();
         let footer = crate::cli::turn::turn_reporting::project_turn_usage(
             &report.usage_attribution,
             report.usage_observed,

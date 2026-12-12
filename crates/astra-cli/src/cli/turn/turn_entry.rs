@@ -221,6 +221,8 @@ pub(crate) struct TurnUsage {
     /// A provider usage attempt or unavailable capture was observed even if
     /// no numeric lane survived into the attribution projection.
     pub(crate) usage_observed: bool,
+    /// Complete server tool count for the root Run, including replayed calls.
+    pub(crate) confirmed_tool_count: Option<u32>,
 }
 
 impl TurnUsage {
@@ -233,12 +235,17 @@ impl TurnUsage {
             usage_attribution: result.usage_attribution.clone(),
             qualified_usage: result.qualified_usage,
             usage_observed: false,
+            confirmed_tool_count: result
+                .observed_run_terminal
+                .as_ref()
+                .and_then(|_| result.canonical_tool_outcomes())
+                .map(|outcomes| outcomes.requested),
         };
         let usage_observed = result.token_usage_coverage.attempts > 0
             || result.token_usage_coverage.unavailable > 0
             || usage.has_values()
             || usage.usage_attribution.has_observed_state();
-        usage_observed.then_some(Self {
+        (usage_observed || usage.confirmed_tool_count.is_some()).then_some(Self {
             usage_observed,
             ..usage
         })
@@ -253,12 +260,18 @@ impl TurnUsage {
             usage_attribution: partial.usage_attribution.clone(),
             qualified_usage: partial.qualified_usage,
             usage_observed: false,
+            confirmed_tool_count: partial
+                .observed_run_terminal
+                .as_ref()
+                .and(partial.tool_outcomes.as_ref())
+                .filter(|outcomes| outcomes.is_consistent())
+                .map(|outcomes| outcomes.requested),
         };
         let usage_observed = partial.token_usage_coverage.attempts > 0
             || partial.token_usage_coverage.unavailable > 0
             || usage.has_values()
             || usage.usage_attribution.has_observed_state();
-        usage_observed.then_some(Self {
+        (usage_observed || usage.confirmed_tool_count.is_some()).then_some(Self {
             usage_observed,
             ..usage
         })
