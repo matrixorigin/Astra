@@ -688,6 +688,114 @@ pub struct StructuredLlmError {
     value: serde_json::Value,
 }
 
+/// The only upstream fields that may leave a device on HTTP rejection. Raw
+/// provider text and unknown machine fields can contain customer credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderHttpEvidence {
+    pub status: u16,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_provider_token"
+    )]
+    pub code: Option<String>,
+    #[serde(
+        default,
+        rename = "type",
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_provider_token"
+    )]
+    pub category: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_provider_request_id"
+    )]
+    pub request_id: Option<String>,
+}
+
+pub fn provider_payment_code(token: &str) -> Option<&str> {
+    matches!(
+        token,
+        "insufficient_credit" | "monthly_spend_limit_exceeded"
+    )
+    .then_some(token)
+}
+
+fn safe_provider_token(token: &str) -> Option<String> {
+    if provider_access_code_kind(token).is_some()
+        || provider_payment_code(token).is_some()
+        || matches!(token, "upstream_forbidden" | "permission_denied")
+    {
+        Some(token.to_owned())
+    } else {
+        llm_error_envelope_code_class(token)
+            .map(|(_, canonical)| canonical.to_owned())
+            .or_else(|| {
+                crate::model_wire::responses::provider_error(token)
+                    .map(|(canonical, _)| canonical.to_owned())
+            })
+    }
+}
+
+fn deserialize_provider_token<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .as_deref()
+        .and_then(safe_provider_token))
+}
+
+fn deserialize_provider_request_id<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .as_deref()
+        .and_then(validated_llm_provider_request_id))
+}
+
+impl ProviderHttpEvidence {
+    pub fn from_response(status: u16, body: Option<&str>, header_id: Option<String>) -> Self {
+        let error = body.and_then(StructuredLlmError::parse);
+        Self {
+            status,
+            code: error
+                .as_ref()
+                .and_then(|e| e.error_field("code"))
+                .and_then(safe_provider_token),
+            category: error
+                .as_ref()
+                .and_then(|e| e.error_field("type"))
+                .and_then(safe_provider_token),
+            request_id: error
+                .as_ref()
+                .and_then(StructuredLlmError::request_id)
+                .or_else(|| {
+                    header_id
+                        .as_deref()
+                        .and_then(validated_llm_provider_request_id)
+                }),
+        }
+    }
+
+    pub fn structured(&self) -> StructuredLlmError {
+        StructuredLlmError {
+            value: serde_json::json!({"error": self}),
+        }
+    }
+}
+
+/// Header correlation is shared by ordinary HTTP and device transports.
+pub fn provider_header_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    ["x-request-id", "request-id"].into_iter().find_map(|name| {
+        headers
+            .get(name)
+            .and_then(|h| h.to_str().ok())
+            .and_then(validated_llm_provider_request_id)
+    })
+}
+
 impl StructuredLlmError {
     /// Parse a raw provider body or a message with JSON appended after a
     /// human-readable prefix, or the vLLM root form flattened below.

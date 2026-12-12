@@ -94,6 +94,33 @@ impl Runner {
     }
 }
 
+#[tokio::test]
+async fn inference_mode_rejects_a_managed_connect_before_background_startup() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let runner = Runner::new(&listener);
+    let pty = openpty(None, None).unwrap();
+    let output = runner
+        .command()
+        .args([
+            "--inference-only",
+            "--server-url",
+            &runner.server,
+            "--edge-id",
+            EDGE_ID,
+            "--token",
+            "synthetic-pty-credential",
+            "--reconnect",
+            "true",
+        ])
+        .stdin(File::from(pty.slave))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("cannot be used with"));
+    assert!(!message.contains("synthetic-pty-credential"));
+}
+
 impl Drop for Runner {
     fn drop(&mut self) {
         let _ = self.manage("stop");

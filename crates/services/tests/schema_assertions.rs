@@ -167,7 +167,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .await
         .expect("load generated core schema table authority");
     assert!(
-        contracts.len() == 65,
+        contracts.len() == 66,
         "bootstrap must publish the complete generated authority, got {} claims",
         contracts.len()
     );
@@ -190,6 +190,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         "work_graph_revisions",
         "session_handoffs",
         "auth_refresh_tokens",
+        "runner_model_binding_publications",
     ] {
         assert!(
             contracts.iter().any(|table| table.name == expected),

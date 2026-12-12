@@ -168,35 +168,9 @@ impl DatabaseModelService {
         subject: &str,
     ) -> Result<GenesisCatalog, (StatusCode, Json<ErrorResponse>)> {
         let timeouts = provider.settings.genesis_catalog_timeouts;
-        let mut url = crate::auth::uc::validate_uc_url(&provider.settings.adapter_url)
-            .map_err(|_| unavailable())?;
-        url.path_segments_mut().map_err(|_| unavailable())?.extend([
-            "api",
-            "v1",
-            "uc",
-            "internal",
-            "accounts",
-            subject,
-            "aistudio-pat",
-        ]);
-        #[derive(Deserialize)]
-        struct RuntimePAT {
-            api_key: String,
-        }
-        let response = provider
-            .client
-            .get(url)
-            .bearer_auth(provider.service_bearer().await?)
-            .timeout(timeouts.preparation_request)
-            .send()
-            .await
-            .map_err(|error| transport_failure("runtime_pat", error))?;
-        let pat: RuntimePAT = UcNativeProvider::json(response)
-            .await
-            .map_err(|_| unavailable())?;
-        if pat.api_key.is_empty() {
-            return Err(unavailable());
-        }
+        let pat =
+            Self::runtime_pat_from_provider(provider, subject, Some(timeouts.preparation_request))
+                .await?;
         // MOI owns product selection; Genesis owns account eligibility. The
         // runtime PAT remains server-side and uses MOI's existing PAT transport.
         // No workspace is needed to read this account-level product policy.
@@ -211,7 +185,7 @@ impl DatabaseModelService {
                 "{}/aistudio/model-policy",
                 provider.settings.moi_api_url
             ))
-            .header("X-API-Key", &pat.api_key)
+            .header("X-API-Key", &pat)
             .timeout(timeouts.preparation_request)
             .send()
             .await
@@ -241,7 +215,7 @@ impl DatabaseModelService {
                     "{}/api/v1/taas/llm/model-offerings",
                     provider.settings.genesis_url
                 ))
-                .bearer_auth(&pat.api_key)
+                .bearer_auth(&pat)
                 // Override the general UC timeout. The shared deadline
                 // already accounts for preparation and all preceding pages.
                 .timeout(timeouts.total)
@@ -309,7 +283,7 @@ impl DatabaseModelService {
                 return Ok(GenesisCatalog {
                     items,
                     default_offering_id,
-                    api_key: pat.api_key,
+                    api_key: pat,
                 });
             }
             if !seen.insert(page.next_page_token.clone()) {
@@ -318,6 +292,55 @@ impl DatabaseModelService {
             cursor = page.next_page_token;
         }
         Err(unavailable())
+    }
+
+    pub(super) async fn runtime_pat(
+        &self,
+        subject: &str,
+    ) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
+        let provider = self.uc_provider.as_ref().ok_or_else(unavailable)?;
+        Self::runtime_pat_from_provider(provider, subject, None).await
+    }
+
+    async fn runtime_pat_from_provider(
+        provider: &UcNativeProvider,
+        subject: &str,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
+        let mut url = crate::auth::uc::validate_uc_url(&provider.settings.adapter_url)
+            .map_err(|_| unavailable())?;
+        url.path_segments_mut().map_err(|_| unavailable())?.extend([
+            "api",
+            "v1",
+            "uc",
+            "internal",
+            "accounts",
+            subject,
+            "aistudio-pat",
+        ]);
+        #[derive(Deserialize)]
+        struct RuntimePAT {
+            api_key: String,
+        }
+        let request = provider
+            .client
+            .get(url)
+            .bearer_auth(provider.service_bearer().await?);
+        let request = match timeout {
+            Some(timeout) => request.timeout(timeout),
+            None => request,
+        };
+        let response = request
+            .send()
+            .await
+            .map_err(|error| transport_failure("runtime_pat", error))?;
+        let pat: RuntimePAT = UcNativeProvider::json(response)
+            .await
+            .map_err(|_| unavailable())?;
+        if pat.api_key.is_empty() {
+            return Err(unavailable());
+        }
+        Ok(pat.api_key)
     }
 
     pub(super) async fn admit_genesis(
@@ -347,6 +370,7 @@ impl DatabaseModelService {
         let base_url = format!("{}/v1", provider.settings.genesis_url);
         let execution = AdmittedModelExecution {
             usage_attestation: None,
+            device_binding: None,
             responses_reasoning_history: None,
             inference_protocol: None,
             response_scope: None,

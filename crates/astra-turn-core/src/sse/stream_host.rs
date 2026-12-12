@@ -21,9 +21,9 @@ use crate::chat_turn_sse_dispatch::{
     DurableRunTerminalStatus, EdgeApprovalRequest, SseRenderEffect, dispatch_decoded_sse_event,
     received_unix_ms, tool_request_execution_deadline,
 };
-use crate::sse::data_lines::validated_sse_event;
 pub use crate::tool::policy::is_tool_concurrency_safe;
 use crate::tool::policy::tool_batch_coalesce_duration;
+use astra_core::sse_blocks::{SseJsonEvent, validated_sse_event};
 use astra_thin_client::ApprovalKind;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -1388,14 +1388,16 @@ async fn process_sse_event_block<H: SseStreamObserver>(
     }
     let parsed =
         validated_sse_event(event_str).map_err(|error| stream_protocol_error(error.to_string()))?;
-    let lifecycle = parsed
-        .events
-        .first()
+    let event = match &parsed {
+        Some(SseJsonEvent::Data(event)) => Some(event),
+        _ => None,
+    };
+    let lifecycle = event
         .and_then(|event| event.get("type"))
         .and_then(Value::as_str);
     if lifecycle == Some("run_finished")
-        && parsed.events[0]
-            .get("run_id")
+        && event
+            .and_then(|event| event.get("run_id"))
             .and_then(Value::as_str)
             .is_none_or(|id| id.trim().is_empty())
     {
@@ -1406,7 +1408,7 @@ async fn process_sse_event_block<H: SseStreamObserver>(
     }
     let prior_contract_failure = accum.error_kind == Some(astra_core::ErrorKind::ContractViolation);
     if matches!(lifecycle, Some("session_info" | "error"))
-        && let Some(event) = parsed.events.first()
+        && let Some(event) = event
         && let Some(session_id) = event
             .get("session_id")
             .and_then(Value::as_str)
@@ -1419,7 +1421,7 @@ async fn process_sse_event_block<H: SseStreamObserver>(
         host.on_first_sse_frame();
     }
     let mut decoded_work = Vec::new();
-    for event in &parsed.events {
+    if let Some(event) = event {
         match event.get("type").and_then(Value::as_str) {
             Some("agent_communication") => {
                 match serde_json::from_value::<astra_turn_types::AgentCommunicationEvent>(
@@ -1452,7 +1454,8 @@ async fn process_sse_event_block<H: SseStreamObserver>(
             _ => {}
         }
     }
-    let (effects, pending_cleared) = dispatch_decoded_sse_event(&parsed, accum, &mut decoded_work);
+    let (effects, pending_cleared) =
+        dispatch_decoded_sse_event(parsed.as_ref(), accum, &mut decoded_work);
     if matches!(
         lifecycle,
         Some("session_info" | "run_started" | "run_finished")
@@ -1526,7 +1529,7 @@ async fn process_sse_event_block<H: SseStreamObserver>(
     pending.extend(decoded_work.into_iter().map(SsePending::Work));
     host.on_accum_update(accum);
     host.on_render_effects(effects).await;
-    for event in &parsed.events {
+    if let Some(event) = event {
         if let Some(control) = host
             .on_accepted_sse_event(event)
             .await
@@ -1535,7 +1538,7 @@ async fn process_sse_event_block<H: SseStreamObserver>(
             pending.push(SsePending::Control(control));
         }
     }
-    if parsed.stream_finished && !defer_sse_done {
+    if matches!(parsed, Some(SseJsonEvent::Done)) && !defer_sse_done {
         host.on_sse_done(accum)
             .await
             .map_err(stream_protocol_error)?;

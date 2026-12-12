@@ -50,7 +50,24 @@ struct PtyAstra {
 }
 
 impl PtyAstra {
+    fn seed_standalone_profile(home: &std::path::Path) {
+        // The gateway supplies the bearer, but interactive startup also needs
+        // an explicit account identity for this standalone profile.
+        astra_credentials::CredentialStore::with_path(home.join(".astra/credentials.json"))
+            .mutate(|credentials| {
+                credentials
+                    .profiles
+                    .entry("pty-journey".into())
+                    .or_insert_with(|| astra_credentials::Profile {
+                        account_id: Some("pty-owner".into()),
+                        ..Default::default()
+                    });
+            })
+            .expect("seed standalone PTY profile");
+    }
+
     fn spawn(home: &std::path::Path, api_url: &str) -> Self {
+        Self::seed_standalone_profile(home);
         Self::spawn_with_config(home, api_url, "mock-model", "pty-journey-token", &[])
     }
 
@@ -3765,6 +3782,7 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
     .unwrap();
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
+    PtyAstra::seed_standalone_profile(home.path());
     let bin = home.path().join("clipboard-bin");
     std::fs::create_dir(&bin).unwrap();
     let clipboard = bin.join("wl-copy");

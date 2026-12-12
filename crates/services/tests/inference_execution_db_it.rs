@@ -6,6 +6,9 @@
 
 mod common;
 
+#[path = "inference_execution_db_it/runner_device_db_cases.rs"]
+mod runner_device_db_cases;
+
 use astra_services::runtime_maintenance::{RuntimeMaintenancePolicy, maintain_runtime_storage};
 use astra_services::{
     InferenceInvocationAdmissionResolution, InferenceInvocationInput, InferenceInvocationPlan,
@@ -1036,6 +1039,23 @@ async fn large_unicode_wire_keeps_exact_identity_through_terminalization() {
 #[tokio::test]
 #[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
 async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
+    exercise_context_compaction(0).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
+async fn repeated_context_overflow_skips_retained_device_evidence() {
+    exercise_context_compaction(512).await;
+}
+
+#[tokio::test]
+#[ignore = "requires live DB: run with ASTRA_TEST_DB_IT=1"]
+async fn context_compaction_fills_a_batch_after_a_partly_invalid_page() {
+    exercise_context_compaction(255).await;
+}
+
+async fn exercise_context_compaction(malformed_count: usize) {
+    let with_retained_page = malformed_count != 0;
     let (shared, _) = common::setup_pool_and_settings().await;
     let pool = shared.get();
     let user = Uuid::new_v4().to_string();
@@ -1083,12 +1103,16 @@ async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
     .unwrap();
     sqlx::query("UPDATE model_request_context_events SET created_at=DATE_SUB(NOW(6),INTERVAL 2 MINUTE) WHERE user_id=? AND attempt_id=?")
         .bind(&user).bind(pending_attempt.attempt_id()).execute(pool).await.unwrap();
-    // Two real pairs and 1,021 retention-consumer fixture pairs. The
+    // Two real pairs plus enough fixture pairs to cross the scope limit. The
     // fixture supplies canonical owners; it does not simulate producer behavior.
     // Foreign owner/session rows must neither trigger nor participate in pruning.
     let mut rows = Vec::new();
     for (owner, sid, pairs) in [
-        (&user, &session, 1021),
+        (
+            &user,
+            &session,
+            if with_retained_page { 1277 } else { 1021 },
+        ),
         (&foreign_user, &session, 1),
         (&user, &other_session, 1),
     ] {
@@ -1133,6 +1157,30 @@ async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
         FROM model_request_context_events
         WHERE user_id=? AND session_id=? AND invocation_id=? AND event_stage='accepted' AND attempt_id<>?")
         .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(fixture_attempt.attempt_id()).execute(pool).await.unwrap();
+    if with_retained_page {
+        // A JSON array containing the owner is not the scalar owner. Retain
+        // these rows ahead of healthy rows, mixed with other invalid evidence.
+        sqlx::query("UPDATE inference_provider_attempts SET
+            runner_grant_json = CAST(JSON_OBJECT('attempt', JSON_OBJECT(
+                'user_id', JSON_ARRAY(user_id, 'other'), 'attempt_id', attempt_id,
+                'invocation_id', invocation_id,
+                'scope', JSON_OBJECT('kind', 'run', 'session_id', session_id, 'run_id', run_id),
+                'request', JSON_OBJECT('artifact_id', 'synthetic-request'))) AS CHAR),
+            runner_terminal_hash = REPEAT('a',64), runner_response_artifact_id = 'synthetic-response',
+            runner_response_hash = REPEAT('a',64), runner_response_bytes = 2
+            WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id >= ? AND attempt_id < ?")
+            .bind(&user).bind(&session).bind(fixture_plan.invocation_id())
+            .bind(format!("{session}-0000")).bind(format!("{session}-{malformed_count:04}"))
+            .execute(pool).await.unwrap();
+        sqlx::query("UPDATE inference_provider_attempts SET
+            runner_grant_json = IF(attempt_id < ?, '{', '{}'),
+            runner_terminal_conflict = IF(attempt_id < ?, TRUE, FALSE)
+            WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id >= ? AND attempt_id < ?")
+            .bind(format!("{session}-{:04}", malformed_count + 64)).bind(format!("{session}-{:04}", malformed_count + 64))
+            .bind(&user).bind(&session).bind(fixture_plan.invocation_id())
+            .bind(format!("{session}-{malformed_count:04}")).bind(format!("{session}-{:04}", malformed_count + 128))
+            .execute(pool).await.unwrap();
+    }
     for (round, expected) in [(0, 2048_i64), (1, 1538)] {
         let plan = plan_inference_invocation(run_input(
             &user,
@@ -1167,9 +1215,24 @@ async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
             .bind(&user).bind(attempt.attempt_id()).fetch_one(pool).await.unwrap();
         assert_eq!(current, 2, "newest pair survives");
     }
-    let oldest: String = sqlx::query_scalar("SELECT MIN(attempt_id) FROM model_request_context_events WHERE user_id = ? AND session_id = ? AND invocation_id = ? AND attempt_id <> ?")
-        .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(fixture_attempt.attempt_id()).fetch_one(pool).await.unwrap();
-    assert_eq!(oldest, format!("{session}-0256"));
+    let remaining: Vec<String> = sqlx::query_scalar("SELECT DISTINCT attempt_id FROM model_request_context_events WHERE user_id=? AND session_id=? AND invocation_id=? AND attempt_id<>? ORDER BY attempt_id")
+        .bind(&user).bind(&session).bind(fixture_plan.invocation_id()).bind(fixture_attempt.attempt_id()).fetch_all(pool).await.unwrap();
+    // With the older retained page, both appends trigger compaction. Without
+    // it, the first append exactly fills the scope and only the second prunes.
+    let expected_ids: Vec<_> = if with_retained_page {
+        (0..malformed_count + 128)
+            .chain(malformed_count + 640..1277)
+            .collect()
+    } else {
+        (256..1021).collect()
+    };
+    assert_eq!(
+        remaining,
+        expected_ids
+            .into_iter()
+            .map(|i| format!("{session}-{i:04}"))
+            .collect::<Vec<_>>()
+    );
     let split: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM (SELECT attempt_id FROM model_request_context_events WHERE user_id = ? AND session_id = ? GROUP BY attempt_id HAVING COUNT(*) <> 2) AS incomplete")
         .bind(&user).bind(&session).fetch_one(pool).await.unwrap();
     assert_eq!(split, 0, "compaction never splits a complete pair");
@@ -1199,6 +1262,18 @@ async fn request_context_overflow_prunes_oldest_pairs_only_after_the_limit() {
         .await
         .unwrap();
     }
+    sqlx::query("DELETE FROM session_artifact_references WHERE user_id=? AND session_id=?")
+        .bind(&user)
+        .bind(&session)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM session_artifacts WHERE user_id=? AND session_id=?")
+        .bind(&user)
+        .bind(&session)
+        .execute(pool)
+        .await
+        .unwrap();
     cleanup(pool, &user, &session, &run).await;
 }
 
