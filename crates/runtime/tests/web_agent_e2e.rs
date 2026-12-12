@@ -174,6 +174,7 @@ impl AuthService for StubAuth {
                         provider_scope_id: "web-agent-e2e-workspace".to_string(),
                         request_authorization_id: "web-agent-e2e-authorization".to_string(),
                         edge_agent_id: None,
+                        runner_terminal: None,
                     },
                 ),
             });
@@ -1211,6 +1212,7 @@ async fn create_e2e_agent_binding(
                     provider_scope_id: "agent-binding-registry".to_string(),
                     request_authorization_id: "agent-binding-registration".to_string(),
                     edge_agent_id: None,
+                    runner_terminal: None,
                 },
             ),
         }),

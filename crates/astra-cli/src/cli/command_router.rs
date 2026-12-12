@@ -4833,7 +4833,8 @@ pub(crate) async fn run_print_mode(
 async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) {
     let owner = cli_utils::cli_owner_auth_snapshot();
     let has_native_binding = owner.native_binding.is_some();
-    let environment_token = if !has_native_binding {
+    let terminal = crate::cli::runner_terminal_auth::active();
+    let environment_token = if terminal.is_none() && !has_native_binding {
         session_runtime::active_env_access_token(chrono::Utc::now().timestamp())
     } else {
         None
@@ -4892,12 +4893,15 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
 
     // 3. Authentication
     stdout_println!("{}", "Authentication".bold().magenta());
-    if environment_token.is_some() {
-        stdout_println!("  {} ASTRA_ACCESS_TOKEN", "Source:".dim());
+    let authentication = if let Some(binding) = terminal {
+        stdout_println!("  {} Runner terminal", "Source:".dim());
+        doctor_runner_terminal(api, binding).await
     } else {
-        stdout_println!("  {} {}", "Profile:".dim(), name);
-    }
-    print_doctor_status(
+        if environment_token.is_some() {
+            stdout_println!("  {} ASTRA_ACCESS_TOKEN", "Source:".dim());
+        } else {
+            stdout_println!("  {} {}", "Profile:".dim(), name);
+        }
         doctor_authentication(
             api,
             &owner,
@@ -4906,9 +4910,9 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
             has_native_binding,
             environment_token,
         )
-        .await,
-        &mut issues,
-    );
+        .await
+    };
+    print_doctor_status(authentication, &mut issues);
     stdout_println!();
 
     // 4. Cloud synchronization
@@ -5204,6 +5208,34 @@ fn doctor_legacy_recovery(
         } else {
             format!("Run {login} to sign in.")
         }
+    }
+}
+
+async fn doctor_runner_terminal(
+    api: &astra_thin_client::ThinClient,
+    binding: &crate::cli::runner_terminal_auth::RunnerTerminalAuth,
+) -> Result<String, String> {
+    if !binding.matches_endpoint(api) {
+        return Err("The server URL does not match the Runner terminal.".into());
+    }
+    // One catalog page verifies the terminal without requesting a model turn.
+    let response = api
+        .clone()
+        .without_bearer_provider()
+        .get_model_access_response_timeout(
+            &binding.access_token,
+            astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(|_| "Could not reach the server to verify Runner terminal access.")?;
+    match response.status().as_u16() {
+        200 => {
+            response.json::<astra_services::ModelAccessProjectionResponse>().await
+                .map_err(|_| "The server returned an invalid model catalog.")?;
+            Ok("Runner terminal authenticated for model access.".into())
+        }
+        401 | 403 => Err("Runner terminal access was denied. Start a new terminal or check your MOI permissions.".into()),
+        status => Err(format!("Could not verify Runner terminal access (HTTP {status}).")),
     }
 }
 

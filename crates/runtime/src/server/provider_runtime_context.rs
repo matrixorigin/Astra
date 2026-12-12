@@ -22,15 +22,56 @@ pub(crate) async fn inject_effective_runtime_context(
                 provider_scope_id: ctx.provider_scope_id.clone(),
             });
         }
-        if principal.is_edge_registration() {
-            hydrate_edge_registration_runtime_context(state, principal, request).await?;
+        if principal.is_runner_terminal() {
+            restrict_runner_terminal(request)?;
+        }
+        if principal.is_edge_registration() || principal.is_runner_terminal() {
+            hydrate_external_runtime_context(state, principal, request).await?;
         }
         return apply_provider_supplied_runtime_context(request);
     }
     reject_unauthorized_capability_descriptors(request)
 }
 
-async fn hydrate_edge_registration_runtime_context(
+/// The terminal selects a model, never a workspace, executor, or agent.
+fn restrict_runner_terminal(
+    request: &mut astra_services::runs::ChatRequestData,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    use astra_services::runs::{
+        ExecutionPolicyRequest, SkillAutoRouteExecutionPolicy, TurnIntentExecutionPolicy,
+    };
+    if request.executor_binding.is_some()
+        || request.workspace_binding.is_some()
+        || request.edge_executor_id.is_some()
+    {
+        return Err(error_response_coded(
+            StatusCode::FORBIDDEN,
+            "Runner terminal requests cannot select a workspace or executor",
+            "runner_terminal_executor_forbidden",
+        ));
+    }
+    if request.agent_id.is_some()
+        || request.agent_binding.is_some()
+        || !request.agent_bindings.is_empty()
+    {
+        return Err(error_response_coded(
+            StatusCode::FORBIDDEN,
+            "Runner terminal sessions are limited to standalone Astra",
+            "runner_terminal_agent_forbidden",
+        ));
+    }
+    request.allow_tools = Some(Vec::new());
+    request.allow_skills = Some(Vec::new());
+    request.enabled_tools = None;
+    request.execution_policy = ExecutionPolicyRequest {
+        turn_intent: TurnIntentExecutionPolicy::FixedDefault,
+        skill_auto_route: SkillAutoRouteExecutionPolicy::Disabled,
+        ..Default::default()
+    };
+    Ok(())
+}
+
+async fn hydrate_external_runtime_context(
     state: &AppState,
     principal: &AuthPrincipal,
     request: &mut astra_services::runs::ChatRequestData,
@@ -68,7 +109,15 @@ async fn hydrate_edge_registration_runtime_context(
                 .map(|tool| tool.id.as_str()),
         ));
     }
-    if request.executor_binding.as_ref().is_some_and(|binding| {
+    if principal.is_runner_terminal() {
+        // The provider can return workspace-wide capabilities. Keep only
+        // the selected model gateway before projecting any runtime bindings.
+        context.capability_descriptors =
+            astra_services::auth::external::ExternalRuntimeCapabilityDescriptors {
+                model_gateway: context.capability_descriptors.model_gateway,
+                ..Default::default()
+            };
+    } else if request.executor_binding.as_ref().is_some_and(|binding| {
         binding.kind == astra_services::runs::ExecutorBindingRequestKind::EdgeAgent
             && binding.transport == Some(astra_services::runs::ToolTransportKindRequest::EdgeLedger)
     }) {
@@ -522,6 +571,7 @@ mod tests {
                     provider_scope_id: "ws-1".to_string(),
                     request_authorization_id: "r1".to_string(),
                     edge_agent_id: Some("edge-test".to_string()),
+                    runner_terminal: None,
                 },
             ),
         }
@@ -542,6 +592,33 @@ mod tests {
             std::sync::Arc::new(AlwaysHealthy),
         )
         .with_auth_service(std::sync::Arc::new(StubEdgeAuth))
+    }
+
+    #[test]
+    fn runner_terminal_is_model_only_even_without_cli_defaults() {
+        let wire = serde_json::from_value(serde_json::json!({
+            "message":"hello", "model_selection":{"offering_id":"model-requested"},
+            "allow_tools":["read_file"], "allow_skills":["example"], "enabled_tools":["read_file"]
+        }))
+        .unwrap();
+        let mut request = astra_server_types::chat_request_into_data(wire);
+        restrict_runner_terminal(&mut request).unwrap();
+        assert_eq!(request.allow_tools, Some(vec![]));
+        assert_eq!(request.allow_skills, Some(vec![]));
+        assert!(request.enabled_tools.is_none());
+        assert_eq!(
+            request.execution_policy.turn_intent,
+            astra_services::runs::TurnIntentExecutionPolicy::FixedDefault
+        );
+        assert_eq!(
+            request.execution_policy.skill_auto_route,
+            astra_services::runs::SkillAutoRouteExecutionPolicy::Disabled
+        );
+        request.agent_id = Some("agent".into());
+        assert_eq!(
+            restrict_runner_terminal(&mut request).unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]

@@ -18,6 +18,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const MOI_USER_TOKEN_PREFIX: &str = "moi-user-token-v1";
+pub const MOI_RUNNER_TERMINAL_PREFIX: &str = "moi-runner-terminal-v1.";
+pub(crate) const RUNNER_TERMINAL_OWNER_PREFIX: &str = "external_authorized:moi-terminal:";
+
+/// Stable cursor owner for one terminal credential. This is a storage key,
+/// never proof of authorization. MOI must approve each request independently.
+pub fn runner_terminal_owner_id(token: &str) -> String {
+    use sha2::Digest;
+    let mut digest = Sha256::new();
+    digest.update(b"astra.moi-runner-terminal.v1\0");
+    digest.update(token.as_bytes());
+    format!("{RUNNER_TERMINAL_OWNER_PREFIX}{:x}", digest.finalize())
+}
 
 /// Resolve bcrypt cost from `ASTRA_BCRYPT_COST`, falling back to `bcrypt::DEFAULT_COST` (12).
 /// Tests set a low cost (e.g. `4`) to avoid multi-hundred-millisecond hashing in debug builds;
@@ -833,6 +845,13 @@ impl AuthPrincipal {
             AuthPrincipalOrigin::ProviderAuthorizedRequest(ctx) if ctx.edge_agent_id.is_some()
         )
     }
+
+    pub fn is_runner_terminal(&self) -> bool {
+        matches!(
+            &self.origin,
+            AuthPrincipalOrigin::ProviderAuthorizedRequest(context) if context.runner_terminal.is_some()
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -864,6 +883,16 @@ pub struct AuthProviderAuthorizedRequestContext {
     /// Phase 1.5 in `edge_ws_handler` reads this directly — no second provider
     /// call is needed. `None` for runtime tokens (matrixflow server-to-server).
     pub edge_agent_id: Option<String>,
+    pub runner_terminal: Option<RunnerTerminalCredential>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct RunnerTerminalCredential(String);
+
+impl std::fmt::Debug for RunnerTerminalCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RunnerTerminalCredential(<redacted>)")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1328,7 +1357,9 @@ impl DatabaseAuthService {
         let Some((provider_id, _action, token)) = Self::external_request_auth_headers(headers)?
         else {
             let token = bearer_token(headers)?;
-            let principal = if token.starts_with(MOI_USER_TOKEN_PREFIX) {
+            let principal = if token.starts_with(MOI_RUNNER_TERMINAL_PREFIX) {
+                self.principal_from_runner_terminal(token, request).await?
+            } else if token.starts_with(MOI_USER_TOKEN_PREFIX) {
                 self.principal_from_edge_token(token, request).await?
             } else {
                 self.current_principal(headers).await?
@@ -1382,6 +1413,7 @@ impl DatabaseAuthService {
                 request_authorization_id: authorized.request_authorization_id,
                 // Provider-request (HMAC server-to-server) calls carry no edge binding.
                 edge_agent_id: None,
+                runner_terminal: None,
             },
         );
         Ok(RequestAuthResult {
@@ -1414,6 +1446,62 @@ impl DatabaseAuthService {
                 "provider_request_auth_invalid",
             )),
         }
+    }
+
+    async fn principal_from_runner_terminal(
+        &self,
+        token: &str,
+        request: ProviderRequestDescriptor,
+    ) -> Result<AuthPrincipal, AuthHttpError> {
+        let provider = self.external_provider_config("moi")?.clone();
+        let authorized = self
+            .external_client
+            .authorize_request(
+                &provider,
+                ExternalAuthorizeRequestData {
+                    provider_id: "moi".to_string(),
+                    token: token.to_string(),
+                    request: ExternalRequestDescriptor {
+                        method: request.method,
+                        path: request.path,
+                        route: request.route,
+                        request_id: request.request_id,
+                        body_digest: request.body_digest,
+                    },
+                },
+            )
+            .await?;
+        if authorized.external_subject.is_empty()
+            || authorized.provider_scope_id.is_empty()
+            || authorized.edge_agent_id.is_some()
+            || authorized.request_authorization_id.len() != 32
+            || !authorized
+                .request_authorization_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(provider_request_auth_error(
+                "Invalid Runner terminal authorization",
+            ));
+        }
+        // A request authorization belongs to this call, not to the conversation.
+        let user_id = runner_terminal_owner_id(token);
+        Ok(AuthPrincipal::from_provider_request(
+            AuthUserRecord {
+                user_id,
+                username: authorized.external_subject.clone(),
+                email: String::new(),
+                display_name: None,
+            },
+            AuthProviderAuthorizedRequestContext {
+                provider_id: authorized.provider_id,
+                external_subject: authorized.external_subject,
+                provider_scope_id: authorized.provider_scope_id,
+                request_authorization_id: authorized.request_authorization_id,
+                edge_agent_id: None,
+                runner_terminal: Some(RunnerTerminalCredential(token.to_string())),
+            },
+        ))
     }
 
     async fn refresh_session_is_active(
@@ -1518,6 +1606,7 @@ impl DatabaseAuthService {
                 provider_scope_id: claims.workspace_id,
                 request_authorization_id,
                 edge_agent_id: is_edge_registration.then(|| claims.edge_agent_id.clone()),
+                runner_terminal: None,
             },
         ))
     }
@@ -2498,6 +2587,10 @@ impl AuthService for DatabaseAuthService {
                 &provider,
                 context.provider_scope_id.clone(),
                 context.external_subject.clone(),
+                context
+                    .runner_terminal
+                    .as_ref()
+                    .map(|proof| proof.0.as_str()),
             )
             .await
     }
@@ -2521,6 +2614,10 @@ impl AuthService for DatabaseAuthService {
                 &provider,
                 context.provider_scope_id.clone(),
                 context.external_subject.clone(),
+                context
+                    .runner_terminal
+                    .as_ref()
+                    .map(|proof| proof.0.as_str()),
                 request,
             )
             .await?;
@@ -2756,6 +2853,75 @@ mod tests {
         let signature =
             provider_request_signature(TEST_PROVIDER_HMAC_KEY.as_bytes(), &encoded_claims);
         format!("{PROVIDER_REQUEST_TOKEN_PREFIX}.{encoded_claims}.{signature}")
+    }
+
+    #[tokio::test]
+    async fn runner_terminal_authorization_is_scoped_and_separate_from_edge() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/external-auth", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/external-auth",
+            axum::routing::post(|Json(value): Json<serde_json::Value>| async move {
+                if value["action"] != "authorize_request"
+                    || value["token"] != "moi-runner-terminal-v1.synthetic"
+                    || value["request"]["route"] != "/sessions"
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error":{"code":"denied","message":"denied"}})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({"code":0,"data":{
+                        "ok":true,"external_subject":"user-1","provider_scope_id":"workspace-1",
+                        "request_authorization_id":"00000000000000000000000000000001"
+                    }})),
+                )
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let service =
+            hmac_provider_service().with_external_providers(vec![ExternalAuthProviderConfig {
+                id: "moi".into(),
+                display_name: "MOI".into(),
+                external_auth_endpoint: endpoint,
+                auth_key: "test-callback-key".into(),
+            }]);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            axum::http::HeaderValue::from_static("Bearer moi-runner-terminal-v1.synthetic"),
+        );
+        let request = |route: &str| ProviderRequestDescriptor {
+            method: "POST".into(),
+            path: route.into(),
+            route: Some(route.into()),
+            request_id: None,
+            body_digest: None,
+        };
+        let auth = service
+            .current_principal_for_request(&headers, request("/sessions"))
+            .await
+            .unwrap();
+        assert!(auth.is_runner_terminal());
+        assert!(!auth.is_edge_registration());
+        assert_eq!(
+            auth.user.user_id,
+            super::runner_terminal_owner_id("moi-runner-terminal-v1.synthetic")
+        );
+        assert_ne!(
+            auth.user.user_id,
+            super::runner_terminal_owner_id("moi-runner-terminal-v1.other")
+        );
+        assert!(!format!("{auth:?}").contains("moi-runner-terminal-v1.synthetic"));
+        assert!(
+            service
+                .current_principal_for_request(&headers, request("/agent-bindings"))
+                .await
+                .is_err()
+        );
+        server.abort();
     }
 
     fn hmac_provider_service() -> DatabaseAuthService {

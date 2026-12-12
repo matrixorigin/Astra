@@ -43,6 +43,9 @@ pub(crate) async fn create_tui_pipeline_modules(
 /// Resolve the astra server base URL. Returns `None` when no server
 /// is configured (offline mode).
 pub(crate) fn resolve_cloud_base() -> Option<String> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return Some(binding.api_url.clone());
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return Some(binding.endpoint().to_owned());
     }
@@ -1547,6 +1550,10 @@ fn access_token_needs_refresh(token: &str, now_epoch: i64) -> bool {
 }
 
 pub(crate) fn active_env_access_token(now_epoch: i64) -> Option<String> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return (!access_token_needs_refresh(&binding.access_token, now_epoch))
+            .then(|| binding.access_token.clone());
+    }
     let token = std::env::var("ASTRA_ACCESS_TOKEN").ok()?;
     if token.is_empty() || access_token_needs_refresh(&token, now_epoch) {
         return None;
@@ -1563,6 +1570,9 @@ pub(crate) fn has_environment_access_token() -> bool {
 /// reimplement expiry or precedence rules and accidentally replace it with a
 /// profile credential.
 pub(crate) fn uses_environment_access_token(token: &str) -> bool {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return binding.access_token == token;
+    }
     // Provenance only: a bearer selected from ASTRA_ACCESS_TOKEN keeps that
     // classification even after it expires. Compare the raw nonempty
     // environment bearer instead of re-deriving expiry/precedence; never log
@@ -1845,6 +1855,13 @@ async fn fresh_access_token_result(
     api: &astra_thin_client::ThinClient,
     profile: Option<&str>,
 ) -> Result<String, AccessMiss> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        if !binding.matches_endpoint(api) {
+            return Err(AccessMiss::AccountChanged);
+        }
+        return active_env_access_token(chrono::Utc::now().timestamp())
+            .ok_or(AccessMiss::ReauthenticationRequired);
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return binding
             .access_token()
@@ -2674,9 +2691,10 @@ pub(crate) fn current_access_token(profile: Option<&str>) -> Option<String> {
     if let Some(binding) = crate::cli::native_auth::active() {
         return binding.snapshot().ok().map(|session| session.access_token);
     }
-    // Gateway-injected env tokens still win, but only while locally usable.
-    if let Some(token) = active_env_access_token(chrono::Utc::now().timestamp()) {
-        return Some(token);
+    // An expired terminal binding must not fall back to a local profile.
+    let token = active_env_access_token(chrono::Utc::now().timestamp());
+    if token.is_some() || crate::cli::runner_terminal_auth::active().is_some() {
+        return token;
     }
     let creds = load_credentials();
     let name = profile_name(profile, &creds);

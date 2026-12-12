@@ -142,6 +142,7 @@ fn principal(edge: bool) -> AuthPrincipal {
                 provider_scope_id: "restricted-scope".into(),
                 request_authorization_id: "authorization".into(),
                 edge_agent_id: Some("edge".into()),
+                runner_terminal: None,
             })
         } else {
             AuthPrincipalOrigin::Internal

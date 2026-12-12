@@ -39,6 +39,7 @@ pub mod permission_manager;
 pub mod plan;
 pub mod preferences_client;
 pub mod project_instructions;
+pub(crate) mod runner_terminal_auth;
 pub mod self_command;
 pub mod session;
 pub(crate) mod session_judge;

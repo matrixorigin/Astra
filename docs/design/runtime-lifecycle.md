@@ -192,6 +192,24 @@ session
 
 ## Session
 
+A managed MOI Runner terminal sets `OPENSHELL_TERMINAL_STARTUP_FILE` to
+a private startup file. The CLI reads it once and binds the endpoint and
+terminal credential for the life of the process. Saved MOI logins and local
+profiles cannot replace that binding. A different credential gets a separate
+local history. Start a new terminal when the authorization expires.
+
+The CLI skips Edge registration and workspace preparation for these turns.
+Astra revalidates the credential through MOI for model discovery, session
+creation, resume and chat. Each turn gets a new role-bound grant. The Server
+uses only the model gateway and keeps tool and skill selection empty, even
+when MOI returns additional workspace capabilities.
+
+The CLI and Server derive the same session owner from the terminal credential.
+This lets a terminal resume its own conversations across requests with different
+authorization IDs. MOI must allow the session lookup, resumable list and resume
+routes. A new credential starts a separate session history. `astra doctor`
+checks the bound terminal through one page of the model catalog.
+
 A session is the continuity boundary for user-visible conversation, context, memory references, provider bindings, and task board projection.
 
 A session may span Web, CLI, Edge, and multiple devices. Surface changes do not create a new backbone.
@@ -1124,7 +1142,10 @@ crash recovery requires a complete journal window since its checkpoint.
 existing optional `agent_id`, `title` and `metadata`. Authentication covers the
 request method, route and exact body. Provider requests create an empty session;
 they do not start a model or import history. First-party creation without a
-client reference retains the ordinary creation path.
+client reference retains the ordinary creation path. The interactive CLI supplies
+a per-creation reference when presenting a MOI bearer token. The server still
+checks the credential purpose, including rejecting Edge registration for
+provider session creation.
 
 The canonical session owner derives a 64-byte session ID from a domain-separated,
 length-delimited SHA-256 of the verified provider, subject, scope, user and client

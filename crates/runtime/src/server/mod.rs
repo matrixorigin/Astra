@@ -91,7 +91,7 @@ pub(crate) mod tool_model_catalog;
 mod work_branch_deletion_runtime;
 mod work_handlers;
 
-fn external_request_descriptor(
+pub(crate) fn external_request_descriptor(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,

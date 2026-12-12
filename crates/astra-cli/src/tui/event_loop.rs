@@ -1416,25 +1416,17 @@ async fn ensure_work_start_session(
     if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
         return Ok(session_id);
     }
-    let body = serde_json::json!({
-        "title": "Work",
-        "metadata": {"created_by": "tui_work_start"}
-    });
-    let raw = api
-        .post_sessions_json(token, &body)
+    let request = astra_thin_client::SessionCreateRequest {
+        title: Some("Work".into()),
+        metadata: Some(serde_json::Map::from_iter([(
+            "created_by".into(),
+            serde_json::json!("tui_work_start"),
+        )])),
+        ..Default::default()
+    };
+    crate::cli::slash::slash_state::create_server_session(api, token, request)
         .await
-        .map_err(|error| format!("Could not create a durable Session: {error}"))?;
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("session_id")
-                .or_else(|| value.get("id"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_owned)
-        })
-        .ok_or_else(|| "Session service returned no session identity".to_string())
+        .map_err(|error| format!("Could not create a durable Session: {error}"))
 }
 
 fn dispatch_work_start(
