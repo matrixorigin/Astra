@@ -4902,11 +4902,13 @@ async fn execute_edge_attempt(
         }
         Err(_) => return rejected(EDGE_EXECUTION_DEADLINE_UNCONFIRMED),
     };
-    // The executor owns child and workspace settlement even after cancellation.
-    catch_tool_execution_panic(execute_with_invocation_metadata_responsive(
+    // Keep the executor's large future out of the enclosing SSE batch,
+    // deadline and retry futures. Poll it here so cancellation and the
+    // capacity permit still cover child and workspace settlement.
+    let execution = Box::pin(execute_with_invocation_metadata_responsive(
         executor, tool, args, invocation, cancel,
-    ))
-    .await
+    ));
+    catch_tool_execution_panic(execution).await
 }
 
 async fn execute_server_budgeted(
@@ -4938,8 +4940,9 @@ async fn execute_server_budgeted(
         .unwrap_or_default();
     host.active_execution_cancel = Some(cancellation.clone());
     let result = {
-        let execution = host.execute_single_tool(request, decision);
-        tokio::pin!(execution);
+        // Keep the serial callback (including approvals and retries) out
+        // of the batch future, including its early cancellation path.
+        let mut execution = Box::pin(host.execute_single_tool(request, decision));
         tokio::select! {
             result = &mut execution => result,
             _ = tokio::time::sleep_until(deadline_at) => {
@@ -8927,24 +8930,6 @@ where
     }
 }
 
-/// Whether a tool's edge implementation is dominated by a long-running
-/// blocking syscall (e.g. spawning a child shell + busy-polling for exit) and
-/// should therefore be moved off the async runtime worker via
-/// `spawn_blocking`. Gated by `cfg(windows)` because `powershell` only has a
-/// cancelable sync path on Windows — on non-Windows it falls through to the
-/// generic async path inside `execute_with_metadata`, where `spawn_blocking`
-/// would just add latency without preventing a stall.
-fn should_offload_blocking_tool(tool_name: &str) -> bool {
-    #[cfg(windows)]
-    {
-        matches!(tool_name, "bash" | "powershell")
-    }
-    #[cfg(not(windows))]
-    {
-        matches!(tool_name, "bash")
-    }
-}
-
 pub(crate) async fn execute_with_invocation_metadata_responsive(
     executor: std::sync::Arc<crate::edge_tools::ToolExecutor>,
     tool_name: String,
@@ -8957,87 +8942,61 @@ pub(crate) async fn execute_with_invocation_metadata_responsive(
             "Native collaborators require canonical child dispatch with an immutable execution grant, not a root tool callback".into(),
         );
     }
-    // The async Bash path owns the workspace pre/post observer and its
-    // per-root lease. Keep it on this path even when the caller is the
-    // responsive stream renderer; the shell itself is moved to a blocking
-    // worker by `bash_outcome_with_cancel_async`.
-    if tool_name == "bash" {
-        return executor
-            .execute_with_invocation_metadata_cancelable(
-                &tool_name,
-                &args,
-                invocation,
-                cancel_token.as_ref(),
+    // Only Windows PowerShell needs the blocking adapter. Bash already
+    // offloads its child while the async executor owns the workspace lease.
+    if cfg!(windows) && tool_name == "powershell" {
+        let executor_for_blocking = std::sync::Arc::clone(&executor);
+        let tool_for_blocking = tool_name.clone();
+        let args_for_blocking = args.clone();
+        let cancel_for_blocking = cancel_token.clone();
+        // `spawn_blocking` requires a `'static` closure, while invocation metadata
+        // borrows the provider/request buffers.  Own the small identity strings
+        // for the duration of the blocking call and reconstruct the borrowed
+        // envelope inside the closure.  The original envelope remains available
+        // for the defensive async fallback below.
+        let run_id_for_blocking = invocation.run_id.map(str::to_owned);
+        let turn_chain_id_for_blocking = invocation.turn_chain_id.map(str::to_owned);
+        let tool_call_id_for_blocking = invocation.tool_call_id.map(str::to_owned);
+        let admission_source_for_blocking = invocation.admission_source;
+        let blocking_outcome = tokio::task::spawn_blocking(move || {
+            let invocation_for_blocking = astra_tools::tool_engine::ToolInvocationMetadata {
+                admission_deadline: invocation.admission_deadline,
+                observation_deadline: invocation.observation_deadline,
+                foreground_wait_epoch: None,
+                run_id: run_id_for_blocking.as_deref(),
+                turn_chain_id: turn_chain_id_for_blocking.as_deref(),
+                tool_call_id: tool_call_id_for_blocking.as_deref(),
+                admission_source: admission_source_for_blocking,
+                expected_control_epoch: None,
+                command_timeout_cap_ms: invocation.command_timeout_cap_ms,
+                delegation_model_admission: None,
+            };
+            executor_for_blocking.execute_blocking_shell_tool(
+                &tool_for_blocking,
+                &args_for_blocking,
+                invocation_for_blocking,
+                cancel_for_blocking.as_ref(),
             )
-            .await;
-    }
-
-    if !should_offload_blocking_tool(&tool_name) {
-        return executor
-            .execute_with_invocation_metadata_cancelable(
-                &tool_name,
-                &args,
-                invocation,
-                cancel_token.as_ref(),
-            )
-            .await;
-    }
-
-    // Windows PowerShell uses a synchronous process core. Offload it without
-    // re-entering the async runtime from the blocking worker.
-    let executor_for_blocking = std::sync::Arc::clone(&executor);
-    let tool_for_blocking = tool_name.clone();
-    let args_for_blocking = args.clone();
-    let cancel_for_blocking = cancel_token.clone();
-    // `spawn_blocking` requires a `'static` closure, while invocation metadata
-    // borrows the provider/request buffers.  Own the small identity strings
-    // for the duration of the blocking call and reconstruct the borrowed
-    // envelope inside the closure.  The original envelope remains available
-    // for the defensive async fallback below.
-    let run_id_for_blocking = invocation.run_id.map(str::to_owned);
-    let turn_chain_id_for_blocking = invocation.turn_chain_id.map(str::to_owned);
-    let tool_call_id_for_blocking = invocation.tool_call_id.map(str::to_owned);
-    let admission_source_for_blocking = invocation.admission_source;
-    let blocking_outcome = tokio::task::spawn_blocking(move || {
-        let invocation_for_blocking = astra_tools::tool_engine::ToolInvocationMetadata {
-            admission_deadline: invocation.admission_deadline,
-            observation_deadline: invocation.observation_deadline,
-            foreground_wait_epoch: None,
-            run_id: run_id_for_blocking.as_deref(),
-            turn_chain_id: turn_chain_id_for_blocking.as_deref(),
-            tool_call_id: tool_call_id_for_blocking.as_deref(),
-            admission_source: admission_source_for_blocking,
-            expected_control_epoch: None,
-            command_timeout_cap_ms: invocation.command_timeout_cap_ms,
-            delegation_model_admission: None,
-        };
-        executor_for_blocking.execute_blocking_shell_tool(
-            &tool_for_blocking,
-            &args_for_blocking,
-            invocation_for_blocking,
-            cancel_for_blocking.as_ref(),
-        )
-    })
-    .await;
-    match blocking_outcome {
-        Ok(Some(outcome)) => outcome,
-        // `should_offload_blocking_tool` can only return true for tool names
-        // that `execute_blocking_shell_tool` handles, so `None` here is
-        // unreachable; fall back to the async path defensively.
-        Ok(None) => {
-            executor
-                .execute_with_invocation_metadata_cancelable(
-                    &tool_name,
-                    &args,
-                    invocation,
-                    cancel_token.as_ref(),
-                )
-                .await
+        })
+        .await;
+        match blocking_outcome {
+            Ok(Some(outcome)) => return outcome,
+            Ok(None) => {}
+            Err(join_error) => {
+                return crate::edge_tools::ToolExecutionOutcome::error(format!(
+                    "Tool execution panicked: {join_error}"
+                ));
+            }
         }
-        Err(join_error) => crate::edge_tools::ToolExecutionOutcome::error(format!(
-            "Tool execution panicked: {join_error}"
-        )),
     }
+    executor
+        .execute_with_invocation_metadata_cancelable(
+            &tool_name,
+            &args,
+            invocation,
+            cancel_token.as_ref(),
+        )
+        .await
 }
 
 fn is_agent_control_preview(preview: &str) -> bool {

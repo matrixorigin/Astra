@@ -390,7 +390,9 @@ One loop iteration can make zero requests or several attempts.
 transport handoff the runtime measures dispatch and records
 `dispatch_started_at_ms` with the terminal event. Pre-dispatch delay includes
 preparation and scheduling. A replay or admission rejection has no new
-dispatch. Edge execution duration comes from the authenticated receipt and
+dispatch. If a route fails before handoff, Explain closes the admission
+with the failure reason and leaves tool execution time unset.
+Edge execution duration comes from the authenticated receipt and
 has no inferred server start offset.
 Summed tool durations may overlap, so neither subtracting them from elapsed
 time nor comparing them with it establishes the dominant phase. Missing or

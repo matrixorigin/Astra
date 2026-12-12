@@ -3865,8 +3865,7 @@ pub struct ServerAgenticLoopHost {
     explain_analyze_context: Option<ExplainAnalyzeContext>,
     explain_analyze_open_nodes: HashMap<String, ExplainAnalyzeNode>,
     explain_analyze_tool_route_observer: Option<Arc<ExplainAnalyzeToolRouteObserver>>,
-    explain_analyze_admission_parents:
-        Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeToolRouteParent>>>,
+    explain_analyze_admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeNode>>>,
     explain_analyze_admission_nodes: HashMap<String, String>,
     explain_analyze_admission_decision_details:
         HashMap<String, astra_turn_types::ExplainAnalyzeDecisionDetailV1>,
@@ -5143,14 +5142,6 @@ struct ExplainAnalyzeProviderAttemptSpan {
     usage_presence: crate::turn::token_usage::TokenUsagePresence,
 }
 
-#[derive(Clone)]
-struct ExplainAnalyzeToolRouteParent {
-    node_id: String,
-    parent_node_id: Option<String>,
-    round_index: Option<u32>,
-    started_at: Instant,
-}
-
 struct ExplainAnalyzeToolRouteSpan {
     node: ExplainAnalyzeNode,
     start_event: Option<Value>,
@@ -5169,7 +5160,7 @@ struct ExplainAnalyzeToolRouteSpan {
 struct ExplainAnalyzeToolRouteObserver {
     context: Option<ExplainAnalyzeContext>,
     sender: Option<ServerEventSender>,
-    admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeToolRouteParent>>>,
+    admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeNode>>>,
     spans: std::sync::Mutex<HashMap<String, ExplainAnalyzeToolRouteSpan>>,
 }
 
@@ -5177,7 +5168,7 @@ impl ExplainAnalyzeToolRouteObserver {
     fn new(
         context: Option<ExplainAnalyzeContext>,
         sender: Option<ServerEventSender>,
-        admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeToolRouteParent>>>,
+        admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeNode>>>,
     ) -> Self {
         Self {
             context,
@@ -5185,6 +5176,13 @@ impl ExplainAnalyzeToolRouteObserver {
             admission_parents,
             spans: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn take_admission(&self, call_id: &str) -> Option<ExplainAnalyzeNode> {
+        self.admission_parents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(call_id)
     }
 
     fn drain_spans(&self) -> HashMap<String, ExplainAnalyzeToolRouteSpan> {
@@ -5216,12 +5214,7 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
         if spans.contains_key(call_id) {
             return;
         }
-        let parent = self
-            .admission_parents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(call_id)
-            .cloned();
+        let parent = self.take_admission(call_id);
         let parent_node_id = parent
             .as_ref()
             // Admission is a sibling stage under the tool batch. The measured
@@ -5233,18 +5226,8 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
         let (admission_terminal_event, admission_terminal_sent_live) = parent
             .as_ref()
             .map(|parent| {
-                let admission_node = ExplainAnalyzeNode::new(
-                    context,
-                    parent.node_id.clone(),
-                    parent.parent_node_id.clone(),
-                    astra_turn_types::ExplainAnalyzeNodeKindV1::Admission,
-                    bounded_explain_analyze_label("Waiting to dispatch", boundary.tool_name()),
-                    parent.started_at,
-                    parent.round_index,
-                    None,
-                );
                 let event = context.event(
-                    &admission_node,
+                    parent,
                     astra_turn_types::ExplainAnalyzeTransitionV1::Finished,
                     started_at,
                     Some(
@@ -5266,11 +5249,6 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
                 (event, sent_live)
             })
             .unwrap_or((None, false));
-        if parent.is_some()
-            && let Ok(mut parents) = self.admission_parents.lock()
-        {
-            parents.remove(call_id);
-        }
         let node = ExplainAnalyzeNode::new(
             context,
             format!("{}/tool/{}", context.root_node_id, context.next_event_id()),
@@ -5308,7 +5286,7 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
         );
     }
 
-    fn note_dispatch_finished(
+    fn note_route_finished(
         &self,
         boundary: &crate::server::tool_route_boundary::ToolRouteBoundary,
         result: &astra_tools::ToolResult,
@@ -5324,8 +5302,25 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
             .spans
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(span) = spans.get_mut(call_id) else {
-            return;
+        // A route failure before handoff closes the original admission.
+        // Its elapsed time is not evidence of a tool execution.
+        let span = if let Some(span) = spans.get_mut(call_id) {
+            span
+        } else {
+            let Some(node) = self.take_admission(call_id) else {
+                return;
+            };
+            spans
+                .entry(call_id.to_owned())
+                .or_insert(ExplainAnalyzeToolRouteSpan {
+                    node,
+                    start_event: None,
+                    start_sent_live: false,
+                    admission_terminal_event: None,
+                    admission_terminal_sent_live: false,
+                    terminal_event: None,
+                    terminal_sent_live: false,
+                })
         };
         if span.terminal_event.is_some() {
             return;
@@ -5336,8 +5331,11 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX);
+        let admission = span.node.kind == astra_turn_types::ExplainAnalyzeNodeKindV1::Admission;
         let outcome = if result.is_error {
             astra_turn_types::ExplainAnalyzeOutcomeV1::Failed
+        } else if admission {
+            astra_turn_types::ExplainAnalyzeOutcomeV1::Resolved
         } else {
             astra_turn_types::ExplainAnalyzeOutcomeV1::Succeeded
         };
@@ -5356,7 +5354,7 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
         );
         // If the start was lost to bounded delivery, retain both facts for
         // host reconciliation so consumers never observe finish-before-start.
-        if span.start_sent_live
+        if (admission || span.start_sent_live)
             && let Some(sender) = self.sender.as_ref()
         {
             span.terminal_sent_live = span
@@ -12877,19 +12875,7 @@ impl ServerAgenticLoopHost {
         self.explain_analyze_admission_nodes
             .insert(call_id.to_string(), node_id);
         if let Ok(mut parents) = self.explain_analyze_admission_parents.lock() {
-            parents.insert(
-                call_id.to_string(),
-                ExplainAnalyzeToolRouteParent {
-                    node_id: self
-                        .explain_analyze_admission_nodes
-                        .get(call_id)
-                        .cloned()
-                        .expect("admission node was just inserted"),
-                    parent_node_id: node.parent_node_id.clone(),
-                    round_index: Some(round_index),
-                    started_at: node.started_at,
-                },
-            );
+            parents.insert(call_id.to_string(), node.clone());
         }
         self.start_explain_analyze_node(node);
     }
@@ -13252,14 +13238,10 @@ impl ServerAgenticLoopHost {
         let mut spans = observer.drain_spans().into_iter().collect::<Vec<_>>();
         spans.sort_by_key(|(_, span)| span.node.started_at);
         for (call_id, span) in spans {
-            // The route observer closes dispatch admission at the same
-            // instant it starts the measured tool node. Keep the host's
-            // admission map in sync for cancellation/terminal cleanup.
+            // The observer closed admission at handoff or at the route failure.
+            // Terminal cleanup must not close the same node a second time.
             if let Some(node_id) = self.explain_analyze_admission_nodes.remove(&call_id) {
                 self.explain_analyze_open_nodes.remove(&node_id);
-            }
-            if let Ok(mut parents) = self.explain_analyze_admission_parents.lock() {
-                parents.remove(&call_id);
             }
             self.reconcile_explain_analyze_observer_fact(
                 span.admission_terminal_event,
@@ -38949,7 +38931,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explain_analyze_normalizes_dispatched_and_blocked_tool_failures() {
+    async fn explain_analyze_closes_undispatched_failures_at_admission() {
         let mut host = test_host_builder("u-explain-errors", "s-explain-errors").build();
         let workspace = tempfile::tempdir().unwrap();
         let mut executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
@@ -39002,15 +38984,17 @@ mod tests {
         host.on_turn_terminal(&mut state, &Ok(AgenticLoopOutcome::Completed))
             .await;
         let events = host.take_emitted_events();
-        for (kind, outcome, error_kind) in [
-            ("admission", "blocked", "policy_denied"),
-            ("tool_call", "failed", "tool_unavailable"),
-        ] {
+        assert!(
+            !events.iter().any(|event| event["kind"] == "tool_call"),
+            "neither a denied call nor a missing transport reached an executor"
+        );
+        for (outcome, error_kind) in [("blocked", "policy_denied"), ("failed", "tool_unavailable")]
+        {
             let terminal = events
                 .iter()
                 .find(|event| {
                     event["type"] == "explain_analyze"
-                        && event["kind"] == kind
+                        && event["kind"] == "admission"
                         && event["transition"] == "finished"
                         && event["outcome"] == outcome
                 })
@@ -39024,12 +39008,13 @@ mod tests {
 
     #[tokio::test]
     async fn explain_analyze_tracks_tool_calls_and_final_settlement_with_explicit_coverage() {
-        for (lane, interrupted) in [
-            (None, false),
-            (Some((256, false)), false),
-            (Some((1, false)), false),
-            (Some((256, true)), false),
-            (None, true),
+        for (lane, interrupted, path) in [
+            (None, false, "public.txt"),
+            (Some((256, false)), false, "public.txt"),
+            (Some((1, false)), false, "public.txt"),
+            (Some((256, true)), false, "public.txt"),
+            (None, true, "public.txt"),
+            (Some((256, false)), false, "missing.txt"),
         ] {
             let mut host = test_host_builder("u-explain-tools", "s-explain-tools").build();
             let (tx, mut live_events) =
@@ -39075,15 +39060,16 @@ mod tests {
                 .execute_with_metadata(
                     "read_file",
                     &json!({
-                        "path": "public.txt",
+                        "path": path,
                         "_tool_call_id": "call-1",
                         "_run_id": "run-explain-tools",
                     }),
                 )
                 .await;
-            assert!(
-                !tool_result.is_error,
-                "real runtime tool route: {tool_result:?}"
+            assert_eq!(
+                tool_result.is_error,
+                path == "missing.txt",
+                "{tool_result:?}"
             );
             let batch_finished = Instant::now();
             host.on_turn_phase(crate::turn::agentic_loop::host::TurnPhaseReceipt {
@@ -39142,7 +39128,14 @@ mod tests {
             assert_eq!(tool_start["parent_node_id"], batch_start["node_id"]);
             assert_eq!(admission_start["label"], "Waiting to dispatch read_file");
             assert_eq!(admission_finish["outcome"], "resolved");
-            assert_eq!(tool_finish["outcome"], "succeeded");
+            assert_eq!(
+                tool_finish["outcome"],
+                if tool_result.is_error {
+                    "failed"
+                } else {
+                    "succeeded"
+                }
+            );
             let mut graph = astra_turn_types::ExplainAnalyzeGraphV1::default();
             for event in &explain_facts {
                 graph.apply(astra_turn_types::decode_explain_analyze_wire(event).unwrap());

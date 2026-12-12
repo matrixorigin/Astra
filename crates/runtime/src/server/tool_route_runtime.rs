@@ -27,7 +27,9 @@ use astra_turn_core::tool::registry::meta::tool_meta;
 pub(crate) trait ToolRouteObserver: Send + Sync {
     fn note_dispatch_started(&self, boundary: &ToolRouteBoundary, started_at: Instant);
 
-    fn note_dispatch_finished(
+    /// A route may fail before transport handoff. Report its result without
+    /// inventing a dispatch timestamp or execution duration.
+    fn note_route_finished(
         &self,
         boundary: &ToolRouteBoundary,
         result: &astra_tools::ToolResult,
@@ -98,16 +100,16 @@ where
             },
         )
         .await;
+    let finished = tokio::time::Instant::now().into_std();
     if let Some((started_at, started_at_ms)) = dispatch_start {
-        let finished = tokio::time::Instant::now().into_std();
         boundary.dispatch = Some(crate::server::tool_route_boundary::ToolDispatchTiming {
             started_at,
             started_at_ms,
         });
         boundary.duration_ms = Some(finished.duration_since(started_at).as_millis() as u64);
-        if let Some(observer) = context.route_observer.as_deref() {
-            observer.note_dispatch_finished(&boundary, &result, finished);
-        }
+    }
+    if let Some(observer) = context.route_observer.as_deref() {
+        observer.note_route_finished(&boundary, &result, finished);
     }
 
     if route == ToolExecutionRouteKind::EdgeBound {

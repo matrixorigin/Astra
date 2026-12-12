@@ -92,7 +92,9 @@ context pressure can make either result smaller. When complete numbered lines
 are omitted, the result identifies the actual delivered boundary for a follow-up
 range. If the first line alone exceeds the budget, the reader preserves its
 head and tail around one omission notice. A partial line grants no full-read
-or overwrite authority.
+or overwrite authority. When an ordinary read can only return a sampled
+outline, the CLI directs the model to read the target range and apply an
+exact edit with `str_replace` or `multi_edit`.
 
 The CLI runs adjacent eligible reads concurrently and preserves order across
 writes and approvals. Every eligible attempt, including a single read or an

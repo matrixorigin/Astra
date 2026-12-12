@@ -803,7 +803,7 @@ impl ToolExecutor {
         }
 
         // Staleness check: if file exists, it must have been read first and not modified since
-        if prepared.original_content_bytes().is_some() {
+        if let Some(original) = prepared.original_content_bytes() {
             if let Err(e) = self.check_staleness(&path) {
                 return json!({ "success": false, "error": e }).to_string();
             }
@@ -812,10 +812,8 @@ impl ToolExecutor {
                 return json!({
                     "success": false,
                     "error": format!(
-                        "File was only partially read (outline or line range). Read the full file before overwriting.\n\
-                         → Action required: call read_file(\"{}\") (without start_line/end_line) first, then retry.\n\
-                         If this file is too large for a full read, use str_replace or multi_edit with an exact old_str copied from a fresh range read; do not retry the same outline overwrite.",
-                        self.project_relative_display(&path)
+                        "File was only partially read.\n{}",
+                        self.read_before_edit_hint(&self.project_relative_display(&path), original.len() as u64)
                     )
                 }).to_string();
             }
@@ -5609,53 +5607,51 @@ mod tests {
     }
 
     #[test]
-    fn large_file_outline_does_not_loop_into_impossible_full_overwrite() {
+    fn partial_previews_offer_an_exact_edit_without_authorizing_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         let exe = test_executor_in(dir.path());
-        let path = dir.path().join("large.txt");
-        let content = "line with enough bytes to exceed the model read budget\n".repeat(600);
-        std::fs::write(&path, content).unwrap();
+        // Exercise both the character budget and the earlier byte-size gate.
+        for (name, lines, marker) in [
+            ("paged.txt", 200, "truncated"),
+            (
+                "large.txt",
+                exe.scaled_output_limit() / 80 + 1,
+                "File is large",
+            ),
+        ] {
+            write_large_file(dir.path(), name, lines);
+            let path = dir.path().join(name);
+            let original = std::fs::read(&path).unwrap();
+            let preview = exe.read_file(&json!({"path": name}));
+            assert!(preview.contains(marker), "{preview}");
+            let result = exe.write_file(&json!({"path": name, "content": "replacement\n"}));
+            assert!(
+                result.contains("str_replace") && result.contains("multi_edit"),
+                "{result}"
+            );
+            if original.len() > exe.scaled_output_limit() {
+                assert!(
+                    result.contains("start_line") && !result.contains("without start_line"),
+                    "{result}"
+                );
+            } else {
+                assert!(result.contains("partially read"), "{result}");
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), original);
 
-        let preview = exe.read_file(&json!({"path": "large.txt"}));
-        assert!(preview.contains("File is large") || preview.contains("outline"));
-
-        let result = exe.write_file(&json!({
-            "path": "large.txt",
-            "content": "replacement\n"
-        }));
-        assert!(
-            result.contains("partially read"),
-            "unexpected result: {result}"
-        );
-        assert!(
-            result.contains("str_replace") && result.contains("multi_edit"),
-            "large-file guidance must offer an actionable exact-edit path: {result}"
-        );
-    }
-
-    /// Scenario: partial read (line range) should still allow str_replace
-    /// (str_replace doesn't require full read, only write_file does).
-    #[test]
-    fn str_replace_allowed_after_partial_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let exe = test_executor_in(dir.path());
-
-        let path = dir.path().join("partial.txt");
-        std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
-
-        // Read with line range (partial)
-        exe.read_file(&json!({"path": "partial.txt", "start_line": 1, "end_line": 2}));
-
-        // str_replace should work — it only needs the file to be in file_state
-        let result = exe.str_replace(&json!({
-            "path": "partial.txt",
-            "old_str": "line2",
-            "new_str": "LINE2"
-        }));
-        assert!(
-            result.contains("Replaced"),
-            "str_replace should work after partial read, got: {result}"
-        );
+            let range = exe.read_file(&json!({"path":name,"start_line":2,"end_line":2}));
+            assert!(range.contains("line 2:"), "{range}");
+            let edit =
+                exe.str_replace(&json!({"path":name,"old_str":"line 2:", "new_str":"updated:"}));
+            assert!(edit.contains("Replaced"), "{edit}");
+            let updated = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                updated,
+                String::from_utf8(original)
+                    .unwrap()
+                    .replacen("line 2:", "updated:", 1)
+            );
+        }
     }
 
     /// Scenario: register_external_read allows subsequent writes without
