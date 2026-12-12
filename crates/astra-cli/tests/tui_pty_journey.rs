@@ -2777,7 +2777,11 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
                 .expect("verified root tool ledger fixture");
             let terminal = serde_json::json!({
                 "type":"run_finished","index":1,"run_id":"mock-run-1",
-                "status":"completed","owner_generation":1,"tool_ledger_receipt":ledger
+                "status":"completed","owner_generation":1,"tool_ledger_receipt":ledger,
+                "last_request_context":{
+                    "window":{"used_tokens":88000,"limit_tokens":160000,"source":"provider_reported"},
+                    "request_identity":null
+                }
             });
             (
                 [("content-type", "text/event-stream")],
@@ -2805,12 +2809,13 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
         .await
         .expect("the original run was observed after its stream disconnected");
     astra.wait_for_screen(
-        "recovered answer, confirmed tool count and available composer",
+        "recovered answer, confirmed tool count, context and available composer",
         UI_TRANSITION_TIMEOUT,
         |screen| {
             screen.contains("Message Astra")
                 && screen.contains("partial answer recovered")
                 && screen.contains("2 tools")
+                && screen.contains("ctx 88k / 160k")
         },
     );
 

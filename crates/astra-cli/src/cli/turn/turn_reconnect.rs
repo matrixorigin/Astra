@@ -284,14 +284,30 @@ pub(crate) fn waiting_task(tree: &SessionRunTreeSnapshot, root_id: &str) -> Opti
         .find_map(|node| wait_message(false, node.waiting_for.as_deref()))
 }
 
-type StatusRead<'a> = BoxFuture<'a, Result<Option<serde_json::Value>, String>>;
+enum InteractionRead {
+    Status(serde_json::Value),
+    Retry,
+    Unavailable,
+}
+
+type StatusRead<'a> = BoxFuture<'a, Result<InteractionRead, String>>;
+
+struct PendingInteraction<'a> {
+    api: &'a ThinClient,
+    token: String,
+    id: String,
+    session: Option<String>,
+    newest_hint: Option<u32>,
+    retry_delay: Duration,
+    read: StatusRead<'a>,
+}
 
 // Keep one lazy read per distinct Run across reconnects. A ready frame wins
 // over both sources of interaction evidence, including a buffered terminal.
 struct InteractionChecks<'a> {
     auth: &'a AdmittedAuth,
     tree: Fuse<BoxFuture<'a, String>>,
-    pending: VecDeque<(String, StatusRead<'a>)>,
+    pending: VecDeque<PendingInteraction<'a>>,
     observer: Option<&'a dyn SessionRunObserver>,
     session_id: &'a str,
     root_id: &'a str,
@@ -322,30 +338,77 @@ impl<'a> InteractionChecks<'a> {
         }
     }
 
-    fn request(&mut self, api: &'a ThinClient, token: &str, id: &str, session: Option<&str>) {
-        if self.pending.iter().any(|(pending, _)| pending == id) {
+    fn request(
+        &mut self,
+        api: &'a ThinClient,
+        token: &str,
+        id: &str,
+        session: Option<&str>,
+        index: Option<u32>,
+    ) {
+        if let Some(pending) = self.pending.iter_mut().find(|pending| pending.id == id) {
+            pending.newest_hint = pending.newest_hint.max(index);
+            pending.token = token.to_owned();
             return;
         }
         if self.pending.len() >= super::SESSION_RUN_NODE_LIMIT as usize {
             self.refresh();
             return;
         }
-        let root = id == self.root_id;
-        let expected = if root { Some(self.session_id) } else { session };
+        let session = if id == self.root_id {
+            Some(self.session_id)
+        } else {
+            session
+        };
+        let read = self.status_check(api, token, id, session, Duration::ZERO);
+        self.pending.push_back(PendingInteraction {
+            api,
+            token: token.to_owned(),
+            id: id.to_owned(),
+            session: session.map(str::to_owned),
+            newest_hint: index,
+            retry_delay: Duration::from_millis(250),
+            read,
+        });
+    }
+
+    fn status_check(
+        &self,
+        api: &'a ThinClient,
+        token: &str,
+        id: &str,
+        session: Option<&str>,
+        delay: Duration,
+    ) -> StatusRead<'a> {
         let read = read_interaction(
             api,
             self.auth,
             token.to_owned(),
             id.to_owned(),
-            expected.map(str::to_owned),
-            root,
+            session.map(str::to_owned),
+            id == self.root_id,
         );
-        let bounded = async move {
+        async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(crate::cli::edge_lifecycle::jitter(delay)).await;
+            }
             tokio::time::timeout(Duration::from_secs(30), read)
                 .await
-                .unwrap_or(Ok(None))
-        };
-        self.pending.push_back((id.to_owned(), bounded.boxed()));
+                .unwrap_or(Ok(InteractionRead::Retry))
+        }
+        .boxed()
+    }
+
+    fn retry(&mut self, mut pending: PendingInteraction<'a>) {
+        pending.read = self.status_check(
+            pending.api,
+            &pending.token,
+            &pending.id,
+            pending.session.as_deref(),
+            pending.retry_delay,
+        );
+        pending.retry_delay = (pending.retry_delay * 2).min(Duration::from_secs(5));
+        self.pending.push_back(pending);
     }
 
     async fn during<T>(
@@ -362,22 +425,36 @@ impl<'a> InteractionChecks<'a> {
                 // One slow status read must not monopolize the stream's idle time.
                 result = async {
                     futures_util::future::select_all(
-                        self.pending.iter_mut().take(2).map(|(_, read)| read)
+                        self.pending.iter_mut().take(2).map(|pending| &mut pending.read)
                     ).await
                 }, if !self.pending.is_empty() => result,
             };
-            let (id, _) = self.pending.remove(index).expect("selected pending Run");
-            let Some(status) = read? else {
-                self.refresh();
-                continue;
+            let pending = self.pending.remove(index).expect("selected pending Run");
+            let status = match read? {
+                InteractionRead::Status(status) => status,
+                InteractionRead::Retry => {
+                    self.retry(pending);
+                    continue;
+                }
+                InteractionRead::Unavailable => {
+                    self.refresh();
+                    continue;
+                }
             };
-            let root = id == self.root_id;
-            if root
-                && let Some(count) = status["events_count"]
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
+            let root = pending.id == self.root_id;
+            if let Some(count) = status["events_count"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
             {
-                self.root_checked_through = self.root_checked_through.max(count);
+                if root {
+                    self.root_checked_through = self.root_checked_through.max(count);
+                }
+                // events_count is exclusive. The read may be older than a hint
+                // received in flight, even when the stream is now quiet.
+                if pending.newest_hint.is_some_and(|hint| hint >= count) {
+                    self.retry(pending);
+                    continue;
+                }
             }
             if status["status"] == "waiting"
                 && let Some(message) = wait_message(root, status["waiting_for"].as_str())
@@ -428,7 +505,7 @@ async fn read_interaction(
     id: String,
     expected_session: Option<String>,
     root: bool,
-) -> Result<Option<serde_json::Value>, String> {
+) -> Result<InteractionRead, String> {
     if matches!(auth, AdmittedAuth::Owner(owner) if !owner.is_current()) {
         return Err("The account changed while reconnecting.".into());
     }
@@ -437,7 +514,7 @@ async fn read_interaction(
     {
         let fresh = match auth.access_token_result(api, Some(&token)).await {
             Ok(fresh) => fresh,
-            Err(error) if error.is_transient() => return Ok(None),
+            Err(error) if error.is_transient() => return Ok(InteractionRead::Retry),
             Err(error) => return Err(error.user_warning().trim().to_owned()),
         };
         status = api.get_run(Some(&fresh), &id).await;
@@ -451,16 +528,22 @@ async fn read_interaction(
                         .is_none_or(|expected| session == expected)
                 }) =>
         {
-            Ok(Some(status))
+            Ok(InteractionRead::Status(status))
         }
         Ok(_) if root => Err(
             "The Server returned a different task while checking its pending interaction.".into(),
         ),
+        Err(ThinClientError::Api { status, .. })
+            if matches!(status.as_u16(), 408 | 429 | 500..=599) =>
+        {
+            Ok(InteractionRead::Retry)
+        }
+        Err(ThinClientError::Http(_)) => Ok(InteractionRead::Retry),
         Err(ThinClientError::Api { status, .. }) if root => {
             check_read_status(status.as_u16())?;
-            Ok(None)
+            Ok(InteractionRead::Unavailable)
         }
-        _ => Ok(None),
+        _ => Ok(InteractionRead::Unavailable),
     }
 }
 
@@ -698,7 +781,7 @@ async fn observe(
                 && (child.is_some()
                     || index.is_none_or(|i| i >= cursor.max(checks.root_checked_through)))
             {
-                checks.request(&api, &token, id, event_session);
+                checks.request(&api, &token, id, event_session, index);
             }
             if child.is_some() {
                 continue;

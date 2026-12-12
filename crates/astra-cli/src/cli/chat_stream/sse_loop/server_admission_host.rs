@@ -1886,6 +1886,7 @@ mod tests {
         accum.run_terminal = Some(
             astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal {
                 canonical_context_cursor: None,
+                last_request_context: None,
                 run_id: "root-run".to_string(),
                 owner_generation: Some(1),
                 status: astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Failed,

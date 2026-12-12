@@ -219,6 +219,8 @@ pub(crate) struct TurnUsage {
     pub(crate) usage_observed: bool,
     /// Executions confirmed by the root Run ledger, including work missed during detach.
     pub(crate) confirmed_tool_count: Option<u32>,
+    /// Occupancy of the latest physical request recorded in the root terminal.
+    pub(crate) terminal_context: Option<astra_turn_types::ContextWindowUsage>,
 }
 
 impl TurnUsage {
@@ -236,15 +238,21 @@ impl TurnUsage {
                 .as_ref()
                 .and_then(|_| result.canonical_tool_outcomes())
                 .map(|outcomes| outcomes.executed),
+            terminal_context: result
+                .observed_run_terminal
+                .as_ref()
+                .and_then(|terminal| terminal.last_request_context.as_ref())
+                .map(|context| context.window),
         };
         let usage_observed = result.token_usage_coverage.attempts > 0
             || result.token_usage_coverage.unavailable > 0
             || usage.has_values()
             || usage.usage_attribution.has_observed_state();
-        (usage_observed || usage.confirmed_tool_count.is_some()).then_some(Self {
-            usage_observed,
-            ..usage
-        })
+        (usage_observed || usage.confirmed_tool_count.is_some() || usage.terminal_context.is_some())
+            .then_some(Self {
+                usage_observed,
+                ..usage
+            })
     }
 
     pub(crate) fn from_partial(partial: &crate::PartialTurnData) -> Option<Self> {
@@ -261,15 +269,21 @@ impl TurnUsage {
                 .as_ref()
                 .and_then(|_| partial.canonical_tool_outcomes())
                 .map(|outcomes| outcomes.executed),
+            terminal_context: partial
+                .observed_run_terminal
+                .as_ref()
+                .and_then(|terminal| terminal.last_request_context.as_ref())
+                .map(|context| context.window),
         };
         let usage_observed = partial.token_usage_coverage.attempts > 0
             || partial.token_usage_coverage.unavailable > 0
             || usage.has_values()
             || usage.usage_attribution.has_observed_state();
-        (usage_observed || usage.confirmed_tool_count.is_some()).then_some(Self {
-            usage_observed,
-            ..usage
-        })
+        (usage_observed || usage.confirmed_tool_count.is_some() || usage.terminal_context.is_some())
+            .then_some(Self {
+                usage_observed,
+                ..usage
+            })
     }
 
     pub(crate) fn has_values(&self) -> bool {

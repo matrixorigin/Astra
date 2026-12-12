@@ -13977,6 +13977,7 @@ pub(crate) async fn run_tui_session(
                                     let turn_tool_count = turn_usage
                                         .and_then(|usage| usage.confirmed_tool_count)
                                         .unwrap_or(turn_tool_count);
+                                    let terminal_context = turn_usage.and_then(|usage| usage.terminal_context);
                                     let turn_usage = turn_usage.filter(|usage| usage.usage_observed);
                                     let primary_usage = turn_usage.map_or_else(
                                         Default::default,
@@ -13993,12 +13994,16 @@ pub(crate) async fn run_tui_session(
                                     let turn_cache_read = primary_usage.cache_read_tokens;
                                     let turn_cache_creation =
                                         primary_usage.cache_creation_tokens;
-                                    reconcile_footer_context(
-                                        &mut bottom_pane.footer,
-                                        &state,
-                                        pre_cached_context_trace_turn_id.as_deref(),
-                                        pre_context_trace_timestamp,
-                                    );
+                                    if let Some(context) = terminal_context {
+                                        bottom_pane.footer.settle_context_window(context);
+                                    } else {
+                                        reconcile_footer_context(
+                                            &mut bottom_pane.footer,
+                                            &state,
+                                            pre_cached_context_trace_turn_id.as_deref(),
+                                            pre_context_trace_timestamp,
+                                        );
+                                    }
 
                                     // Turn summary: dispatch to ChatWidget,
                                     // which builds the TurnSummaryCell and

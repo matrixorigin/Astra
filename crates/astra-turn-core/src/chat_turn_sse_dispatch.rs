@@ -635,6 +635,7 @@ impl DurableRunTerminalStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableRunTerminal {
     pub canonical_context_cursor: Option<astra_turn_types::SessionCursorV1>,
+    pub last_request_context: Option<astra_turn_types::TerminalRequestContext>,
     pub run_id: String,
     /// Exact execution generation that authored this terminal fact.
     pub owner_generation: Option<u64>,
@@ -711,6 +712,10 @@ pub fn durable_run_terminal_from_event(
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()
             .map_err(|error| format!("Invalid terminal Context cursor: {error}"))?,
+        last_request_context: event
+            .get("last_request_context")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .filter(astra_turn_types::TerminalRequestContext::is_valid),
         run_id: run_id.to_string(),
         owner_generation: event.get("owner_generation").and_then(Value::as_u64),
         status,
@@ -2449,16 +2454,7 @@ fn apply_one_event(
                                 DurableRunTerminalStatus::Completed
                                     | DurableRunTerminalStatus::Paused
                             );
-                        if let Some(context) = event
-                            .get("last_request_context")
-                            .and_then(|value| {
-                                serde_json::from_value::<astra_turn_types::TerminalRequestContext>(
-                                    value.clone(),
-                                )
-                                .ok()
-                            })
-                            .filter(astra_turn_types::TerminalRequestContext::is_valid)
-                        {
+                        if let Some(context) = terminal.last_request_context.clone() {
                             accum.apply_terminal_request_context(context);
                         }
                         accum.run_terminal = Some(terminal);
