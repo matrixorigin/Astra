@@ -39,44 +39,52 @@ fn model_supports_image_input(
     selected_model.map(|model| model.supports_image_input)
 }
 
-pub(crate) async fn read_clipboard_image(
-    image_count: usize,
-    attached_bytes: usize,
+pub(crate) fn check_image_support(
     current_model: Option<&str>,
-    current_offering_id: Option<&str>,
-    cached_catalog: Option<Vec<astra_services::ModelListItemResponse>>,
+    offering_id: Option<&str>,
+    catalog: &[astra_services::ModelListItemResponse],
+) -> Result<(), String> {
+    let name = current_model.unwrap_or("default");
+    match model_supports_image_input(current_model, offering_id, catalog) {
+        Some(true) => Ok(()),
+        Some(false) => Err(unsupported_image_model_message(name, catalog)),
+        None => Err(format!(
+            "Could not find model `{name}` in the catalog. Select a model with /model and paste again."
+        )),
+    }
+}
+
+pub(crate) async fn read_clipboard_image(
+    (image_count, attached_bytes): (usize, usize),
+    current_model: Option<&str>,
+    offering_id: Option<&str>,
+    cached_support: Option<Result<(), String>>,
     api: &astra_thin_client::ThinClient,
     auth: Option<&crate::cli::session::session_runtime::AdmittedAuth>,
+    read: impl Future<Output = Result<ClipboardImage, String>>,
 ) -> Result<(Value, String), String> {
     if image_count >= MAX_IMAGE_PARTS {
         return Err(format!(
             "A message can contain at most {MAX_IMAGE_PARTS} images. Send or remove the current attachments first."
         ));
     }
-    let catalog = match cached_catalog {
-        Some(rows) => rows,
-        None => {
-            let auth = auth.ok_or("Sign in to check which models accept images.")?;
-            tokio::time::timeout(
-                astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT,
-                crate::cli::session::session_runtime::fetch_admitted_model_catalog(api, auth),
-            )
-            .await
-            .map_err(|_| "Checking image support timed out. Try pasting again.")?
-            .map_err(|error| {
-                format!("Could not check image support: {error}. Try pasting again.")
-            })?
-        }
-    };
-    let model_name = current_model.unwrap_or("default");
-    let supports_images = model_supports_image_input(current_model, current_offering_id, &catalog)
-        .ok_or_else(|| format!("Could not find model `{model_name}` in the catalog. Select a model with /model and paste again."))?;
-    if !supports_images {
-        return Err(unsupported_image_model_message(model_name, &catalog));
-    }
-    let image = crate::cli::clipboard::read_clipboard_image_async().await?;
+    let needs_catalog = cached_support.transpose()?.is_none();
+    // Capture one immutable paste before waiting on the network. A later
+    // copy must never change the bytes associated with this key press.
+    let image = read.await?;
     if attached_bytes.saturating_add(image.bytes.len()) > MAX_MESSAGE_IMAGE_BYTES {
         return Err(MESSAGE_IMAGE_LIMIT_NOTICE.into());
+    }
+    if needs_catalog {
+        let auth = auth.ok_or("Sign in to check which models accept images.")?;
+        let catalog = tokio::time::timeout(
+            astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT,
+            crate::cli::session::session_runtime::fetch_admitted_model_catalog(api, auth),
+        )
+        .await
+        .map_err(|_| "Checking image support timed out. Try pasting again.")?
+        .map_err(|error| format!("Could not check image support: {error}. Try pasting again."))?;
+        check_image_support(current_model, offering_id, &catalog)?;
     }
     Ok((image_part(&image), image_label(image_count, &image)))
 }
@@ -223,6 +231,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn clipboard_is_read_before_a_catalog_request() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items":[catalog_model("vision", "offer-1", true)], "next_cursor":null,
+                "total":1, "limit":50, "catalog_revision":"r1"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let auth = crate::cli::session::session_runtime::AdmittedAuth::new("test", None);
+        let (part, _) = read_clipboard_image(
+            (0, 0),
+            Some("vision"),
+            Some("offer-1"),
+            None,
+            &api,
+            Some(&auth),
+            async {
+                assert!(server.received_requests().await.unwrap().is_empty());
+                Ok(image())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(part, image_part(&image()));
+    }
+
+    #[test]
+    fn browsing_history_keeps_the_suspended_draft_and_its_images_together() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        pane.composer.set_text("earlier history");
+        pane.handle_key(key(KeyCode::Enter));
+        pane.composer.set_text("describe ");
+        let event = read_event(&mut pane);
+        let _ = apply_clipboard_image_read(&mut state, &mut pane, event);
+        let original = pane.composer.text();
+        pane.handle_key(key(KeyCode::Up));
+        assert_eq!(pane.composer.text(), "earlier history");
+        assert!(
+            pane.has_parked_draft_containing(pane.composer.draft_image_marker.as_deref().unwrap())
+        );
+        assert!(!clear_removed_images(&mut state, &mut pane));
+        for code in [KeyCode::Down, KeyCode::Esc, KeyCode::Enter] {
+            let action = pane.handle_key(key(code));
+            if code == KeyCode::Enter {
+                assert!(
+                    matches!(action, crate::tui::bottom_pane::BottomPaneAction::SubmitInput(text) if text == "earlier history")
+                );
+            }
+            assert_eq!(pane.composer.text(), original, "{code:?}");
+            assert!(pane.composer.has_visible_images());
+            assert_eq!(state.pending_image_parts, [image_part(&image())]);
+            pane.handle_key(key(KeyCode::Up));
+        }
+    }
+
     #[test]
     fn unsupported_model_message_lists_three_and_the_full_total() {
         let message = unsupported_image_model_message_from_names(
@@ -291,7 +362,7 @@ mod tests {
         let draft = pane.composer.clear_and_submit();
         assert_eq!(Some(&draft), pane.composer.draft_image_marker.as_ref());
         state.bind_image_submission_for_turn(Some("first"));
-        let parts = state.image_parts_for_turn();
+        let parts = state.image_parts_for_turn().to_vec();
         assert_eq!(
             parts,
             vec![

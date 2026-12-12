@@ -42,8 +42,14 @@ as one immutable, generation-fenced binding pair before execution or delivery;
 status/list projections leave unmaterialized bindings absent.
 
 The server validates images, model image support and server workspace IDs
-before claiming a Run. After durable admission, the owner settles every
-preparation failure, including state and history reconstruction errors. The
+before claiming a Run. When upload limits or image validation reject a new
+request before admission, HTTP and SSE errors carry
+`metadata.attempt_admission_state = "rejected"`. This confirms only that
+attempt. The CLI can restore the draft if there is no Run identity and no
+earlier send with an unknown outcome.
+
+After durable admission, the owner settles every preparation failure,
+including state and history reconstruction errors. The
 owner keeps its heartbeat alive through terminal commit. Once the failure is
 committed, background chat returns the failed Run and streaming chat replays
 its terminal events. Both identify the accepted input so clients can avoid

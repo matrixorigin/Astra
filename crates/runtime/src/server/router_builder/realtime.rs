@@ -17,20 +17,15 @@ async fn limit_chat_upload(
         .and_then(|len| len.to_str().ok()?.parse::<usize>().ok())
         .unwrap_or(chat_body_limit);
     if bytes > chat_body_limit {
-        return crate::error_response_coded(
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "Chat request is too large. Shorten the message or reduce the images to 2 MiB total.",
-            "chat_request_too_large",
-        )
-        .into_response();
+        return chat_upload_too_large().into_response();
     }
     let weight = (2 * bytes.div_ceil(1024)).max(1) as u32;
     let Ok(_permit) = permits.try_acquire_many_owned(weight) else {
-        return crate::error_response_coded(
+        return rejected_chat_attempt(crate::error_response_coded(
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "Too many chat uploads are in progress. Try again shortly.",
             "chat_ingress_busy",
-        )
+        ))
         .into_response();
     };
     axum::extract::DefaultBodyLimit::max(bytes).apply(&mut request);
@@ -328,6 +323,7 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
 #[cfg(test)]
 mod image_ingress_tests {
     use super::limit_chat_upload;
+    use crate::server::chat_handlers::ChatBody;
     use axum::{
         Router,
         body::Body,
@@ -339,6 +335,19 @@ mod image_ingress_tests {
     use tokio::sync::Semaphore;
     use tower::ServiceExt as _;
 
+    async fn assert_rejected(response: axum::response::Response, status: StatusCode, code: &str) {
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: astra_core::ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error.error_code.as_deref(), Some(code));
+        assert_eq!(
+            error.metadata.unwrap()["attempt_admission_state"],
+            "rejected"
+        );
+    }
+
     #[tokio::test]
     async fn image_ingress_reserves_before_collection_and_releases_afterwards() {
         let permits = Arc::new(Semaphore::new(2));
@@ -346,11 +355,11 @@ mod image_ingress_tests {
         let app = Router::new()
             .route(
                 "/chat",
-                post(|_: axum::body::Bytes| async { StatusCode::OK }).layer(layer.clone()),
+                post(|_: ChatBody| async { StatusCode::OK }).layer(layer.clone()),
             )
             .route(
                 "/chat/stream",
-                post(|_: axum::body::Bytes| async { StatusCode::OK }).layer(layer),
+                post(|_: ChatBody| async { StatusCode::OK }).layer(layer),
             );
         let call = |path, bytes| {
             Request::post(path)
@@ -359,14 +368,12 @@ mod image_ingress_tests {
                 .unwrap()
         };
         let busy = permits.acquire().await.unwrap();
-        assert_eq!(
-            app.clone()
-                .oneshot(call("/chat", "1"))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
+        assert_rejected(
+            app.clone().oneshot(call("/chat", "1")).await.unwrap(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "chat_ingress_busy",
+        )
+        .await;
         drop(busy);
         assert_eq!(
             app.clone()
@@ -384,12 +391,20 @@ mod image_ingress_tests {
                 .status(),
             StatusCode::OK
         );
-        assert_eq!(
-            app.oneshot(call("/chat/stream", "1025"))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::PAYLOAD_TOO_LARGE
-        );
+        let chunked = Request::post("/chat/stream")
+            .body(Body::from(vec![0; 1025]))
+            .unwrap();
+        assert_rejected(
+            app.clone().oneshot(chunked).await.unwrap(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chat_request_too_large",
+        )
+        .await;
+        assert_rejected(
+            app.oneshot(call("/chat/stream", "1025")).await.unwrap(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "chat_request_too_large",
+        )
+        .await;
     }
 }

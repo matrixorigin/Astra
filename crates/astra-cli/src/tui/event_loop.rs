@@ -11178,7 +11178,7 @@ pub(crate) async fn run_tui_session(
                         {
                             if image_draft_parked {
                                 chat_widget.commit_system(history_cell::system::SystemCell::info(
-                                    "An unsent draft has images. Send or clear this draft to return to it before adding more images.",
+                                    "Another draft has images. Return to it before pasting more. If browsing history, press Down.",
                                 ));
                                 let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
                                 flush_chat_widget(&mut guard, &mut chat_widget, width);
@@ -11191,8 +11191,7 @@ pub(crate) async fn run_tui_session(
                             crate::tui::multimodal::clear_removed_images(&mut state, &mut bottom_pane);
                             let session_id = state.session_id.clone();
                             let attachment_epoch = state.session_attachment_epoch;
-                            let (image_count, attached_bytes) =
-                                astra_services::image_input::message_image_usage(&state.pending_image_parts);
+                            let image_usage = astra_services::image_input::message_image_usage(&state.pending_image_parts);
                             let model_name = astra_core::model_override::normalize_model_override(
                                 state.model.as_deref(),
                             )
@@ -11202,15 +11201,20 @@ pub(crate) async fn run_tui_session(
                                 .as_ref()
                                 .and_then(|model| model.offering_id())
                                 .map(str::to_owned);
-                            let catalog = bottom_pane.loaded_model_catalog().map(<[_]>::to_vec);
+                            let cached_support = bottom_pane.loaded_model_catalog().map(|catalog| {
+                                crate::tui::multimodal::check_image_support(
+                                    model_name.as_deref(), offering_id.as_deref(), catalog,
+                                )
+                            });
                             let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
                             let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
                             let catalog_api = api.clone();
                             let tx = clipboard_image_tx.clone();
                             tokio::spawn(async move {
                                 let result = crate::tui::multimodal::read_clipboard_image(
-                                    image_count, attached_bytes, model_name.as_deref(), offering_id.as_deref(),
-                                    catalog, &catalog_api, auth.as_ref(),
+                                    image_usage, model_name.as_deref(), offering_id.as_deref(),
+                                    cached_support, &catalog_api, auth.as_ref(),
+                                    crate::cli::clipboard::read_clipboard_image_async(),
                                 ).await;
                                 let event = crate::tui::multimodal::ClipboardImageReadEvent {
                                     request_id,

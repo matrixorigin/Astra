@@ -20,6 +20,45 @@ const TEST_SSE_HEADERS: [(&str, &str); 2] = [
 
 #[tokio::test]
 #[serial_test::serial]
+async fn chat_upload_rejection_requires_explicit_attempt_evidence() {
+    let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
+    let _home = crate::test_utils::HomeGuard::temp();
+    let _credentials = crate::test_utils::isolate_credentials();
+    for proven in [false, true] {
+        let app = Router::new().route(
+            "/chat/stream",
+            post(move || async move {
+                let mut error = astra_core::ErrorResponse::new("Reduce the image size.")
+                    .with_error_code("chat_request_too_large");
+                if proven {
+                    error = error
+                        .with_metadata(serde_json::json!({"attempt_admission_state":"rejected"}));
+                }
+                (axum::http::StatusCode::PAYLOAD_TOO_LARGE, Json(error))
+            }),
+        );
+        let base = spawn_mock(app).await;
+        let api = astra_thin_client::ThinClient::new(&base, None).unwrap();
+        let registry = astra_runtime::skills::empty_unified_registry();
+        let context = basic_chat_context(&api, &registry, "unsent draft");
+        let mut permission = PermissionManager::new(true);
+        let params = ChatTurnParams::basic_cli(&context, "token", None, &mut permission);
+        let failure = stream_chat_sse(params).await.unwrap_err();
+        assert_eq!(failure.partial.admission_rejected, proven, "{failure:?}");
+        assert_eq!(failure.partial.prior_admission_ambiguous, !proven);
+        if proven {
+            assert_eq!(
+                failure.partial.error_code.as_deref(),
+                Some("chat_request_too_large")
+            );
+            assert!(failure.error.contains("Reduce the image size."));
+            assert!(!failure.error.contains("attempt_admission_state"));
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn early_auth_sse_rejection_requires_explicit_attempt_evidence() {
     let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
     let _home = crate::test_utils::HomeGuard::temp();

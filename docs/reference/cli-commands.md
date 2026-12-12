@@ -11,8 +11,13 @@ before Base64 encoding. You can edit your draft while the clipboard is read.
 While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
 the attachment confirmation before sending or pasting another image. Delete the
 image marker to send only the text, or press Ctrl+C to discard the draft.
-Input history recalls only the text. Paste images again to resend them.
-Finish the current turn before attaching another image.
+Browsing history keeps your unsent images with the draft. Press Down to return
+to it. Sent messages recall only their text. Paste images again to resend them.
+
+You can send an image without text. If the session is busy, it waits like any
+other message. If the server confirms it rejected the upload before execution,
+the composer restores the draft with its images. Finish the current turn before
+attaching another image.
 
 A text-only model can continue the conversation using its text history and a
 marker where an earlier image appeared. Select an image-capable model to use the

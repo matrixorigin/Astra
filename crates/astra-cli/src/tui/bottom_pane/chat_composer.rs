@@ -203,6 +203,12 @@ impl ChatComposer {
             .is_some_and(|marker| self.textarea.text().contains(marker))
     }
 
+    pub(super) fn suspended_draft_contains(&self, marker: &str) -> bool {
+        self.draft
+            .as_deref()
+            .is_some_and(|draft| draft.contains(marker))
+    }
+
     pub(crate) fn begin_image_read(&mut self) -> Option<uuid::Uuid> {
         if self.pending_image_read.is_some() {
             return None;
@@ -242,12 +248,8 @@ impl ChatComposer {
             self.history.push(entry.to_owned());
             self.persist_entry(entry);
         }
-        self.pending_image_read = None;
-        self.textarea.clear();
         self.history_search = None;
-        self.history_entry = None;
-        self.draft = None;
-        self.pasted_blobs.clear();
+        self.finish_visible_draft();
         // Non-empty submits trigger a brief prefix flash. Empty submits
         // should be no-ops visually — BottomPane already blocks them at
         // the ComposerAction layer, but guard here too so future
@@ -287,11 +289,25 @@ impl ChatComposer {
     pub(super) fn clear_draft_at(&mut self, now: Instant) {
         self.cancel_history_search_at(now);
         self.textarea.cancel_pending_paste_at(now);
+        self.finish_visible_draft();
+    }
+
+    fn finish_visible_draft(&mut self) {
         self.pending_image_read = None;
-        self.textarea.clear();
         self.history_entry = None;
-        self.draft = None;
-        self.pasted_blobs.clear();
+        // Submitting or clearing a recalled message must leave the original
+        // image draft intact, including any collapsed text pastes it owns.
+        if let Some(draft) = self.draft.take()
+            && self
+                .draft_image_marker
+                .as_ref()
+                .is_some_and(|marker| draft.contains(marker))
+        {
+            self.textarea.set_text(&draft);
+        } else {
+            self.textarea.clear();
+            self.pasted_blobs.clear();
+        }
     }
 
     /// Handle a bracketed-paste event. Multi-line pastes are collapsed to

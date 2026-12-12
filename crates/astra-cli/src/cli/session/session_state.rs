@@ -848,14 +848,18 @@ impl SessionState {
         });
     }
 
-    pub(crate) fn image_parts_for_turn(&self) -> Vec<serde_json::Value> {
-        let Some(submission_id) = self.turn_image_submission_id.as_deref() else {
-            return Vec::new();
-        };
+    pub(crate) fn image_parts_for_turn(&self) -> &[serde_json::Value] {
         self.image_submission
             .as_ref()
-            .filter(|submission| submission.submission_id == submission_id)
-            .map_or_else(Vec::new, |submission| submission.parts.clone())
+            .filter(|submission| {
+                self.turn_image_submission_id.as_ref() == Some(&submission.submission_id)
+            })
+            .map_or(&[], |submission| submission.parts.as_slice())
+    }
+
+    /// Background notifications have neither user text nor a bound attachment.
+    pub(crate) fn has_turn_input(&self, line: &str) -> bool {
+        !line.trim().is_empty() || !self.image_parts_for_turn().is_empty()
     }
 
     /// Reset session-scoped runtime state after starting a new session.

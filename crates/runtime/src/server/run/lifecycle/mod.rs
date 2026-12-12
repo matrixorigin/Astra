@@ -6924,7 +6924,7 @@ impl AgenticRunLifecycleService {
     /// Opt into the existing in-memory inference ledger for offline E2E
     /// fixtures. Provider calls still use canonical admission and settlement;
     /// this does not inject a model judgment or grant delegation authority.
-    #[cfg(feature = "e2e-hooks")]
+    #[cfg(any(test, feature = "e2e-hooks"))]
     pub fn with_provider_observations(
         mut self,
         fixture: &crate::server::provider_test_support::ProviderObservationsFixture,
@@ -16332,7 +16332,8 @@ impl AgenticRunLifecycleService {
                 request.message.trim(),
                 &request.parts,
                 request.admitted_model_execution.as_ref(),
-            )?,
+            )
+            .map_err(crate::server::http_helpers::rejected_chat_attempt)?,
         );
 
         let request_constraints = self

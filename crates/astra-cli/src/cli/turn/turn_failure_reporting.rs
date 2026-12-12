@@ -111,7 +111,7 @@ pub(crate) fn report_admission_rejection(
     ui: &mut dyn crate::cli::ui_adapter::ReplUiAdapter,
 ) {
     let draft_restored =
-        !line.trim().is_empty() && ui.restore_input(line, state.session_id.as_deref());
+        state.has_turn_input(line) && ui.restore_input(line, state.session_id.as_deref());
     if !is_llm_provider_auth_error(&failure.error)
         && (failure.partial.failure_kind == Some(astra_core::ErrorKind::Auth)
             || is_auth_error(&failure.error))

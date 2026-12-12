@@ -1725,9 +1725,11 @@ impl BottomPane {
     }
 
     pub(crate) fn has_parked_draft_containing(&self, marker: &str) -> bool {
-        self.restored_drafts
-            .iter()
-            .any(|draft| draft.text().contains(marker))
+        self.composer.suspended_draft_contains(marker)
+            || self
+                .restored_drafts
+                .iter()
+                .any(|draft| draft.text().contains(marker))
     }
 
     pub(crate) fn restore_scoped_input(&mut self, text: String, scope: Arc<RootIntentScope>) {

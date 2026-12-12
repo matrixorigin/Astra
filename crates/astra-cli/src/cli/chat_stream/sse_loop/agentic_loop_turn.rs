@@ -1718,6 +1718,7 @@ pub(crate) async fn fetch_chat_turn_sse(
     let ui = chat_turn_sse_fetch_ui(render_policy, plan_assemble_line_release.as_ref());
 
     *chat_action_admitted = false;
+    let ambiguous_before_post = *prior_admission_ambiguous;
     let (resp, prep_line, stream_json_exchange) =
         chat_turn_post_payload_after_prepare(ChatTurnPostPayloadRequest {
             client_action_id,
@@ -1789,6 +1790,27 @@ pub(crate) async fn fetch_chat_turn_sse(
     if !status.is_success() {
         drop(prep_line);
         let body = resp.text().await.map_err(|e| e.to_string())?;
+        // Upload limits can reject a request before the SSE handler runs.
+        // Only explicit Server evidence settles this POST, never an HTTP status.
+        if let Ok(astra_core::ErrorResponse {
+            detail,
+            error_code,
+            metadata: Some(mut metadata),
+            ..
+        }) = serde_json::from_str(&body)
+            && metadata["attempt_admission_state"] == "rejected"
+        {
+            *prior_admission_ambiguous = ambiguous_before_post;
+            if let Some(code) = error_code {
+                metadata["code"] = Value::String(code);
+            }
+            let error = astra_core::ClassifiedError::from(chat_turn_http_error_with_compact_body(
+                status.as_u16(),
+                &detail,
+                str::to_owned,
+            ));
+            return Err(error.with_details_json(metadata.to_string()));
+        }
         return Err(chat_turn_http_error_with_compact_body(
             status.as_u16(),
             body.as_str(),
@@ -1854,12 +1876,13 @@ pub(crate) async fn fetch_chat_turn_sse(
         .run_id
         .as_deref()
         .is_some_and(|id| !id.trim().is_empty())
-        || super::server_admission_host::is_pre_admission_rejection(
-            turn.core.error_metadata.as_ref(),
-            turn.core.run_id.as_deref(),
-        )
     {
         *prior_admission_ambiguous = false;
+    } else if super::server_admission_host::is_pre_admission_rejection(
+        turn.core.error_metadata.as_ref(),
+        turn.core.run_id.as_deref(),
+    ) {
+        *prior_admission_ambiguous = ambiguous_before_post;
     }
     if ui.timing {
         eprintln!(
