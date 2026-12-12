@@ -2187,7 +2187,6 @@ fn compact_write_blocks_input(pending: bool, text: &str, continuation: bool) -> 
     // slash actions and local shell commands do not consume the Session cursor.
     pending
         && (continuation
-            || slash_plan_goal(text).is_some()
             || (crate::cli::turn::turn_entry::shell_input_body(text).is_none()
                 && matches!(
                     submission_projection(text),

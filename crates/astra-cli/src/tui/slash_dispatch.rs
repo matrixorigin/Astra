@@ -971,13 +971,8 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 ctx.show_error("Usage: /compact (this command takes no arguments)".into());
                 return SlashResult::Handled;
             }
-            if ctx.bottom_pane.footer.is_turn_active {
-                ctx.show_error(
-                    "The current turn is still running. `/compact` was not queued; wait for it to settle and try again."
-                        .into(),
-                );
-                return SlashResult::Handled;
-            }
+            // The active loop rejects compaction before queuing input.
+            // This idle dispatcher also shows "Sending" for local actions.
             let Some(session_id) = ctx
                 .state
                 .session_id

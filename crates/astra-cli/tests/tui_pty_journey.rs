@@ -4337,6 +4337,52 @@ async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_distinguishes_idle_command_feedback_from_a_running_turn() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _journey = pty_journey_lock().lock().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let routes = axum::Router::new().route(
+        "/sessions/mock-session/context:compact",
+        axum::routing::post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(serde_json::json!({
+                    "run_id": "manual-compact", "status": "unchanged",
+                    "tokens_before": 123, "tokens_after": 123, "messages_removed": 0,
+                    "canonical_context_cursor": null
+                }))
+            }
+        }),
+    );
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("no bound Server session", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Open a session.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("was not queued", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("Context already compact", UI_TRANSITION_TIMEOUT);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.received_requests().len(), 1);
+    assert!(mock.cancellation_requests().is_empty());
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_o_opens_during_an_active_turn_and_receives_live_completion() {
     let _journey = pty_journey_lock().lock().await;
     let mock =
