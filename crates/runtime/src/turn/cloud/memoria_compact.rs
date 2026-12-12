@@ -12,9 +12,12 @@
 
 use serde_json::{Value, json};
 
-use super::compaction::CompactResult;
-use super::compaction::compact_tiered_impl;
+use super::compaction::{
+    CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl,
+    prepare_conversation_summary,
+};
 use crate::prompts::{CompactConfig, CompactionTier};
+use astra_turn_core::cloud::history_summary::{history_summary_message, history_summary_text};
 use astra_turn_core::cloud_summary::SummaryLlmClient;
 
 /// Bind the configured provider to the authenticated owner and Session.
@@ -964,58 +967,50 @@ pub async fn compact_with_memoria(
         .saturating_sub(retrieved_memory_tokens(&retrieved_memory_entries));
     let mut result = compact_tiered_impl(messages, budget_tokens, params.tier, None);
     result.retrieved_memory_entries = retrieved_memory_entries;
-    let count = messages
+    // Each stage must improve the previous one. Use the reduced history for
+    // inference and installation so a recent duplicate cannot regain its body.
+    let history = &result.messages;
+    let count = history
         .len()
         .saturating_sub(params.keep_recent_turns.saturating_mul(2));
-    if let Some(cfg) = compact_config
-        && let Some(summary_client) = summary_client
-        && cfg.should_summarize(params.tier)
-        && crate::prompts::estimate_message_batch_tokens(&result.messages) > budget_tokens
-        && super::compaction::prepare_conversation_summary(
-            messages,
+    let prepare = |text| {
+        prepare_conversation_summary(
+            history,
             count,
-            astra_turn_core::cloud::history_summary::history_summary_message(String::new()),
+            history_summary_message(text),
             0,
             budget_tokens as u64,
             None,
             None,
         )
-        .is_some()
-        && let Ok(public_history) = crate::turn::llm::model_origin::public_summary_history(messages)
+    };
+    if let Some(cfg) = compact_config
+        && let Some(summary_client) = summary_client
+        && cfg.should_summarize(params.tier)
+        && count > 0
+        && crate::prompts::estimate_message_batch_tokens(history) > budget_tokens
+        && prepare(String::new()).is_some()
+        && let Ok(public_history) = crate::turn::llm::model_origin::public_summary_history(history)
         && let Some(summary) = astra_turn_core::cloud_summary::generate_compact_summary(
             &public_history,
             summary_client,
         )
         .await
         && crate::prompts::estimate_str_tokens(&summary) <= cfg.summary_token_budget
+        && let Some((candidate, _)) = prepare(summary.clone())
     {
-        // Install the same prefix that passed preflight. The summary must
-        // not consume the recent messages reserved by this invocation.
-        if let Some((candidate, _)) = super::compaction::prepare_conversation_summary(
-            messages,
-            count,
-            astra_turn_core::cloud::history_summary::history_summary_message(summary.clone()),
-            0,
-            budget_tokens as u64,
-            None,
-            None,
-        ) {
-            result.boundary = Some(
-                super::compaction::CompactBoundary::new(
-                    super::compaction::CompactTrigger::Auto,
-                    params.tier,
-                )
+        result.boundary = Some(
+            CompactBoundary::new(CompactTrigger::Auto, params.tier)
                 .with_pre_metrics(0, messages.len())
                 .with_post_count(candidate.messages.len()),
-            );
-            result.messages = candidate.messages;
-            // The existing request owner emits this summary once as a runtime
-            // preamble; canonical acceptance installs its history representation.
-            result.messages.retain(|message| {
-                astra_turn_core::cloud::history_summary::history_summary_text(message).is_none()
-            });
-            result.history_summary = Some(summary);
-        }
+        );
+        // The request owner delivers the summary exactly once, in canonical
+        // history when accepted or in the request preamble otherwise.
+        result.messages = candidate.messages;
+        result
+            .messages
+            .retain(|message| history_summary_text(message).is_none());
+        result.history_summary = Some(summary);
     }
 
     result
@@ -1553,8 +1548,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn complete_summary_request_receives_prior_summary_as_historical_evidence() {
+    async fn summary_preserves_prior_evidence_and_keeps_recent_duplicates_linked() {
         let mut history = history_requiring_compaction();
+        // Both calls are in the reserved suffix. The older prefix still needs
+        // summarization after the duplicate has been reduced to a reference.
+        let body = "repeated observation ".repeat(400);
+        for message in &mut history {
+            if matches!(
+                message["tool_call_id"].as_str(),
+                Some("middle-2" | "middle-3")
+            ) {
+                message["content"] = json!(body);
+            }
+        }
         history.insert(0, json!({"role":"system", "content":"[Conversation compacted — 20 messages summarized]\n\nPRIOR_SUMMARY_ONLY_FACT"}));
         history.insert(
             1,
@@ -1596,6 +1602,16 @@ mod tests {
         assert!(result.boundary.is_some());
         assert!(result.history_summary.is_some());
         assert_eq!(result.messages.last(), Some(&authority));
+        let targets =
+            astra_turn_core::compression_types::duplicate_output_targets(&result.messages);
+        let duplicate = result
+            .messages
+            .iter()
+            .position(|m| m["tool_call_id"] == "middle-2")
+            .unwrap();
+        let target = &result.messages[targets[duplicate].expect("retained duplicate must resolve")];
+        assert_eq!(target["tool_call_id"], "middle-3");
+        assert_eq!(target["content"], body);
         assert!(
             result
                 .messages

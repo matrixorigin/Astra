@@ -29,9 +29,12 @@ falls back to the labeled wire estimate. The run total never measures occupancy.
 
 Request preparation can omit superseded controls without changing stored
 history. Its observations remain available in structured diagnostics. The CLI
-does not replay these as transcript notices when a turn finishes. A summary
-must preserve the protected suffix and distinguish previous results, their
-scope and outstanding gaps from the most recent attempt.
+keeps those observations out of the transcript. The server reports a summary
+as such only when it installs the canonical rewrite. Summary preparation and
+installation use the same mechanically reduced history, keeping references to
+duplicate observations and their evidence together. A summary must preserve
+the protected suffix and distinguish previous results, their scope and
+outstanding gaps from the most recent attempt.
 
 Preparation-time and streamed context-window errors enter the same bounded
 request-loop recovery. A rewrite installs only a useful isolated candidate;

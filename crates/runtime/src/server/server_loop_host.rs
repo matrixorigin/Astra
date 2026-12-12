@@ -60,6 +60,7 @@ use crate::turn::agentic_loop::host::{
     TurnInteractionMode, TurnInteractionPolicy, TurnPhaseKind, TurnPhaseOutcome, TurnPhaseReceipt,
     complete_turn_phase, interaction_scoped_tool_restrictions,
 };
+use crate::turn::cloud::compaction::CompactResult;
 use crate::turn::llm::client::{
     LlmCall, LlmCallResult, LlmCancel, LlmStreamUpdate, OwnedLlmExecutionRoute, RuntimeToolChoice,
     call_prepared_llm_and_collect_with_stream_callback, prepare_streaming_call_with_origin,
@@ -17922,10 +17923,8 @@ impl ServerAgenticLoopHost {
         )
     }
 
-    /// Run the Memoria compaction step and return the full `CompactResult`
-    /// (messages + boundary). The boundary is what the caller inspects to
-    /// decide whether to append the P2 continuation prompt — the bridge path
-    /// does this inline, so we expose the same signal here for parity.
+    /// Only the owner that installs a canonical summary can distinguish it
+    /// from a request-local projection. Carry that decision into the event.
     async fn compact_messages_via_memoria(
         &self,
         state: &mut AgenticLoopState,
@@ -17933,7 +17932,7 @@ impl ServerAgenticLoopHost {
         fixed_tokens: usize,
         tier: CompactionTier,
         llm_cfg: &ResolvedTurnLlmConfig,
-    ) -> crate::turn::cloud::compaction::CompactResult {
+    ) -> (CompactResult, CompactionKind) {
         let compact_config = crate::prompts::CompactConfig::default();
         let mut summary_client = self.summary_client(
             llm_cfg,
@@ -17997,8 +17996,9 @@ impl ServerAgenticLoopHost {
             // onto the accepted history, leaving later tool results eligible.
             state.last_request_message_count = Some(state.messages.len());
             state.finish_canonical_rewrite(Some(rewrite_permit));
+            return (result, CompactionKind::PreTurnSummary);
         }
-        result
+        (result, CompactionKind::WireAssembly)
     }
 
     async fn compact_messages_for_request(
@@ -18008,7 +18008,7 @@ impl ServerAgenticLoopHost {
         fixed_tokens: usize,
         tier: CompactionTier,
         llm_cfg: &ResolvedTurnLlmConfig,
-    ) -> Result<crate::turn::cloud::compaction::CompactResult, astra_core::ClassifiedError> {
+    ) -> Result<(CompactResult, CompactionKind), astra_core::ClassifiedError> {
         let cancellation = state.cancellation.clone();
         tokio::select! {
             biased;
@@ -20610,7 +20610,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             &final_volatile_preamble,
             &final_pipeline_tool_schemas,
         );
-        let compact_result = match self
+        let (compact_result, compaction_kind) = match self
             .compact_messages_for_request(state, &pipeline_messages, fixed_tokens, tier, &llm_cfg)
             .await
         {
@@ -20637,7 +20637,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         // snapshots stable within a round without conflating later compactions.
         let context_compactions = crate::turn::wire_assembly::observe_context_compaction(
             format!("server_wire:{}", state.current_round_index),
-            CompactionKind::WireAssembly,
+            compaction_kind,
             &pipeline_messages,
             &compact_result,
             fixed_tokens,
@@ -39839,7 +39839,7 @@ mod tests {
                     );
                     let input_before = state.provider_input_tokens();
                     let calls_before = requests.lock().unwrap().len();
-                    let result = host
+                    let (result, kind) = host
                         .compact_messages_via_memoria(
                             &mut state,
                             &pipeline.messages,
@@ -39855,7 +39855,7 @@ mod tests {
                     let observations: Vec<_> =
                         crate::turn::wire_assembly::observe_context_compaction(
                             format!("reuse:{generation}:{round}"),
-                            CompactionKind::WireAssembly,
+                            kind,
                             &pipeline.messages,
                             &result,
                             fixed_tokens,
@@ -39875,6 +39875,8 @@ mod tests {
                         "append_only={append_only}, generation={generation}, round={round}"
                     );
                     if round == 0 {
+                        assert_eq!(observations.len(), 1);
+                        assert_eq!(observations[0].kind, CompactionKind::PreTurnSummary);
                         // Provider-attempt WAL admission must accept the same rewrite
                         // proof before a later terminal canonical commit.
                         let durable_base = state.provider_canonical_wal_base.as_ref().unwrap();
@@ -39991,7 +39993,7 @@ mod tests {
                 // Resume and the existing high-tier loop both reuse unchanged
                 // history. Generation 2 keeps generation 1's applied tier.
                 let source = state.messages.clone();
-                let result = host
+                let (result, _) = host
                     .compact_messages_via_memoria(
                         &mut state,
                         &source,
@@ -40206,7 +40208,7 @@ mod tests {
             let durable_base = state.provider_canonical_wal_base.clone().unwrap();
             state.last_request_message_count = Some(original.len());
             let config = compaction_reuse_config(true);
-            let result = host
+            let (result, kind) = host
                 .compact_messages_via_memoria(
                     &mut state,
                     &original,
@@ -40216,6 +40218,7 @@ mod tests {
                 )
                 .await;
 
+            assert_eq!(kind, CompactionKind::WireAssembly);
             // Request-local compaction must preserve the canonical history
             // that a later handoff or terminal Context commit will consume.
             let next = build_handoff_continuation(&durable_base, &state.messages, None)
@@ -40293,7 +40296,8 @@ mod tests {
                 }
                 drop(call);
             } else {
-                let result = call.await;
+                let (result, kind) = call.await;
+                assert_eq!(kind, CompactionKind::WireAssembly);
                 assert!(
                     result.boundary.is_none(),
                     "failed summary does not authorize discarding unique history"
