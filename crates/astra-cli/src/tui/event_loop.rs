@@ -686,17 +686,17 @@ fn clipboard_notice(
 ) -> history_cell::system::SystemCell {
     use super::history_cell::system::SystemCell;
     use crate::cli::clipboard::ClipboardDelivery;
-    use std::io::{IsTerminal, Write};
+    use crate::cli::stream::output_sink::{OutputWriteStatus, write_stdout};
+    use std::io::IsTerminal;
 
     match result {
         Ok(ClipboardDelivery::Native) => SystemCell::response(success_message),
         Ok(ClipboardDelivery::Terminal(sequence)) => {
-            let mut output = std::io::stdout().lock();
-            if output.is_terminal()
-                && output
-                    .write_all(sequence.as_bytes())
-                    .and_then(|_| output.flush())
-                    .is_ok()
+            if std::io::stdout().is_terminal()
+                && matches!(
+                    write_stdout(sequence.as_bytes()),
+                    Ok(OutputWriteStatus::Written)
+                )
             {
                 SystemCell::info(
                     "Sent to terminal clipboard. Try pasting. If blocked, use /session export.",
