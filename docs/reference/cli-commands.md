@@ -592,8 +592,10 @@ If a recorded tool result has an unknown outcome, verify its effects before
 repeating it. A failed run can still show the partial reply recovered from the
 Server. When Explain Analyze was enabled, Astra also checks whether the Server
 published the report.
-Ctrl+C requests a stop for that run. If it already finished, Astra retrieves
-its recorded outcome and shows the reply when available.
+Ctrl+C requests a stop for that run. If the connection is still unavailable,
+keep the terminal open while Astra retries the stop for up to ten minutes.
+If the run already finished, Astra retrieves its recorded outcome and shows
+the reply when available.
 
 If the run was paused or requires an executor that disconnected, use
 `/session status` to inspect it. If the Server confirms completion but cannot

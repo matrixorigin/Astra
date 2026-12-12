@@ -277,6 +277,13 @@ async fn reattach_waits_for_pending_tool_result_without_running_it() {
     assert_eq!(
         requests
             .iter()
+            .filter(|r| r.url.path() == "/sessions/session/runs")
+            .count(),
+        1
+    );
+    assert_eq!(
+        requests
+            .iter()
             .filter(|request| request.url.path() == "/chat/runs/root/stream")
             .count(),
         2
@@ -344,12 +351,14 @@ async fn readonly_events_and_explain_publication_survive_root_settlement() {
     let interrupted = json!({"type":"error","code":"stream_observation_interrupted","error_kind":"stream_transport","run_id":"root"});
     let child = json!({"type":"user_intent_applied","index":300,"run_id":"child","intent_id":"wrong","delivery":"guide_current_run","status":"applied","event_index":300,"content":"Wrong run"});
     let returned = json!({"type":"user_intent_returned","index":2,"run_id":"root","intent_id":"second","delivery":"guide_current_run","status":"returned","event_index":2,"content":"Consider the second approach"});
+    let work_update = json!({"schema_version":1,"task_board_id":"board","revision":2});
+    let work = json!({"type":"work_task_board_update","run_id":"root","index":3,"task_board_update":work_update});
     let fact = json!({
-        "type":"explain_analyze","schema_version":1,"index":3,"event_id":"clock-1:1","run_id":"root",
+        "type":"explain_analyze","schema_version":1,"index":4,"event_id":"clock-1:1","run_id":"root",
         "turn_id":"turn-1","node_id":"turn-1/admission","producer_id":"server-loop","clock_domain_id":"clock-1",
         "kind":"admission","label":"Semantic admission","transition":"started","elapsed_ms":12
     });
-    let done = json!({"type":"run_finished","index":4,"run_id":"root","status":"completed","owner_generation":1});
+    let done = json!({"type":"run_finished","index":5,"run_id":"root","status":"completed","owner_generation":1});
     let published = ArtifactPublicationV1 {
         schema_version: 1,
         run_id: "root".into(),
@@ -367,7 +376,7 @@ async fn readonly_events_and_explain_publication_survive_root_settlement() {
         (
             "2",
             vec![
-                &bind, &warning, &applied, &child, &returned, &fact, &done, &marker,
+                &bind, &warning, &applied, &child, &returned, &work, &fact, &done, &marker,
             ],
         ),
     ] {
@@ -416,6 +425,9 @@ async fn readonly_events_and_explain_publication_survive_root_settlement() {
     assert!(
         matches!(rx.try_recv(), Ok(StreamEvent::UserIntentReturned { intent_id, .. }) if intent_id == "second")
     );
+    assert!(matches!(
+        rx.try_recv(), Ok(StreamEvent::WorkTaskBoardUpdate(update)) if update == work_update
+    ));
     assert!(
         matches!(rx.try_recv(), Ok(StreamEvent::ExplainAnalyzeRecovery { events, complete: true, .. }) if events.iter().map(|fact| fact.event_id.as_str()).eq(["clock-1:1"]))
     );
@@ -630,7 +642,7 @@ async fn post_terminal_401_refreshes_the_admitted_owner_for_explain_publication(
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 #[serial_test::serial]
 async fn transient_owner_refresh_failure_cannot_outlive_explain_grace() {
     use crate::cli::cli_config::cli_utils::{
@@ -676,9 +688,16 @@ async fn transient_owner_refresh_failure_cannot_outlive_explain_grace() {
         .expect(1)
         .mount(&server)
         .await;
+    let (refresh_entered, refresh_started) = tokio::sync::oneshot::channel();
+    let refresh_entered = std::sync::Mutex::new(Some(refresh_entered));
     Mock::given(method("POST"))
         .and(path("/auth/refresh"))
-        .respond_with(ResponseTemplate::new(503))
+        .respond_with(move |_: &wiremock::Request| {
+            if let Some(entered) = refresh_entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
+            ResponseTemplate::new(503)
+        })
         .mount(&server)
         .await;
 
@@ -696,34 +715,17 @@ async fn transient_owner_refresh_failure_cannot_outlive_explain_grace() {
         let result = super::observe(&api, "session", "root", &auth, &mut projection).await;
         (result, projection.publication.is_some())
     });
-    let mut saw_refresh = false;
-    for _ in 0..1_000 {
-        if server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .any(|request| request.url.path() == "/auth/refresh")
-        {
-            saw_refresh = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_millis(10)).await;
-    }
-    assert!(
-        saw_refresh,
-        "the rejected owner token should attempt refresh"
-    );
-    for _ in 0..12 {
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        observe.is_finished(),
-        "transient auth failures must not hold a confirmed terminal beyond the report grace"
-    );
-    let (result, has_publication) = observe.await.unwrap();
+    // Real HTTP must reach the mock before moving virtual time past the report grace.
+    tokio::time::timeout(Duration::from_secs(3), refresh_started)
+        .await
+        .expect("the rejected owner token should attempt refresh")
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(EXPLAIN_RECONNECT_GRACE + Duration::from_secs(1)).await;
+    let (result, has_publication) = tokio::time::timeout(Duration::from_secs(1), observe)
+        .await
+        .expect("auth retries cannot outlive the report grace")
+        .unwrap();
     assert_eq!(
         result.unwrap().terminal.status,
         DurableRunTerminalStatus::Completed
@@ -895,12 +897,24 @@ async fn concurrent_observers_reconnect_at_their_own_durable_cursors() {
 #[tokio::test]
 async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
     let server = MockServer::start().await;
+    let online = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_online = online.clone();
+    let (stop_attempted, attempted) = tokio::sync::oneshot::channel();
+    let stop_attempted = std::sync::Mutex::new(Some(stop_attempted));
     Mock::given(method("DELETE"))
         .and(path("/chat/runs/original"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "run_id":"original", "status":"cancelled", "execution_settled":true,"context_not_saved":false
-        })))
-        .expect(1)
+        .respond_with(move |_: &wiremock::Request| {
+            if server_online.load(std::sync::atomic::Ordering::Acquire) {
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "run_id":"original", "status":"cancelled", "execution_settled":true,"context_not_saved":false
+                }))
+            } else {
+                if let Some(stop_attempted) = stop_attempted.lock().unwrap().take() {
+                    let _ = stop_attempted.send(());
+                }
+                ResponseTemplate::new(503)
+            }
+        })
         .mount(&server)
         .await;
     let api = ThinClient::new(&server.uri(), None).unwrap();
@@ -944,11 +958,33 @@ async fn explicit_stop_during_reconnect_targets_only_the_original_run() {
             ..Default::default()
         },
     })));
+    let recovery = recover_interactive_attempt(&mut state, &mut dispatch, attempt);
+    tokio::pin!(recovery);
+    tokio::select! {
+        observed = tokio::time::timeout(Duration::from_secs(3), attempted) => {
+            observed.expect("Stop must reach the unavailable Server").unwrap();
+        }
+        _ = &mut recovery => panic!("Stop was abandoned before its first request"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(12)).await;
+    tokio::time::resume();
+    online.store(true, std::sync::atomic::Ordering::Release);
     let TurnAttempt::Interrupted(result) =
-        recover_interactive_attempt(&mut state, &mut dispatch, attempt).await
+        tokio::time::timeout(Duration::from_secs(3), &mut recovery)
+            .await
+            .expect("retained Stop should settle after the connection returns")
     else {
         panic!("stop did not settle")
     };
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.len() >= 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.method.as_str() == "DELETE"
+                && request.url.path() == "/chat/runs/original")
+    );
     let failure = result.unwrap_err();
     assert!(failure.is_clean_local_cancel());
     assert_eq!(failure.partial.cancel_context_not_saved, Some(Some(false)));

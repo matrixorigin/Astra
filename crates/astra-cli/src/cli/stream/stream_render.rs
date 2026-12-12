@@ -436,7 +436,7 @@ pub(crate) fn tool_output_event_text(_tool: &str, output: &str) -> String {
 /// Extract a server-authored task-board projection from an accepted SSE
 /// event. The payload is validated at the TUI projection boundary; this
 /// transport step only recognizes the versioned event envelope.
-fn work_task_board_update_from_server_event(event: &Value) -> Option<Value> {
+pub(crate) fn work_task_board_update_from_server_event(event: &Value) -> Option<Value> {
     (event.get("type").and_then(Value::as_str)
         == Some(astra_server_types::WORK_TASK_BOARD_UPDATE_EVENT_TYPE))
     .then(|| event.get("task_board_update").cloned())

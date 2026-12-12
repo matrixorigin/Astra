@@ -1,8 +1,5 @@
 //! Observe an already admitted interactive Run. This lane has no tool executor.
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 
 use astra_server_types::{SessionRunLifecycleStatus, SessionRunTreeSnapshot};
 use astra_thin_client::{ThinClient, ThinClientError, sse::RunStreamFrame};
@@ -71,6 +68,11 @@ impl ReconnectProjection<'_> {
         event: &serde_json::Value,
         indexed: bool,
     ) -> Result<(), String> {
+        if let Some(update) =
+            crate::cli::stream::stream_render::work_task_board_update_from_server_event(event)
+        {
+            return self.send(StreamEvent::WorkTaskBoardUpdate(update)).await;
+        }
         // Only pass presentation facts to the shared SSE parser. Tool and
         // interaction work must never reach an executor from replay.
         let effects = dispatch_chat_turn_sse_event_block(
@@ -267,13 +269,6 @@ async fn reconcile_descendant_waits(
     Ok(!tree.truncated)
 }
 
-fn unconfirmed_tool_hint(projection: &ReconnectProjection<'_>) -> String {
-    format!(
-        "A local tool result could not be confirmed after reconnecting. The session may still be waiting for it. {}",
-        projection.stop_hint,
-    )
-}
-
 async fn retry_after_disconnect(delay: &mut Duration) {
     tokio::time::sleep(crate::cli::edge_lifecycle::jitter(*delay)).await;
     *delay = (*delay * 2).min(Duration::from_secs(5));
@@ -358,7 +353,7 @@ async fn observe(
     let mut paused = false;
     let mut usage = None;
     let mut checked_interactions_through = 0;
-    let mut pending_tools = HashMap::<String, HashSet<String>>::new();
+    let mut queried_descendant_waits = false;
     loop {
         if let Some(run) = projection.take_pending_run_if_ready() {
             return Ok(run);
@@ -413,27 +408,14 @@ async fn observe(
             if wait.is_zero() {
                 break;
             }
-            let (frame, timed_out) = if connected && projection.pending_explain.is_none() {
-                match tokio::time::timeout_at(idle_deadline, stream.next()).await {
-                    Ok(frame) => (frame, false),
-                    Err(_) => (None, true),
-                }
+            let deadline = if connected && projection.pending_explain.is_none() {
+                idle_deadline
             } else {
-                match tokio::time::timeout(wait, stream.next()).await {
-                    Ok(frame) => (frame, false),
-                    Err(_) => (None, true),
-                }
+                tokio::time::Instant::now() + wait
             };
-            let Some(frame) = frame else {
-                if timed_out
-                    && connected
-                    && projection.pending_explain.is_none()
-                    && pending_tools.values().any(|requests| !requests.is_empty())
-                {
-                    return Err(unconfirmed_tool_hint(projection));
-                }
-                // EOF only ends this attachment. Keep the durable tool request and
-                // committed cursor for a read-only reattachment of the same run.
+            let Ok(Some(frame)) = tokio::time::timeout_at(deadline, stream.next()).await else {
+                // EOF or idle ends the attachment, not the Run. Tool-card
+                // events are optional and their absence proves no outcome.
                 break;
             };
             idle_deadline = tokio::time::Instant::now() + Duration::from_secs(45);
@@ -471,7 +453,8 @@ async fn observe(
                 if event["session_id"] != session_id || event["run_id"] != run_id {
                     return Err("The Server returned a different task while reconnecting.".into());
                 }
-                if !connected {
+                if !queried_descendant_waits {
+                    queried_descendant_waits = true;
                     let tree_complete = reconcile_descendant_waits(
                         &api,
                         &token,
@@ -487,8 +470,8 @@ async fn observe(
                             "child task snapshot unavailable or truncated; relying on observed interactions"
                         );
                     }
-                    connected = true;
                 }
+                connected = true;
                 continue;
             }
             let event_run = event["run_id"].as_str();
@@ -627,44 +610,21 @@ async fn observe(
                         .unwrap_or(0);
                 }
             }
-            match kind {
-                Some("tool_request") if projection.pending_explain.is_none() => {
-                    if let (Some(owner), Some(request_id)) =
-                        (event_run, event["request_id"].as_str())
-                        && !request_id.is_empty()
-                    {
-                        pending_tools
-                            .entry(owner.to_owned())
-                            .or_default()
-                            .insert(request_id.to_owned());
-                    }
+            if !child_event && kind == Some("tool_call_end") {
+                for completion in recovered_tool_completion_events(&event) {
+                    projection.send(completion).await?;
                 }
-                Some("tool_call_end") => {
-                    // A root replay can omit run_id on the result envelope.
-                    // Live descendant events carry an explicit owner.
-                    if let Some(requests) = pending_tools.get_mut(event_run.unwrap_or(run_id))
-                        && let Some(call_id) = event["call_id"].as_str()
-                    {
-                        requests.remove(call_id);
-                    }
-                    if !child_event {
-                        for completion in recovered_tool_completion_events(&event) {
-                            projection.send(completion).await?;
-                        }
-                    }
-                }
-                Some("run_finished" | "run_resumed") => {
-                    if let Some(owner) = event_run {
-                        pending_tools.remove(owner);
-                    }
-                }
-                _ => {}
             }
             if child_event {
                 continue;
             }
             match kind {
-                Some("warning" | "user_intent_applied" | "user_intent_returned") => {
+                Some(
+                    "warning"
+                    | "user_intent_applied"
+                    | "user_intent_returned"
+                    | "work_task_board_update",
+                ) => {
                     if matches!(auth, AdmittedAuth::Owner(owner) if !owner.is_current()) {
                         return Err("The account changed while reconnecting.".into());
                     }
@@ -853,7 +813,8 @@ pub(super) async fn recover_interactive_attempt(
             if let Some(run) = projection.take_pending_run() {
                 Ok(run)
             } else {
-                let deadline = tokio::time::Instant::now() + crate::cli::stream::streaming_types::INTERACTIVE_CANCEL_TIMEOUT;
+                dispatch.ui.show_status("Stop requested. Waiting for the Server to confirm it…");
+                let deadline = tokio::time::Instant::now() + MAX_OBSERVATION_TIME;
                 match super::turn_facade::cancel_exact_run_settlement(api, dispatch.token, run_id, dispatch.auth_owner, deadline).await {
                 Ok(receipt) if receipt.status == Some(DurableRunTerminalStatus::Cancelled) => {
                     failure.partial.remote_cancel_required = false;
@@ -871,7 +832,10 @@ pub(super) async fn recover_interactive_attempt(
                         Err(_) => projection.take_pending_run().ok_or_else(|| "The original task settled, but its result could not be read. Use /resume to inspect its history.".into()),
                     }
                 }
-                Err(error) => Err(format!("Stop could not be confirmed for the original task: {error}")),
+                Err(error) => {
+                    tracing::debug!(%error, run_id, "could not confirm reconnect stop");
+                    Err(format!("The Server did not confirm the stop request. {}", projection.stop_hint))
+                },
                 }
             }
         }

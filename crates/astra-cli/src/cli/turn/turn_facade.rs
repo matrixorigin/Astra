@@ -120,7 +120,11 @@ pub(super) async fn cancel_exact_run_settlement(
                 api.cancel_run(Some(&attempt_token), run_id).await
             }
         };
-        match tokio::time::timeout_at(deadline, request).await {
+        let attempt_deadline = deadline.min(
+            tokio::time::Instant::now()
+                + crate::cli::stream::streaming_types::INTERACTIVE_CANCEL_TIMEOUT,
+        );
+        match tokio::time::timeout_at(attempt_deadline, request).await {
             Ok(Ok(response)) => {
                 if response.get("run_id").and_then(serde_json::Value::as_str) != Some(run_id) {
                     return Err(
@@ -198,7 +202,7 @@ pub(super) async fn cancel_exact_run_settlement(
                 }
             },
             Err(_) => {
-                return Err(format!("exact-run cancellation timed out for run {run_id}"));
+                last_error = Some("request timed out".to_owned());
             }
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
