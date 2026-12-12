@@ -1481,7 +1481,10 @@ mod tests {
                 .unwrap(),
             content
         );
-        assert!(replacement.len() < content.len() / 5);
+        assert!(
+            replacement.chars().count()
+                <= astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS
+        );
     }
 
     #[test]

@@ -2640,7 +2640,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let _guard = JournalDirGuard::new(temp.path());
         let session_id = format!("inline-read-file-{}", uuid::Uuid::new_v4());
-        let content = "line\n".repeat(1_200);
+        let line = "line\n";
+        let content =
+            line.repeat(astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS / line.len() + 1);
         let inline = astra_turn_core::tool_result_sanitize::truncate_tool_result_for_model(
             "read_file",
             &content,

@@ -2922,7 +2922,12 @@ mod tests {
     fn ranged_read_reuses_safe_small_file_view_when_auto_expand_exceeds_budget() {
         let dir = tempfile::tempdir().unwrap();
         let mut raw = (0..100)
-            .map(|i| format!("line {i}: {}\r\n", "x".repeat(48)))
+            .map(|i| {
+                format!(
+                    "line {i}: {}\r\n",
+                    "x".repeat(DEFAULT_READ_FILE_RESULT_CHARS / 100)
+                )
+            })
             .collect::<String>();
         raw.push_str("-----BEGIN PRIVATE KEY-----\r\nprivatebody\r\n-----END PRIVATE KEY-----\r\nlast\r\n\r\n");
         assert!(raw.len() < 16_384);

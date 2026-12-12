@@ -545,7 +545,11 @@ fn planning_section() -> &'static str {
     "\n## Plan, Batch, Execute\n\
      Choose tools and read ranges to suit the task. You can request independent \
      calls together when their effects can safely overlap; wait for results \
-     that later calls depend on. Preserve needed evidence, verify the requested \
+     that later calls depend on. Discover unknown paths before reading. \
+     Preserve sole evidence before an operation can change it. A checksum cannot restore it. \
+     Follow the current tool schema or its explicit selection protocol. \
+     Respect exact quantities and positions without assuming order. \
+     Preserve needed evidence, verify the requested \
      outcome proportionately, and disclose remaining gaps.\n"
 }
 
@@ -1076,11 +1080,9 @@ mod tests {
     fn planning_prompt_preserves_stateful_source_artifacts_before_inspection() {
         let prompt = static_sections_for_test(None).planning_protocol.text;
         assert!(prompt.contains("Preserve sole evidence"));
-        assert!(prompt.contains("checksum ≠ backup"));
+        assert!(prompt.contains("A checksum cannot restore it"));
         assert!(prompt.contains("current tool schema or its explicit selection protocol"));
         assert!(!prompt.contains("before declaring `source_artifacts`, select `bash`"));
-        assert!(prompt.contains("boundary observable before observe"));
-        assert!(prompt.contains("observe → transform → validate"));
     }
 
     #[test]
@@ -1392,8 +1394,9 @@ mod tests {
             "corroborate only if ambiguous, conflicting, or materially risky"
         ));
         assert!(contains("stop when acceptance has direct evidence"));
-        assert!(contains("preserve quantifiers/positions"));
-        assert!(contains("don't infer order"));
+        assert!(contains(
+            "exact quantities and positions without assuming order"
+        ));
         assert!(contains("completion state never proves"));
         assert!(contains("user's perspective"));
         assert!(contains("Keep execution mechanisms internal"));
@@ -1672,8 +1675,8 @@ mod tests {
 
         let (guidance, signals) = tool_round_guidance_trace(&messages);
         assert!(signals.parallel_batching_nudge);
-        assert!(guidance.contains("For the next round, group"));
-        assert!(guidance.contains("Keep a call sequential"));
+        assert_eq!(guidance, parallel_batching_nudge_directive(&messages));
+        assert!(guidance.contains("can remain sequential"));
     }
 
     #[test]

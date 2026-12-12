@@ -8,7 +8,7 @@
 //!   * `cp-compression-roundtrip` — oversized JSON / listing / raw blobs
 //!     compress to within budget, preserve structure, carry the marker
 //!   * `cp-oversized-single-message` — 500K raw content flows through
-//!     sanitize + compress + truncate without exceeding `MAX_TOOL_RESULT_CHARS`
+//!     sanitize + compress + truncate within the applicable tool budget
 //!   * `cp-context-assembly-trace-serialize` — full trace struct round-trips
 //!     through JSON preserving all documented fields
 
@@ -124,19 +124,22 @@ fn fallback_compression_preserves_utf8_boundaries() {
 
 #[test]
 fn sanitize_then_compress_for_500k_payload_fits_max() {
-    // Simulate a tool result 10x the hard cap.
-    let raw: String = "A".repeat(500_000);
-    let sanitized = tool_result_content_for_model("read_file", &raw);
-    assert!(
-        sanitized.len() <= MAX_TOOL_RESULT_CHARS,
-        "sanitize did not enforce MAX_TOOL_RESULT_CHARS: len={}",
-        sanitized.len()
-    );
-
-    // Semantic compressor on the already-sanitized payload is still useful
-    // (it can recover structure when the truncator left head + tail slices).
-    let compressed = compress_with_default_budget("read_file", &sanitized);
-    assert!(compressed.len() <= sanitized.len());
+    let raw = "A".repeat(500_000);
+    for (tool, limit) in [
+        (
+            "read_file",
+            astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
+        ),
+        ("bash", MAX_TOOL_RESULT_CHARS),
+    ] {
+        let sanitized = tool_result_content_for_model(tool, &raw);
+        assert!(
+            sanitized.chars().count() <= limit,
+            "{tool} exceeded {limit}"
+        );
+        let compressed = compress_with_default_budget(tool, &sanitized);
+        assert!(compressed.chars().count() <= sanitized.chars().count());
+    }
 }
 
 // ─── cp-context-assembly-trace-serialize ──────────────────────────────────

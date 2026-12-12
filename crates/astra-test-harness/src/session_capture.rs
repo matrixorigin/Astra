@@ -1435,36 +1435,16 @@ fn event_type(value: &serde_json::Value) -> Option<&str> {
 
 fn is_step_event_type(value: &serde_json::Value) -> bool {
     value.get("artifact_kind").and_then(|kind| kind.as_str()) == Some("step_event")
-        || matches!(
-            event_type(value),
-            Some(
-                "StepCreated"
-                    | "StepAssigned"
-                    | "StepStarted"
-                    | "StepCompleted"
-                    | "StepIncomplete"
-                    | "StepEvaluated"
-                    | "StepFailed"
-                    | "StepRetried"
-                    | "LlmRoundStarted"
-                    | "LlmRoundCompleted"
-                    | "LlmRoundFailed"
-                    | "ToolCallStarted"
-                    | "ToolCallCompleted"
-                    | "ToolCallFailed"
-                    | "ToolCallSkipped"
-                    | "ToolsConverged"
-                    | "CheckpointSaved"
-                    | "CheckpointRestored"
-                    | "MemoryRetrieved"
-                    | "MemoryRecorded"
-                    | "MemoryGovernanceApplied"
-                    | "CompactionFired"
-                    | "StallDetected"
-                    | "DivergenceDetected"
-                    | "RetryScheduled"
-            )
-        )
+        || ["event_type", "type"].into_iter().any(|key| {
+            let Some(kind) = value.get(key).and_then(serde_json::Value::as_str) else {
+                return false;
+            };
+            use astra_pipeline::step_protocol::StepEventType;
+            use serde::de::value::StrDeserializer;
+
+            StepEventType::deserialize(StrDeserializer::<serde::de::value::Error>::new(kind))
+                .is_ok()
+        })
 }
 
 /// Stable identity for the current step-event protocol. Legacy session
@@ -1637,6 +1617,10 @@ fn event_identity_key(value: &serde_json::Value) -> String {
 }
 
 fn valid_step_event_shape(value: &serde_json::Value) -> bool {
+    // The journal reader and the typed step decoder must agree on the event.
+    if event_type(value) != value.get("event_type").and_then(serde_json::Value::as_str) {
+        return false;
+    }
     let Ok(event) =
         serde_json::from_value::<astra_pipeline::step_protocol::StepEvent>(value.clone())
     else {
@@ -1836,8 +1820,9 @@ pub fn load_session_from_path_with_caps(
         }
         match serde_json::from_str::<serde_json::Value>(line) {
             Ok(v) => {
+                let is_step = is_step_event_type(&v);
                 let raw_logical = logical_event(&v);
-                if is_step_event_type(raw_logical) && event_timestamp(raw_logical).is_none() {
+                if is_step && event_timestamp(raw_logical).is_none() {
                     // StepEvent's u64 representation admits timestamps that
                     // the invocation time domain cannot represent. Reject
                     // them here instead of silently losing them during scope.
@@ -1845,7 +1830,7 @@ pub fn load_session_from_path_with_caps(
                     integrity_errors = integrity_errors.saturating_add(1);
                     continue;
                 }
-                if is_step_event_type(raw_logical)
+                if is_step
                     && (event_id(raw_logical).is_none() || !valid_step_event_shape(raw_logical))
                 {
                     // Step-event evidence is a typed production artifact. A
@@ -1855,9 +1840,7 @@ pub fn load_session_from_path_with_caps(
                     skipped = skipped.saturating_add(1);
                     continue;
                 }
-                if !is_step_event_type(raw_logical)
-                    && !legacy_event_is_valid(raw_logical, session_id)
-                {
+                if !is_step && !legacy_event_is_valid(raw_logical, session_id) {
                     skipped = skipped.saturating_add(1);
                     continue;
                 }
@@ -2712,6 +2695,9 @@ mod tests {
             r#"{}"#,
             r#"42"#,
             r#"{"event_type":17}"#,
+            r#"{"type":"turn","ts":"2026-08-09T00:00:03Z","turn":3,"event_type":"StepStarted","event_id":"e","run_id":"r","step_id":"s","created_at":1,"caused_by":[]}"#,
+            r#"{"artifact_kind":"step_event","payload":{"type":"turn","event_type":"StepStarted","event_id":"e","run_id":"r","step_id":"s","created_at":1,"caused_by":[]}}"#,
+            r#"{"artifact_kind":"step_event","payload":{"type":"turn","ts":"2026-08-09T00:00:02Z","turn":2}}"#,
             r#"{"type":"turn","ts":"2026-08-09T00:00:01Z","session_id":"invalid-envelope","turn":1}"#,
         ]
         .join("\n");
@@ -2720,7 +2706,7 @@ mod tests {
         let capture = load_session_from_path("invalid-envelope", &path).unwrap();
         assert_eq!(capture.events.len(), 1);
         assert_eq!(capture.count_events("turn"), 1);
-        assert_eq!(capture.skipped_lines, 3);
+        assert_eq!(capture.skipped_lines, 6);
     }
 
     #[test]
@@ -3257,12 +3243,16 @@ mod tests {
         let path = dir.path().join("step_events.jsonl");
         let body = [
             r#"{"event_id":"step-1","schema_version":2,"artifact_kind":"step_event","payload":{"event_id":"step-1","run_id":"run-1","event_type":"StepStarted","step_id":"step-1","caused_by":[],"created_at":1,"payload":{"trace_context":{"round_index":0,"run_id":"run-1"}}}}"#,
+            r#"{"schema_version":2,"artifact_kind":"step_event","payload":{"event_id":"plan-1","run_id":"run-1","event_type":"StepPlanPrepared","step_id":"step-1","caused_by":["step-1"],"created_at":2}}"#,
+            r#"{"event_id":"plan-2","run_id":"run-1","event_type":"StepPlanPrepared","step_id":"step-1","caused_by":["step-1"],"created_at":3}"#,
             r#"{"event_id":"tool-1","schema_version":2,"artifact_kind":"step_event","payload":{"event_id":"tool-1","run_id":"run-1","event_type":"ToolCallCompleted","step_id":"step-1","caused_by":["step-1"],"created_at":2,"payload":{"tool_name":"memory","call_id":"call-1","cached":true,"is_error":false}}}"#,
         ]
         .join("\n");
         std::fs::write(&path, body).unwrap();
 
         let capture = load_session_from_path("current", &path).unwrap();
+        assert_eq!(capture.skipped_lines, 0);
+        assert_eq!(capture.count_events("StepPlanPrepared"), 2);
         assert_eq!(capture.count_events("StepStarted"), 1);
         assert_eq!(capture.tools_invoked(), vec!["memory"]);
 

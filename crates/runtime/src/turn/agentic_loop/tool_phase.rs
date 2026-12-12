@@ -3888,11 +3888,11 @@ mod tests {
             &mut host,
             &state,
             &[json!({
-                "id":"call-reflect", "type":"function", "function":{"name":"reflect", "arguments":"{\"facet\":\"errors\"}"}
+                "id":"call-reflect", "type":"function", "function":{"name":"reflect", "arguments":"{\"facet\":\"errors\",\"horizon\":\"now\"}"}
             })],
         );
         let result = executor
-            .execute_with_metadata("reflect", &json!({"facet":"errors"}))
+            .execute_with_metadata("reflect", &json!({"facet":"errors","horizon":"now"}))
             .await;
         assert!(!result.is_error, "{result:?}");
         assert!(
