@@ -1074,8 +1074,11 @@ fn lock_workspace(dir: &Path) -> std::io::Result<std::fs::File> {
         Err(error) => return Err(error),
     };
     if created {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         sync_parent_dir(&lock_path)?;
     }
     file.lock_exclusive()?;
@@ -1117,14 +1120,17 @@ fn commit_workspace_unlocked(
     let tmp_path = path.with_extension("yaml.tmp");
     {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&tmp_path)?;
-        // Set restrictive permissions (0o600) before writing sensitive session data
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Set restrictive permissions (0o600) before writing sensitive session data
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         let mut writer = std::io::BufWriter::new(file);
         writer.write_all(yaml.as_bytes())?;
         writer.flush()?;
@@ -1220,11 +1226,35 @@ pub(crate) fn validated_workspace_dir_for_owner(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
 }
 
+#[cfg(unix)]
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
     std::fs::File::open(parent)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(parent)?
+        .sync_all()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let _ = path;
+    Ok(())
 }
 
 fn sync_workspace_commit_parent(path: &Path) -> std::io::Result<()> {
@@ -2213,12 +2243,16 @@ mod tests {
         std::fs::create_dir_all(&sessions_dir).unwrap();
         let _guard = JournalDirGuard::new(&sessions_dir);
         let sid = "workspace-summary-unreadable";
-        std::fs::create_dir_all(crate::session_journal::journal_file_path(sid)).unwrap();
+        let journal_path = crate::session_journal::journal_file_path(sid);
+        std::fs::create_dir_all(&journal_path).unwrap();
+        let expected = std::fs::read_to_string(&journal_path)
+            .expect_err("directory journal path should not be readable")
+            .kind();
 
         let error = extract_last_compact_summary(sid)
             .expect_err("directory journal path should surface an error");
 
-        assert_eq!(error.kind(), std::io::ErrorKind::IsADirectory);
+        assert_eq!(error.kind(), expected);
     }
 
     #[test]

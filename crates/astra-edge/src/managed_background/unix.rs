@@ -2861,7 +2861,7 @@ mod tests {
     const HOLD_CONNECTED_ENV: &str = "ASTRA_EDGE_TEST_HOLD_CONNECTED";
     const HOLD_DELAY_ENV: &str = "ASTRA_EDGE_TEST_HOLD_DELAY_MS";
     const HOLD_READY_DELAY_ENV: &str = "ASTRA_EDGE_TEST_HOLD_READY_DELAY_MS";
-    const HOLDER_TEST: &str = "managed_background::tests::runner_lock_holder";
+    const HOLDER_TEST: &str = "managed_background::unix::tests::runner_lock_holder";
     const HOLDER_READY: &str = "astra-edge-test-holder-ready";
 
     /// Does nothing in a normal run. Other tests start this binary with only

@@ -32,19 +32,30 @@ jobs:
             target: x86_64-unknown-linux-musl
             suffix: linux-amd64
             features: astra-cli/release-vendored-openssl
+            exe_suffix: ''
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             suffix: linux-arm64
             features: astra-cli/release-vendored-openssl
+            exe_suffix: ''
           - os: macos-15-intel
             target: x86_64-apple-darwin
             suffix: darwin-amd64
             features: astra-cli/release-vendored-openssl
+            exe_suffix: ''
           - os: macos-15
             target: aarch64-apple-darwin
             suffix: darwin-arm64
             features: astra-cli/release-vendored-openssl
+            exe_suffix: ''
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            suffix: windows-amd64
+            features: astra-cli/release-vendored-openssl
+            exe_suffix: .exe
 
+    env:
+      RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static -C link-arg=/STACK:8388608' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -90,6 +101,10 @@ jobs:
           sudo apt-get "${apt_options[@]}" update
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends musl-tools
 
+      - name: Set up MSVC development environment
+        if: ${{ runner.os == 'Windows' }}
+        uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+
       - name: Build client candidates
         shell: bash
         env:
@@ -128,14 +143,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/ci/probe_edge_tls.py "target/${{ matrix.target }}/release/astra-edge"
+          python3 scripts/ci/probe_edge_tls.py "target/${{ matrix.target }}/release/astra-edge${{ matrix.exe_suffix }}"
 
       - name: Execute client candidates
         shell: bash
         run: |
           set -euo pipefail
           for binary in astra astra-edge; do
-            candidate="target/${{ matrix.target }}/release/${binary}"
+            candidate="target/${{ matrix.target }}/release/${binary}${{ matrix.exe_suffix }}"
             reported_version="$("${candidate}" --version)"
             expected_version="${binary} ${RELEASE_VERSION}"
             if [ "${reported_version}" != "${expected_version}" ]; then
@@ -155,6 +170,15 @@ jobs:
               done
             fi
           done
+
+      - name: Verify portable Windows imports
+        if: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check_windows_binary_dependencies.py \
+            "target/${{ matrix.target }}/release/astra.exe" \
+            "target/${{ matrix.target }}/release/astra-edge.exe"
 
       - name: Verify Darwin session execution lease contract
         if: ${{ contains(matrix.target, 'apple-darwin') }}
@@ -186,14 +210,15 @@ jobs:
           mkdir -p "${package_dir}"
           for binary in astra astra-edge; do
             install -m 0755 \
-              "target/${{ matrix.target }}/release/${binary}" \
-              "${package_dir}/${binary}"
+              "target/${{ matrix.target }}/release/${binary}${{ matrix.exe_suffix }}" \
+              "${package_dir}/${binary}${{ matrix.exe_suffix }}"
           done
           install -m 0644 LICENSE "${package_dir}/LICENSE"
           archive="astra-v${RELEASE_VERSION}-${{ matrix.suffix }}.tar.gz"
           source_date_epoch="$(git show -s --format=%ct "${RELEASE_SOURCE_SHA}")"
           python3 scripts/create_reproducible_release_archive.py \
-            "${package_dir}" "dist/${archive}" "${source_date_epoch}"
+            "${package_dir}" "dist/${archive}" "${source_date_epoch}" \
+            --exe-suffix "${{ matrix.exe_suffix }}"
           (cd dist && checksum_file "${archive}" > "${archive}.sha256")
 
       - name: Upload client candidate

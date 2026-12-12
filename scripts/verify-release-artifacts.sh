@@ -37,6 +37,7 @@ expected=(
     "linux-arm64"
     "darwin-amd64"
     "darwin-arm64"
+    "windows-amd64"
 )
 
 shopt -s nullglob
@@ -83,8 +84,12 @@ for suffix in "${expected[@]}"; do
     # LC_ALL pins the comparison to C byte order: under UTF-8 locales collation
     # is case-insensitive and would reorder the members, rejecting valid sets.
     members="$(tar -tzf "$archive" | LC_ALL=C sort)"
-    if [[ "$members" != $'LICENSE\nastra\nastra-edge' ]]; then
-        echo "$archive must contain exactly astra, astra-edge, and LICENSE at its root" >&2
+    expected_members=$'LICENSE\nastra\nastra-edge'
+    if [[ "$suffix" == windows-* ]]; then
+        expected_members=$'LICENSE\nastra-edge.exe\nastra.exe'
+    fi
+    if [[ "$members" != "$expected_members" ]]; then
+        echo "$archive must contain exactly the platform binaries and LICENSE at its root" >&2
         printf '%s\n' "$members" >&2
         exit 1
     fi
