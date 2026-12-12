@@ -16791,16 +16791,11 @@ impl AgenticRunLifecycleService {
                 // Background notifications reach the next model decision via
                 // the required runtime lane, after the preceding exchange.
                 facts.messages.clear();
-                if let Some(goal) = canonical_turn.as_ref().and_then(|admission| {
-                    admission
-                        .prior_messages
-                        .iter()
-                        .rev()
-                        .filter(|message| astra_turn_types::is_human_user_message(message))
-                        .filter_map(astra_turn_core::prompt_facing::extract_text_content)
-                        .find(|text| !text.trim().is_empty())
-                }) {
-                    facts.original.user_intent = goal;
+                if let Some(admission) = canonical_turn.as_ref() {
+                    let goal = astra_turn_core::view::extract_latest_user_query(&admission.prior_messages);
+                    if !goal.trim().is_empty() {
+                        facts.original.user_intent = goal;
+                    }
                 }
             }
             self.validate_optional_tool_availability(

@@ -456,10 +456,12 @@ The immutable Run opening owns the submitted text and image parts. Conversation
 and transcript reads expose the original text and an optional positive
 `image_count`, including when the text is empty. Transcript rows never duplicate
 image bytes. A background wake with neither text nor images produces no user row.
-The handoff retains
-the loop's current input, which steering may replace, without another audit-input
-copy. Restore reads the original text from that verified opening. The payload
-has no compatibility path for retired Controller reservations or duplicate input.
+An image-only message still starts a human turn. Retrieval, background updates,
+and intent judgments respect that boundary even when the message has no text.
+The handoff retains the loop's current input, which steering may replace,
+without another audit-input copy. Restore reads the original text from that
+verified opening. The payload has no compatibility path for retired Controller
+reservations or duplicate input.
 
 Original execution facts also retain the original TurnGuard. Its owning module
 validates both checkpoint serialization and restoration; recovery does not import

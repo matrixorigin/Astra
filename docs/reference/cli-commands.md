@@ -12,7 +12,8 @@ While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
 the attachment confirmation before sending or pasting another image. The
 composer shows the attachment count separately from the editable text.
 Ctrl+X removes all attached images and cancels a pending paste, keeping your text.
-Ctrl+C discards the draft and cancels any pending clipboard read.
+Esc closes an open completion menu first. When the draft has focus, Esc or
+Ctrl+C discards it and cancels any pending clipboard read.
 
 On Linux, Astra uses `wl-paste` in a Wayland session and `xclip` on X11.
 If the selected clipboard has an invalid or oversized image, Astra reports

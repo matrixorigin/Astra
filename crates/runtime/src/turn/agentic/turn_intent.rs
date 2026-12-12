@@ -58,17 +58,21 @@ pub(crate) fn build_turn_intent_judge_context(
         if astra_turn_types::is_runtime_owned_message(entry) {
             continue;
         }
-        let Some(role) = entry.get("role").and_then(Value::as_str) else {
-            continue;
-        };
-        let Some(content) = astra_turn_core::prompt_facing::extract_text_content(entry) else {
-            continue;
-        };
-        let content = content.trim();
-        if content.is_empty() {
-            continue;
+        // A human turn bounds the exchange even when it has no text or reply.
+        if astra_turn_types::is_human_user_message(entry) {
+            prior_user_message = astra_turn_core::prompt_facing::extract_text_content(entry)
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(bounded_message);
+            break;
         }
-        if role == "assistant" && prior_assistant_message.is_none() {
+        if entry["role"] == "assistant"
+            && prior_assistant_message.is_none()
+            && let Some(text) = astra_turn_core::prompt_facing::extract_text_content(entry)
+            && !text.trim().is_empty()
+        {
+            let content = text.trim();
             prior_assistant_message = Some(bounded_message(content));
             if let Ok(prefix) = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(messages[..=index].to_vec())
                 && prefix.last().is_some_and(|message| {
@@ -77,11 +81,6 @@ pub(crate) fn build_turn_intent_judge_context(
                 }) {
                 feedback_response = Some(astra_turn_types::FeedbackResponseReference::from_canonical_prefix(prefix));
             }
-            continue;
-        }
-        if astra_turn_types::is_human_user_message(entry) && prior_assistant_message.is_some() {
-            prior_user_message = Some(bounded_message(content));
-            break;
         }
     }
     let source = owner.map(|(message_index, message_text)| {
@@ -244,6 +243,39 @@ mod tests {
         );
 
         assert_eq!(ctx.loaded_workflow_execution_topology, None);
+    }
+
+    #[test]
+    fn image_only_turn_bounds_the_previous_exchange_even_without_a_reply() {
+        use serde_json::json;
+        for answered in [false, true] {
+            let mut messages = vec![
+                json!({"role":"user","content":"old objective"}),
+                json!({"role":"assistant","content":"old answer"}),
+                json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}]}),
+            ];
+            if answered {
+                messages.push(json!({"role":"assistant","content":"image description"}));
+            }
+            messages.push(json!({"role":"user","content":"continue"}));
+            let context = build_turn_intent_judge_context(
+                &messages,
+                "continue",
+                "continue",
+                3,
+                &[],
+                &Default::default(),
+            );
+            assert_eq!(context.prior_user_message, None);
+            assert_eq!(
+                context.prior_assistant_message.as_deref(),
+                answered.then_some("image description")
+            );
+            assert_eq!(
+                context.source.unwrap().feedback_response.is_some(),
+                answered
+            );
+        }
     }
 
     #[test]

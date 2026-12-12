@@ -1224,6 +1224,7 @@ fn mock_model_catalog_entry(name: &str) -> Value {
         "access_label": "Self-hosted",
         "execution_placement": "server",
         "name": name,
+        "supports_image_input": name == "mock-model",
         "provider": "mock",
         "description": null,
         "is_active": true,

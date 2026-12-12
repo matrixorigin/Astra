@@ -11167,17 +11167,6 @@ pub(crate) async fn run_tui_session(
                             continue;
                         }
                         let draft_focused = !bottom_pane.has_active_view() && !bottom_pane.composer.is_history_search_active();
-                        if draft_focused && (key.code == crossterm::event::KeyCode::Esc ||
-                            (key.code == crossterm::event::KeyCode::Char('c') && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)))
-                            && (bottom_pane.composer.has_visible_images() || bottom_pane.composer.image_read_pending())
-                        {
-                            bottom_pane.composer.clear_draft();
-                            chat_widget.commit_system(history_cell::system::SystemCell::info("Draft and attached images discarded."));
-                            let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                            flush_chat_widget(&mut guard, &mut chat_widget, width);
-                            frame_requester.schedule_frame();
-                            continue;
-                        }
                         if draft_focused && matches!(key.code, crossterm::event::KeyCode::Char('v'))
                             && key.modifiers.intersects(
                                 crossterm::event::KeyModifiers::CONTROL
