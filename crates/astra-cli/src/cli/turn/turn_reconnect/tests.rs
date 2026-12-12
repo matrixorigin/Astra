@@ -155,38 +155,42 @@ async fn reattach_checks_the_live_interaction_before_returning_control() {
 }
 
 #[tokio::test]
-async fn reattach_confirms_observed_child_wait_when_run_tree_is_unavailable() {
-    let server = MockServer::start().await;
+async fn failed_or_pending_child_read_cannot_block_root_recovery() {
     let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
-    let request = json!({
-        "type":"approval_required", "session_id":"child-session", "run_id":"child",
-        "request_id":"approval-before-tool"
-    });
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/root/stream"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            format!("data: {binding}\n\ndata: {request}\n\n"),
-            "text/event-stream",
-        ))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/chat/runs/child"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "run_id":"child", "session_id":"child-session",
-            "status":"waiting", "waiting_for":"tool_approval"
-        })))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let api = ThinClient::new(&server.uri(), None).unwrap();
-    let result = observe(&api, "session", "root", &AdmittedAuth::new("test", None)).await;
-    assert!(
-        matches!(result, Err(reason) if reason.contains("A child task is waiting for your approval")
-        && reason.contains("session cancel session") && reason.contains("--resume session"))
-    );
+    let request = json!({"type":"approval_required","session_id":"child-session","run_id":"child"});
+    let done = json!({"type":"run_finished","index":0,"run_id":"root","status":"completed","owner_generation":1});
+    for delay in [Duration::ZERO, Duration::from_secs(30)] {
+        let server = MockServer::start().await;
+        // Closing the first attachment gives the lookup a chance to start
+        // during backoff. The next attachment must not wait for that lookup.
+        for event in [&request, &done] {
+            Mock::given(method("GET"))
+                .and(path("/chat/runs/root/stream"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(
+                    format!("data: {binding}\n\ndata: {event}\n\n"),
+                    "text/event-stream",
+                ))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/chat/runs/child"))
+            .respond_with(ResponseTemplate::new(503).set_delay(delay))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let api = ThinClient::new(&server.uri(), None).unwrap();
+        let run = tokio::time::timeout(
+            Duration::from_secs(5),
+            observe(&api, "session", "root", &AdmittedAuth::new("test", None)),
+        )
+        .await
+        .expect("child read blocked the root")
+        .unwrap();
+        assert_eq!(run.terminal.status, DurableRunTerminalStatus::Completed);
+    }
 }
 
 #[tokio::test]
@@ -375,6 +379,20 @@ async fn a_live_child_approval_uses_the_root_session_stop_action() {
     );
 }
 
+fn explain_publication(run_id: &str) -> ArtifactPublicationV1 {
+    ArtifactPublicationV1 {
+        schema_version: 1,
+        run_id: run_id.into(),
+        turn_id: "turn-1".into(),
+        execution_owner_generation: 1,
+        artifact_type: "explain_analyze_snapshot".into(),
+        recorded: true,
+        result: ArtifactPublicationResult::Published {
+            handle: format!("artifact://session/explain-analyze/{}", "a".repeat(64)),
+        },
+    }
+}
+
 #[tokio::test]
 async fn readonly_events_and_explain_publication_survive_root_settlement() {
     use wiremock::matchers::query_param;
@@ -393,17 +411,7 @@ async fn readonly_events_and_explain_publication_survive_root_settlement() {
         "kind":"admission","label":"Semantic admission","transition":"started","elapsed_ms":12
     });
     let done = json!({"type":"run_finished","index":5,"run_id":"root","status":"completed","owner_generation":1});
-    let published = ArtifactPublicationV1 {
-        schema_version: 1,
-        run_id: "root".into(),
-        turn_id: "turn-1".into(),
-        execution_owner_generation: 1,
-        artifact_type: "explain_analyze_snapshot".into(),
-        recorded: true,
-        result: ArtifactPublicationResult::Published {
-            handle: format!("artifact://session/explain-analyze/{}", "a".repeat(64)),
-        },
-    };
+    let published = explain_publication("root");
     let marker = published.to_wire();
     for (cursor, frames) in [
         ("0", vec![&bind, &warning, &applied, &interrupted]),
@@ -447,7 +455,7 @@ async fn readonly_events_and_explain_publication_survive_root_settlement() {
         DurableRunTerminalStatus::Completed
     );
     projection
-        .finish_explain(Some(&recovered.terminal))
+        .finish_explain(Some(&recovered.terminal), &mut UsageAttribution::default())
         .await
         .unwrap();
     assert!(
@@ -483,17 +491,7 @@ async fn reconnects_after_post_terminal_disconnect_for_explain_publication() {
         "kind":"admission","label":"Semantic admission","transition":"started","elapsed_ms":12
     });
     let done = json!({"type":"run_finished","index":1,"run_id":"root","status":"completed","owner_generation":1});
-    let published = ArtifactPublicationV1 {
-        schema_version: 1,
-        run_id: "root".into(),
-        turn_id: "turn-1".into(),
-        execution_owner_generation: 1,
-        artifact_type: "explain_analyze_snapshot".into(),
-        recorded: true,
-        result: ArtifactPublicationResult::Published {
-            handle: format!("artifact://session/explain-analyze/{}", "a".repeat(64)),
-        },
-    };
+    let published = explain_publication("root");
     let marker = published.to_wire();
     for (cursor, body) in [
         (
@@ -527,7 +525,7 @@ async fn reconnects_after_post_terminal_disconnect_for_explain_publication() {
     .expect("report publication should be observed within the grace period")
     .unwrap();
     projection
-        .finish_explain(Some(&result.terminal))
+        .finish_explain(Some(&result.terminal), &mut UsageAttribution::default())
         .await
         .unwrap();
 
@@ -570,17 +568,7 @@ async fn post_terminal_401_refreshes_the_admitted_owner_for_explain_publication(
     let binding = json!({"type":"session_info","session_id":"session","run_id":"root"});
     let terminal = json!({"type":"run_finished","run_id":"root","index":0,
         "status":"completed","owner_generation":1});
-    let published = ArtifactPublicationV1 {
-        schema_version: 1,
-        run_id: "root".into(),
-        turn_id: "turn-1".into(),
-        execution_owner_generation: 1,
-        artifact_type: "explain_analyze_snapshot".into(),
-        recorded: true,
-        result: ArtifactPublicationResult::Published {
-            handle: format!("artifact://session/explain-analyze/{}", "a".repeat(64)),
-        },
-    };
+    let published = explain_publication("root");
     let marker = published.to_wire();
     Mock::given(method("GET"))
         .and(path("/chat/runs/root/stream"))
@@ -801,10 +789,17 @@ async fn missing_explain_publication_retries_through_the_grace_and_preserves_res
         "the observer should reattach while the publication grace remains",
     );
     assert_eq!(result.terminal.status, DurableRunTerminalStatus::Completed);
+    let mut attribution = UsageAttribution {
+        primary_attempts: 1,
+        capture_degraded: true,
+        ..Default::default()
+    };
     projection
-        .finish_explain(Some(&result.terminal))
+        .finish_explain(Some(&result.terminal), &mut attribution)
         .await
         .unwrap();
+    assert!(attribution.capture_degraded);
+    assert_eq!(attribution.primary_attempts, 1);
     assert!(matches!(
         rx.try_recv(),
         Ok(StreamEvent::ExplainAnalyzeSnapshot {
@@ -874,7 +869,7 @@ async fn ending_observation_during_report_wait_retains_the_confirmed_terminal() 
         .expect("terminal survives ending observation");
     assert_eq!(run.terminal.status, DurableRunTerminalStatus::Completed);
     projection
-        .finish_explain(Some(&run.terminal))
+        .finish_explain(Some(&run.terminal), &mut UsageAttribution::default())
         .await
         .unwrap();
     assert!(matches!(
@@ -1108,6 +1103,30 @@ enum RecoveryCase {
     StaleRevision,
 }
 
+fn model_attempts(run_id: &str) -> Vec<serde_json::Value> {
+    let mut attempts = vec![];
+    for (round, input, cached, output) in [(0, 4, 0, 1), (1, 13, 3, 6)] {
+        let start = json!({
+            "type":"explain_analyze","schema_version":1,"run_id":run_id,"turn_id":"turn-1",
+            "producer_id":"server-loop","clock_domain_id":"clock-1","kind":"provider_attempt",
+            "index":6+2*round,"round_index":round,"attempt_index":0,"node_id":format!("model-{round}"),
+            "label":"Model request","event_id":format!("start-{round}"),"transition":"started","elapsed_ms":0
+        });
+        let mut end = start.clone();
+        end["index"] = json!(7 + 2 * round);
+        end["event_id"] = json!(format!("end-{round}"));
+        end["transition"] = json!("finished");
+        end["elapsed_ms"] = json!(10);
+        end["start_elapsed_ms"] = json!(0);
+        end["duration_ms"] = json!(10);
+        end["outcome"] = json!("succeeded");
+        end["usage"] = json!({"basis":"provider_exact","fresh_input_tokens":input,
+                "cache_read_tokens":cached,"cache_creation_tokens":0,"output_tokens":output});
+        attempts.extend([start, end]);
+    }
+    attempts
+}
+
 async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::ErrorKind) {
     let failed = case == RecoveryCase::Failed;
     let stop_after_completion = case == RecoveryCase::StoppedAfterCompletion;
@@ -1166,7 +1185,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         true,
     );
     assert!(ledger.validate().is_ok());
-    let rest = [
+    let mut rest = vec![
         binding,
         json!({"type":"run_finished","index":20,"run_id":"child","status":"failed","owner_generation":1}),
         json!({"type":"run_finished","index":2,"run_id":run_id,"status":"paused","owner_generation":1}),
@@ -1175,17 +1194,36 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
             "intent_id":"intent-1","delivery":"guide_current_run","status":"applied",
             "event_index":4,"content":"include details"}),
         json!({"type":"text_done","index":5,"run_id":run_id,"full_text":"Checks finished","partial":failed,"model_item_id":"item-1"}),
+    ];
+    // Only the first model request reached the CLI before detach.
+    let explain =
+        case == RecoveryCase::Completed && failure_kind == astra_core::ErrorKind::StreamTransport;
+    let mut attribution = UsageAttribution::default();
+    if explain {
+        let attempts = model_attempts(run_id);
+        let prefix = attempts[..2]
+            .iter()
+            .map(|fact| astra_turn_types::decode_explain_analyze_wire(fact).unwrap())
+            .collect::<Vec<_>>();
+        attribution = UsageAttribution::from_explain_analyze_events(&prefix, None, true);
+        rest.extend(attempts);
+    }
+    let terminal_index = if explain { 10 } else { 6 };
+    rest.extend([
         usage_frame,
-        json!({"type":"run_finished","index":6,"run_id":run_id,
+        json!({"type":"run_finished","index":terminal_index,"run_id":run_id,
                 "status":if failed {"failed"} else {"completed"},"owner_generation":1,
                 "error":if failed {Some("Execution failed")} else {None},
                 "canonical_context_cursor":conversation.cursor(),
                 "tool_ledger_receipt":if has_ledger {Some(&ledger)} else {None}}),
-    ];
+    ]);
+    if explain {
+        rest.push(explain_publication(run_id).to_wire());
+    }
     Mock::given(method("GET"))
         .and(path(format!("/chat/runs/{run_id}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "session_id":session_id, "run_id":run_id, "status":if failed {"failed"} else {"completed"}, "events_count":7
+            "session_id":session_id, "run_id":run_id, "status":if failed {"failed"} else {"completed"}, "events_count":terminal_index+1
         })))
         .expect(1)
         .mount(&server)
@@ -1231,6 +1269,10 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     }
     let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
     let mut state = SessionState::default();
+    if explain {
+        state.explain = crate::ExplainMode::On;
+    }
+    let sink = std::sync::Arc::new(std::sync::Mutex::new(None));
     state.set_session_id(session_id);
     if case == RecoveryCase::StaleRevision {
         state.server_resume_attachment = Some((
@@ -1277,13 +1319,14 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         semantic_query_override: None,
         turn_start: Instant::now(),
         ui: &mut ui,
-        turn_usage_sink: None,
+        turn_usage_sink: Some(&sink),
         auth_owner: None,
     };
     let detached = TurnAttempt::Completed(Box::new(Err(crate::TurnFailure {
         error: "stream observation interrupted".into(),
         partial: crate::PartialTurnData {
             partial_text: "Checks ".into(),
+            usage_attribution: attribution,
             // The terminal total supersedes these provisional counters.
             prompt_tokens: 4,
             completion_tokens: 1,
@@ -1315,6 +1358,25 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         rendered.try_recv(),
         Ok(StreamEvent::UserIntentApplied { intent_id, .. }) if intent_id == "intent-1"
     ));
+    if explain {
+        assert!(
+            matches!(rendered.try_recv(), Ok(StreamEvent::ExplainAnalyzeRecovery { complete:true, events, .. }) if events.len()==4)
+        );
+        assert!(matches!(
+            rendered.try_recv(),
+            Ok(StreamEvent::ArtifactPublication(_))
+        ));
+        let report = sink.lock().unwrap().take().unwrap();
+        let footer = crate::cli::turn::turn_reporting::project_turn_usage(
+            &report.usage_attribution,
+            report.usage_observed,
+            report.qualified_usage,
+        );
+        assert_eq!(footer.fresh_input_tokens, Some(17));
+        assert_eq!(footer.cache_read_tokens, Some(3));
+        assert_eq!(footer.output_tokens, Some(7));
+        assert_eq!(report.usage_attribution.primary_attempts, 2);
+    }
     assert!(matches!(
         rendered.try_recv(),
         Ok(StreamEvent::RecoveredAnswer { model_item_id: Some(id), text })

@@ -2742,30 +2742,39 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
     let _journey = pty_journey_lock().lock().await;
     let attached = std::sync::Arc::new(tokio::sync::Notify::new());
     let observed = attached.clone();
-    let routes = axum::Router::new().route(
-        "/chat/runs/mock-run-1/stream",
-        get(move || {
-            let observed = observed.clone();
-            async move {
-                observed.notify_one();
-                let binding = serde_json::json!({
-                    "type":"session_info","session_id":"mock-session","run_id":"mock-run-1"
-                });
-                let answer = serde_json::json!({
-                    "type":"text_done","index":0,"run_id":"mock-run-1",
-                    "full_text":"partial answer recovered"
-                });
-                let terminal = serde_json::json!({
-                    "type":"run_finished","index":1,"run_id":"mock-run-1",
-                    "status":"completed","owner_generation":1
-                });
-                (
-                    [("content-type", "text/event-stream")],
-                    format!("data: {binding}\n\ndata: {answer}\n\ndata: {terminal}\n\n"),
-                )
-            }
-        }),
-    );
+    let root = get(move || {
+        let observed = observed.clone();
+        async move {
+            observed.notify_one();
+            let binding = serde_json::json!({
+                "type":"session_info","session_id":"mock-session","run_id":"mock-run-1"
+            });
+            let child = serde_json::json!({
+                "type":"approval_required", "session_id":"mock-child-session",
+                "run_id":"mock-child", "request_id":"old-approval"
+            });
+            let answer = serde_json::json!({
+                "type":"text_done","index":0,"run_id":"mock-run-1",
+                "full_text":"partial answer recovered"
+            });
+            let terminal = serde_json::json!({
+                "type":"run_finished","index":1,"run_id":"mock-run-1",
+                "status":"completed","owner_generation":1
+            });
+            (
+                [("content-type", "text/event-stream")],
+                format!(
+                    "data: {binding}\n\ndata: {child}\n\ndata: {answer}\n\ndata: {terminal}\n\n"
+                ),
+            )
+        }
+    });
+    let routes = axum::Router::new()
+        .route("/chat/runs/mock-run-1/stream", root)
+        .route(
+            "/chat/runs/mock-child",
+            get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
     let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
         .await
         .unwrap();
@@ -2851,13 +2860,15 @@ async fn reconnected_child_approval_offers_an_actionable_stop_command() {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChildPrompt {
     DuringDisconnect,
+    RepeatedDisconnects,
     DuringGap,
     AfterReadFailure,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reconnected_quiet_root_surfaces_child_input_after_another_disconnect() {
+async fn reconnected_root_surfaces_child_input_across_disconnects() {
     check_reconnected_child_prompt(ChildPrompt::DuringDisconnect).await;
+    check_reconnected_child_prompt(ChildPrompt::RepeatedDisconnects).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2892,7 +2903,7 @@ async fn check_reconnected_child_prompt(case: ChildPrompt) {
     let read_after_bind = Arc::new(AtomicBool::new(false));
 
     // The child prompt never appears on the root stream. Wait for a tree
-    // read before interrupting that stream, then leave it silent.
+    // read before the first interruption. Later attachments may fail immediately.
     let run_stream = get(move || {
         let first = streams.fetch_add(1, Ordering::SeqCst) == 0;
         let read = read.clone();
@@ -2900,13 +2911,18 @@ async fn check_reconnected_child_prompt(case: ChildPrompt) {
             let binding =
                 json!({"type":"session_info","session_id":"mock-session","run_id":"mock-run-1"});
             let interruption = stream::once(async move {
-                read.notified().await;
-                match case {
-                    ChildPrompt::DuringDisconnect if first => json!({
-                        "type":"error", "code":"stream_observation_interrupted",
-                        "error_kind":"stream_transport", "run_id":"mock-run-1"
-                    }),
-                    ChildPrompt::DuringGap => json!({
+                if first {
+                    read.notified().await;
+                }
+                match (case, first) {
+                    (ChildPrompt::RepeatedDisconnects, _)
+                    | (ChildPrompt::DuringDisconnect, true) => {
+                        json!({
+                            "type":"error", "code":"stream_observation_interrupted",
+                            "error_kind":"stream_transport", "run_id":"mock-run-1"
+                        })
+                    }
+                    (ChildPrompt::DuringGap, _) => json!({
                         "type":"stream_gap", "run_id":"mock-run-1", "dropped_event_count":1,
                         "repair":"refresh_run_snapshot"
                     }),
@@ -2933,7 +2949,7 @@ async fn check_reconnected_child_prompt(case: ChildPrompt) {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             let waiting = match case {
-                ChildPrompt::DuringDisconnect => count > 1,
+                ChildPrompt::DuringDisconnect | ChildPrompt::RepeatedDisconnects => count > 1,
                 _ => count > 0 && !first,
             };
             let mut snapshot = json!({
@@ -2974,10 +2990,12 @@ async fn check_reconnected_child_prompt(case: ChildPrompt) {
                 && screen.contains("Message Astra")
         },
     );
-    assert_eq!(
-        attachments.load(Ordering::SeqCst),
-        1 + usize::from(case == ChildPrompt::DuringDisconnect)
-    );
+    let count = attachments.load(Ordering::SeqCst);
+    match case {
+        ChildPrompt::RepeatedDisconnects => assert!(count >= 2),
+        ChildPrompt::DuringDisconnect => assert_eq!(count, 2),
+        _ => assert_eq!(count, 1),
+    }
     assert!(mock.cancellation_requests().is_empty());
     assert_eq!(mock.received_requests().len(), 1);
 }

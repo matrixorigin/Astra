@@ -8,7 +8,10 @@ use astra_turn_core::chat_turn_sse_dispatch::{
     ChatTurnSseAccum, DurableRunTerminal, DurableRunTerminalStatus, SseRenderEffect,
     dispatch_chat_turn_sse_event_block, durable_run_terminal_from_event,
 };
-use futures_util::StreamExt;
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, Fuse, FusedFuture},
+};
 
 use super::turn_entry::SessionRunObserver;
 use super::turn_retry::turn_retry_scope_current;
@@ -24,6 +27,7 @@ use crate::cli::stream::stream_render::{
     normalized_server_tool_completion_status, server_tool_completion_output,
     server_tool_start_fields, work_task_board_update_from_server_event,
 };
+use crate::cli::stream::streaming_types::UsageAttribution;
 
 use astra_turn_types::{ArtifactPublicationResult, ArtifactPublicationV1, CanonicalTokenUsage};
 
@@ -136,6 +140,7 @@ impl ReconnectProjection<'_> {
     async fn finish_explain(
         &mut self,
         terminal: Option<&DurableRunTerminal>,
+        attribution: &mut UsageAttribution,
     ) -> Result<(), String> {
         if !self.explain_requested {
             return Ok(());
@@ -151,6 +156,11 @@ impl ReconnectProjection<'_> {
             Some(terminal)
                 if published && !self.accum.explain_analyze_degraded && !events.is_empty() =>
             {
+                *attribution = UsageAttribution::from_explain_analyze_events(
+                    &events,
+                    attribution.primary_model.take(),
+                    false,
+                );
                 StreamEvent::ExplainAnalyzeRecovery {
                     run_id: terminal.run_id.clone(),
                     events,
@@ -223,6 +233,14 @@ fn waiting_action(waiting_for: Option<&str>) -> Option<&'static str> {
     }
 }
 
+fn current_wait(status: &serde_json::Value) -> Option<&'static str> {
+    if status["status"] == "waiting" {
+        waiting_action(status["waiting_for"].as_str())
+    } else {
+        None
+    }
+}
+
 fn signals_interaction(event: &serde_json::Value) -> bool {
     match event["type"].as_str() {
         Some(
@@ -257,17 +275,58 @@ pub(crate) fn waiting_descendant(
         .find_map(|node| waiting_action(node.waiting_for.as_deref()))
 }
 
-// The root journal does not replay child prompts. Follow the TUI's existing
-// session reads, ignoring any snapshot that predates this attachment.
+// A child can request input while the root stream is quiet or disconnected.
+// Both sources are scoped to this recovery and dropped with it. A ready root
+// frame wins, including a terminal already buffered behind a child hint.
+struct ChildWait<'a> {
+    tree: Fuse<BoxFuture<'a, &'static str>>,
+    lookup: Fuse<BoxFuture<'a, Option<&'static str>>>,
+}
+
+impl ChildWait<'_> {
+    fn new() -> Self {
+        Self {
+            tree: Fuse::terminated(),
+            lookup: Fuse::terminated(),
+        }
+    }
+
+    async fn during<T>(
+        &mut self,
+        future: impl Future<Output = T>,
+        stop_hint: &str,
+    ) -> Result<T, String> {
+        let action = tokio::select! {
+            biased;
+            value = future => return Ok(value),
+            action = &mut self.tree => action,
+            Some(action) = &mut self.lookup => action,
+        };
+        Err(format!("A child task is waiting for {action}. {stop_hint}"))
+    }
+
+    async fn backoff(
+        &mut self,
+        delay: &mut Duration,
+        projection: &ReconnectProjection<'_>,
+    ) -> Result<(), String> {
+        let mut wait = crate::cli::edge_lifecycle::jitter(*delay);
+        if let Some((deadline, _)) = projection.pending_explain.as_ref() {
+            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+        }
+        self.during(tokio::time::sleep(wait), &projection.stop_hint)
+            .await?;
+        *delay = (*delay * 2).min(Duration::from_secs(5));
+        Ok(())
+    }
+}
+
 async fn wait_for_child(
-    observer: Option<&dyn SessionRunObserver>,
+    observer: &dyn SessionRunObserver,
     session_id: &str,
     run_id: &str,
+    bound_at: std::time::Instant,
 ) -> &'static str {
-    let Some(observer) = observer else {
-        return std::future::pending().await;
-    };
-    let bound_at = std::time::Instant::now();
     loop {
         if let Some(action) = observer.waiting_child_action_after(session_id, run_id, bound_at) {
             return action;
@@ -276,16 +335,34 @@ async fn wait_for_child(
     }
 }
 
-async fn retry_after_disconnect(delay: &mut Duration) {
-    tokio::time::sleep(crate::cli::edge_lifecycle::jitter(*delay)).await;
-    *delay = (*delay * 2).min(Duration::from_secs(5));
-}
-
-async fn retry_before_report_deadline(delay: &mut Duration, projection: &ReconnectProjection<'_>) {
-    if let Some((deadline, _)) = projection.pending_explain.as_ref() {
-        let _ = tokio::time::timeout_at(*deadline, retry_after_disconnect(delay)).await;
-    } else {
-        retry_after_disconnect(delay).await;
+async fn check_child(
+    api: &ThinClient,
+    token: String,
+    child: String,
+    child_session: Option<String>,
+    observer: Option<&dyn SessionRunObserver>,
+    session_id: &str,
+) -> Option<&'static str> {
+    let status =
+        tokio::time::timeout(Duration::from_secs(30), api.get_run(Some(&token), &child)).await;
+    match status {
+        Ok(Err(ThinClientError::Api { status, .. })) if status.as_u16() == 404 => None,
+        Ok(Ok(status))
+            if status["run_id"] == child
+                && status["session_id"].as_str().is_some_and(|id| {
+                    child_session
+                        .as_deref()
+                        .is_none_or(|expected| id == expected)
+                }) =>
+        {
+            current_wait(&status)
+        }
+        _ => {
+            if let Some(observer) = observer {
+                observer.request_session_refresh(session_id);
+            }
+            None
+        }
     }
 }
 
@@ -360,7 +437,7 @@ async fn observe(
     let mut paused = false;
     let mut usage = None;
     let mut checked_interactions_through = 0;
-    let mut refresh_on_bind = projection.observer;
+    let mut children = ChildWait::new();
     loop {
         if let Some(run) = projection.take_pending_run_if_ready() {
             return Ok(run);
@@ -372,15 +449,14 @@ async fn observe(
                 .map_or(Duration::from_secs(30), |(deadline, _)| {
                     Duration::from_secs(30).min(deadline.saturating_duration_since(Instant::now()))
                 });
-        let token = match tokio::time::timeout(
+        let access = tokio::time::timeout(
             token_timeout,
             auth.access_token_result(&api, rejected.as_deref()),
-        )
-        .await
-        {
+        );
+        let token = match children.during(access, &projection.stop_hint).await? {
             Ok(Ok(token)) => token,
             Ok(Err(error)) if error.is_transient() => {
-                retry_before_report_deadline(&mut delay, projection).await;
+                children.backoff(&mut delay, projection).await?;
                 continue;
             }
             Err(_) if projection.pending_explain.is_some() => {
@@ -389,7 +465,7 @@ async fn observe(
                     .expect("pending Explain retains the confirmed terminal"));
             }
             Err(_) if matches!(tokio::time::timeout(Duration::from_secs(1), auth.can_retry_after_timeout()).await, Ok(true)) => {
-                retry_before_report_deadline(&mut delay, projection).await;
+                children.backoff(&mut delay, projection).await?;
                 continue;
             }
             Err(_) => return Err("Could not confirm sign-in for the original task. Use /session status after checking your connection.".into()),
@@ -403,8 +479,6 @@ async fn observe(
         let starting_cursor = cursor;
         let mut stream = Box::pin(api.observe_run(run_id, cursor, &token));
         let mut connected = false;
-        let mut child_wait =
-            std::pin::pin!(wait_for_child(projection.observer, session_id, run_id));
         loop {
             let deadline = if let Some((deadline, _)) = projection.pending_explain.as_ref() {
                 if *deadline <= Instant::now() {
@@ -414,15 +488,10 @@ async fn observe(
             } else {
                 Instant::now() + Duration::from_secs(45)
             };
-            let frame = tokio::select! {
-                biased;
-                frame = tokio::time::timeout_at(deadline, stream.next()) => match frame {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) | Err(_) => break,
-                },
-                action = &mut child_wait, if connected && projection.pending_explain.is_none() => {
-                    return Err(format!("A child task is waiting for {action}. {}", projection.stop_hint));
-                }
+            let next = tokio::time::timeout_at(deadline, stream.next());
+            let frame = match children.during(next, &projection.stop_hint).await? {
+                Ok(Some(frame)) => frame,
+                Ok(None) | Err(_) => break,
             };
             let event = match frame {
                 Ok(RunStreamFrame::Event(event)) => event,
@@ -462,14 +531,21 @@ async fn observe(
                     return Err("The Server returned a different task while reconnecting.".into());
                 }
                 connected = true;
-                if let Some(observer) = refresh_on_bind.take() {
+                if children.tree.is_terminated()
+                    && projection.pending_explain.is_none()
+                    && let Some(observer) = projection.observer
+                {
+                    children.tree =
+                        wait_for_child(observer, session_id, run_id, std::time::Instant::now())
+                            .boxed()
+                            .fuse();
                     observer.request_session_refresh(session_id);
                 }
                 continue;
             }
             let event_run = event["run_id"].as_str();
-            let child_event = event_run.is_some_and(|id| id != run_id);
-            if kind == Some("error") && !child_event {
+            let child = event_run.filter(|id| *id != run_id);
+            if kind == Some("error") && child.is_none() {
                 let status = event["http_status"]
                     .as_u64()
                     .and_then(|n| u16::try_from(n).ok());
@@ -510,16 +586,36 @@ async fn observe(
             if !connected {
                 return Err("The Server did not confirm the original task identity.".into());
             }
-            if !child_event
-                && event["session_id"]
-                    .as_str()
-                    .is_some_and(|id| id != session_id)
+            if let Some(child) = child {
+                if projection.pending_explain.is_none() && signals_interaction(&event) {
+                    // One direct check covers a live prompt even if the tree is
+                    // truncated. Coalesce overlapping hints in the session observer.
+                    if children.lookup.is_terminated() {
+                        children.lookup = check_child(
+                            &api,
+                            token.clone(),
+                            child.to_owned(),
+                            event["session_id"].as_str().map(str::to_owned),
+                            projection.observer,
+                            session_id,
+                        )
+                        .boxed()
+                        .fuse();
+                    } else if let Some(observer) = projection.observer {
+                        observer.request_session_refresh(session_id);
+                    }
+                }
+                continue;
+            }
+            if event["session_id"]
+                .as_str()
+                .is_some_and(|id| id != session_id)
             {
                 return Err("The Server returned an event for a different session.".into());
             }
             // The server projects the final run total just before the indexed receipt.
             // It shares the receipt's replay position and can be delivered again.
-            if kind == Some("usage") && !child_event && event["usage_scope"] == "run_total" {
+            if kind == Some("usage") && event["usage_scope"] == "run_total" {
                 let counts = if event.get("qualified_usage").is_some_and(|v| v.is_null()) {
                     CanonicalTokenUsage::new(None, None, None, None)?
                 } else {
@@ -534,34 +630,25 @@ async fn observe(
                 continue;
             }
             let index = event["index"].as_u64().and_then(|i| u32::try_from(i).ok());
-            if !child_event && index.is_some_and(|index| index < cursor) {
+            if index.is_some_and(|index| index < cursor) {
                 continue;
             }
-            // Child interactions can arrive without a root cursor. The
-            // authenticated root attachment establishes their ancestry, but
-            // we still verify the current wait before recommending action.
             if projection.pending_explain.is_none()
-                && let Some(request_run) = event_run
+                && event_run == Some(run_id)
                 && signals_interaction(&event)
-                && (child_event || index.is_none_or(|index| index >= checked_interactions_through))
+                && index.is_none_or(|index| index >= checked_interactions_through)
             {
-                let status = match tokio::time::timeout(
+                let read = tokio::time::timeout(
                     Duration::from_secs(30),
-                    api.get_run(Some(&token), request_run),
-                )
-                .await
-                {
+                    api.get_run(Some(&token), run_id),
+                );
+                let status = match children.during(read, &projection.stop_hint).await? {
                     Ok(Ok(status)) => status,
-                    Ok(Err(ThinClientError::Api { status, .. }))
-                        if child_event && status.as_u16() == 404 =>
-                    {
-                        continue;
-                    }
-                    Ok(Err(ThinClientError::Api { status, .. })) if !child_event => {
+                    Ok(Err(ThinClientError::Api { status, .. })) => {
                         check_http_status(status.as_u16(), &token, &mut rejected)?;
                         break;
                     }
-                    Err(_) | Ok(Err(ThinClientError::Http(_))) if !child_event => break,
+                    Err(_) | Ok(Err(ThinClientError::Http(_))) => break,
                     _ => {
                         return Err(format!(
                             "A task requested your input, but Astra could not confirm its current state. {}",
@@ -569,40 +656,22 @@ async fn observe(
                         ));
                     }
                 };
-                let expected_session = if child_event {
-                    event["session_id"].as_str()
-                } else {
-                    Some(session_id)
-                };
-                if status["run_id"] != request_run
-                    || status["session_id"].as_str().is_none_or(|actual| {
-                        expected_session.is_some_and(|expected| actual != expected)
-                    })
-                {
+                if status["run_id"] != run_id || status["session_id"] != session_id {
                     return Err("The Server returned a different task while checking its pending interaction.".into());
                 }
                 rejected = None;
                 // One status read covers every event below events_count. An older
                 // approval can already have given way to a different live request.
-                if status["status"] == "waiting"
-                    && let Some(action) = waiting_action(status["waiting_for"].as_str())
-                {
-                    let task = if child_event {
-                        "A child task"
-                    } else {
-                        "The original task"
-                    };
+                if let Some(action) = current_wait(&status) {
                     return Err(format!(
-                        "{task} is waiting for {action}. {}",
+                        "The original task is waiting for {action}. {}",
                         projection.stop_hint
                     ));
                 }
-                if !child_event {
-                    checked_interactions_through = status["events_count"]
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .unwrap_or(0);
-                }
+                checked_interactions_through = status["events_count"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
             }
             // Request replay is evidence of a request only. The existing
             // executor owns its receipt. Surface the boundary once without
@@ -615,9 +684,6 @@ async fn observe(
                 projection.send(StreamEvent::SystemInfo(
                     "Reconnected in read-only mode. Local tools cannot run here. Press Ctrl+C to stop the original task.".into(),
                 )).await?;
-            }
-            if child_event {
-                continue;
             }
             if kind == Some("stream_gap")
                 && event["repair"] == "refresh_run_snapshot"
@@ -718,6 +784,7 @@ async fn observe(
                     {
                         return Ok(run);
                     }
+                    children = ChildWait::new();
                     projection.pending_explain =
                         Some((Instant::now() + EXPLAIN_RECONNECT_GRACE, run));
                 }
@@ -734,7 +801,7 @@ async fn observe(
             return Ok(run);
         }
         if projection.pending_explain.is_some() || cursor == starting_cursor {
-            retry_before_report_deadline(&mut delay, projection).await;
+            children.backoff(&mut delay, projection).await?;
         }
     }
 }
@@ -883,7 +950,10 @@ pub(super) async fn recover_interactive_attempt(
         return TurnAttempt::Interrupted(result);
     };
     if let Err(diagnostic) = projection
-        .finish_explain(recovered.as_ref().ok().map(|run| &run.terminal))
+        .finish_explain(
+            recovered.as_ref().ok().map(|run| &run.terminal),
+            &mut failure.partial.usage_attribution,
+        )
         .await
     {
         tracing::debug!(%diagnostic, "reconnected Explain projection could not reach the terminal");
