@@ -11792,55 +11792,16 @@ pub(crate) async fn run_tui_session(
                                     | crossterm::event::KeyModifiers::SUPER,
                             )
                         {
-                            if bottom_pane.has_parked_images() {
-                                chat_widget.commit_system(history_cell::system::SystemCell::info(
-                                    "Another draft has images. Return to it before pasting more. If browsing history, press Down.",
-                                ));
-                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                                flush_chat_widget(&mut guard, &mut chat_widget, width);
-                                frame_requester.schedule_frame();
-                                continue;
+                            if let Some(cell) = crate::tui::multimodal::start_image_paste(
+                                crate::tui::multimodal::ImagePasteSource::Clipboard,
+                                &state,
+                                &mut bottom_pane,
+                                api,
+                                profile,
+                                &clipboard_image_tx,
+                            ) {
+                                chat_widget.commit_system(cell);
                             }
-                            let Some((request_id, cancel)) = bottom_pane.composer.begin_image_read() else {
-                                continue;
-                            };
-                            let session_id = state.session_id.clone();
-                            let attachment_epoch = state.session_attachment_epoch;
-                            let image_usage = astra_services::image_input::message_image_usage(&bottom_pane.composer.images);
-                            let model_name = astra_core::model_override::normalize_model_override(
-                                state.model.as_deref(),
-                            )
-                            .map(str::to_owned);
-                            let offering_id = state
-                                .model
-                                .as_ref()
-                                .and_then(|model| model.offering_id())
-                                .map(str::to_owned);
-                            let cached_support = bottom_pane.loaded_model_catalog().map(|catalog| {
-                                crate::tui::multimodal::check_image_support(
-                                    model_name.as_deref(), offering_id.as_deref(), catalog,
-                                )
-                            });
-                            let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-                            let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
-                            let catalog_api = api.clone();
-                            let tx = clipboard_image_tx.clone();
-                            tokio::spawn(cancel.run_until_cancelled_owned(async move {
-                                let result = crate::tui::multimodal::read_clipboard_image(
-                                    image_usage, model_name.as_deref(), offering_id.as_deref(),
-                                    cached_support, &catalog_api, auth.as_ref(),
-                                    crate::cli::clipboard::read_clipboard_image_async(),
-                                ).await;
-                                let event = crate::tui::multimodal::ClipboardImageReadEvent {
-                                    request_id,
-                                    session_id,
-                                    attachment_epoch,
-                                    model_name,
-                                    offering_id,
-                                    result,
-                                };
-                                let _ = tx.send(event).await;
-                            }));
                             frame_requester.schedule_frame();
                             continue;
                         }
@@ -15607,6 +15568,25 @@ pub(crate) async fn run_tui_session(
                                 }
                     }
                     TuiEvent::Paste(text) => {
+                        if !bottom_pane.has_active_view()
+                            && !bottom_pane.composer.is_history_search_active()
+                            && model_setup_tasks.is_empty()
+                            && login_tasks.is_empty()
+                            && let Some(path) = crate::tui::multimodal::pasted_image_path(&text)
+                        {
+                            if let Some(cell) = crate::tui::multimodal::start_image_paste(
+                                crate::tui::multimodal::ImagePasteSource::File(path),
+                                &state,
+                                &mut bottom_pane,
+                                api,
+                                profile,
+                                &clipboard_image_tx,
+                            ) {
+                                chat_widget.commit_system(cell);
+                            }
+                            frame_requester.schedule_frame();
+                            continue;
+                        }
                         // BottomPane routes short pastes to the textarea
                         // verbatim and folds multi-line pastes behind a
                         // `[Pasted #N · M lines]` placeholder. The

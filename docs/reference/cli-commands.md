@@ -5,8 +5,12 @@ Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 ## Clipboard images
 
 With an image-capable model selected, press Ctrl+V in the idle composer to attach
-a PNG, JPEG, WebP, or GIF. A terminal that forwards Cmd+V as a key event supports
-that shortcut as well. Each message accepts up to four images totaling 2 MiB
+a PNG, JPEG, WebP, or GIF from the clipboard. A terminal that forwards Cmd+V as
+a key event supports that shortcut as well. Pasting a single absolute local path
+to a supported image also attaches the file. In iTerm2 versions that offer a
+paste options dialog, use Cmd+V and choose **Save to Temp File and Paste Path**
+for a clipboard screenshot, or **Paste Path** for an existing image file. Each
+message accepts up to four images totaling 2 MiB
 before Base64 encoding. You can edit your draft while the clipboard is read.
 While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
 the attachment confirmation before sending or pasting another image. The

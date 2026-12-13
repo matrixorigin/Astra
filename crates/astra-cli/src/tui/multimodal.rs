@@ -3,9 +3,96 @@ use astra_services::image_input::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
+use super::bottom_pane::BottomPane;
 use super::bottom_pane::chat_composer::ComposerDraft;
-use crate::cli::clipboard::ClipboardImage;
+use super::history_cell::system::SystemCell;
+use crate::cli::clipboard::{ClipboardImage, read_clipboard_image_async, read_pasted_image_file};
+
+pub(super) enum ImagePasteSource {
+    Clipboard,
+    File(PathBuf),
+}
+
+pub(super) fn pasted_image_path(text: &str) -> Option<PathBuf> {
+    let text = text.trim();
+    if text.contains(char::is_control) {
+        return None;
+    }
+    // iTerm2 pastes one shell-escaped absolute path, including when it
+    // saves a clipboard screenshot to a temporary file before pasting.
+    let fields = shell_words::split(text).ok()?;
+    let [field] = fields.as_slice() else {
+        return None;
+    };
+    let path = Path::new(field);
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    (path.is_absolute() && matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        .then(|| path.to_path_buf())
+}
+
+pub(super) fn start_image_paste(
+    source: ImagePasteSource,
+    state: &crate::SessionState,
+    pane: &mut BottomPane,
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+    events: &tokio::sync::mpsc::Sender<ClipboardImageReadEvent>,
+) -> Option<SystemCell> {
+    if pane.has_parked_images() {
+        return Some(SystemCell::info(
+            "Another draft has images. Return to it before pasting more. If browsing history, press Down.",
+        ));
+    }
+    let (request_id, cancel) = pane.composer.begin_image_read()?;
+    let session_id = state.session_id.clone();
+    let attachment_epoch = state.session_attachment_epoch;
+    let image_usage = astra_services::image_input::message_image_usage(&pane.composer.images);
+    let model_name = astra_core::model_override::normalize_model_override(state.model.as_deref())
+        .map(str::to_owned);
+    let offering_id = state
+        .model
+        .as_ref()
+        .and_then(|model| model.offering_id())
+        .map(str::to_owned);
+    let cached_support = pane
+        .loaded_model_catalog()
+        .map(|catalog| check_image_support(model_name.as_deref(), offering_id.as_deref(), catalog));
+    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
+    let api = api.clone();
+    let events = events.clone();
+    tokio::spawn(cancel.run_until_cancelled_owned(async move {
+        let read = async move {
+            match source {
+                ImagePasteSource::Clipboard => read_clipboard_image_async().await,
+                ImagePasteSource::File(path) => read_pasted_image_file(&path).await,
+            }
+        };
+        let result = prepare_pasted_image(
+            image_usage,
+            model_name.as_deref(),
+            offering_id.as_deref(),
+            cached_support,
+            &api,
+            auth.as_ref(),
+            read,
+        )
+        .await;
+        let _ = events
+            .send(ClipboardImageReadEvent {
+                request_id,
+                session_id,
+                attachment_epoch,
+                model_name,
+                offering_id,
+                result,
+            })
+            .await;
+    }));
+    None
+}
 
 #[derive(Debug)]
 pub(crate) struct ClipboardImageReadEvent {
@@ -68,7 +155,7 @@ pub(crate) fn check_image_support(
     }
 }
 
-pub(crate) async fn read_clipboard_image(
+async fn prepare_pasted_image(
     (image_count, attached_bytes): (usize, usize),
     current_model: Option<&str>,
     offering_id: Option<&str>,
@@ -84,7 +171,7 @@ pub(crate) async fn read_clipboard_image(
     }
     let needs_catalog = cached_support.transpose()?.is_none();
     // Capture one immutable paste before waiting on the network. A later
-    // copy must never change the bytes associated with this key press.
+    // copy or file change cannot substitute bytes after the read.
     let image = read.await?;
     if attached_bytes.saturating_add(image.bytes.len()) > MAX_MESSAGE_IMAGE_BYTES {
         return Err(MESSAGE_IMAGE_LIMIT_NOTICE.into());
@@ -125,8 +212,6 @@ pub(crate) fn apply_clipboard_image_read(
     pane: &mut crate::tui::bottom_pane::BottomPane,
     event: ClipboardImageReadEvent,
 ) -> Option<crate::tui::history_cell::system::SystemCell> {
-    use crate::tui::history_cell::system::SystemCell;
-
     if !pane.composer.finish_image_read(event.request_id) {
         return None;
     }
@@ -225,6 +310,25 @@ fn unsupported_image_model_message_from_names(current_model: &str, capable: &[&s
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn pasted_image_path_accepts_only_a_single_absolute_image_path() {
+        let expected = Path::new("/tmp/saved image.PNG");
+        for text in [r"/tmp/saved\ image.PNG", "'/tmp/saved image.PNG' "] {
+            assert_eq!(pasted_image_path(text).as_deref(), Some(expected));
+        }
+        for text in [
+            "Explain /tmp/screenshot.png",
+            "/tmp/first.png /tmp/second.png",
+            "/tmp/first.png\n/tmp/second.png",
+            "screenshot.png",
+            "/tmp/notes.txt",
+            "https://example.com/screenshot.png",
+        ] {
+            assert!(pasted_image_path(text).is_none(), "{text}");
+        }
+    }
+
     fn test_pane() -> crate::tui::bottom_pane::BottomPane {
         let mut pane = crate::tui::bottom_pane::BottomPane::new();
         pane.composer = crate::tui::bottom_pane::chat_composer::ChatComposer::new_ephemeral();
@@ -252,7 +356,7 @@ mod tests {
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
         let auth = crate::cli::session::session_runtime::AdmittedAuth::new("test", None);
-        let (part, _) = read_clipboard_image(
+        let (part, _) = prepare_pasted_image(
             (0, 0),
             Some("vision"),
             Some("offer-1"),

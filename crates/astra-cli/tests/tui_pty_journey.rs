@@ -4213,6 +4213,54 @@ fn spawn_with_clipboard(
     )
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pasted_image_paths_attach_images_before_sending() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Images received."))
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let screenshot = home.path().join("pasted-image-clipboard.png");
+    let saved_image = home.path().join("saved screenshot.png");
+    let bytes = STANDARD.decode(PNG).unwrap();
+    for image in [&screenshot, &saved_image] {
+        std::fs::write(image, &bytes).unwrap();
+    }
+
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(format!("\x1b[200~{}\x1b[201~", screenshot.display()).as_bytes());
+    astra.wait_for("[Image #1", UI_TRANSITION_TIMEOUT);
+
+    let escaped_path = saved_image.to_string_lossy().replace(' ', "\\ ");
+    astra.write(format!("\x1b[200~{escaped_path}\x1b[201~").as_bytes());
+    astra.wait_for("[Image #2", UI_TRANSITION_TIMEOUT);
+    assert!(mock.received_requests().is_empty());
+
+    astra.paste_and_submit("Read both images.");
+    astra.wait_for("Images received.", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    let request = requests
+        .iter()
+        .find(|request| request["message"] == "Read both images.")
+        .expect("ordinary text paste still submits the typed message");
+    let image_part = serde_json::json!({
+        "type": "image_url",
+        "image_url": {"url": format!("data:image/png;base64,{PNG}")},
+    });
+    assert_eq!(
+        request["parts"],
+        serde_json::json!([image_part, image_part])
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
@@ -4234,7 +4282,7 @@ async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
     astra.wait_for("Tab insert", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x16");
     astra.wait_for_screen("pending paste with menu", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.contains("Tab insert") && screen.contains("Reading clipboard image")
+        screen.contains("Tab insert") && screen.contains("Reading image")
     });
     astra.write(b"\x1b");
     astra.wait_for_screen(
@@ -4243,12 +4291,12 @@ async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
         |screen| {
             !screen.contains("Tab insert")
                 && screen.contains("│› /")
-                && screen.contains("Reading clipboard image")
+                && screen.contains("Reading image")
         },
     );
     astra.write(b"\x1b");
     astra.wait_for_screen("discarded draft", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.contains("Message Astra") && !screen.contains("Reading clipboard image")
+        screen.contains("Message Astra") && !screen.contains("Reading image")
     });
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());

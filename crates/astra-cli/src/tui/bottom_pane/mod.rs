@@ -4108,10 +4108,7 @@ impl BottomPane {
         let style = Style::default().fg(super::theme::current().warn);
         let mut lines = Vec::new();
         if self.composer.image_read_pending() {
-            lines.push(Line::styled(
-                "Reading clipboard image… Send when attached.",
-                style,
-            ));
+            lines.push(Line::styled("Reading image… Send when attached.", style));
         }
         if self.composer.has_visible_images() {
             lines.push(Line::styled(
