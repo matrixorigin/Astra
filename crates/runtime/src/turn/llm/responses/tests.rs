@@ -46,6 +46,164 @@ fn test_responses_route() -> LlmExecutionRoute<'static> {
     }
 }
 
+#[test]
+fn output_observation_fails_closed_for_contradictory_or_malformed_metadata() {
+    for event in [
+        json!({"type":"response.created","response":{}}),
+        json!({"type":"response.created","response":{"id":"resp-1"}}),
+        json!({"type":"response.created","response":{"id":"resp-1","output":[],"tool_calls":[{"name":"lookup"}]}}),
+        json!({"type":"response.created","response":{"id":"resp-1","output":[],"extension":{"tool_calls":[{"name":"lookup"}]}}}),
+        json!({"type":"response.reasoning_text.delta","delta":"thinking","item_id":{"bad":"id"}}),
+        json!({"type":"error","error":{"code":"server_error","param":{"bad":"param"}}}),
+        json!({"type":"error","code":"server_error","request_id":{"tool_calls":[{"name":"lookup"}]}}),
+        json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[]},"tool_calls":[{"name":"lookup"}]}),
+        json!({"type":"response.output_item.added","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking","tool_calls":[{"name":"lookup"}]}]}}),
+        json!({"type":"response.reasoning_text.delta","delta":"thinking","tool_calls":[{"name":"lookup"}]}),
+        json!({"type":"response.reasoning_text.delta","delta":"thinking","text":"visible"}),
+        json!({"type":"error","error":{"code":"server_error","tool_calls":[{"name":"lookup"}]}}),
+    ] {
+        assert!(!before_response_output(&event), "{event}");
+    }
+    for event in [
+        json!({"type":"response.created","response":{"id":"resp-1","output":[]}}),
+        json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+        json!({"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}),
+        json!({"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]}}),
+        json!({"type":"error","error":{"code":"server_error","message":"temporary"}}),
+    ] {
+        assert!(before_response_output(&event), "{event}");
+    }
+}
+
+#[tokio::test]
+async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
+    let error = "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\n\n";
+    let cases = [
+        (format!(": ping\n\n{error}"), true),
+        (
+            format!("event: response.function_call_arguments.delta\ndata:\n\n{error}"),
+            false,
+        ),
+        (
+            format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.reasoning_text.delta\",\"delta\":\"thinking\"}}\n\n{error}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "{error}data: {{\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}}\n\n"
+            ),
+            false,
+        ),
+        (format!("{error}data: {{"), false),
+        (
+            "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\r\n\r\n".to_string(),
+            true,
+        ),
+    ];
+    for (body, expected) in cases {
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .body(reqwest::Body::from(body.clone()))
+                .unwrap(),
+        );
+        let Err(StreamCollectError::Provider {
+            error, rejected, ..
+        }) = collect(
+            response,
+            None,
+            &test_responses_route(),
+            &HashSet::new(),
+            LlmCancel::None,
+            None,
+            Instant::now(),
+            None,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("expected provider error for {body:?}")
+        };
+        assert!(rejected);
+        assert_eq!(error.kind, astra_core::ErrorKind::ServerError);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stream_before_output"], expected, "{body:?}");
+    }
+
+    // Identical wire data must not change the recovery decision just because
+    // the transport split it after the terminal error frame.
+    for (tail, expected) in [
+        ("", true),
+        ("\n", true),
+        (
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n",
+            false,
+        ),
+        ("data: {", false),
+    ] {
+        let chunks = futures_util::stream::iter(vec![
+            Ok::<_, std::io::Error>(error.as_bytes().to_vec()),
+            Ok(tail.as_bytes().to_vec()),
+        ]);
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .body(reqwest::Body::wrap_stream(chunks))
+                .unwrap(),
+        );
+        let Err(StreamCollectError::Provider { error, .. }) = collect(
+            response,
+            None,
+            &test_responses_route(),
+            &HashSet::new(),
+            LlmCancel::None,
+            None,
+            Instant::now(),
+            None,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("expected provider error")
+        };
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stream_before_output"], expected, "tail={tail:?}");
+    }
+
+    // An open stream without EOF is uncertain, not evidence of safety.
+    let chunks =
+        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(error.as_bytes().to_vec())])
+            .chain(futures_util::stream::pending());
+    let response = reqwest::Response::from(
+        axum::http::Response::builder()
+            .status(200)
+            .body(reqwest::Body::wrap_stream(chunks))
+            .unwrap(),
+    );
+    let Err(StreamCollectError::Provider { error, .. }) = collect(
+        response,
+        None,
+        &test_responses_route(),
+        &HashSet::new(),
+        LlmCancel::None,
+        None,
+        Instant::now(),
+        None,
+        None,
+        None,
+    )
+    .await
+    else {
+        panic!("expected provider error")
+    };
+    let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+    assert_eq!(details["stream_before_output"], false);
+}
+
 #[tokio::test]
 async fn interrupted_responses_report_transport_and_in_flight_output_without_replay() {
     use std::io::{Error, ErrorKind};
@@ -59,6 +217,65 @@ async fn interrupted_responses_report_transport_and_in_flight_output_without_rep
             json!({"type":"response.output_item.added","item":{"type":"reasoning"}}),
             true,
         ),
+        (
+            json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[]}}),
+            true,
+        ),
+        (
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[]}}),
+            true,
+        ),
+        (
+            json!({"type":"response.content_part.added","part":{"type":"output_text","text":"","annotations":[]}}),
+            true,
+        ),
+        (
+            json!({"type":"response.content_part.done","part":{"type":"output_text","text":""}}),
+            true,
+        ),
+        (
+            json!({"type":"response.in_progress","response":{"id":"resp-1","output":[{"type":"message","role":"assistant","content":[]}]}}),
+            true,
+        ),
+        (
+            json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}}),
+            false,
+        ),
+        (
+            json!({"type":"response.output_item.added","item":{"type":"message","role":"user","content":[]}}),
+            false,
+        ),
+        (
+            json!({"type":"response.content_part.added","part":{"type":"output_text","text":"answer","annotations":[]}}),
+            false,
+        ),
+        (
+            json!({"type":"response.content_part.added","part":{"type":"output_text","text":"","annotations":[{}]}}),
+            false,
+        ),
+        (
+            json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[],"tool_calls":[{"name":"lookup"}]}}),
+            false,
+        ),
+        (
+            json!({"type":"response.content_part.added","part":{"type":"output_text","text":"","refusal":"denied"}}),
+            false,
+        ),
+        (json!({"type":"response.created"}), false),
+        (json!({"type":"response.created","response":null}), false),
+        (
+            json!({"type":"response.created","response":"malformed"}),
+            false,
+        ),
+        (
+            json!({"type":"response.output_item.added","item":{"type":"reasoning","tool_calls":[{"name":"lookup"}]}}),
+            false,
+        ),
+        (
+            json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[],"id":{"bad":"id"}}}),
+            false,
+        ),
+        (json!({"type":"response.reasoning_unknown"}), false),
         (
             json!({"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}),
             false,
@@ -282,6 +499,28 @@ async fn clean_eof_responses_requires_a_valid_semantic_terminal() {
     }
 }
 
+#[test]
+fn conflicting_stream_error_facts_never_become_temporary_recovery() {
+    let failure = ResponsesStreamError::Provider(Some("server_error".to_string()));
+    for event in [
+        json!({"type":"error","code":"invalid_api_key","status_code":401,"error":{"code":"server_error"}}),
+        json!({"type":"error","code":"server_error","status_code":403}),
+        json!({"type":"error","code":"server_error","error":{"type":"authentication_error"}}),
+        json!({"type":"error","code":"server_error","error":{"code":"unknown_code"}}),
+    ] {
+        assert_ne!(
+            classify_stream_failure(&event, &failure, true).kind,
+            astra_core::ErrorKind::ServerError,
+            "{event}"
+        );
+    }
+    let consistent = json!({"type":"error","code":"server_error","status_code":503,"error":{"code":"upstream_error"}});
+    assert_eq!(
+        classify_stream_failure(&consistent, &failure, true).kind,
+        astra_core::ErrorKind::ServerError
+    );
+}
+
 #[tokio::test]
 async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
     use std::collections::HashSet;
@@ -299,8 +538,14 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
         ("invalid_token", astra_core::ErrorKind::Auth),
         ("authentication_error", astra_core::ErrorKind::Auth),
         ("server_error", astra_core::ErrorKind::ServerError),
+        ("internal_server_error", astra_core::ErrorKind::ServerError),
         ("upstream_error", astra_core::ErrorKind::ServerError),
         ("overloaded_error", astra_core::ErrorKind::ServerError),
+        ("api_error", astra_core::ErrorKind::ServerError),
+        (
+            "subscription_sharing_usage_unavailable",
+            astra_core::ErrorKind::ServerError,
+        ),
         ("private-unknown-code", astra_core::ErrorKind::Unknown),
     ] {
         for shape in [
@@ -375,7 +620,10 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                     ErrorKind::Auth | ErrorKind::ProviderQuotaExhausted if gateway != "none" => {
                         ErrorKind::Unknown
                     }
-                    ErrorKind::ServerError if gateway != "none" || shape == "incomplete-code" => {
+                    ErrorKind::ServerError
+                        if code != "subscription_sharing_usage_unavailable"
+                            && (gateway != "none" || shape == "incomplete-code") =>
+                    {
                         ErrorKind::Unknown
                     }
                     _ => expected,
@@ -384,6 +632,17 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                 assert!(rejected);
                 let details: Value =
                     serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+                assert_eq!(details["source"], "responses");
+                if expected == ErrorKind::ServerError {
+                    assert_eq!(
+                        details["code"],
+                        if code == "subscription_sharing_usage_unavailable" {
+                            code
+                        } else {
+                            "server_error"
+                        }
+                    );
+                }
                 assert_eq!(
                     details["stream_failure_reason"],
                     match shape {
@@ -410,6 +669,111 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn stream_diagnostics_only_include_recognized_machine_values() {
+    for (upstream, expected) in [
+        ("server_error", Some("server_error")),
+        ("internal_server_error", Some("internal_server_error")),
+        ("upstream_error", Some("upstream_error")),
+        ("overloaded_error", Some("overloaded_error")),
+        ("api_error", Some("api_error")),
+        ("rate_limit_exceeded", Some("provider_rate_limited")),
+        ("authentication_error", Some("auth")),
+        ("customer_status_confidential", None),
+        ("opaqueSessionValueQ9", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            recognized_stream_diagnostic(upstream),
+            expected,
+            "{upstream}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
+    let error = json!({"type":"error","error":{"code":"server_error"}});
+    for (events, before_output, expected_text) in [
+        (
+            vec![
+                json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[]}}),
+                json!({"type":"response.content_part.added","part":{"type":"output_text","text":"","annotations":[]}}),
+                error.clone(),
+            ],
+            true,
+            "",
+        ),
+        (
+            vec![
+                json!({"type":"response.output_item.added","item":{"id":"call-item","type":"function_call","name":"lookup"}}),
+                json!({"type":"response.function_call_arguments.delta","item_id":"call-item","delta":"{"}),
+                error.clone(),
+            ],
+            false,
+            "",
+        ),
+        (
+            vec![
+                json!({"type":"response.output_text.delta","delta":"answer"}),
+                error.clone(),
+            ],
+            false,
+            "answer",
+        ),
+        (
+            vec![
+                json!({"type":"error","error":{"code":"server_error"},"response":{
+                    "output":[{"type":"function_call","name":"lookup"}]
+                }}),
+            ],
+            false,
+            "",
+        ),
+    ] {
+        let body = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<Vec<_>>()
+            .concat();
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .body(reqwest::Body::from(body))
+                .unwrap(),
+        );
+        let failure = collect(
+            response,
+            None,
+            &test_responses_route(),
+            &HashSet::from(["lookup".into()]),
+            LlmCancel::None,
+            None,
+            Instant::now(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let StreamCollectError::Provider {
+            error,
+            partial,
+            rejected,
+        } = failure
+        else {
+            panic!("expected a provider rejection");
+        };
+        assert!(rejected);
+        assert_eq!(error.kind, astra_core::ErrorKind::ServerError);
+        assert_eq!(partial.full_text, expected_text);
+        assert!(partial.tool_calls.is_empty());
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stream_failure_reason"], "provider_error_event");
+        assert_eq!(details["stream_before_output"], before_output);
     }
 }
 
