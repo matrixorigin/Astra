@@ -69,10 +69,31 @@ recovery projection. Structured non-stream failures use the same bounded
 status/cause/request-ID diagnostics as streaming failures, never the raw
 provider body.
 
-Responses stream rejections settle the physical attempt and report the provider
-error without automatically replaying it. A later user turn may continue when
-the provider is available. Subscription and MOI gateway routes retain their own
-rejection contracts; SSE failures do not mutate a global model-name cooldown.
+Responses stream rejections settle the physical attempt without replaying it.
+For direct Responses streams, a typed temporary server failure in an `error`
+event can use the existing single logical recovery round when the decoder
+confirms that no text or tool selection has been delivered. This includes an
+error in the first frame or after empty assistant-message metadata, provided the
+stream reaches EOF without more data. Only eligible errors wait for EOF, for at
+most 200 ms within the remaining provider budget. Expiry blocks recovery and
+preserves the provider rejection, trace reason and failed attempt. Response
+status and completion metadata must agree with the enclosing event. Conflicting
+item IDs, a change in response ID, or any non-5xx status on the error event or
+its nested error rule out recovery. Property names in echoed tool and output
+schemas do not count as delivered content. Unknown, conflicting or malformed
+events, missing EOF, incomplete responses and partial tool arguments do not
+qualify.
+The recovery round preserves any existing
+text-only tool boundary. Subscription and MOI gateway routes retain their own
+rejection contracts. SSE failures do not mutate a global model-name cooldown. A provider
+request ID is retained for logs, traces, or client errors only after shape
+validation and credential-aware filtering; exact matches and shared credential
+fragments of four or more bytes are withheld (the public `req_` prefix alone
+is not a credential fragment). This covers encoded Basic authorization and
+both decoded fields. Malformed Basic credentials suppress untrusted diagnostics.
+Responses SSE rejection logs contain only
+recognized, normalized machine codes and types; unrecognized values, stream
+error prose and output are withheld.
 For direct provider rate-limit events, an explicitly reported token or request
 dimension may be described without forwarding provider prose or shared usage.
 An unknown reset time is not presented as a fixed retry delay. Run errors do
