@@ -568,6 +568,222 @@ async fn completed_empty_response_uses_loop_settlement_once() {
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+async fn responses_server_error_recovery_respects_delivery_and_route() {
+    let stream = |events: Vec<Value>| ProviderResponse::Stream {
+        content_type: "text/event-stream",
+        chunks: events
+            .into_iter()
+            .map(|event| format!("data: {event}\n\n").into_bytes())
+            .collect(),
+        release_before_chunk: None,
+    };
+    let temporary = json!({"type":"error","error":{"code":"upstream_error"}});
+    let complete = json!({"type":"response.completed","response":{
+        "id":"resp-ok","status":"completed","usage":{"input_tokens":50,"output_tokens":3},
+        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]
+    }});
+    let cases = [
+        ("first-frame", vec![temporary.clone()], Some(vec![complete.clone()]), false, true),
+        (
+            "echoed-request-schemas",
+            vec![
+                json!({"type":"response.created","response":{
+                    "id":"resp-start","output":[],
+                    "tools":[{"type":"function","name":"format","parameters":{
+                        "type":"object","properties":{"output_text":{"type":"string"}}
+                    }}],
+                    "text":{"format":{"type":"json_schema","schema":{"properties":{"tool_calls":{"type":"string"}}}}}
+                }}),
+                temporary.clone(),
+            ],
+            Some(vec![complete.clone()]),
+            false,
+            true,
+        ),
+        (
+            "nested-temporary-status",
+            vec![json!({"type":"error","error":{"code":"server_error","status_code":503}})],
+            Some(vec![complete.clone()]),
+            false,
+            true,
+        ),
+        (
+            "conflicting-nested-status",
+            vec![json!({"type":"error","status_code":503,"error":{"code":"server_error","status":401}})],
+            None,
+            false,
+            false,
+        ),
+        (
+            "conflicting-item-identity",
+            vec![
+                json!({"type":"response.output_item.added","item_id":"a","item":{
+                    "id":"b","type":"message","role":"assistant","content":[]
+                }}),
+                temporary.clone(),
+            ],
+            None,
+            false,
+            false,
+        ),
+        (
+            "empty-message-metadata",
+            vec![
+                json!({"type":"response.created","response":{"id":"resp-start","output":[]}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":{
+                    "id":"msg-start","type":"message","status":"in_progress","role":"assistant","content":[]
+                }}),
+                json!({"type":"response.content_part.added","output_index":0,"content_index":0,
+                    "part":{"type":"output_text","text":"","annotations":[]}}),
+                temporary.clone(),
+            ],
+            Some(vec![complete.clone()]),
+            false,
+            true,
+        ),
+        (
+            "visible-partial",
+            vec![json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"partial"}), temporary.clone()],
+            None,
+            false,
+            false,
+        ),
+        (
+            "gateway-rejection",
+            vec![json!({"type":"error","error":{"code":"subscription_sharing_usage_unavailable"}})],
+            None,
+            true,
+            false,
+        ),
+        (
+            "gateway-after-reasoning",
+            vec![
+                json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+                json!({"type":"error","error":{"code":"subscription_sharing_usage_unavailable"}}),
+            ],
+            None,
+            true,
+            false,
+        ),
+        (
+            "malformed-tool-selection",
+            vec![
+                json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[],"tool_calls":[{"name":"lookup"}]}}),
+                temporary.clone(),
+            ],
+            None,
+            false,
+            false,
+        ),
+        (
+            "malformed-reasoning-selection",
+            vec![
+                json!({"type":"response.reasoning_summary_text.delta","delta":"thinking","tool_calls":[{"name":"lookup"}]}),
+                temporary.clone(),
+            ],
+            None,
+            false,
+            false,
+        ),
+        (
+            "malformed-created",
+            vec![json!({"type":"response.created"}), temporary.clone()],
+            None,
+            false,
+            false,
+        ),
+        (
+            "changed-response-identity",
+            vec![
+                json!({"type":"response.created","response":{"id":"resp-a","output":[]}}),
+                json!({"type":"response.in_progress","response":{"id":"resp-b","output":[]}}),
+                temporary.clone(),
+            ],
+            None,
+            false,
+            false,
+        ),
+        (
+            "failed-terminal",
+            vec![json!({"type":"response.failed","response":{"error":{"code":"server_error"}}})],
+            None,
+            false,
+            false,
+        ),
+        ("exhausted", vec![temporary.clone()], Some(vec![temporary]), false, false),
+    ];
+    for (name, first, second, gateway, succeeds) in cases {
+        let expected_attempts = 1 + usize::from(second.is_some());
+        let mut responses = vec![stream(first)];
+        if let Some(second) = second {
+            responses.push(stream(second));
+        }
+        let provider = ProviderGateway::start(vec![ProviderScript::new(
+            name,
+            |request| request.path == "/v1/responses",
+            responses,
+        )])
+        .await;
+        let mut execution = test_gateway_execution("unused", Some(2000));
+        execution.inference_protocol = Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+        execution.response_scope = Some(format!("sha256:{}", "a".repeat(64)));
+        execution.thinking_protocol = Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
+        execution.max_completion_tokens = Some(1024);
+        execution.base_url = format!("{}/v1", provider.base_url);
+        execution.completions_url_override = None;
+        if gateway {
+            execution.header_overrides.insert(
+                astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER.to_string(),
+                astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_V1.to_string(),
+            );
+        }
+        let ledger = crate::server::provider_test_support::ProviderObservationsFixture::default();
+        let mut host = test_host_builder("recovery-user", "responses-server-error")
+            .with_provider_observations(ledger.clone())
+            .with_admitted_model_execution(Some(execution))
+            .build();
+        let mut state = create_durable_execution_test_state("responses-server-error");
+        state.thinking = ThinkingConfig::ModelDefault;
+        state.message = "answer from available evidence".into();
+        state.user_intent = state.message.clone();
+        state.messages.push(json!({"role":"user","content":state.message}));
+        let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
+        assert_eq!(outcome.is_ok(), succeeds, "{name}: {outcome:?}");
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), expected_attempts, "{name}");
+        if expected_attempts == 2 {
+            let input = &requests[1].body["input"];
+            assert!(input.to_string().contains("answer from available evidence"));
+            assert!(input.as_array().unwrap().iter().all(|item| item["role"] != "assistant"));
+        }
+        drop(requests);
+        let events = host.take_emitted_events();
+        assert_eq!(
+            events.iter().filter(|event| event["code"] == "provider_recovery").count(),
+            usize::from(expected_attempts == 2),
+            "{name}"
+        );
+        if succeeds {
+            assert_eq!(state.final_text, "done", "{name}");
+        } else if name == "visible-partial" {
+            assert_eq!(state.final_text, "partial");
+        }
+        assert_eq!(ledger.attempt_count(), expected_attempts, "{name}");
+        ledger.assert_quiescent();
+        let mut statuses = ledger.dispatched_attempt_statuses();
+        statuses.sort_by_key(|status| status.as_str());
+        let mut expected_statuses = vec![astra_services::InferenceTerminalStatus::Failed; expected_attempts];
+        if succeeds {
+            *expected_statuses.last_mut().unwrap() = astra_services::InferenceTerminalStatus::Succeeded;
+        }
+        expected_statuses.sort_by_key(|status| status.as_str());
+        assert_eq!(statuses, expected_statuses, "{name}");
+        provider.assert_complete();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn responses_without_public_output_get_one_bounded_request_with_no_fake_history() {
     let stream = |event: Value| ProviderResponse::Stream {
         content_type: "text/event-stream",

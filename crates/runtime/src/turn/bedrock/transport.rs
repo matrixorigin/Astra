@@ -85,6 +85,7 @@ pub(crate) async fn collect_bedrock_stream(
 
 pub(crate) async fn collect_bedrock_stream_for_wire(
     response: reqwest::Response,
+    provider_response_id: Option<&str>,
     model_name: &str,
     started: Instant,
     provider_work_budget: Option<std::time::Duration>,
@@ -96,6 +97,7 @@ pub(crate) async fn collect_bedrock_stream_for_wire(
 ) -> Result<LlmCallResult, BedrockStreamError> {
     collect_bedrock_stream_with_usage_observer(
         response,
+        provider_response_id,
         model_name,
         started,
         provider_work_budget,
@@ -145,8 +147,10 @@ async fn collect_bedrock_stream_with_semantic_progress_deadline_and_surface(
     authorized_tool_names: Option<&HashSet<String>>,
     stream_callback: Option<&mut LlmStreamCallback<'_>>,
 ) -> Result<LlmCallResult, BedrockStreamError> {
+    let provider_response_id = bedrock_response_id(&response).map(str::to_owned);
     collect_bedrock_stream_with_usage_observer(
         response,
+        provider_response_id.as_deref(),
         model_name,
         started,
         provider_work_budget,
@@ -162,6 +166,7 @@ async fn collect_bedrock_stream_with_semantic_progress_deadline_and_surface(
 
 async fn collect_bedrock_stream_with_usage_observer(
     response: reqwest::Response,
+    provider_response_id: Option<&str>,
     model_name: &str,
     started: Instant,
     provider_work_budget: Option<std::time::Duration>,
@@ -175,7 +180,7 @@ async fn collect_bedrock_stream_with_usage_observer(
     let mut decoder = FrameDecoder::new();
     let mut accum = BedrockStreamAccumulator::new();
     accum
-        .set_provider_response_id(bedrock_response_id(&response).map(str::to_owned))
+        .set_provider_response_id(provider_response_id.map(str::to_owned))
         .map_err(|error| BedrockStreamError::Transport {
             error: error.to_string(),
             partial: accum.clone().into_result(model_name),
@@ -258,7 +263,7 @@ async fn collect_bedrock_stream_with_usage_observer(
             Err(_error) if accum.has_complete_terminal_facts() => break,
             Err(error) => {
                 return Err(BedrockStreamError::Transport {
-                    error: error.to_string(),
+                    error: error.without_url().to_string(),
                     partial: partial(&accum),
                 });
             }
@@ -541,6 +546,7 @@ pub(crate) mod tests {
         {
             let call = collect_bedrock_stream_with_usage_observer(
                 response,
+                None,
                 "bedrock-test",
                 Instant::now(),
                 None,
