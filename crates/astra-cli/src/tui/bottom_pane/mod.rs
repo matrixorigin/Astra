@@ -1500,7 +1500,7 @@ impl BottomPane {
         if runtime_content.is_empty() {
             return None;
         }
-        let target = if let Some(index) = self
+        let (target, command_input) = if let Some(index) = self
             .pending_user_intents
             .iter()
             .position(|pending| pending.intent_id == intent_id)
@@ -1513,18 +1513,27 @@ impl BottomPane {
             }
             self.pending_user_intents
                 .remove(index)
-                .map(|pending| pending.target)
-                .unwrap_or(PendingUserIntentTarget::ActiveRun)
+                .map(|pending| {
+                    (
+                        pending.target,
+                        pending.wire_text.is_some().then_some(pending.text),
+                    )
+                })
+                .unwrap_or((PendingUserIntentTarget::ActiveRun, None))
         } else {
-            PendingUserIntentTarget::ActiveRun
+            (PendingUserIntentTarget::ActiveRun, None)
+        };
+        let (text, wire_text) = match command_input {
+            Some(command) => (command, Some(runtime_content.to_string())),
+            None => (runtime_content.to_string(), None),
         };
         self.applied_user_intent_ids.insert(intent_id.to_string());
         Some(PendingUserIntent {
             intent_id: intent_id.to_string(),
             delivery,
             status,
-            text: runtime_content.to_string(),
-            wire_text: None,
+            text,
+            wire_text,
             retry_draft: None,
             target,
             turn_id: None,
@@ -3724,7 +3733,7 @@ impl BottomPane {
                         self.sync_popups();
                         return Some(BottomPaneAction::Consumed);
                     }
-                    self.composer.clear_draft();
+                    self.composer.submit_completion_at(&picked, now);
                     self.slash_menu = None;
                     return Some(if explicit_followup {
                         BottomPaneAction::QueueFollowUp(picked)

@@ -28,6 +28,9 @@ use crate::tui::turn_event::TurnEvent;
 #[derive(Debug, Clone)]
 pub(crate) struct UserCell {
     text: String,
+    /// Raw command for a live prompt-facing turn, when known. Replayed
+    /// journal messages lack this source and remain literal on recall.
+    command_input: Option<String>,
     image_count: usize,
     /// Timestamp recorded when the input was submitted, if available.
     ts: Option<String>,
@@ -47,6 +50,7 @@ impl UserCell {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            command_input: None,
             image_count: 0,
             ts: None,
         }
@@ -60,6 +64,15 @@ impl UserCell {
     pub(crate) fn with_image_count(mut self, count: usize) -> Self {
         self.image_count = count;
         self
+    }
+
+    pub(crate) fn with_command_input(mut self, input: impl Into<String>) -> Self {
+        self.command_input = Some(input.into());
+        self
+    }
+
+    pub(crate) fn command_input(&self) -> Option<&str> {
+        self.command_input.as_deref()
     }
 
     pub(crate) fn with_timestamp(mut self, timestamp: String) -> Self {
@@ -76,6 +89,7 @@ impl UserCell {
                 image_count,
             } => Some(Self {
                 text,
+                command_input: None,
                 ts,
                 image_count,
             }),

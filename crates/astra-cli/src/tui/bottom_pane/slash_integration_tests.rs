@@ -67,6 +67,7 @@ fn ranked_items() -> Vec<SlashItem> {
 
 fn fresh() -> BottomPane {
     let mut bp = BottomPane::new();
+    bp.composer = super::chat_composer::ChatComposer::new_ephemeral();
     bp.set_slash_items(items());
     bp
 }
@@ -155,7 +156,6 @@ fn esc_dismisses_menu_without_clearing_draft() {
 #[test]
 fn ctrl_k_and_ctrl_y_edit_the_draft_without_opening_the_menu() {
     let mut bp = fresh();
-    bp.composer = super::chat_composer::ChatComposer::new_ephemeral();
     bp.composer.set_text("keep this suffix\nnext line");
     for _ in 0.."this suffix\nnext line".chars().count() {
         let _ = bp.handle_key(special(KeyCode::Left));
@@ -550,8 +550,82 @@ fn enter_runs_the_first_visible_match_for_an_ambiguous_root() {
             );
             assert_eq!(resolve_command(&picked), Ok(picked.as_str()));
             assert!(!pane.slash_menu_is_open());
+
+            // Recall the command that actually ran, not the ambiguous prefix,
+            // and make sure it is still valid when sent without the menu.
+            assert!(matches!(
+                pane.handle_key(special(KeyCode::Up)),
+                BottomPaneAction::Consumed
+            ));
+            assert_eq!(pane.composer.text(), picked, "{draft}");
+            assert!(
+                matches!(pane.handle_key(special(KeyCode::Enter)), BottomPaneAction::SubmitInput(text) if text == picked),
+                "{draft}"
+            );
         }
     }
+}
+
+#[test]
+fn recalled_slash_submission_restores_the_suspended_draft() {
+    for draft in [
+        "unfinished draft".to_owned(),
+        "pasted draft\n".repeat(100),
+        "  ".to_owned(),
+    ] {
+        let mut pane = registered();
+        type_string(&mut pane, "/m");
+        let picked = pane.slash_menu_selected_name().unwrap().to_owned();
+        assert!(matches!(
+            pane.handle_key(special(KeyCode::Enter)),
+            BottomPaneAction::SubmitInput(text) if text == picked
+        ));
+
+        pane.handle_paste(&draft);
+        assert!(matches!(
+            pane.handle_key(special(KeyCode::Up)),
+            BottomPaneAction::Consumed
+        ));
+        assert_eq!(pane.composer.text(), picked);
+        assert!(matches!(
+            pane.handle_key(special(KeyCode::Enter)),
+            BottomPaneAction::SubmitInput(text) if text == picked
+        ));
+        assert_eq!(pane.composer.expanded_raw_text().as_ref(), draft);
+        if !draft.trim().is_empty() {
+            assert!(matches!(
+                pane.handle_key(special(KeyCode::Enter)),
+                BottomPaneAction::SubmitInput(text) if text == draft
+            ));
+        }
+    }
+}
+
+#[test]
+fn completed_command_can_be_found_in_reverse_history_search() {
+    let mut pane = registered();
+    type_string(&mut pane, "/m");
+    let picked = pane.slash_menu_selected_name().unwrap().to_owned();
+    assert!(matches!(
+        pane.handle_key(special(KeyCode::Enter)),
+        BottomPaneAction::SubmitInput(text) if text == picked
+    ));
+
+    let search = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    assert!(matches!(
+        pane.handle_key(search),
+        BottomPaneAction::Consumed
+    ));
+    pane.handle_paste(&picked);
+    assert!(matches!(
+        pane.handle_key(special(KeyCode::Enter)),
+        BottomPaneAction::Consumed
+    ));
+    assert_eq!(pane.composer.text(), picked);
+    assert!(matches!(
+        pane.handle_key(special(KeyCode::Enter)),
+        BottomPaneAction::SubmitInput(text) if text == picked
+    ));
 }
 
 #[test]
@@ -567,6 +641,15 @@ fn ambiguous_root_requiring_an_argument_stays_editable() {
         BottomPaneAction::Consumed
     ));
     assert_eq!(pane.composer.text(), "/rename ");
+
+    // Completing a required-argument command does not count as submission.
+    pane.composer.clear_draft();
+    pane.sync_popups();
+    assert!(matches!(
+        pane.handle_key(special(KeyCode::Up)),
+        BottomPaneAction::Consumed
+    ));
+    assert!(pane.composer.is_empty());
 }
 
 #[test]

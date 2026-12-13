@@ -5858,11 +5858,14 @@ fn apply_tui_control_event(
                 if let Some(recovering) = recovering {
                     bottom_pane.update_root_guidance_view(&recovering, *status);
                 }
+                let command_input = intent.wire_text.as_ref().map(|_| intent.text.clone());
+                let runtime_text = intent.wire_text().to_owned();
                 chat_widget.commit_applied_user_intent(
                     intent.intent_id,
                     intent.delivery,
                     intent.status,
-                    intent.text,
+                    runtime_text,
+                    command_input,
                 );
                 UserIntentProjection::Applied
             } else {
@@ -9834,8 +9837,15 @@ fn commit_submission_projection(
     image_count: usize,
 ) {
     match submission_projection(text) {
-        SubmissionProjection::Conversation(text) => {
-            chat_widget.handle_event(chat_widget::AppEvent::user(text.to_string(), image_count))
+        SubmissionProjection::Conversation(conversation) => {
+            let mut cell =
+                history_cell::user::UserCell::submitted(conversation).with_image_count(image_count);
+            if let slash_dispatch::SubmissionInput::Command(command) =
+                slash_dispatch::parse_submission(text)
+            {
+                cell = cell.with_command_input(command);
+            }
+            chat_widget.handle_event(chat_widget::AppEvent::User(cell));
         }
         SubmissionProjection::LocalAction(action) => {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::action(action));
@@ -30760,6 +30770,7 @@ mod tests {
             astra_turn_types::UserIntentDelivery::GuideCurrentRun,
             astra_turn_types::UserIntentStatus::Applied,
             "steer the active run",
+            None,
         );
         assert!(refresh_open_transcript_view(
             &chat_widget,
@@ -33450,6 +33461,193 @@ mod tests {
             assert_eq!(replay.text(), text);
             assert!(replay.terminal_lines(80)[0].to_string().contains(label));
         }
+    }
+
+    #[test]
+    fn history_search_preserves_the_submitted_plan_command_and_literal() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let search = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        for (raw, query, semantic) in [
+            ("/plan", "plan", "/plan"),
+            ("/plan ship it", "ship", "ship it"),
+            ("  /plan ship it", "ship", "ship it"),
+            ("//plan", "plan", "/plan"),
+            ("//plan ship it", "plan", "/plan ship it"),
+        ] {
+            let mut pane = explicit_followup_pane();
+            pane.set_slash_items(vec![crate::tui::slash_menu::SlashItem::simple(
+                "/plan",
+                "Plan the current task",
+            )]);
+            pane.replace_composer_text(raw);
+            assert!(matches!(
+                pane.handle_key(enter),
+                BottomPaneAction::SubmitInput(text) if text == raw
+            ));
+            let mut widget = chat_widget::ChatWidget::new(String::new());
+            commit_submission_projection(&mut widget, raw, 0);
+            let user = widget.history()[0]
+                .as_any_ref()
+                .downcast_ref::<history_cell::user::UserCell>()
+                .unwrap();
+            assert_eq!(user.text(), semantic);
+
+            pane.handle_session_key_at(search, std::time::Instant::now(), widget.history());
+            pane.handle_session_paste(query, widget.history());
+            assert!(matches!(
+                pane.handle_session_key_at(enter, std::time::Instant::now(), widget.history()),
+                BottomPaneAction::Consumed
+            ));
+            assert_eq!(pane.composer.text(), raw);
+            assert!(matches!(
+                pane.handle_key(enter),
+                BottomPaneAction::SubmitInput(text) if text == raw
+            ));
+        }
+    }
+
+    #[test]
+    fn history_search_distinguishes_commands_from_identical_literal_text() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let search = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        for (older, newer) in [("/plan", "//plan"), ("//plan", "/plan")] {
+            for (query, advance, expected) in [
+                ("plan", false, newer),
+                ("plan", true, older),
+                ("//plan", false, "//plan"),
+            ] {
+                let mut pane = explicit_followup_pane();
+                pane.set_slash_items(vec![crate::tui::slash_menu::SlashItem::simple(
+                    "/plan", "Plan",
+                )]);
+                let mut widget = chat_widget::ChatWidget::new(String::new());
+                for raw in [older, newer] {
+                    pane.replace_composer_text(raw);
+                    assert!(matches!(
+                        pane.handle_key(enter),
+                        BottomPaneAction::SubmitInput(text) if text == raw
+                    ));
+                    commit_submission_projection(&mut widget, raw, 0);
+                }
+
+                pane.handle_session_key_at(search, std::time::Instant::now(), widget.history());
+                pane.handle_session_paste(query, widget.history());
+                if advance {
+                    pane.handle_session_key_at(search, std::time::Instant::now(), widget.history());
+                }
+                let area = ratatui::layout::Rect::new(0, 0, 80, 3);
+                let mut buffer = ratatui::buffer::Buffer::empty(area);
+                pane.composer.render(area, &mut buffer, false, None);
+                let rendered = crate::tui::testing::render::buffer_to_string(&buffer);
+                assert!(
+                    rendered.contains(&format!("': {expected}")),
+                    "query={query:?}, expected={expected:?}, rendered={rendered:?}"
+                );
+                pane.handle_session_key_at(enter, std::time::Instant::now(), widget.history());
+                assert_eq!(pane.composer.text(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn applied_active_plan_remains_a_command_in_history_search() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let search = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let raw = "/plan ship the fix";
+        let wire = active_plan_guidance(raw).unwrap();
+        let mut pane = explicit_followup_pane();
+        pane.set_slash_items(vec![crate::tui::slash_menu::SlashItem::simple(
+            "/plan", "Plan",
+        )]);
+        pane.replace_composer_text(raw);
+        assert!(matches!(
+            pane.handle_key(enter),
+            BottomPaneAction::SubmitInput(text) if text == raw
+        ));
+        pane.accept_turn_plan_intent("turn", "plan-intent".into(), raw.into(), wire.clone())
+            .unwrap();
+        let event = TuiAppEvent::UserIntentApplied {
+            intent_id: "plan-intent".into(),
+            delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+            status: astra_turn_types::UserIntentStatus::Applied,
+            event_index: 7,
+            content: wire.clone(),
+        };
+        let mut widget = chat_widget::ChatWidget::new("session");
+        let control = crate::cli::turn::local_run_control::LocalRunControl::shared();
+        assert_eq!(
+            apply_active_turn_tui_control_event(
+                &event,
+                &mut pane,
+                &mut widget,
+                &control,
+                1,
+                "turn"
+            ),
+            UserIntentProjection::Applied
+        );
+        let user = widget.history()[0]
+            .as_any_ref()
+            .downcast_ref::<history_cell::user::UserCell>()
+            .unwrap();
+        assert_eq!(user.text(), wire);
+
+        pane.handle_session_key_at(search, std::time::Instant::now(), widget.history());
+        pane.handle_session_paste("ship", widget.history());
+        pane.handle_session_key_at(enter, std::time::Instant::now(), widget.history());
+        assert_eq!(pane.composer.text(), raw);
+        assert!(matches!(
+            pane.handle_key(enter),
+            BottomPaneAction::SubmitInput(text) if text == raw
+        ));
+    }
+
+    #[test]
+    fn replayed_text_stays_literal_and_local_plan_is_still_reachable() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let search = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+        let raw = "/plan ship the fix";
+        let wire = active_plan_guidance(raw).unwrap();
+        let mut pane = explicit_followup_pane();
+        pane.set_slash_items(vec![crate::tui::slash_menu::SlashItem::simple(
+            "/plan", "Plan",
+        )]);
+        pane.replace_composer_text(raw);
+        assert!(matches!(
+            pane.handle_key(enter),
+            BottomPaneAction::SubmitInput(text) if text == raw
+        ));
+
+        let mut widget = chat_widget::ChatWidget::new("restored");
+        widget.replay(vec![
+            history_cell::user::UserCell::new(wire.clone())
+                .to_persist()
+                .unwrap(),
+        ]);
+        let user = widget.history()[0]
+            .as_any_ref()
+            .downcast_ref::<history_cell::user::UserCell>()
+            .unwrap();
+        assert_eq!(user.text(), wire);
+        assert!(user.command_input().is_none());
+
+        pane.handle_session_key_at(search, std::time::Instant::now(), widget.history());
+        pane.handle_session_paste("ship", widget.history());
+        pane.handle_session_key_at(search, std::time::Instant::now(), widget.history());
+        pane.handle_session_key_at(enter, std::time::Instant::now(), widget.history());
+        assert_eq!(pane.composer.text(), raw);
+        assert!(matches!(
+            pane.handle_key(enter),
+            BottomPaneAction::SubmitInput(text) if text == raw
+        ));
     }
 
     #[test]

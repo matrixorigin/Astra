@@ -614,6 +614,11 @@ fn explicit_followup_only_completes_an_ambiguous_prefix_after_navigation() {
             ));
             assert!(pane.composer.is_empty());
             assert!(!pane.slash_menu_is_open());
+            assert!(matches!(
+                pane.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+                BottomPaneAction::Consumed
+            ));
+            assert_eq!(pane.composer.text(), expected);
         }
     }
 }
