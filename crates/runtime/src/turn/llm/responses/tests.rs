@@ -99,6 +99,7 @@ async fn interrupted_responses_report_transport_and_in_flight_output_without_rep
             );
             let result = collect(
                 response,
+                None,
                 &test_responses_route(),
                 &HashSet::from(["lookup".into()]),
                 LlmCancel::None,
@@ -210,6 +211,7 @@ async fn raw_reasoning_is_private_but_keeps_the_stream_alive() {
         let mut callback = |update| updates.push(update);
         let result = collect(
             response,
+            None,
             &route,
             &HashSet::new(),
             LlmCancel::None,
@@ -262,6 +264,7 @@ async fn clean_eof_responses_requires_a_valid_semantic_terminal() {
         let route = test_responses_route();
         let result = collect(
             response,
+            None,
             &route,
             &HashSet::new(),
             LlmCancel::None,
@@ -295,10 +298,22 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
         ("invalid_api_key", astra_core::ErrorKind::Auth),
         ("invalid_token", astra_core::ErrorKind::Auth),
         ("authentication_error", astra_core::ErrorKind::Auth),
+        ("server_error", astra_core::ErrorKind::ServerError),
+        ("upstream_error", astra_core::ErrorKind::ServerError),
+        ("overloaded_error", astra_core::ErrorKind::ServerError),
         ("private-unknown-code", astra_core::ErrorKind::Unknown),
     ] {
-        for shape in ["error-code", "failed-code", "error-type", "incomplete-code"] {
+        for shape in [
+            "top-level-code",
+            "error-code",
+            "failed-code",
+            "error-type",
+            "incomplete-code",
+        ] {
             let event = match shape {
+                "top-level-code" => {
+                    json!({"type":"error","code":code,"message":"private-provider-text"})
+                }
                 "error-code" => {
                     json!({"type":"error","error":{"code":code,"message":"private-provider-text"}})
                 }
@@ -332,25 +347,12 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                     )])
                 });
                 let route = LlmExecutionRoute {
-                    inference_protocol: Some(LlmProviderProtocol::OpenAiResponses),
-                    response_scope: Some("scope"),
-                    subscription: None,
-                    fixed_temperature: None,
-                    supported_reasoning_efforts: None,
-                    thinking_protocol: None,
-                    model_name: "model",
-                    wire_model_name: None,
-                    api_key: "key",
-                    base_url: "http://localhost",
-                    provider: "openai",
                     header_overrides: gateway_headers.as_ref(),
-                    request_body_overrides: None,
-                    completions_url_override: None,
-                    request_timeout: None,
-                    usage_attestation: None,
+                    ..test_responses_route()
                 };
                 let failure = collect(
                     response,
+                    None,
                     &route,
                     &HashSet::new(),
                     LlmCancel::None,
@@ -368,14 +370,15 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                 else {
                     panic!("expected provider failure")
                 };
-                let expected = if gateway != "none"
-                    && matches!(
-                        expected,
-                        astra_core::ErrorKind::Auth | astra_core::ErrorKind::ProviderQuotaExhausted
-                    ) {
-                    astra_core::ErrorKind::Unknown
-                } else {
-                    expected
+                use astra_core::ErrorKind;
+                let expected = match expected {
+                    ErrorKind::Auth | ErrorKind::ProviderQuotaExhausted if gateway != "none" => {
+                        ErrorKind::Unknown
+                    }
+                    ErrorKind::ServerError if gateway != "none" || shape == "incomplete-code" => {
+                        ErrorKind::Unknown
+                    }
+                    _ => expected,
                 };
                 assert_eq!(error.kind, expected, "{code} {shape} {gateway}");
                 assert!(rejected);

@@ -43,7 +43,8 @@ pub(super) fn error(kind: astra_core::ErrorKind, code: &str) -> astra_core::Clas
         "provider_incomplete" => {
             "The model provider reported an incomplete response.".to_string()
         }
-        "provider_failed" => "The model provider reported a response failure.".to_string(),
+        "server_error" => "The model provider reported a temporary response failure.".to_string(),
+        "provider_failed" => "The model provider reported a response failure. Try again or choose another model.".to_string(),
         _ => format!("Model request failed: {code}"),
     };
     astra_core::ClassifiedError::new(kind, message)
@@ -459,6 +460,88 @@ fn interrupted_stream(reason: &'static str) -> astra_core::ClassifiedError {
     attach_provider_stream_event(error(astra_core::ErrorKind::StreamTransport, code), reason)
 }
 
+fn classify_stream_failure(
+    event: &Value,
+    failure: &ResponsesStreamError,
+    direct_provider: bool,
+) -> astra_core::ClassifiedError {
+    use astra_core::ErrorKind;
+    if let Some((code, status)) = failure.mapped() {
+        if direct_provider && code == "provider_rate_limited" {
+            return rate_limit_error(event);
+        }
+        return error(provider_http_error_kind(status, code), code);
+    }
+    let code = match failure {
+        ResponsesStreamError::Provider(code) => code.as_deref(),
+        ResponsesStreamError::Codec(reason) => return error(ErrorKind::StreamTransport, reason),
+    };
+    let incomplete = event["type"] == "response.incomplete";
+    if direct_provider {
+        if let Some(kind) = failure.access_error_kind() {
+            return error(kind, kind.as_str());
+        }
+        if !incomplete
+            && matches!(
+                code,
+                Some(
+                    "server_error"
+                        | "internal_server_error"
+                        | "upstream_error"
+                        | "overloaded_error"
+                        | "api_error"
+                )
+            )
+        {
+            return error(ErrorKind::ServerError, "server_error");
+        }
+    }
+    error(
+        ErrorKind::Unknown,
+        if incomplete {
+            "provider_incomplete"
+        } else {
+            "provider_failed"
+        },
+    )
+}
+
+/// Never log a failed response body. It can contain partial model output,
+/// echoed input or provider prose alongside the error.
+fn log_stream_rejection(
+    route: &LlmExecutionRoute<'_>,
+    lease: Option<&astra_services::chatgpt::CredentialLease>,
+    request_id: Option<&str>,
+    event: &Value,
+) {
+    if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
+        return;
+    }
+    let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()));
+    let error = event
+        .pointer("/response/error")
+        .or_else(|| event.get("error"))
+        .unwrap_or(event);
+    let field = |key: &str| {
+        error[key]
+            .as_str()
+            .filter(|s| {
+                s.len() <= 128
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            })
+            .and_then(|s| project(s, 128))
+    };
+    tracing::warn!(
+        target: "astra_runtime::llm_client",
+        provider_request_id = request_id.unwrap_or(""),
+        event_type = event["type"].as_str().unwrap_or(""),
+        upstream_code = field("code").as_deref().unwrap_or("<unavailable>"),
+        upstream_type = field("type").as_deref().unwrap_or("<unavailable>"),
+        "Responses stream reported a provider error"
+    );
+}
+
 /// Tools become executable only at completion. Until then, even an empty
 /// tool_calls array can hide a selected tool or an argument fragment.
 fn before_response_output(event: &Value) -> bool {
@@ -481,6 +564,7 @@ fn before_response_output(event: &Value) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn collect(
     response: reqwest::Response,
+    request_id: Option<&str>,
     route: &LlmExecutionRoute<'_>,
     names: &HashSet<String>,
     cancel: LlmCancel<'_>,
@@ -620,33 +704,10 @@ pub(super) async fn collect(
                         ) {
                             rejected = true;
                         }
-                        let classified = match failure.mapped() {
-                            Some(("provider_rate_limited", _)) if direct_provider => {
-                                rate_limit_error(&event)
-                            }
-                            Some((code, status)) => {
-                                error(provider_http_error_kind(status, code), code)
-                            }
-                            None => match &failure {
-                                ResponsesStreamError::Provider(_) => match direct_provider
-                                    .then(|| failure.access_error_kind())
-                                    .flatten()
-                                {
-                                    Some(kind) => error(kind, kind.as_str()),
-                                    None => error(
-                                        astra_core::ErrorKind::Unknown,
-                                        if stream_reason == Some("provider_incomplete_event") {
-                                            "provider_incomplete"
-                                        } else {
-                                            "provider_failed"
-                                        },
-                                    ),
-                                },
-                                ResponsesStreamError::Codec(reason) => {
-                                    error(astra_core::ErrorKind::StreamTransport, reason)
-                                }
-                            },
-                        };
+                        if matches!(failure, ResponsesStreamError::Provider(_)) {
+                            log_stream_rejection(route, lease, request_id, &event);
+                        }
+                        let classified = classify_stream_failure(&event, &failure, direct_provider);
                         match stream_reason {
                             Some(reason) => attach_provider_stream_event(classified, reason),
                             None => classified,

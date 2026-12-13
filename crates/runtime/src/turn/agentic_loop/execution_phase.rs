@@ -2640,7 +2640,16 @@ fn schedule_safe_provider_recovery(
     let observed_provisional_reasoning = details["partial_reasoning"]
         .as_str()
         .is_some_and(|reasoning| !reasoning.is_empty());
-    let recovery_evidence = if error.kind == astra_core::ErrorKind::ProviderDeadline {
+    let recovery_evidence = if error.kind == astra_core::ErrorKind::ServerError {
+        // Responses can reject the very first frame. Its decoder tracks even
+        // unfinished tool selections, independently of partial result fields.
+        details["provider_response_observed"] == true
+            && details["stream_failure_reason"] == "provider_error_event"
+            && (details["stream_before_output"] == true
+                || (observed_provisional_reasoning
+                    && details["partial_full_text"].is_string()
+                    && details["tool_calls"].is_array()))
+    } else if error.kind == astra_core::ErrorKind::ProviderDeadline {
         let deadline = &details["deadline"];
         observed_provisional_reasoning
             || deadline["phase"] == "semantic_progress"
@@ -2655,11 +2664,7 @@ fn schedule_safe_provider_recovery(
             && details["provider_response_id"]
                 .as_str()
                 .is_some_and(|id| !id.trim().is_empty());
-        let transient = error.kind != astra_core::ErrorKind::ServerError
-            || (details["provider_response_observed"] == true
-                && details["stream_failure_reason"] == "provider_error_event");
-        transient
-            && (observed_provisional_reasoning || acknowledged)
+        (observed_provisional_reasoning || acknowledged)
             && details["partial_full_text"].is_string()
             && details["partial_reasoning"].is_string()
             && details["tool_calls"].is_array()
@@ -13589,17 +13594,27 @@ mod tests {
     fn transient_provider_event_recovers_only_before_visible_or_tool_delivery() {
         for (details, kind, expected) in [
             (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "stream_before_output":true}),
+                astra_core::ErrorKind::ServerError,
+                true,
+            ),
+            (
+                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "stream_before_output":false}),
+                astra_core::ErrorKind::ServerError,
+                false,
+            ),
+            (
                 serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
                 astra_core::ErrorKind::ServerError,
                 true,
             ),
             (
-                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"answer", "partial_reasoning":"thinking", "tool_calls":[]}),
+                serde_json::json!({"provider_response_observed":true, "stream_before_output":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"answer", "partial_reasoning":"thinking", "tool_calls":[]}),
                 astra_core::ErrorKind::ServerError,
                 false,
             ),
             (
-                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[{"function":{"name":"read_file"}}]}),
+                serde_json::json!({"provider_response_observed":true, "stream_before_output":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[{"function":{"name":"read_file"}}]}),
                 astra_core::ErrorKind::ServerError,
                 false,
             ),
@@ -13624,7 +13639,7 @@ mod tests {
                 false,
             ),
             (
-                serde_json::json!({"provider_response_observed":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
+                serde_json::json!({"provider_response_observed":true, "stream_before_output":true, "stream_failure_reason":"provider_error_event", "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]}),
                 astra_core::ErrorKind::Unknown,
                 false,
             ),
@@ -13650,7 +13665,7 @@ mod tests {
             astra_core::ClassifiedError::new(astra_core::ErrorKind::ServerError, "provider failure")
                 .with_details_json(serde_json::json!({
                     "provider_response_observed":true, "stream_failure_reason":"provider_error_event",
-                    "partial_full_text":"", "partial_reasoning":"thinking", "tool_calls":[]
+                    "stream_before_output":true
                 }).to_string()),
         );
         let result = execute_turn_and_ingest_phase(

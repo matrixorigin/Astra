@@ -69,10 +69,15 @@ recovery projection. Structured non-stream failures use the same bounded
 status/cause/request-ID diagnostics as streaming failures, never the raw
 provider body.
 
-Responses stream rejections settle the physical attempt and report the provider
-error without automatically replaying it. A later user turn may continue when
-the provider is available. Subscription and MOI gateway routes retain their own
-rejection contracts; SSE failures do not mutate a global model-name cooldown.
+Responses stream rejections settle the physical attempt without replaying it.
+For direct Responses streams, a typed temporary server failure in an `error`
+event can use the existing single logical recovery round when the decoder
+confirms that no text or tool selection has been delivered. This includes an
+error in the first frame. Unknown causes, incomplete responses and partial
+tool arguments do not qualify. Subscription and MOI gateway routes retain
+their own rejection contracts. SSE failures do not mutate a global model-name
+cooldown. Server logs correlate the validated request ID with bounded,
+redacted machine codes and types. They omit stream error prose and output.
 For direct provider rate-limit events, an explicitly reported token or request
 dimension may be described without forwarding provider prose or shared usage.
 An unknown reset time is not presented as a fixed retry delay. Run errors do

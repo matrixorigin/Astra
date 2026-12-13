@@ -58,22 +58,12 @@ pub(crate) fn redact_provider_secrets(s: &str) -> String {
     redact_known_secret_patterns(s)
 }
 
-/// Log only bounded provider diagnostics, never the request or the whole body.
-fn log_provider_http_error(
-    span: &tracing::Span,
+fn provider_diagnostic_projector(
     route: &LlmExecutionRoute<'_>,
     bearer: Option<&str>,
-    status: u16,
-    body: &str,
-    html_response: bool,
-) {
-    const BODY_LIMIT: usize = 64 * 1024;
+) -> impl Fn(&str, usize) -> Option<String> + use<> {
     const FIELD_LIMIT: usize = 8 * 1024;
     const SECRET_LIMIT: usize = 32;
-    if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
-        return;
-    }
-
     // Bound work before projecting the response. If we cannot safely cover
     // the configured credentials, keep the status but omit untrusted fields.
     fn add_secret(secrets: &mut Vec<String>, secret: &str) -> bool {
@@ -152,7 +142,7 @@ fn log_provider_http_error(
         }
         _ => safe = false,
     }
-    let project = |text: &str, limit: usize| -> Option<String> {
+    move |text: &str, limit: usize| -> Option<String> {
         let text = text.trim();
         if !safe || text.is_empty() || secrets.iter().any(|secret| text.contains(secret.as_str())) {
             return None;
@@ -184,8 +174,24 @@ fn log_provider_http_error(
             return None;
         }
         Some(text)
-    };
+    }
+}
 
+/// Log only bounded provider diagnostics, never the request or the whole body.
+fn log_provider_http_error(
+    span: &tracing::Span,
+    route: &LlmExecutionRoute<'_>,
+    bearer: Option<&str>,
+    status: u16,
+    body: &str,
+    html_response: bool,
+) {
+    const BODY_LIMIT: usize = 64 * 1024;
+    if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
+        return;
+    }
+
+    let project = provider_diagnostic_projector(route, bearer);
     let oversized = body.len() > BODY_LIMIT;
     let trimmed = if oversized {
         ""
@@ -6760,6 +6766,7 @@ async fn call_prepared_llm_attempts(
             } else if is_responses {
                 responses::collect(
                     response,
+                    request_id,
                     &route,
                     &authorized_tool_names,
                     cancel,
@@ -14879,6 +14886,48 @@ mod tests {
                 assert!(!diagnostic.contains("sk-private-credential"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn responses_stream_error_preserves_pre_delivery_evidence_and_redacts_logs() {
+        use tracing::instrument::WithSubscriber;
+        let app = Router::new().route(
+            "/responses",
+            post(|| async {
+                let event = json!({"type":"error","error":{
+                    "code":"upstream_error","type":"private-key","message":"private output"
+                }});
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .header("x-request-id", "req_0123456789abcdef")
+                    .body(Body::from(format!("data: {event}\n\n")))
+                    .unwrap()
+            }),
+        );
+        let base = spawn_local_http_server(app).await;
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let mut call = trace_fixture_call(&messages, &base, "openai");
+        call.route.inference_protocol = Some(LlmProviderProtocol::OpenAiResponses);
+        call.route.response_scope = Some("scope");
+        call.thinking = &ThinkingConfig::ModelDefault;
+        let capture = ProviderLogCapture::default();
+        let error = call_trace_fixture(call, true, None)
+            .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, astra_core::ErrorKind::ServerError);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stream_before_output"], true);
+        assert_eq!(details["provider_response_observed"], true);
+        assert_eq!(details["stream_failure_reason"], "provider_error_event");
+        let logs = capture.0.lock().unwrap();
+        let mut events = logs.iter().filter(|log| log.contains_key("upstream_code"));
+        let log = events.next().unwrap();
+        assert!(events.next().is_none(), "no transport replay");
+        assert_eq!(log["provider_request_id"], "req_0123456789abcdef");
+        assert_eq!(log["upstream_code"], "upstream_error");
+        assert_eq!(log["upstream_type"], "<unavailable>");
+        assert!(!format!("{error:?}{logs:?}").contains("private"));
     }
 
     #[tokio::test]
