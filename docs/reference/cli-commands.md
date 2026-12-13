@@ -611,7 +611,9 @@ TUI before recent local inputs. The original draft stays in Unsent drafts after
 recall. Esc cancels search and leaves the original draft in place.
 Slash escapes are preserved, so resending `/exit` text keeps it a message; the
 transcript shows the original conversation text without the composer escape.
-An ambiguous command prefix stays local and reports the matching commands.
+With the command menu open, Enter runs a deliberately selected command or the
+first listed registered match for a command prefix, including ambiguous prefixes.
+If the command needs a required argument, it stays editable instead of running.
 Unregistered input, including absolute paths, is conversation text. Use Tab to
 complete a fuzzy suggestion before editing, or use the arrow keys to choose
 one explicitly. See the [workbench command reference](slash-commands.md).
