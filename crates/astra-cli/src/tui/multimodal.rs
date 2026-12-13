@@ -15,21 +15,57 @@ pub(super) enum ImagePasteSource {
     File(PathBuf),
 }
 
+pub(super) const BUSY_IMAGE_NOTICE: &str = "Paste the image after the current turn finishes.";
+
 pub(super) fn pasted_image_path(text: &str) -> Option<PathBuf> {
-    let text = text.trim();
-    if text.contains(char::is_control) {
+    let text = text.trim_matches(' ');
+    // A shell lexer would silently discard an annotation after a space and '#'.
+    // Never turn a paste containing commentary into an attachment.
+    if text.contains(char::is_control) || text.contains(" #") {
         return None;
     }
-    // iTerm2 pastes one shell-escaped absolute path, including when it
-    // saves a clipboard screenshot to a temporary file before pasting.
-    let fields = shell_words::split(text).ok()?;
-    let [field] = fields.as_slice() else {
-        return None;
+    let path = if let Some(uri) = text.strip_prefix("file://") {
+        // Check the literal authority and path before URL normalization can
+        // collapse file:////host/... into an ordinary local path.
+        let (host, path) = uri.split_once('/')?;
+        if !(host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+            || path.starts_with('/')
+            || path.contains(['?', '#', '\\'])
+            || path.contains(char::is_whitespace)
+        {
+            return None;
+        }
+        url::Url::parse(text).ok()?.to_file_path().ok()?
+    } else if text.starts_with(['\'', '"']) || (text.starts_with('/') && text.contains('\\')) {
+        // iTerm2 and Konsole can send a shell-escaped or quoted filename.
+        let [field]: [String; 1] = shell_words::split(text).ok()?.try_into().ok()?;
+        PathBuf::from(field)
+    } else {
+        // Other terminals send the literal filesystem path, spaces included.
+        // Keep lists of paths and slash commands with arguments as text.
+        let path = Path::new(text);
+        if !path.is_absolute() {
+            return None;
+        }
+        let mut words = text.split_ascii_whitespace();
+        let first = words.next()?;
+        if first != text
+            && (crate::cli::command_registry::resolve_command_meta(first).is_some()
+                || words.any(|word| {
+                    let word = word.trim_start_matches(['\'', '"']);
+                    word.starts_with('/') || word.starts_with("file://")
+                }))
+        {
+            return None;
+        }
+        path.to_path_buf()
     };
-    let path = Path::new(field);
+    let name = path.to_str()?;
+    if !path.is_absolute() || name.starts_with("//") || name.contains(char::is_control) {
+        return None;
+    }
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    (path.is_absolute() && matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
-        .then(|| path.to_path_buf())
+    matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif").then_some(path)
 }
 
 pub(super) fn start_image_paste(
@@ -314,11 +350,31 @@ mod tests {
     #[test]
     fn pasted_image_path_accepts_only_a_single_absolute_image_path() {
         let expected = Path::new("/tmp/saved image.PNG");
-        for text in [r"/tmp/saved\ image.PNG", "'/tmp/saved image.PNG' "] {
+        for text in [
+            r"/tmp/saved\ image.PNG",
+            "'/tmp/saved image.PNG' ",
+            "/tmp/saved image.PNG",
+            "file:///tmp/saved%20image.PNG",
+            "file://localhost/tmp/saved%20image.PNG",
+        ] {
             assert_eq!(pasted_image_path(text).as_deref(), Some(expected));
         }
         for text in [
             "Explain /tmp/screenshot.png",
+            "/model example.png",
+            "/tmp/screenshot.png # explain",
+            "'/tmp/screenshot.png' # explain",
+            r"/tmp/saved\ image.PNG # explain",
+            "/tmp/screenshot.png # compare.png",
+            "/tmp/first.png '/tmp/second.png'",
+            "file:///tmp/first.png file:///tmp/second.png",
+            "file://remote/tmp/a.png",
+            "file:////remote/tmp/a.png",
+            "file:///%2Fremote/tmp/a.png",
+            "file://localhost//remote/tmp/a.png",
+            "file:///tmp/a.png?download",
+            "file:///tmp/a.png#fragment",
+            "file:///tmp/a%0Aname.png",
             "/tmp/first.png /tmp/second.png",
             "/tmp/first.png\n/tmp/second.png",
             "screenshot.png",

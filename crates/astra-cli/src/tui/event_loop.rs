@@ -13216,7 +13216,7 @@ pub(crate) async fn run_tui_session(
                                                         TuiEvent::Key(k, input_at) => {
                                                             if !bottom_pane.has_active_view() && k.code == crossterm::event::KeyCode::Char('v')
                                                                 && k.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SUPER) {
-                                                                chat_widget.commit_system(history_cell::system::SystemCell::info("Paste the image after the current turn finishes."));
+                                                                chat_widget.commit_system(history_cell::system::SystemCell::info(crate::tui::multimodal::BUSY_IMAGE_NOTICE));
                                                                 frame_requester.schedule_frame();
                                                                 continue;
                                                             }
@@ -14057,7 +14057,14 @@ pub(crate) async fn run_tui_session(
                                 }
                                                         }
                                                         TuiEvent::Paste(text) => {
-                                                            bottom_pane.handle_session_paste(&text, chat_widget.history());
+                                                            if !bottom_pane.has_active_view()
+                                                                && !bottom_pane.composer.is_history_search_active()
+                                                                && crate::tui::multimodal::pasted_image_path(&text).is_some()
+                                                            {
+                                                                chat_widget.commit_system(history_cell::system::SystemCell::info(crate::tui::multimodal::BUSY_IMAGE_NOTICE));
+                                                            } else {
+                                                                bottom_pane.handle_session_paste(&text, chat_widget.history());
+                                                            }
                                                             frame_requester.schedule_frame();
                                                             {
                                     let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);

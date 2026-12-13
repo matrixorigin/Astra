@@ -4213,12 +4213,14 @@ fn spawn_with_clipboard(
     )
 }
 
+const PASTE_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pasted_image_paths_attach_images_before_sending() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let _journey = pty_journey_lock().lock().await;
     let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Images received."))
         .await
@@ -4227,7 +4229,7 @@ async fn pasted_image_paths_attach_images_before_sending() {
     seed_trusted_workspace(home.path());
     let screenshot = home.path().join("pasted-image-clipboard.png");
     let saved_image = home.path().join("saved screenshot.png");
-    let bytes = STANDARD.decode(PNG).unwrap();
+    let bytes = STANDARD.decode(PASTE_PNG).unwrap();
     for image in [&screenshot, &saved_image] {
         std::fs::write(image, &bytes).unwrap();
     }
@@ -4240,23 +4242,64 @@ async fn pasted_image_paths_attach_images_before_sending() {
     let escaped_path = saved_image.to_string_lossy().replace(' ', "\\ ");
     astra.write(format!("\x1b[200~{escaped_path}\x1b[201~").as_bytes());
     astra.wait_for("[Image #2", UI_TRANSITION_TIMEOUT);
+    astra.write(format!("\x1b[200~{}\x1b[201~", saved_image.display()).as_bytes());
+    astra.wait_for("[Image #3", UI_TRANSITION_TIMEOUT);
+
+    let uri = url::Url::from_file_path(&saved_image).unwrap();
+    astra.write(format!("\x1b[200~{uri}\x1b[201~").as_bytes());
+    astra.wait_for("[Image #4", UI_TRANSITION_TIMEOUT);
     assert!(mock.received_requests().is_empty());
 
-    astra.paste_and_submit("Read both images.");
+    astra.paste_and_submit("Read the images.");
     astra.wait_for("Images received.", UI_TRANSITION_TIMEOUT);
     let requests = mock.received_requests();
     let request = requests
         .iter()
-        .find(|request| request["message"] == "Read both images.")
+        .find(|request| request["message"] == "Read the images.")
         .expect("ordinary text paste still submits the typed message");
     let image_part = serde_json::json!({
         "type": "image_url",
-        "image_url": {"url": format!("data:image/png;base64,{PNG}")},
+        "image_url": {"url": format!("data:image/png;base64,{PASTE_PNG}")},
     });
     assert_eq!(
         request["parts"],
-        serde_json::json!([image_part, image_part])
+        serde_json::json!([image_part, image_part, image_part, image_part])
     );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_paste_preserves_annotations_and_rejects_busy_attachments() {
+    use astra_cli::cli::mock_llm::MockLlmServer;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start_with_held_slow_answer(axum::Router::new(), "Working.")
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let file = home.path().join("probe.png");
+    std::fs::write(&file, STANDARD.decode(PASTE_PNG).unwrap()).unwrap();
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"Inspect: ");
+    let annotated = format!("{} # keep this text", file.display());
+    astra.write(format!("\x1b[200~{annotated}\x1b[201~").as_bytes());
+    astra.wait_for("keep this text", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    astra.write(format!("\x1b[200~{}\x1b[201~", file.display()).as_bytes());
+    astra.wait_for(
+        "Paste the image after the current turn finishes.",
+        UI_TRANSITION_TIMEOUT,
+    );
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    assert_eq!(requests[0]["message"], format!("Inspect: {annotated}"));
+    assert!(requests[0]["parts"].as_array().is_none_or(Vec::is_empty));
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
