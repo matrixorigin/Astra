@@ -464,9 +464,18 @@ impl SlashMenu {
         matches!(self.mode, Mode::Subcommand { .. })
     }
 
-    /// A completion suggestion alone must never substitute a different
-    /// operation or an argument, e.g. "/allow " must not select "auto".
+    /// Enter accepts the first registered command prefix, but a suggestion
+    /// must never substitute a fuzzy match or an argument (e.g. "/allow ").
     pub fn enter_item(&self, draft: &str) -> Option<&SlashItem> {
+        self.submission_item(draft, true)
+    }
+
+    /// Queueing keeps an ambiguous draft unchanged unless a row was selected.
+    pub fn followup_item(&self, draft: &str) -> Option<&SlashItem> {
+        self.submission_item(draft, false)
+    }
+
+    fn submission_item(&self, draft: &str, accept_ambiguous: bool) -> Option<&SlashItem> {
         let item = self.selected_item()?;
         if self.selected.is_some() || draft == item.name {
             return Some(item);
@@ -474,10 +483,15 @@ impl SlashMenu {
         if self.is_subcommand_mode() {
             return None;
         }
-        // Keep unique registered abbreviations. Ambiguous input is
-        // handled by the dispatcher, never resolved by fuzzy ranking.
-        (crate::cli::command_registry::resolve_command(draft).ok() == Some(&*item.name))
-            .then_some(item)
+        match crate::cli::command_registry::resolve_command(draft) {
+            Ok(name) if name == item.name.as_ref() => Some(item),
+            Err(candidates)
+                if accept_ambiguous && draft != "/" && candidates.contains(&item.name.as_ref()) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        }
     }
 
     /// Per-match highlight indices.

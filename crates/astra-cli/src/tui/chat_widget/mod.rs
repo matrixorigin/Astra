@@ -3191,6 +3191,7 @@ impl ChatWidget {
         _delivery: astra_turn_types::UserIntentDelivery,
         _status: astra_turn_types::UserIntentStatus,
         text: impl Into<String>,
+        command_input: Option<String>,
     ) {
         if matches!(
             self.active_cell.as_deref().map(cell_kind),
@@ -3198,7 +3199,11 @@ impl ChatWidget {
         ) {
             self.commit_active();
         }
-        self.commit_cell(Box::new(UserCell::submitted(text)));
+        let mut cell = UserCell::submitted(text);
+        if let Some(command) = command_input {
+            cell = cell.with_command_input(command);
+        }
+        self.commit_cell(Box::new(cell));
     }
 
     /// Single choke-point for routing events into state mutation.
@@ -6178,6 +6183,7 @@ mod tests {
             astra_turn_types::UserIntentDelivery::GuideCurrentRun,
             astra_turn_types::UserIntentStatus::Applied,
             "stop after this tool",
+            None,
         );
 
         assert_eq!(w.history.len(), 2);
@@ -6211,6 +6217,7 @@ mod tests {
             astra_turn_types::UserIntentDelivery::GuideCurrentRun,
             astra_turn_types::UserIntentStatus::Applied,
             "new direction",
+            None,
         );
         assert!(tool.has_live_tool_projection());
         assert_eq!(tool.active_tool_use_id.as_deref(), Some("live"));
@@ -6230,6 +6237,7 @@ mod tests {
             astra_turn_types::UserIntentDelivery::GuideCurrentRun,
             astra_turn_types::UserIntentStatus::Applied,
             "new guidance",
+            None,
         );
 
         assert!(w.active_cell_id().is_none());
