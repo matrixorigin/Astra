@@ -15390,6 +15390,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn response_id_requires_independence_from_route_credentials() {
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let mut call = trace_fixture_call(&messages, "https://example.invalid", "openai");
+        call.route.api_key = "fixture-7a42";
+        for (id, expected) in [("resp_7a42", None), ("resp_7a43", Some("resp_7a43"))] {
+            let mut result = LlmCallResult {
+                response_id: Some(id.into()),
+                ..Default::default()
+            };
+            filter_provider_response_id(&mut result, &call.route, None);
+            assert_eq!(result.response_id.as_deref(), expected);
+        }
+    }
+
     #[tokio::test]
     async fn responses_body_identity_cannot_expose_route_credentials() {
         #[derive(Default)]

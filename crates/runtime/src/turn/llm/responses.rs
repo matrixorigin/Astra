@@ -639,6 +639,10 @@ fn optional_reasoning_parts(item: &Value, key: &str, part_type: &str) -> bool {
 
 /// An empty assistant message is metadata, not visible text or a tool selection.
 fn response_item_before_output(item: &Value) -> bool {
+    let status = &item["status"];
+    if !status.is_null() && status != "in_progress" && status != "completed" {
+        return false;
+    }
     match item["type"].as_str() {
         Some("reasoning") => {
             only_fields(
@@ -652,7 +656,6 @@ fn response_item_before_output(item: &Value) -> bool {
                     "encrypted_content",
                 ],
             ) && optional_string(item, "id")
-                && optional_string(item, "status")
                 && optional_string(item, "encrypted_content")
                 && optional_reasoning_parts(item, "summary", "summary_text")
                 && optional_reasoning_parts(item, "content", "reasoning_text")
@@ -660,7 +663,6 @@ fn response_item_before_output(item: &Value) -> bool {
         Some("message") => {
             only_fields(item, &["id", "type", "role", "status", "phase", "content"])
                 && optional_string(item, "id")
-                && optional_string(item, "status")
                 && optional_string(item, "phase")
                 && item["role"] == "assistant"
                 && item["content"].as_array().is_some_and(Vec::is_empty)
@@ -891,6 +893,8 @@ fn before_response_output(event: &Value) -> bool {
                     "item",
                 ],
             ) && response_item_before_output(&event["item"])
+                && !(event["type"] == "response.output_item.done"
+                    && event["item"]["status"] == "in_progress")
         }
         Some("response.content_part.added" | "response.content_part.done") => {
             let part = &event["part"];
@@ -1052,7 +1056,16 @@ pub(super) async fn collect(
                     return Err(interrupted_stream("eof_before_terminal"));
                 }
                 for event in parsed.events {
-                    before_output = before_output && before_response_output(&event);
+                    // observe_with_usage updates the stored ID. Check continuity
+                    // first so evidence from distinct responses cannot authorize a retry.
+                    before_output = before_output
+                        && before_response_output(&event)
+                        && accumulator
+                            .output
+                            .response_id
+                            .as_deref()
+                            .zip(event["response"]["id"].as_str())
+                            .is_none_or(|(previous, current)| previous == current);
                     if event["type"] == "response.output_item.added"
                         && event["item"]["type"] == "function_call"
                     {
@@ -1118,24 +1131,26 @@ pub(super) async fn collect(
                                 && before_output
                                 && chunk.is_some()
                             {
-                                let deadline =
-                                    tokio::time::Instant::now() + Duration::from_millis(200);
-                                // The outer provider deadline can drop this wait. Only
-                                // a clean EOF may restore the recovery evidence.
+                                // Never grant recovery if the provider deadline drops this
+                                // future. Poll one timer first even on a busy blank tail.
                                 before_output = false;
+                                let grace = tokio::time::sleep(Duration::from_millis(200));
+                                tokio::pin!(grace);
                                 loop {
-                                    match tokio::time::timeout_at(deadline, stream.next()).await {
-                                        Ok(None) => {
+                                    let tail = tokio::select! {
+                                        biased;
+                                        _ = &mut grace => break,
+                                        tail = stream.next() => tail,
+                                    };
+                                    match tail {
+                                        None => {
                                             before_output = true;
                                             break;
                                         }
-                                        Ok(Some(Ok(bytes)))
+                                        Some(Ok(bytes))
                                             if bytes
                                                 .iter()
-                                                .all(|byte| matches!(byte, b'\r' | b'\n')) =>
-                                        {
-                                            continue;
-                                        }
+                                                .all(|byte| matches!(byte, b'\r' | b'\n')) => {}
                                         _ => break,
                                     }
                                 }

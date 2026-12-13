@@ -49,6 +49,8 @@ fn test_responses_route() -> LlmExecutionRoute<'static> {
 #[test]
 fn output_observation_fails_closed_for_contradictory_or_malformed_metadata() {
     for event in [
+        json!({"type":"response.output_item.done","item":{"type":"reasoning","status":"in_progress"}}),
+        json!({"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[],"status":"incomplete"}}),
         json!({"type":"response.created","response":{"id":"resp-1","output":[],"status":"completed"}}),
         json!({"type":"response.in_progress","response":{"id":"resp-1","output":[],"status":"queued"}}),
         json!({"type":"response.queued","response":{"id":"resp-1","output":[],"completed_at":123}}),
@@ -142,19 +144,28 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
 
     // Identical wire data must not change the recovery decision just because
     // the transport split it after the terminal error frame.
-    for (tail, expected) in [
-        ("", true),
-        ("\n", true),
+    for (tail, delay_ms, expected) in [
+        ("", 0, true),
+        ("\n", 0, true),
+        ("\n", 50, true),
+        // At the grace boundary the timer wins, even if a blank chunk and
+        // EOF are both ready in the same poll.
+        ("\n", 200, false),
         (
             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"answer\"}\n\n",
+            0,
             false,
         ),
-        ("data: {", false),
+        ("data: {", 0, false),
     ] {
-        let chunks = futures_util::stream::iter(vec![
-            Ok::<_, std::io::Error>(error.as_bytes().to_vec()),
-            Ok(tail.as_bytes().to_vec()),
-        ]);
+        let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(error)]).chain(
+            futures_util::stream::once(async move {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                Ok(tail)
+            }),
+        );
         let response = reqwest::Response::from(
             axum::http::Response::builder()
                 .status(200)
@@ -178,7 +189,10 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
             panic!("expected provider error")
         };
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
-        assert_eq!(details["stream_before_output"], expected, "tail={tail:?}");
+        assert_eq!(
+            details["stream_before_output"], expected,
+            "tail={tail:?}, delay_ms={delay_ms}"
+        );
     }
 
     // An open stream without EOF is uncertain, not evidence of safety.

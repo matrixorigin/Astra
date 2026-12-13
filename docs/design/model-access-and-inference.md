@@ -76,7 +76,8 @@ confirms that no text or tool selection has been delivered. This includes an
 error in the first frame or after empty assistant-message metadata, provided the
 stream reaches EOF without more data during a short bounded check. A provider
 deadline during that check leaves delivery unconfirmed. Response status and
-completion metadata must agree with the enclosing event. Unknown,
+completion metadata must agree with the enclosing event. A change in response
+ID within the same stream also rules out recovery. Unknown,
 conflicting or malformed events, missing EOF, incomplete responses and partial
 tool arguments do not qualify. The recovery round preserves any existing
 text-only tool boundary. Subscription and MOI gateway routes retain their own

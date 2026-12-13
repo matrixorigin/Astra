@@ -651,6 +651,17 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             false,
         ),
         (
+            "changed-response-identity",
+            vec![
+                json!({"type":"response.created","response":{"id":"resp-a","output":[]}}),
+                json!({"type":"response.in_progress","response":{"id":"resp-b","output":[]}}),
+                temporary.clone(),
+            ],
+            None,
+            false,
+            false,
+        ),
+        (
             "failed-terminal",
             vec![json!({"type":"response.failed","response":{"error":{"code":"server_error"}}})],
             None,
