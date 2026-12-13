@@ -74,7 +74,9 @@ For direct Responses streams, a typed temporary server failure in an `error`
 event can use the existing single logical recovery round when the decoder
 confirms that no text or tool selection has been delivered. This includes an
 error in the first frame or after empty assistant-message metadata, provided the
-stream reaches EOF without more data during a short bounded check. Unknown,
+stream reaches EOF without more data during a short bounded check. A provider
+deadline during that check leaves delivery unconfirmed. Response status and
+completion metadata must agree with the enclosing event. Unknown,
 conflicting or malformed events, missing EOF, incomplete responses and partial
 tool arguments do not qualify. The recovery round preserves any existing
 text-only tool boundary. Subscription and MOI gateway routes retain their own
@@ -82,7 +84,9 @@ rejection contracts. SSE failures do not mutate a global model-name cooldown. A 
 request ID is retained for logs, traces, or client errors only after shape
 validation and credential-aware filtering; exact matches and shared credential
 fragments of four or more bytes are withheld (the public `req_` prefix alone
-is not a credential fragment). Responses SSE rejection logs contain only
+is not a credential fragment). This covers encoded Basic authorization and
+both decoded fields. Malformed Basic credentials suppress untrusted diagnostics.
+Responses SSE rejection logs contain only
 recognized, normalized machine codes and types; unrecognized values, stream
 error prose and output are withheld.
 For direct provider rate-limit events, an explicitly reported token or request

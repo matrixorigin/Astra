@@ -141,13 +141,35 @@ fn provider_diagnostic_projector(
             safe = false;
             break;
         }
+        // Basic can be echoed as either the encoded token or its decoded
+        // components. Omit untrusted fields if we cannot cover both forms.
+        let (scheme, token) = value
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((value.trim(), ""));
+        if scheme.eq_ignore_ascii_case("Basic") {
+            use base64::Engine;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(token.trim())
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            safe = decoded
+                .as_deref()
+                .and_then(|s| s.split_once(':'))
+                .is_some_and(|(user, password)| {
+                    add_secret(&mut secrets, token.trim())
+                        && add_secret(&mut secrets, user)
+                        && add_secret(&mut secrets, password)
+                });
+            continue;
+        }
         for (index, part) in value
             .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ',' | ';'))
             .filter(|part| !part.is_empty())
             .enumerate()
         {
             if index == 0
-                && ["Bearer", "Basic", "Token", "Digest"]
+                && ["Bearer", "Token", "Digest"]
                     .iter()
                     .any(|scheme| part.eq_ignore_ascii_case(scheme))
             {
@@ -15173,6 +15195,35 @@ mod tests {
         )
         .unwrap();
         assert!(!format!("{:?}", rejection.classified).contains("req_0123456789abcdef"));
+
+        let basic = HashMap::from([(
+            "Authorization".to_string(),
+            format!(
+                "bAsIc {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    "fixture:req_0123456789abcdef"
+                )
+            ),
+        )]);
+        call.route.header_overrides = Some(&basic);
+        assert!(safe_provider_request_id("req_0123456789abcdef", &call.route, None).is_none());
+
+        assert_eq!(
+            safe_provider_request_id("req_aaaaaaaaaaaaaaaa", &call.route, None).as_deref(),
+            Some("req_aaaaaaaaaaaaaaaa")
+        );
+        assert!(
+            provider_diagnostic_projector(&call.route, None, false)(
+                "upstream request req_0123456789abcdef failed",
+                512
+            )
+            .is_none()
+        );
+        let malformed =
+            HashMap::from([("Authorization".to_string(), "Basic invalid!".to_string())]);
+        call.route.header_overrides = Some(&malformed);
+        assert!(safe_provider_request_id("req_aaaaaaaaaaaaaaaa", &call.route, None).is_none());
 
         let longer_headers = HashMap::from([(
             "x-fixture-credential".to_string(),

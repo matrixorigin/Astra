@@ -669,7 +669,17 @@ fn response_item_before_output(item: &Value) -> bool {
     }
 }
 
-fn response_object_before_output(response: &Value) -> bool {
+fn response_object_before_output(event: &Value) -> bool {
+    let response = &event["response"];
+    let status = &response["status"];
+    let consistent_status = status.is_null()
+        || match event["type"].as_str() {
+            Some("response.created") => status == "queued" || status == "in_progress",
+            Some("response.queued") => status == "queued",
+            Some("response.in_progress") => status == "in_progress",
+            Some("error") => status == "failed",
+            _ => false,
+        };
     only_fields(
         response,
         &[
@@ -709,11 +719,12 @@ fn response_object_before_output(response: &Value) -> bool {
             "frequency_penalty",
             "presence_penalty",
         ],
-    ) && no_hidden_output(response)
+    ) && consistent_status
+        && response["completed_at"].is_null()
+        && (response["object"].is_null() || response["object"] == "response")
+        && no_hidden_output(response)
         && response["id"].as_str().is_some_and(|id| !id.is_empty())
         && [
-            "object",
-            "status",
             "model",
             "previous_response_id",
             "prompt_cache_key",
@@ -727,7 +738,6 @@ fn response_object_before_output(response: &Value) -> bool {
         .all(|key| optional_string(response, key))
         && [
             "created_at",
-            "completed_at",
             "max_output_tokens",
             "max_tool_calls",
             "temperature",
@@ -841,9 +851,7 @@ fn before_response_output(event: &Value) -> bool {
     match event["type"].as_str() {
         Some("response.created" | "response.queued" | "response.in_progress") => {
             only_fields(event, &["type", "sequence_number", "event_id", "response"])
-                && event
-                    .get("response")
-                    .is_some_and(response_object_before_output)
+                && response_object_before_output(event)
         }
         Some("error") => {
             only_fields(
@@ -863,9 +871,7 @@ fn before_response_output(event: &Value) -> bool {
                 ],
             ) && event.get("status").is_none_or(|value| {
                 value.is_null() || value.is_string() || value.as_u64().is_some()
-            }) && event
-                .get("response")
-                .is_none_or(response_object_before_output)
+            }) && (event.get("response").is_none() || response_object_before_output(event))
                 && event.get("error").is_none_or(|error| {
                     only_fields(error, &["type", "code", "message", "param"])
                         && ["type", "code", "message", "param"]
@@ -1114,9 +1120,15 @@ pub(super) async fn collect(
                             {
                                 let deadline =
                                     tokio::time::Instant::now() + Duration::from_millis(200);
-                                before_output = loop {
+                                // The outer provider deadline can drop this wait. Only
+                                // a clean EOF may restore the recovery evidence.
+                                before_output = false;
+                                loop {
                                     match tokio::time::timeout_at(deadline, stream.next()).await {
-                                        Ok(None) => break true,
+                                        Ok(None) => {
+                                            before_output = true;
+                                            break;
+                                        }
                                         Ok(Some(Ok(bytes)))
                                             if bytes
                                                 .iter()
@@ -1124,9 +1136,9 @@ pub(super) async fn collect(
                                         {
                                             continue;
                                         }
-                                        _ => break false,
+                                        _ => break,
                                     }
-                                };
+                                }
                             }
                             return Err(match stream_reason {
                                 Some(reason) => attach_provider_stream_event(classified, reason),

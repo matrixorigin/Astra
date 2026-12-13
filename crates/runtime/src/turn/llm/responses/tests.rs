@@ -49,6 +49,11 @@ fn test_responses_route() -> LlmExecutionRoute<'static> {
 #[test]
 fn output_observation_fails_closed_for_contradictory_or_malformed_metadata() {
     for event in [
+        json!({"type":"response.created","response":{"id":"resp-1","output":[],"status":"completed"}}),
+        json!({"type":"response.in_progress","response":{"id":"resp-1","output":[],"status":"queued"}}),
+        json!({"type":"response.queued","response":{"id":"resp-1","output":[],"completed_at":123}}),
+        json!({"type":"error","code":"server_error","response":{"id":"resp-1","output":[],"status":"completed"}}),
+        json!({"type":"response.created","response":{"id":"resp-1","output":[],"object":"other"}}),
         json!({"type":"response.created","response":{}}),
         json!({"type":"response.created","response":{"id":"resp-1"}}),
         json!({"type":"response.created","response":{"id":"resp-1","output":[],"tool_calls":[{"name":"lookup"}]}}),
@@ -66,6 +71,8 @@ fn output_observation_fails_closed_for_contradictory_or_malformed_metadata() {
     }
     for event in [
         json!({"type":"response.created","response":{"id":"resp-1","output":[]}}),
+        json!({"type":"response.created","response":{"id":"resp-1","output":[],"status":"in_progress","completed_at":null}}),
+        json!({"type":"response.queued","response":{"id":"resp-1","output":[],"status":"queued"}}),
         json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
         json!({"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}),
         json!({"type":"response.output_item.done","item":{"type":"reasoning","summary":[{"type":"summary_text","text":"thinking"}]}}),
@@ -75,7 +82,7 @@ fn output_observation_fails_closed_for_contradictory_or_malformed_metadata() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
     let error = "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\n\n";
     let cases = [
@@ -175,33 +182,49 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
     }
 
     // An open stream without EOF is uncertain, not evidence of safety.
-    let chunks =
-        futures_util::stream::iter(vec![Ok::<_, std::io::Error>(error.as_bytes().to_vec())])
+    for (budget, expected) in [
+        (None, astra_core::ErrorKind::ServerError),
+        (
+            Some(Duration::from_millis(50)),
+            astra_core::ErrorKind::ProviderDeadline,
+        ),
+    ] {
+        let summary = json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"});
+        let body = format!("data: {summary}\n\n{error}");
+        let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(body)])
             .chain(futures_util::stream::pending());
-    let response = reqwest::Response::from(
-        axum::http::Response::builder()
-            .status(200)
-            .body(reqwest::Body::wrap_stream(chunks))
-            .unwrap(),
-    );
-    let Err(StreamCollectError::Provider { error, .. }) = collect(
-        response,
-        None,
-        &test_responses_route(),
-        &HashSet::new(),
-        LlmCancel::None,
-        None,
-        Instant::now(),
-        None,
-        None,
-        None,
-    )
-    .await
-    else {
-        panic!("expected provider error")
-    };
-    let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
-    assert_eq!(details["stream_before_output"], false);
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(200)
+                .body(reqwest::Body::wrap_stream(chunks))
+                .unwrap(),
+        );
+        let Err(StreamCollectError::Provider {
+            error,
+            partial,
+            rejected,
+        }) = collect(
+            response,
+            None,
+            &test_responses_route(),
+            &HashSet::new(),
+            LlmCancel::None,
+            None,
+            TokioInstant::now().into_std(),
+            budget,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("expected provider error")
+        };
+        assert!(rejected);
+        assert_eq!(partial.reasoning, "thinking");
+        assert_eq!(error.kind, expected);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stream_before_output"], false);
+    }
 }
 
 #[tokio::test]
