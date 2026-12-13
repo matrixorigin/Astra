@@ -3710,10 +3710,13 @@ impl BottomPane {
                     self.sync_popups();
                 }
                 let draft = self.composer.draft_text();
-                let chosen = self
-                    .slash_menu
-                    .as_ref()
-                    .and_then(|menu| menu.enter_item(draft));
+                let chosen = self.slash_menu.as_ref().and_then(|menu| {
+                    if explicit_followup {
+                        menu.followup_item(draft)
+                    } else {
+                        menu.enter_item(draft)
+                    }
+                });
                 if let Some(item) = chosen {
                     let picked = item.name.to_string();
                     if item.requires_argument() {

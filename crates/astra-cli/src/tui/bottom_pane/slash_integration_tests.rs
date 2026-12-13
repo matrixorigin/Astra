@@ -520,6 +520,69 @@ fn registered() -> BottomPane {
 }
 
 #[test]
+fn enter_runs_the_first_visible_match_for_an_ambiguous_root() {
+    use crate::cli::command_registry::{resolve_command, resolve_command_meta};
+
+    for draft in ["/m", "/wor"] {
+        let candidates = resolve_command(draft).expect_err("prefix must be ambiguous");
+        assert!(candidates.len() > 1, "{draft}: {candidates:?}");
+        for navigate in [false, true] {
+            let mut pane = registered();
+            type_string(&mut pane, draft);
+            let names = pane.slash_menu_names();
+            assert!(names.len() > 1, "{draft}: {names:?}");
+            if navigate {
+                pane.handle_key(special(KeyCode::Down));
+            }
+            let picked = pane.slash_menu_selected_name().unwrap().to_owned();
+            assert_eq!(Some(&picked), names.get(if navigate { 1 } else { 0 }));
+            assert!(candidates.contains(&picked.as_str()), "{draft}: {names:?}");
+            let meta = resolve_command_meta(&picked).unwrap();
+            assert!(!meta.tui_requires_argument(None));
+            let output = render_menu(&pane, 120);
+            assert!(
+                output.contains(&format!("Enter run {}", meta.tui_usage(None))),
+                "{output}"
+            );
+            assert!(
+                matches!(pane.handle_key(special(KeyCode::Enter)), BottomPaneAction::SubmitInput(text) if text == picked),
+                "{draft}"
+            );
+            assert_eq!(resolve_command(&picked), Ok(picked.as_str()));
+            assert!(!pane.slash_menu_is_open());
+        }
+    }
+}
+
+#[test]
+fn ambiguous_root_requiring_an_argument_stays_editable() {
+    let mut pane = fresh();
+    pane.set_slash_items(vec![SlashItem::simple("/rename", "Rename session")]);
+    let candidates = crate::cli::command_registry::resolve_command("/r").unwrap_err();
+    assert!(candidates.len() > 1);
+    type_string(&mut pane, "/r");
+    assert_eq!(pane.slash_menu_selected_name(), Some("/rename"));
+    assert!(matches!(
+        pane.handle_key(special(KeyCode::Enter)),
+        BottomPaneAction::Consumed
+    ));
+    assert_eq!(pane.composer.text(), "/rename ");
+}
+
+#[test]
+fn enter_does_not_accept_bare_or_fuzzy_only_suggestions() {
+    for draft in ["/", "/hlp"] {
+        let mut pane = registered();
+        type_string(&mut pane, draft);
+        assert!(pane.slash_menu_len() > 0, "{draft}");
+        assert!(
+            matches!(pane.handle_key(special(KeyCode::Enter)), BottomPaneAction::SubmitInput(text) if text == draft),
+            "{draft}"
+        );
+    }
+}
+
+#[test]
 fn every_native_path_has_a_readable_palette_entry_and_preserves_its_spelling() {
     let mut pane = registered();
     for meta in crate::cli::command_registry::tui_commands() {

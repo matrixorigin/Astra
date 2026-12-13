@@ -14,9 +14,10 @@ interaction. The canonical metadata lives in
   menu lists actions without selecting one. **Enter** opens the overview.
   The first **↓** selects `analyze`. The menu shows what **Enter** or **Tab**
   will do with the current selection.
-- **Enter** runs an exact command, a unique registered prefix or a deliberate
-  selection. If a required argument is missing, the command stays editable.
-  **Esc** dismisses the menu and keeps the draft.
+- **Enter** runs an exact command, the first listed match for a registered
+  command prefix, or a deliberate selection. Fuzzy-only suggestions still
+  require selection. If a required argument is missing, the command stays
+  editable. **Esc** dismisses the menu and keeps the draft.
 - Run `/help` for the Featured tab and the complete catalog arranged by task.
   Select an entry to insert it into the composer.
 - Run `/help keys` for the current workbench keyboard shortcuts.
