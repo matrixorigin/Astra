@@ -195,16 +195,17 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
         );
     }
 
-    // An open stream without EOF is uncertain, not evidence of safety.
-    for (budget, expected) in [
-        (None, astra_core::ErrorKind::ServerError),
-        (
-            Some(Duration::from_millis(50)),
-            astra_core::ErrorKind::ProviderDeadline,
-        ),
+    // An open tail cannot erase the rejection. Only a recoverable error
+    // spends any of the remaining budget waiting for EOF.
+    for (code, budget_ms, wait_ms) in [
+        ("server_error", None, 200),
+        ("server_error", Some(50), 50),
+        ("subscription_sharing_usage_unavailable", Some(50), 0),
     ] {
+        let started = TokioInstant::now();
         let summary = json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"});
-        let body = format!("data: {summary}\n\n{error}");
+        let event = json!({"type":"error","error":{"code":code}});
+        let body = format!("data: {summary}\n\ndata: {event}\n\n");
         let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(body)])
             .chain(futures_util::stream::pending());
         let response = reqwest::Response::from(
@@ -224,8 +225,8 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
             &HashSet::new(),
             LlmCancel::None,
             None,
-            TokioInstant::now().into_std(),
-            budget,
+            started.into_std(),
+            budget_ms.map(Duration::from_millis),
             None,
             None,
         )
@@ -235,10 +236,59 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
         };
         assert!(rejected);
         assert_eq!(partial.reasoning, "thinking");
-        assert_eq!(error.kind, expected);
+        assert_eq!(started.elapsed(), Duration::from_millis(wait_ms));
+        assert_eq!(error.kind, astra_core::ErrorKind::ServerError);
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
-        assert_eq!(details["stream_before_output"], false);
+        assert_eq!(details["code"], code);
+        assert_eq!(details["stream_failure_reason"], "provider_error_event");
+        if code == "server_error" {
+            assert_eq!(details["stream_before_output"], false);
+        }
+        let terminal = provider_attempt_terminal_from_error_with_partial(&error, Some(&partial));
+        assert_eq!(
+            terminal.status,
+            astra_services::InferenceTerminalStatus::Failed
+        );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn caller_cancellation_interrupts_the_eof_check() {
+    let token = CancellationToken::new();
+    let trigger = token.clone();
+    let chunks = futures_util::stream::once(async {
+        Ok::<_, std::io::Error>("data: {\"type\":\"error\",\"code\":\"server_error\"}\n\n")
+    })
+    .chain(futures_util::stream::once(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        trigger.cancel();
+        std::future::pending().await
+    }));
+    let response = reqwest::Response::from(axum::http::Response::new(reqwest::Body::wrap_stream(
+        chunks,
+    )));
+    let started = TokioInstant::now();
+    let Err(StreamCollectError::Provider {
+        error, rejected, ..
+    }) = collect(
+        response,
+        None,
+        &test_responses_route(),
+        &HashSet::new(),
+        LlmCancel::Token(&token),
+        None,
+        started.into_std(),
+        None,
+        None,
+        None,
+    )
+    .await
+    else {
+        panic!("expected cancellation while checking EOF")
+    };
+    assert!(rejected);
+    assert_eq!(error.kind, astra_core::ErrorKind::Cancelled);
+    assert_eq!(started.elapsed(), Duration::from_millis(10));
 }
 
 #[tokio::test]

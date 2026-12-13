@@ -469,6 +469,14 @@ fn attach_provider_response_details(
     error.with_details_json(details.to_string())
 }
 
+/// Only the direct Responses classifier normalizes a temporary failure to
+/// server_error. Use the same candidate for EOF confirmation and scheduling.
+pub(crate) fn is_temporary_responses_error(details: &Value) -> bool {
+    details["source"] == "responses"
+        && details["code"] == "server_error"
+        && details["stream_failure_reason"] == "provider_error_event"
+}
+
 fn attach_provider_stream_event(
     error: astra_core::ClassifiedError,
     reason: &'static str,

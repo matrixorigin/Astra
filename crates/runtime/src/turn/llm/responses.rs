@@ -911,8 +911,9 @@ pub(super) async fn collect(
     let mut rejected = false;
     let mut before_output = true;
     let mut frames = SseBlankLineUtf8Buf::new();
+    let mut stream = response.bytes_stream().fuse();
+    let deadline = budget.map(|budget| TokioInstant::from_std(started + budget));
     let exchange = async {
-        let mut stream = response.bytes_stream();
         let mut size = 0usize;
         let mut idle_deadline = tokio::time::Instant::now() + stream_idle_timeout();
         let mut admitted_items = HashSet::new();
@@ -1039,39 +1040,6 @@ pub(super) async fn collect(
                             }
                             let classified =
                                 classify_stream_failure(&event, &failure, direct_provider);
-                            // An error is terminal only after EOF. Do not infer
-                            // absence of output from transport chunk boundaries:
-                            // a bounded wait fails closed if EOF is not observed.
-                            if direct_provider
-                                && classified.kind == astra_core::ErrorKind::ServerError
-                                && stream_reason == Some("provider_error_event")
-                                && before_output
-                                && chunk.is_some()
-                            {
-                                // Never grant recovery if the provider deadline drops this
-                                // future. Poll one timer first even on a busy blank tail.
-                                before_output = false;
-                                let grace = tokio::time::sleep(Duration::from_millis(200));
-                                tokio::pin!(grace);
-                                loop {
-                                    let tail = tokio::select! {
-                                        biased;
-                                        _ = &mut grace => break,
-                                        tail = stream.next() => tail,
-                                    };
-                                    match tail {
-                                        None => {
-                                            before_output = true;
-                                            break;
-                                        }
-                                        Some(Ok(bytes))
-                                            if bytes
-                                                .iter()
-                                                .all(|byte| matches!(byte, b'\r' | b'\n')) => {}
-                                        _ => break,
-                                    }
-                                }
-                            }
                             return Err(match stream_reason {
                                 Some(reason) => attach_provider_stream_event(classified, reason),
                                 None => classified,
@@ -1138,53 +1106,79 @@ pub(super) async fn collect(
             }
         }
     };
-    let outcome = {
-        let deadline = budget.map(|budget| TokioInstant::from_std(started + budget));
-        tokio::pin!(exchange);
+    let cancellation = async {
         tokio::select! {
             biased;
-            _=wait_llm_cancel(cancel)=>Err(error(astra_core::ErrorKind::Cancelled,"cancelled")),
-            _=wait_lease_cancel(lease)=>Err(error(astra_core::ErrorKind::Cancelled,"model_connection_unavailable")),
-            _=wait_optional_deadline(deadline)=>Err(error(astra_core::ErrorKind::ProviderDeadline,"provider_deadline")),
-            value=&mut exchange=>value,
+            _ = wait_llm_cancel(cancel) => error(astra_core::ErrorKind::Cancelled, "cancelled"),
+            _ = wait_lease_cancel(lease) => error(astra_core::ErrorKind::Cancelled, "model_connection_unavailable"),
         }
     };
-    outcome.map_err(|mut error| {
-        if let Some(mut details) = error
-            .details_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .filter(Value::is_object)
-        {
-            // A torn frame might contain the first tool or text event.
-            // Codec failures also lack affirmative pre-delivery evidence.
-            details["stream_before_output"] = json!(
-                before_output
-                    && frames.buffered_bytes() == 0
-                    && (error.kind != astra_core::ErrorKind::StreamTransport
-                        || matches!(
-                            details["code"].as_str(),
-                            Some("response_interrupted" | "response_completion_missing")
-                        ))
-            );
-            error = error.with_details_json(details.to_string());
+    tokio::pin!(cancellation);
+    let mut failure = tokio::select! {
+        biased;
+        cancelled = &mut cancellation => cancelled,
+        _ = wait_optional_deadline(deadline) => error(astra_core::ErrorKind::ProviderDeadline, "provider_deadline"),
+        value = exchange => match value {
+            Ok(result) => return Ok(result),
+            Err(failure) => failure,
         }
-        let (usage, presence) = latest_usage
-            .map(|(usage, presence)| (usage.to_qualified_json_map(presence), presence))
-            .unwrap_or_else(|| normalized_usage(&accumulator.output.usage));
-        StreamCollectError::Provider {
-            error,
-            rejected,
-            partial: LlmCallResult {
-                full_text: accumulator.output.text,
-                reasoning: accumulator.output.reasoning,
-                response_id: accumulator.output.response_id,
-                usage_presence: presence,
-                usage,
-                model_used: route.model_name.into(),
-                ..Default::default()
-            },
+    };
+    if let Some(mut details) = failure
+        .details_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+    {
+        // A torn frame or a codec failure cannot prove absence of output.
+        before_output &= frames.buffered_bytes() == 0
+            && (failure.kind != astra_core::ErrorKind::StreamTransport
+                || matches!(
+                    details["code"].as_str(),
+                    Some("response_interrupted" | "response_completion_missing")
+                ));
+        if before_output && is_temporary_responses_error(&details) {
+            // The provider rejection is already known. The remaining budget
+            // only bounds how long we can wait for proof that no output follows.
+            let grace = TokioInstant::now() + Duration::from_millis(200);
+            let timeout = tokio::time::sleep_until(deadline.map_or(grace, |end| end.min(grace)));
+            tokio::pin!(timeout);
+            before_output = loop {
+                let tail = tokio::select! {
+                    biased;
+                    cancelled = &mut cancellation => {
+                        failure = cancelled;
+                        break false;
+                    }
+                    _ = &mut timeout => break false,
+                    tail = stream.next() => tail,
+                };
+                match tail {
+                    None => break true,
+                    Some(Ok(bytes)) if bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n')) => {}
+                    _ => break false,
+                }
+            };
         }
+        if failure.kind != astra_core::ErrorKind::Cancelled {
+            details["stream_before_output"] = json!(before_output);
+            failure = failure.with_details_json(details.to_string());
+        }
+    }
+    let (usage, presence) = latest_usage
+        .map(|(usage, presence)| (usage.to_qualified_json_map(presence), presence))
+        .unwrap_or_else(|| normalized_usage(&accumulator.output.usage));
+    Err(StreamCollectError::Provider {
+        error: failure,
+        rejected,
+        partial: LlmCallResult {
+            full_text: accumulator.output.text,
+            reasoning: accumulator.output.reasoning,
+            response_id: accumulator.output.response_id,
+            usage_presence: presence,
+            usage,
+            model_used: route.model_name.into(),
+            ..Default::default()
+        },
     })
 }
 

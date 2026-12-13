@@ -2641,18 +2641,16 @@ fn schedule_safe_provider_recovery(
         .as_str()
         .is_some_and(|reasoning| !reasoning.is_empty());
     let recovery_evidence = if error.kind == astra_core::ErrorKind::ServerError {
-        let is_responses = details["source"] == "responses";
-        // Only the direct Responses classifier produces this normalized code.
-        // Preserve reasoning-based recovery for other protocols, not gateway
-        // or subscription Responses rejections.
-        let direct_responses_failure = is_responses && details["code"] == "server_error";
         details["provider_response_observed"] == true
-            && details["stream_failure_reason"] == "provider_error_event"
-            && ((direct_responses_failure && details["stream_before_output"] == true)
-                || (!is_responses
+            && if details["source"] == "responses" {
+                crate::turn::llm::client::is_temporary_responses_error(&details)
+                    && details["stream_before_output"] == true
+            } else {
+                details["stream_failure_reason"] == "provider_error_event"
                     && observed_provisional_reasoning
                     && details["partial_full_text"].is_string()
-                    && details["tool_calls"].is_array()))
+                    && details["tool_calls"].is_array()
+            }
     } else if error.kind == astra_core::ErrorKind::ProviderDeadline {
         let deadline = &details["deadline"];
         observed_provisional_reasoning
