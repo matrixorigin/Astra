@@ -585,6 +585,48 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
     let cases = [
         ("first-frame", vec![temporary.clone()], Some(vec![complete.clone()]), false, true),
         (
+            "echoed-request-schemas",
+            vec![
+                json!({"type":"response.created","response":{
+                    "id":"resp-start","output":[],
+                    "tools":[{"type":"function","name":"format","parameters":{
+                        "type":"object","properties":{"output_text":{"type":"string"}}
+                    }}],
+                    "text":{"format":{"type":"json_schema","schema":{"properties":{"tool_calls":{"type":"string"}}}}}
+                }}),
+                temporary.clone(),
+            ],
+            Some(vec![complete.clone()]),
+            false,
+            true,
+        ),
+        (
+            "nested-temporary-status",
+            vec![json!({"type":"error","error":{"code":"server_error","status_code":503}})],
+            Some(vec![complete.clone()]),
+            false,
+            true,
+        ),
+        (
+            "conflicting-nested-status",
+            vec![json!({"type":"error","status_code":503,"error":{"code":"server_error","status":401}})],
+            None,
+            false,
+            false,
+        ),
+        (
+            "conflicting-item-identity",
+            vec![
+                json!({"type":"response.output_item.added","item_id":"a","item":{
+                    "id":"b","type":"message","role":"assistant","content":[]
+                }}),
+                temporary.clone(),
+            ],
+            None,
+            false,
+            false,
+        ),
+        (
             "empty-message-metadata",
             vec![
                 json!({"type":"response.created","response":{"id":"resp-start","output":[]}}),

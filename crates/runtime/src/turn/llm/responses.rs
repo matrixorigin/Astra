@@ -473,6 +473,13 @@ fn temporary_server_error_code(code: &str) -> Option<&'static str> {
     })
 }
 
+fn stream_error_statuses(event: &Value) -> impl Iterator<Item = &Value> {
+    [event, &event["error"]]
+        .into_iter()
+        .flat_map(|source| [&source["status"], &source["status_code"]])
+        .filter(|status| !status.is_null())
+}
+
 /// All supplied machine codes and statuses must agree that a failure is
 /// temporary; a conflicting authentication or other terminal signal forbids
 /// recovery even when the parser selected a server-error code first.
@@ -484,12 +491,6 @@ fn consistent_temporary_stream_error(event: &Value) -> bool {
         "/response/error/code",
         "/response/error/type",
     ];
-    let statuses = [
-        "/status",
-        "/status_code",
-        "/error/status",
-        "/error/status_code",
-    ];
     codes.into_iter().all(|pointer| {
         event.pointer(pointer).is_none_or(|value| {
             value.is_null()
@@ -498,13 +499,10 @@ fn consistent_temporary_stream_error(event: &Value) -> bool {
                     .and_then(temporary_server_error_code)
                     .is_some()
         })
-    }) && statuses.into_iter().all(|pointer| {
-        event.pointer(pointer).is_none_or(|value| {
-            value.is_null()
-                || value
-                    .as_u64()
-                    .is_some_and(|status| (500..600).contains(&status))
-        })
+    }) && stream_error_statuses(event).all(|value| {
+        value
+            .as_u64()
+            .is_some_and(|status| (500..600).contains(&status))
     })
 }
 
@@ -607,23 +605,6 @@ fn optional_string(value: &Value, key: &str) -> bool {
         .is_none_or(|field| field.is_null() || field.is_string())
 }
 
-fn optional_number(value: &Value, key: &str) -> bool {
-    value
-        .get(key)
-        .is_none_or(|field| field.is_null() || field.is_number())
-}
-
-fn no_hidden_output(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().all(no_hidden_output),
-        Value::Object(fields) => fields.iter().all(|(key, value)| {
-            !matches!(key.as_str(), "tool_calls" | "function_call" | "output_text")
-                && no_hidden_output(value)
-        }),
-        _ => true,
-    }
-}
-
 fn optional_reasoning_parts(item: &Value, key: &str, part_type: &str) -> bool {
     item.get(key).is_none_or(|field| {
         field.is_null()
@@ -682,110 +663,42 @@ fn response_object_before_output(event: &Value) -> bool {
             Some("error") => status == "failed",
             _ => false,
         };
-    only_fields(
-        response,
-        &[
-            "id",
-            "object",
-            "created_at",
-            "completed_at",
-            "status",
-            "background",
-            "error",
-            "incomplete_details",
-            "instructions",
-            "max_output_tokens",
-            "max_tool_calls",
-            "model",
-            "output",
-            "parallel_tool_calls",
-            "previous_response_id",
-            "prompt",
-            "prompt_cache_key",
-            "prompt_cache_retention",
-            "reasoning",
-            "safety_identifier",
-            "service_tier",
-            "store",
-            "temperature",
-            "text",
-            "tool_choice",
-            "tools",
-            "top_logprobs",
-            "top_p",
-            "truncation",
-            "usage",
-            "user",
-            "metadata",
-            "conversation",
-            "frequency_penalty",
-            "presence_penalty",
-        ],
-    ) && consistent_status
-        && response["completed_at"].is_null()
-        && (response["object"].is_null() || response["object"] == "response")
-        && no_hidden_output(response)
+    // Only output items can deliver content here. Echoed request configuration
+    // (including arbitrary schema property names) is opaque below its outer type.
+    consistent_status
         && response["id"].as_str().is_some_and(|id| !id.is_empty())
-        && [
-            "model",
-            "previous_response_id",
-            "prompt_cache_key",
-            "prompt_cache_retention",
-            "safety_identifier",
-            "service_tier",
-            "truncation",
-            "user",
-        ]
-        .into_iter()
-        .all(|key| optional_string(response, key))
-        && [
-            "created_at",
-            "max_output_tokens",
-            "max_tool_calls",
-            "temperature",
-            "top_logprobs",
-            "top_p",
-            "frequency_penalty",
-            "presence_penalty",
-        ]
-        .into_iter()
-        .all(|key| optional_number(response, key))
-        && ["background", "parallel_tool_calls", "store"]
-            .into_iter()
-            .all(|key| {
-                response
-                    .get(key)
-                    .is_none_or(|value| value.is_null() || value.is_boolean())
-            })
-        && [
-            "metadata",
-            "reasoning",
-            "text",
-            "prompt",
-            "usage",
-            "conversation",
-        ]
-        .into_iter()
-        .all(|key| {
-            response
-                .get(key)
-                .is_none_or(|value| value.is_null() || value.is_object())
-        })
-        && response
-            .get("tools")
-            .is_none_or(|value| value.is_null() || value.is_array())
-        && response
-            .get("instructions")
-            .is_none_or(|value| value.is_null() || value.is_string() || value.is_array())
-        && response
-            .get("tool_choice")
-            .is_none_or(|value| value.is_null() || value.is_string() || value.is_object())
-        && ["error", "incomplete_details"]
-            .into_iter()
-            .all(|key| response.get(key).is_none_or(Value::is_null))
         && response["output"]
             .as_array()
             .is_some_and(|items| items.iter().all(response_item_before_output))
+        && response.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| match key.as_str() {
+                "id" | "status" | "output" => true, // checked above
+                "object" => value.is_null() || value == "response",
+                "completed_at" | "error" | "incomplete_details" => value.is_null(),
+                "model"
+                | "previous_response_id"
+                | "prompt_cache_key"
+                | "prompt_cache_retention"
+                | "safety_identifier"
+                | "service_tier"
+                | "truncation"
+                | "user" => value.is_null() || value.is_string(),
+                "created_at" | "max_output_tokens" | "max_tool_calls" | "temperature"
+                | "top_logprobs" | "top_p" | "frequency_penalty" | "presence_penalty" => {
+                    value.is_null() || value.is_number()
+                }
+                "background" | "parallel_tool_calls" | "store" => {
+                    value.is_null() || value.is_boolean()
+                }
+                "metadata" | "reasoning" | "text" | "prompt" | "usage" | "conversation" => {
+                    value.is_null() || value.is_object()
+                }
+                "tools" => value.is_null() || value.is_array(),
+                "instructions" => value.is_null() || value.is_string() || value.is_array(),
+                "tool_choice" => value.is_null() || value.is_string() || value.is_object(),
+                _ => false,
+            })
+        })
 }
 
 fn reasoning_event_before_output(event: &Value) -> bool {
@@ -839,7 +752,6 @@ fn before_response_output(event: &Value) -> bool {
             "output_index",
             "content_index",
             "summary_index",
-            "status_code",
         ]
         .into_iter()
         .all(|key| {
@@ -871,14 +783,15 @@ fn before_response_output(event: &Value) -> bool {
                     "error",
                     "response",
                 ],
-            ) && event.get("status").is_none_or(|value| {
-                value.is_null() || value.is_string() || value.as_u64().is_some()
-            }) && (event.get("response").is_none() || response_object_before_output(event))
+            ) && (event.get("response").is_none() || response_object_before_output(event))
+                && stream_error_statuses(event).all(Value::is_u64)
                 && event.get("error").is_none_or(|error| {
-                    only_fields(error, &["type", "code", "message", "param"])
-                        && ["type", "code", "message", "param"]
-                            .into_iter()
-                            .all(|key| optional_string(error, key))
+                    only_fields(
+                        error,
+                        &["type", "code", "message", "param", "status", "status_code"],
+                    ) && ["type", "code", "message", "param"]
+                        .into_iter()
+                        .all(|key| optional_string(error, key))
                 })
         }
         Some("response.output_item.added" | "response.output_item.done") => {
@@ -893,6 +806,10 @@ fn before_response_output(event: &Value) -> bool {
                     "item",
                 ],
             ) && response_item_before_output(&event["item"])
+                && event["item_id"]
+                    .as_str()
+                    .zip(event["item"]["id"].as_str())
+                    .is_none_or(|(outer, inner)| outer == inner)
                 && !(event["type"] == "response.output_item.done"
                     && event["item"]["status"] == "in_progress")
         }
