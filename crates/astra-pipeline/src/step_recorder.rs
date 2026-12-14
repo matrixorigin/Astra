@@ -911,24 +911,54 @@ impl StepRecorder {
             .and_then(|value| value.pointer("/provider_terminal/status"))
             .and_then(serde_json::Value::as_str)
             == Some("succeeded");
+        let mut payload = serde_json::json!({
+            "model": model,
+            "purpose": purpose,
+            "error_kind": error.kind.as_str(),
+            "failure_stage": if details.as_ref().is_some_and(|value| value.get("provider_terminal").is_some()) { "settlement" } else if dispatch_started { "provider" } else { "admission" },
+            "dispatch_started": dispatch_started,
+            // Failure to observe success is not evidence that the
+            // provider did not complete; delivery can be unknown.
+            "provider_completed": provider_succeeded.then_some(true),
+            "deadline_phase": phase,
+            "stream_failure_reason": stream_reason,
+            "provider_request_id": provider_request_id,
+            "provider_http_status": provider_http_status,
+            "qualified_usage": usage,
+            "latency_ms": latency_ms,
+        });
+        if let Some(details) = details.as_ref().filter(|d| d["source"] == "responses") {
+            for key in ["upstream_code", "upstream_type"] {
+                if let Some(label) = details[key]
+                    .as_str()
+                    .and_then(astra_core::model_wire::responses::recognized_stream_diagnostic)
+                {
+                    payload[key] = label.into();
+                }
+            }
+            if let Some(composition) = details["request_composition"].as_object() {
+                for key in [
+                    "system_bytes",
+                    "conversation_bytes",
+                    "tool_schema_bytes",
+                    "provider_envelope_bytes",
+                    "system_items",
+                    "conversation_items",
+                    "tool_schema_items",
+                ] {
+                    if let Some(count) = composition.get(key).and_then(serde_json::Value::as_u64) {
+                        payload["request_composition"][key] = count.into();
+                    }
+                }
+            }
+        }
         self.emit_with_payload(
-            if provider_succeeded { StepEventType::LlmRoundCompleted } else { StepEventType::LlmRoundFailed },
-            serde_json::json!({
-                "model": model,
-                "purpose": purpose,
-                "error_kind": error.kind.as_str(),
-                "failure_stage": if details.as_ref().is_some_and(|value| value.get("provider_terminal").is_some()) { "settlement" } else if dispatch_started { "provider" } else { "admission" },
-                "dispatch_started": dispatch_started,
-                // Failure to observe success is not evidence that the
-                // provider did not complete; delivery can be unknown.
-                "provider_completed": provider_succeeded.then_some(true),
-                "deadline_phase": phase,
-                "stream_failure_reason": stream_reason,
-                "provider_request_id": provider_request_id,
-                "provider_http_status": provider_http_status,
-                "qualified_usage": usage,
-                "latency_ms": latency_ms,
-            }),
+            if provider_succeeded {
+                StepEventType::LlmRoundCompleted
+            } else {
+                StepEventType::LlmRoundFailed
+            },
+            payload,
         );
     }
 
@@ -2151,6 +2181,8 @@ mod tests {
         .with_details_json(
             serde_json::json!({
                 "deadline": {"phase": "semantic_progress"},
+                "source": "responses",
+                "request_composition": {"conversation_items": 13, "system_bytes": "SECRET", "extra": "SECRET"},
                 "http_status": 200,
                 "partial_reasoning": "SECRET reasoning",
             })
@@ -2168,6 +2200,10 @@ mod tests {
         let payload = failures[0].payload.as_ref().unwrap();
         assert_eq!(payload["error_kind"], "provider_deadline");
         assert_eq!(payload["deadline_phase"], "semantic_progress");
+        assert_eq!(
+            payload["request_composition"],
+            serde_json::json!({"conversation_items": 13})
+        );
         assert_eq!(payload["provider_http_status"], 200);
         assert!(payload["provider_completed"].is_null());
         assert_eq!(payload["latency_ms"], 41);

@@ -41088,6 +41088,36 @@ async fn first_workspace_provisioning_race_selects_one_executor_without_loser_cl
         .unwrap();
 }
 
+pub(crate) fn assert_exhausted_stream_terminal(
+    outcome: Result<AgenticLoopOutcome, astra_core::ClassifiedError>,
+    state: &AgenticLoopState,
+) {
+    let (events, status, _) =
+        AgenticRunLifecycleService::finalize_run_events(outcome, vec![], state);
+    assert_eq!(status, RunStatus::Failed);
+    let mut finished = events
+        .into_iter()
+        .find(|event| event["event_type"] == "run_finished")
+        .unwrap();
+    // Supply the envelope fields normally stamped by the durable run owner.
+    finished["data"]["run_id"] = json!("run-1");
+    finished["data"]["owner_generation"] = json!(1);
+    finished["data"]["status"] = json!("failed");
+    let wire = astra_services::runs::transform_run_event_for_client(finished);
+    let terminal = astra_turn_core::chat_turn_sse_dispatch::durable_run_terminal_from_event(&wire)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal.error_kind,
+        Some(astra_core::ErrorKind::StreamTransport)
+    );
+    assert_eq!(
+        terminal.recovery_block,
+        Some(astra_core::error_kind::ProviderRecoveryBlock::RecoveryExhausted)
+    );
+    assert!(terminal.interruption.is_none());
+}
+
 // Exercise the real finalizer with the admitted host/loop fixture's outcome.
 pub(crate) fn assert_empty_recovery_run_finalization(
     outcome: Result<AgenticLoopOutcome, astra_core::ClassifiedError>,
