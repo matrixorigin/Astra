@@ -18,8 +18,8 @@
 //!    that's regression-guarded by `every_catalog_item_is_editable_via_apply_edit`.
 
 use crate::runtime_config::{
-    ExplainReportFormat, RuntimeConfig, TraceCategory, TraceLevel, TraceProfile, TraceSink,
-    TuiColor, TuiGlyphProfile, TuiThemeProfile,
+    CompressionStrategy, ExplainReportFormat, RuntimeConfig, TraceCategory, TraceLevel,
+    TraceProfile, TraceSink, TuiColor, TuiGlyphProfile, TuiThemeProfile,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -484,12 +484,20 @@ pub fn apply_edit(
         "compression.compression_threshold" => {
             let n = as_f64(&new_value, id)?;
             ensure_range(n, 0.0, 1.0, id)?;
-            config.compression.compression_threshold = n;
+            // Presets reapply both numeric limits on load. Only a real
+            // edit should detach them from the selected preset.
+            if n != config.compression.compression_threshold {
+                config.compression.strategy = CompressionStrategy::Custom;
+                config.compression.compression_threshold = n;
+            }
         }
         "compression.preserve_recent_turns" => {
             let n = as_u32(&new_value, id)?;
             ensure_range(n as f64, 1.0, 50.0, id)?;
-            config.compression.preserve_recent_turns = n;
+            if n != config.compression.preserve_recent_turns {
+                config.compression.strategy = CompressionStrategy::Custom;
+                config.compression.preserve_recent_turns = n;
+            }
         }
         "compression.preserve_tool_calls" => {
             config.compression.preserve_tool_calls = as_bool(&new_value, id)?;
@@ -683,6 +691,37 @@ pub fn apply_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_changed_preset_limits_select_custom_compression() {
+        for (id, original, edited) in [
+            (
+                "compression.compression_threshold",
+                Value::from(0.8),
+                Value::from(0.5),
+            ),
+            (
+                "compression.preserve_recent_turns",
+                Value::from(3),
+                Value::from(7),
+            ),
+        ] {
+            let unchanged = apply_edit(RuntimeConfig::default(), id, original).unwrap();
+            assert_eq!(
+                unchanged.compression.strategy,
+                CompressionStrategy::Balanced
+            );
+            let changed = apply_edit(unchanged, id, edited).unwrap();
+            assert_eq!(changed.compression.strategy, CompressionStrategy::Custom);
+        }
+        let toggled = apply_edit(
+            RuntimeConfig::default(),
+            "compression.preserve_tool_calls",
+            Value::Bool(false),
+        )
+        .unwrap();
+        assert_eq!(toggled.compression.strategy, CompressionStrategy::Balanced);
+    }
 
     #[test]
     fn catalog_includes_llm_exchanges_toggle() {

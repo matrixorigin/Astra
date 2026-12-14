@@ -75,7 +75,7 @@ fn enqueue_pushes_view_and_renders_plan_body_plus_choices() {
     );
     // Default selection marker on the first option.
     assert!(
-        frame.contains("● Approve · keep permissions"),
+        frame.contains("› 1 Approve · keep permissions"),
         "the active choice marker should sit on Approve · keep permissions initially:\n{frame}"
     );
 }

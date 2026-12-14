@@ -981,6 +981,8 @@ mod tests {
         .await
         .expect("seed completion session");
 
+        // A persisted response ID must be independent of the route credential.
+        const RESPONSE_ID: &str = "chatcmpl_9cd84f6be102";
         let provider_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hanging_request_started = Arc::new(tokio::sync::Notify::new());
         let provider = axum::Router::new().route(
@@ -1018,7 +1020,7 @@ mod tests {
                         assert_eq!(body["max_completion_tokens"], 1_024);
                         assert_eq!(body["reasoning_effort"], "low");
                         Json(json!({
-                            "id": "provider-session-scope",
+                            "id": RESPONSE_ID,
                             "choices": [{
                                 "message": {"role": "assistant", "content": "durable memory"},
                                 "finish_reason": "stop"
@@ -1090,7 +1092,7 @@ mod tests {
         assert_eq!(durable.get::<String, _>("attempt_status"), "succeeded");
         assert_eq!(
             durable.get::<Option<String>, _>("provider_response_id"),
-            Some("provider-session-scope".to_string())
+            Some(RESPONSE_ID.to_string())
         );
 
         let mut rejected_request = explicit_completion_request("offer-completion");

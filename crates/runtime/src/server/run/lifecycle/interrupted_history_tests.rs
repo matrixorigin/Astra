@@ -75,17 +75,23 @@ async fn recovery_scan_rows(
 }
 
 async fn capturing_history_provider() -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
-    use axum::{Router, extract::State, routing::post};
+    history_provider_with(|_| "The requested report is still pending.".to_owned()).await
+}
 
+async fn history_provider_with(
+    reply: fn(&Value) -> String,
+) -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
+    use axum::{Router, extract::State, routing::post};
+    type ProviderState = (Arc<TokioMutex<Vec<Value>>>, fn(&Value) -> String);
     async fn respond(
-        State(requests): State<Arc<TokioMutex<Vec<Value>>>>,
+        State((requests, reply)): State<ProviderState>,
         Json(request): Json<Value>,
     ) -> axum::response::Response {
         requests.lock().await.push(request.clone());
         native_work_provider_response(
             &request,
             100,
-            json!({"role":"assistant","content":"The requested report is still pending."}),
+            json!({"role":"assistant","content":reply(&request)}),
         )
     }
 
@@ -98,7 +104,7 @@ async fn capturing_history_provider() -> (TerminalTestLlm, Arc<TokioMutex<Vec<Va
             listener,
             Router::new()
                 .route("/v1/chat/completions", post(respond))
-                .with_state(server_requests),
+                .with_state((server_requests, reply)),
         )
         .await
         .unwrap();
@@ -110,6 +116,107 @@ async fn capturing_history_provider() -> (TerminalTestLlm, Arc<TokioMutex<Vec<Va
     };
 
     (provider, requests)
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MatrixOne and ASTRA_TEST_DB_IT=1"]
+async fn db_manual_compaction_replays_the_committed_cursor_without_chat_or_extra_inference() {
+    use crate::server::chat_handlers::chat_stream_lifecycle_tests::{
+        authenticated_app, post_compact,
+    };
+    let pool = setup_lifecycle_run_db_it().await;
+    let owner = "u1";
+    let session = Uuid::new_v4().to_string();
+    crate::server::run::insert_active_run_session_fixture(&pool, owner, &session).await;
+    let (provider, requests) = history_provider_with(|request| {
+        let last = &request["messages"].as_array().unwrap().last().unwrap()["content"];
+        if last == astra_turn_core::cloud_summary::INLINE_COMPACT_INSTRUCTION {
+            "### Primary Request
+Check the report
+### Pending Tasks
+Publish it
+### Current Work
+COMPACTED_EVIDENCE
+### Current State
+Reviewed"
+                .into()
+        } else if last == "Initial findings" {
+            "ORIGINAL_OBSERVATION ".repeat(800)
+        } else {
+            "Verified.".into()
+        }
+    })
+    .await;
+    let service = Arc::new(
+        db_backed_test_service(&pool, "manual-compaction-pod").with_model_service(Arc::new(
+            ActiveTestModelService::new(provider.base_url.clone()),
+        )),
+    );
+    let app = authenticated_app(service.clone());
+    let action = || json!({"client_action_id":Uuid::new_v4(),"model_selection":{"offering_id":"model-test-model"}});
+    let (status, result) = post_compact(&app, &session, &action()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "unchanged");
+    assert!(requests.lock().await.is_empty());
+    for message in [
+        "Initial findings",
+        "Prepare the report",
+        "Check scope",
+        "Confirm status",
+    ] {
+        run_and_settle(&service, owner, &session, message, true).await;
+    }
+    let before = requests.lock().await.len();
+    let request = action();
+    let (status, result) = post_compact(&app, &session, &request).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "applied", "{result}");
+    assert_eq!(
+        result["canonical_context_cursor"]["compaction_generation"],
+        1
+    );
+    assert!(result["tokens_after"].as_u64().unwrap() < result["tokens_before"].as_u64().unwrap());
+    assert_eq!(
+        post_compact(&app, &session, &request).await,
+        (status, result.clone())
+    );
+    {
+        let calls = requests.lock().await;
+        assert_eq!(calls.len(), before + 1);
+        assert_eq!(calls[before]["tool_choice"], "none");
+    }
+    let mut repeated = action();
+    repeated["attached_session_cursor"] = result["canonical_context_cursor"].clone();
+    let (status, unchanged) = post_compact(&app, &session, &repeated).await;
+    assert_eq!(status, StatusCode::OK, "{unchanged}");
+    assert_eq!(unchanged["status"], "unchanged");
+    assert_eq!(
+        requests.lock().await.len(),
+        before + 1,
+        "do not summarize a summary"
+    );
+
+    let mut next = test_request("What remains?");
+    next.session_id = Some(session.clone());
+    next.attached_session_cursor =
+        Some(serde_json::from_value(result["canonical_context_cursor"].clone()).unwrap());
+    let mut stream = ok(service.stream_chat(owner.into(), next).await);
+    while let Some(event) = stream.event_rx.as_mut().unwrap().recv().await {
+        assert_ne!(event["type"], "run_error", "{event}");
+    }
+    let calls = requests.lock().await;
+    let messages = calls[before + 1]["messages"].to_string();
+    assert!(messages.contains("What remains?"));
+    assert!(messages.contains("Initial findings"));
+    assert_eq!(messages.matches("COMPACTED_EVIDENCE").count(), 1);
+    assert!(!messages.contains("ORIGINAL_OBSERVATION"));
+    assert!(!messages.contains("/compact"));
+    drop(calls);
+    repeated["client_action_id"] = json!(Uuid::new_v4());
+    let (status, stale) = post_compact(&app, &session, &repeated).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error_code"], "session_continuation_stale");
+    assert_eq!(requests.lock().await.len(), before + 2);
 }
 
 /// Exercise the real database admission and provider request boundary. The

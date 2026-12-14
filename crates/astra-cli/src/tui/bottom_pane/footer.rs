@@ -116,10 +116,7 @@ impl Footer {
             cwd: self.cwd.clone(),
             permission_mode: self.live_mode(),
             pending_permission_mode: self.pending_permission_mode,
-            // Prefer the cached field refreshed by `refresh_env()`,
-            // but fall back to a direct probe if the footer has not
-            // been initialized yet (useful for early renders/tests).
-            git_branch: self.git_branch.clone().or_else(detect_git_branch),
+            git_branch: self.git_branch.clone(),
             pending_approvals: self.pending_approvals,
             task_counts: self.task_counts,
             task_board_expanded: self.task_board_expanded,

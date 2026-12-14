@@ -22,12 +22,20 @@ impl TimelineView {
 }
 
 impl BottomPaneView for TimelineView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/timeline")
+    }
+
+    fn command_title(&self, _width: usize) -> Option<ratatui::text::Line<'static>> {
+        Some(timeline_view::title_line(&self.timeline))
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        timeline_view::render(&self.timeline, area, buf);
+        timeline_view::render_content(&self.timeline, area, buf);
     }
 
     fn desired_height(&self, _width: u16) -> u16 {
-        timeline_view::desired_height(&self.timeline)
+        timeline_view::desired_height(&self.timeline).saturating_sub(2)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {

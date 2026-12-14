@@ -25,13 +25,23 @@ do not grant that transition or another tool-execution attempt.
 A provider attempt that ends with affirmative no-delivery evidence may reserve
 one safe recovery per executed-tool progress epoch. Preparation and reconnect
 do not consume or replenish that reservation; dispatch consumes its pending
-request. A classified temporary provider stream event follows the same boundary
-only when provisional reasoning and explicit absence of text and tool calls are
-observed. The selected route's admitted thinking capability controls the recovery
+request. A transient provider error event requires provisional reasoning and
+explicitly empty text and tool calls. On a Responses body read failure or
+premature EOF, an observed response ID can establish that inference began even
+when the model exposes no reasoning summary. The decoder must also confirm
+that the stream stayed before visible or tool output. A selected tool, argument
+fragment, unknown output event or malformed frame prevents this recovery.
+The selected route's admitted thinking capability controls the recovery
 request. Only positively supported thinking suppression uses the short recovery
 slice; low effort, mandatory thinking and preserved exact controls retain the
 ordinary provider budget, always clamped by the run's original deadline. A
 recovery cannot start host continuations or silently switch models.
+
+A tool-free response with an explicit output limit may use the existing single
+output continuation. When there is no replayable assistant item, the next
+request carries only the limit observation alongside the retained history.
+Another limit ends the attempt with the `output_limit` interruption. Diagnostic
+details report the actual continuation count and whether any visible text arrived.
 
 Scheduling the recovery publishes a lifecycle observation before the next
 provider wait. If that bounded recovery also fails, the interruption retains

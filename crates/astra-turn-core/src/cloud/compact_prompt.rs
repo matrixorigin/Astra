@@ -9,29 +9,17 @@ use serde_json::Value;
 use astra_text_utils::str_preview::truncate_str;
 
 /// System prompt used when asking the LLM to summarize conversation history.
-pub const COMPACT_SYSTEM_PROMPT: &str = "You are a conversation summarizer. Create a structured summary preserving all essential context.\n\n\
-IMPORTANT: First write an <analysis> block where you reason about what to preserve. \
-Then write a <summary> block with the actual summary. The <analysis> block will be stripped.\n\n\
-## Output format\n\n\
-<analysis>\n\
-Think step by step:\n\
-1. What is the user's primary goal and current sub-task?\n\
-2. What key decisions were made and WHY?\n\
-3. What files are actively being worked on? What paths, symbols, values, and short excerpts were actually observed?\n\
-4. What approaches were tried? Which succeeded, which failed, and why?\n\
-5. What errors occurred and how were they fixed (or are they still open)?\n\
-6. What tasks remain and what is the immediate next step?\n\
-</analysis>\n\n\
+pub const COMPACT_SYSTEM_PROMPT: &str = "Write a concise handoff for the model continuing this task. Return only the structured summary.\n\n\
 <summary>\n\
 ### Primary Request\nThe user's original task/goal in 1-2 sentences.\n\n\
 ### Key Technical Concepts\nDomain knowledge, architecture decisions, constraints discovered.\n\n\
 ### Files & Code Modified\nFile paths and what changed. Preserve observed symbols, values, signatures, errors, and brief code excerpts needed to continue. One bullet per file.\n\n\
-### Problem Solving\nApproaches tried, what worked, what failed, and why. Include specific error messages that led to pivots.\n\n\
+### Problem Solving\nVerified findings, decisions and supporting evidence. Include the revision or scope checked when known.\n\n\
 ### Errors & Fixes\nErrors encountered and how they were resolved (or still open).\n\n\
 ### All User Messages\nEvery user intent/instruction, preserving their exact meaning.\n\n\
-### Pending Tasks\nWhat remains to be done. Ordered by priority.\n\n\
+### Pending Tasks\nOpen questions, blockers and outstanding checks.\n\n\
 ### Current Work\nExact files being edited right now. Relevant code snippets. Immediate focus area.\n\n\
-### Current State\nWhat was just completed. What the next step should be.\n\
+### Current State\nWhat changed since the previous summary and the next useful step.\n\
 </summary>\n\n\
 ## Rules\n\
 - Carry forward earlier and recent task outcomes, including delegated work. Preserve relevant IDs, scope, findings and gaps. Distinguish cumulative evidence from the latest attempt and process exit from task completion.\n\
@@ -174,19 +162,50 @@ pub fn strip_analysis_block(raw: &str) -> String {
     result.trim().to_string()
 }
 
-const REQUIRED_STRUCTURED_SUMMARY_SECTIONS: &[&str] = &[
-    "### Primary Request",
-    "### Pending Tasks",
-    "### Current Work",
-    "### Current State",
-];
+/// Mandatory text alone is a lower bound on the cost of any valid handoff.
+pub const REQUIRED_SUMMARY_HEADINGS: &str =
+    "### Primary Request\n### Pending Tasks\n### Current Work\n### Current State";
 
-fn missing_structured_summary_sections(summary: &str) -> Vec<&'static str> {
-    REQUIRED_STRUCTURED_SUMMARY_SECTIONS
-        .iter()
-        .copied()
-        .filter(|required| !summary.lines().any(|line| line.trim() == *required))
-        .collect()
+fn missing_summary_elements(summary: &str) -> Vec<&'static str> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+    // A model may wrap the entire handoff in a Markdown fence. Parse its
+    // contents, leaving code examples within the handoff intact.
+    let markdown = if let Some((open, rest)) = summary.split_once('\n')
+        && let Some((inner, close)) = rest.rsplit_once('\n')
+        && close.len() >= 3
+        && open.starts_with(close)
+        && (close.trim_matches('`').is_empty() || close.trim_matches('~').is_empty())
+    {
+        inner
+    } else {
+        summary
+    };
+    let mut missing: Vec<_> = REQUIRED_SUMMARY_HEADINGS.lines().collect();
+    let required = missing.len();
+    let mut has_body = false;
+    let mut events = Parser::new(markdown).into_offset_iter();
+    while let Some((event, range)) = events.next() {
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                let heading = markdown[range].trim();
+                missing.retain(|header| *header != heading);
+                // Heading text, including optional headings, is never evidence.
+                events.find(|(event, _)| matches!(event, Event::End(TagEnd::Heading(_))));
+            }
+            // Accept any language and code, but no punctuation-only or invisible body.
+            Event::Text(text) | Event::Code(text)
+                if missing.len() < required && text.chars().any(char::is_alphanumeric) =>
+            {
+                has_body = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_body {
+        missing.push("non-empty summary content");
+    }
+    missing
 }
 
 /// Parse and validate a summary against the explicit section grammar.
@@ -195,7 +214,8 @@ fn missing_structured_summary_sections(summary: &str) -> Vec<&'static str> {
 /// infer validity by matching warning text produced for display.
 pub fn validated_structured_summary(raw: &str) -> Option<String> {
     let summary = strip_analysis_block(raw);
-    (!summary.is_empty() && missing_structured_summary_sections(&summary).is_empty())
+    missing_summary_elements(&summary)
+        .is_empty()
         .then_some(summary)
 }
 
@@ -205,7 +225,7 @@ pub fn validated_structured_summary(raw: &str) -> Option<String> {
 /// (on the next turn) knows the summary may be incomplete.
 pub fn format_structured_summary(raw: &str) -> String {
     let summary = strip_analysis_block(raw);
-    let missing = missing_structured_summary_sections(&summary);
+    let missing = missing_summary_elements(&summary);
     if missing.is_empty() {
         summary
     } else {
@@ -566,8 +586,35 @@ mod tests {
     }
 
     #[test]
-    fn compact_system_prompt_has_analysis_instruction() {
-        assert!(COMPACT_SYSTEM_PROMPT.contains("<analysis>"));
+    fn structured_summary_validation_rejects_headers_without_content() {
+        let empty = REQUIRED_SUMMARY_HEADINGS;
+        for raw in [
+            empty.to_string(),
+            format!("Here is the handoff.\n{empty}"),
+            format!("```markdown\n{empty}\n```"),
+            format!("{empty}\n#### Evidence\n---\n<!-- still empty -->"),
+            format!("{empty}\n```rust\n\n```"),
+            format!("{empty}\n\u{200b}\u{feff}\u{2060}"),
+            format!("{empty}\n..."),
+            format!("### Primary Request\n```\n{empty}\n```"),
+        ] {
+            assert!(validated_structured_summary(&raw).is_none(), "{raw}");
+        }
+        for raw in [
+            format!("~~~~markdown\n{empty}\n等待确认\n~~~~"),
+            format!("{empty}\n```rust\nassert!(ready);\n```"),
+        ] {
+            assert_eq!(validated_structured_summary(&raw), Some(raw));
+        }
+
+        let formatted = format_structured_summary(empty);
+        assert!(formatted.contains("non-empty summary content"));
+    }
+
+    #[test]
+    fn compact_system_prompt_requests_only_a_handoff() {
+        assert!(!COMPACT_SYSTEM_PROMPT.contains("<analysis>"));
+        assert!(COMPACT_SYSTEM_PROMPT.contains("revision or scope"));
         assert!(COMPACT_SYSTEM_PROMPT.contains("<summary>"));
     }
 

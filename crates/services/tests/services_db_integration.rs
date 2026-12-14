@@ -3562,7 +3562,14 @@ async fn session_audit_session_turn_count_uses_turn_seq_high_watermark() {
     let session_id = Uuid::new_v4().to_string();
     let event_one = Uuid::new_v4().to_string();
     let event_four = Uuid::new_v4().to_string();
-    let event_ids = vec![event_one.clone(), event_four.clone()];
+    let compact = Uuid::new_v4().to_string();
+    let pipeline = Uuid::new_v4().to_string();
+    let event_ids = vec![
+        event_one.clone(),
+        event_four.clone(),
+        compact.clone(),
+        pipeline.clone(),
+    ];
 
     cleanup_agent_sessions_and_events_for_owner(
         &pool,
@@ -3585,26 +3592,44 @@ async fn session_audit_session_turn_count_uses_turn_seq_high_watermark() {
     .await
     .expect("insert audit session");
 
-    for (event_id, turn_seq, ts) in [
-        (&event_one, 1_i64, "2026-06-16 09:01:00.000000"),
-        (&event_four, 4_i64, "2026-06-16 09:04:00.000000"),
+    for (event_id, event_type, turn_seq, ts) in [
+        (
+            &event_one,
+            "user_query",
+            1_i64,
+            "2026-06-16 09:01:00.000000",
+        ),
+        (
+            &event_four,
+            "user_query",
+            4_i64,
+            "2026-06-16 09:04:00.000000",
+        ),
+        (&compact, "compact", 4_i64, "2026-06-16 09:04:10.000000"),
+        (
+            &pipeline,
+            "pipeline_compaction_audit",
+            4_i64,
+            "2026-06-16 09:04:20.000000",
+        ),
     ] {
         sqlx::query(
             "INSERT INTO agent_events \
              (event_id, session_id, user_id, event_type, content, causal_chain_id, \
               token_input, token_output, token_total, turn_seq, payload_hash, \
               ingestion_write_id, created_at) \
-             VALUES (?, ?, ?, 'user_query', '{}', '', 1, 1, 2, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, '{}', '', 1, 1, 2, ?, ?, ?, ?)",
         )
         .bind(event_id)
         .bind(&session_id)
         .bind(&user_id)
+        .bind(event_type)
         .bind(turn_seq)
         .bind(agent_event_fixture_payload_hash(serde_json::json!({
             "event_id": event_id,
             "session_id": &session_id,
             "user_id": &user_id,
-            "event_type": "user_query",
+            "event_type": event_type,
             "content": "{}",
             "causal_chain_id": "",
             "token_input": 1,
@@ -3629,6 +3654,8 @@ async fn session_audit_session_turn_count_uses_turn_seq_high_watermark() {
         summary.turn_count, 4,
         "session audit summary must report turn_seq high watermark, not user_query row count"
     );
+
+    assert_eq!(summary.compact_count, 2);
 
     let turns = audit
         .list_turns(

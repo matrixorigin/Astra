@@ -22,12 +22,20 @@ impl WorktreesView {
 }
 
 impl BottomPaneView for WorktreesView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/worktrees")
+    }
+
+    fn command_title(&self, _width: usize) -> Option<ratatui::text::Line<'static>> {
+        Some(worktrees_view::title_line(&self.list))
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        worktrees_view::render(&self.list, area, buf);
+        worktrees_view::render_content(&self.list, area, buf);
     }
 
     fn desired_height(&self, _width: u16) -> u16 {
-        worktrees_view::desired_height(&self.list)
+        worktrees_view::desired_height(&self.list).saturating_sub(2)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {

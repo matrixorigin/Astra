@@ -362,6 +362,12 @@ pub(crate) fn run_start_context_from_request(
             let mut fields = execution_bindings
                 .map(binding_snapshot_fields)
                 .unwrap_or_default();
+            if request.is_context_compaction() {
+                fields.insert(
+                    "operation".into(),
+                    Value::String("context_compaction".into()),
+                );
+            }
             // Observation only. A caller can still identify its admitted message after losing the Run receipt.
             if let Some(id) = request
                 .context

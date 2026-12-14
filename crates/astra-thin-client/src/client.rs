@@ -4,9 +4,10 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use astra_server_types::{
-    WORK_API_MAJOR, WORK_API_MAJOR_HEADER, WorkBranchActivityResponseV1, WorkBranchAttachRequestV1,
-    WorkBranchControlOperationRequestV1, WorkCreateRequestV1, WorkExecutionTargetPageV1,
-    WorkExecutionViewV1, WorkSessionBindingResponseV1, WorkTurnRequestV1,
+    CompactSessionRequest, CompactSessionResponse, WORK_API_MAJOR, WORK_API_MAJOR_HEADER,
+    WorkBranchActivityResponseV1, WorkBranchAttachRequestV1, WorkBranchControlOperationRequestV1,
+    WorkCreateRequestV1, WorkExecutionTargetPageV1, WorkExecutionViewV1,
+    WorkSessionBindingResponseV1, WorkTurnRequestV1,
 };
 use astra_sync_protocol::{
     SYNC_OUTBOX_SIGNATURE_HEADER, SyncOutboxBatchResponse, SyncOutboxEventBatch,
@@ -47,6 +48,7 @@ const CONTROL_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 const CONTROL_CALLBACK_ATTEMPTS: usize = 2;
 const CALLBACK_ERROR_BODY_LIMIT: usize = 8 * 1024;
 const HEALTH_REQUEST_TIMEOUT_SECS: u64 = 10;
+const COMPACT_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, serde::Deserialize)]
 pub struct MemoryListPage {
@@ -562,6 +564,31 @@ impl ThinClient {
     ) -> Result<astra_turn_types::SessionCursorV1, ThinClientError> {
         self.post_bearer_path_empty_json(token, &paths::session_continuation_checkpoint(session_id))
             .await
+    }
+
+    /// `POST /sessions/{session_id}/context:compact`.
+    ///
+    /// Compaction is a single, idempotent action attempt. The caller owns the
+    /// client action id and must decide how to present an unknown transport
+    /// outcome; this method deliberately does not retry or issue a follow-up
+    /// read that could race the canonical write.
+    pub async fn compact_session(
+        &self,
+        token: &str,
+        session_id: &str,
+        body: &CompactSessionRequest,
+    ) -> Result<CompactSessionResponse, ThinClientError> {
+        let url = self.url(&paths::session_context_compact(session_id))?;
+        let response = self
+            .http
+            .post(url)
+            .timeout(Duration::from_secs(COMPACT_REQUEST_TIMEOUT_SECS))
+            .headers(self.auth_headers_for(Some(token)).await?)
+            .header(header::CONTENT_TYPE, "application/json")
+            .json(body)
+            .send()
+            .await?;
+        Self::typed_json_or_error(response).await
     }
 
     /// `POST` JSON with an optional bearer token.
@@ -4392,6 +4419,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v["session_id"], "new");
+    }
+
+    #[tokio::test]
+    async fn wiremock_compact_session_uses_typed_bound_action_contract() {
+        let srv = MockServer::start().await;
+        let action_id = "64109440-c254-41e6-851a-d9594681505b";
+        let request = CompactSessionRequest {
+            client_action_id: action_id.parse().unwrap(),
+            model_selection: Some(astra_turn_types::ModelSelection {
+                offering_id: "small".into(),
+            }),
+            requested_model_policy: None,
+            attached_session_cursor: None,
+        };
+        Mock::given(method("POST"))
+            .and(path("/sessions/session-1/context:compact"))
+            .and(header("authorization", "Bearer tok"))
+            .and(body_json(serde_json::json!({
+                "client_action_id": action_id,
+                "model_selection": {"offering_id": "small"},
+                "requested_model_policy": null,
+                "attached_session_cursor": null,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "run_id": "run-1",
+                "status": "unchanged",
+                "tokens_before": 100,
+                "tokens_after": 100,
+                "messages_removed": 0,
+                "canonical_context_cursor": null,
+            })))
+            .mount(&srv)
+            .await;
+
+        let client = ThinClient::new(&srv.uri(), None).unwrap();
+        let response = client
+            .compact_session("tok", "session-1", &request)
+            .await
+            .unwrap();
+        assert_eq!(response.run_id, "run-1");
+        assert_eq!(
+            response.status,
+            astra_server_types::CompactSessionStatus::Unchanged
+        );
+        assert_eq!(response.tokens_before, 100);
+        assert_eq!(response.tokens_after, 100);
+        assert_eq!(response.messages_removed, 0);
+        assert!(response.canonical_context_cursor.is_none());
     }
 
     #[tokio::test]

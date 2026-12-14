@@ -5,23 +5,33 @@ use std::{
     process::{Command as SysCommand, Stdio},
 };
 
-pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    // Try Wayland first (if WAYLAND_DISPLAY is set), then X11 tools, then macOS.
-    let wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
-    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
-    if wayland {
-        candidates.push(("wl-copy", &[]));
+fn present(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+fn clipboard_commands() -> Vec<(&'static str, &'static [&'static str])> {
+    let mut commands: Vec<(&str, &[&str])> = Vec::new();
+    if present("WAYLAND_DISPLAY") || present("WAYLAND_SOCKET") {
+        commands.push(("wl-copy", &[]));
     }
-    candidates.extend_from_slice(&[
-        ("xclip", &["-selection", "clipboard"] as &[&str]),
-        ("xsel", &["--clipboard", "--input"]),
-        ("pbcopy", &[]),
-    ]);
+    if present("DISPLAY") {
+        commands.push(("xclip", &["-selection", "clipboard"]));
+        commands.push(("xsel", &["--clipboard", "--input"]));
+    }
+    if cfg!(target_os = "macos") {
+        commands.push(("pbcopy", &[]));
+    }
+    commands
+}
+
+pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
     let mut attempts = Vec::new();
-    for (cmd, args) in &candidates {
+    for (cmd, args) in clipboard_commands() {
         let mut child = match SysCommand::new(cmd)
-            .args(*args)
+            .args(args)
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
         {
             Ok(child) => child,
@@ -58,33 +68,81 @@ pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
             Err(error) => attempts.push(format!("{cmd}: failed to wait for process: {error}")),
         }
     }
+    if attempts.is_empty() {
+        return Err("No desktop clipboard is available.".into());
+    }
     Err(format!("clipboard unavailable ({})", attempts.join("; ")))
 }
 
 const CLIPBOARD_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Copy without ever blocking the TUI event loop. Each candidate is bounded,
-/// killed and reaped on timeout before the next platform command is tried.
-pub(crate) async fn copy_to_clipboard_async(text: String) -> Result<(), String> {
-    let wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
-    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
-    if wayland {
-        candidates.push(("wl-copy", &[]));
-    }
-    candidates.extend_from_slice(&[
-        ("xclip", &["-selection", "clipboard"] as &[&str]),
-        ("xsel", &["--clipboard", "--input"]),
-        ("pbcopy", &[]),
-    ]);
+/// A terminal request must be emitted between frames by the TUI. It has
+/// no acknowledgement and must never be logged or rendered in the transcript.
+pub(crate) enum ClipboardDelivery {
+    Native,
+    Terminal(String),
+}
 
-    let mut attempts = Vec::new();
-    for (command, args) in candidates {
-        match run_clipboard_candidate(command, args, &text, CLIPBOARD_ATTEMPT_TIMEOUT).await {
-            Ok(()) => return Ok(()),
-            Err(error) => attempts.push(format!("{command}: {error}")),
+impl std::fmt::Debug for ClipboardDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Native => "Native",
+            Self::Terminal(_) => "Terminal",
+        })
+    }
+}
+
+const OSC52_MAX_BYTES: usize = 100_000;
+
+fn terminal_copy(text: &str, tmux: bool, screen: bool) -> Result<ClipboardDelivery, String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    if text.len() > OSC52_MAX_BYTES {
+        return Err(
+            "Too much text for terminal copy. Select fewer lines or use /session export.".into(),
+        );
+    }
+    let encoded = STANDARD.encode(text);
+    let osc = format!("\x1b]52;c;{encoded}\x07");
+    let sequence = if tmux {
+        format!("\x1bPtmux;\x1b{osc}\x1b\\")
+    } else if screen {
+        // GNU Screen limits the size of individual DCS passthroughs.
+        let mut wrapped = String::new();
+        for start in (0..osc.len()).step_by(252) {
+            wrapped.push_str("\x1bP");
+            wrapped.push_str(&osc[start..(start + 252).min(osc.len())]);
+            wrapped.push_str("\x1b\\");
+        }
+        wrapped
+    } else {
+        osc
+    };
+    Ok(ClipboardDelivery::Terminal(sequence))
+}
+
+/// Only an explicit TUI copy action can request OSC 52. The noninteractive
+/// CLI keeps its native-only clipboard contract.
+pub(crate) async fn copy_to_clipboard_async(text: String) -> Result<ClipboardDelivery, String> {
+    use std::io::IsTerminal;
+
+    if text.is_empty() {
+        return Err("Nothing to copy.".into());
+    }
+    // Remote desktops can have a working clipboard on the wrong machine.
+    // Address the interactive SSH client even if the host has a display.
+    if !present("SSH_CONNECTION") && !present("SSH_TTY") {
+        for (command, args) in clipboard_commands() {
+            match run_clipboard_candidate(command, args, &text, CLIPBOARD_ATTEMPT_TIMEOUT).await {
+                Ok(()) => return Ok(ClipboardDelivery::Native),
+                Err(error) => tracing::debug!(command, %error, "clipboard helper unavailable"),
+            }
         }
     }
-    Err(format!("clipboard unavailable ({})", attempts.join("; ")))
+    if !std::io::stdout().is_terminal() || std::env::var("TERM").as_deref() == Ok("dumb") {
+        return Err("No clipboard available. Use wl-copy on Wayland or xclip/xsel on X11.".into());
+    }
+    terminal_copy(&text, present("TMUX"), present("STY"))
 }
 
 async fn run_clipboard_candidate(
@@ -408,6 +466,33 @@ mod tests {
         decode_supported_image, decode_supported_image_with_limit, parse_base64_image_output,
         parse_macos_image_output, run_clipboard_candidate, run_clipboard_output_candidate,
     };
+
+    #[test]
+    fn terminal_copy_encodes_text_and_keeps_payloads_out_of_diagnostics() {
+        use super::{ClipboardDelivery, OSC52_MAX_BYTES, terminal_copy};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let text = "终端\n\x1b]52;c;injection\x07🛠".repeat(24);
+        let encoded = STANDARD.encode(&text);
+        let direct = format!("\x1b]52;c;{encoded}\x07");
+        for (tmux, screen) in [(false, false), (true, false), (false, true)] {
+            let delivery = terminal_copy(&text, tmux, screen).unwrap();
+            assert!(!format!("{delivery:?}").contains(&encoded));
+            let ClipboardDelivery::Terminal(sequence) = delivery else {
+                panic!("expected OSC 52")
+            };
+            if tmux {
+                assert_eq!(sequence, format!("\x1bPtmux;\x1b{direct}\x1b\\"));
+            } else if screen {
+                assert_eq!(sequence.replace("\x1bP", "").replace("\x1b\\", ""), direct);
+                assert!(sequence.split("\x1b\\").all(|part| part.len() <= 254));
+            } else {
+                assert_eq!(sequence, direct);
+            }
+        }
+        assert!(terminal_copy(&"x".repeat(OSC52_MAX_BYTES), false, false).is_ok());
+        assert!(terminal_copy(&"x".repeat(OSC52_MAX_BYTES + 1), false, false).is_err());
+    }
 
     #[cfg(unix)]
     #[tokio::test]

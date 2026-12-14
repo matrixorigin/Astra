@@ -486,7 +486,7 @@ pub(crate) async fn complete_session_startup(
                 theme::icon_ok(),
                 format!("Loaded project instructions ({lines} lines)").dim()
             );
-            state.project_instructions = Some(instructions);
+            state.project_instructions = Some(instructions.into());
         }
     }
 
@@ -748,7 +748,7 @@ mod tests {
         let no_instructions = true;
         if !no_instructions {
             if let Some(instructions) = discover_instructions_from_paths(Some(tmp.path()), None) {
-                state.project_instructions = Some(instructions);
+                state.project_instructions = Some(instructions.into());
             }
         }
         assert!(
@@ -775,7 +775,7 @@ mod tests {
         let no_instructions = false;
         if !no_instructions {
             if let Some(instructions) = discover_instructions_from_paths(Some(tmp.path()), None) {
-                state.project_instructions = Some(instructions);
+                state.project_instructions = Some(instructions.into());
             }
         }
         assert!(

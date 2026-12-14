@@ -122,7 +122,11 @@ Progress should be derived from durable events:
 - stream cursor advanced.
 
 The explicit CLI `journal digest` reads the complete authorized profile and
-attached account journals. Its summary keeps separate bounded recent samples
+attached account journals. The digest and session audit include manual
+`compact` and automatic `pipeline_compaction_audit` events in `compact_count`.
+Pressure notices and mirrored step traces do not represent additional
+compactions. The digest shows the strategy, affected items and tokens freed
+when recorded. Its summary keeps separate bounded recent samples
 of tool failures, including child rounds, and conflicting terminal errors.
 Tool samples include names and explicit execution dispositions when known.
 Samples retain exact, bounded producer scope when available; inconsistent or
@@ -293,6 +297,13 @@ a model-authored answer or change the canonical paused/recovery state.
 
 A safe provider recovery publishes its scheduled attempt before waiting again,
 without inventing task progress or adding an assistant-authored history message.
+On Responses disconnects, diagnostics retain a bounded transport reason and
+the provider request ID when available. For a confirmed failed root stream the
+CLI explains that the run stopped and keeps the diagnostic below the next
+action. Run totals require a complete ledger. When only local receipts exist,
+the CLI labels the observed outcomes and makes no claim that every call has
+settled. Without a confirmed terminal the client treats the run as potentially
+active.
 When recovery is exhausted, live and replayed interruption projections carry the
 same provider cause, factual completed-call/checkpoint counts and explicit next
 action. A zero-tool recovery does not erase preceding tool evidence. Selecting a

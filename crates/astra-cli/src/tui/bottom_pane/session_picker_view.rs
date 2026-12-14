@@ -58,12 +58,29 @@ impl SessionPickerView {
 }
 
 impl BottomPaneView for SessionPickerView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/resume")
+    }
+
+    fn command_title(&self, width: usize) -> Option<ratatui::text::Line<'static>> {
+        if self.disco.filter().is_empty() {
+            return Some(picker_view::title_line(&self.disco));
+        }
+        let prefix = if width >= 14 { " Filter · " } else { " " };
+        let room = width.saturating_sub(prefix.chars().count() + 1);
+        let query = super::command_panel::tail_by_width(self.disco.filter(), room);
+        Some(ratatui::text::Line::styled(
+            format!("{prefix}{query} "),
+            ratatui::style::Style::default().fg(crate::tui::theme::current().fg),
+        ))
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        picker_view::render(&self.disco, area, buf);
+        picker_view::render_content(&self.disco, area, buf);
     }
 
     fn desired_height(&self, _width: u16) -> u16 {
-        picker_view::desired_height(&self.disco)
+        picker_view::desired_height(&self.disco).saturating_sub(2)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -74,9 +91,6 @@ impl BottomPaneView for SessionPickerView {
             KeyCode::Enter => {
                 if let Some(id) = self.disco.accept() {
                     self.result = Some(id);
-                } else {
-                    // No match — treat as cancel rather than dangling.
-                    self.cancelled = true;
                 }
             }
             KeyCode::Up => self.disco.move_up(),
@@ -91,6 +105,10 @@ impl BottomPaneView for SessionPickerView {
                     self.disco.move_down();
                 }
             }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.filter.clear();
+                self.update_filter();
+            }
             KeyCode::Backspace if !self.filter.is_empty() => {
                 self.filter.pop();
                 self.update_filter();
@@ -104,6 +122,13 @@ impl BottomPaneView for SessionPickerView {
             }
             _ => {}
         }
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        self.filter
+            .extend(text.trim().chars().filter(|ch| !ch.is_control()));
+        self.update_filter();
+        true
     }
 
     fn cursor_pos(&self, _area: Rect) -> Option<(u16, u16)> {
@@ -143,7 +168,18 @@ impl BottomPaneView for SessionPickerView {
     }
 
     fn hint_keys(&self) -> Option<String> {
-        Some("↑↓ navigate · PgUp/PgDn page · type to filter · Enter resume · Esc close".into())
+        Some(
+            if self.disco.is_empty() && self.disco.filter().is_empty() {
+                "Esc close"
+            } else if self.disco.is_empty() {
+                "Ctrl+U clear filter · Esc close"
+            } else if !self.disco.filter().is_empty() {
+                "↑↓ navigate · Enter resume · Ctrl+U clear filter · Esc close"
+            } else {
+                "↑↓ navigate · Enter resume · Type to filter · Esc close"
+            }
+            .into(),
+        )
     }
 
     fn reserve_status_footer(&self) -> bool {
@@ -248,14 +284,18 @@ mod tests {
     }
 
     #[test]
-    fn enter_with_no_matches_cancels() {
+    fn empty_filter_can_be_corrected_without_reopening_the_picker() {
         let mut v = fixture_view();
         v.handle_key(press_char('z'));
         v.handle_key(press_char('z'));
         v.handle_key(press_char('z'));
         v.handle_key(press(KeyCode::Enter));
-        assert!(v.is_complete());
+        assert!(!v.is_complete());
         assert_eq!(v.accepted(), None);
-        assert!(v.cancelled());
+        assert!(!v.cancelled());
+        v.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(v.handle_paste("beta\n"));
+        v.handle_key(press(KeyCode::Enter));
+        assert_eq!(v.accepted(), Some("sess_beta"));
     }
 }

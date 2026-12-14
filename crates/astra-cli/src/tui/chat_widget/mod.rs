@@ -2967,6 +2967,24 @@ impl ChatWidget {
         self.active_cell.as_deref()
     }
 
+    /// The most recent root output can be visible before the session
+    /// commits it. Do not walk past another tool, thought or user prompt.
+    pub(crate) fn current_reply_body(&self) -> Option<String> {
+        let cell = self.active_cell().or_else(|| {
+            self.history
+                .iter()
+                .skip(self.root_stream_history_start)
+                .rev()
+                .map(Arc::as_ref)
+                .find(|cell| cell_kind(*cell) != CellKind::System)
+        })?;
+        let text = cell
+            .as_any_ref()
+            .downcast_ref::<AssistantCell>()?
+            .clipboard_body();
+        (!text.trim().is_empty()).then_some(text)
+    }
+
     pub(crate) fn latest_parked_tool(&self) -> Option<&dyn HistoryCell> {
         let id = self.parked_tool_order.last()?;
         self.parked_tools.get(id).map(|parked| parked.cell.as_ref())
@@ -3173,6 +3191,7 @@ impl ChatWidget {
         _delivery: astra_turn_types::UserIntentDelivery,
         _status: astra_turn_types::UserIntentStatus,
         text: impl Into<String>,
+        command_input: Option<String>,
     ) {
         if matches!(
             self.active_cell.as_deref().map(cell_kind),
@@ -3180,7 +3199,11 @@ impl ChatWidget {
         ) {
             self.commit_active();
         }
-        self.commit_cell(Box::new(UserCell::submitted(text)));
+        let mut cell = UserCell::submitted(text);
+        if let Some(command) = command_input {
+            cell = cell.with_command_input(command);
+        }
+        self.commit_cell(Box::new(cell));
     }
 
     /// Single choke-point for routing events into state mutation.
@@ -6160,6 +6183,7 @@ mod tests {
             astra_turn_types::UserIntentDelivery::GuideCurrentRun,
             astra_turn_types::UserIntentStatus::Applied,
             "stop after this tool",
+            None,
         );
 
         assert_eq!(w.history.len(), 2);
@@ -6193,6 +6217,7 @@ mod tests {
             astra_turn_types::UserIntentDelivery::GuideCurrentRun,
             astra_turn_types::UserIntentStatus::Applied,
             "new direction",
+            None,
         );
         assert!(tool.has_live_tool_projection());
         assert_eq!(tool.active_tool_use_id.as_deref(), Some("live"));
@@ -6212,6 +6237,7 @@ mod tests {
             astra_turn_types::UserIntentDelivery::GuideCurrentRun,
             astra_turn_types::UserIntentStatus::Applied,
             "new guidance",
+            None,
         );
 
         assert!(w.active_cell_id().is_none());
@@ -6247,6 +6273,33 @@ mod tests {
             .expect("should be AssistantCell");
         assert_eq!(cell.source(), "Hello world");
         assert!(cell.is_live());
+    }
+
+    #[test]
+    fn copy_reads_only_the_current_visible_answer_even_between_thought_deltas() {
+        let mut w = fresh();
+        w.commit_work_response("previous work");
+        w.begin_root_stream();
+        assert_eq!(w.current_reply_body(), None);
+        for (delta, expected) in [
+            ("结果<think>private", "结果"),
+            (" draft</think>", "结果"),
+            ("正文", "结果正文"),
+        ] {
+            w.handle_event(AppEvent::wire(WireEvent::AnswerDelta {
+                model_item_id: None,
+                text: delta.into(),
+            }));
+            assert_eq!(w.current_reply_body().as_deref(), Some(expected));
+        }
+        w.finish_stream_projection();
+        w.commit_concurrent_system(SystemCell::info("status"));
+        assert_eq!(w.current_reply_body().as_deref(), Some("结果正文"));
+        w.handle_event(AppEvent::wire(WireEvent::ReasoningDelta {
+            model_item_id: None,
+            text: "private reasoning".into(),
+        }));
+        assert_eq!(w.current_reply_body(), None);
     }
 
     #[test]

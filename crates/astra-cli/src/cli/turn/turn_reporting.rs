@@ -128,7 +128,9 @@ pub(crate) fn print_turn_status_line(
     if let Some(notice) = interruption_status_notice(result) {
         eprintln!("{}", format!("  ⚠ {notice}").yellow());
     }
-    print_context_window_warning(result.budget_pressure);
+    if let Some(warning) = context_window_warning(result) {
+        eprintln!("{}", warning.yellow());
+    }
 
     let width = crossterm::terminal::size()
         .map(|(columns, _)| columns as usize)
@@ -419,34 +421,47 @@ pub(crate) fn interruption_status_notice(result: &StreamResult) -> Option<String
     Some(format!("[{kind}] Turn interrupted.{suffix}"))
 }
 
-/// Print a context window warning when budget pressure exceeds thresholds.
-pub(crate) fn print_context_window_warning(budget_pressure: f64) {
-    const WARNING_THRESHOLD: f64 = 0.70;
-    const CRITICAL_THRESHOLD: f64 = 0.85;
+/// Surface selection may deliberately throttle a large prompt far below the
+/// model limit. Only the latest request can tell the user how much room remains.
+fn context_window_warning(result: &StreamResult) -> Option<String> {
+    use astra_turn_core::context_assembly_trace::TokenBudgetTrace;
+    use astra_turn_types::{ContextWindowUsage, ContextWindowUsageSource};
+    use serde::Deserialize;
 
-    if budget_pressure >= CRITICAL_THRESHOLD {
-        let remaining = ((1.0 - budget_pressure) * 100.0).max(0.0);
-        eprintln!(
-            "{}",
-            format!(
-                "  🔴 Context window {:.0}% full ({:.0}% remaining) — consider /compact or starting a new session",
-                budget_pressure * 100.0,
-                remaining
-            )
-            .red()
-        );
-    } else if budget_pressure >= WARNING_THRESHOLD {
-        let remaining = ((1.0 - budget_pressure) * 100.0).max(0.0);
-        eprintln!(
-            "{}",
-            format!(
-                "  🟡 Context window {:.0}% used ({:.0}% remaining) — use /stats context for details",
-                budget_pressure * 100.0,
-                remaining
-            )
-            .yellow()
-        );
+    let window = result
+        .observed_run_terminal
+        .as_deref()
+        .and_then(|terminal| terminal.last_request_context.as_ref())
+        .map(|context| context.window)
+        .or_else(|| {
+            let (_, trace) = result.pending_context_assembly_trace.as_ref()?;
+            let budget = TokenBudgetTrace::deserialize(trace.get("token_budget")?).ok()?;
+            Some(ContextWindowUsage {
+                used_tokens: budget.total_used.into(),
+                limit_tokens: budget.max_tokens.into(),
+                source: budget.usage_source,
+            })
+        })?;
+    if window.limit_tokens == 0 {
+        return None;
     }
+    let used = window.used_tokens as f64 / window.limit_tokens as f64;
+    let advice = if used >= 0.85 {
+        "Use /compact in the TUI to reduce session history."
+    } else if used >= 0.70 {
+        "Use /context in the TUI for details."
+    } else {
+        return None;
+    };
+    let qualifier = if window.source == ContextWindowUsageSource::ProviderReported {
+        ""
+    } else {
+        "about "
+    };
+    Some(format!(
+        "  Context window {qualifier}{:.0}% used on the last request. {advice}",
+        used * 100.0
+    ))
 }
 
 #[cfg(test)]
@@ -457,6 +472,32 @@ mod tests {
     };
     use astra_services::session_journal;
     use std::time::Duration;
+
+    #[test]
+    fn context_warning_uses_the_last_request_instead_of_the_tool_pressure_peak() {
+        use astra_turn_core::context_assembly_trace::TokenBudgetTrace;
+        let mut result = crate::tests::stub_stream_result("");
+        result.budget_pressure = 0.9;
+        assert!(super::context_window_warning(&result).is_none());
+        for (total_used, expected) in [
+            (320_000, None),
+            (750_000, Some("about 75%")),
+            (910_000, Some("/compact")),
+        ] {
+            let budget = TokenBudgetTrace {
+                total_used,
+                max_tokens: 1_000_000,
+                ..Default::default()
+            };
+            result.pending_context_assembly_trace =
+                Some((1, serde_json::json!({"token_budget":budget})));
+            let warning = super::context_window_warning(&result);
+            match expected {
+                None => assert!(warning.is_none()),
+                Some(text) => assert!(warning.unwrap().contains(text)),
+            }
+        }
+    }
 
     fn make_record(
         name: &str,

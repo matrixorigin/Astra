@@ -53,6 +53,41 @@ request; restored diagnostic history is not retry authority.
 - Compaction must preserve recoverability and attribution.
 - Large tool outputs should become artifacts or summaries, not raw prompt bloat.
 
+## Explicit session compaction
+
+The CLI command [`/compact`](../reference/slash-commands.md) asks the Server
+to reduce the history of an idle, bound Session. An authenticated
+`POST /sessions/{session_id}/context:compact` accepts a version 4
+`client_action_id`, the selected Offering in `model_selection`, an optional
+`requested_model_policy` and an optional `attached_session_cursor`. The CLI
+resolves a restored choice or the Server default before sending the action.
+The route determines the operation. Sending the same
+words in chat has no special meaning. The Server accepts no replacement text,
+tool grants or client history in this request.
+
+The existing Run admission fence checks the Session, cursor and model. An exact
+replay attaches to that Run. A busy Session, stale attachment or pending
+interrupted input must be resolved before a new action. The operation bypasses
+the automatic pressure threshold and skips the normal agent loop. It performs
+exact deduplication and can request one complete-input summary with tools
+disabled. The same dependency and pairing rules govern automatic and manual
+rewrites. A short history can qualify. Before inference, the runtime compares
+the cost of the removable messages with the mandatory summary headings and
+message envelope. It skips inference if even that minimum cannot save tokens
+or if only a previous summary could be replaced. The completed replacement
+must still reduce the actual history estimate. The existing artifact fallback
+requires an authorized reader. No cross-session memory is written.
+
+The terminal receipt carries `context_compaction` with comparable estimates
+for conversation history alone. An `applied` response includes the committed
+`canonical_context_cursor`, `run_id`, `tokens_before`, `tokens_after` and
+`messages_removed`. An `unchanged` result leaves the cursor and generation
+intact. Replacing one long message may save tokens without reducing the message
+count. The raw transcript stays available. Progress, step events and pipeline
+audits use the same compaction kind, including `manual` for explicit requests.
+Only the terminal receipt confirms a commit. After a lost response, recover the same action before submitting a
+new one.
+
 ## Mechanical rewrite ownership
 
 Canonical history stays in its original JSON representation. Cheap mechanical
@@ -72,8 +107,8 @@ a useful replacement.
 
 The pre-turn owner uses the session-scoped database history artifact and its
 admitted introspection reader. Server-local per-tool microcompaction files are
-not a canonical cross-instance recovery contract. Artifact storage occurs only
-while pressure remains after exact deduplication and must succeed before
+not a canonical cross-instance recovery contract. Automatic artifact storage requires
+remaining pressure after exact deduplication and must succeed before
 replacement; ordinary low-pressure turns add no database work. A typed provider
 context-window rejection also reaches this same artifact owner when exact dedup
 cannot make progress. Both request-preparation and streaming failures use the
@@ -137,9 +172,11 @@ If required context alone exceeds the window, the result remains truthfully
 over budget; compaction cannot delete controls to manufacture progress. Tool-call identities,
 opaque extension fields, ordered non-text blocks and artifact recovery handles
 survive every mechanical path. A no-op cannot silently normalize these fields.
-Each physical provider retry is measured again after its response and retry
-control are appended. Request-local compaction preserves that pair; if required
-input alone cannot fit, the request fails without installing a partial rewrite.
+Each physical provider retry is measured again after appending its retry
+control and any replayable response. Request-local compaction preserves that
+pair. Only an output-cap control explicitly marked `has_partial_response=false`
+can stand alone with its human input anchor. If required input alone cannot
+fit, the request fails without installing a partial rewrite.
 
 Typed duplicate-output dependencies survive canonical commit and continuation
 restore. The shared validator checks unique invocation identity and
@@ -193,8 +230,15 @@ including after resume. The preamble is never persisted as
 human conversation history. Stable instructions and
 runtime-owned controls never qualify as historical summaries. Resume also
 recognizes the exact pre-marker compaction envelopes already persisted by Astra.
-Summary requests use the complete supported public history, without ordinary
-message excerpt caps. A context-limit rejection returns without retrying on a
+Both summary prompts ask for verified findings with their supporting evidence,
+the revision or scope checked when known, open questions and the next useful
+step. A handoff needs the required Markdown headings and body text with
+at least one letter or number in any language. Code examples count as body
+text. Headings, formatting and comments alone cannot replace evidence.
+The local artifact synopsis lists file
+operation targets. The paired result is the evidence of an actual change. Summary
+requests use the complete supported public history, without ordinary message
+excerpt caps. A context-limit rejection returns without retrying on a
 history with dropped rounds. An unsupported or omitted semantic row cannot be
 certified by a successful partial-input summary. Successful summaries carry
 forward typed history-summary artifact handles deterministically; the model

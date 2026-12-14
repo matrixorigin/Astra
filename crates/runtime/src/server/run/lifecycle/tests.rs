@@ -631,7 +631,7 @@ async fn caught_loop_panic_settles_host_usage_before_returning_error() {
         executed: false,
     };
     let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-    let result = run_agentic_loop_with_host_panic_safe(&mut host, &mut state).await;
+    let result = run_owned_operation(&mut host, &mut state, false).await;
     assert!(result.is_err());
     assert!(host.executed);
     assert_eq!(state.unpartitioned_input_tokens, 17);

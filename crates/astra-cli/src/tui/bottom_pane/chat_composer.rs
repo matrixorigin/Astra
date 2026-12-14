@@ -75,7 +75,6 @@ pub(crate) struct ChatComposer {
     history_entry: Option<HistoryEntry>,
     history_search: Option<HistorySearch>,
     draft: Option<ComposerDraft>,
-    prompt_prefix: String,
     /// The outer layout can yield the decorative frame to live content on
     /// short terminals without changing the editing model.
     frame_allowed: bool,
@@ -104,6 +103,8 @@ pub(crate) struct ChatComposer {
 /// expect URLs and one-liners to appear verbatim.
 const PASTE_INLINE_MAX_CHARS: usize = 800;
 const PASTE_INLINE_MAX_LINES: usize = 2;
+// Two edges, a two-cell prompt and room for one full-width character.
+const MIN_FRAME_WIDTH: u16 = 6;
 const COMPOSER_PLACEHOLDER: &str = "Message Astra · / for commands";
 
 impl ChatComposer {
@@ -127,7 +128,6 @@ impl ChatComposer {
             history_entry: None,
             history_search: None,
             draft: None,
-            prompt_prefix: "› ".to_string(),
             frame_allowed: true,
             pasted_blobs: Vec::new(),
             paste_counter: 0,
@@ -155,6 +155,10 @@ impl ChatComposer {
             Some(t) => now.duration_since(t) < SUBMIT_FLASH_DURATION,
             None => false,
         }
+    }
+
+    pub(super) fn draft_text(&self) -> &str {
+        self.textarea.text()
     }
 
     pub fn text(&self) -> String {
@@ -279,6 +283,13 @@ impl ChatComposer {
         expanded
     }
 
+    /// Record the command actually selected, rather than its possibly ambiguous draft.
+    pub(super) fn submit_completion_at(&mut self, entry: &str, now: Instant) {
+        self.cancel_history_search_at(now);
+        self.textarea.cancel_pending_paste_at(now);
+        self.finish_submission(entry);
+    }
+
     pub(crate) fn take_image_submission(&mut self, text: String) -> ComposerDraft {
         let images = std::mem::take(&mut self.images);
         self.finish_submission(&text);
@@ -335,7 +346,7 @@ impl ChatComposer {
         self.pending_image_read = None;
         self.history_entry = None;
         self.images.clear();
-        if let Some(draft) = self.draft.take().filter(|draft| !draft.images.is_empty()) {
+        if let Some(draft) = self.draft.take().filter(|draft| !draft.is_empty()) {
             self.textarea.set_text(&draft.text);
             self.images = draft.images;
         } else {
@@ -544,7 +555,7 @@ impl ChatComposer {
     }
 
     fn prefix_display_width(&self) -> u16 {
-        self.prompt_prefix.width() as u16
+        crate::tui::glyphs::current().prompt.width() as u16
     }
 
     pub(crate) fn consume_guarded_enter_at(&mut self, now: Instant) -> bool {
@@ -623,7 +634,7 @@ impl ChatComposer {
         if width == 0 {
             return 0;
         }
-        let framed = self.frame_allowed && width >= 4;
+        let framed = self.frame_allowed && width >= MIN_FRAME_WIDTH;
         let horizontal_chrome = if framed { 2 } else { 0 };
         let vertical_chrome = horizontal_chrome;
         if self.is_history_search_active() {
@@ -648,10 +659,13 @@ impl ChatComposer {
                 .contains(crossterm::event::KeyModifiers::CONTROL)
     }
 
+    fn session_user(cell: &dyn HistoryCell) -> Option<&UserCell> {
+        cell.as_any_ref().downcast_ref::<UserCell>()
+    }
+
     fn session_message(cell: &dyn HistoryCell) -> Option<&str> {
-        cell.as_any_ref()
-            .downcast_ref::<UserCell>()
-            .map(UserCell::text)
+        let user = Self::session_user(cell)?;
+        Some(user.command_input().unwrap_or_else(|| user.text()))
     }
 
     fn history_entry_text<'a>(&'a self, entry: &'a HistoryEntry) -> Option<&'a str> {
@@ -665,10 +679,17 @@ impl ChatComposer {
         &'a self,
         entry: &'a HistoryEntry,
     ) -> Option<std::borrow::Cow<'a, str>> {
-        let text = self.history_entry_text(entry)?;
         Some(match entry {
-            HistoryEntry::Session(_) => crate::tui::slash_dispatch::conversation_for_composer(text),
-            HistoryEntry::Local(_) => std::borrow::Cow::Borrowed(text),
+            HistoryEntry::Session(cell) => {
+                let user = Self::session_user(cell.as_ref())?;
+                match user.command_input() {
+                    Some(command) => std::borrow::Cow::Borrowed(command),
+                    None => crate::tui::slash_dispatch::conversation_for_composer(user.text()),
+                }
+            }
+            HistoryEntry::Local(index) => {
+                std::borrow::Cow::Borrowed(self.history.get(*index)?.as_str())
+            }
         })
     }
 
@@ -696,9 +717,14 @@ impl ChatComposer {
             let Some(text) = self.history_entry_text(entry) else {
                 return false;
             };
-            let session = matches!(entry, HistoryEntry::Session(_));
-            // A semantic leading slash gains one slash when recalled.
-            let escaped_match = session
+            let literal_session = match entry {
+                HistoryEntry::Session(cell) => Self::session_user(cell.as_ref())
+                    .is_some_and(|user| user.command_input().is_none()),
+                HistoryEntry::Local(_) => false,
+            };
+            // A semantic conversation slash gains one slash when recalled;
+            // a known command input keeps its original spelling.
+            let escaped_match = literal_session
                 && text.starts_with('/')
                 && query
                     .strip_prefix('/')
@@ -706,7 +732,7 @@ impl ChatComposer {
             if !escaped_match && !text.contains(query) {
                 return false;
             }
-            if session {
+            if literal_session {
                 let trimmed = text.trim_start();
                 // The composer cannot recall these literally as conversation.
                 if crate::cli::turn::turn_entry::shell_input_body(trimmed).is_some()
@@ -1202,8 +1228,8 @@ impl ChatComposer {
             .match_index
             .filter(|_| include_preview)
             .and_then(|index| search.entries.get(index))
-            .and_then(|entry| self.history_entry_text(entry))
-            .map(|entry| input_preview(entry, preview_width))
+            .and_then(|entry| self.recalled_entry_text(entry))
+            .map(|entry| input_preview(&entry, preview_width))
             .unwrap_or_default();
         let cursor = opening.width() + display_query.width();
         let dim = Style::default().fg(theme.dim).bg(panel_bg);
@@ -1252,10 +1278,11 @@ impl ChatComposer {
         // Pending input feedback keeps its existing semantic glyph and adds a
         // matching frame accent. Neither changes Enter routing or queue state.
         let prefix_style = Style::default().fg(active_color).bg(panel_bg);
-        let prefix_str: &str = if queueing {
-            "↳ "
+        let glyphs = crate::tui::glyphs::current();
+        let prefix_str = if queueing {
+            glyphs.queued_prompt
         } else {
-            &self.prompt_prefix
+            glyphs.prompt
         };
         let prefix = Span::styled(prefix_str, prefix_style);
         // Measure the same prefix that is emitted so the cursor remains anchored
@@ -1488,7 +1515,7 @@ fn history_search_display(text: &str) -> String {
 }
 
 fn composer_has_frame(area: Rect) -> bool {
-    area.width >= 4 && area.height >= 3
+    area.width >= MIN_FRAME_WIDTH && area.height >= 3
 }
 
 /// The only source of composer insets. Rendering and cursor placement must use
@@ -1740,11 +1767,14 @@ mod paste_tests {
         assert_eq!(composer.clear_and_submit(), "first");
         composer.set_text("second\nline");
         assert_eq!(composer.clear_and_submit(), "second\nline");
+        composer.set_text("/m");
+        composer.submit_completion_at("/model", Instant::now());
+        assert!(composer.is_empty());
         writer.flush().await.unwrap();
 
         assert_eq!(
             tokio::fs::read_to_string(path).await.unwrap(),
-            "first\nsecond\\nline\n"
+            "first\nsecond\\nline\n/model\n"
         );
         assert!(errors.try_recv().is_err());
         runtime.shutdown().await.unwrap();

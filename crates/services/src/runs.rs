@@ -37,7 +37,7 @@ pub(crate) use terminal::TerminalReceiptRunIdentity;
 pub use terminal::{
     CanonicalRunTerminalReceipt, CanonicalRunTerminalRequest, CanonicalTerminalClaim,
     CanonicalTerminalContext, CanonicalTerminalOutcome, CanonicalTerminalTranscript,
-    CommittedRunTerminalReceipt,
+    CommittedRunTerminalReceipt, ContextCompactionStats,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -1279,6 +1279,8 @@ pub enum RunStartIdempotencyKind {
     ProviderTask,
     WorkTurn,
     ChatAction,
+    /// An explicit, bound action which has no new user input or assistant turn.
+    ContextCompaction,
 }
 
 /// Selects who owns model choice for one internal run-start request.
@@ -1308,6 +1310,10 @@ pub struct RunStartIdempotency {
 }
 
 impl RunStartIdempotency {
+    pub fn is_context_compaction(&self) -> bool {
+        self.kind == RunStartIdempotencyKind::ContextCompaction
+    }
+
     const CHAT_ACTION_PREFIX: &str = "act_";
 
     /// Resolve an interactive action in the authenticated account and Session.
@@ -1586,6 +1592,12 @@ impl std::fmt::Debug for ChatRequestData {
 }
 
 impl ChatRequestData {
+    pub fn is_context_compaction(&self) -> bool {
+        self.run_start_idempotency
+            .as_ref()
+            .is_some_and(RunStartIdempotency::is_context_compaction)
+    }
+
     #[must_use]
     pub fn has_agent_binding_runtime(&self) -> bool {
         self.agent_binding.is_some() || !self.agent_bindings.is_empty()
@@ -28743,6 +28755,7 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     "cancellation_origin",
                     "context_not_saved",
                     "canonical_context_cursor",
+                    "context_compaction",
                     "outcome",
                     "finish_reason",
                     "error",
@@ -39199,6 +39212,7 @@ mod tests {
         ));
         let opened = store.load_run(&user, &run_id).await.unwrap().unwrap();
         let receipt = CanonicalRunTerminalReceipt {
+            context_compaction: None,
             schema_version: 1,
             user_id: user.clone(),
             session_id: session.clone(),
@@ -41702,6 +41716,7 @@ mod tests {
         digest.update(b"astra.run-terminal-transcript.v1\0");
         digest.update(0_u64.to_be_bytes());
         let receipt = CanonicalRunTerminalReceipt {
+            context_compaction: None,
             schema_version: 1,
             user_id: run.user_id.clone(),
             session_id: run.session_id.clone(),

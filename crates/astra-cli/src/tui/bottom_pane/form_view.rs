@@ -24,6 +24,7 @@ pub(crate) enum FieldKind {
 type FormSubmit = dyn Fn(&[String]) -> Result<ViewResult, String> + Send;
 
 pub(crate) struct FormView {
+    command: Option<String>,
     title: &'static str,
     fields: Vec<FieldSpec>,
     submit_result: Box<FormSubmit>,
@@ -36,6 +37,11 @@ pub(crate) struct FormView {
 }
 
 impl FormView {
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
     pub fn new(
         title: &'static str,
         fields: Vec<FieldSpec>,
@@ -43,6 +49,7 @@ impl FormView {
     ) -> Self {
         assert!(!fields.is_empty());
         Self {
+            command: None,
             title,
             values: fields.iter().map(|_| String::new()).collect(),
             fields,
@@ -90,6 +97,11 @@ impl FormView {
         }
     }
 
+    fn field_scroll(&self, height: u16) -> u16 {
+        let focused = self.focus as u16 + u16::from(self.command.is_none());
+        (focused + 1).saturating_sub(height)
+    }
+
     fn rendered_value(&self, index: usize) -> String {
         match self.fields()[index].kind {
             FieldKind::Plain => self.values[index].clone(),
@@ -99,24 +111,44 @@ impl FormView {
 }
 
 impl BottomPaneView for FormView {
+    fn command_path(&self) -> Option<&str> {
+        self.command.as_deref()
+    }
+
+    fn command_title(&self, _width: usize) -> Option<Line<'static>> {
+        (!self.title.is_empty()).then(|| {
+            Line::styled(
+                format!(" {} ", self.title),
+                Style::default().fg(crate::tui::theme::current().fg).bold(),
+            )
+        })
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        if area.width == 0 || area.height == 0 {
+        if area.is_empty() {
             return;
         }
         let theme = crate::tui::theme::current();
-        let outer = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.dim))
-            .title(Line::from(Span::styled(
-                self.title,
-                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-            )));
-        let inner = outer.inner(area);
-        outer.render(area, buf);
+        let inner = if self.command.is_some() {
+            area
+        } else {
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(theme.dim))
+                .title(Line::styled(
+                    self.title,
+                    Style::default().fg(theme.fg).bold(),
+                ));
+            let inner = outer.inner(area);
+            outer.render(area, buf);
+            inner
+        };
 
         let mut lines: Vec<Line<'static>> = Vec::new();
-        lines.push(Line::default());
+        if self.command.is_none() {
+            lines.push(Line::default());
+        }
         for (index, field) in self.fields().iter().enumerate() {
             let focused = index == self.focus;
             let caret = if focused { "›" } else { " " };
@@ -143,12 +175,14 @@ impl BottomPaneView for FormView {
             )));
         }
 
-        Paragraph::new(lines).render(inner, buf);
+        let offset = self.field_scroll(inner.height);
+        Paragraph::new(lines).scroll((offset, 0)).render(inner, buf);
     }
 
     fn desired_height(&self, _width: u16) -> u16 {
         let error_rows = u16::from(self.error.is_some()) * 2;
-        self.fields().len() as u16 + 3 + error_rows
+        let padding = if self.command.is_some() { 0 } else { 3 };
+        self.fields().len() as u16 + padding + error_rows
     }
 
     fn handle_paste(&mut self, text: &str) -> bool {
@@ -206,17 +240,15 @@ impl BottomPaneView for FormView {
             return None;
         }
         let field = self.fields().get(self.focus)?;
-        let x = 7 + field.label.width() + self.rendered_value(self.focus).width();
-        let y = 2 + self.focus;
-        if x >= usize::from(area.width.saturating_sub(1))
-            || y >= usize::from(area.height.saturating_sub(1))
-        {
+        let inset = u16::from(self.command.is_none());
+        let height = area.height.saturating_sub(2 * inset);
+        let width = area.width.saturating_sub(2 * inset);
+        let x = 6 + field.label.width() + self.rendered_value(self.focus).width();
+        if x >= usize::from(width) || height == 0 {
             return None;
         }
-        Some((
-            area.x.saturating_add(x as u16),
-            area.y.saturating_add(y as u16),
-        ))
+        let y = self.focus as u16 + inset - self.field_scroll(height);
+        Some((area.x + inset + x as u16, area.y + inset + y))
     }
 
     fn on_ctrl_c(&mut self) -> CancellationEvent {

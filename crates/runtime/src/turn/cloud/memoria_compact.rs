@@ -14,9 +14,10 @@ use serde_json::{Value, json};
 
 use super::compaction::{
     CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl,
-    prepare_conversation_summary,
+    prepare_conversation_summary, summary_spill_count,
 };
 use crate::prompts::{CompactConfig, CompactionTier};
+use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
 use astra_turn_core::cloud::history_summary::{history_summary_message, history_summary_text};
 use astra_turn_core::cloud_summary::SummaryLlmClient;
 
@@ -951,26 +952,21 @@ pub async fn compact_with_memoria(
     // Each stage must improve the previous one. Use the reduced history for
     // inference and installation so a recent duplicate cannot regain its body.
     let history = &result.messages;
-    let count = history
-        .len()
-        .saturating_sub(params.keep_recent_turns.saturating_mul(2));
-    let prepare = |text| {
-        prepare_conversation_summary(
-            history,
-            count,
-            history_summary_message(text),
-            0,
-            budget_tokens as u64,
-            None,
-            None,
-        )
+    let (Some(cfg), Some(summary_client)) = (compact_config, summary_client) else {
+        return result;
     };
-    if let Some(cfg) = compact_config
-        && let Some(summary_client) = summary_client
-        && cfg.should_summarize(params.tier)
-        && count > 0
-        && crate::prompts::estimate_message_batch_tokens(history) > budget_tokens
-        && prepare(String::new()).is_some()
+    if !cfg.should_summarize(params.tier)
+        || cfg.summary_token_budget < crate::prompts::estimate_str_tokens(REQUIRED_SUMMARY_HEADINGS)
+        || crate::prompts::estimate_message_batch_tokens(history) <= budget_tokens
+    {
+        return result;
+    }
+    let count = summary_spill_count(history, params.keep_recent_turns.saturating_mul(2), |_| {
+        crate::prompts::estimate_message_batch_tokens(&[history_summary_message(
+            REQUIRED_SUMMARY_HEADINGS.into(),
+        )])
+    });
+    if count > 0
         && let Ok(public_history) = crate::turn::llm::model_origin::public_summary_history(history)
         && let Some(summary) = astra_turn_core::cloud_summary::generate_compact_summary(
             &public_history,
@@ -978,7 +974,15 @@ pub async fn compact_with_memoria(
         )
         .await
         && crate::prompts::estimate_str_tokens(&summary) <= cfg.summary_token_budget
-        && let Some((candidate, _)) = prepare(summary.clone())
+        && let Some((candidate, _)) = prepare_conversation_summary(
+            history,
+            count,
+            history_summary_message(summary.clone()),
+            0,
+            budget_tokens as u64,
+            None,
+            None,
+        )
     {
         result.boundary = Some(
             CompactBoundary::new(CompactTrigger::Auto, params.tier)
@@ -1903,52 +1907,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_summary_failure_preserves_uncovered_history() {
-        let msgs = history_requiring_compaction();
-        let config = MemoriaCompactConfig {
-            min_tokens_for_retrieval: 100,
-            ..Default::default()
+    async fn summary_preflight_counts_only_removable_evidence() {
+        let params = MemoriaCompactParams {
+            budget_tokens: 1024,
+            tier: CompactionTier::CompactHistory,
+            keep_recent_turns: 2,
+            fixed_tokens: 0,
         };
-        let mock = MockMemoriaPort::new(vec![]);
+        let client =
+            MockSummaryClient::success(&format!("{REQUIRED_SUMMARY_HEADINGS}\nReview the report."));
+        let large_reply = "earlier report ".repeat(400);
+        for (reply, budget, expected_calls) in [
+            (
+                "The test passed. Check the remaining release artifacts next.",
+                1024,
+                0,
+            ),
+            (large_reply.as_str(), 1, 0),
+            (large_reply.as_str(), 1024, 1),
+        ] {
+            let history = vec![
+                user("Continue"),
+                assistant(reply),
+                user("Review the report"),
+                assistant(&"retained report ".repeat(1000)),
+                user("What next?"),
+                assistant("Check the results."),
+            ];
+            let result = compact_with_memoria(
+                &history,
+                None,
+                &MemoriaCompactConfig::default(),
+                &params,
+                None,
+                Some(&CompactConfig {
+                    summary_token_budget: budget,
+                    ..Default::default()
+                }),
+                Some(&client),
+            )
+            .await;
+            assert_eq!(
+                client.calls.load(std::sync::atomic::Ordering::Relaxed),
+                expected_calls
+            );
+            assert_eq!(result.history_summary.is_some(), expected_calls > 0);
+            if expected_calls == 0 {
+                assert_eq!(result.messages, history);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_summary_failure_preserves_uncovered_history() {
+        let history = history_requiring_compaction();
         let params = MemoriaCompactParams {
             budget_tokens: 2500,
             tier: CompactionTier::AggressivePrune,
             keep_recent_turns: 4,
             fixed_tokens: 6000,
         };
+        for client in [
+            MockSummaryClient::failure(),
+            MockSummaryClient::success(&format!("```markdown\n{REQUIRED_SUMMARY_HEADINGS}\n```")),
+        ] {
+            let result = compact_with_memoria(
+                &history,
+                None,
+                &MemoriaCompactConfig::default(),
+                &params,
+                None,
+                Some(&CompactConfig::default()),
+                Some(&client),
+            )
+            .await;
 
-        let compact_config = CompactConfig {
-            enable_summary: true,
-            summary_min_tier: CompactionTier::AggressivePrune,
-            ..Default::default()
-        };
-        let summary_client = MockSummaryClient::failure();
-
-        let result = compact_with_memoria(
-            &msgs,
-            Some("sess1"),
-            &config,
-            &params,
-            Some(&mock),
-            Some(&compact_config),
-            Some(&summary_client as &dyn astra_turn_core::cloud_summary::SummaryLlmClient),
-        )
-        .await;
-
-        assert!(result.boundary.is_none());
-        assert_eq!(result.messages, msgs);
-        assert_eq!(
-            summary_client
-                .calls
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        assert!(result.history_summary.is_none());
-        assert_eq!(
-            result.messages.last(),
-            msgs.last(),
-            "latest evidence survives summary failure"
-        );
+            assert_eq!(client.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(result.boundary.is_none());
+            assert!(result.history_summary.is_none());
+            assert_eq!(result.messages, history);
+        }
     }
 
     // ──────────────────────────────────────────────────────────
