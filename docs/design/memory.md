@@ -94,6 +94,15 @@ to a non-working type skips working-memory reconciliation. Both the terminal
 and the CLI support this filter, for example `/memory search --type profile review`
 or `astra memory search --type profile review`.
 
+Each recall returns the top matches (10 by default, at most 100). The default
+overview includes up to 280 characters of each note. Compact uses 96. Longer
+notes carry `truncated: true`. Use `expand` with the returned ID for the
+current record or request `view: full` explicitly. Previews are excerpts,
+not generated summaries. They are derived on read, so a correction cannot
+leave a separate summary behind. No per-user directory or memory content is
+inserted into the stable prompt prefix. Tool results enter the conversation
+only when requested.
+
 Remember stores tags and importance in Memoria's `extra_metadata`. These
 annotations do not set confidence or affect ranking. Update corrects content
 only. Unsupported metadata changes fail before any remote operation.

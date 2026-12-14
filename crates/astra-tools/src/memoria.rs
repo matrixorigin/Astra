@@ -75,197 +75,47 @@ pub fn contains_sensitive_memory_content(text: &str) -> bool {
 
 const MEMORY_COMPACT_VIEW_MAX_CHARS: usize = 96;
 const MEMORY_OVERVIEW_VIEW_MAX_CHARS: usize = 280;
-const ASTRA_VIEWS_KEY: &str = "astra_views";
-const ASTRA_VIEWS_VERSION: u64 = 1;
-const ASTRA_SOURCE_LABEL_KEY: &str = "label";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryContentViews {
-    pub compact: String,
-    pub overview: String,
-    pub full: String,
+fn recall_limit(args: &Value) -> usize {
+    args.get("top_k")
+        .and_then(Value::as_u64)
+        .unwrap_or(10)
+        .clamp(1, astra_memoria::MAX_STRICT_RECALL_RESULTS as u64) as usize
 }
 
-fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
-    let trimmed = text.trim();
-    let char_count = trimmed.chars().count();
-    if char_count <= max_chars {
-        return trimmed.to_string();
-    }
-    let mut out: String = trimmed.chars().take(max_chars).collect();
-    // Back up past any trailing combining marks to avoid splitting a grapheme cluster.
-    while out.chars().last().is_some_and(is_combining_mark) {
-        out.pop();
-    }
-    while out.chars().last().is_some_and(char::is_whitespace) {
-        out.pop();
-    }
-    out.push('…');
-    out
-}
-
-/// Check whether a Unicode code point is a combining mark.
-fn is_combining_mark(c: char) -> bool {
-    matches!(c as u32,
-        0x0300..=0x036F |      // Combining Diacritical Marks
-        0x1DC0..=0x1DFF |      // Combining Diacritical Marks Supplement
-        0x20D0..=0x20FF |      // Combining Diacritical Marks for Symbols
-        0xFE20..=0xFE2F        // Combining Half Marks
-    )
-}
-
-fn collapse_inline_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn first_sentenceish(text: &str) -> Option<String> {
-    let first_line = text.lines().find(|line| !line.trim().is_empty())?.trim();
-    if first_line.is_empty() {
-        return None;
-    }
-    for delimiter in ['.', '!', '?', ';', '—'] {
-        if let Some((head, _)) = first_line.split_once(delimiter) {
-            let candidate = head.trim();
-            if !candidate.is_empty() {
-                return Some(candidate.to_string());
-            }
-        }
-    }
-    Some(first_line.to_string())
-}
-
-pub fn derive_memory_content_views(content: &str) -> MemoryContentViews {
-    let full = content.trim().to_string();
-    let compact_seed = first_sentenceish(&full).unwrap_or_else(|| full.clone());
-    let compact = truncate_with_ellipsis(
-        &collapse_inline_whitespace(&compact_seed),
-        MEMORY_COMPACT_VIEW_MAX_CHARS,
-    );
-    let overview = truncate_with_ellipsis(&full, MEMORY_OVERVIEW_VIEW_MAX_CHARS);
-    MemoryContentViews {
-        compact,
-        overview,
-        full,
-    }
-}
-
-fn source_object_from_value(value: &Value) -> Option<serde_json::Map<String, Value>> {
-    match value {
-        Value::Object(map) => Some(map.clone()),
-        Value::String(raw) => serde_json::from_str::<Value>(raw)
-            .ok()?
-            .as_object()
-            .cloned(),
-        _ => None,
-    }
-}
-
-fn source_payload_object(existing_source: Option<&Value>) -> serde_json::Map<String, Value> {
-    match existing_source {
-        Some(Value::String(raw)) => source_object_from_value(&Value::String(raw.clone()))
-            .unwrap_or_else(|| {
-                let mut map = serde_json::Map::new();
-                if !raw.trim().is_empty() {
-                    map.insert(
-                        ASTRA_SOURCE_LABEL_KEY.to_string(),
-                        Value::String(raw.clone()),
-                    );
-                }
-                map
-            }),
-        Some(other) => source_object_from_value(other).unwrap_or_default(),
-        None => serde_json::Map::new(),
-    }
-}
-
-fn extract_stored_views(item: &Value, content: &str) -> Option<MemoryContentViews> {
-    let views = item
-        .get("source")
-        .and_then(source_object_from_value)
-        .and_then(|source| source.get(ASTRA_VIEWS_KEY).cloned())?;
-    if views.get("version").and_then(Value::as_u64) != Some(ASTRA_VIEWS_VERSION) {
-        return None;
-    }
-    let compact = views.get("compact")?.as_str()?.trim();
-    let overview = views.get("overview")?.as_str()?.trim();
-    let full = views.get("full")?.as_str()?.trim();
-    if compact.is_empty() || overview.is_empty() || full.is_empty() || full != content.trim() {
-        return None;
-    }
-    Some(MemoryContentViews {
-        compact: compact.to_string(),
-        overview: overview.to_string(),
-        full: full.to_string(),
-    })
-}
-
-fn views_for_memory_item(item: &Value) -> Option<MemoryContentViews> {
-    let content = item.get("content").and_then(Value::as_str)?.trim();
-    if content.is_empty() {
-        return None;
-    }
-    extract_stored_views(item, content).or_else(|| Some(derive_memory_content_views(content)))
-}
-
-fn view_content_for_recall(item: &Value, requested_view: Option<&str>) -> Option<String> {
-    let views = views_for_memory_item(item)?;
-    Some(match requested_view.unwrap_or("full") {
-        "compact" => views.compact,
-        "overview" => views.overview,
-        _ => views.full,
-    })
-}
-
-fn content_for_expand_level(item: &Value, requested_level: Option<&str>) -> Option<String> {
-    let views = views_for_memory_item(item)?;
-    Some(match requested_level.unwrap_or("detail") {
-        "abstract" => views.compact,
-        "overview" => views.overview,
-        _ => views.full,
-    })
-}
-
-pub fn enrich_store_payload_with_views(payload: &mut Value) {
-    let Some(obj) = payload.as_object_mut() else {
+/// Derive previews from the current content only. Backend source and arbitrary
+/// metadata may contain another copy of the entire record.
+fn project_memory(item: &mut Value, view: &str) {
+    let Some(row) = item.as_object_mut() else {
         return;
     };
-    let Some(content) = obj
-        .get("content")
-        .and_then(Value::as_str)
-        .map(|content| content.trim().to_string())
-        .filter(|content| !content.is_empty())
-    else {
-        return;
+    let limit = match view {
+        "compact" | "abstract" => MEMORY_COMPACT_VIEW_MAX_CHARS,
+        "overview" => MEMORY_OVERVIEW_VIEW_MAX_CHARS,
+        _ => return,
     };
-    let views = derive_memory_content_views(&content);
-    let existing_source = obj.get("source").cloned();
-    let existing_item = existing_source.as_ref().map(|source| {
-        json!({
-            "content": content,
-            "source": source,
-        })
+    row.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "memory_id"
+                | "memory_type"
+                | "content"
+                | "trust_tier"
+                | "initial_confidence"
+                | "retrieval_score"
+                | "observed_at"
+                | "updated_at"
+                | "created_at"
+                | "session_id"
+                | "user_id"
+        )
     });
-    let source_is_v1_string = existing_source.as_ref().is_some_and(Value::is_string);
-    if source_is_v1_string
-        && existing_item
-            .as_ref()
-            .is_some_and(|item| extract_stored_views(item, &content).is_some())
+    if let Some(Value::String(content)) = row.get_mut("content")
+        && let Some((end, _)) = content.char_indices().nth(limit)
     {
-        return;
-    }
-
-    let mut source_obj = source_payload_object(existing_source.as_ref());
-    source_obj.insert(
-        ASTRA_VIEWS_KEY.to_string(),
-        json!({
-            "version": ASTRA_VIEWS_VERSION,
-            "compact": views.compact,
-            "overview": views.overview,
-            "full": views.full,
-        }),
-    );
-    if let Ok(serialized) = serde_json::to_string(&Value::Object(source_obj)) {
-        obj.insert("source".to_string(), Value::String(serialized));
+        content.truncate(end);
+        content.push('…');
+        row.insert("truncated".into(), Value::Bool(true));
     }
 }
 
@@ -870,11 +720,7 @@ fn merge_strict_recall_working_memory(raw_text: &str, working_text: &str, args: 
     let Ok(working) = serde_json::from_str::<Value>(working_text) else {
         return raw_text.to_string();
     };
-    let limit = args
-        .get("top_k")
-        .and_then(Value::as_u64)
-        .unwrap_or(10)
-        .clamp(1, astra_memoria::MAX_STRICT_RECALL_RESULTS as u64) as usize;
+    let limit = recall_limit(args);
     astra_memoria::merge_strict_recall_working_memory(&mut original, &working, limit);
     serde_json::to_string(&original).unwrap_or_else(|_| raw_text.to_string())
 }
@@ -1136,14 +982,13 @@ impl MemoriaToolGateway {
         raw_text: &str,
         returned_memory_ids: &mut Vec<String>,
     ) -> String {
-        Self::decorate_recall_response_with_view(raw_text, returned_memory_ids, None, None)
+        Self::decorate_recall_response_with_view(raw_text, returned_memory_ids, &Value::Null)
     }
 
     fn decorate_recall_response_with_view(
         raw_text: &str,
         returned_memory_ids: &mut Vec<String>,
-        requested_view: Option<&str>,
-        memory_type: Option<&str>,
+        args: &Value,
     ) -> String {
         // An error envelope is not a recall payload, even if a faulty or
         // proxying service attaches an `items`/`memories` field to it.  Keep
@@ -1162,7 +1007,7 @@ impl MemoriaToolGateway {
         // surfaced state is intentionally not consulted: explicit recall is a
         // repeatable read, and an empty result must not conflate a cache/dedup
         // decision with the backend's actual answer.
-        if let Some(kind) = memory_type
+        if let Some(kind) = args.get("memory_type").and_then(Value::as_str)
             && arr.iter().any(|row| row["memory_type"] != kind)
         {
             return json!({"error":"Memory service returned a different type than requested. No results were selected."}).to_string();
@@ -1175,7 +1020,13 @@ impl MemoriaToolGateway {
                 .unwrap_or_default();
             id.is_empty() || response_ids.insert(id.to_string())
         });
+        arr.truncate(recall_limit(args));
+        let view = args
+            .get("view")
+            .and_then(Value::as_str)
+            .unwrap_or("overview");
         for item in arr.iter_mut() {
+            project_memory(item, view);
             let id = item
                 .get("memory_id")
                 .and_then(Value::as_str)
@@ -1189,11 +1040,6 @@ impl MemoriaToolGateway {
                 .get("trust_tier")
                 .and_then(Value::as_str)
                 .map(String::from);
-            if let Some(content) = view_content_for_recall(item, requested_view)
-                && let Some(slot) = item.get_mut("content")
-            {
-                *slot = Value::String(content);
-            }
             if let Some(days) = days {
                 let suffix = astra_turn_types::freshness_suffix_for(days, trust_tier.as_deref());
                 if !suffix.is_empty()
@@ -1216,18 +1062,12 @@ impl MemoriaToolGateway {
         let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
             return raw_text.to_string();
         };
-        let Some(obj) = parsed.as_object_mut() else {
+        if !parsed.is_object() || memoria_output_is_error(raw_text) {
             return raw_text.to_string();
-        };
-        let item = Value::Object(obj.clone());
-        if let Some(content) = content_for_expand_level(&item, requested_level) {
-            obj.insert("content".to_string(), Value::String(content));
         }
         if let Some(level) = requested_level {
-            obj.insert(
-                "resolved_level".to_string(),
-                Value::String(level.to_string()),
-            );
+            project_memory(&mut parsed, level);
+            parsed["resolved_level"] = json!(level);
         }
         serde_json::to_string(&parsed).unwrap_or_else(|_| raw_text.to_string())
     }
@@ -1609,12 +1449,8 @@ impl MemoriaToolGateway {
         if op == "recall" {
             let session_id = args.get("session_id").and_then(Value::as_str).unwrap_or("");
             let mut returned_memory_ids = Vec::new();
-            let decorated = Self::decorate_recall_response_with_view(
-                &raw_text,
-                &mut returned_memory_ids,
-                args.get("view").and_then(Value::as_str),
-                memory_type,
-            );
+            let decorated =
+                Self::decorate_recall_response_with_view(&raw_text, &mut returned_memory_ids, args);
             if !returned_memory_ids.is_empty() {
                 // Keep the bounded surfaced ledger for observability. It is
                 // not an admission cache.
@@ -1668,11 +1504,7 @@ impl MemoriaToolGateway {
                 args.get("user_id").and_then(Value::as_str)?.to_string(),
             )
         };
-        let limit = args
-            .get("top_k")
-            .and_then(Value::as_u64)
-            .unwrap_or(10)
-            .clamp(1, astra_memoria::MAX_STRICT_RECALL_WORKING_ITEMS as u64);
+        let limit = recall_limit(args).min(astra_memoria::MAX_STRICT_RECALL_WORKING_ITEMS);
         let limit_text = limit.to_string();
         let url = format!("{}/v1/memories", base_url.trim_end_matches('/'));
         let client = astra_core::net::client_builder_for_target(&url)
@@ -2024,7 +1856,6 @@ impl MemoriaToolGateway {
                     );
                 }
 
-                enrich_store_payload_with_views(&mut payload);
                 (format!("{base}/v1/memories"), payload, HttpMethod::Post)
             }
             // ── recall → v1 retrieve (`POST /v1/memories/retrieve`) ──────
@@ -2034,7 +1865,7 @@ impl MemoriaToolGateway {
             // so we always hit `/v1/memories/retrieve` (the hybrid path).
             "recall" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-                let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(10);
+                let top_k = recall_limit(args);
                 let mut pl = json!({"query": query, "top_k": top_k});
                 inject_identity(&mut pl);
                 if let Some(kind) = args.get("memory_type").and_then(Value::as_str) {
@@ -2074,12 +1905,6 @@ impl MemoriaToolGateway {
                 }
                 if let Some(at) = Self::sanitized_agent_type(args) {
                     pl["agent_type"] = json!(at);
-                }
-                // `view` is v2-only (compact/overview/full). v1 ignores it
-                // silently; keeping it in the payload lets the eventual
-                // v2 backend see the hint without code change.
-                if let Some(view) = args.get("view").and_then(Value::as_str) {
-                    pl["view"] = json!(view);
                 }
                 (format!("{base}/v1/memories/retrieve"), pl, HttpMethod::Post)
             }
@@ -3524,36 +3349,12 @@ mod tests {
     }
 
     #[test]
-    fn remember_payload_attaches_astra_views() {
-        let args = json!({
-            "content": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.\n**How to apply:** use online suites.",
-            "memory_type": "feedback",
-        });
+    fn remember_stores_the_content_once() {
+        let args = json!({"content":"Durable preference", "memory_type":"profile"});
         let (_, payload, _) =
             MemoriaToolGateway::build_direct_request("http://mem", "remember", &args);
-        let source: Value = serde_json::from_str(
-            payload["source"]
-                .as_str()
-                .expect("Memoria v1 store payload must keep source as a string"),
-        )
-        .expect("source json");
-        assert_eq!(
-            source["astra_views"]["full"],
-            "[feedback] Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.\n**How to apply:** use online suites."
-        );
-        assert!(
-            source["astra_views"]["compact"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Integration tests must hit a real database")
-        );
-        assert!(
-            source["astra_views"]["overview"]
-                .as_str()
-                .unwrap_or("")
-                .contains("mock drift hid a migration bug")
-        );
-        assert_eq!(source["astra_views"]["version"], ASTRA_VIEWS_VERSION);
+        assert_eq!(payload["content"], "Durable preference");
+        assert!(payload.get("source").is_none());
     }
 
     #[test]
@@ -3972,8 +3773,7 @@ mod tests {
         let out = MemoriaToolGateway::decorate_recall_response_with_view(
             r#"[{"memory_id":"a","memory_type":"working","content":"wrong row"}]"#,
             &mut ids,
-            None,
-            Some("procedural"),
+            &args,
         );
         assert!(memoria_output_is_error(&out));
         assert!(ids.is_empty());
@@ -4935,150 +4735,40 @@ mod memoria_http_client_tests {
     }
 
     #[test]
-    fn decorate_recall_honors_compact_view() {
-        use super::*;
-        let raw = serde_json::json!([
-            {
-                "memory_id": "m1",
-                "content": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.\n**How to apply:** use online suites.",
-                "source": {
-                    "astra_views": {
-                        "compact": "Integration tests must hit a real database",
-                        "overview": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.",
-                        "full": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.\n**How to apply:** use online suites."
-                    }
-                }
-            }
-        ])
-        .to_string();
-        let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response_with_view(
+    fn recall_previews_are_bounded_and_expand_reads_current_content_by_id() {
+        let text = format!("{}end-of-record", "文".repeat(300));
+        let row = json!({"memory_id":"m1", "content":text, "source":text, "extra_metadata":{"copy":text}});
+        let raw = json!([row, {"memory_id":"m2","content":"unselected"}]).to_string();
+        for (args, limit) in [
+            (json!({"top_k":1}), 280),
+            (json!({"top_k":1,"view":"compact"}), 96),
+        ] {
+            let mut selected = Vec::new();
+            let out =
+                MemoriaToolGateway::decorate_recall_response_with_view(&raw, &mut selected, &args);
+            assert_eq!(selected, ["m1"]);
+            assert!(!out.contains("end-of-record"));
+            let rows: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(rows[0]["content"], format!("{}…", "文".repeat(limit)));
+            assert_eq!(rows[0]["truncated"], true);
+        }
+        let preview =
+            MemoriaToolGateway::decorate_expand_response(&row.to_string(), Some("overview"));
+        assert!(!preview.contains("end-of-record"));
+        let detail = MemoriaToolGateway::decorate_expand_response(&row.to_string(), Some("detail"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&detail).unwrap()["content"],
+            text
+        );
+        let full = MemoriaToolGateway::decorate_recall_response_with_view(
             &raw,
-            &mut newly,
-            Some("compact"),
-            None,
+            &mut Vec::new(),
+            &json!({"view":"full"}),
         );
-        let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(
-            arr[0]["content"].as_str(),
-            Some("Integration tests must hit a real database")
+            serde_json::from_str::<Value>(&full).unwrap()[0]["content"],
+            text
         );
-    }
-
-    #[test]
-    fn decorate_expand_honors_requested_level() {
-        use super::*;
-        let raw = serde_json::json!({
-            "memory_id": "m1",
-            "content": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.\n**How to apply:** use online suites.",
-            "source": {
-                "astra_views": {
-                    "version": ASTRA_VIEWS_VERSION,
-                    "compact": "Integration tests must hit a real database",
-                    "overview": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.",
-                    "full": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.\n**How to apply:** use online suites."
-                }
-            }
-        })
-        .to_string();
-        let overview = MemoriaToolGateway::decorate_expand_response(&raw, Some("overview"));
-        let parsed: Value = serde_json::from_str(&overview).unwrap();
-        assert_eq!(
-            parsed["content"].as_str(),
-            Some(
-                "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug."
-            )
-        );
-        assert_eq!(parsed["resolved_level"].as_str(), Some("overview"));
-    }
-
-    #[test]
-    fn views_fall_back_when_stored_version_is_stale() {
-        use super::*;
-        let item = json!({
-            "content": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.\n**How to apply:** use online suites.",
-            "source": serde_json::to_string(&json!({
-                "astra_views": {
-                    "version": 0,
-                    "compact": "stale compact",
-                    "overview": "stale overview",
-                    "full": "Integration tests must hit a real database.\n**Why:** mock drift hid a migration bug.\n**How to apply:** use online suites."
-                }
-            }))
-            .unwrap()
-        });
-        let views = views_for_memory_item(&item).expect("fallback views");
-        assert_ne!(views.compact, "stale compact");
-        assert!(
-            views
-                .compact
-                .contains("Integration tests must hit a real database")
-        );
-    }
-
-    #[test]
-    fn views_fall_back_when_stored_fields_are_malformed() {
-        use super::*;
-        let item = json!({
-            "content": "Use rg for repo-wide code search because it respects ignore files.",
-            "source": serde_json::to_string(&json!({
-                "astra_views": {
-                    "version": ASTRA_VIEWS_VERSION,
-                    "compact": serde_json::Value::Null,
-                    "overview": "",
-                    "full": "Use rg for repo-wide code search because it respects ignore files."
-                }
-            }))
-            .unwrap()
-        });
-        let views = views_for_memory_item(&item).expect("fallback views");
-        assert_eq!(
-            views.full,
-            "Use rg for repo-wide code search because it respects ignore files."
-        );
-        assert!(views.compact.contains("Use rg for repo-wide code search"));
-    }
-
-    #[test]
-    fn enrich_store_payload_is_idempotent_for_current_views() {
-        use super::*;
-        let mut payload = json!({
-            "content": "[feedback] Prefer Rust integration tests over mocks.",
-            "source": serde_json::to_string(&json!({
-                "astra_views": {
-                    "version": ASTRA_VIEWS_VERSION,
-                    "compact": "Prefer Rust integration tests over mocks",
-                    "overview": "[feedback] Prefer Rust integration tests over mocks.",
-                    "full": "[feedback] Prefer Rust integration tests over mocks."
-                }
-            }))
-            .unwrap()
-        });
-        enrich_store_payload_with_views(&mut payload);
-        let source: Value = serde_json::from_str(payload["source"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            source["astra_views"]["compact"],
-            "Prefer Rust integration tests over mocks"
-        );
-        assert_eq!(source["astra_views"]["version"], ASTRA_VIEWS_VERSION);
-    }
-
-    #[test]
-    fn enrich_store_payload_converts_legacy_object_source_to_v1_string() {
-        use super::*;
-        let mut payload = json!({
-            "content": "[feedback] Prefer Rust integration tests over mocks.",
-            "source": {
-                "agent": "extraction"
-            }
-        });
-        enrich_store_payload_with_views(&mut payload);
-        let source = payload["source"]
-            .as_str()
-            .expect("source must be serialized as a string for Memoria v1");
-        let parsed: Value = serde_json::from_str(source).unwrap();
-        assert_eq!(parsed["agent"], "extraction");
-        assert_eq!(parsed["astra_views"]["version"], ASTRA_VIEWS_VERSION);
     }
 
     #[test]

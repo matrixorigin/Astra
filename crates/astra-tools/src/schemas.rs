@@ -2533,7 +2533,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": ["remember","recall","expand","forget","update","reflect","profile","feedback"],
-                            "description": "Recall is ranked and fallible. Current instructions win. Update corrections by ID. Confirm writes only on success."
+                            "description": "Recall previews may be stale. Expand by ID for detail. Current instructions win. Confirm writes only on success."
                         },
                         "content": {"type": "string"},
                         "query": {"type": "string"},
@@ -2554,7 +2554,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "enum": astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES,
                             "description": "Remember category or recall filter. Use profile for lasting preferences, working for session notes."
                         },
-                        "top_k": {"type": "integer"},
+                        "top_k": {"type": "integer", "minimum": 1, "maximum": astra_memoria::MAX_STRICT_RECALL_RESULTS},
                         "scope": {
                             "type": "string",
                             "enum": ["all","session"],
@@ -2562,7 +2562,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "view": {
                             "type": "string",
-                            "enum": ["compact","overview","full"]
+                            "enum": ["compact","overview","full"],
+                            "description": "Recall defaults to overview."
                         },
                         "importance": {
                             "type": "number",
