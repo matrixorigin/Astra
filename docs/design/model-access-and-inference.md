@@ -78,7 +78,17 @@ clean EOF. When a transport, idle, deadline or server failure stops the run,
 the interruption reason and the failed terminal's `recovery_block` report why recovery stopped.
 The original error kind stays authoritative on both live and replayed terminals.
 A deadline before response headers carries no provider response evidence.
-Partial tool arguments never grant execution authority.
+The CLI explains the recovery decision for all four failures. Without a complete
+run ledger it labels tool counts as observations and request counts as lower
+bounds. Partial tool arguments never grant execution authority.
+
+Failed Responses stream steps reuse the serialized request's byte and item
+counts. They record recognized, filtered upstream error labels when available.
+Raw error prose, unknown labels, request contents and credentials stay out of
+these diagnostics. A diagnostic label never authorizes another attempt.
+When finalizing a turn after tool calls, an assistant item already in the
+current turn is not appended again, even if later tool-only items followed it.
+Different model item IDs can carry identical text.
 
 Responses stream rejections settle the physical attempt without replaying it.
 For direct Responses streams, a typed temporary server failure in an `error`

@@ -622,6 +622,13 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             true,
         ),
         (
+            "unclassified-rejection",
+            vec![json!({"type":"error","error":{"code":"private-code","type":"invalid_request_error","message":"private prose"}})],
+            None,
+            false,
+            false,
+        ),
+        (
             "conflicting-nested-status",
             vec![json!({"type":"error","status_code":503,"error":{"code":"server_error","status":401}})],
             None,
@@ -765,6 +772,22 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         assert_eq!(outcome.is_ok(), succeeds, "{name}: {outcome:?}");
         let requests = provider.requests.lock().await;
         assert_eq!(requests.len(), expected_attempts, "{name}");
+        if name == "unclassified-rejection" {
+            let error = outcome.as_ref().unwrap_err();
+            assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+            assert!(error.message.contains("invalid request"));
+            let failure = state.step_recorder.events().iter()
+                .find(|event| event.event_type == astra_pipeline::step_protocol::StepEventType::LlmRoundFailed)
+                .unwrap().payload.as_ref().unwrap();
+            assert_eq!(failure["upstream_type"], "invalid_request_error");
+            assert!(failure.get("upstream_code").is_none());
+            assert_eq!(failure["stream_failure_reason"], "provider_error_event");
+            let counts = &failure["request_composition"];
+            let input = requests[0].body["input"].as_array().unwrap();
+            assert_eq!(counts["conversation_items"].as_u64().unwrap() + counts["system_items"].as_u64().unwrap(), input.len() as u64);
+            assert!(!failure.to_string().contains("private"));
+            assert!(!failure.to_string().contains("answer from available evidence"));
+        }
         if expected_attempts == 2 {
             let input = &requests[1].body["input"];
             assert!(input.to_string().contains("answer from available evidence"));
