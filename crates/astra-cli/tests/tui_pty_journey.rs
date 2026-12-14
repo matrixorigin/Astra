@@ -3646,6 +3646,54 @@ async fn settled_explain_report_expands_evidence_and_prepares_a_follow_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_before_first_message_is_restored_on_local_resume() {
+    let _journey = pty_journey_lock().lock().await;
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start(
+        astra_cli::cli::mock_llm::MockScenario::Slow,
+    )
+    .await
+    .expect("start scripted LLM server");
+    let home = tempfile::tempdir().expect("temporary isolated Astra home");
+    seed_trusted_workspace(home.path());
+    let title = b"\x1b]0;triage notes\x1b\\";
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/rename triage notes");
+    astra.wait_for("Named new session triage notes", UI_TRANSITION_TIMEOUT);
+    assert!(
+        astra
+            .output
+            .windows(title.len())
+            .any(|bytes| bytes == title)
+    );
+    assert!(mock.received_requests().is_empty());
+
+    astra.paste_and_submit("start the named session");
+    astra.wait_for("successfully.", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+
+    let mut resumed = PtyAstra::spawn_with_config(
+        home.path(),
+        &mock.base_url,
+        "mock-model",
+        "",
+        &["--resume", "mock-session"],
+    );
+    resumed.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    assert!(
+        resumed
+            .output
+            .windows(title.len())
+            .any(|bytes| bytes == title)
+    );
+    resumed.paste_and_submit("/exit");
+    assert!(resumed.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exit_after_a_completed_turn_prints_a_copyable_resume_command() {
     let _journey = pty_journey_lock().lock().await;
     let mock = astra_cli::cli::mock_llm::MockLlmServer::start(

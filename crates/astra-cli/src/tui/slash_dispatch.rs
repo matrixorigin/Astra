@@ -1025,10 +1025,16 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
 
         // ── Session display name ─────────────────────────────────────
         "/rename" => {
+            let has_session = ctx.state.session_id.is_some();
             match crate::cli::slash::slash_session::rename_session(ctx.state, args) {
                 Ok(name) => {
                     crate::tui::terminal::set_session_title(Some(&name));
-                    ctx.show_response(format!("Renamed session to {name}"));
+                    let message = if has_session {
+                        format!("Renamed session to {name}")
+                    } else {
+                        format!("Named new session {name}")
+                    };
+                    ctx.show_response(message);
                 }
                 Err(error) => ctx.show_error(error),
             }

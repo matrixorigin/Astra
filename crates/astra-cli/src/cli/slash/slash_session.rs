@@ -783,7 +783,8 @@ fn apply_prepared_workspace_restore(
     );
 }
 
-/// Persist a display-name change before exposing it to the active session.
+/// Set the launch name for a fresh session, or persist a rename before
+/// exposing it to an existing session.
 /// Older sessions without workspace metadata remain resumable, but cannot be
 /// renamed until their local metadata has been rebuilt.
 pub(crate) fn rename_session(
@@ -794,16 +795,14 @@ pub(crate) fn rename_session(
     if name.is_empty() {
         return Err("Usage: /rename <name>".to_string());
     }
-    let session_id = state
-        .session_id
-        .clone()
-        .ok_or_else(|| "No active session to rename".to_string())?;
-    let updated = session_workspace::update_existing_workspace(&session_id, |workspace| {
-        workspace.session_name = Some(name.to_string());
-    })
-    .map_err(|error| format!("could not save session name: {error}"))?;
-    if updated.is_none() {
-        return Err("Local session metadata is unavailable; resume the session to rebuild it before renaming".to_string());
+    if let Some(session_id) = &state.session_id {
+        let updated = session_workspace::update_existing_workspace(session_id, |workspace| {
+            workspace.session_name = Some(name.to_string());
+        })
+        .map_err(|error| format!("could not save session name: {error}"))?;
+        if updated.is_none() {
+            return Err("Local session metadata is unavailable; resume the session to rebuild it before renaming".to_string());
+        }
     }
     state.session_name = Some(name.to_string());
     Ok(name.to_string())
