@@ -580,13 +580,16 @@ pub fn memory_output_indicates_service_failure(output: &str) -> bool {
     false
 }
 
-pub fn memory_unavailable(op: &str, message: &str) -> String {
-    let recovery = if memory_operation_requires_write(op) {
+fn unavailable_recovery(op: &str) -> &'static str {
+    if memory_operation_requires_write(op) {
         "The change is unconfirmed. Verify the result before repeating it."
     } else {
         "Continue with available evidence. Do not infer that no memories exist."
-    };
-    json!({"error":{"code":"memory_service_failure","operation":op,"message":message,"recovery":recovery}}).to_string()
+    }
+}
+
+pub fn memory_unavailable(op: &str, message: &str) -> String {
+    json!({"error":{"code":"memory_service_failure","operation":op,"message":message,"recovery":unavailable_recovery(op)}}).to_string()
 }
 
 fn invalid_read(op: &str) -> Value {
@@ -647,9 +650,14 @@ fn format_memory_http_error(
         .get("memory_id")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty());
-    let (code, message, recovery) = if status == reqwest::StatusCode::FORBIDDEN
-        && !memory_operation_requires_write(op)
-    {
+    let (code, message, recovery) = if memory_status_counts_toward_circuit(status) {
+        let message = match status.as_u16() {
+            408 => "The memory request timed out.",
+            429 => "Memory requests are rate limited. Wait before retrying.",
+            _ => "The memory service could not complete the request.",
+        };
+        ("memory_service_failure", message, unavailable_recovery(op))
+    } else if status == reqwest::StatusCode::FORBIDDEN && !memory_operation_requires_write(op) {
         (
             memory_forbidden_code(body).unwrap_or("memory_read_denied"),
             "Memory reading is disabled or not permitted.",
@@ -703,11 +711,6 @@ fn format_memory_http_error(
                     "The cause is unknown. Check write access and whether the submitted content is allowed before retrying.",
                 ),
             },
-            429 => (
-                "memory_request_rejected",
-                "The service rate-limited this memory write.",
-                "Wait before retrying the request.",
-            ),
             400 | 413 | 422 => (
                 "memory_request_rejected",
                 "The service rejected the write arguments.",
@@ -719,17 +722,11 @@ fn format_memory_http_error(
                 "Check the operation and its arguments against the returned HTTP status before retrying.",
             ),
         }
-    } else if status.is_client_error() && !memory_status_counts_toward_circuit(status) {
+    } else {
         (
             "memory_request_rejected",
             "The memory service rejected this request without indicating a service outage.",
             "Check access and request arguments before retrying.",
-        )
-    } else {
-        (
-            "memory_service_failure",
-            "The memory service could not complete the request.",
-            "Continue with available evidence. Do not assume a read was empty or a write succeeded.",
         )
     };
     json!({
@@ -2629,6 +2626,8 @@ mod tests {
             (401, "PRIVATE-EXISTING-FACT: invalid credential"),
             (403, "Blocked: dsn_password PRIVATE-EXISTING-FACT"),
             (403, "PRIVATE-EXISTING-FACT: write grant denied"),
+            (408, "PRIVATE-EXISTING-FACT"),
+            (429, "PRIVATE-EXISTING-FACT"),
             (503, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#),
         ] {
             let server = MockServer::start().await;
@@ -2668,9 +2667,18 @@ mod tests {
             );
             assert_eq!(
                 memory_output_indicates_service_failure(&output),
-                status == 503
+                matches!(status, 408 | 429 | 503)
             );
             let receipt: Value = serde_json::from_str(&output).unwrap();
+            if matches!(status, 408 | 429 | 503) {
+                assert_eq!(receipt["error"]["code"], "memory_service_failure");
+                assert!(
+                    receipt["error"]["recovery"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Verify")
+                );
+            }
             if status == 403 {
                 let recovery = receipt["error"]["recovery"].as_str().unwrap();
                 assert!(recovery.contains("access") && recovery.contains("content"));
