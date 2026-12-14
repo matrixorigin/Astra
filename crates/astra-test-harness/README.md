@@ -452,6 +452,8 @@ their parent `models` matrix. These are checked by the existing fail-fast
 preflight after filtering and are not replaced by `--force-model`.
 Prompts and assertion string values can use the explicit `{{model}}` marker,
 bound independently to each resolved matrix model (including `--force-model`).
+Prompts keep the full selector. Assertions use its configured model name, since
+reasoning effort is recorded separately and can be checked with `initial_thinking`.
 This includes follow-up prompts and criteria, nested assertions and exact child
 model identity checks. Unknown or malformed markers fail before execution.
 Model lists, grader model overrides, shell hooks and environment are literal,

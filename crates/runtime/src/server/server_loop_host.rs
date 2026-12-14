@@ -22772,7 +22772,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             first_stream_update_turn_ms,
             first_visible_text_turn_ms,
         );
-        state.pending_provider_continuation=result.provider_continuation.clone();
+        // A scheduler dispatch replaces a tool-free provider reply. Its
+        // private replay items cannot authenticate the host-created call.
+        if scheduler_dispatched.is_none() {
+            state.pending_provider_continuation = result.provider_continuation.clone();
+        }
         let mut accum = Self::result_to_accum_with_usage(&result, Some(physical_attempt_usage));
         accum.model_item_id = state.current_model_item_id.clone();
         accum.qualified_usage = qualified_attempt_usage;
@@ -30980,6 +30984,12 @@ mod tests {
     #[test]
     fn synthetic_scheduler_call_completes_the_admission_partition() {
         let scheduler = system_next_work_item_call(4, 9);
+        // Identical JSON from the provider does not prove host ownership.
+        let direct = crate::turn::agentic::tool_interception::admit_tool_calls(
+            std::slice::from_ref(&scheduler),
+            Some("tool_calls"),
+        );
+        assert!(!direct.is_host_generated());
         let mut admission =
             crate::turn::agentic::tool_interception::admit_tool_calls(&[], Some("stop"));
         extend_tool_call_admission(
@@ -30996,6 +31006,7 @@ mod tests {
             &admission,
         )
         .expect("a host-owned scheduler call must have one canonical disposition");
+        assert!(admission.is_host_generated());
         assert_eq!(admission.admitted.len(), 1);
         assert_eq!(admission.rejected.len(), 0);
         assert_eq!(
@@ -47746,6 +47757,10 @@ mod tests {
     #[test]
     fn semantic_work_replacement_preserves_physical_provider_usage() {
         let mut host = test_host_builder("u-work-usage", "s-work-usage")
+            .with_admitted_model_execution(Some(test_gateway_execution(
+                "http://127.0.0.1:1/unused",
+                Some(1_000),
+            )))
             .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
                 true, false,
             ))
@@ -47812,6 +47827,7 @@ mod tests {
             .pending_tool_call_admission
             .as_ref()
             .expect("the synthetic Work carrier remains in the shared admission partition");
+        assert!(pending.is_host_generated());
         assert_eq!(pending.admitted.len(), 1);
         assert_eq!(
             pending.admitted[0].runtime_control_kind(),
@@ -47819,6 +47835,29 @@ mod tests {
                 astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkEstablishment
             )
         );
+
+        // Replay the completed pair in the same run. Only a host carrier can
+        // legitimately lack a Responses continuation for this model.
+        state.current_run_id = Some("work-run".into());
+        let call = &replacement.accum.tool_calls[0];
+        let pair = vec![
+            json!({"role":"assistant","tool_calls":[call]}),
+            json!({"role":"tool","tool_call_id":call["id"],"content":"Work started"}),
+        ];
+        for runtime_generated in [false, pending.is_host_generated()] {
+            state.messages = pair.clone();
+            host.attest_messages(&mut state, 0, runtime_generated);
+            let projected = host.project_model_history(&state.messages, &state).unwrap();
+            let replay =
+                astra_core::model_wire::responses::validate_active_continuations_with_foreign(
+                    &projected,
+                    "model",
+                    "connection",
+                    astra_turn_core::tool::args::shape::provider_tool_call_id,
+                    |message| message[crate::turn::llm::model_origin::FOREIGN_GROUP] == true,
+                );
+            assert_eq!(replay.is_ok(), runtime_generated, "{replay:?}");
+        }
     }
 
     #[test]

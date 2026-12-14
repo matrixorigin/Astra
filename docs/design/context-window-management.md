@@ -143,7 +143,11 @@ or cancelled salvage preserves the selected provider error and the live source;
 a late stored snapshot is evidence, not proof of rollback. The artifact
 stores the complete public history snapshot, including retained targets of
 typed duplicate references, so a later summary cannot strand earlier evidence.
-It uses the existing bounded artifact format and reader authorization. If summary, storage or reader authority
+It uses the existing bounded artifact format and reader authorization.
+History reads return at most 16 KiB of transcript per page, even when callers
+request more. Follow the returned UTF-8 byte offset or use `find` to locate
+specific evidence without loading the entire transcript.
+If summary, storage or reader authority
 is unavailable, history remains intact and the existing context-window error
 reports that the request cannot fit.
 

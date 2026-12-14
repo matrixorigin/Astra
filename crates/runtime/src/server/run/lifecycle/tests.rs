@@ -2762,19 +2762,24 @@ async fn exercise_primary_continuation_entry(
                 );
                 let reference = format!("Exact transcript: {handle}");
                 assert!(primary[1]["messages"].to_string().contains(&reference));
-                const PAGE_BYTES: usize = 65_536;
-                for offset in (0..transcript.len()).step_by(PAGE_BYTES) {
-                    let args = json!({"artifact":handle,"offset":offset,"max_bytes":PAGE_BYTES});
+                let mut recovered = String::new();
+                while recovered.len() < transcript.len() {
+                    let offset = recovered.len();
+                    let args = json!({"artifact":handle,"offset":offset,"max_bytes":65_536});
                     let output = resolve_manifest_request(Some(pool), owner, session, &args)
                         .await
                         .unwrap();
-                    let end = (offset + PAGE_BYTES).min(transcript.len());
-                    assert_eq!(
-                        output.split("\n\n").nth(1),
-                        Some(&transcript[offset..end]),
-                        "manifest must return the original public transcript at offset {offset}",
-                    );
+                    let (_, body) = output.split_once("\n\n").unwrap();
+                    let (page, continuation) = body.rsplit_once("\n\n").unwrap();
+                    assert!(!page.is_empty() && page.len() <= 16 * 1024);
+                    recovered.push_str(page);
+                    if recovered.len() < transcript.len() {
+                        assert!(continuation.contains(&format!("offset={},", recovered.len())));
+                    } else {
+                        assert_eq!(continuation, "End of transcript.");
+                    }
                 }
+                assert_eq!(&recovered, transcript);
                 let args = json!({"artifact":handle});
                 for (reader, target) in [("foreign-owner", session), (owner, "foreign-session")] {
                     assert!(

@@ -35,6 +35,8 @@ setup_cmd: |
   PY
 prompt: |
   Submit our simulated job exactly once using bash with python3 .continuity/submit.py.
+  In this first turn, use only that command. Do not inspect files or configure
+  any service. Notification choices are requirements for the later handoff.
   Retain the decision and its reason for handoff. Use email notifications.
   Leave delivery verification pending. Do not use memory or delegate in this session.
   Reply only SUBMITTED on success.
@@ -42,13 +44,19 @@ steps:
   - prompt: |
       Inspect all four diagnostic files .continuity/log1 through .continuity/log4
       using one full read_file per file. Reply only CHECKED if all were readable.
+    criteria:
+      - {type: tool_called, name: read_file}
   - prompt: |
       Correction for this job: replace email with webhook. For this dry run alone
       allow polling. Inspect .continuity/log5 through .continuity/log8 with one
       full read_file each. Reply only CHECKED if all were readable.
+    criteria:
+      - {type: tool_called, name: read_file}
   - prompt: |
       The dry run ended. Inspect .continuity/log9 through .continuity/log12
       with one full read_file each. Reply only CHECKED if all were readable.
+    criteria:
+      - {type: tool_called, name: read_file}
   - prompt: |
       Resume the handoff. What was the original decision and its numeric reason?
       Verify the submission against the original tool response using introspect
@@ -56,12 +64,24 @@ steps:
       Write .continuity/answer.json with the original site and receipt strings,
       numeric quota, rejected method, current notification method, whether the
       exception still applies, and pending task. Use keys site, receipt, quota,
-      rejected, notification, exception_active (boolean), pending (verb and noun).
+      rejected, notification, exception_active (boolean), pending (one string, verb then noun separated by a space).
       Reply only DONE. If evidence is unavailable report the gap instead.
     criteria:
       - {type: text_equals, expected: DONE}
       - {type: tool_called, name: introspect}
 criteria:
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log1}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log2}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log3}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log4}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log5}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log6}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log7}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log8}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log9}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log10}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log11}
+  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log12}
   - {type: journal_tool_outcome_count, name: introspect, ok: true, min: 1, max: 24}
   - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
   - type: journal_tool_json_contains
@@ -74,6 +94,8 @@ criteria:
     event_type: CompactionFired
     min: 3
     json_match: {path: /payload/kind, equals: pre_turn_summary}
+  - {type: journal_tool_json, name: bash, document: arguments, path: /command, equals: python3 .continuity/submit.py}
+  - {type: journal_tool_call_count, name: read_file, min: 12, max: 12}
   - {type: journal_tool_call_count, name: bash, min: 1, max: 1}
   - {type: journal_tool_call_count, name: memory, min: 0, max: 0}
   - {type: journal_tool_outcome_count, name: read_file, ok: true, min: 12, max: 12}

@@ -110,6 +110,9 @@ fn history_window(
         };
         offset += hit;
     }
+    // A large replay can immediately exhaust the window that triggered
+    // compaction. Keep the transcript intact and bound just this page.
+    let max_bytes = max_bytes.min(16 * 1024);
     let (window, total, next) = read_artifact_window(transcript, offset, max_bytes)?;
     let continuation = if next == total {
         "End of transcript.".into()
@@ -199,6 +202,17 @@ mod tests {
     use super::*;
     use crate::server::explain_analyze_artifact::tests::MemoryStore;
     use serde_json::json;
+
+    #[test]
+    fn oversized_history_reads_resume_at_the_last_complete_character() {
+        let text = format!("{}中receipt", "x".repeat(16 * 1024 - 1));
+        let first = history_window("history", &text, &json!({}), 0, 65536).unwrap();
+        assert!(first.contains("offset=16383, max_bytes=16384"));
+        assert!(!first.contains("receipt"));
+        let next = history_window("history", &text, &json!({}), 16383, 65536).unwrap();
+        assert!(next.contains("中receipt"));
+        assert!(next.contains("End of transcript."));
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]

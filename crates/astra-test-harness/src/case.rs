@@ -538,10 +538,13 @@ impl Case {
         }
         let mut bound = self.clone();
         text(&mut bound.prompt, model)?;
-        criteria(&mut bound.criteria, model)?;
+        // Prompts request the full selector. Execution evidence records the
+        // configured model name separately from its reasoning settings.
+        let (model_name, _) = astra_turn_core::thinking_config::resolve_model_thinking(model);
+        criteria(&mut bound.criteria, model_name)?;
         for step in &mut bound.steps {
             text(&mut step.prompt, model)?;
-            criteria(&mut step.criteria, model)?;
+            criteria(&mut step.criteria, model_name)?;
         }
         Ok(bound)
     }
@@ -781,7 +784,13 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/multi_turn_delegation_followup.yaml");
         let mut original = Case::from_path(&path).unwrap();
         original.setup_cmd = Some("literal {{model}}".into());
-        for model in ["glm-5.3", "another-provider/model", "quoted\"\\$()`模型"] {
+        for model in [
+            "example(thinking:max)",
+            "glm-5.3",
+            "another-provider/model",
+            "quoted\"\\$()`模型",
+        ] {
+            let identity = model.strip_suffix("(thinking:max)").unwrap_or(model);
             let bound = original.bind_model(model).unwrap();
             assert!(bound.prompt.contains(model));
             assert_eq!(bound.setup_cmd, original.setup_cmd);
@@ -799,7 +808,7 @@ mod tests {
                 .collect();
             assert_eq!(checks.len(), 1);
             let mut session = SessionCapture::default();
-            for (actual, passes) in [(model, true), ("wrong-model", false)] {
+            for (actual, passes) in [(identity, true), ("wrong-model", false)] {
                 session.events = vec![JournalEvent {
                     event_type: "agent_spawned".into(),
                     raw: serde_json::json!({"metadata":{"model_configuration":{
@@ -817,7 +826,7 @@ mod tests {
                 );
             }
             let projection = serde_json::to_value(&bound).unwrap();
-            assert_eq!(projection["steps"][0]["criteria"][1]["needle"], model);
+            assert_eq!(projection["steps"][0]["criteria"][1]["needle"], identity);
             let adopted = bound
                 .criteria
                 .iter()
@@ -828,7 +837,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(adopted.equals, serde_json::json!(model));
+            assert_eq!(adopted.equals, serde_json::json!(identity));
         }
         assert!(original.prompt.contains("{{model}}"));
         for model in ["", " ", " padded"] {
