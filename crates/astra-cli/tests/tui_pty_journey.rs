@@ -3647,9 +3647,25 @@ async fn settled_explain_report_expands_evidence_and_prepares_a_follow_up() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rename_before_first_message_is_restored_on_local_resume() {
+    check_prebound_name(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_before_work_start_is_restored_on_local_resume() {
+    check_prebound_name(true).await;
+}
+
+async fn check_prebound_name(start_work: bool) {
     let _journey = pty_journey_lock().lock().await;
-    let mock = astra_cli::cli::mock_llm::MockLlmServer::start(
+    let routes = axum::Router::new().route(
+        "/v1/works/session-bindings/mock-session",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({"overview":{"work_id":"work-1"}}))
+        }),
+    );
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_routes(
         astra_cli::cli::mock_llm::MockScenario::Slow,
+        routes,
     )
     .await
     .expect("start scripted LLM server");
@@ -3669,6 +3685,10 @@ async fn rename_before_first_message_is_restored_on_local_resume() {
     );
     assert!(mock.received_requests().is_empty());
 
+    if start_work {
+        astra.paste_and_submit("/work start investigate the incident");
+        astra.wait_for("Work started · work-1", UI_TRANSITION_TIMEOUT);
+    }
     astra.paste_and_submit("start the named session");
     astra.wait_for("successfully.", UI_TRANSITION_TIMEOUT);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
@@ -4263,6 +4283,56 @@ fn spawn_with_clipboard(
 
 const PASTE_PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_image_paste_reports_while_clipboard_read_is_pending() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let gate = home.path().join("pending");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let command = if cfg!(target_os = "macos") {
+        "osascript"
+    } else {
+        "wl-paste"
+    };
+    let mut astra = spawn_with_clipboard(
+        home.path(),
+        &mock.base_url,
+        command,
+        &format!("#!/bin/sh\nexec /bin/cat '{}'\n", gate.display()),
+        false,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x16");
+    astra.wait_for("Reading image", UI_TRANSITION_TIMEOUT);
+    for (index, input) in [b"\x1b[200~/tmp/photo.png\x1b[201~".as_slice(), b"\x16"]
+        .into_iter()
+        .enumerate()
+    {
+        astra.write(input);
+        astra.wait_for_screen("immediate busy notice", UI_TRANSITION_TIMEOUT, |screen| {
+            screen.contains("Reading image")
+                && screen.matches("An image is still loading").count() > index
+        });
+    }
+    astra.write(b"\x1b");
+    astra.wait_for_screen("read cancelled", UI_TRANSITION_TIMEOUT, |screen| {
+        !screen.contains("Reading image")
+    });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pasted_image_paths_attach_images_before_sending() {

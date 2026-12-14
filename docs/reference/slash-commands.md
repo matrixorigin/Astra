@@ -147,7 +147,8 @@ dispatch; a rejected native token never falls back to legacy profile refresh.
 | `/session` | View this session's overview and related actions. |
 
 You can name a new session before its first message. Astra updates the terminal
-title immediately and saves the name when the first message creates the session.
+title immediately and keeps the name through the first sign-in. The name is
+saved when the first message or `/work start` creates the session.
 Session names are stored in local workspace metadata. Resume restores the saved
 name, the session picker displays and filters by it, and `/clear` starts an
 unnamed session. Terminal titles are emitted only to an interactive TTY;

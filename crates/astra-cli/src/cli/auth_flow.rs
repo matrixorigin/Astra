@@ -1123,9 +1123,10 @@ fn reset_session_for_login(state: &mut SessionState) {
     let initial_name = (state.ingestion_user_id.is_none()
         && state.session_id.is_none()
         && state.turn == 0
-        && state.session_name == state.cli_context.session_name)
-        .then(|| state.session_name.take())
-        .flatten();
+        && state.run_id.is_none()
+        && state.history.is_empty())
+    .then(|| state.session_name.take())
+    .flatten();
     state.reset_for_new_session();
     state.clear_session_id();
     state.session_name = initial_name;
@@ -1578,6 +1579,17 @@ mod tests {
     use crate::cli::session::session_state::SessionState;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn first_sign_in_keeps_a_pending_rename_but_changing_accounts_drops_it() {
+        let mut state = SessionState::default();
+        crate::cli::slash::slash_session::rename_session(&mut state, "incident").unwrap();
+        super::reset_session_for_login(&mut state);
+        assert_eq!(state.session_name.as_deref(), Some("incident"));
+        state.ingestion_user_id = Some("previous-owner".into());
+        super::reset_session_for_login(&mut state);
+        assert!(state.session_name.is_none());
+    }
 
     #[test]
     fn first_sign_in_keeps_only_an_unbound_launch_name() {

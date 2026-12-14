@@ -15,7 +15,13 @@ pub(super) enum ImagePasteSource {
     File(PastedImagePath),
 }
 
-pub(super) const BUSY_IMAGE_NOTICE: &str = "Paste the image after the current turn finishes.";
+pub(super) fn report_busy_image_paste(widget: &mut super::chat_widget::ChatWidget) {
+    // Rejecting a paste is a concurrent UI notice. A transcript boundary
+    // would finalize the active answer and any tools still in flight.
+    widget.commit_concurrent_system(SystemCell::info(
+        "Paste the image after the current turn finishes.",
+    ));
+}
 
 pub(super) struct PastedImagePath {
     path: PathBuf,
@@ -24,14 +30,16 @@ pub(super) struct PastedImagePath {
 
 impl PastedImagePath {
     async fn read(self) -> Result<ClipboardImage, String> {
-        // Preserve an existing literal entry, even if it cannot be opened as
-        // an image. Only an absent entry allows the terminal-escaped spelling.
-        let path = if let Some(alternative) = self.shell_alternative
-            && tokio::fs::symlink_metadata(&self.path)
-                .await
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            alternative
+        // An escaped space can also be part of a real Unix filename. Only
+        // infer the spelling if the other directory entry is known absent.
+        let path = if let Some(alternative) = self.shell_alternative {
+            let literal = tokio::fs::symlink_metadata(&self.path).await;
+            let decoded = tokio::fs::symlink_metadata(&alternative).await;
+            match (literal, decoded) {
+                (Err(e), _) if e.kind() == std::io::ErrorKind::NotFound => alternative,
+                (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => self.path,
+                _ => return Err("Ambiguous image path. Paste the exact path in single quotes or use a file:// URI.".into()),
+            }
         } else {
             self.path
         };
@@ -56,7 +64,7 @@ fn pasted_image_path(text: &str) -> Option<PastedImagePath> {
     let text = text.trim_matches(' ');
     // A shell lexer would silently discard an annotation after a space and '#'.
     // Never turn a paste containing commentary into an attachment.
-    if text.contains(char::is_control) || text.contains(" #") {
+    if text.contains(char::is_control) || has_path_comment(text) {
         return None;
     }
     let mut shell_alternative = None;
@@ -101,6 +109,31 @@ fn pasted_image_path(text: &str) -> Option<PastedImagePath> {
         path: local_image_path(path)?,
         shell_alternative,
     })
+}
+
+fn has_path_comment(text: &str) -> bool {
+    if !text.contains(" #") {
+        return false;
+    }
+    // Only a quoted paste opts into shell quoting. A quote in an ordinary
+    // absolute path may just be part of a filename.
+    if !text.starts_with(['\'', '"']) {
+        return true;
+    }
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') => {
+                chars.next();
+            }
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            ' ' if quote.is_none() && chars.peek() == Some(&'#') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn single_shell_path(text: &str) -> Option<PathBuf> {
@@ -447,6 +480,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn pasted_image_path_allows_quoted_hashes_but_preserves_comments() {
+        for text in ["'/tmp/photo #1.png'", r#""/tmp/photo #1.png""#] {
+            assert_eq!(
+                pasted_image_path(text).unwrap().path,
+                Path::new("/tmp/photo #1.png")
+            );
+        }
+        assert!(pasted_image_path("'/tmp/photo #1.png' # note.png").is_none());
+    }
+
+    #[test]
     fn pasted_image_path_accepts_only_a_single_absolute_image_path() {
         let expected = Path::new("/tmp/saved image.PNG");
         for text in [
@@ -491,7 +535,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn file_paste_prefers_the_literal_path_and_falls_back_only_for_shell_escapes() {
+    async fn file_paste_requires_a_choice_when_literal_and_shell_paths_both_exist() {
         let workspace = tempfile::tempdir().unwrap();
         let escaped = workspace.path().join(r"saved\ image.png");
         let decoded = workspace.path().join("saved image.png");
@@ -503,7 +547,22 @@ mod tests {
         tokio::fs::write(&decoded, &png).await.unwrap();
 
         let paste = || pasted_image_path(escaped.to_str().unwrap()).unwrap();
+        assert!(paste().read().await.is_err());
+        for (path, bytes) in [(&escaped, &gif), (&decoded, &png)] {
+            let quoted = format!("'{}'", path.display());
+            assert_eq!(
+                &pasted_image_path(&quoted)
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap()
+                    .bytes,
+                bytes
+            );
+        }
+        tokio::fs::remove_file(&decoded).await.unwrap();
         assert_eq!(paste().read().await.unwrap().bytes, gif);
+        tokio::fs::write(&decoded, &png).await.unwrap();
         tokio::fs::remove_file(&escaped).await.unwrap();
         assert_eq!(paste().read().await.unwrap().bytes, png);
 
@@ -514,6 +573,22 @@ mod tests {
         let literal = workspace.path().join(r"a\b.png");
         let suspicious_paste = pasted_image_path(literal.to_str().unwrap()).unwrap();
         assert!(suspicious_paste.read().await.is_err());
+    }
+
+    #[test]
+    fn busy_image_paste_keeps_the_running_tool_live() {
+        use crate::tui::chat_widget::{AppEvent, ChatWidget, WireEvent};
+
+        let mut widget = ChatWidget::new("paste");
+        widget.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+            name: "read_file".into(),
+            description: "Reading".into(),
+            tool_use_id: "read-1".into(),
+            parent_tool_use_id: None,
+        }));
+        assert!(widget.has_live_tool_projection());
+        report_busy_image_paste(&mut widget);
+        assert!(widget.has_live_tool_projection());
     }
 
     #[test]
