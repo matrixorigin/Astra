@@ -200,6 +200,7 @@ pub struct Refresh {
     pub tokens: Tokens,
     operation: Uuid,
     owner: String,
+    host_id: String,
 }
 
 /// A short credential-generation lease held only until the execution fence.
@@ -481,6 +482,26 @@ impl Store {
             .then_some(guard))
     }
 
+    /// Check retirement against the same store instance that issued the
+    /// refresh. In that store an absent ID was reclaimed after disconnect:
+    /// new connections use fresh IDs and reauthorization requires an existing
+    /// matching revision. An active replacement or a reset store grants no
+    /// revocation authority.
+    pub fn retired_refresh_guard(&self, refresh: &Refresh) -> Result<Option<std::fs::File>, Error> {
+        let id = refresh.connection.connection_ref;
+        if refresh.owner != self.owner {
+            return Ok(None);
+        }
+        let guard = self.provider_change_guard(id, false)?;
+        let state = self.load()?;
+        Ok((state.host_id == refresh.host_id
+            && state.connections.get(&id).is_none_or(|record| {
+                record.connection.authorization_revision > refresh.connection.authorization_revision
+                    && record.connection.credential_state == CredentialState::Disconnected
+            }))
+        .then_some(guard))
+    }
+
     pub fn begin_refresh(
         &self,
         id: Uuid,
@@ -530,6 +551,7 @@ impl Store {
                 tokens,
                 operation,
                 owner: self.owner.clone(),
+                host_id: state.host_id.clone(),
             }))
         })?
         .ok_or(Error::RefreshUnknown)
@@ -540,7 +562,7 @@ impl Store {
         state: &'a mut State,
         refresh: &Refresh,
     ) -> Result<&'a mut Record, Error> {
-        if refresh.owner != self.owner {
+        if refresh.owner != self.owner || refresh.host_id != state.host_id {
             return Err(Error::Changed);
         }
         let record = state
@@ -753,7 +775,30 @@ mod tests {
             fixture.store.token_snapshot(fixture.id),
             Err(Error::NotFound)
         ));
+        assert!(
+            fixture
+                .store
+                .retired_refresh_guard(&refresh)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(fixture.store.list().unwrap().len(), MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn replacing_the_local_store_does_not_confirm_retirement() {
+        let fixture = Fixture::new();
+        let refresh = fixture.store.begin_refresh(fixture.id, 1, 1, 100).unwrap();
+        std::fs::remove_file(&fixture.store.path).unwrap();
+        fixture.store.host_id().unwrap();
+
+        assert!(
+            fixture
+                .store
+                .retired_refresh_guard(&refresh)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
