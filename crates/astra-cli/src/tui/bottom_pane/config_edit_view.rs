@@ -709,7 +709,7 @@ fn setting_help(item: &SettingItem) -> &str {
         }
         "compression.preserve_tool_calls" => "Keep tool calls when summarizing older turns.",
         "memory.enabled" => {
-            "Allow the model and compaction to use memory from the next turn. /memory stays available."
+            "Use saved preferences in new chats. Allow memory tools and compaction reads from the next turn. /memory stays available."
         }
         "memory.retrieval_top_k" => "Limit how many memories a search returns.",
         "trace.profile" => "A preset can change trace levels, categories and destinations.",

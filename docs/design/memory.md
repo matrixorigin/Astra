@@ -76,8 +76,24 @@ a confirmed memory write.
 
 Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
-background extraction queue or discovery scan. Ordinary model preparation does
-not implicitly recall long-term memories. Context compaction can still read
+background extraction queue or discovery scan.
+
+On the first turn of a fresh interactive chat, the runtime can read one
+account-level profile page before the first model request. This uses the same
+session binding, current read grant and tool availability as explicit profile
+lookup. It adds a permission lookup and at most one Memoria list request.
+The 250 ms deadline includes permission resolution. Failure, denial or timeout
+leaves the hint absent. Absence says nothing about saved preferences.
+There is no retry on later model rounds, continuation turns or recovery.
+Headless runs, delegated agents, Work, manual compaction and providers that
+suppress optional context skip this read.
+
+The context binder budgets the excerpts as historical evidence outside the
+stable prefix. They can be incomplete, stale or about a different project.
+Current instructions win. The model can search for a specific topic or expand
+an ID when details matter. The client stores no copy of the profile page.
+
+Context compaction can still read
 session-scoped working memories under the current read grant. When bounded
 retrieval reaches its limit or a record does not fit the memory budget, a
 volatile context notice tells the model that working memories may be missing
@@ -111,8 +127,7 @@ request `profile`. One authorized list read returns up to five profile IDs and
 96-character excerpts. `has_more` flags a partial index. Use typed recall for
 a particular topic and expand by ID for details. Passing a query to `profile`
 returns guidance to use `recall` before any backend read. This account-level browse
-does not change the latest ranked recall selection, request aggregate stats,
-or run at session startup. No client cache survives a change of account.
+does not change the latest ranked recall selection or request aggregate stats. No client cache survives a change of account.
 
 Each recall returns the top matches (10 by default, at most 100). The default
 overview includes up to 280 characters of each note. Compact uses 96. Longer

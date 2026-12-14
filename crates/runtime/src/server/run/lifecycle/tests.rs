@@ -10516,6 +10516,69 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
 }
 
 #[test]
+fn opening_profile_requires_a_fresh_interactive_session_and_user_consent() {
+    let eligible = |request: &ChatRequestData, turn, prior, work| {
+        let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
+        AgenticRunLifecycleService::should_load_opening_profile(
+            request,
+            &constraints,
+            turn,
+            prior,
+            work,
+        )
+    };
+    let mut request = test_request("Hello");
+    request.interactive_client = true;
+    request.interaction_mode = None;
+    assert!(eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, None, false, false));
+    assert!(!eligible(&request, Some(2), false, false));
+    assert!(!eligible(&request, Some(1), true, false));
+    assert!(!eligible(&request, Some(1), false, true));
+    for mode in [
+        RequestedTurnInteractionMode::Headless,
+        RequestedTurnInteractionMode::NonInteractive,
+        RequestedTurnInteractionMode::Deny,
+    ] {
+        request.interaction_mode = Some(mode);
+        assert!(!eligible(&request, Some(1), false, false));
+    }
+    request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
+    assert!(eligible(&request, Some(1), false, false));
+    request.run_start_idempotency = Some(
+        RunStartIdempotency::new(
+            RunStartIdempotencyKind::ContextCompaction,
+            "compact",
+            "a".repeat(64),
+        )
+        .unwrap(),
+    );
+    assert!(!eligible(&request, Some(1), false, false));
+    request.run_start_idempotency = None;
+    request.context = Some(serde_json::Map::from_iter([(
+        "is_plan_subtask".into(),
+        json!(true),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+
+    use astra_turn_core::chat_turn_edge_profile::{
+        EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN, RUNTIME_RECONCILIATION_USER_ENVELOPE,
+    };
+    request.message = RUNTIME_RECONCILIATION_USER_ENVELOPE.into();
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        json!({(EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN):true}),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+    request.message = "Hello".into();
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        serde_json::json!({"restricted_tool_names": ["memory"]}),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+}
+
+#[test]
 fn client_memory_opt_out_survives_delegation() {
     let mut request = test_request("delegate");
     request.context = Some(serde_json::Map::from_iter([(

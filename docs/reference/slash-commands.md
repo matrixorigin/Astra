@@ -263,7 +263,9 @@ token usage, and failure reasons appear as gaps in the record.
 
 To turn conversational memory off or back on, open `/config`, filter for
 `memory.enabled`, toggle **Use memory in conversations**, and save to **User**.
-The change applies from the next turn. Turning it off keeps existing records
+The change applies from the next turn. When enabled, a new interactive chat
+can use up to five saved preference excerpts in its first model request.
+Turning it off keeps existing records
 and chat history. You can still manage entries explicitly with `/memory`.
 
 `/memory` lists saved memories. Other TUI actions are `/memory search [--type <type>] <query>`,

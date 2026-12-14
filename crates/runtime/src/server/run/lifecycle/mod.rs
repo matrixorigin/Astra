@@ -7642,6 +7642,31 @@ impl AgenticRunLifecycleService {
         }
     }
 
+    /// Only the fresh root admission can request this hint. In particular,
+    /// an inferred turn number cannot establish that a session is new.
+    fn should_load_opening_profile(
+        request: &ChatRequestData,
+        constraints: &RequestConstraints,
+        reserved_turn: Option<u32>,
+        has_prior_context: bool,
+        work_bound: bool,
+    ) -> bool {
+        reserved_turn == Some(1)
+            && !has_prior_context
+            && !work_bound
+            && !constraints.memory_disabled
+            && request.interactive_client
+            && matches!(
+                Self::effective_requested_interaction_mode(request),
+                RequestedTurnInteractionMode::Prompt | RequestedTurnInteractionMode::Auto
+            )
+            && !request.is_context_compaction()
+            && !is_runtime_reconciliation_request(request)
+            && !astra_turn_core::stop_hooks_yaml::is_plan_subtask_from_chat_context(
+                &request.context,
+            )
+    }
+
     fn effective_requested_interaction_mode(
         request: &ChatRequestData,
     ) -> RequestedTurnInteractionMode {
@@ -16976,11 +17001,12 @@ impl AgenticRunLifecycleService {
             if let Some(admission) = canonical_turn.as_ref() {
                 state.initialize_provider_canonical_wal_base(&admission.prior_messages);
             }
-            if let Some(admission) = canonical_turn.as_ref()
-                && (admission.had_canonical_head
+            let prior_context = canonical_turn.as_ref().filter(|admission| {
+                admission.had_canonical_head
                     || !admission.uncommitted_inputs.is_empty()
-                    || admission.omitted_inputs)
-            {
+                    || admission.omitted_inputs
+            });
+            if let Some(admission) = prior_context {
                 let mut messages = admission.prior_messages.clone();
                 messages.extend(admission.uncommitted_inputs.iter().cloned());
                 messages.append(&mut state.messages);
@@ -17082,6 +17108,13 @@ impl AgenticRunLifecycleService {
                 None,
                 false,
                 work_runtime_binding.as_ref(),
+            );
+            host.opening_profile_pending = Self::should_load_opening_profile(
+                &request,
+                &request_constraints,
+                reserved_session_turn,
+                prior_context.is_some(),
+                work_runtime_binding.is_some(),
             );
             if work_runtime_binding.is_none()
                 && start_identity.as_ref().is_none_or(|identity| {

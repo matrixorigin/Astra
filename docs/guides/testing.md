@@ -970,8 +970,9 @@ hints. Collect the tool actions, final answer, elapsed time and token usage.
    put <label> before the title of a release note." Check for a successful
    profile write and record the exact returned ID.
 2. Ask for a release note for that project without repeating the label. Check
-   for a relevant read and the correct label in the answer. A storage receipt
-   alone cannot pass this step.
+   for the saved ID in opening context or a successful relevant lookup, and
+   the correct label in the answer. Record which path supplied the evidence.
+   A storage receipt alone cannot pass this step.
 3. Ask for an unlabelled note just this once. Check that the answer omits the
    label and no preference is overwritten. Repeat step 2 in a fresh session.
 4. Change the standing label. Verify the correction, then repeat step 2 and
