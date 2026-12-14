@@ -2180,6 +2180,9 @@ fn agent_parameters_schema() -> Value {
 }
 
 fn all_tool_schemas_core() -> Vec<Value> {
+    const MEMORY_TYPE: &str =
+        "Remember or recall. Use profile for preferences, working for session notes.";
+    const MEMORY_SCOPE: &str = "Recall only. Omit when writing.";
     heap_schema_vec![
         start_work_schema(),
         run_next_work_item_schema(),
@@ -2553,13 +2556,15 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "memory_type": {
                             "type": "string",
                             "enum": astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES,
-                            "description": "Remember or recall filter. Profile for preferences, working for session notes."
+                            "description": MEMORY_TYPE,
+                            "x-astra-discovery-summary": MEMORY_TYPE
                         },
                         "top_k": {"type": "integer", "minimum": 1, "maximum": astra_memoria::MAX_STRICT_RECALL_RESULTS},
                         "scope": {
                             "type": "string",
                             "enum": ["all","session"],
-                            "description": "Recall within account or current session."
+                            "description": MEMORY_SCOPE,
+                            "x-astra-discovery-summary": MEMORY_SCOPE
                         },
                         "view": {
                             "type": "string",
