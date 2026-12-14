@@ -2180,9 +2180,8 @@ fn agent_parameters_schema() -> Value {
 }
 
 fn all_tool_schemas_core() -> Vec<Value> {
-    const MEMORY_TYPE: &str =
-        "Remember or recall. Use profile for preferences, working for session notes.";
-    const MEMORY_SCOPE: &str = "Recall only. Omit when writing.";
+    const MEMORY_TYPE: &str = "Use profile for preferences, working for session notes.";
+    const MEMORY_SCOPE: &str = "Recall only.";
     heap_schema_vec![
         start_work_schema(),
         run_next_work_item_schema(),
@@ -2540,6 +2539,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "content": {"type": "string", "description": "Lead with topic and scope. Include rationale."},
                         "query": {"type": "string"},
+                        "project": {"type":"string", "minLength":1, "maxLength":120,
+                            "x-astra-discovery-summary":"Remember only. Repeat explicit project name in content."},
                         "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
                         "memory_id": {"type": "string", "description": "Exact opaque ID from evidence; never invent."},
                         "memory_ids": {
@@ -2854,7 +2855,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "source_policy": {"type": "string", "enum": ["auto","live_only","live_first","durable_first","local_only","cloud_only"], "description": "Source preference; unavailable coverage is reported."},
                         "include_context": {"type": "boolean", "description": "Include available observed prompt/context facts."},
                         "format": {"type": "string", "enum": ["text","json"], "description": "Output format; default text."},
-                        "artifact": {"type": "string", "description": "Opaque tool-result or Explain handle; paginate with offset/max_bytes. Never a file path."},
+                        "artifact": {"type": "string", "description": "Opaque history, tool-result or Explain handle. Page with offset/max_bytes."},
+                        "find": {"type":"string", "minLength":1, "maxLength":256, "x-astra-discovery-summary":"Context-history only. Jump to a literal match from offset (max 256 bytes)."},
                         "explain": {
                             "type": "object",
                             "properties": {
@@ -5326,7 +5328,7 @@ mod tests {
             ],
             "introspect facet schema must expose canonical leaf facets"
         );
-        for key in [
+        let fields = [
             "topic",
             "facet",
             "depth",
@@ -5336,10 +5338,12 @@ mod tests {
             "include_context",
             "format",
             "artifact",
+            "find",
             "explain",
             "offset",
             "max_bytes",
-        ] {
+        ];
+        for key in fields {
             assert!(
                 properties.contains_key(key),
                 "introspect schema should expose normalized observation parameter `{key}`"
@@ -5347,7 +5351,7 @@ mod tests {
         }
         assert_eq!(
             properties.len(),
-            12,
+            fields.len(),
             "introspect prose compression must not add or remove parameters"
         );
         assert!(

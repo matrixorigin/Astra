@@ -376,3 +376,9 @@ pipeline-stage history. Runtime compaction events, step facts and audit remain
 their owners. A positive compression-trigger flag is evidence of a trigger,
 not a reconstruction of the rewrite. Session marker lists identify turns with
 recorded markers; they do not count all compactions or prove absence.
+
+For a known context-history handle, `introspect(artifact=…, find=…)` starts
+the bounded page at the first case-sensitive literal match in the public JSON
+transcript at or after the UTF-8 byte offset. The literal is limited to 256
+bytes. A miss applies only to that artifact. Follow the returned offset without
+`find` to continue reading. This uses the same authorized transcript as paging.

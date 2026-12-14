@@ -85,9 +85,34 @@ pub(crate) async fn resolve_manifest_request(
         .await
         .map_err(|_| "Previous context is unavailable for this Session")?;
     let (_, transcript) = project_public_history(&history.messages)?;
-    let (window, total, next) = read_artifact_window(&transcript, offset, max_bytes)?;
+    history_window(handle, &transcript, args, offset, max_bytes)
+}
+
+fn history_window(
+    handle: &str,
+    transcript: &str,
+    args: &Value,
+    mut offset: usize,
+    max_bytes: usize,
+) -> Result<String, String> {
+    if let Some(find) = args.get("find") {
+        let needle = find
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+            .ok_or("find requires a literal of 1–256 bytes")?;
+        let remaining = transcript
+            .get(offset..)
+            .ok_or("Invalid UTF-8 history offset")?;
+        let Some(hit) = remaining.find(needle) else {
+            return Ok(format!(
+                "No literal match in this history artifact from byte {offset}."
+            ));
+        };
+        offset += hit;
+    }
+    let (window, total, next) = read_artifact_window(transcript, offset, max_bytes)?;
     let continuation = if next == total {
-        "Transcript complete.".into()
+        "End of transcript.".into()
     } else {
         format!(
             "Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
@@ -162,16 +187,9 @@ pub(crate) async fn resolve_request(
     let history: ContextHistoryArtifactV1 = serde_json::from_value(record.content)
         .map_err(|e| format!("invalid context history artifact: {e}"))?;
     history.validate(session_id).map_err(str::to_owned)?;
-    let (window, total, next) = read_artifact_window(&history.transcript_json, offset, max_bytes)?;
-    let continuation = if next == total {
-        "Transcript complete.".into()
-    } else {
-        format!(
-            "Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
-        )
-    };
+    let page = history_window(handle, &history.transcript_json, args, offset, max_bytes)?;
     Ok(format!(
-        "<context-history-artifact>\nArtifact: {handle}\nSource run: {}\nMessages: {}\nBytes: [{offset}..{next}) of {total}\n\n{window}\n\n{continuation}\n</context-history-artifact>",
+        "<context-history-artifact>\nArtifact: {handle}\nSource run: {}\nMessages: {}\n{page}\n</context-history-artifact>",
         history.source_run_id, history.message_count
     ))
 }
@@ -309,6 +327,22 @@ mod tests {
                     .is_err()
             );
         }
+        let search = json!({"artifact":handle,"find":"中文","max_bytes":6});
+        let hit = resolve_request(Some(&store), "owner", "session", &search)
+            .await
+            .unwrap();
+        assert!(hit.contains("\n中文\n"));
+        assert!(!hit.contains("中文 history"));
+        assert!(
+            resolve_request(Some(&store), "other", "session", &search)
+                .await
+                .is_err()
+        );
+        assert!(
+            history_window(handle, &transcript, &json!({"find":"missing"}), 0, 64)
+                .unwrap()
+                .contains("No literal match")
+        );
         let prefix = json!({"artifact":args["artifact"],"max_bytes":10});
         let output = resolve_request(Some(&store), "owner", "session", &prefix)
             .await

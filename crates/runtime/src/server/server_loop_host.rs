@@ -17863,7 +17863,7 @@ impl ServerAgenticLoopHost {
             cached = self.deferred_tools_block_cache.is_some(),
             "deferred tool manifest resolution"
         );
-        let resolved_text = self
+        let mut resolved_text = self
             .deferred_manifest_for_wire_tools(
                 wire_tools,
                 Some(model_name),
@@ -17872,6 +17872,13 @@ impl ServerAgenticLoopHost {
             )
             .map(|manifest| manifest.section.text)
             .unwrap_or_default();
+        if state.restricted_tools.contains("memory")
+            || crate::turn::agentic_loop::host::RequestConstraints::memory_restricted(
+                &self.edge_profile,
+            )
+        {
+            resolved_text.push_str("\nPersistent memory is disabled for this turn. Do not search for it or use files as a substitute. Use available context and honor user fallbacks.");
+        }
         if preserve_control_plane_manifest
             && let Some(cache) = self.deferred_tools_block_cache.as_ref()
             && cache.session_turn == state.session_turn
@@ -24363,6 +24370,10 @@ mod tests {
                 index == 0
             );
             assert_eq!(messages.contains("More preferences available"), index == 0);
+            assert_eq!(
+                messages.contains("Persistent memory is disabled"),
+                index == 2
+            );
             let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
             // This must be visible before tool selection, even with no saved
             // profile or when the optional opening read fails.
@@ -36096,13 +36107,16 @@ mod tests {
                 .to_string(),
             json!(["memory", "propose_work_plan", "tool_search"]),
         )]);
-        let host = test_host_builder("user1", "sess1")
+        let mut host = test_host_builder("user1", "sess1")
             .with_edge_tools(sample_edge_tools_full())
             .with_execution_binding_snapshot(edge_runtime_snapshot())
             .with_edge_profile(profile)
             .with_memoria_client(Some(Arc::new(CompactionMemoryFixture::default())))
             .build();
         assert!(host.memoria_port().is_none());
+        let block =
+            host.deferred_tools_block_for_wire_surface(&[], &create_test_state(), "test", None);
+        assert!(block.contains("Persistent memory is disabled"));
 
         let names = schema_names(&host.tool_schemas);
         assert!(names.contains("bash"));

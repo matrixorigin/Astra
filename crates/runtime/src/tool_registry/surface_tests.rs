@@ -375,7 +375,11 @@ fn models_discovery_is_easy_from_resident_and_selected_model_catalog() {
     // Every retained field preserves its canonical executable structure.
     let canonical = without_descriptions(full["function"]["parameters"]["properties"].clone());
     for (name, property) in params.as_object().unwrap() {
-        assert_eq!(property, &canonical[name]);
+        assert_eq!(without_descriptions(property.clone()), canonical[name]);
+        assert_eq!(
+            property.get("description"),
+            full["function"]["parameters"]["properties"][name].get("x-astra-discovery-summary")
+        );
     }
     for args in [
         // Advanced observations remain callable through the selected contract.
@@ -1067,6 +1071,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     for memory in [find(&resident, "memory"), find(&full, "memory")] {
         let properties = &memory["function"]["parameters"]["properties"];
         assert!(properties.get("visibility").is_none());
+        assert!(properties.get("project").is_some());
         assert!(properties.get("team_id").is_none());
         assert!(
             astra_tools::schemas::validate_tool_arguments_against_schema(
@@ -1679,7 +1684,7 @@ fn observation_recovery_is_eager_and_reflection_can_be_pinned() {
     for field in ["question", "artifact"] {
         assert_eq!(properties[field]["type"], "string");
     }
-    for field in ["explain", "artifact", "offset", "max_bytes"] {
+    for field in ["explain", "artifact", "find", "offset", "max_bytes"] {
         assert!(
             properties.get(field).is_some(),
             "eager introspect schema must expose artifact recovery field {field}"

@@ -1882,6 +1882,11 @@ impl MemoriaToolGateway {
                 let mut payload =
                     json!({"content": resolved_content, "memory_type": resolved_type});
 
+                // Memoria deduplicates within a subject. This is not an access boundary.
+                if let Some(project) = args["project"].as_str() {
+                    payload["subject_id"] = json!(format!("project:{}", project.trim()));
+                }
+
                 // Explicit `trust_tier` from the caller wins over the
                 // category default — agents occasionally need to downgrade
                 // confidence (e.g. speculative project memory).
@@ -2130,6 +2135,19 @@ impl MemoriaToolGateway {
     /// Entry points with a longer-lived circuit should run this first so an
     /// open circuit cannot hide a deterministic, actionable request error.
     pub fn validate_before_side_effects(op: &str, args: &Value) -> Option<Value> {
+        if let Some(project) = args.get("project")
+            && (op != "remember"
+                || !project.as_str().is_some_and(|name| {
+                    !name.trim().is_empty()
+                        && name.chars().count() <= 120
+                        && !name.contains(char::is_control)
+                        && !contains_sensitive_memory_content(name)
+                }))
+        {
+            return Some(
+                json!({"error":"Use project only with remember and a non-sensitive project name of up to 120 characters."}),
+            );
+        }
         if let Some(cursor) = args.get("cursor")
             && (op != "profile"
                 || !cursor
@@ -3448,6 +3466,16 @@ mod tests {
             MemoriaToolGateway::build_direct_request("http://mem", "remember", &args);
         assert_eq!(payload["content"], "Durable preference");
         assert!(payload.get("source").is_none());
+        assert!(payload.get("subject_id").is_none());
+        for project in ["North", "South"] {
+            let mut scoped = args.clone();
+            scoped["project"] = json!(project);
+            let (_, payload, _) =
+                MemoriaToolGateway::build_cloud_proxy_request("http://proxy", "remember", &scoped)
+                    .unwrap();
+            assert_eq!(payload["subject_id"], format!("project:{project}"));
+            assert!(MemoriaToolGateway::validate_before_side_effects("recall", &scoped).is_some());
+        }
     }
 
     #[test]

@@ -603,6 +603,16 @@ impl ToolHandler<RuntimeToolExecutor> for IntrospectToolHandler {
         args: &Value,
         _cancel_token: Option<&CancellationToken>,
     ) -> astra_tools::ToolResult {
+        if args.get("find").is_some()
+            && (args.get("explain").is_some()
+                || !args["artifact"].as_str().is_some_and(|h| {
+                    h.starts_with(astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
+                }))
+        {
+            return astra_tools::ToolResult::error(
+                "find requires a context-history artifact".to_owned(),
+            );
+        }
         if args.get("explain").is_some() {
             let Some((engine, root)) = context.explain_root.as_ref() else {
                 return astra_tools::ToolResult::error(

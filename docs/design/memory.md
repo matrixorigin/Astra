@@ -382,3 +382,11 @@ The callback's explicit identity denial is HTTP 403 with error code
 Service-authentication failures, unclassified 403 responses, dependency failures
 and malformed payloads remain authority errors. A denied account must not be
 reported as a backend outage, nor may an outage be converted into consent denial.
+
+For project-specific writes, supply the stable project name in both
+`remember.project` and the content. Astra maps it to the Memoria subject
+`project:<name>` to separate near-duplicate writes. The name is case-sensitive.
+Unscoped writes remain unscoped. This hint neither filters recall nor grants
+access. Existing notes are not repartitioned. When memory is disabled, the
+model should use available conversation context and user fallbacks without
+looking for alternate storage.
