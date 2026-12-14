@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::local_models::{
-    ensure_private_directory, lock_bounded, open_lock, read_private_file, write_atomic_private,
+    ensure_private_directory, lock_bounded, open_lock, publish_atomic_private, read_private_file,
+    sync_private_parent,
 };
 
 pub mod protocol;
@@ -195,10 +196,24 @@ pub struct Store {
     owner: String,
 }
 
+#[derive(Debug)]
+pub enum RefreshClaim {
+    Confirmed(Refresh),
+    Unconfirmed(Refresh),
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct Refresh {
     pub connection: Connection,
     pub tokens: Tokens,
     operation: Uuid,
+    // Only the owner that published this failure can confirm it after a
+    // directory-sync error. The on-disk terminal no longer has an operation.
+    published_failure: std::sync::OnceLock<RefreshFailure>,
     owner: String,
     host_id: String,
 }
@@ -291,6 +306,16 @@ impl Store {
 
     /// Every committed state transition is serialized by the same OS lock.
     fn mutate<T>(&self, update: impl FnOnce(&mut State) -> Result<T, Error>) -> Result<T, Error> {
+        let (value, synced) = self.publish(update)?;
+        synced?;
+        Ok(value)
+    }
+
+    // Keep the update result if rename succeeded but directory sync failed.
+    fn publish<T>(
+        &self,
+        update: impl FnOnce(&mut State) -> Result<T, Error>,
+    ) -> Result<(T, Result<(), Error>), Error> {
         ensure_private_directory(self.path.parent().ok_or(Error::Storage)?)
             .map_err(|_| Error::Storage)?;
         let lock = open_lock(&self.path.with_extension("lock")).map_err(|_| Error::Storage)?;
@@ -301,8 +326,15 @@ impl Store {
         if bytes.len() > MAX_STATE_BYTES {
             return Err(Error::Capacity);
         }
-        write_atomic_private(&self.path, &bytes).map_err(|_| Error::Storage)?;
-        Ok(result)
+        let parent = publish_atomic_private(&self.path, &bytes).map_err(|_| Error::Storage)?;
+        #[cfg(test)]
+        if FAIL_PARENT_SYNC.replace(false) {
+            return Ok((result, Err(Error::Storage)));
+        }
+        Ok((
+            result,
+            sync_private_parent(parent).map_err(|_| Error::Storage),
+        ))
     }
 
     /// Persist the installation identity before opening the provider browser.
@@ -502,14 +534,28 @@ impl Store {
         .then_some(guard))
     }
 
-    pub fn begin_refresh(
+    #[cfg(test)]
+    fn begin_refresh(
+        &self,
+        id: Uuid,
+        revision: u64,
+        version: u64,
+        now: i64,
+    ) -> Result<Refresh, Error> {
+        match self.claim_refresh(id, revision, version, now)? {
+            RefreshClaim::Confirmed(refresh) => Ok(refresh),
+            RefreshClaim::Unconfirmed(_) => Err(Error::Storage),
+        }
+    }
+
+    pub fn claim_refresh(
         &self,
         id: Uuid,
         authorization_revision: u64,
         version: u64,
         now: i64,
-    ) -> Result<Refresh, Error> {
-        self.mutate(|state| {
+    ) -> Result<RefreshClaim, Error> {
+        let (claim, synced) = self.publish(|state| {
             let record = state.connections.get_mut(&id).ok_or(Error::NotFound)?;
             if record.connection.authorization_revision != authorization_revision {
                 return Err(Error::Changed);
@@ -550,11 +596,16 @@ impl Store {
                 connection,
                 tokens,
                 operation,
+                published_failure: std::sync::OnceLock::new(),
                 owner: self.owner.clone(),
                 host_id: state.host_id.clone(),
             }))
-        })?
-        .ok_or(Error::RefreshUnknown)
+        })?;
+        match claim {
+            Some(refresh) if synced.is_ok() => Ok(RefreshClaim::Confirmed(refresh)),
+            Some(refresh) => Ok(RefreshClaim::Unconfirmed(refresh)),
+            None => Err(Error::RefreshUnknown),
+        }
     }
 
     fn refresh_record<'a>(
@@ -606,18 +657,36 @@ impl Store {
     }
 
     pub fn fail_refresh(&self, refresh: &Refresh, failure: RefreshFailure) -> Result<(), Error> {
-        self.mutate(|state| {
+        let terminal = match failure {
+            RefreshFailure::NotSent => CredentialState::Ready,
+            RefreshFailure::Uncertain => CredentialState::RefreshUnknown { operation: None },
+            RefreshFailure::Rejected => CredentialState::AuthorizationRequired,
+        };
+        let ((), synced) = self.publish(|state| {
+            let prior = &refresh.connection;
+            if refresh.published_failure.get() == Some(&failure)
+                && refresh.owner == self.owner
+                && refresh.host_id == state.host_id
+                && let Some(record) = state.connections.get(&prior.connection_ref)
+                && record.connection.authorization_revision == prior.authorization_revision
+                && record.connection.token_version == prior.token_version
+                && record.connection.credential_state == terminal
+                && (failure == RefreshFailure::Rejected
+                    || record.tokens.as_ref() == Some(&refresh.tokens))
+            {
+                return Ok(());
+            }
             let record = self.refresh_record(state, refresh)?;
-            record.connection.credential_state = match failure {
-                RefreshFailure::NotSent => CredentialState::Ready,
-                RefreshFailure::Uncertain => CredentialState::RefreshUnknown { operation: None },
-                RefreshFailure::Rejected => {
-                    record.tokens = None;
-                    CredentialState::AuthorizationRequired
-                }
-            };
+            record.connection.credential_state = terminal;
+            if failure == RefreshFailure::Rejected {
+                record.tokens = None;
+            }
             Ok(())
-        })
+        })?;
+        if synced.is_err() {
+            let _ = refresh.published_failure.set(failure);
+        }
+        synced
     }
 
     pub fn suspend(&self) -> Result<(), Error> {
@@ -979,6 +1048,63 @@ mod tests {
                 .tokens
                 .is_some()
         );
+    }
+
+    #[test]
+    fn unconfirmed_claim_can_be_retired_without_sending_or_reviving_a_new_claim() {
+        let fixture = Fixture::new();
+        let store = &fixture.store;
+        FAIL_PARENT_SYNC.set(true);
+        let RefreshClaim::Unconfirmed(claim) = store.claim_refresh(fixture.id, 1, 1, 100).unwrap()
+        else {
+            panic!("a failed sync cannot authorize an exchange");
+        };
+        assert!(matches!(
+            store.begin_refresh(fixture.id, 1, 1, 131),
+            Err(Error::RefreshUnknown)
+        ));
+        store.fail_refresh(&claim, RefreshFailure::NotSent).unwrap();
+        let newer = store.begin_refresh(fixture.id, 1, 1, 132).unwrap();
+        assert_eq!(
+            store.fail_refresh(&claim, RefreshFailure::NotSent),
+            Err(Error::Changed)
+        );
+        store.finish_refresh(&newer, tokens("newer")).unwrap();
+    }
+
+    #[test]
+    fn unconfirmed_failures_retry_only_the_owned_terminal_result() {
+        for outcome in [
+            RefreshFailure::NotSent,
+            RefreshFailure::Uncertain,
+            RefreshFailure::Rejected,
+        ] {
+            let fixture = Fixture::new();
+            let store = &fixture.store;
+            let claim = store.begin_refresh(fixture.id, 1, 1, 100).unwrap();
+            FAIL_PARENT_SYNC.set(true);
+            assert_eq!(store.fail_refresh(&claim, outcome), Err(Error::Storage));
+            FAIL_PARENT_SYNC.set(true);
+            assert_eq!(store.fail_refresh(&claim, outcome), Err(Error::Storage));
+            store.fail_refresh(&claim, outcome).unwrap();
+            match outcome {
+                RefreshFailure::NotSent => {
+                    let next = store.begin_refresh(fixture.id, 1, 1, 101).unwrap();
+                    assert_eq!(store.fail_refresh(&claim, outcome), Err(Error::Changed));
+                    store.finish_refresh(&next, tokens("next")).unwrap();
+                }
+                RefreshFailure::Uncertain => assert!(matches!(
+                    store.token_snapshot(fixture.id),
+                    Err(Error::RefreshUnknown)
+                )),
+                RefreshFailure::Rejected => assert!(matches!(
+                    store.token_snapshot(fixture.id),
+                    Err(Error::Reauthorize)
+                )),
+            }
+            store.disconnect(fixture.id).unwrap();
+            assert_eq!(store.fail_refresh(&claim, outcome), Err(Error::Changed));
+        }
     }
 
     #[test]

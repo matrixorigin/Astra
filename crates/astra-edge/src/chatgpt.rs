@@ -25,8 +25,8 @@ async fn retry_local_rotation<T: Send + 'static>(
     let mut io_delay = Duration::from_millis(100);
     loop {
         match tokio::task::spawn_blocking(operation.clone()).await {
-            Ok(Err(chatgpt::Error::Storage)) => {
-                // Disk space or I/O may recover after the caller's deadline.
+            Ok(Err(chatgpt::Error::Storage | chatgpt::Error::Capacity)) => {
+                // Disk I/O or the store's byte budget may recover after the caller's deadline.
                 // Back off without replaying the one-use provider exchange.
                 tokio::time::sleep(io_delay).await;
                 io_delay = (io_delay * 2).min(Duration::from_secs(5));
@@ -615,7 +615,7 @@ impl Client {
         tokio::spawn(async move {
             let local = store.clone();
             let refresh = tokio::task::spawn_blocking(move || {
-                local.begin_refresh(
+                local.claim_refresh(
                     connection.connection_ref,
                     connection.authorization_revision,
                     connection.token_version,
@@ -625,7 +625,16 @@ impl Client {
             .await
             .map_err(|_| Error::Unavailable)?;
             let refresh = match refresh {
-                Ok(refresh) => refresh,
+                Ok(chatgpt::RefreshClaim::Confirmed(refresh)) => refresh,
+                Ok(chatgpt::RefreshClaim::Unconfirmed(refresh)) => {
+                    // The intent became visible but is not known durable.
+                    // Never send it. Retire just this operation, even if a
+                    // waiter has already observed its lease expiring.
+                    client
+                        .settle_rotation(store, refresh, Err(RefreshFailure::NotSent))
+                        .await?;
+                    return Err(chatgpt::Error::Storage.into());
+                }
                 Err(chatgpt::Error::RefreshPending { .. } | chatgpt::Error::Changed) => {
                     return Ok(());
                 }
@@ -957,6 +966,14 @@ mod tests {
             "refresh_token":"synthetic-new-refresh","expires_in":3600})
     }
 
+    fn confirmed_refresh(store: &Store, id: Uuid, now: i64) -> chatgpt::Refresh {
+        let chatgpt::RefreshClaim::Confirmed(refresh) = store.claim_refresh(id, 1, 1, now).unwrap()
+        else {
+            panic!("expected durable test claim");
+        };
+        refresh
+    }
+
     fn store_lock_path() -> std::path::PathBuf {
         let scope = astra_credentials::LocalModelScope::for_owner(
             "https://astra.example.invalid",
@@ -1188,7 +1205,7 @@ mod tests {
                 .mount(&server)
                 .await;
         }
-        let refresh = store.begin_refresh(id, 1, 1, now().unwrap()).unwrap();
+        let refresh = confirmed_refresh(&store, id, now().unwrap());
         let metadata = client.metadata().await.unwrap();
         let rotated = client.refresh_exchange(&refresh, &metadata).await.unwrap();
         assert!(!client.disconnect(store.clone(), id).await.unwrap());
@@ -1269,6 +1286,51 @@ mod tests {
         server.verify().await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn rotation_recovers_after_another_connection_releases_capacity() {
+        let (_directory, _guard, store, id) = store();
+        let registration = store.token_snapshot(id).unwrap().0.registration;
+        let large = Tokens::new("a".repeat(65_536), "r".repeat(65_536), 3600).unwrap();
+        let spare = Uuid::new_v4();
+        for slot in 0..8 {
+            let other = if slot == 0 { spare } else { Uuid::new_v4() };
+            let tokens = if slot == 7 {
+                Tokens::new("a".repeat(8192), "r".into(), 3600).unwrap()
+            } else {
+                large.clone()
+            };
+            store
+                .authorize(
+                    other,
+                    None,
+                    "Other".into(),
+                    registration.clone(),
+                    tokens,
+                    true,
+                )
+                .unwrap();
+        }
+        let refresh = Arc::new(confirmed_refresh(&store, id, 100));
+        let writer = store.clone();
+        let replacement = large.clone();
+        retry_local_rotation(move || {
+            let result = writer.finish_refresh(&refresh, replacement.clone());
+            if matches!(result, Err(chatgpt::Error::Capacity)) {
+                writer.disconnect(spare).unwrap();
+            }
+            result
+        })
+        .await
+        .unwrap();
+        let (connection, saved) = store.token_snapshot(id).unwrap();
+        assert_eq!(connection.token_version, 2);
+        assert_eq!(saved, large);
+        assert!(matches!(
+            store.token_snapshot(spare),
+            Err(chatgpt::Error::Reauthorize)
+        ));
+    }
+
     #[tokio::test]
     async fn rotation_recovers_from_storage_failure_before_commit() {
         let (_directory, _guard, store, id) = store();
@@ -1280,7 +1342,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let refresh = Arc::new(store.begin_refresh(id, 1, 1, 100).unwrap());
+        let refresh = Arc::new(confirmed_refresh(&store, id, 100));
         let metadata = client.metadata().await.unwrap();
         let rotated = client.refresh_exchange(&refresh, &metadata).await.unwrap();
 
@@ -1298,7 +1360,7 @@ mod tests {
                 std::fs::remove_dir(&lock).unwrap();
                 // Another caller observes the expired lease during recovery.
                 assert!(matches!(
-                    writer.begin_refresh(id, 1, 1, 131),
+                    writer.claim_refresh(id, 1, 1, 131),
                     Err(chatgpt::Error::RefreshUnknown)
                 ));
             }

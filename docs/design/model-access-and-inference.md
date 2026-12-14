@@ -435,12 +435,15 @@ Cross-process refresh uses one durable intent and revision/token-version CAS.
 A possibly consumed refresh token is never automatically replayed after an
 ambiguous outcome. The refresh task owns the claim before taking the credential
 lock and continues if its waiter closes. While the device process is alive,
-the owner retains the result through lock contention and local storage I/O
-failures. It retries only local settlement with backoff. If a rename succeeded
-but directory sync failed, the writer can confirm and persist the identical
-replacement at the same authorization and token version without advancing it
-again or reversing suspension. After intent expiry only the same operation can
-settle a known outcome. Otherwise refresh-unknown requires reauthorization.
+the owner retains the result through lock contention, local storage I/O
+failures and a full credential file. It retries only local settlement with
+backoff until space is available or the operation is superseded. If the
+intent is visible but directory sync failed, the owner sends no request and
+retires that operation as not sent. If sync failed after publishing a result,
+the writer can confirm and persist the identical replacement or failure
+without advancing the version again or reversing suspension. After intent
+expiry only the same operation can settle a known outcome.
+Otherwise refresh-unknown requires reauthorization.
 Disconnect or a newer authorization still fences that write. If disconnect
 overlaps a rotation, the CLI reports remote revocation as unconfirmed even
 when the old token was revoked. A late successful rotation attempts to revoke

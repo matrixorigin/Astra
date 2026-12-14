@@ -870,6 +870,16 @@ pub(super) fn open_lock(path: &Path) -> Result<File, LocalModelConfigError> {
 }
 
 pub(super) fn write_atomic_private(path: &Path, body: &[u8]) -> Result<(), LocalModelConfigError> {
+    let parent = publish_atomic_private(path, body)?;
+    sync_private_parent(parent)
+}
+
+/// Publish a fully synced file. Callers must sync the parent before
+/// acknowledging durability. Rotation also needs the publication boundary.
+pub(super) fn publish_atomic_private<'a>(
+    path: &'a Path,
+    body: &[u8],
+) -> Result<&'a Path, LocalModelConfigError> {
     let parent = path
         .parent()
         .ok_or_else(|| LocalModelConfigError::Invalid {
@@ -898,6 +908,12 @@ pub(super) fn write_atomic_private(path: &Path, body: &[u8]) -> Result<(), Local
             path: path.to_path_buf(),
             source: error.error,
         })?;
+    Ok(parent)
+}
+
+pub(super) fn sync_private_parent(parent: &Path) -> Result<(), LocalModelConfigError> {
+    #[cfg(not(unix))]
+    let _ = parent;
     #[cfg(unix)]
     File::open(parent)
         .and_then(|directory| directory.sync_all())
