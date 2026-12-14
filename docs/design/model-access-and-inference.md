@@ -69,6 +69,15 @@ recovery projection. Structured non-stream failures use the same bounded
 status/cause/request-ID diagnostics as streaming failures, never the raw
 provider body.
 
+A direct Responses HTTP 200 stream can end before a response ID or any output
+arrives. If the decoder confirms EOF before delivery, the turn can use its
+existing single recovery round with the retained conversation and tool results.
+The interrupted physical attempt retains its unknown delivery status. An early
+`[DONE]` marker is reported as `done_before_terminal` and does not qualify as
+clean EOF. An interrupted stream that stops the run records the recovery
+decision in the interruption reason. Partial tool arguments never grant
+execution authority.
+
 Responses stream rejections settle the physical attempt without replaying it.
 For direct Responses streams, a typed temporary server failure in an `error`
 event can use the existing single logical recovery round when the decoder

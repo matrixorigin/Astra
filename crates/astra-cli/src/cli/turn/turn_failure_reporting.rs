@@ -234,7 +234,13 @@ fn stopped_model_stream(failure: &crate::TurnFailure) -> Option<String> {
         session_journal::ToolOutcomeSummary::from_records(&partial.tool_call_records)
     });
     let unknown = tools.unknown.saturating_add(tools.started_unknown);
-    if tools.executed > 0 || unknown > 0 {
+    if ledger.is_none() && tools.requested < partial.tool_calls_count {
+        message.push_str(&format!(
+            "\nLocal records cover {} of {} tool requests.",
+            tools.requested, partial.tool_calls_count
+        ));
+    }
+    if tools.executed > 0 || unknown > 0 || tools.rejected > 0 {
         let label = if ledger.is_some() {
             "Tool calls"
         } else {
@@ -244,6 +250,9 @@ fn stopped_model_stream(failure: &crate::TurnFailure) -> Option<String> {
             "\n{label} · {} succeeded · {} failed",
             tools.succeeded, tools.failed
         ));
+        if tools.rejected > 0 {
+            message.push_str(&format!(" · {} rejected", tools.rejected));
+        }
         if ledger.is_some() || unknown > 0 {
             message.push_str(&format!(" · {unknown} unconfirmed"));
         }
@@ -548,7 +557,17 @@ mod tests {
                 ..Default::default()
             })
             .to_vec();
+        failure
+            .partial
+            .tool_call_records
+            .push(session_journal::ToolCallRecord {
+                name: "read_file".into(),
+                disposition: Some(session_journal::ToolCallDisposition::Rejected),
+                ..Default::default()
+            });
         let observed = super::stopped_model_stream(&failure).unwrap();
+        assert!(observed.contains("Local records cover 3 of 69 tool requests."));
+        assert!(observed.contains("1 rejected"));
         assert!(observed.contains("Observed tool calls · 1 succeeded · 1 failed"));
         assert!(!observed.contains("0 unconfirmed"));
         assert!(failure.partial.canonical_tool_outcomes().is_none());

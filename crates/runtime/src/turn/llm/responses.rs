@@ -452,7 +452,7 @@ fn result(
 }
 
 fn interrupted_stream(reason: &'static str) -> astra_core::ClassifiedError {
-    let code = if reason == "eof_before_terminal" {
+    let code = if matches!(reason, "eof_before_terminal" | "done_before_terminal") {
         "response_completion_missing"
     } else {
         "response_interrupted"
@@ -971,7 +971,7 @@ pub(super) async fn collect(
                 })?;
                 before_output = before_output && sse_frame_before_output(&block, &parsed.events);
                 if parsed.stream_finished {
-                    return Err(interrupted_stream("eof_before_terminal"));
+                    return Err(interrupted_stream("done_before_terminal"));
                 }
                 for event in parsed.events {
                     // observe_with_usage updates the stored ID. Check continuity
@@ -1161,6 +1161,9 @@ pub(super) async fn collect(
         }
         if failure.kind != astra_core::ErrorKind::Cancelled {
             details["stream_before_output"] = json!(before_output);
+            if details["stream_failure_reason"] == "eof_before_terminal" {
+                details["direct_provider"] = json!(direct_provider);
+            }
             failure = failure.with_details_json(details.to_string());
         }
     }

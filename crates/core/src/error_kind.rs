@@ -942,6 +942,7 @@ pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
             | "invalid_sse"
             | "stream_size_limit"
             | "eof_before_terminal"
+            | "done_before_terminal"
             | "timeout"
             | "connect_error"
             | "request_build"

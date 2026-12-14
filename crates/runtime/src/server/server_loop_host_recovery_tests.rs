@@ -785,9 +785,9 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn responses_without_public_output_get_one_bounded_request_with_no_fake_history() {
-    let stream = |event: Value| ProviderResponse::Stream {
+    let stream = |event: Option<&Value>| ProviderResponse::Stream {
         content_type: "text/event-stream",
-        chunks: vec![format!("data: {event}\n\n").into_bytes()],
+        chunks: event.into_iter().map(|item| format!("data: {item}\n\n").into_bytes()).collect(),
         release_before_chunk: None,
     };
     let interrupted = json!({"type":"response.created", "response":{"id":"resp-1","output":[]}});
@@ -801,15 +801,17 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
         "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]
     }});
     for (first, second) in [
-        (&interrupted, &complete),
-        (&capped, &complete),
-        (&capped, &capped),
-        (&interrupted, &interrupted),
+        (None, Some(&complete)),
+        (None, None),
+        (Some(&interrupted), Some(&complete)),
+        (Some(&capped), Some(&complete)),
+        (Some(&capped), Some(&capped)),
+        (Some(&interrupted), Some(&interrupted)),
     ] {
         let provider = ProviderGateway::start(vec![ProviderScript::new(
             "responses before delivery",
             |request| request.path == "/v1/responses",
-            vec![stream(first.clone()), stream(second.clone())],
+            vec![stream(first), stream(second)],
         )])
         .await;
         let mut execution = test_gateway_execution("unused", Some(2000));
@@ -821,7 +823,7 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
         execution.max_completion_tokens = Some(1024);
         execution.base_url = format!("{}/v1", provider.base_url);
         execution.completions_url_override = None;
-        if first == &capped && second == &complete {
+        if first == Some(&capped) && second == Some(&complete) {
             use astra_services::models::{
                 PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheReuseScopeData,
                 PromptCacheVolatileDeliveryData, PromptCacheVolatilePlacementData,
@@ -858,27 +860,35 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
                 .iter()
                 .all(|item| item["role"] != "assistant")
         );
+        if first.is_none() {
+            assert_eq!(ledger.attempt_count(), 2);
+            let statuses = ledger.dispatched_attempt_statuses();
+            assert_eq!(
+                statuses.iter().filter(|s| **s == astra_services::InferenceTerminalStatus::DeliveryUnknown).count(),
+                if second.is_none() { 2 } else { 1 }
+            );
+        }
         let events = host.take_emitted_events();
         let mut recoveries = events
             .iter()
             .filter(|event| event["code"] == "provider_recovery");
         let recovery = recoveries.next().expect("visible recovery");
         assert!(recoveries.next().is_none());
-        if first == &capped {
+        if first == Some(&capped) {
             assert!(input.to_string().contains("output_cap_continuation"));
             assert!(input.to_string().contains("has_partial_response"));
             assert_eq!(recovery["reason"], "output_limit");
-            if second == &complete {
+            if second == Some(&complete) {
                 assert_eq!(state.total_completion, 1027);
             }
         } else {
             assert_eq!(recovery["error_kind"], "stream_transport");
         }
-        if second == &complete {
+        if second == Some(&complete) {
             assert!(outcome.is_ok(), "{outcome:?}");
             assert!(state.interruption.is_none());
             assert_eq!(state.final_text, "done");
-        } else if second == &capped {
+        } else if second == Some(&capped) {
             let interruption = state.interruption.as_ref().unwrap();
             assert_eq!(interruption.reason.as_deref(), Some("output_limit"));
             assert!(
@@ -890,6 +900,7 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
             );
         } else {
             assert!(outcome.is_err());
+            assert_eq!(state.interruption.as_ref().unwrap().reason.as_deref(), Some("recovery_exhausted"));
             assert!(
                 state
                     .interruption
