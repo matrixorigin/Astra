@@ -112,13 +112,56 @@ fn history_window(
     }
     // A large replay can immediately exhaust the window that triggered
     // compaction. Keep the transcript intact and bound just this page.
-    let max_bytes = max_bytes.min(16 * 1024);
-    let (window, total, next) = read_artifact_window(transcript, offset, max_bytes)?;
+    let max_bytes = if args.get("find").is_some() && args.get("max_bytes").is_none() {
+        2048
+    } else {
+        max_bytes.min(16 * 1024)
+    };
+    // A summary links backwards, whereas byte pagination moves forwards.
+    // Keep the first page focused on that choice before replaying newer logs.
+    let mut page_bytes = max_bytes;
+    let mut hint = "";
+    if args.get("find").is_none() {
+        let remaining = transcript
+            .get(offset..)
+            .ok_or("Invalid UTF-8 history offset")?;
+        let lookahead = CONTEXT_HISTORY_ARTIFACT_URI_PREFIX.len()
+            + CONTEXT_HISTORY_MANIFEST_ID_PREFIX.len()
+            + 64;
+        let end = remaining.floor_char_boundary((max_bytes + lookahead).min(remaining.len()));
+        let prefix = &remaining[..end];
+        for (start, link) in
+            astra_turn_core::cloud::history_summary::context_history_artifact_links(prefix)
+        {
+            if link == handle {
+                continue;
+            }
+            if start >= max_bytes {
+                break;
+            }
+            if start + link.len() > max_bytes {
+                if start == 0 {
+                    return Err(format!(
+                        "Increase max_bytes to at least {} to read this history link",
+                        link.len()
+                    ));
+                }
+                page_bytes = start;
+                break;
+            }
+            if offset == 0 || start == 0 {
+                page_bytes = start + link.len();
+                hint = "For evidence behind a previous summary, read its history link above. The next offset only advances in this transcript. ";
+                break;
+            }
+        }
+    }
+    let (window, total, next) = read_artifact_window(transcript, offset, page_bytes)?;
     let continuation = if next == total {
         "End of transcript.".into()
     } else {
         format!(
-            "Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
+            "{hint}Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
         )
     };
     Ok(format!(
@@ -204,8 +247,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn earlier_link_and_forward_page_do_not_replay_the_same_history() {
+        let older = format!(
+            "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{}",
+            uuid::Uuid::new_v4()
+        );
+        let summary = format!("Recoverable history: {older}");
+        let transcript = format!("{summary} 新しいログ");
+        let split = format!("{}{older} tail", "x".repeat(8190));
+        let before = history_window("current", &split, &json!({}), 0, 8192).unwrap();
+        assert!(before.contains("offset=8190,"));
+        let error = history_window("current", &split, &json!({}), 8190, 8).unwrap_err();
+        assert!(error.contains(&format!("at least {}", older.len())));
+        let linked = history_window("current", &split, &json!({}), 8190, 8192).unwrap();
+        assert!(linked.contains(&older));
+        assert!(linked.contains("previous summary"));
+        let first = history_window("current", &transcript, &json!({}), 0, 8192).unwrap();
+        assert!(first.contains(&summary));
+        assert!(first.contains(&format!("offset={}", summary.len())));
+        assert!(!first.contains("新しいログ"));
+        let next = history_window("current", &transcript, &json!({}), summary.len(), 8192).unwrap();
+        assert!(next.contains(" 新しいログ"));
+        assert!(!next.contains(&older));
+    }
+
+    #[test]
     fn oversized_history_reads_resume_at_the_last_complete_character() {
         let text = format!("{}中receipt", "x".repeat(16 * 1024 - 1));
+        let hit = history_window("history", &text, &json!({"find":"xx"}), 0, 8192).unwrap();
+        assert!(hit.contains("offset=2048, max_bytes=2048"));
         let first = history_window("history", &text, &json!({}), 0, 65536).unwrap();
         assert!(first.contains("offset=16383, max_bytes=16384"));
         assert!(!first.contains("receipt"));

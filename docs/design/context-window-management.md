@@ -146,7 +146,10 @@ typed duplicate references, so a later summary cannot strand earlier evidence.
 It uses the existing bounded artifact format and reader authorization.
 History reads return at most 16 KiB of transcript per page, even when callers
 request more. Follow the returned UTF-8 byte offset or use `find` to locate
-specific evidence without loading the entire transcript.
+specific evidence without loading the entire transcript. A literal search
+returns up to 2 KiB by default, starting at the match.
+An initial page can stop at an earlier history link. Follow the link for older
+evidence or continue from the returned offset for subsequent bytes.
 If summary, storage or reader authority
 is unavailable, history remains intact and the existing context-window error
 reports that the request cannot fit.

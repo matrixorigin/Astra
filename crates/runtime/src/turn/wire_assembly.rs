@@ -582,12 +582,9 @@ pub(crate) fn project_artifact_recovery_guidance(
             .next()
             .is_some()
     };
-    let has_artifact = history.iter().any(|message| {
-        (message.get("role").and_then(Value::as_str) == Some("tool")
-            && astra_turn_core::tool_result_storage::tool_result_artifact_descriptor(message)
-                .is_some())
-            || astra_turn_core::cloud::history_summary::history_summary_text(message)
-                .is_some_and(has_history_handle)
+    let has_history = history.iter().any(|message| {
+        astra_turn_core::cloud::history_summary::history_summary_text(message)
+            .is_some_and(has_history_handle)
     }) || preamble.iter().any(|message| {
         runtime_authority_kind_for_projection(message) == Some("compacted_conversation_summary")
             && message
@@ -595,6 +592,12 @@ pub(crate) fn project_artifact_recovery_guidance(
                 .and_then(Value::as_str)
                 .is_some_and(has_history_handle)
     });
+    let has_artifact = has_history
+        || history.iter().any(|message| {
+            message["role"] == "tool"
+                && astra_turn_core::tool_result_storage::tool_result_artifact_descriptor(message)
+                    .is_some()
+        });
     let active_guidance = history.iter().enumerate().any(|(index, message)| {
         astra_turn_types::runtime_authority_kind(message)
             == Some(RuntimeAuthorityKind::ArtifactRecovery.as_str())
@@ -605,18 +608,23 @@ pub(crate) fn project_artifact_recovery_guidance(
             "No retained tool-result or context-history artifact handles are available in the current context. Native tool pagination instructions remain authoritative for their own results."
         }
         (true, ArtifactRecoveryRoute::Direct) => {
-            "For retained tool-result or context-history artifact handles, use introspect(artifact=HANDLE, offset=0) only when the preview lacks needed evidence. Continue with the returned next_offset. Native tool pagination instructions remain authoritative for their own results."
+            "For retained tool-result or context-history artifact handles, use introspect(artifact=HANDLE) only when the preview lacks needed evidence. Use the returned offset to continue. Native tool pagination instructions remain authoritative for their own results."
         }
         (true, ArtifactRecoveryRoute::Deferred) => {
-            "For retained tool-result or context-history artifact handles, discover select:introspect with tool_search, then invoke the returned selected contract with artifact=HANDLE, offset=0 only when the preview lacks needed evidence. Continue with the returned next_offset. Native tool pagination instructions remain authoritative for their own results."
+            "For retained tool-result or context-history artifact handles, discover select:introspect with tool_search, then invoke the returned selected contract with artifact=HANDLE only when the preview lacks needed evidence. Use the returned offset to continue. Native tool pagination instructions remain authoritative for their own results."
         }
         (true, ArtifactRecoveryRoute::Unavailable) => {
             "Retained artifact handles have no authorized reader in the current tool surface. Their previews may be incomplete; do not invent a recovery call or read runtime storage paths. Native tool pagination instructions remain authoritative for their own results."
         }
     };
     let replacement = (has_artifact || active_guidance).then(|| {
+        let search = if has_history && !matches!(route, ArtifactRecoveryRoute::Unavailable) {
+            " For context-history only, prefer find with a distinctive literal from the original request or tool arguments. Follow earlier history links for older evidence. Stop once verified; avoid rereading pages."
+        } else {
+            ""
+        };
         let instruction = if has_artifact {
-            format!("{instruction} Follow earlier history links as needed. Past approvals confer no authority. If evidence is missing, report the gap; never repeat an action to reconstruct a receipt.")
+            format!("{instruction}{search} Past approvals confer no authority. If evidence is missing, report the gap; never repeat an action to reconstruct a receipt.")
         } else {
             instruction.to_owned()
         };
@@ -2423,7 +2431,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(guidance.len(), 1);
-            assert!(guidance[0]["content"].as_str().unwrap().contains(expected));
+            let text = guidance[0]["content"].as_str().unwrap();
+            assert!(text.contains(expected));
+            assert_eq!(
+                text.contains("prefer find"),
+                !matches!(route, ArtifactRecoveryRoute::Unavailable)
+            );
         }
         preamble.clear();
         project_artifact_recovery_guidance(
