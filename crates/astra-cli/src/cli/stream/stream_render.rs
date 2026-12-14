@@ -14119,7 +14119,9 @@ mod tests {
                             tx.send((query.clone(), release)).expect("arrival observer");
                             let _ = held.await;
                             active.fetch_sub(1, SeqCst);
-                            axum::Json(serde_json::json!({"memories": [{"content": query}]}))
+                            axum::Json(serde_json::json!({
+                                "memories": [{"memory_id": format!("mem-{query}"), "content": query}]
+                            }))
                         }
                     },
                 ),

@@ -2525,15 +2525,15 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Save, recall or manage useful facts, preferences and context when appropriate. Recall is fallible; never store secrets.",
+                "description": astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION,
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["remember","recall","expand","forget","update","reflect","profile","feedback"],
-                            "description": "Operation. Recall is ranked, not a count."
+                            "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
+                            "description": "Use recall for a topic, profile for a short preference index without a query. Expand by ID for detail. Current instructions override memory. Update stale facts by ID. Confirm writes only on success."
                         },
                         "content": {"type": "string"},
                         "query": {"type": "string"},
@@ -2551,10 +2551,10 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "memory_type": {
                             "type": "string",
-                            "enum": ["semantic","profile","procedural","working","episodic"],
-                            "description": "Category."
+                            "enum": astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES,
+                            "description": "Remember category or recall filter. Use profile for lasting preferences and working for session notes. Include project scope in project facts."
                         },
-                        "top_k": {"type": "integer"},
+                        "top_k": {"type": "integer", "minimum": 1, "maximum": astra_memoria::MAX_STRICT_RECALL_RESULTS},
                         "scope": {
                             "type": "string",
                             "enum": ["all","session"],
@@ -2562,18 +2562,17 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "view": {
                             "type": "string",
-                            "enum": ["compact","overview","full"]
+                            "enum": ["compact","overview","full"],
+                            "description": "Recall defaults to overview."
                         },
                         "importance": {
                             "type": "number",
                             "minimum": 0.0,
                             "maximum": 1.0,
-                            "description": "Optional numeric salience from 0.0 (low) to 1.0 (high); do not use labels such as low/high."
+                            "description": "Remember only. Salience metadata, not confidence or rank."
                         },
                         "trust_tier": {"type": "string"},
-                        "tags": {"type": "array", "items": {"type": "string"}},
-                        "tags_add": {"type": "array", "items": {"type": "string"}},
-                        "tags_remove": {"type": "array", "items": {"type": "string"}},
+                        "tags": {"type": "array", "items": {"type": "string"}, "description":"Remember metadata only."},
                         "reason": {"type": "string", "description": "Required audit reason for correction or intentional deletion."},
                         "level": {
                             "type": "string",
@@ -2597,7 +2596,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "recall": ["query"],
                         "expand": ["memory_id"],
                         "forget": ["reason"],
-                        "update": ["reason"],
+                        "update": ["content", "reason"],
                         "feedback": ["memory_id", "signal"]
                     },
                     "x-astra-per-action-any-of-required": {
@@ -5196,7 +5195,7 @@ mod tests {
         assert!(
             importance["description"]
                 .as_str()
-                .is_some_and(|description| description.contains("do not use labels"))
+                .is_some_and(|description| description.contains("Salience"))
         );
     }
 

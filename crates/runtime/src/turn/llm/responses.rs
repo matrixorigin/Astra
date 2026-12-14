@@ -1,7 +1,8 @@
 //! Responses execution under the ordinary inference-attempt owner.
 use super::*;
 use astra_core::model_wire::responses::{
-    ResponseAccumulator, ResponseOutput, ResponsesStreamError,
+    ResponseAccumulator, ResponseOutput, ResponsesStreamError, recognized_stream_diagnostic,
+    temporary_server_error_code,
 };
 
 #[cfg(test)]
@@ -452,25 +453,12 @@ fn result(
 }
 
 fn interrupted_stream(reason: &'static str) -> astra_core::ClassifiedError {
-    let code = if reason == "eof_before_terminal" {
+    let code = if matches!(reason, "eof_before_terminal" | "done_before_terminal") {
         "response_completion_missing"
     } else {
         "response_interrupted"
     };
     attach_provider_stream_event(error(astra_core::ErrorKind::StreamTransport, code), reason)
-}
-
-/// Recognized provider error codes are returned as machine-owned literals so
-/// diagnostics never forward arbitrary strings from an untrusted stream.
-fn temporary_server_error_code(code: &str) -> Option<&'static str> {
-    Some(match code {
-        "server_error" => "server_error",
-        "internal_server_error" => "internal_server_error",
-        "upstream_error" => "upstream_error",
-        "overloaded_error" => "overloaded_error",
-        "api_error" => "api_error",
-        _ => return None,
-    })
 }
 
 fn stream_error_statuses(event: &Value) -> impl Iterator<Item = &Value> {
@@ -544,37 +532,30 @@ fn classify_stream_failure(
     )
 }
 
-fn recognized_stream_diagnostic(value: &str) -> Option<&'static str> {
-    temporary_server_error_code(value)
-        .or_else(|| astra_core::model_wire::responses::provider_error(value).map(|(code, _)| code))
-        .or_else(|| {
-            astra_core::error_kind::provider_access_code_kind(value)
-                .map(astra_core::ErrorKind::as_str)
-        })
-}
-
-/// Never log a failed response body. It can contain partial model output,
-/// echoed input or provider prose alongside the error.
-fn log_stream_rejection(
+fn stream_rejection_diagnostics(
     route: &LlmExecutionRoute<'_>,
     lease: Option<&astra_services::chatgpt::CredentialLease>,
     request_id: Option<&str>,
     event: &Value,
-) {
-    if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
-        return;
-    }
+) -> (Option<String>, Option<String>) {
     let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()), false);
-    let error = event
-        .pointer("/response/error")
-        .or_else(|| event.get("error"))
-        .unwrap_or(event);
     let field = |key: &str| {
-        error[key]
-            .as_str()
-            .and_then(recognized_stream_diagnostic)
-            .and_then(|value| project(value, 128))
+        [
+            event.pointer("/response/error"),
+            event.get("error"),
+            Some(event),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|error| error[key].as_str())
+        .and_then(recognized_stream_diagnostic)
+        .and_then(|value| project(value, 128))
     };
+    let code = field("code");
+    let kind = field("type");
+    if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
+        return (code, kind);
+    }
     let event_type = match event["type"].as_str() {
         Some("error") => "error",
         Some("response.failed") => "response.failed",
@@ -587,10 +568,11 @@ fn log_stream_rejection(
         target: "astra_runtime::llm_client",
         provider_request_id = safe_request_id.as_deref().unwrap_or(""),
         event_type,
-        upstream_code = field("code").as_deref().unwrap_or("<unavailable>"),
-        upstream_type = field("type").as_deref().unwrap_or("<unavailable>"),
+        upstream_code = code.as_deref().unwrap_or("<unavailable>"),
+        upstream_type = kind.as_deref().unwrap_or("<unavailable>"),
         "Responses stream reported a provider error"
     );
+    (code, kind)
 }
 
 fn only_fields(value: &Value, allowed: &[&str]) -> bool {
@@ -909,6 +891,7 @@ pub(super) async fn collect(
     let mut reported_usage = serde_json::Map::new();
     let mut latest_usage = None;
     let mut rejected = false;
+    let mut diagnostics = (None, None);
     let mut before_output = true;
     let mut frames = SseBlankLineUtf8Buf::new();
     let mut stream = response.bytes_stream().fuse();
@@ -971,7 +954,7 @@ pub(super) async fn collect(
                 })?;
                 before_output = before_output && sse_frame_before_output(&block, &parsed.events);
                 if parsed.stream_finished {
-                    return Err(interrupted_stream("eof_before_terminal"));
+                    return Err(interrupted_stream("done_before_terminal"));
                 }
                 for event in parsed.events {
                     // observe_with_usage updates the stored ID. Check continuity
@@ -1036,7 +1019,8 @@ pub(super) async fn collect(
                                 rejected = true;
                             }
                             if matches!(failure, ResponsesStreamError::Provider(_)) {
-                                log_stream_rejection(route, lease, request_id, &event);
+                                diagnostics =
+                                    stream_rejection_diagnostics(route, lease, request_id, &event);
                             }
                             let classified =
                                 classify_stream_failure(&event, &failure, direct_provider);
@@ -1161,6 +1145,21 @@ pub(super) async fn collect(
         }
         if failure.kind != astra_core::ErrorKind::Cancelled {
             details["stream_before_output"] = json!(before_output);
+            if details["code"] == "provider_failed"
+                && (diagnostics.0.as_deref() == Some("invalid_request_error")
+                    || diagnostics.1.as_deref() == Some("invalid_request_error"))
+            {
+                failure.message = "The model provider reported an invalid request. Check the selected model and its settings before retrying.".into();
+            }
+            if let Some(code) = diagnostics.0 {
+                details["upstream_code"] = code.into();
+            }
+            if let Some(kind) = diagnostics.1 {
+                details["upstream_type"] = kind.into();
+            }
+            if details["stream_failure_reason"] == "eof_before_terminal" {
+                details["direct_provider"] = json!(direct_provider);
+            }
             failure = failure.with_details_json(details.to_string());
         }
     }

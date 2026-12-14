@@ -274,41 +274,6 @@ fn fmt_mo_tool(name: &str, obj: &Map<String, Value>) -> Option<String> {
     }
 }
 
-fn fmt_memory_tool(name: &str, obj: &Map<String, Value>) -> Option<String> {
-    // `memory` is the single consolidated tool; the `action` field picks
-    // a v2 cognitive verb (remember / recall / expand / forget / update /
-    // focus / reflect / profile / feedback).
-    if name != "memory" {
-        return None;
-    }
-    let action = obj.get("action").and_then(|v| v.as_str()).unwrap_or("");
-    match action {
-        "recall" => obj
-            .get("query")
-            .and_then(|v| v.as_str())
-            .map(|q| truncate_str(q, 50)),
-        "remember" => obj
-            .get("content")
-            .and_then(|v| v.as_str())
-            .map(|content| truncate_str(content, 50)),
-        "forget" => obj
-            .get("memory_id")
-            .and_then(|v| v.as_str())
-            .or_else(|| obj.get("topic").and_then(|v| v.as_str()))
-            .map(|t| truncate_str(t, 40)),
-        "update" | "expand" | "feedback" => obj
-            .get("memory_id")
-            .and_then(|v| v.as_str())
-            .map(|memory_id| truncate_str(memory_id, 40)),
-        "focus" => obj
-            .get("focus_value")
-            .or_else(|| obj.get("value"))
-            .and_then(|v| v.as_str())
-            .map(|v| truncate_str(v, 40)),
-        _ => None,
-    }
-}
-
 fn fmt_utility_tool(name: &str, obj: &Map<String, Value>) -> Option<String> {
     match name {
         "ask_user" => obj
@@ -560,7 +525,10 @@ pub fn tool_call_detail(name: &str, args: &Value) -> Option<String> {
         ToolDisplayCategory::Git => None,
         ToolDisplayCategory::Code => fmt_code_tool(name, obj),
         ToolDisplayCategory::Mo => fmt_mo_tool(name, obj),
-        ToolDisplayCategory::Memory => fmt_memory_tool(name, obj),
+        ToolDisplayCategory::Memory => {
+            use crate::tool::policy::preview::{PreviewStyle, render_preview};
+            Some(render_preview(name, args, PreviewStyle::Concise, 60))
+        }
         ToolDisplayCategory::Utility => fmt_utility_tool(name, obj),
         ToolDisplayCategory::Other => fmt_default(obj),
     }
@@ -1012,39 +980,12 @@ mod tests {
     }
 
     #[test]
-    fn tool_call_detail_memory_recall_shows_query() {
+    fn memory_detail_uses_the_same_discreet_preview_as_interactive_calls() {
         let detail = tool_call_detail(
             "memory",
-            &json!({"action": "recall", "query": "memoria repo"}),
+            &json!({"action":"remember","memory_type":"profile","content":"private note"}),
         );
-        assert_eq!(detail.as_deref(), Some("memoria repo"));
-    }
-
-    #[test]
-    fn tool_call_detail_memory_forget_shows_target() {
-        let detail = tool_call_detail(
-            "memory",
-            &json!({"action": "forget", "topic": "renderer drift"}),
-        );
-        assert_eq!(detail.as_deref(), Some("renderer drift"));
-    }
-
-    #[test]
-    fn tool_call_detail_memory_update_shows_id() {
-        let detail = tool_call_detail(
-            "memory",
-            &json!({"action": "update", "memory_id": "mem-123"}),
-        );
-        assert_eq!(detail.as_deref(), Some("mem-123"));
-    }
-
-    #[test]
-    fn tool_call_detail_memory_focus_shows_value() {
-        let detail = tool_call_detail(
-            "memory",
-            &json!({"action": "focus", "focus_value": "oauth"}),
-        );
-        assert_eq!(detail.as_deref(), Some("oauth"));
+        assert_eq!(detail.as_deref(), Some("Saving memory: profile"));
     }
 
     #[test]

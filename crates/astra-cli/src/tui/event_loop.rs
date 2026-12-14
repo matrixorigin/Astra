@@ -1375,7 +1375,7 @@ enum MemoryReadEffect {
     },
     Show(Result<serde_json::Value, String>),
     Search {
-        query: String,
+        args: crate::cli::cli_config::cli_args::MemorySearchArgs,
         result: Result<Vec<serde_json::Value>, String>,
     },
 }
@@ -1849,35 +1849,6 @@ fn load_session_picker() -> crate::tui::session_picker::SessionDiscovery {
         crate::tui::session_picker::FsSessionSource::new(),
         50,
     )
-}
-
-async fn load_memory_search(
-    api: &astra_thin_client::ThinClient,
-    token: &str,
-    query: &str,
-    top_k: usize,
-) -> Result<Vec<serde_json::Value>, String> {
-    let payload = serde_json::json!({
-        "query": query,
-        "top_k": top_k,
-    });
-    let response = api
-        .post_memory_search_json(token, &payload)
-        .await
-        .map_err(|error| format!("Memory unreachable: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "Memory search failed: {}",
-            crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
-        ));
-    }
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("Memory search response failed: {error}"))?;
-    serde_json::from_str(&body).map_err(|_| "Failed to parse memory results.".to_string())
 }
 
 fn dispatch_work_continue(
@@ -2520,12 +2491,13 @@ fn dispatch_slash_background_read(
                         Ok(token) => slash_memory::load_memory_detail(&read.api, &token, &id).await,
                         Err(error) => Err(error),
                     }),
-                    MemoryReadRequest::Search { query, top_k } => {
+                    MemoryReadRequest::Search(args) => {
+                        let query = args.query.join(" ");
                         let result = match read.token().await {
-                            Ok(token) => load_memory_search(&read.api, &token, &query, top_k).await,
+                            Ok(token) => slash_memory::load_memory_search(&read.api, &token, &query, args.memory_type.as_deref(), 20).await,
                             Err(error) => Err(error),
                         };
-                        MemoryReadEffect::Search { query, result }
+                        MemoryReadEffect::Search { args, result }
                     }
                 };
                 SlashBackgroundReadEffect::Memory { scope: read.scope, result }
@@ -2611,21 +2583,8 @@ fn apply_memory_read_effect(
         },
         MemoryReadEffect::Show(result) => match result {
             Ok(memory) => {
-                let Some(id) = crate::cli::slash::slash_memory::memory_result_id(&memory) else {
-                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
-                        "Memory details are missing an ID.",
-                    ));
-                    return;
-                };
-                let Some(content) = memory.get("content").and_then(serde_json::Value::as_str)
-                else {
-                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
-                        "Memory details are missing content.",
-                    ));
-                    return;
-                };
                 show_read_panel(
-                    Box::new(slash_dispatch::memory_detail_view(id, content, None)),
+                    Box::new(slash_dispatch::memory_detail_view(&memory, None)),
                     "/memory show",
                     bottom_pane,
                     chat_widget,
@@ -2635,7 +2594,7 @@ fn apply_memory_read_effect(
                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
             }
         },
-        MemoryReadEffect::Search { query, result } => match result {
+        MemoryReadEffect::Search { args, result } => match result {
             Err(error) => {
                 chat_widget
                     .commit_concurrent_system(history_cell::system::SystemCell::error(error));
@@ -2646,7 +2605,7 @@ fn apply_memory_read_effect(
                 ));
             }
             Ok(memories) => {
-                show_memory_browser(memories, Some(&query), None, bottom_pane, chat_widget)
+                show_memory_browser(memories, Some(&args), None, bottom_pane, chat_widget)
             }
         },
     }
@@ -2654,7 +2613,7 @@ fn apply_memory_read_effect(
 
 fn show_memory_browser(
     memories: Vec<serde_json::Value>,
-    query: Option<&str>,
+    search: Option<&crate::cli::cli_config::cli_args::MemorySearchArgs>,
     page: Option<(
         crate::cli::cli_config::cli_args::MemoryListArgs,
         Option<String>,
@@ -2670,27 +2629,22 @@ fn show_memory_browser(
     let reopen = page
         .as_ref()
         .map(|(args, _)| memory_list_command(args, args.cursor.as_deref()))
-        .or_else(|| query.map(|q| format!("/memory search {q}")))
+        .or_else(|| search.map(memory_search_command))
         .unwrap_or_else(|| "/memory".into());
-    for memory in &memories {
-        let content = memory
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("?");
-        let Some(id) = crate::cli::slash::slash_memory::memory_result_id(memory) else {
+    for memory in memories {
+        let Some(id) = crate::cli::slash::slash_memory::memory_result_id(&memory) else {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
                 "Memory service returned a record without an ID",
             ));
             return;
         };
         items.push(SelectionItem {
-            name: crate::cli::slash::slash_memory::format_memory_entry_line(memory),
+            name: crate::cli::slash::slash_memory::format_memory_entry_line(&memory),
             description: Some(format!("id:{}", id.chars().take(8).collect::<String>())),
             is_current: false,
         });
         results.push(ViewResult::Memory(MemorySelection {
-            memory_id: id.to_string(),
-            content: content.to_string(),
+            memory,
             reopen: reopen.clone(),
         }));
     }
@@ -2707,7 +2661,7 @@ fn show_memory_browser(
         )));
     }
     if items.is_empty() {
-        let message = if query.is_some() {
+        let message = if search.is_some() {
             "No matching memories. Try a shorter query or /memory list."
         } else {
             "No memories on this page. Use /memory list to start from the first page."
@@ -2719,8 +2673,11 @@ fn show_memory_browser(
         "Memory — {visible} result{}",
         if visible == 1 { "" } else { "s" }
     );
-    if let Some(query) = query {
-        header.push_str(&format!(" for: {query}"));
+    if let Some(args) = search {
+        if let Some(kind) = &args.memory_type {
+            header.push_str(&format!(" · {kind}"));
+        }
+        header.push_str(&format!(" for {}", args.query.join(" ")));
     }
     show_read_panel(
         Box::new(
@@ -2735,6 +2692,18 @@ fn show_memory_browser(
         bottom_pane,
         chat_widget,
     );
+}
+
+fn memory_search_command(args: &crate::cli::cli_config::cli_args::MemorySearchArgs) -> String {
+    let mut command = String::from("/memory search");
+    if let Some(kind) = &args.memory_type {
+        command.push_str(&format!(" --type {}", shell_words::quote(kind)));
+    } else {
+        command.push_str(" --");
+    }
+    command.push(' ');
+    command.push_str(&args.query.join(" "));
+    command
 }
 
 fn memory_list_command(
@@ -16823,6 +16792,7 @@ mod tests {
                 session_id: "session-1".into(),
                 attachment_epoch: epoch,
                 request: astra_server_types::CompactSessionRequest {
+                    memory_disabled: false,
                     client_action_id: uuid::Uuid::new_v4(),
                     model_selection: Some(astra_turn_types::ModelSelection {
                         offering_id: "selected".into(),
@@ -16894,6 +16864,7 @@ mod tests {
             &owner,
             "session-1",
             astra_server_types::CompactSessionRequest {
+                memory_disabled: false,
                 client_action_id: uuid::Uuid::new_v4(),
                 model_selection: Some(astra_turn_types::ModelSelection {
                     offering_id: "selected".into(),
@@ -32509,12 +32480,15 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn background_memory_search_projects_a_typed_payload_into_the_browser() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
         let mut bottom_pane = BottomPane::new();
         let mut widget = chat_widget::ChatWidget::new("session-memory");
         let payload = vec![serde_json::json!({
             "memory_id": "mem-123456789",
             "content": "The user prefers concise review summaries.",
-            "memory_type": "preference",
+            "memory_type": "profile",
+            "extra_metadata": {"tags":["review"],"importance":0.9},
             "score": 0.94,
         })];
 
@@ -32527,7 +32501,10 @@ mod tests {
                     attachment_epoch: 0,
                 }),
                 result: MemoryReadEffect::Search {
-                    query: "review preferences".into(),
+                    args: crate::cli::cli_config::cli_args::MemorySearchArgs {
+                        memory_type: Some("profile".into()),
+                        query: vec!["review preferences".into()],
+                    },
                     result: Ok(payload),
                 },
             },
@@ -32538,8 +32515,31 @@ mod tests {
 
         assert!(bottom_pane.has_active_view());
         let rendered = render_bottom_pane_text(&bottom_pane, 100, 12);
-        assert!(rendered.contains("review preferences"), "{rendered}");
+        assert!(
+            rendered.contains("profile for review preferences"),
+            "{rendered}"
+        );
         assert!(rendered.contains("mem-123"), "{rendered}");
+        let BottomPaneAction::ViewCompleted {
+            result: Some(bottom_pane::view::ViewResult::Memory(selected)),
+            ..
+        } = bottom_pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected a memory selection");
+        };
+        assert_eq!(
+            selected.reopen,
+            "/memory search --type profile review preferences"
+        );
+        slash_dispatch::handle_display_view_result(
+            bottom_pane::view::ViewResult::Memory(selected),
+            &mut bottom_pane,
+        );
+        let detail = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(
+            detail.contains("tags: review") && detail.contains("importance: 0.9"),
+            "{detail}"
+        );
         assert!(
             widget.history().is_empty(),
             "opening a panel should not add chat messages"

@@ -1414,19 +1414,21 @@ mod tests {
     #[test]
     fn provider_response_evidence_survives_terminal_replay_without_private_details() {
         let error = astra_core::ClassifiedError::new(
-            astra_core::ErrorKind::Unknown,
+            astra_core::ErrorKind::StreamTransport,
             "The model provider reported an incomplete response.",
         )
         .with_details_json(
             serde_json::json!({
                 "source":"responses", "provider_response_observed":true,
                 "http_status":200, "request_id":"req_0123456789abcdef",
-                "stream_failure_reason":"provider_incomplete_event",
+                "stream_failure_reason":"eof_before_terminal","recovery_block":"recovery_exhausted",
                 "partial_reasoning":"private reasoning", "provider_body":"private body"
             })
             .to_string(),
         );
         let mut stored = failed_receipt();
+        stored.receipt.error_kind = Some(error.kind);
+        stored.receipt.error_code = Some(error.kind.as_str().into());
         stored.receipt.error_metadata = ModelErrorMetadata::from_error(&error);
         stored.receipt.error_hash =
             CanonicalRunTerminalReceipt::error_hash(Some(&error.to_string()));
@@ -1440,7 +1442,7 @@ mod tests {
         let public = transform_run_event_for_client(events[0].clone());
         assert_eq!(public["provider_http_status"], 200);
         assert_eq!(public["provider_request_id"], "req_0123456789abcdef");
-        assert_eq!(public["stream_failure_reason"], "provider_incomplete_event");
+        assert_eq!(public["stream_failure_reason"], "eof_before_terminal");
         assert_eq!(public["error"], error.to_string());
         let replay_after_error = restored
             .receipt
@@ -1449,12 +1451,12 @@ mod tests {
         let finished = transform_run_event_for_client(replay_after_error[0].clone());
         assert_eq!(finished["type"], "run_finished");
         assert_eq!(finished["provider_http_status"], 200);
-        assert_eq!(
-            finished["stream_failure_reason"],
-            "provider_incomplete_event"
-        );
+        assert_eq!(finished["stream_failure_reason"], "eof_before_terminal");
 
+        assert_eq!(public["recovery_block"], "recovery_exhausted");
+        assert_eq!(finished["recovery_block"], "recovery_exhausted");
         for (field, value) in [
+            ("recovery_block", serde_json::json!("private upstream text")),
             ("provider_http_status", serde_json::json!(600)),
             ("provider_request_id", serde_json::json!("sk-private")),
             (
@@ -1466,6 +1468,20 @@ mod tests {
             corrupt["receipt"]["error_metadata"][field] = value;
             assert!(CommittedRunTerminalReceipt::decode(&corrupt.to_string(), 2).is_err());
         }
+        let deadline =
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::ProviderDeadline, "deadline")
+                .with_details_json(
+                    serde_json::json!({"recovery_block":"missing_stream_evidence",
+                "http_status":200,"request_id":"req_0123456789abcdef"})
+                    .to_string(),
+                );
+        let facts = ModelErrorMetadata::from_error(&deadline).unwrap();
+        assert_eq!(
+            serde_json::Value::Object(facts.wire_fields()),
+            serde_json::json!({
+                "source":"provider_recovery", "recovery_block":"missing_stream_evidence"
+            })
+        );
         let unobserved = astra_core::ClassifiedError::new(astra_core::ErrorKind::Unknown, "failed")
             .with_details_json(
                 serde_json::json!({"http_status":200, "request_id":"req_0123456789abcdef"})
