@@ -24300,8 +24300,9 @@ mod tests {
                     {"memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
                     {"memory_id":"pref-2","memory_type":"profile","content":"password: private-fixture"},
                     {"memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
-                    {"memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."}
-                ],"next_cursor":null}))
+                    {"memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
+                    {"memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
+                ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
             }
         ));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -24359,6 +24360,11 @@ mod tests {
             let messages = requests[index].body["messages"].to_string();
             assert_eq!(
                 messages.contains("Saved preference excerpt: Use a saffron heading."),
+                index == 0
+            );
+            assert_eq!(messages.contains("More preferences available"), index == 0);
+            assert_eq!(
+                messages.contains("Astra reviews: check the rollout plan."),
                 index == 0
             );
             assert!(!messages.contains("private-fixture"));

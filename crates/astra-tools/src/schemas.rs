@@ -2533,10 +2533,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
-                            "description": "Use recall for a topic, profile for a short preference index without a query. Expand by ID for detail. Current instructions override memory. Update stale facts by ID. Confirm writes only on success."
+                            "description": "Profile lists preferences without a query. Expand by ID. Current instructions win. Confirm only completed writes."
                         },
-                        "content": {"type": "string"},
+                        "content": {"type": "string", "description": "Lead with topic and scope. Include rationale."},
                         "query": {"type": "string"},
+                        "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
                         "memory_id": {"type": "string", "description": "Exact opaque ID from evidence; never invent."},
                         "memory_ids": {
                             "type": "array",
@@ -2552,13 +2553,13 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "memory_type": {
                             "type": "string",
                             "enum": astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES,
-                            "description": "Remember category or recall filter. Use profile for lasting preferences and working for session notes. Include project scope in project facts."
+                            "description": "Remember or recall filter. Profile for preferences, working for session notes."
                         },
                         "top_k": {"type": "integer", "minimum": 1, "maximum": astra_memoria::MAX_STRICT_RECALL_RESULTS},
                         "scope": {
                             "type": "string",
                             "enum": ["all","session"],
-                            "description": "Recall scope: all is owner-scoped; session is strict current-session isolation."
+                            "description": "Recall within account or current session."
                         },
                         "view": {
                             "type": "string",
@@ -2573,7 +2574,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "trust_tier": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}, "description":"Remember metadata only."},
-                        "reason": {"type": "string", "description": "Required audit reason for correction or intentional deletion."},
+                        "reason": {"type": "string", "description": "Required for update and forget."},
                         "level": {
                             "type": "string",
                             "enum": ["abstract","overview","detail","linked"],
@@ -2582,7 +2583,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "signal": {
                             "type": "string",
                             "enum": ["useful","irrelevant","outdated","wrong"],
-                            "description": "Attributed quality evidence: outdated means once-valid but stale; wrong means false."
+                            "description": "Outdated means once valid, wrong means false."
                         },
                         "context": {"type": "string"},
                         "agent_type": {

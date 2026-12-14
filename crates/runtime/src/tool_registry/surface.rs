@@ -379,6 +379,8 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
     let Some(function) = schema.get_mut("function").and_then(Value::as_object_mut) else {
         return schema;
     };
+    let resident_memory_action =
+        |action: &str| matches!(action, "remember" | "recall" | "profile" | "expand");
     let (resident_fields, description) = match name {
         "bash" => (
             &[
@@ -464,8 +466,17 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             "Session history; no live prerequisite. Exact run: Explain.",
         ),
         "memory" => (
-            &["action", "content", "query", "memory_type", "scope"][..],
-            "remember/recall useful durable context, including preferences and decisions. Current instructions and verified facts override memory.",
+            &[
+                "action",
+                "content",
+                "query",
+                "memory_type",
+                "scope",
+                "memory_id",
+                "cursor",
+                "view",
+            ][..],
+            "Recall by project/topic. scope is recall-only. Browse profile (cursor=next_cursor), expand by memory_id. Save lasting preferences as profile, project decisions with project in content, session notes as working. Avoid duplicates. Select full memory to update by ID or forget. Current instructions and verified facts win. Never store secrets.",
         ),
         "read_file" => (&["path", "start_line", "end_line", "outline"][..], "Read."),
         "list_dir" => (&["path", "depth"][..], "List."),
@@ -564,10 +575,12 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             serde_json::json!(["path", "old_str", "new_str"]),
         );
     } else if name == "memory" {
-        parameters.insert(
-            "x-astra-per-action-required".to_string(),
-            serde_json::json!({"remember": ["content"], "recall": ["query"]}),
-        );
+        if let Some(required) = parameters
+            .get_mut("x-astra-per-action-required")
+            .and_then(Value::as_object_mut)
+        {
+            required.retain(|action, _| resident_memory_action(action));
+        }
         parameters.remove("x-astra-per-action-any-of-required");
     }
     // The projected schema is the exact provider authority for a resident
@@ -586,12 +599,12 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
     };
     properties.retain(|field, _| resident_fields.contains(&field.as_str()));
     if name == "memory"
-        && let Some(action) = properties.get_mut("action").and_then(Value::as_object_mut)
+        && let Some(actions) = properties
+            .get_mut("action")
+            .and_then(|action| action.get_mut("enum"))
+            .and_then(Value::as_array_mut)
     {
-        action.insert(
-            "enum".to_string(),
-            serde_json::json!(["remember", "recall"]),
-        );
+        actions.retain(|action| action.as_str().is_some_and(resident_memory_action));
     }
     if name == "agent"
         && let Some(action) = properties.get_mut("action").and_then(Value::as_object_mut)

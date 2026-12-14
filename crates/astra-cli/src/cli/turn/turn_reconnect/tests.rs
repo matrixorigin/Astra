@@ -8,6 +8,20 @@ use wiremock::{
 };
 
 #[test]
+fn replayed_memory_completion_shows_only_the_receipt() {
+    let events = recovered_tool_completion_events(&json!({
+        "type":"tool_call_end","call_id":"save","tool":"memory",
+        "arguments":{"action":"remember","content":"private"},
+        "result":json!({"status":"completed","memory_id":"p1","content":"private"}).to_string(),
+        "success":true
+    }));
+    assert!(matches!(events.as_slice(),
+        [StreamEvent::ToolCompleted { description, output: None, output_summary: None, .. }]
+        if description == "Saved memory · /memory"
+    ));
+}
+
+#[test]
 fn replayed_agent_completion_reconciles_the_task_cell() {
     let event = json!({
         "type":"tool_call_end",

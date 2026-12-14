@@ -670,7 +670,7 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
         .expect("memory properties");
     assert_eq!(
         memory_properties["action"]["enum"],
-        serde_json::json!(["remember", "recall"])
+        serde_json::json!(["remember", "recall", "expand", "profile"])
     );
     assert!(memory_properties.contains_key("content"));
     assert!(memory_properties.contains_key("query"));
@@ -678,7 +678,22 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
         memory_properties["scope"]["enum"],
         serde_json::json!(["all", "session"])
     );
-    assert!(!memory_properties.contains_key("memory_id"));
+    for args in [
+        json!({"action":"profile","cursor":"a".repeat(32)}),
+        json!({"action":"recall","query":"repository conventions","view":"compact"}),
+        json!({"action":"expand","memory_id":"p1"}),
+    ] {
+        astra_tools::schemas::validate_tool_arguments_against_schema("memory", &args, memory)
+            .unwrap();
+    }
+    assert!(
+        astra_tools::schemas::validate_tool_arguments_against_schema(
+            "memory",
+            &json!({"action":"expand"}),
+            memory,
+        )
+        .is_err()
+    );
 
     let agent = find(&resident, "agent");
     let agent_params = &agent["function"]["parameters"];
@@ -1082,7 +1097,15 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     let description = find(&resident, "memory")["function"]["description"]
         .as_str()
         .unwrap();
-    assert!(description.contains("remember/recall"));
+    for guidance in [
+        "profile",
+        "expand",
+        "scope is recall-only",
+        "Current instructions and verified facts win",
+        "Never store secrets",
+    ] {
+        assert!(description.contains(guidance), "missing {guidance}");
+    }
 
     let resident_reflect = json!({
         "question": "What durable evidence explains the last failed turn?"

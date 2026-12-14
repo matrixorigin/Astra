@@ -122,10 +122,23 @@ to a non-working type skips working-memory reconciliation. Both the terminal
 and the CLI support this filter, for example `/memory search --type profile review`
 or `astra memory search --type profile review`.
 
+Start a durable note with its topic and scope so the preview is useful.
+Preserve why a decision was made. The `scope` filter applies to recall.
+A `remember` call with `scope` is rejected before writing. Use
+`memory_type=working` for session notes. When a user revises existing guidance,
+correct the relevant record by ID and use the returned ID for later actions.
+A correction may replace the original identity. Previously delivered excerpts
+remain historical evidence in that conversation.
+
 When preferences matter but there is no specific search term, the model can
 request `profile`. One authorized list read returns up to five profile IDs and
-96-character excerpts. `has_more` flags a partial index. Use typed recall for
-a particular topic and expand by ID for details. Passing a query to `profile`
+96-character excerpts. A partial page includes `has_more` and `next_cursor`.
+Use `profile` with that cursor only when another page is needed. Each page
+checks the current read grant. The cursor must match the last returned ID.
+The opening hint mentions continuation only on that entry. Neither path
+follows a cursor automatically. For a known topic use typed recall with the
+project and topic in the query, then expand the relevant IDs. Project names
+guide relevance within the account and do not enforce repository isolation. Passing a query to `profile`
 returns guidance to use `recall` before any backend read. This account-level browse
 does not change the latest ranked recall selection or request aggregate stats. No client cache survives a change of account.
 
@@ -208,8 +221,8 @@ Memory is not training data by default. Learning artifacts require consent, reda
 A memory retention request alone does not establish a durable Work task. A turn
 that prohibits tools must not create Work through automatic admission. Ordinary
 conversation-only acknowledgment needs no lookup or storage caveat. The compact
-resident memory surface supports remember/recall; select the full memory contract
-and use its invocation carrier for operations such as forget or update.
+resident memory surface supports remember, recall, profile and expand. Select
+the full memory contract and use its invocation carrier for forget or update.
 
 ## MOI request identity bridge
 

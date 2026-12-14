@@ -8,7 +8,7 @@
 //! `astra:feedback`, etc.) and content reverts to plain text.
 
 /// Keep discovery and the loaded tool consistent without injecting user data.
-pub const MEMORY_TOOL_DESCRIPTION: &str = "Recall prior decisions and preferences when they affect the task. Save lasting preferences. Never store secrets.";
+pub const MEMORY_TOOL_DESCRIPTION: &str = "Recall relevant decisions by project/topic. Save lasting preferences and scoped decisions. Correct by ID, avoid duplicates. Never store secrets.";
 
 /// User-facing memory categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

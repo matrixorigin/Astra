@@ -27,7 +27,7 @@ use crate::cli::session::{
 };
 use crate::cli::stream::stream_render::{
     agent_control_action, agent_control_label, agent_id_from_args, agent_id_from_output,
-    normalized_server_tool_completion_status, server_tool_completion_output,
+    memory_completion, normalized_server_tool_completion_status, server_tool_completion_output,
     server_tool_start_fields, work_task_board_update_from_server_event,
 };
 use crate::cli::stream::streaming_types::UsageAttribution;
@@ -742,7 +742,11 @@ fn recovered_tool_completion_events(event: &serde_json::Value) -> Vec<StreamEven
         .get("duration_ms")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    let description = name.clone();
+    let description = if name == "memory" {
+        memory_completion(&args, &status, &output)
+    } else {
+        name.clone()
+    };
     let parent_tool_use_id = event
         .get("parent_tool_use_id")
         .and_then(serde_json::Value::as_str)
@@ -765,12 +769,12 @@ fn recovered_tool_completion_events(event: &serde_json::Value) -> Vec<StreamEven
     }
 
     recovered.push(StreamEvent::ToolCompleted {
+        output: (name != "memory").then_some(output),
         name,
         description,
         status,
         duration_ms,
         output_summary: None,
-        output: Some(output),
         tool_use_id,
         parent_tool_use_id,
         server_terminal: None,
