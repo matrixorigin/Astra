@@ -2009,40 +2009,11 @@ fn runner_is_unique(root: &Path, edge_id: &str, server_url: &str) -> bool {
 }
 
 fn management_prefix(executable: &Path, root: &Path) -> String {
-    management_prefix_with(executable, root, std::env::var_os("PATH").as_deref())
-}
-
-fn management_prefix_with(
-    executable: &Path,
-    root: &Path,
-    path: Option<&std::ffi::OsStr>,
-) -> String {
     let launcher = managed_launcher_for(executable, root);
     let program = launcher.as_deref().unwrap_or(executable);
-    let mut directories: Vec<_> = path.into_iter().flat_map(std::env::split_paths).collect();
-    // The MOI launcher prepends these entries for its child, even when the
-    // user's shell was installed with --no-modify-path.
-    if let Some(bin) = launcher.as_deref().and_then(Path::parent)
-        && let Some(client) = bin.parent()
-        && directories.starts_with(&[bin.to_path_buf(), client.join("current")])
-    {
-        directories.drain(..2);
-    }
-    let first_on_path = directories
-        .into_iter()
-        // A relative entry (including an empty one) can shadow the command
-        // when pasted in another directory. Only trust the absolute prefix.
-        .take_while(|dir| dir.is_absolute())
-        .map(|dir| dir.join("astra-edge"))
-        .find(|path| is_executable(path));
-    let name = if first_on_path
-        .as_ref()
-        .is_some_and(|path| same_file_path(path, program))
-    {
-        "astra-edge".to_string()
-    } else {
-        shell_quote(&program.to_string_lossy())
-    };
+    // The destination shell may resolve a bare name to another MOI launcher
+    // that overrides even an explicitly supplied state root.
+    let name = shell_quote(&program.to_string_lossy());
     // A one-shot override can select even the default root. Only the verified
     // launcher binds the same root when pasted into another shell.
     if launcher.is_some() {
@@ -3013,10 +2984,9 @@ mod tests {
             "https://example.test/"
         ));
         assert!(!same_destination("https://a.example", "https://b.example"));
-        let prefix = management_prefix_with(
+        let prefix = management_prefix(
             Path::new("/opt/My Tools/astra-edge"),
             Path::new("/test state/it's mine"),
-            None,
         );
         let command =
             management_command(&prefix, "stop", "runner-abc", Some(&left.server_url)).unwrap();
@@ -3077,35 +3047,12 @@ exec "$client_root/current/astra-edge" "$@"
         std::fs::write(&launcher, script).unwrap();
         set_mode(&launcher, 0o755);
         assert_eq!(
-            management_prefix_with(&executable, &default_root, Some(bin.as_os_str())),
-            "astra-edge"
-        );
-        let launcher_only_path =
-            std::env::join_paths([bin.clone(), client.join("current")]).unwrap();
-        assert_eq!(
-            management_prefix_with(&executable, &default_root, Some(&launcher_only_path)),
-            shell_quote(launcher.to_str().unwrap())
-        );
-        let shell_path =
-            std::env::join_paths([bin.clone(), client.join("current"), bin.clone()]).unwrap();
-        assert_eq!(
-            management_prefix_with(&executable, &default_root, Some(&shell_path)),
-            "astra-edge"
-        );
-        let shadow = root.join("shadow");
-        std::fs::create_dir(&shadow).unwrap();
-        let other = shadow.join("astra-edge");
-        std::fs::write(&other, "").unwrap();
-        set_mode(&other, 0o755);
-        let shadowed_path =
-            std::env::join_paths([bin.clone(), client.join("current"), shadow, bin]).unwrap();
-        assert_eq!(
-            management_prefix_with(&executable, &default_root, Some(&shadowed_path)),
+            management_prefix(&executable, &default_root),
             shell_quote(launcher.to_str().unwrap())
         );
         let custom_root = root.join("other state");
         assert_eq!(
-            management_prefix_with(&executable, &custom_root, None),
+            management_prefix(&executable, &custom_root),
             format!(
                 "ASTRA_LOCAL_STATE_ROOT={} {}",
                 shell_quote(custom_root.to_str().unwrap()),

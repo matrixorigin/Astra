@@ -93,7 +93,11 @@ impl Runner {
     }
 
     async fn connect(&self, listener: &TcpListener) -> (Socket, String) {
-        let (mut parent, _terminal) = self.launch();
+        self.connect_with(listener, self.command()).await
+    }
+
+    async fn connect_with(&self, listener: &TcpListener, command: Command) -> (Socket, String) {
+        let (mut parent, _terminal) = self.launch_with(command);
         let mut socket = accept(listener).await;
         authenticate(&mut socket).await;
         assert!(wait_for_parent(&mut parent).await.success());
@@ -527,10 +531,29 @@ async fn printed_stop_stays_in_the_launch_root_when_the_shell_overrides_it() {
         let mut intended = Runner::new(&listener);
         intended.state_dir = ".astra";
         let other = Runner::new(&listener);
-        let (_first, printed) = intended.connect(&listener).await;
+        // The launch shell resolves the bare name to the right binary. The
+        // destination shell resolves it to a launcher that sets its own root.
+        use std::os::unix::fs::PermissionsExt;
+        let binary = std::path::Path::new(env!("CARGO_BIN_EXE_astra-edge"));
+        let mut launch = intended.command();
+        launch.env("PATH", binary.parent().unwrap());
+        let (_first, printed) = intended.connect_with(&listener, launch).await;
         let (_second, _) = other.connect(&listener).await;
+        let launcher = other.root.path().join("astra-edge");
+        std::fs::write(
+            &launcher,
+            r#"#!/bin/sh
+export ASTRA_LOCAL_STATE_ROOT="$OTHER_ROOT"
+exec "$EDGE_BINARY" "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
         let result = Command::new("/bin/sh")
             .env_clear()
+            .env("PATH", other.root.path())
+            .env("OTHER_ROOT", other.root.path().join(other.state_dir))
+            .env("EDGE_BINARY", binary)
             .env("HOME", intended.root.path())
             .env(
                 "ASTRA_LOCAL_STATE_ROOT",

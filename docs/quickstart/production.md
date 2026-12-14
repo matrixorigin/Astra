@@ -90,9 +90,10 @@ local records. If the same ID is present on multiple servers, `status` shows
 all matches and the printed `logs` and `stop` commands include the server URL
 to select the intended Runner. If a URL contains credentials, Astra hides
 them and asks for the original URL when an exact selector is required.
-The hints use the matching MOI launcher when it sets the same state directory.
-Otherwise they explicitly set `ASTRA_LOCAL_STATE_ROOT`, even for the default
-directory, so another shell's settings cannot redirect a copied command.
+The hints use the absolute path of the matching MOI launcher when it sets the
+same state directory. Otherwise they use the absolute binary path and explicitly
+set `ASTRA_LOCAL_STATE_ROOT`, even for the default directory. Copying a command
+into a shell with a different `PATH` still targets the original installation.
 
 Running the connect command again leaves the background runner in place
 and hands it the command's credential, which is used from its
