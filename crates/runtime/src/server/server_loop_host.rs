@@ -10653,6 +10653,9 @@ impl ServerAgenticLoopHost {
                 pending.attempts.saturating_sub(1)
             );
             let mut retry_call = pending.call.clone();
+            retry_call
+                .as_object_mut()?
+                .remove(astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD);
             let id = retry_call.get_mut("id")?;
             *id = Value::String(retry_call_id.clone());
             pending.call_id = retry_call_id;
@@ -18565,6 +18568,13 @@ impl ServerAgenticLoopHost {
                     format!("durable Work establishment provenance conflict: {error}"),
                 )
             })?;
+        }
+        // An explicit provider proposal already has a validated admission.
+        // Keep its complete physical batch, including rejected siblings and
+        // continuation, on the normal provider path. Only synthetic calls
+        // need a replacement partition.
+        if astra_turn_core::tool::args::shape::provider_tool_call_id(&start_work).is_some() {
+            return Ok(None);
         }
         // The provider response was canonicalized before semantic Work
         // admission settled. Its partition is provisional: the response is
@@ -45415,6 +45425,7 @@ mod tests {
     async fn failed_explicit_start_work_receipt_keeps_the_turn_at_the_lifecycle_boundary() {
         let explicit = json!({
             "id": "provider-work-fails",
+            astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD: "original-work-call",
             "type": "function",
             "function": {
                 "name": "start_work",
@@ -45432,19 +45443,61 @@ mod tests {
             .await;
 
         let mut state = create_test_state();
-        let initially_admitted = host.admit_terminal_tool_calls(
-            &state,
-            std::slice::from_ref(&explicit),
-            Some("tool_calls"),
+        use astra_turn_core::tool::args::shape::{
+            PROVIDER_TOOL_CALL_ID_FIELD, provider_tool_call_id,
+        };
+        let calls = vec![
+            explicit.clone(),
+            json!({
+                "id":"sibling", PROVIDER_TOOL_CALL_ID_FIELD:"original-sibling", "type":"function",
+                "function":{"name":"read_file","arguments":r#"{"path":"file"}"#}
+            }),
+        ];
+        let items = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "type":"function_call", "call_id":provider_tool_call_id(call),
+                    "name":call["function"]["name"], "arguments":call["function"]["arguments"]
+                })
+            })
+            .collect::<Vec<_>>();
+        let provider = LlmCallResult {
+            tool_calls: calls.clone(),
+            provider_continuation: Some(
+                json!({"connection_id":"connection","model":"model","items":items}),
+            ),
+            ..Default::default()
+        };
+        host.pending_tool_call_admission = Some(
+            crate::turn::agentic::tool_interception::admit_tool_calls(&calls, Some("tool_calls")),
         );
-        assert_eq!(
-            initially_admitted.len(),
-            1,
-            "the exact provider carrier must cross the initial admission boundary"
+        assert!(
+            host.admitted_work_turn_result(&mut state, &provider, None)
+                .unwrap()
+                .is_none()
         );
-        let first = host
-            .take_admitted_work_establishment_call(&state)
-            .expect("the exact provider carrier is retained for execution");
+        let admitted =
+            host.admit_terminal_tool_calls_with_completion(&mut state, &calls, Some("tool_calls"));
+        assert_eq!(admitted.len(), 1);
+        let first = &admitted[0];
+        assert_eq!(first["id"], explicit["id"]);
+        let partition = host.pending_tool_call_admission.take().unwrap();
+        assert!(!partition.is_host_generated());
+        assert_eq!(partition.rejected.len(), 1);
+        let messages = [
+            json!({"role":"assistant","tool_calls":calls,
+                astra_core::model_wire::responses::CONTINUATION_KEY:provider.provider_continuation}),
+            json!({"role":"tool","tool_call_id":first["id"],"content":"failed"}),
+            json!({"role":"tool","tool_call_id":"sibling","content":partition.rejected[0].result}),
+        ];
+        astra_core::model_wire::responses::validate_active_continuations(
+            &messages,
+            "model",
+            "connection",
+            provider_tool_call_id,
+        )
+        .unwrap();
         let first_id = first["id"]
             .as_str()
             .expect("provider carrier id")
@@ -45498,6 +45551,13 @@ mod tests {
             .as_str()
             .expect("retry id")
             .to_string();
+        assert!(
+            host.pending_tool_call_admission
+                .as_ref()
+                .unwrap()
+                .is_host_generated()
+        );
+        assert!(state.pending_provider_continuation.is_none());
         assert_ne!(retry_id, first_id);
 
         host.initial_work_planning_bound = true;
