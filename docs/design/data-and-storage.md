@@ -43,7 +43,16 @@ identity, payload digest and resulting branch revision for exact replay.
 
 ## Canonical storage for Work and server coordination
 
-The v136 fresh schema contains 70 table declarations, including 10 Work tables.
+The v140 fresh schema contains 71 table declarations, including 10 Work tables.
+Each Runner model binding retains its current definition and latest publication
+receipt in `runner_model_binding_publications`. The Runner serializes its
+publications and retries the one pending operation after a lost acknowledgement;
+superseded receipts are not needed for recovery. Disabled bindings are removed
+from the local journal after acknowledgement and from Server storage in bounded
+batches as subsequent publications are accepted.
+The current inference socket's pool is recorded on its Edge registry entry.
+A device attempt records the socket that last confirmed execution so a
+replacement connection can reconcile immediately.
 The Work root stores the initial goal. A terminal attempt stores the graph
 revision and control epoch it finalized, with one winner per branch graph.
 The establishment operation retains the exact trigger attempts for its

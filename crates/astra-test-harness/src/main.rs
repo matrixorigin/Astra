@@ -836,7 +836,7 @@ mod tests {
                 "--suite",
                 root.to_str().unwrap(),
                 "--astra-bin",
-                "/bin/true",
+                "/usr/bin/true",
                 "--models",
                 if mode == "unavailable" { "" } else { "m" },
                 "--skip-preflight",
