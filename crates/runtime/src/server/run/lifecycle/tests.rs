@@ -1468,6 +1468,17 @@ async fn run_admission_preserves_execution_restrictions_for_reconstruction() {
             .unwrap()
             .expect("typed restriction reader");
         assert_eq!(decoded.execution_deadline_unix_ms(), Some(601_000));
+        // Tool exclusions are part of the original handoff profile, not a
+        // second list persisted alongside the durable admission record.
+        let profile =
+            serde_json::Map::from_iter([("restricted_tool_names".into(), json!(["memory"]))]);
+        let restored =
+            RequestConstraints::from_durable_run(&durable, &profile, Default::default()).unwrap();
+        assert!(restored.memory_disabled);
+        let child =
+            spawn_child_request_constraints(&restored, &test_spawn_run_config(vec!["*"], false))
+                .unwrap();
+        assert!(child.memory_disabled);
         assert_eq!(
             serde_json::to_value(&decoded).unwrap()["execution_work_deadline_unix_ms"],
             571_000
@@ -10501,6 +10512,87 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
     assert_eq!(
         delegated_edge_tool_schema_names(&restricted),
         vec!["read_file"]
+    );
+}
+
+#[test]
+fn opening_profile_requires_a_fresh_interactive_session_and_user_consent() {
+    let eligible = |request: &ChatRequestData, turn, prior, work| {
+        let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
+        AgenticRunLifecycleService::should_load_opening_profile(
+            request,
+            &constraints,
+            turn,
+            prior,
+            work,
+        )
+    };
+    let mut request = test_request("Hello");
+    request.interactive_client = true;
+    request.interaction_mode = None;
+    assert!(eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, None, false, false));
+    assert!(!eligible(&request, Some(2), false, false));
+    assert!(!eligible(&request, Some(1), true, false));
+    assert!(!eligible(&request, Some(1), false, true));
+    for mode in [
+        RequestedTurnInteractionMode::Headless,
+        RequestedTurnInteractionMode::NonInteractive,
+        RequestedTurnInteractionMode::Deny,
+    ] {
+        request.interaction_mode = Some(mode);
+        assert!(!eligible(&request, Some(1), false, false));
+    }
+    request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
+    assert!(eligible(&request, Some(1), false, false));
+    request.run_start_idempotency = Some(
+        RunStartIdempotency::new(
+            RunStartIdempotencyKind::ContextCompaction,
+            "compact",
+            "a".repeat(64),
+        )
+        .unwrap(),
+    );
+    assert!(!eligible(&request, Some(1), false, false));
+    request.run_start_idempotency = None;
+    request.context = Some(serde_json::Map::from_iter([(
+        "is_plan_subtask".into(),
+        json!(true),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+
+    use astra_turn_core::chat_turn_edge_profile::{
+        EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN, RUNTIME_RECONCILIATION_USER_ENVELOPE,
+    };
+    request.message = RUNTIME_RECONCILIATION_USER_ENVELOPE.into();
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        json!({(EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN):true}),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+    request.message = "Hello".into();
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        serde_json::json!({"restricted_tool_names": ["memory"]}),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+}
+
+#[test]
+fn client_memory_opt_out_survives_delegation() {
+    let mut request = test_request("delegate");
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        serde_json::json!({"restricted_tool_names": ["memory"]}),
+    )]));
+    let parent = AgenticRunLifecycleService::try_request_constraints(&request).unwrap();
+    let config = test_spawn_run_config(vec!["*"], false);
+    let child = spawn_child_request_constraints(&parent, &config).unwrap();
+    assert!(child.memory_disabled);
+    assert!(
+        spawn_child_request_constraints(&child, &config)
+            .unwrap()
+            .memory_disabled
     );
 }
 

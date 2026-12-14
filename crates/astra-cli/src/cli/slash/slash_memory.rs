@@ -1,6 +1,5 @@
 use crate::cli::{cli_config::cli_utils::map_thin_err, session::session_runtime};
 use astra_runtime::prompts;
-use crossterm::style::Stylize;
 
 fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, String> {
     let receipt: serde_json::Value = serde_json::from_str(body)
@@ -61,7 +60,13 @@ pub(crate) async fn execute_memory_command(
             let top_k = astra_config::runtime_config::RuntimeConfig::load()
                 .memory
                 .retrieval_top_k;
-            search_memories(api, token, &args.query.join(" "), top_k).await?;
+            let query = args.query.join(" ");
+            let items =
+                load_memory_search(api, token, &query, args.memory_type.as_deref(), top_k).await?;
+            eprintln!(
+                "{}",
+                format_visible_memories(&items, &format!("No results for {query:?}"))?
+            );
         }
     }
     Ok(())
@@ -182,31 +187,36 @@ pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
     }
 }
 
-async fn search_memories(
+pub(crate) async fn load_memory_search(
     api: &astra_thin_client::ThinClient,
     token: &str,
     query: &str,
+    memory_type: Option<&str>,
     top_k: u32,
-) -> Result<(), String> {
+) -> Result<Vec<serde_json::Value>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("Memory search requires a non-empty query.".into());
     }
-    let body = api
-        .post_bearer_path_json_text(
-            token,
-            astra_thin_client::paths::MEMORY_SEARCH,
-            &serde_json::json!({"query":query,"top_k":top_k}),
-        )
+    let mut request = serde_json::json!({"query":query,"top_k":top_k});
+    if let Some(kind) = memory_type {
+        request["memory_types"] = serde_json::json!([kind]);
+    }
+    let items = api
+        .search_memories(token, &request)
         .await
-        .map_err(|e| format!("Memory search failed: {}", map_thin_err(e)))?;
-    let items: Vec<serde_json::Value> =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid memory search response: {e}"))?;
-    eprintln!(
-        "{}",
-        format_visible_memories(&items, &format!("No results for {query:?}"))?
-    );
-    Ok(())
+        .map_err(|e| match e {
+            astra_thin_client::ThinClientError::Json(error) => {
+                format!("Invalid memory search response: {error}")
+            }
+            other => format!("Memory search failed: {}", map_thin_err(other)),
+        })?;
+    if let Some(kind) = memory_type
+        && items.iter().any(|item| item["memory_type"] != kind)
+    {
+        return Err("Memory search returned an unexpected type.".into());
+    }
+    Ok(items)
 }
 
 fn format_visible_memories(
@@ -247,30 +257,43 @@ fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
 }
 
 fn print_memory_detail_value(m: &serde_json::Value) {
-    let id = memory_result_id(m).unwrap_or("?");
-    let mtype = m.get("memory_type").and_then(|v| v.as_str()).unwrap_or("?");
-    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("?");
-    let created = m.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
-    let tags: Vec<&str> = m
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
-        .unwrap_or_default();
-
-    eprintln!("\n  Memory  {}", id.magenta());
-    eprintln!("  {}", "─".repeat(50).dim());
-    eprintln!("  {:<12}  {mtype}", "type".dim());
-    if !created.is_empty() {
-        eprintln!("  {:<12}  {created}", "created".dim());
-    }
-    if !tags.is_empty() {
-        eprintln!("  {:<12}  {}", "tags".dim(), tags.join(", "));
-    }
-    eprintln!("  {}", "─".repeat(50).dim());
-    for line in content.lines() {
+    eprintln!("\n  Memory");
+    for line in memory_detail_lines(m) {
         eprintln!("  {line}");
     }
     eprintln!();
+}
+
+pub(crate) fn memory_detail_lines(m: &serde_json::Value) -> Vec<String> {
+    let mut lines = vec![format!("id: {}", memory_result_id(m).unwrap_or("?"))];
+    for (label, field) in [("type", "memory_type"), ("created", "created_at")] {
+        if let Some(value) = m[field].as_str().filter(|s| !s.is_empty()) {
+            lines.push(format!("{label}: {}", value.replace(char::is_control, "")));
+        }
+    }
+    let metadata = &m["extra_metadata"];
+    if let Some(importance) = metadata["importance"].as_f64() {
+        lines.push(format!("importance: {importance}"));
+    }
+    if let Some(tags) = metadata["tags"].as_array() {
+        let tags = tags
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !tags.is_empty() {
+            lines.push(format!("tags: {}", tags.replace(char::is_control, "")));
+        }
+    }
+    lines.push(String::new());
+    lines.extend(
+        m["content"]
+            .as_str()
+            .unwrap_or("?")
+            .lines()
+            .map(str::to_owned),
+    );
+    lines
 }
 
 /// Render the backend's per-type inventory without inventing a health status.

@@ -31,6 +31,7 @@ thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 url = "2.5"
+percent-encoding.workspace = true
 scraper = "0.27"
 # Opt-in fake-IP validation: RFC 8484 DNS messages and CIDR ranges.
 hickory-proto = { version = "0.26.1", default-features = false, features = ["std"] }

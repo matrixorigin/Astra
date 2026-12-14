@@ -1629,6 +1629,9 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
             mock.lose_next_tool_result_ack();
         }
         let home = isolated_home();
+        let config = home.path().join(".astra/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("runtime.toml"), "[memory]\nenabled = false\n").unwrap();
         let mut child = spawn_stdio(&mock, &home);
         // Drain diagnostic output so it cannot backpressure the protocol.
         let mut stderr = child.stderr.take().unwrap();
@@ -1669,6 +1672,13 @@ async fn prompt_approval_over_piped_stdio_can_approve_deny_and_interrupt() {
         // This is the actual admission field consumed by Server. A fixture
         // tool request alone would miss the original NonInteractive defect.
         assert_eq!(requests[0]["interaction_mode"], "prompt");
+        assert!(
+            requests[0]["context"]["edge_profile"]["restricted_tool_names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "memory")
+        );
         assert!(
             requests[0]["context"]["edge_profile"]
                 [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RESTRICTED_TOOL_NAMES]

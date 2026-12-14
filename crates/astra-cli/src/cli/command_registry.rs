@@ -164,6 +164,13 @@ impl CommandMeta {
             ("/work", Some("retry")) => Some("<request-id>"),
             ("/memory", Some("list")) => Some("[--type <type>] [--limit <n>] [--cursor <cursor>]"),
             ("/memory", Some("search")) => Some("<query>"),
+            ("/memory", Some("search --type")) => Some("<type> <query>"),
+            ("/memory", Some(suffix))
+                if suffix.starts_with("search --type ")
+                    && suffix.split_whitespace().count() == 3 =>
+            {
+                Some("<query>")
+            }
             ("/inspect", None) => Some("[state | capability | context | harness]"),
             ("/memory", Some("show")) => Some("<id>"),
             ("/memory", Some("forget")) => Some("<id> [--reason <text>]"),
@@ -400,6 +407,7 @@ const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("list --limit", "Page size (1–500)"),
     ("list --cursor", "Continue from a cursor"),
     ("search", "Find by topic or phrase"),
+    ("search --type", "Search one type, such as profile"),
     ("show", "Read a memory by ID"),
     ("forget", "Delete a memory by ID"),
     ("health", "Counts and health"),
@@ -681,7 +689,7 @@ pub static COMMANDS: &[CommandMeta] = &[
     .with_tui_subcommands(TUI_MEMORY_SUBCOMMANDS)
     .with_arg_hint("[action]")
     .with_usage_examples(&[
-        "memory search test setup",
+        "memory search --type profile test setup",
         "memory list --type working --limit 10",
         "memory show mem_123",
         "memory forget mem_123 --reason 'Outdated'",
@@ -1057,6 +1065,7 @@ mod tests {
                 "/memory list --cursor <cursor>",
                 "/memory list --limit <n>",
                 "/memory list --type <type> [--limit <n>] [--cursor <cursor>]",
+                "/memory search --type <type> <query>",
                 "/memory search <query>",
                 "/memory show <id>",
                 "/rename <name>",
@@ -1439,6 +1448,7 @@ mod tests {
                 "list --limit",
                 "list --cursor",
                 "search",
+                "search --type",
                 "show",
                 "forget",
                 "health"

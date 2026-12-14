@@ -473,6 +473,7 @@ impl AgenticRunLifecycleService {
             .map_err(|error| invalid_resume(error.message))?;
         let constraints = RequestConstraints::from_durable_run(
             run,
+            &handoff.edge_profile,
             handoff.original_facts.delegated_model_requirements.clone(),
         )
         .map_err(invalid_resume)?;

@@ -7,6 +7,9 @@
 //! When Memoria V2 stabilizes, prefixes migrate to V2 tags (`astra:user`,
 //! `astra:feedback`, etc.) and content reverts to plain text.
 
+/// Keep discovery and the loaded tool consistent without injecting user data.
+pub const MEMORY_TOOL_DESCRIPTION: &str = "Recall prior decisions and preferences when they affect the task. Save lasting preferences. Never store secrets.";
+
 /// User-facing memory categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryCategory {
