@@ -160,6 +160,12 @@ a late stored snapshot is evidence, not proof of rollback. The artifact
 stores the complete public history snapshot, including retained targets of
 typed duplicate references, so a later summary cannot strand earlier evidence.
 It uses the existing bounded artifact format and reader authorization.
+The public transcript omits typed advisory context and feedback snapshots.
+Canonical history and summary inputs keep those frames. The public view retains
+human messages, tool evidence and required controls. Its byte offsets refer
+to the serialized public transcript. The first page distinguishes a later
+user turn from an incomplete message when it stops after a tool result.
+
 History reads return at most 16 KiB of transcript per page, even when callers
 request more. Follow the returned UTF-8 byte offset or use `find` to locate
 specific evidence without loading the entire transcript. A literal search

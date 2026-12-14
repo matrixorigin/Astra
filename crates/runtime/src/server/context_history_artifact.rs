@@ -133,8 +133,14 @@ pub(crate) fn manifest_history_root(handle: &str) -> Option<&str> {
 }
 
 pub(crate) fn project_public_history(messages: &[Value]) -> Result<(usize, String), String> {
-    let public = crate::turn::llm::model_origin::public_summary_history(messages)
+    let mut public = crate::turn::llm::model_origin::public_summary_history(messages)
         .map_err(|_| "Previous context contains invalid conversation evidence")?;
+    // Live advisory frames can dwarf the evidence and describe a different
+    // request. Keep the canonical transcript and summary input untouched.
+    public.retain(|message| {
+        !astra_turn_types::runtime_authority_kind(message)
+            .is_some_and(crate::turn::wire_assembly::is_advisory_snapshot_kind)
+    });
     let count = public.len();
     let transcript = serde_json::to_string(&public).map_err(|error| error.to_string())?;
     Ok((count, transcript))
@@ -167,7 +173,7 @@ pub(crate) async fn resolve_manifest_request(
 
 /// Inspect at most the first page of the serialized message array. Once a
 /// tool result is available, leave subsequent user turns for the next read.
-fn first_turn_end(prefix: &str) -> Option<usize> {
+fn first_turn_end(prefix: &str) -> Option<(usize, &'static str)> {
     let mut rest = prefix.strip_prefix('[')?;
     let mut has_result = false;
     loop {
@@ -177,11 +183,16 @@ fn first_turn_end(prefix: &str) -> Option<usize> {
         let boundary = prefix.len() - rest.len() - 1;
         let message = match messages.next()? {
             Ok(message) => message,
-            Err(error) if has_result && error.is_eof() => return Some(boundary),
+            Err(error) if has_result && error.is_eof() => {
+                return Some((boundary, "The next message did not fit. "));
+            }
             Err(_) => return None,
         };
         if has_result && astra_turn_types::is_human_user_message(&message) {
-            return Some(boundary);
+            return Some((
+                boundary,
+                "End of this turn. The next page starts a later user request. ",
+            ));
         }
         has_result |= astra_turn_types::tool_result_count(&message) > 0;
         rest = rest[messages.byte_offset()..].strip_prefix(',')?;
@@ -227,7 +238,7 @@ fn history_window(
             .ok_or("Invalid UTF-8 history offset")?;
         if offset == 0 && remaining.len() > max_bytes {
             let page = &remaining[..remaining.floor_char_boundary(max_bytes)];
-            page_bytes = first_turn_end(page).unwrap_or(max_bytes);
+            (page_bytes, hint) = first_turn_end(page).unwrap_or((max_bytes, ""));
         }
         let lookahead = CONTEXT_HISTORY_ARTIFACT_URI_PREFIX.len()
             + CONTEXT_HISTORY_MANIFEST_ID_PREFIX.len()
@@ -251,13 +262,14 @@ fn history_window(
                     ));
                 }
                 page_bytes = start;
+                hint = "";
                 break;
             }
             if offset == 0 || start == 0 {
                 // The transcript is JSON, so the footer newline is escaped.
                 // Keep both navigation choices together when the page allows.
                 let end = start + link.len();
-                page_bytes = match links.next() {
+                (page_bytes, hint) = match links.next() {
                     Some((next, earliest))
                         if next + earliest.len() <= page_bytes
                             && prefix[end..next].strip_prefix(r"\n")
@@ -265,11 +277,16 @@ fn history_window(
                                     astra_turn_core::cloud_summary::EARLIEST_LINK.trim_start(),
                                 ) =>
                     {
-                        next + earliest.len()
+                        (
+                            next + earliest.len(),
+                            "For original evidence near the start, use Earliest linked history. For intermediate turns, use Recoverable history. The offset moves forward here. ",
+                        )
                     }
-                    _ => end,
+                    _ => (
+                        end,
+                        "For evidence behind a previous summary, use its history link. The offset moves forward here. ",
+                    ),
                 };
-                hint = "For evidence behind a previous summary, read its history link above. The next offset only advances in this transcript. ";
                 break;
             }
         }
@@ -284,7 +301,7 @@ fn history_window(
             ""
         };
         format!(
-            "{hint}{search_hint}Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
+            "{hint}{search_hint}If needed, read more with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
         )
     };
     Ok(format!(
@@ -436,6 +453,54 @@ mod tests {
     }
 
     #[test]
+    fn public_history_omits_only_typed_advisory_snapshots() {
+        use crate::turn::wire_assembly::{
+            RuntimeAuthorityKind, required_append_only_runtime_authority_message,
+        };
+        let frame = |kind, text: &str| {
+            required_append_only_runtime_authority_message(
+                text,
+                kind,
+                astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let feedback = frame(
+            RuntimeAuthorityKind::RuntimeFeedbackSnapshot,
+            "old feedback",
+        );
+        let evidence = vec![
+            json!({"role":"user","content":feedback["content"]}),
+            frame(
+                RuntimeAuthorityKind::ActiveWorkAttemptStart,
+                "required control",
+            ),
+            json!({"role":"assistant","tool_calls":[{"id":"a","type":"function","function":{"name":"read_file","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"a","content":"original result"}),
+        ];
+        let mut history = evidence.clone();
+        history.splice(
+            1..1,
+            [
+                feedback,
+                frame(
+                    RuntimeAuthorityKind::RuntimeContextSnapshot,
+                    &"stale ".repeat(2000),
+                ),
+            ],
+        );
+        let (count, transcript) = project_public_history(&history).unwrap();
+        assert_eq!(count, evidence.len());
+        assert_eq!(transcript, serde_json::to_string(&evidence).unwrap());
+        assert!(
+            history_window("current", &transcript, &json!({}), 0, 2048)
+                .unwrap()
+                .contains("original result")
+        );
+    }
+
+    #[test]
     fn initial_history_read_keeps_the_receipt_without_loading_the_next_turn() {
         let transcript = json!([
             {"role":"user","content":"perform action"},
@@ -447,11 +512,12 @@ mod tests {
             {"role":"tool","content":"large log".repeat(920)}
         ])
         .to_string();
-        for transcript in [
-            &transcript,
-            &transcript
-                .replace("large log", "")
-                .replace("inspect logs", &"inspect logs".repeat(800)),
+        let large_request = transcript
+            .replace("large log", "")
+            .replace("inspect logs", &"inspect logs".repeat(800));
+        for (transcript, boundary) in [
+            (&transcript, "End of this turn"),
+            (&large_request, "The next message did not fit"),
         ] {
             let first = history_window(
                 "current",
@@ -461,6 +527,7 @@ mod tests {
                 8192,
             )
             .unwrap();
+            assert!(first.contains(boundary));
             assert!(first.contains("Use find with exact text"));
             let page = first
                 .split_once("\n\n")
@@ -522,6 +589,7 @@ mod tests {
         assert!(linked.contains("previous summary"));
         let first = history_window("current", &transcript, &json!({}), 0, 8192).unwrap();
         assert!(first.contains(&summary));
+        assert!(first.contains("use Earliest linked history"));
         assert!(first.contains(&format!("offset={}", summary.len())));
         assert!(!first.contains("新しいログ"));
         let next = history_window("current", &transcript, &json!({}), summary.len(), 8192).unwrap();

@@ -558,7 +558,7 @@ impl RuntimeAuthorityKind {
     }
 }
 
-fn is_advisory_snapshot_kind(kind: &str) -> bool {
+pub(crate) fn is_advisory_snapshot_kind(kind: &str) -> bool {
     kind == RuntimeAuthorityKind::RuntimeContextSnapshot.as_str()
         || kind == RuntimeAuthorityKind::RuntimeFeedbackSnapshot.as_str()
 }
