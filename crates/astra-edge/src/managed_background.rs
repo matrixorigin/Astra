@@ -1291,11 +1291,7 @@ fn run_management(root: &Path, request: Management) -> i32 {
             PendingStart::Error(code) => code,
         };
     }
-    let uninspectable = report_uninspectable(
-        &instances.unreadable,
-        request.edge_id.as_deref(),
-        request.server_url.as_deref(),
-    );
+    let uninspectable = report_uninspectable(&instances.unreadable, &request);
     // An unreadable live runner may be the one this request means, so it is
     // never stopped or reported absent by elimination.
     if uninspectable && matches!(request.action, Action::Stop | Action::Logs) {
@@ -1758,22 +1754,21 @@ fn list_instances(root: &Path) -> io::Result<Instances> {
     Ok(instances)
 }
 
-/// Report unreadable state directories that may belong to a live runner the
-/// request selects. Only a positively unheld instance lock, or a directory
-/// that cannot match the requested identity, proves it irrelevant.
-fn report_uninspectable(
-    unreadable: &[(PathBuf, io::Error)],
-    edge_id: Option<&str>,
-    server_url: Option<&str>,
-) -> bool {
-    let requested = edge_id.zip(server_url).and_then(|(edge_id, server_url)| {
-        let server_url = astra_edge::edge_ws_url(server_url).ok()?;
-        Some(identity_key(&Identity {
-            edge_id: edge_id.to_string(),
-            server_url,
-            workspace: PathBuf::new(),
-        }))
-    });
+/// List includes stopped records. Other actions only need to account for
+/// unreadable directories that may belong to a live or starting runner.
+fn report_uninspectable(unreadable: &[(PathBuf, io::Error)], request: &Management) -> bool {
+    let requested = request
+        .edge_id
+        .as_deref()
+        .zip(request.server_url.as_deref())
+        .and_then(|(edge_id, server_url)| {
+            let server_url = astra_edge::edge_ws_url(server_url).ok()?;
+            Some(identity_key(&Identity {
+                edge_id: edge_id.to_string(),
+                server_url,
+                workspace: PathBuf::new(),
+            }))
+        });
     let mut found = false;
     for (dir, error) in unreadable {
         if let Some(requested) = &requested
@@ -1783,6 +1778,10 @@ fn report_uninspectable(
         }
         match instance_is_locked(dir) {
             Ok(false) => match start_lock_is_held(dir) {
+                Ok(false) if matches!(request.action, Action::List) => eprintln!(
+                    "Error: cannot read stopped runner metadata in {}: {error}",
+                    dir.display()
+                ),
                 Ok(false) => continue,
                 Ok(true) => eprintln!(
                     "Error: a runner start is in progress in {}: its state is not published yet",
@@ -2010,19 +2009,12 @@ fn runner_is_unique(root: &Path, edge_id: &str, server_url: &str) -> bool {
 }
 
 fn management_prefix(executable: &Path, root: &Path) -> String {
-    let default_root = astra_core::local_state::default_local_state_root();
-    management_prefix_with(
-        executable,
-        root,
-        &default_root,
-        std::env::var_os("PATH").as_deref(),
-    )
+    management_prefix_with(executable, root, std::env::var_os("PATH").as_deref())
 }
 
 fn management_prefix_with(
     executable: &Path,
     root: &Path,
-    default_root: &Path,
     path: Option<&std::ffi::OsStr>,
 ) -> String {
     let launcher = managed_launcher_for(executable, root);
@@ -2051,7 +2043,9 @@ fn management_prefix_with(
     } else {
         shell_quote(&program.to_string_lossy())
     };
-    if launcher.is_some() || root == default_root {
+    // A one-shot override can select even the default root. Only the verified
+    // launcher binds the same root when pasted into another shell.
+    if launcher.is_some() {
         name
     } else {
         format!(
@@ -2247,9 +2241,9 @@ fn start_lock_is_held(dir: &Path) -> io::Result<bool> {
     let Some(file) = open_existing_lock(&dir.join("start.lock"))? else {
         return Ok(false);
     };
-    // Same flock as `lock_start`. std's `File::try_lock` is a different API
-    // and must not be used to observe this lock.
-    match file.try_lock_exclusive() {
+    // Start takes an exclusive flock. A shared probe observes it without
+    // requiring write access or conflicting with other observers.
+    match FileExt::try_lock_shared(&file) {
         Ok(()) => {
             let _ = file.unlock();
             Ok(false)
@@ -2285,11 +2279,9 @@ fn open_existing_lock(path: &Path) -> io::Result<Option<File>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map(Some)
+    // These descriptors only inspect an existing lock. Writers acquire
+    // their own read/write descriptor through open_lock_file.
+    File::open(path).map(Some)
 }
 
 fn write_metadata(dir: &Path, identity: &Identity) -> io::Result<()> {
@@ -3024,7 +3016,6 @@ mod tests {
         let prefix = management_prefix_with(
             Path::new("/opt/My Tools/astra-edge"),
             Path::new("/test state/it's mine"),
-            Path::new("/default/state"),
             None,
         );
         let command =
@@ -3086,29 +3077,19 @@ exec "$client_root/current/astra-edge" "$@"
         std::fs::write(&launcher, script).unwrap();
         set_mode(&launcher, 0o755);
         assert_eq!(
-            management_prefix_with(
-                &executable,
-                &default_root,
-                &default_root,
-                Some(bin.as_os_str())
-            ),
+            management_prefix_with(&executable, &default_root, Some(bin.as_os_str())),
             "astra-edge"
         );
         let launcher_only_path =
             std::env::join_paths([bin.clone(), client.join("current")]).unwrap();
         assert_eq!(
-            management_prefix_with(
-                &executable,
-                &default_root,
-                &default_root,
-                Some(&launcher_only_path)
-            ),
+            management_prefix_with(&executable, &default_root, Some(&launcher_only_path)),
             shell_quote(launcher.to_str().unwrap())
         );
         let shell_path =
             std::env::join_paths([bin.clone(), client.join("current"), bin.clone()]).unwrap();
         assert_eq!(
-            management_prefix_with(&executable, &default_root, &default_root, Some(&shell_path)),
+            management_prefix_with(&executable, &default_root, Some(&shell_path)),
             "astra-edge"
         );
         let shadow = root.join("shadow");
@@ -3119,17 +3100,12 @@ exec "$client_root/current/astra-edge" "$@"
         let shadowed_path =
             std::env::join_paths([bin.clone(), client.join("current"), shadow, bin]).unwrap();
         assert_eq!(
-            management_prefix_with(
-                &executable,
-                &default_root,
-                &default_root,
-                Some(&shadowed_path)
-            ),
+            management_prefix_with(&executable, &default_root, Some(&shadowed_path)),
             shell_quote(launcher.to_str().unwrap())
         );
         let custom_root = root.join("other state");
         assert_eq!(
-            management_prefix_with(&executable, &custom_root, &default_root, None),
+            management_prefix_with(&executable, &custom_root, None),
             format!(
                 "ASTRA_LOCAL_STATE_ROOT={} {}",
                 shell_quote(custom_root.to_str().unwrap()),

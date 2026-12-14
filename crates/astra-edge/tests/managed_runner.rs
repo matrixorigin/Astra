@@ -23,12 +23,14 @@ const EDGE_ID: &str = "runner-pty-test";
 struct Runner {
     root: tempfile::TempDir,
     server: String,
+    state_dir: &'static str,
 }
 
 impl Runner {
     fn new(listener: &TcpListener) -> Self {
         Self {
             root: tempfile::tempdir().unwrap(),
+            state_dir: "state",
             server: format!("ws://{}/edge/ws", listener.local_addr().unwrap()),
         }
     }
@@ -39,7 +41,10 @@ impl Runner {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", self.root.path())
-            .env("ASTRA_LOCAL_STATE_ROOT", self.root.path().join("state"))
+            .env(
+                "ASTRA_LOCAL_STATE_ROOT",
+                self.root.path().join(self.state_dir),
+            )
             .current_dir(self.root.path())
             .env("ASTRA_WORKSPACE_DIR", self.root.path());
         command
@@ -85,6 +90,21 @@ impl Runner {
             });
         }
         (command.spawn().unwrap(), File::from(pty.master))
+    }
+
+    async fn connect(&self, listener: &TcpListener) -> (Socket, String) {
+        let (mut parent, _terminal) = self.launch();
+        let mut socket = accept(listener).await;
+        authenticate(&mut socket).await;
+        assert!(wait_for_parent(&mut parent).await.success());
+        let mut printed = String::new();
+        parent
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut printed)
+            .unwrap();
+        (socket, printed)
     }
 
     fn phase(&self, expected: &str) {
@@ -472,6 +492,103 @@ async fn terminal_close_reconnect_and_stop_preserve_invocation_custody() {
     .expect("managed runner journey timed out");
 }
 
+#[test]
+fn list_reports_unreadable_stopped_records_alongside_readable_ones() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let broken = state.join("edge-runners/broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("metadata.json"), b"{").unwrap();
+    std::fs::write(broken.join("edge.log"), "retained").unwrap();
+    let list = || {
+        Command::new(env!("CARGO_BIN_EXE_astra-edge"))
+            .env_clear()
+            .env("HOME", root.path())
+            .env("ASTRA_LOCAL_STATE_ROOT", &state)
+            .arg("list")
+            .output()
+            .unwrap()
+    };
+    let only = list();
+    assert_eq!(only.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&only.stdout).contains("No managed runners."));
+    assert!(String::from_utf8_lossy(&only.stderr).contains("broken"));
+    seed_stopped_runner(&state, "good", EDGE_ID, "https://example.test");
+    let mixed = list();
+    assert_eq!(mixed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("broken"));
+    assert!(String::from_utf8_lossy(&mixed.stdout).contains(EDGE_ID));
+}
+
+#[tokio::test]
+async fn printed_stop_stays_in_the_launch_root_when_the_shell_overrides_it() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut intended = Runner::new(&listener);
+        intended.state_dir = ".astra";
+        let other = Runner::new(&listener);
+        let (_first, printed) = intended.connect(&listener).await;
+        let (_second, _) = other.connect(&listener).await;
+        let result = Command::new("/bin/sh")
+            .env_clear()
+            .env("HOME", intended.root.path())
+            .env(
+                "ASTRA_LOCAL_STATE_ROOT",
+                other.root.path().join(other.state_dir),
+            )
+            .current_dir("/")
+            .args(["-c", printed_management_command(&printed, "stop")])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        intended.phase("stopped");
+        other.phase("connected");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn list_observes_a_connected_runner_with_read_only_locks() {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runner = Runner::new(&listener);
+        let (_socket, _) = runner.connect(&listener).await;
+        let registry = runner
+            .root
+            .path()
+            .join(runner.state_dir)
+            .join("edge-runners");
+        let dir = std::fs::read_dir(&registry)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        let locks = [
+            registry.join("registry.lock"),
+            dir.join("instance.lock"),
+            dir.join("connected.lock"),
+            dir.join("start.lock"),
+        ];
+        for path in &locks {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let listing = runner.manage("list");
+        for path in &locks {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(listing.status.success(), "{listing:?}");
+        assert!(
+            String::from_utf8_lossy(&listing.stdout)
+                .lines()
+                .any(|row| row.contains(EDGE_ID) && row.contains("connected"))
+        );
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn printed_stop_selects_the_connected_server_when_the_id_is_shared() {
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -481,19 +598,7 @@ async fn printed_stop_selects_the_connected_server_when_the_id_is_shared() {
         let other = "wss://other.example.test/edge/ws";
         seed_stopped_runner(&state, "other", EDGE_ID, other);
 
-        let (mut parent, terminal) = runner.launch();
-        let mut socket = accept(&listener).await;
-        authenticate(&mut socket).await;
-        assert!(wait_for_parent(&mut parent).await.success());
-        drop(terminal);
-        let mut printed = String::new();
-        parent
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut printed)
-            .unwrap();
-
+        let (_socket, printed) = runner.connect(&listener).await;
         assert!(!printed_management_command(&printed, "status").contains("--server-url"));
         for action in ["logs", "stop"] {
             let command = printed_management_command(&printed, action);
