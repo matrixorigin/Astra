@@ -67,8 +67,11 @@ pub(crate) fn read_config_api_url_from(
 
 pub(crate) const DEFAULT_API_URL: &str = astra_core::DEFAULT_API_URL;
 
-/// Resolve API URL with priority: flag > env var > config file > default.
+/// A managed terminal owns its endpoint. Else use flag, environment, config, default.
 pub(crate) fn resolve_api_url(flag: Option<&str>) -> Result<String, String> {
+    if let Some(endpoint) = super::runner_terminal_auth::bind_process(flag)? {
+        return Ok(endpoint);
+    }
     resolve_api_url_with(
         flag,
         || std::env::var("ASTRA_API_URL").ok(),

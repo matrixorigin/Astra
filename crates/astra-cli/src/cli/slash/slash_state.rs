@@ -2,6 +2,9 @@ use crate::cli::{
     cli_config::cli_utils::{map_thin_err, urlencoding},
     session::session_state::SessionState,
 };
+
+use astra_thin_client::SessionCreateRequest;
+
 /// Create a fresh server session without publishing it as the profile's
 /// resumable session yet. The identity is provisional until its first turn is
 /// durably admitted; this prevents an admission failure from making an empty
@@ -10,24 +13,54 @@ pub(crate) async fn create_server_session_identity(
     api: &astra_thin_client::ThinClient,
     token: &str,
 ) -> Result<String, String> {
-    let request = astra_thin_client::SessionCreateRequest::default();
-    let body = api
-        .post_sessions_json(
-            token,
-            &serde_json::to_value(request).map_err(|error| error.to_string())?,
-        )
+    create_server_session(api, token, SessionCreateRequest::default()).await
+}
+
+pub(crate) async fn create_server_session(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    mut request: SessionCreateRequest,
+) -> Result<String, String> {
+    // Known MOI providers require a per-creation reference. Ordinary Astra
+    // requests must omit it, since the Server owns provider authorization.
+    if token.starts_with("moi-user-token-v1.")
+        || crate::cli::runner_terminal_auth::is_terminal_token(token)
+    {
+        request
+            .client_session_ref
+            .get_or_insert_with(|| uuid::Uuid::new_v4().to_string());
+    }
+    let value = api
+        .create_session(Some(token), &request)
         .await
         .map_err(map_thin_err)?;
-    let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let session_id = value
         .get("session_id")
         .or_else(|| value.get("id"))
         .and_then(|value| value.as_str())
-        .filter(|session_id| !session_id.is_empty())
+        .filter(|session_id| !session_id.trim().is_empty())
         .ok_or_else(|| "session service returned no session identity".to_string())?
         .to_string();
 
     Ok(session_id)
+}
+
+/// Retain a Runner session creation reference while its response may be lost.
+/// The pending slot belongs to one creation intent on the current attachment.
+async fn create_server_session_for_intent(
+    api: &astra_thin_client::ThinClient,
+    token: &str,
+    pending_ref: &mut Option<String>,
+) -> Result<String, String> {
+    let mut request = SessionCreateRequest::default();
+    if crate::cli::runner_terminal_auth::is_terminal_token(token) {
+        request.client_session_ref = Some(
+            pending_ref
+                .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                .clone(),
+        );
+    }
+    create_server_session(api, token, request).await
 }
 
 /// Bind the first authoritative identity to an otherwise sessionless runtime.
@@ -52,7 +85,9 @@ pub(crate) async fn bind_initial_session(
     }
     let (config, version) =
         crate::cli::session::session_startup::prepare_session_runtime_config(state, None)?;
-    let session_id = create_server_session_identity(api, token).await?;
+    let session_id =
+        create_server_session_for_intent(api, token, &mut state.pending_initial_session_ref)
+            .await?;
     state.set_session_id(session_id.clone());
     crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
     crate::cli::session::session_startup::initialize_journal_for_launch_pub(state, &session_id);
@@ -68,7 +103,8 @@ pub(crate) async fn start_fresh_session(
     let (config, version) =
         crate::cli::session::session_startup::prepare_session_runtime_config(state, None)?;
     let preferred = state.model_preference_for_rebind(None).await;
-    let session_id = create_server_session_identity(api, token).await?;
+    let session_id =
+        create_server_session_for_intent(api, token, &mut state.pending_fresh_session_ref).await?;
     state.prepare_for_session_rebind().await;
     state.reset_for_new_session();
     if let Some(choice) = preferred {
@@ -434,7 +470,147 @@ pub(crate) fn parse_reflection_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_reflect_args, parse_reflection_report, render_reflect_diff};
+    use super::{SessionState, parse_reflect_args, parse_reflection_report, render_reflect_diff};
+
+    #[tokio::test]
+    async fn moi_session_creation_sends_one_reference_and_preserves_work_fields() {
+        use serde_json::json;
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"session_id":"new"})))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        for token in [
+            "moi-user-token-v1.synthetic",
+            "moi-runner-terminal-v1.synthetic",
+        ] {
+            super::create_server_session(
+                &api,
+                token,
+                super::SessionCreateRequest {
+                    title: Some("Work".into()),
+                    metadata: Some(serde_json::Map::from_iter([(
+                        "created_by".into(),
+                        json!("tui_work_start"),
+                    )])),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let mut refs = std::collections::HashSet::new();
+        for request in server.received_requests().await.unwrap() {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let reference =
+                uuid::Uuid::parse_str(body["client_session_ref"].as_str().unwrap()).unwrap();
+            assert!(refs.insert(reference));
+            assert_eq!(body["title"], "Work");
+            assert_eq!(body["metadata"]["created_by"], "tui_work_start");
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_terminal_retries_initial_session_with_the_same_reference() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let token = "moi-runner-terminal-v1.synthetic";
+        let mut state = SessionState::default();
+        for _ in 0..2 {
+            assert!(
+                super::bind_initial_session(&api, None, token, &mut state)
+                    .await
+                    .is_err()
+            );
+            assert!(state.session_id.is_none());
+        }
+        let requests = server.received_requests().await.unwrap();
+        let references: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                uuid::Uuid::parse_str(body["client_session_ref"].as_str().unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(references[0], references[1]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn runner_terminal_clear_retries_the_same_creation_and_then_starts_a_new_one() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use wiremock::{
+            Mock, MockServer, Request, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let (_sessions, _journal) = crate::tests::isolated_sessions_dir();
+        let _home = crate::test_utils::HomeGuard::temp();
+        let server = MockServer::start().await;
+        let first = Arc::new(AtomicBool::new(true));
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let reference = body["client_session_ref"].as_str().unwrap();
+                // The server derives the committed session identity from the reference.
+                let response = serde_json::json!({"session_id": reference});
+                if first.swap(false, Ordering::Relaxed) {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(201).set_body_json(response)
+                }
+            })
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let token = "moi-runner-terminal-v1.synthetic";
+        let mut state = SessionState::default();
+        state.set_session_id("existing");
+        assert!(
+            super::start_fresh_session(&api, token, &mut state)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.session_id.as_deref(), Some("existing"));
+        let recovered = super::start_fresh_session(&api, token, &mut state)
+            .await
+            .unwrap();
+        assert_eq!(state.session_id.as_deref(), Some(recovered.as_str()));
+        let committed_reference = |request: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            body["client_session_ref"].as_str().unwrap().to_owned()
+        };
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(recovered, committed_reference(&requests[0]));
+        assert_eq!(recovered, committed_reference(&requests[1]));
+        let next = super::start_fresh_session(&api, token, &mut state)
+            .await
+            .unwrap();
+        assert_ne!(recovered, next);
+        assert_eq!(state.session_id.as_deref(), Some(next.as_str()));
+    }
 
     #[tokio::test]
     async fn session_creation_uses_a_plain_request() {

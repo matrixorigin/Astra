@@ -1254,7 +1254,7 @@ pub(crate) async fn admit_dependent_run_creation<T: TransactionConnection>(
     session_id: &str,
     user_id: &str,
 ) -> Result<RunSessionAdmission, sqlx::Error> {
-    let include_scope = crate::session_fork_coordinator::legacy_moi_session_namespace(user_id);
+    let include_scope = crate::session_fork_coordinator::provider_session_namespace(user_id);
     let row = lock_session_write_row(tx, session_id, user_id, include_scope)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
@@ -1289,7 +1289,7 @@ where
           WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE -1 END \
          ELSE NULL END AS SIGNED) AS full_llm_capture_override, ",
     );
-    let include_scope = crate::session_fork_coordinator::legacy_moi_session_namespace(user_id);
+    let include_scope = crate::session_fork_coordinator::provider_session_namespace(user_id);
     if include_scope {
         crate::session_fork_coordinator::push_provider_session_scope(
             &mut query, user_id, session_id,
@@ -5788,6 +5788,33 @@ pub async fn cleanup_expired_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires ASTRA_TEST_DB_IT=1 and an isolated MatrixOne catalog"]
+    async fn runner_terminal_run_admission_loads_scope_under_the_session_lock() {
+        assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
+        let settings = MatrixOneSettings::from_env();
+        ensure_core_schema(&settings, "mysql").await.unwrap();
+        let pool = connect_matrixone(&settings).await.unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let owner = crate::auth::runner_terminal_owner_id("moi-runner-terminal-v1.synthetic");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO agent_sessions (session_id, user_id, title, status, event_count, created_at, updated_at, last_active_at, `metadata`) VALUES (?, ?, 'test', 'active', 0, NOW(), NOW(), NOW(), '{}')")
+            .bind(&session).bind(&owner).execute(&mut *tx).await.unwrap();
+        for admission in [
+            admit_independent_run_creation(&mut tx, &session, &owner, "test-run")
+                .await
+                .unwrap(),
+            admit_dependent_run_creation(&mut tx, &session, &owner)
+                .await
+                .unwrap(),
+        ] {
+            assert!(
+                matches!(admission, RunSessionAdmission::Active(_, Some(scope)) if scope.belongs_to(&owner, &session))
+            );
+        }
+        tx.rollback().await.unwrap();
+    }
 
     #[test]
     fn refresh_cleanup_distinguishes_more_work_from_stalled_or_invalid_results() {

@@ -37,6 +37,7 @@ use astra_runtime::{
     turn::prepare_turn_explain_text::restricted_tools_explain_text,
     turn::tool_health::ToolHealthTracker,
 };
+use astra_turn_core::thinking_config::{ThinkingConfig, resolve_model_thinking_request};
 use astra_turn_core::tool::schema::tool_schema_name;
 use astra_turn_core::tool_registry_report::ToolSelectionReport;
 use crossterm::style::Stylize;
@@ -591,6 +592,44 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
     Ok(Value::Object(request))
 }
 
+fn requested_thinking(model: Option<&str>) -> ThinkingConfig {
+    astra_core::model_override::normalize_model_override(model)
+        .map(|selector| resolve_model_thinking_request(selector).1)
+        .unwrap_or(ThinkingConfig::ModelDefault)
+}
+
+/// A browser terminal bearer admits model calls without dispatching tools to
+/// the Runner's separately authenticated Edge service.
+fn runner_terminal_admission_payload(
+    offering_id: Option<&str>,
+    session_id: Option<&str>,
+    message: &str,
+    parts: &[Value],
+    model: Option<&str>,
+    explain: bool,
+    execution_time_budget: Option<astra_services::runs::ExecutionTimeBudget>,
+) -> Result<Value, &'static str> {
+    let offering_id = offering_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or("Select a model with /model before sending a Runner terminal message")?;
+    let mut request = json!({
+        "message": message,
+        "parts": parts,
+        "model_selection": {"offering_id": offering_id},
+        "context": {"thinking": requested_thinking(model).to_payload_value()},
+        "explain": explain,
+        "allow_tools": [],
+        "allow_skills": [],
+    });
+    if let Some(id) = session_id {
+        request["session_id"] = json!(id);
+    }
+    if let Some(budget) = execution_time_budget {
+        request["execution_time_budget"] = json!(budget);
+    }
+    Ok(request)
+}
+
 fn attach_typed_edge_skill_catalog(payload: &mut Value, listing: Option<&Value>) {
     let Some(edge_skills) = listing
         .and_then(|listing| listing.get("edge_skills"))
@@ -693,14 +732,7 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         }
         _ => requested_model_policy,
     };
-    let requested_model = astra_core::model_override::normalize_model_override(ctx.model);
-    let thinking_config = match requested_model {
-        Some(m) => {
-            let (_, cfg) = astra_turn_core::thinking_config::resolve_model_thinking_request(m);
-            cfg
-        }
-        None => astra_turn_core::thinking_config::ThinkingConfig::ModelDefault,
-    };
+    let thinking_config = requested_thinking(ctx.model);
     crate::cli::history_work::record_json_history(
         astra_core::history_work::HistoryWorkSite::CliPromptPayloadClone,
         &prompt_messages,
@@ -1527,23 +1559,40 @@ async fn chat_turn_post_payload_after_prepare(
         prepare,
     } = request;
     let prep_line = ChatTurnPrepLineGuard::maybe_start(ui.show_prep_line, ui.prep_ui_phase.clone());
-    // Resolve the executor identity before building or sending the admission
-    // request. A missing persisted materialization is an actionable local
-    // setup error; never silently replace it with a process-scoped identity.
-    try_edge_executor_instance_id_classified()?;
     let (current_session_id, session_turn) = (prepare.current_session_id, prepare.session_turn);
-    let server_message = prepare.message.to_string();
+    let server_message = prepare.message;
     let server_explain = prepare.explain.explain_on || prepare.explain.explain_verbose;
-    let executor = Arc::clone(&prepare.executor);
-    let prepared = prepare_chat_turn_payload(prepare).await;
-    validate_local_workspace_host_for_tool_surface(&executor).await?;
-    let execution_time_budget = execution_time_budget_clock.map(|budget| budget.remaining());
-    let mut server_payload = server_loop_admission_payload_with_execution_time_budget(
-        prepared.payload,
-        &server_message,
-        server_explain,
-        execution_time_budget,
-    )
+    let budget = || execution_time_budget_clock.map(|clock| clock.remaining());
+    let mut server_payload = if crate::cli::runner_terminal_auth::is_terminal_token(token) {
+        // No workspace probes, local tool catalog, or Edge materialization for model-only turns.
+        runner_terminal_admission_payload(
+            prepare.offering_id,
+            current_session_id,
+            server_message,
+            prepare.parts,
+            prepare.model,
+            server_explain,
+            budget(),
+        )
+    } else {
+        try_edge_executor_instance_id_classified()?;
+        let executor = Arc::clone(&prepare.executor);
+        let prepared = prepare_chat_turn_payload(prepare).await;
+        validate_local_workspace_host_for_tool_surface(&executor).await?;
+        if let Some(tx) = stream_event_tx {
+            let _ = tx.try_send(
+                crate::cli::chat_stream::StreamEvent::ContextWindowEstimated(
+                    prepared.context_window_estimate,
+                ),
+            );
+        }
+        server_loop_admission_payload_with_execution_time_budget(
+            prepared.payload,
+            server_message,
+            server_explain,
+            budget(),
+        )
+    }
     .map_err(str::to_string)?;
     if let Some(action_id) = client_action_id {
         server_payload["client_action_id"] = json!(action_id);
@@ -1551,14 +1600,6 @@ async fn chat_turn_post_payload_after_prepare(
     if let Some((cursor, _)) = attached_session_cursor {
         server_payload["attached_session_cursor"] =
             serde_json::to_value(cursor).map_err(|error| error.to_string())?;
-    }
-
-    if let Some(tx) = stream_event_tx {
-        let _ = tx.try_send(
-            crate::cli::chat_stream::StreamEvent::ContextWindowEstimated(
-                prepared.context_window_estimate,
-            ),
-        );
     }
 
     touch_prep_ui_phase(&ui.prep_ui_phase, "Sending…");
@@ -1838,7 +1879,12 @@ pub(crate) async fn fetch_chat_turn_sse(
     let edge_ctx = EdgeSseContext {
         api,
         token,
-        executor_id: try_edge_executor_instance_id_classified()?,
+        // Retain the stream observer and session lease with no callback target.
+        executor_id: if crate::cli::runner_terminal_auth::is_terminal_token(token) {
+            ""
+        } else {
+            try_edge_executor_instance_id_classified()?
+        },
         executor,
         render_policy,
         perm_manager: Some(perm_manager),
@@ -2192,6 +2238,38 @@ mod tests {
                 ["session_id"],
             "session-1"
         );
+    }
+
+    #[test]
+    fn runner_terminal_requires_a_model_selection() {
+        assert!(
+            super::runner_terminal_admission_payload(None, None, "hi", &[], None, false, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn runner_terminal_preserves_default_and_disabled_thinking_for_the_same_offering() {
+        for (model, expected) in [
+            ("model-a", super::ThinkingConfig::ModelDefault),
+            ("model-a(thinking:off)", super::ThinkingConfig::Off),
+        ] {
+            let request = super::runner_terminal_admission_payload(
+                Some("offer-a"),
+                None,
+                "hi",
+                &[],
+                Some(model),
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(request["model_selection"]["offering_id"], "offer-a");
+            assert_eq!(
+                super::ThinkingConfig::from_payload_value(&request["context"]["thinking"]).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]
