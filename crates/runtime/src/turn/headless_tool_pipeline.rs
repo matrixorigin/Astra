@@ -1497,6 +1497,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn introspect_resolves_only_current_summary_refs_before_tool_policy() {
+        use crate::server::context_history_artifact::project_history_refs;
+        use astra_turn_core::cloud::history_summary::history_summary_message;
+        let handle = format!(
+            "artifact://session/context-history/manifest-{}",
+            "ab".repeat(32)
+        );
+        let canonical = history_summary_message(format!("Recoverable history: {handle}"));
+        let mut harness = PipelineHarness::new();
+        harness.edge_tool_round.clear();
+        harness.valid_tool_names.insert("introspect".into());
+        harness.messages.push(canonical.clone());
+        let mut view = harness.messages.clone();
+        project_history_refs(&mut view, &harness.messages);
+        let reference = view[0]["content"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("Recoverable history: ")
+            .unwrap();
+        assert!(reference.starts_with("artifact://session/context-history/ref-"));
+        assert!(reference.len() < handle.len());
+        assert_eq!(harness.messages[0], canonical);
+        let args = json!({"artifact":reference,"offset":200,"find":"receipt"});
+        harness.tool_calls = vec![
+            json!({"id":"lookup","type":"function","function":{"name":"introspect","arguments":args.to_string()}}),
+        ];
+        let HeadlessPipelineStage::Continue(validated) = harness.pipeline().validate_slot(0) else {
+            panic!("expected an admitted history read");
+        };
+        assert_eq!(
+            validated.execution.args,
+            json!({"artifact":handle,"offset":200,"find":"receipt"})
+        );
+    }
+
     #[tokio::test]
     async fn accepted_send_survives_presentation_and_is_not_replayed() {
         use astra_messaging::{

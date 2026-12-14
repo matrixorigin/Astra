@@ -55,6 +55,77 @@ pub(crate) fn prepare_source(
     })
 }
 
+const SHORT_REF: &str = "ref-";
+
+fn short_ref(handle: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(handle.as_bytes()));
+    format!(
+        "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{SHORT_REF}{:.16}",
+        digest
+    )
+}
+
+// Only typed summaries in the current conversation supply bindings. Never
+// search user text, tool output, or storage for a plausible match.
+fn summary_handles(history: &[Value]) -> impl Iterator<Item = &str> {
+    use astra_turn_core::cloud::history_summary::{
+        context_history_artifact_handles, history_summary_text,
+    };
+    history
+        .iter()
+        .filter_map(history_summary_text)
+        .flat_map(context_history_artifact_handles)
+}
+
+/// Shorten only the disposable request view. Request-local summaries can
+/// contain links not present in canonical history; leave those links intact.
+pub(crate) fn project_history_refs(view: &mut [Value], history: &[Value]) {
+    use astra_turn_core::cloud::history_summary::{
+        context_history_artifact_links, history_summary_text,
+    };
+    let handles = std::cell::LazyCell::new(|| {
+        summary_handles(history).collect::<std::collections::HashSet<_>>()
+    });
+    for message in view {
+        let Some(text) = history_summary_text(message) else {
+            continue;
+        };
+        let mut projected = String::new();
+        let mut cursor = 0;
+        for (start, handle) in context_history_artifact_links(text) {
+            if !handles.contains(handle) {
+                continue;
+            }
+            projected.push_str(&text[cursor..start]);
+            projected.push_str(&short_ref(handle));
+            cursor = start + handle.len();
+        }
+        if cursor > 0 {
+            projected.push_str(&text[cursor..]);
+            message["content"] = Value::String(projected);
+        }
+    }
+}
+
+pub(crate) fn expand_history_ref(args: &mut Value, history: &[Value]) {
+    let Some(reference) = args.get("artifact").and_then(Value::as_str) else {
+        return;
+    };
+    if !reference
+        .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
+        .is_some_and(|id| id.starts_with(SHORT_REF))
+    {
+        return;
+    }
+    let mut matches = summary_handles(history).filter(|handle| short_ref(handle) == reference);
+    if let Some(handle) = matches.next()
+        && matches.all(|other| other == handle)
+    {
+        args["artifact"] = Value::String(handle.to_owned());
+    }
+}
+
 pub(crate) fn manifest_history_root(handle: &str) -> Option<&str> {
     handle
         .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)?
@@ -263,6 +334,15 @@ pub(crate) async fn resolve_request(
         .get("artifact")
         .and_then(Value::as_str)
         .ok_or("context history artifact must be a string handle")?;
+    if handle
+        .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
+        .is_some_and(|id| id.starts_with(SHORT_REF))
+    {
+        return Err(
+            "Unknown or ambiguous history reference. Use the exact link in the current summary."
+                .into(),
+        );
+    }
     let id = handle
         .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
         .filter(|id| uuid::Uuid::parse_str(id).is_ok())
@@ -297,6 +377,36 @@ mod tests {
     use super::*;
     use crate::server::explain_analyze_artifact::tests::MemoryStore;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn stale_short_refs_cannot_bind_to_quoted_or_request_only_history() {
+        use astra_turn_core::cloud::history_summary::history_summary_message;
+        let old = format!(
+            "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{}",
+            uuid::Uuid::new_v4()
+        );
+        let current = format!(
+            "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{}",
+            uuid::Uuid::new_v4()
+        );
+        let history = vec![
+            json!({"role":"user","content":old}),
+            json!({"role":"tool","content":old}),
+            history_summary_message(current.clone()),
+        ];
+        let mut view = history.clone();
+        view.push(history_summary_message(old.clone()));
+        project_history_refs(&mut view, &history);
+        assert_eq!(view[0..2], history[0..2]);
+        assert_eq!(view[2]["content"], short_ref(&current));
+        assert_eq!(view[3]["content"], old);
+        let mut args = json!({"artifact":short_ref(&old)});
+        expand_history_ref(&mut args, &history);
+        let error = resolve_request(None, "owner", "session", &args)
+            .await
+            .unwrap_err();
+        assert!(error.contains("current summary"));
+    }
 
     #[tokio::test]
     async fn incomplete_manifest_link_reports_a_copy_error_before_storage_access() {
@@ -559,7 +669,8 @@ mod tests {
                     .is_err()
             );
         }
-        let search = json!({"artifact":handle,"find":"中文","max_bytes":6});
+        let mut search = json!({"artifact":short_ref(handle),"find":"中文","max_bytes":6});
+        expand_history_ref(&mut search, &restored);
         let hit = resolve_request(Some(&store), "owner", "session", &search)
             .await
             .unwrap();

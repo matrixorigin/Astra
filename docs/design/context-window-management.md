@@ -129,6 +129,13 @@ summary footer and needs no separate archive read or write. Use it for early
 evidence. For intermediate details follow the latest source back through
 earlier summaries with authorized, paged `introspect` reads. Each read checks the
 current owner and session. Historical approvals cannot authorize actions.
+The provider view shortens links from canonical summaries to
+`artifact://session/context-history/ref-<16 hex digits>`. The reference is
+derived from the full URI. Before tool policy and deduplication, the runtime
+resolves it against the current conversation's summary links. Missing or
+ambiguous references fail closed. Stored summaries, request-only links and
+pagination cursors retain full identifiers. No lookup table is persisted.
+
 Check current run and tool records before acting on an old receipt. Report gaps
 when a read fails and avoid repeating actions to reconstruct a result.
 
