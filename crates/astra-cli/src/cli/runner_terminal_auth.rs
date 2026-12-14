@@ -99,6 +99,7 @@ fn normalize_endpoint(endpoint: &str) -> Result<String, String> {
         || !url.username().is_empty()
         || url.password().is_some()
         || url.host_str().is_none()
+        || url.path() != "/"
         || url.query().is_some()
         || url.fragment().is_some()
     {
@@ -110,6 +111,15 @@ fn normalize_endpoint(endpoint: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::parse_binding;
+
+    #[test]
+    fn runner_terminal_endpoint_requires_an_origin() {
+        assert_eq!(
+            super::normalize_endpoint("https://astra.example.test:8443/").unwrap(),
+            "https://astra.example.test:8443"
+        );
+        assert!(super::normalize_endpoint("https://astra.example.test/astra/").is_err());
+    }
 
     #[test]
     fn runner_terminal_binding_requires_expected_purpose_and_endpoint() {

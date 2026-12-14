@@ -204,7 +204,8 @@ session
 
 A managed MOI Runner terminal sets `OPENSHELL_TERMINAL_STARTUP_FILE` to
 a private startup file. The CLI reads it once and binds the endpoint and
-terminal credential for the life of the process. Saved MOI logins and local
+terminal credential for the life of the process. The endpoint must be an HTTP
+origin. Saved MOI logins and local
 profiles cannot replace that binding. A different credential gets a separate
 local history. Start a new terminal when the authorization expires.
 
@@ -217,7 +218,9 @@ when MOI returns additional workspace capabilities.
 The CLI and Server derive the same session owner from the terminal credential.
 This lets a terminal resume its own conversations across requests with different
 authorization IDs. MOI must allow the session lookup, resumable list and resume
-routes. A new credential starts a separate session history. `astra doctor`
+routes, as well as the bounded session and run cancellation and settlement
+routes. The initial interactive session reuses its creation reference on retry.
+A new credential starts a separate session history. `astra doctor`
 checks the bound terminal through one page of the model catalog.
 
 A session is the continuity boundary for user-visible conversation, context, memory references, provider bindings, and task board projection.

@@ -67,7 +67,17 @@ pub(crate) async fn bind_initial_session(
     }
     let (config, version) =
         crate::cli::session::session_startup::prepare_session_runtime_config(state, None)?;
-    let session_id = create_server_session_identity(api, token).await?;
+    let mut request = SessionCreateRequest::default();
+    if crate::cli::runner_terminal_auth::is_terminal_token(token) {
+        request.client_session_ref = Some(
+            state
+                .pending_initial_session_ref
+                .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                .clone(),
+        );
+    }
+    let session_id = create_server_session(api, token, request).await?;
+    state.pending_initial_session_ref = None;
     state.set_session_id(session_id.clone());
     crate::cli::session::session_startup::apply_session_runtime_config(state, config, version);
     crate::cli::session::session_startup::initialize_journal_for_launch_pub(state, &session_id);
@@ -449,7 +459,7 @@ pub(crate) fn parse_reflection_report(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_reflect_args, parse_reflection_report, render_reflect_diff};
+    use super::{SessionState, parse_reflect_args, parse_reflection_report, render_reflect_diff};
 
     #[tokio::test]
     async fn moi_session_creation_sends_one_reference_and_preserves_work_fields() {
@@ -494,6 +504,42 @@ mod tests {
             assert_eq!(body["title"], "Work");
             assert_eq!(body["metadata"]["created_by"], "tui_work_start");
         }
+    }
+
+    #[tokio::test]
+    async fn runner_terminal_retries_initial_session_with_the_same_reference() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/sessions"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let token = "moi-runner-terminal-v1.synthetic";
+        let mut state = SessionState::default();
+        for _ in 0..2 {
+            assert!(
+                super::bind_initial_session(&api, None, token, &mut state)
+                    .await
+                    .is_err()
+            );
+            assert!(state.session_id.is_none());
+        }
+        let requests = server.received_requests().await.unwrap();
+        let references: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                uuid::Uuid::parse_str(body["client_session_ref"].as_str().unwrap()).unwrap()
+            })
+            .collect();
+        assert_eq!(references[0], references[1]);
     }
 
     #[tokio::test]

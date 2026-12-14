@@ -564,7 +564,7 @@ async fn doctor_checks_the_refreshed_native_credential_once() {
 
 #[tokio::test]
 #[cfg(unix)]
-async fn doctor_checks_runner_terminal_model_access_without_a_profile_login() {
+async fn runner_terminal_uses_bound_credential_for_doctor_and_session_show() {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
         matchers::{header, method, path},
@@ -621,6 +621,35 @@ async fn doctor_checks_runner_terminal_model_access_without_a_profile_login() {
         );
         assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/sessions/terminal-session"))
+        .and(header(
+            "authorization",
+            "Bearer moi-runner-terminal-v1.synthetic",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "session_id": "terminal-session"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = isolated_cli(root.path())
+        .env("OPENSHELL_TERMINAL_STARTUP_FILE", startup.path())
+        .env("ASTRA_ACCESS_TOKEN", "unrelated")
+        .args(["session", "show", "terminal-session"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["session_id"], "terminal-session");
+    server.verify().await;
 }
 
 #[tokio::test]

@@ -469,9 +469,9 @@ pub(crate) async fn list_sessions_handler(
     Ok(Json(SessionListResponse::from(sessions)))
 }
 
-/// Only the terminal bearer adds a request-bound identity to the existing
-/// resume surface. Other provider credentials keep their original routes.
-async fn resume_user_id(
+/// Resolve the session owner from the request-bound terminal identity when
+/// present. Other callers retain the session routes' ordinary authentication.
+async fn session_request_user_id(
     state: &AppState,
     headers: &HeaderMap,
     method: &Method,
@@ -509,7 +509,7 @@ pub(crate) async fn list_resumable_sessions_handler(
     Json<astra_services::session_restore::ResumableSessionsResponse>,
     (StatusCode, Json<ErrorResponse>),
 > {
-    let user_id = resume_user_id(
+    let user_id = session_request_user_id(
         &state,
         &headers,
         &Method::GET,
@@ -542,7 +542,7 @@ pub(crate) async fn get_session_handler(
     uri: Uri,
     headers: HeaderMap,
 ) -> Result<Json<SessionResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let user_id = resume_user_id(
+    let user_id = session_request_user_id(
         &state,
         &headers,
         &Method::GET,
@@ -2183,7 +2183,7 @@ pub(crate) async fn resume_session_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<ResumeSessionResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let user_id = resume_user_id(
+    let user_id = session_request_user_id(
         &state,
         &headers,
         &Method::POST,
@@ -3328,10 +3328,19 @@ fn session_fork_http_error(
 pub(crate) async fn cancel_session_handler(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<CancelSessionResponse>), (StatusCode, Json<ErrorResponse>)> {
-    let user = state.auth_service.current_user(&headers).await?;
-    let user_id = user.user_id.clone();
+    let user_id = session_request_user_id(
+        &state,
+        &headers,
+        &Method::POST,
+        &uri,
+        "/sessions/{session_id}/cancel",
+        &body,
+    )
+    .await?;
     let session_id_for_cancel = session_id.clone();
     let session = state
         .session_service
@@ -3368,17 +3377,26 @@ pub(crate) async fn cancel_session_handler(
 pub(crate) async fn get_session_execution_settlement_handler(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    uri: Uri,
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<CancelSessionResponse>), (StatusCode, Json<ErrorResponse>)> {
-    let user = state.auth_service.current_user(&headers).await?;
+    let user_id = session_request_user_id(
+        &state,
+        &headers,
+        &Method::GET,
+        &uri,
+        "/sessions/{session_id}/cancel",
+        &Bytes::new(),
+    )
+    .await?;
     let session = state
         .session_service
-        .get_session(session_id.clone(), user.user_id.clone())
+        .get_session(session_id.clone(), user_id.clone())
         .await?;
     let observation = state
         .execution
         .run_lifecycle_service
-        .get_session_execution_settlement(session_id, user.user_id)
+        .get_session_execution_settlement(session_id, user_id)
         .await?;
     Ok(session_cancellation_response(session.into(), observation))
 }
@@ -4589,16 +4607,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_terminal_resume_uses_the_authorized_owner_before_reading_state() {
+    async fn runner_terminal_recovery_uses_the_authorized_owner_before_reading_state() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/authorize", listener.local_addr().unwrap());
         let app = Router::new().route(
             "/authorize",
             post(|Json(body): Json<Value>| async move {
                 assert_eq!(body["action"], "authorize_request");
-                assert_eq!(body["request"]["method"], "POST");
-                assert_eq!(body["request"]["route"], "/sessions/{session_id}/resume");
-                assert_eq!(body["request"]["path"], "/sessions/terminal-session/resume");
+                match (
+                    body["request"]["method"].as_str(),
+                    body["request"]["route"].as_str(),
+                    body["request"]["path"].as_str(),
+                ) {
+                    (
+                        Some("POST"),
+                        Some("/sessions/{session_id}/resume"),
+                        Some("/sessions/terminal-session/resume"),
+                    )
+                    | (
+                        Some("GET" | "POST"),
+                        Some("/sessions/{session_id}/cancel"),
+                        Some("/sessions/terminal-session/cancel"),
+                    ) => {}
+                    _ => panic!("unexpected terminal route descriptor"),
+                }
                 Json(serde_json::json!({"code":0,"data":{
                     "ok":true,"external_subject":"user","provider_scope_id":"scope",
                     "request_authorization_id":"00000000000000000000000000000002"
@@ -4629,22 +4661,41 @@ mod tests {
             HeaderValue::from_static("Bearer moi-runner-terminal-v1.synthetic"),
         );
         let result = resume_session_handler(
-            State(state),
+            State(state.clone()),
             Path("terminal-session".into()),
             Query(ResumeSessionQuery::default()),
             "/sessions/terminal-session/resume".parse().unwrap(),
+            headers.clone(),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().0, StatusCode::FORBIDDEN);
+
+        let settlement = get_session_execution_settlement_handler(
+            State(state.clone()),
+            Path("terminal-session".into()),
+            "/sessions/terminal-session/cancel".parse().unwrap(),
+            headers.clone(),
+        )
+        .await;
+        assert!(matches!(settlement, Err((StatusCode::FORBIDDEN, _))));
+
+        let cancel = cancel_session_handler(
+            State(state),
+            Path("terminal-session".into()),
+            "/sessions/terminal-session/cancel".parse().unwrap(),
             headers,
             Bytes::new(),
         )
         .await;
+        assert!(matches!(cancel, Err((StatusCode::FORBIDDEN, _))));
+
         server.abort();
-        assert_eq!(result.unwrap_err().0, StatusCode::FORBIDDEN);
+        let owner =
+            astra_services::auth::runner_terminal_owner_id("moi-runner-terminal-v1.synthetic");
         assert_eq!(
             *sessions.get_session_calls.lock().await,
-            vec![(
-                "terminal-session".into(),
-                astra_services::auth::runner_terminal_owner_id("moi-runner-terminal-v1.synthetic")
-            )]
+            vec![("terminal-session".into(), owner); 3]
         );
     }
 

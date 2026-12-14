@@ -3290,7 +3290,11 @@ async fn execute_cli_command_impl(
                 );
                 return Ok(ExitCode::Success);
             }
-            let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
+            let token = if crate::cli::runner_terminal_auth::active().is_some() {
+                fresh_access_token_or_error(api, profile.as_deref()).await?
+            } else {
+                get_profile_and_token(profile.as_deref())?.3
+            };
             let body = api
                 .get_session_text(&token, session_id)
                 .await
