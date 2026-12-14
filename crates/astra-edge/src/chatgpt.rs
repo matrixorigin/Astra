@@ -16,14 +16,21 @@ use uuid::Uuid;
 const BODY_LIMIT: usize = 1024 * 1024;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// Keep the rotation outcome in its detached owner during store contention.
+/// Keep the rotation outcome in its detached owner across local I/O failures.
 /// Each blocking operation has its own lock bound. The caller's credential
 /// deadline does not discard the only copy of a successfully rotated token.
 async fn retry_local_rotation<T: Send + 'static>(
     operation: impl Fn() -> Result<T, chatgpt::Error> + Clone + Send + 'static,
 ) -> Result<T, Error> {
+    let mut io_delay = Duration::from_millis(100);
     loop {
         match tokio::task::spawn_blocking(operation.clone()).await {
+            Ok(Err(chatgpt::Error::Storage)) => {
+                // Disk space or I/O may recover after the caller's deadline.
+                // Back off without replaying the one-use provider exchange.
+                tokio::time::sleep(io_delay).await;
+                io_delay = (io_delay * 2).min(Duration::from_secs(5));
+            }
             Ok(Err(chatgpt::Error::Busy)) => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -950,16 +957,20 @@ mod tests {
             "refresh_token":"synthetic-new-refresh","expires_in":3600})
     }
 
-    fn lock_store() -> std::fs::File {
+    fn store_lock_path() -> std::path::PathBuf {
         let scope = astra_credentials::LocalModelScope::for_owner(
             "https://astra.example.invalid",
             "synthetic-owner",
         )
         .unwrap();
+        scope.root().join("chatgpt.lock")
+    }
+
+    fn lock_store() -> std::fs::File {
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(scope.root().join("chatgpt.lock"))
+            .open(store_lock_path())
             .unwrap();
         fs2::FileExt::lock_exclusive(&lock).unwrap();
         lock
@@ -1256,6 +1267,48 @@ mod tests {
         ));
         assert!(store.token_snapshot(replacement).is_ok());
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn rotation_recovers_from_storage_failure_before_commit() {
+        let (_directory, _guard, store, id) = store();
+        let server = MockServer::start().await;
+        let client = client(&server, Duration::from_secs(2)).await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(rotated()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let refresh = Arc::new(store.begin_refresh(id, 1, 1, 100).unwrap());
+        let metadata = client.metadata().await.unwrap();
+        let rotated = client.refresh_exchange(&refresh, &metadata).await.unwrap();
+
+        // Make opening the real lock fail before publication. Restore the
+        // directory entry only after the writer has observed the I/O error.
+        let lock = store_lock_path();
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        let writer = store.clone();
+        tokio::time::pause();
+        retry_local_rotation(move || {
+            let result = writer.finish_refresh(&refresh, rotated.clone());
+            if lock.is_dir() {
+                assert!(matches!(result, Err(chatgpt::Error::Storage)));
+                std::fs::remove_dir(&lock).unwrap();
+                // Another caller observes the expired lease during recovery.
+                assert!(matches!(
+                    writer.begin_refresh(id, 1, 1, 131),
+                    Err(chatgpt::Error::RefreshUnknown)
+                ));
+            }
+            result
+        })
+        .await
+        .unwrap();
+        let (connection, saved) = store.token_snapshot(id).unwrap();
+        assert_eq!(connection.token_version, 2);
+        assert_eq!(saved.refresh_token(), "synthetic-new-refresh");
     }
 
     #[tokio::test(start_paused = true)]

@@ -62,7 +62,7 @@ fn lock_error(error: std::io::Error) -> Error {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tokens {
     access_token: String,
@@ -581,12 +581,23 @@ impl Store {
     pub fn finish_refresh(&self, refresh: &Refresh, tokens: Tokens) -> Result<Connection, Error> {
         tokens.validate()?;
         self.mutate(|state| {
+            let prior = &refresh.connection;
+            let next = prior.token_version.checked_add(1).ok_or(Error::Changed)?;
+            // The rename may have succeeded before directory sync failed.
+            // Re-persist only the exact committed generation under the same
+            // lock, without advancing it again or undoing a later suspension.
+            if refresh.owner == self.owner
+                && refresh.host_id == state.host_id
+                && let Some(current) = state.connections.get(&prior.connection_ref)
+                && current.connection.authorization_revision == prior.authorization_revision
+                && current.connection.token_version == next
+                && current.connection.credential_state == CredentialState::Ready
+                && current.tokens.as_ref() == Some(&tokens)
+            {
+                return Ok(current.connection.clone());
+            }
             let record = self.refresh_record(state, refresh)?;
-            record.connection.token_version = record
-                .connection
-                .token_version
-                .checked_add(1)
-                .ok_or(Error::Changed)?;
+            record.connection.token_version = next;
             record.connection.credential_state = CredentialState::Ready;
             record.tokens = Some(tokens);
             // Do not re-enable a connection suspended by MOI logout.
@@ -968,6 +979,28 @@ mod tests {
                 .tokens
                 .is_some()
         );
+    }
+
+    #[test]
+    fn rotation_readback_confirms_only_the_committed_replacement() {
+        let fixture = Fixture::new();
+        let store = &fixture.store;
+        let refresh = store.begin_refresh(fixture.id, 1, 1, 100).unwrap();
+        // The rename was visible, but the original writer lost its acknowledgement.
+        store.finish_refresh(&refresh, tokens("rotated")).unwrap();
+        store.suspend().unwrap();
+        let confirmed = store.finish_refresh(&refresh, tokens("rotated")).unwrap();
+        assert_eq!(confirmed.token_version, 2);
+        assert!(!confirmed.enabled);
+        assert!(matches!(
+            store.finish_refresh(&refresh, tokens("different")),
+            Err(Error::Changed)
+        ));
+        store.disconnect(fixture.id).unwrap();
+        assert!(matches!(
+            store.finish_refresh(&refresh, tokens("rotated")),
+            Err(Error::Changed)
+        ));
     }
 
     #[test]

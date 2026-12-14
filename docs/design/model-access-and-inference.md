@@ -413,10 +413,13 @@ IPC, Server WS/DB, history and diagnostics do not carry renewable credentials.
 Cross-process refresh uses one durable intent and revision/token-version CAS.
 A possibly consumed refresh token is never automatically replayed after an
 ambiguous outcome. The refresh task owns the claim before taking the credential
-lock and continues if its waiter closes. During store contention the owner keeps
-the result and retries the bounded local operation without repeating the
-provider request. After intent expiry only the same operation can settle a known
-outcome; otherwise refresh-unknown requires reauthorization.
+lock and continues if its waiter closes. While the device process is alive,
+the owner retains the result through lock contention and local storage I/O
+failures. It retries only local settlement with backoff. If a rename succeeded
+but directory sync failed, the writer can confirm and persist the identical
+replacement at the same authorization and token version without advancing it
+again or reversing suspension. After intent expiry only the same operation can
+settle a known outcome. Otherwise refresh-unknown requires reauthorization.
 Disconnect or a newer authorization still fences that write. If disconnect
 overlaps a rotation, the CLI reports remote revocation as unconfirmed even
 when the old token was revoked. A late successful rotation attempts to revoke
