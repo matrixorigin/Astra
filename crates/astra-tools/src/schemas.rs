@@ -2525,7 +2525,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Recall when past preferences matter. Save lasting facts, not one-off requests. Never store secrets.",
+                "description": "Use profile to browse preferences, recall to search. Save lasting facts, not one-off requests. Never store secrets.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,

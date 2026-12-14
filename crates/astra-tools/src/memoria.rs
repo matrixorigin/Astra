@@ -73,6 +73,7 @@ pub fn contains_sensitive_memory_content(text: &str) -> bool {
     lower.contains("bearer ")
 }
 
+const PROFILE_INDEX_LIMIT: usize = 5;
 const MEMORY_COMPACT_VIEW_MAX_CHARS: usize = 96;
 const MEMORY_OVERVIEW_VIEW_MAX_CHARS: usize = 280;
 
@@ -110,6 +111,10 @@ fn project_memory(item: &mut Value, view: &str) {
                 | "user_id"
         )
     });
+    truncate_preview(row, limit);
+}
+
+fn truncate_preview(row: &mut serde_json::Map<String, Value>, limit: usize) {
     if let Some(Value::String(content)) = row.get_mut("content")
         && let Some((end, _)) = content.char_indices().nth(limit)
     {
@@ -117,6 +122,49 @@ fn project_memory(item: &mut Value, view: &str) {
         content.push('…');
         row.insert("truncated".into(), Value::Bool(true));
     }
+}
+
+/// A small, query-free entry point. Never treat a malformed page as an empty
+/// profile or pass the original backend payload through to the model.
+fn profile_index(body: &str) -> Value {
+    let invalid =
+        || json!({"error":"Invalid preference list. Try recall with memory_type=profile."});
+    let Ok(mut page) = serde_json::from_str::<Value>(body) else {
+        return invalid();
+    };
+    if !page["error"].is_null() {
+        return invalid();
+    }
+    let more = match page.get("next_cursor") {
+        Some(Value::Null) => false,
+        Some(Value::String(cursor)) if !cursor.is_empty() => true,
+        _ => return invalid(),
+    };
+    let Some(rows) = page["items"].as_array_mut() else {
+        return invalid();
+    };
+    let has_more = more || rows.len() > PROFILE_INDEX_LIMIT;
+    rows.truncate(PROFILE_INDEX_LIMIT);
+    for row in rows.iter_mut() {
+        let Some(row) = row.as_object_mut() else {
+            return invalid();
+        };
+        if row.get("memory_type").and_then(Value::as_str) != Some("profile")
+            || !row
+                .get("content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            || !row
+                .get("memory_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok())
+        {
+            return invalid();
+        }
+        row.retain(|key, _| matches!(key.as_str(), "memory_id" | "content"));
+        truncate_preview(row, MEMORY_COMPACT_VIEW_MAX_CHARS);
+    }
+    json!({"items":rows, "has_more":has_more})
 }
 
 pub use astra_memoria::RecallSnapshot;
@@ -1336,7 +1384,11 @@ impl MemoriaToolGateway {
                     Some(user_id) => req.header("X-User-Id", user_id),
                     None => req,
                 };
-                match req.json(&payload).send().await {
+                let req = match method {
+                    HttpMethod::Get => req.query(&payload),
+                    _ => req.json(&payload),
+                };
+                match req.send().await {
                     Ok(resp) => {
                         let status = resp.status();
                         match resp.text().await {
@@ -1352,6 +1404,9 @@ impl MemoriaToolGateway {
                                         self.record_service_success();
                                     }
                                     format_memory_http_error(op, args, status, &text)
+                                } else if op == "profile" {
+                                    self.record_service_success();
+                                    profile_index(&text).to_string()
                                 } else if text.trim().is_empty() {
                                     self.record_service_success();
                                     Self::empty_success_response(op, args, status).to_string()
@@ -1580,7 +1635,10 @@ impl MemoriaToolGateway {
             return Some((String::new(), payload, method));
         }
         let endpoint = if direct_endpoint == "/v1/memories" {
-            format!("{cloud_base}/memory/store")
+            match method {
+                HttpMethod::Get => format!("{cloud_base}/memory/list"),
+                _ => format!("{cloud_base}/memory/store"),
+            }
         } else if direct_endpoint == "/v1/memories/retrieve" {
             format!("{cloud_base}/memory/retrieve")
         } else if direct_endpoint == "/v1/memories/search" {
@@ -1589,8 +1647,6 @@ impl MemoriaToolGateway {
             format!("{cloud_base}/memory/purge")
         } else if direct_endpoint == "/v1/memories/correct" {
             format!("{cloud_base}/memory/correct")
-        } else if direct_endpoint == "/v1/profiles/me" {
-            format!("{cloud_base}/memory/profile")
         } else if direct_endpoint == "/v1/reflect" {
             format!("{cloud_base}/memory/reflect")
         } else if let Some(memory_id) = direct_endpoint
@@ -2061,12 +2117,12 @@ impl MemoriaToolGateway {
                 inject_identity(&mut pl);
                 (format!("{base}/v1/reflect"), pl, HttpMethod::Post)
             }
-            // ── profile → v1 profile (`GET /v1/profiles/me`) ─────────────
-            "profile" => {
-                let mut pl = json!({});
-                inject_identity(&mut pl);
-                (format!("{base}/v1/profiles/me"), pl, HttpMethod::Get)
-            }
+            // Account preferences span sessions. The transport owns identity.
+            "profile" => (
+                format!("{base}/v1/memories"),
+                json!({"memory_type":"profile","limit":PROFILE_INDEX_LIMIT}),
+                HttpMethod::Get,
+            ),
             _ => (
                 String::new(),
                 json!({"error": format!("Unknown memory action: {op}")}),
@@ -2106,6 +2162,9 @@ impl MemoriaToolGateway {
             return Some(json!({"error":"Use nonempty text tags without sensitive information."}));
         }
         match op {
+            "profile" if args.get("scope").is_some_and(|scope| scope != "all") => Some(
+                json!({"error":"Profile spans sessions. Use recall with memory_type=profile and scope=session for this session only."}),
+            ),
             "recall" => {
                 if args.get("memory_type").is_some_and(|kind| {
                     !kind.as_str().is_some_and(|name| {
@@ -3417,13 +3476,62 @@ mod tests {
             MemoriaToolGateway::build_direct_request("http://mem", "update", &correct_args);
         assert_eq!(pl["session_id"], "user-42");
         assert_eq!(pl["user_id"], "user-42");
+    }
 
-        // profile
-        let profile_args = json!({"session_id": "user-42", "user_id": "user-42"});
-        let (_, pl, _) =
-            MemoriaToolGateway::build_direct_request("http://mem", "profile", &profile_args);
-        assert_eq!(pl["session_id"], "user-42");
-        assert_eq!(pl["user_id"], "user-42");
+    #[tokio::test]
+    async fn profile_uses_one_scoped_page_and_exposes_only_expandable_previews() {
+        let server = MockServer::start().await;
+        let args = json!({"session_id":"current","user_id":"local"});
+        let (url, params, verb) =
+            MemoriaToolGateway::build_direct_request("http://mem", "profile", &args);
+        assert_eq!(url, "http://mem/v1/memories");
+        assert_eq!(verb, HttpMethod::Get);
+        assert_eq!(params, json!({"limit":5,"memory_type":"profile"}));
+        let row = json!({
+            "memory_id":"p1", "memory_type":"profile", "content":"文".repeat(120), "source":"private"
+        });
+        let page = json!({"items":[row], "next_cursor":"more"});
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(header("authorization", "Bearer scoped"))
+            .and(wiremock::matchers::query_param("memory_type", "profile"))
+            .and(wiremock::matchers::query_param("limit", "5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
+        let result = gateway.call("profile", &args).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap(),
+            json!({
+                "items":[{"memory_id":"p1","content":format!("{}…","文".repeat(96)),"truncated":true}],
+                "has_more":true
+            })
+        );
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.query_pairs().count(), 2);
+        assert!(requests[0].body.is_empty());
+    }
+
+    #[test]
+    fn preference_index_distinguishes_empty_from_unusable_results() {
+        assert_eq!(
+            profile_index(r#"{"items":[],"next_cursor":null}"#),
+            json!({"items":[],"has_more":false})
+        );
+        for body in [
+            "",
+            "null",
+            r#"{"items":[]}"#,
+            r#"{"items":[{"memory_id":"p","content":"private","memory_type":"working"}],"next_cursor":null}"#,
+            r#"{"items":[{"content":"private","memory_type":"profile"}],"next_cursor":null}"#,
+        ] {
+            let result = profile_index(body);
+            assert!(result["error"].is_string());
+            assert!(!result.to_string().contains("private"));
+        }
     }
 
     #[test]
@@ -3784,6 +3892,7 @@ mod tests {
     fn unsupported_memory_fields_are_rejected_before_dispatch() {
         for (op, args) in [
             ("recall", json!({"memory_type":"unknown"})),
+            ("profile", json!({"scope":"session"})),
             ("remember", json!({"content":"ok","importance":1.2})),
             (
                 "update",

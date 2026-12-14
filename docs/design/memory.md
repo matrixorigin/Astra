@@ -94,6 +94,13 @@ to a non-working type skips working-memory reconciliation. Both the terminal
 and the CLI support this filter, for example `/memory search --type profile review`
 or `astra memory search --type profile review`.
 
+When preferences matter but there is no specific search term, the model can
+request `profile`. One authorized list read returns up to five profile IDs and
+96-character excerpts. `has_more` flags a partial index. Use typed recall for
+a particular topic and expand by ID for details. This account-level browse
+does not change the latest ranked recall selection, request aggregate stats,
+or run at session startup. No client cache survives a change of account.
+
 Each recall returns the top matches (10 by default, at most 100). The default
 overview includes up to 280 characters of each note. Compact uses 96. Longer
 notes carry `truncated: true`. Use `expand` with the returned ID for the
