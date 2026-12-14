@@ -261,7 +261,7 @@ token usage, and failure reasons appear as gaps in the record.
 | `/skill` | Browse available skills and insert one into your draft. |
 | `/mcp` | Explore connected MCP servers, tools, prompts, and resources. |
 
-`/memory` lists saved memories. Other TUI actions are `/memory search <query>`,
+`/memory` lists saved memories. Other TUI actions are `/memory search [--type <type>] <query>`,
 `/memory show <full-id>`, `/memory forget <full-id> [--reason <text>]`,
 and `/memory health`. `/memory stats` shows the same
 per-type inventory as `/memory health`; counts include inactive and

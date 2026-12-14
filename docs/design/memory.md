@@ -86,6 +86,18 @@ automatic extractor. Recreating the Astra database does not clear external
 Memoria storage. Deployments must start with clean Memoria data for affected
 owners; otherwise old snapshots may be retrieved as ordinary working memories.
 
+A model can recall established preferences before a decision, save durable
+facts and correct existing entries by ID. Current instructions take precedence.
+A one-turn exception does not imply a permanent preference. Recall with
+`memory_type` restricts retrieval before ranking. A session recall restricted
+to a non-working type skips working-memory reconciliation. Both the terminal
+and the CLI support this filter, for example `/memory search --type profile review`
+or `astra memory search --type profile review`.
+
+Remember stores tags and importance in Memoria's `extra_metadata`. These
+annotations do not set confidence or affect ranking. Update corrects content
+only. Unsupported metadata changes fail before any remote operation.
+
 Recall keeps its latest selection for referential follow-ups. A later tool's
 success does not establish usefulness, so it does not generate feedback. Explicit
 feedback remains available. The selection is bounded process-local state; after

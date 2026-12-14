@@ -116,8 +116,7 @@ pub(crate) enum ProjectInstructionsAction {
 /// string or mutate memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemorySelection {
-    pub memory_id: String,
-    pub content: String,
+    pub memory: serde_json::Value,
     pub reopen: String,
 }
 

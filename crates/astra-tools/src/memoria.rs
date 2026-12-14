@@ -1136,13 +1136,14 @@ impl MemoriaToolGateway {
         raw_text: &str,
         returned_memory_ids: &mut Vec<String>,
     ) -> String {
-        Self::decorate_recall_response_with_view(raw_text, returned_memory_ids, None)
+        Self::decorate_recall_response_with_view(raw_text, returned_memory_ids, None, None)
     }
 
-    pub fn decorate_recall_response_with_view(
+    fn decorate_recall_response_with_view(
         raw_text: &str,
         returned_memory_ids: &mut Vec<String>,
         requested_view: Option<&str>,
+        memory_type: Option<&str>,
     ) -> String {
         // An error envelope is not a recall payload, even if a faulty or
         // proxying service attaches an `items`/`memories` field to it.  Keep
@@ -1161,6 +1162,11 @@ impl MemoriaToolGateway {
         // surfaced state is intentionally not consulted: explicit recall is a
         // repeatable read, and an empty result must not conflate a cache/dedup
         // decision with the backend's actual answer.
+        if let Some(kind) = memory_type
+            && arr.iter().any(|row| row["memory_type"] != kind)
+        {
+            return json!({"error":"Memory service returned a different type than requested. No results were selected."}).to_string();
+        }
         let mut response_ids = std::collections::HashSet::new();
         arr.retain(|item| {
             let id = item
@@ -1535,6 +1541,7 @@ impl MemoriaToolGateway {
         // or bound it. Otherwise an out-of-scope row might be discarded first.
         let strict_recall =
             op == "recall" && args.get("scope").and_then(Value::as_str) == Some("session");
+        let memory_type = args.get("memory_type").and_then(Value::as_str);
         let recall_failed = strict_recall && memoria_output_is_error(&raw_text);
         if strict_recall
             && !recall_failed
@@ -1559,6 +1566,7 @@ impl MemoriaToolGateway {
         // additional working rows when the ranked result has room. The server
         // proxy performs the same reconciliation for edge callers.
         if strict_recall
+            && memory_type.is_none_or(|kind| kind == "working")
             && (tool_transport.is_some() || self.cloud_token.is_none())
             && !recall_failed
         {
@@ -1605,6 +1613,7 @@ impl MemoriaToolGateway {
                 &raw_text,
                 &mut returned_memory_ids,
                 args.get("view").and_then(Value::as_str),
+                memory_type,
             );
             if !returned_memory_ids.is_empty() {
                 // Keep the bounded surfaced ledger for observability. It is
@@ -1882,9 +1891,8 @@ impl MemoriaToolGateway {
             //   business `episode`    → v1 `episodic`    + T3
             // The content is prefix-encoded (`[user] …`, `[feedback] …`)
             // so the category survives a v1 store→retrieve round-trip.
-            // When v2 stabilises the prefix moves into the `tags` array
-            // (`astra:user`, etc.) — the tag is *already* emitted today,
-            // v1 just ignores it.
+            // Tags and salience belong to Memoria's extra_metadata.
+            // Neither is a confidence signal or a retrieval constraint.
             "remember" => {
                 let content = args.get("content").and_then(Value::as_str).unwrap_or("");
                 if content.trim().is_empty() {
@@ -1973,7 +1981,7 @@ impl MemoriaToolGateway {
                 }
 
                 if let Some(imp) = args.get("importance").and_then(Value::as_f64) {
-                    payload["initial_confidence"] = json!(imp.clamp(0.0, 1.0));
+                    payload["extra_metadata"]["importance"] = json!(imp);
                 }
 
                 // Tags: explicit caller tags plus the category tag used by
@@ -1990,7 +1998,7 @@ impl MemoriaToolGateway {
                 }
 
                 if !tags.is_empty() {
-                    payload["tags"] = Value::Array(tags);
+                    payload["extra_metadata"]["tags"] = Value::Array(tags);
                 }
 
                 if let Some(at) = Self::sanitized_agent_type(args) {
@@ -2029,6 +2037,9 @@ impl MemoriaToolGateway {
                 let top_k = args.get("top_k").and_then(Value::as_u64).unwrap_or(10);
                 let mut pl = json!({"query": query, "top_k": top_k});
                 inject_identity(&mut pl);
+                if let Some(kind) = args.get("memory_type").and_then(Value::as_str) {
+                    pl["memory_types"] = json!([kind]);
+                }
                 // v2 `scope` → v1 `session_scope`. Memoria v1 understands
                 // "prefer" (rank session matches higher, still surface
                 // cross-session) and "only" (strict session isolation).
@@ -2138,10 +2149,6 @@ impl MemoriaToolGateway {
             }
             // ── update → v1 correct (`PUT /v1/memories/:id/correct`) ─────
             //
-            // v2's richer update (tags_add / tags_remove / importance) is
-            // flattened into v1's single `new_content` + `reason` shape;
-            // tag and importance fields are dropped until v1 grows support.
-            //
             // `reason` is REQUIRED at the runtime boundary so corrections
             // carry their motivation for the audit trail.
             "update" => {
@@ -2247,10 +2254,47 @@ impl MemoriaToolGateway {
     /// Entry points with a longer-lived circuit should run this first so an
     /// open circuit cannot hide a deterministic, actionable request error.
     pub fn validate_before_side_effects(op: &str, args: &Value) -> Option<Value> {
+        if args.get("tags_add").is_some()
+            || args.get("tags_remove").is_some()
+            || (op != "remember"
+                && (args.get("tags").is_some() || args.get("importance").is_some()))
+        {
+            return Some(
+                json!({"error":"Only remember accepts tags and importance. Update changes content only."}),
+            );
+        }
+        if args
+            .get("importance")
+            .is_some_and(|v| !v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
+        {
+            return Some(json!({"error":"Use a numeric importance between 0 and 1."}));
+        }
+        if args.get("tags").is_some_and(|v| {
+            !v.as_array().is_some_and(|tags| {
+                tags.iter().all(|tag| {
+                    tag.as_str().is_some_and(|s| {
+                        !s.trim().is_empty() && !contains_sensitive_memory_content(s)
+                    })
+                })
+            })
+        }) {
+            return Some(json!({"error":"Use nonempty text tags without sensitive information."}));
+        }
         match op {
-            "recall" => astra_memoria::validate_recall_filters(args)
-                .err()
-                .map(|error| json!({"error": error})),
+            "recall" => {
+                if args.get("memory_type").is_some_and(|kind| {
+                    !kind.as_str().is_some_and(|name| {
+                        astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES.contains(&name)
+                    })
+                }) {
+                    return Some(
+                        json!({"error":"Choose a supported memory_type or omit it to recall all types."}),
+                    );
+                }
+                astra_memoria::validate_recall_filters(args)
+                    .err()
+                    .map(|error| json!({"error": error}))
+            }
             "remember" => {
                 let content = args.get("content").and_then(Value::as_str).unwrap_or("");
                 if content.trim().is_empty() {
@@ -2961,6 +3005,8 @@ mod tests {
                 &json!({
                     "query": "preferences",
                     "top_k": 3,
+                    "scope": "session",
+                    "memory_type": "profile",
                     "session_id": "session-1",
                     "user_id": "astra-owner"
                 }),
@@ -2970,7 +3016,14 @@ mod tests {
         assert!(!memoria_output_is_error(&output), "{output}");
         assert_eq!(*admission.lock().unwrap(), vec![false]);
         let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "profile recall must skip the working list"
+        );
         let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["memory_types"], json!(["profile"]));
+        assert_eq!(body["session_scope"], "only");
         assert!(body.get("user_id").is_none());
     }
 
@@ -3871,7 +3924,7 @@ mod tests {
         let (endpoint, pl, _) =
             MemoriaToolGateway::build_direct_request("http://mem", "remember", &args);
         assert_eq!(endpoint, "http://mem/v1/memories");
-        let tags: Vec<&str> = pl["tags"]
+        let tags: Vec<&str> = pl["extra_metadata"]["tags"]
             .as_array()
             .unwrap()
             .iter()
@@ -3885,12 +3938,13 @@ mod tests {
         let args = json!({
             "content": "owner-scoped convention",
             "memory_type": "feedback",
+            "importance": 0.9,
             "tags": ["custom:tag", "astra:feedback"],
         });
         let (endpoint, pl, _) =
             MemoriaToolGateway::build_direct_request("http://mem", "remember", &args);
         assert_eq!(endpoint, "http://mem/v1/memories");
-        let tags: Vec<&str> = pl["tags"]
+        let tags: Vec<&str> = pl["extra_metadata"]["tags"]
             .as_array()
             .unwrap()
             .iter()
@@ -3902,6 +3956,43 @@ mod tests {
             "category tag must not duplicate: {tags:?}"
         );
         assert!(tags.contains(&"custom:tag"));
+        assert_eq!(pl["extra_metadata"]["importance"], 0.9);
+        assert!(pl.get("initial_confidence").is_none());
+        assert!(pl.get("tags").is_none());
+    }
+
+    #[test]
+    fn typed_recall_checks_proxy_and_rejects_mismatches_before_selection() {
+        let args = json!({"query":"q","memory_type":"procedural"});
+        let (_, body, _) =
+            MemoriaToolGateway::build_cloud_proxy_request("http://server", "recall", &args)
+                .unwrap();
+        assert_eq!(body["memory_types"], json!(["procedural"]));
+        let mut ids = Vec::new();
+        let out = MemoriaToolGateway::decorate_recall_response_with_view(
+            r#"[{"memory_id":"a","memory_type":"working","content":"wrong row"}]"#,
+            &mut ids,
+            None,
+            Some("procedural"),
+        );
+        assert!(memoria_output_is_error(&out));
+        assert!(ids.is_empty());
+        assert!(!out.contains("wrong row"));
+    }
+
+    #[test]
+    fn unsupported_memory_fields_are_rejected_before_dispatch() {
+        for (op, args) in [
+            ("recall", json!({"memory_type":"unknown"})),
+            ("remember", json!({"content":"ok","importance":1.2})),
+            (
+                "update",
+                json!({"memory_id":"id","content":"new","reason":"fix","tags_add":["x"]}),
+            ),
+            ("recall", json!({"tags":["ignored"]})),
+        ] {
+            assert!(MemoriaToolGateway::validate_before_side_effects(op, &args).is_some());
+        }
     }
 
     #[test]
@@ -4865,6 +4956,7 @@ mod memoria_http_client_tests {
             &raw,
             &mut newly,
             Some("compact"),
+            None,
         );
         let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(

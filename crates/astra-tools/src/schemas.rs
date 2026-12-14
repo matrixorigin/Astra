@@ -2525,7 +2525,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Save, recall or manage useful facts, preferences and context when appropriate. Recall is fallible; never store secrets.",
+                "description": "Recall when past preferences matter. Save lasting facts, not one-off requests. Never store secrets.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2533,7 +2533,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": ["remember","recall","expand","forget","update","reflect","profile","feedback"],
-                            "description": "Operation. Recall is ranked, not a count."
+                            "description": "Recall is ranked and fallible. Current instructions win. Update corrections by ID. Confirm writes only on success."
                         },
                         "content": {"type": "string"},
                         "query": {"type": "string"},
@@ -2551,8 +2551,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "memory_type": {
                             "type": "string",
-                            "enum": ["semantic","profile","procedural","working","episodic"],
-                            "description": "Category."
+                            "enum": astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES,
+                            "description": "Remember category or recall filter. Use profile for lasting preferences, working for session notes."
                         },
                         "top_k": {"type": "integer"},
                         "scope": {
@@ -2568,12 +2568,10 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "type": "number",
                             "minimum": 0.0,
                             "maximum": 1.0,
-                            "description": "Optional numeric salience from 0.0 (low) to 1.0 (high); do not use labels such as low/high."
+                            "description": "Remember only. Salience metadata, not confidence or rank."
                         },
                         "trust_tier": {"type": "string"},
-                        "tags": {"type": "array", "items": {"type": "string"}},
-                        "tags_add": {"type": "array", "items": {"type": "string"}},
-                        "tags_remove": {"type": "array", "items": {"type": "string"}},
+                        "tags": {"type": "array", "items": {"type": "string"}, "description":"Remember metadata only."},
                         "reason": {"type": "string", "description": "Required audit reason for correction or intentional deletion."},
                         "level": {
                             "type": "string",
@@ -5196,7 +5194,7 @@ mod tests {
         assert!(
             importance["description"]
                 .as_str()
-                .is_some_and(|description| description.contains("do not use labels"))
+                .is_some_and(|description| description.contains("Salience"))
         );
     }
 
