@@ -4,8 +4,9 @@
 //! unified diffs. A future `IdeDiffSink` can reuse [`summarize_unified_diff`] /
 //! parsed hunks for MCP / editor RPC.
 
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crossterm::style::Stylize;
 
@@ -287,27 +288,63 @@ fn is_git_repo(root: &Path) -> bool {
 
 /// Run git in `repo_root`; returns stdout UTF-8 or error message.
 fn git_output(repo_root: &Path, args: &[String]) -> Result<String, String> {
-    let out = Command::new("git")
+    let mut child = Command::new("git")
         .current_dir(repo_root)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("git failed to start: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+
+    // Drain both pipes concurrently. Git can write warnings while producing a
+    // diff, and reading one pipe to completion before the other can deadlock.
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git did not provide stdout".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git did not provide stderr".to_string())?;
+    let stderr_thread = std::thread::spawn(move || {
+        let mut reader = stderr;
+        let mut bytes = Vec::new();
+        reader.by_ref().take(64 * 1024).read_to_end(&mut bytes)?;
+        std::io::copy(&mut reader, &mut std::io::sink())?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let mut stdout_bytes = Vec::new();
+    let read = stdout
+        .take((MAX_DIFF_BYTES + 1) as u64)
+        .read_to_end(&mut stdout_bytes);
+    let oversized = stdout_bytes.len() > MAX_DIFF_BYTES;
+    if oversized || read.is_err() {
+        let _ = child.kill();
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("git process failed: {e}"))?;
+    let stderr_bytes = stderr_thread
+        .join()
+        .map_err(|_| "git error reader panicked".to_string())?
+        .map_err(|e| format!("failed to read git error: {e}"))?;
+    read.map_err(|e| format!("failed to read git output: {e}"))?;
+    if oversized {
+        return Err(format!(
+            "diff output exceeds {} MB — narrow with a path",
+            MAX_DIFF_BYTES / 1_000_000
+        ));
+    }
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes);
         let msg = err.trim();
         if msg.is_empty() {
             return Err("git exited with an error".into());
         }
         return Err(msg.to_string());
     }
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    if stdout.len() > MAX_DIFF_BYTES {
-        return Err(format!(
-            "diff output exceeds {} MiB — narrow with a path",
-            MAX_DIFF_BYTES / 1_000_000
-        ));
-    }
-    Ok(stdout)
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 /// Fetch raw unified diff text for the given scope and path filters.
@@ -326,6 +363,7 @@ pub(crate) fn fetch_git_diff_text(
         "diff".into(),
         "--no-color".into(),
         "--no-ext-diff".into(),
+        "--no-textconv".into(),
     ];
 
     match &scope {
@@ -347,19 +385,32 @@ pub(crate) fn fetch_git_diff_text(
     git_output(repo_root, &args)
 }
 
-pub(crate) fn fetch_git_show_patch(repo_root: &Path, rev: &str) -> Result<String, String> {
+pub(crate) fn fetch_git_show_patch(
+    repo_root: &Path,
+    rev: &str,
+    paths: &[String],
+) -> Result<String, String> {
     if !is_git_repo(repo_root) {
         return Err("not a git repository (or git not installed)".into());
     }
-    let args = vec![
+    if rev.trim().is_empty() || rev.starts_with('-') || rev.contains(['\0', '\n', '\r']) {
+        return Err("invalid revision; use a commit, tag, or branch name".into());
+    }
+    let args: Vec<String> = vec![
         "-c".into(),
         "core.pager=".into(),
         "show".into(),
         "--no-color".into(),
         "--no-ext-diff".into(),
+        "--no-textconv".into(),
         "-p".into(),
+        "--end-of-options".into(),
         rev.to_string(),
-    ];
+    ]
+    .into_iter()
+    .chain((!paths.is_empty()).then(|| "--".into()))
+    .chain(paths.iter().cloned())
+    .collect();
     git_output(repo_root, &args)
 }
 
@@ -375,6 +426,8 @@ pub(crate) fn fetch_git_diff_stat_head(
         "core.pager=".into(),
         "diff".into(),
         "--no-color".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
         "HEAD".into(),
         "--stat".into(),
         "--stat-width=100".into(),
@@ -389,38 +442,46 @@ pub(crate) fn fetch_git_diff_stat_head(
 }
 
 /// Parse `/diff` arguments: optional mode word then path list.
-pub(crate) fn parse_diff_args(arg: &str) -> (DiffScope, Vec<String>) {
-    let tokens: Vec<&str> = arg.split_whitespace().collect();
+fn parse_diff_args(arg: &str) -> Result<(DiffScope, Vec<String>), String> {
+    let tokens =
+        shell_words::split(arg).map_err(|_| "Unclosed quote in diff arguments.".to_string())?;
     if tokens.is_empty() {
-        return (DiffScope::VsHead, vec![]);
+        return Ok((DiffScope::VsHead, vec![]));
     }
-    match tokens[0] {
-        "staged" => (
-            DiffScope::Staged,
-            tokens[1..].iter().map(|s| s.to_string()).collect(),
-        ),
-        "unstaged" | "patch" => (
-            DiffScope::Unstaged,
-            tokens[1..].iter().map(|s| s.to_string()).collect(),
-        ),
-        "stat" => (
-            DiffScope::StatHead,
-            tokens[1..].iter().map(|s| s.to_string()).collect(),
-        ),
+    Ok(match tokens[0].as_str() {
+        "staged" => (DiffScope::Staged, tokens[1..].to_vec()),
+        "unstaged" | "patch" => (DiffScope::Unstaged, tokens[1..].to_vec()),
+        "stat" => (DiffScope::StatHead, tokens[1..].to_vec()),
         "show" => {
-            let rev = tokens.get(1).map(|s| s.to_string()).unwrap_or_default();
+            let rev = tokens.get(1).cloned().unwrap_or_default();
             let paths = if tokens.len() > 2 {
-                tokens[2..].iter().map(|s| s.to_string()).collect()
+                tokens[2..].to_vec()
             } else {
                 vec![]
             };
             (DiffScope::Show { rev }, paths)
         }
-        _ => (
-            DiffScope::VsHead,
-            tokens.iter().map(|s| s.to_string()).collect(),
-        ),
-    }
+        _ => (DiffScope::VsHead, tokens),
+    })
+}
+
+/// Load a bounded, uncoloured diff for a TUI reader. The terminal renderer
+/// remains the presentation owner for line-mode output, while this helper
+/// keeps Git invocation and size limits in one place for both surfaces.
+pub(crate) fn fetch_diff_for_tui(
+    repo_root: &Path,
+    arg: &str,
+) -> Result<(DiffScope, String), String> {
+    let (scope, paths) = parse_diff_args(arg)?;
+    let text = match &scope {
+        DiffScope::Show { rev } if rev.is_empty() => {
+            return Err("Usage: /diff show <rev> [path…]".into());
+        }
+        DiffScope::Show { rev } => fetch_git_show_patch(repo_root, rev, &paths)?,
+        DiffScope::StatHead => fetch_git_diff_stat_head(repo_root, &paths)?,
+        _ => fetch_git_diff_text(repo_root, scope.clone(), &paths)?,
+    };
+    Ok((scope, text))
 }
 
 /// Entry: print diff for cwd. Uses `git` binary for true unified diffs (line-accurate review).
@@ -431,7 +492,13 @@ pub(crate) fn run_diff_command(repo_root: &Path, arg: &str, term_width: usize) {
         return;
     }
 
-    let (scope, paths) = parse_diff_args(arg);
+    let (scope, paths) = match parse_diff_args(arg) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            eprintln!("{}", error.yellow());
+            return;
+        }
+    };
 
     eprintln!();
     match scope {
@@ -440,7 +507,7 @@ pub(crate) fn run_diff_command(repo_root: &Path, arg: &str, term_width: usize) {
         }
         DiffScope::Show { rev } => {
             eprintln!("{}", format!("  ─── git show {rev} ───").dim());
-            match fetch_git_show_patch(repo_root, &rev) {
+            match fetch_git_show_patch(repo_root, &rev, &paths) {
                 Ok(text) => {
                     let stats = summarize_unified_diff(&text);
                     let mut sink = TerminalDiffSink::new(term_width);
@@ -588,17 +655,26 @@ diff --git a/y b/y
 
     #[test]
     fn parse_diff_args_modes() {
-        let (sc, p) = parse_diff_args("");
+        assert!(parse_diff_args("show HEAD \"unfinished path").is_err());
+        let (sc, p) = parse_diff_args("").unwrap();
         assert!(matches!(sc, DiffScope::VsHead));
         assert!(p.is_empty());
 
-        let (sc, p) = parse_diff_args("staged foo.rs");
+        let (sc, p) = parse_diff_args("staged foo.rs").unwrap();
         assert!(matches!(sc, DiffScope::Staged));
         assert_eq!(p, vec!["foo.rs"]);
 
-        let (sc, p) = parse_diff_args("show abc123");
+        let (sc, p) = parse_diff_args("show abc123").unwrap();
         assert!(matches!(sc, DiffScope::Show { rev } if rev == "abc123"));
         assert!(p.is_empty());
+
+        let (sc, p) = parse_diff_args("show v1.2.3 src/lib.rs").unwrap();
+        assert!(matches!(sc, DiffScope::Show { rev } if rev == "v1.2.3"));
+        assert_eq!(p, vec!["src/lib.rs"]);
+
+        let (sc, p) = parse_diff_args("unstaged 'docs/release notes.md'").unwrap();
+        assert!(matches!(sc, DiffScope::Unstaged));
+        assert_eq!(p, vec!["docs/release notes.md"]);
     }
 
     #[test]

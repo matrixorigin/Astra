@@ -1,7 +1,8 @@
 //! Responses execution under the ordinary inference-attempt owner.
 use super::*;
 use astra_core::model_wire::responses::{
-    ResponseAccumulator, ResponseOutput, ResponsesStreamError,
+    ResponseAccumulator, ResponseOutput, ResponsesStreamError, recognized_stream_diagnostic,
+    temporary_server_error_code,
 };
 
 #[cfg(test)]
@@ -22,6 +23,9 @@ pub(super) fn error(kind: astra_core::ErrorKind, code: &str) -> astra_core::Clas
                 .to_string()
         }
         "responses_continuation_incomplete" => INCOMPLETE_TOOL_CONTINUATION_MESSAGE.to_string(),
+        "response_interrupted" | "response_completion_missing" => {
+            "The model stream ended before the response was complete.".to_string()
+        }
         "responses_continuation_history_incomplete" => {
             astra_core::model_wire::responses::CONTINUATION_HISTORY_INCOMPLETE.to_string()
         }
@@ -37,7 +41,11 @@ pub(super) fn error(kind: astra_core::ErrorKind, code: &str) -> astra_core::Clas
         "provider_quota_exhausted" => {
             "The model provider account balance or quota is exhausted.".to_string()
         }
-        "provider_rejected" => "The model provider rejected the request.".to_string(),
+        "provider_incomplete" => {
+            "The model provider reported an incomplete response.".to_string()
+        }
+        "server_error" => "The model provider reported a temporary response failure.".to_string(),
+        "provider_failed" => "The model provider reported a response failure. Try again or choose another model.".to_string(),
         _ => format!("Model request failed: {code}"),
     };
     astra_core::ClassifiedError::new(kind, message)
@@ -444,9 +452,415 @@ fn result(
     }
 }
 
+fn interrupted_stream(reason: &'static str) -> astra_core::ClassifiedError {
+    let code = if matches!(reason, "eof_before_terminal" | "done_before_terminal") {
+        "response_completion_missing"
+    } else {
+        "response_interrupted"
+    };
+    attach_provider_stream_event(error(astra_core::ErrorKind::StreamTransport, code), reason)
+}
+
+fn stream_error_statuses(event: &Value) -> impl Iterator<Item = &Value> {
+    [event, &event["error"]]
+        .into_iter()
+        .flat_map(|source| [&source["status"], &source["status_code"]])
+        .filter(|status| !status.is_null())
+}
+
+/// All supplied machine codes and statuses must agree that a failure is
+/// temporary; a conflicting authentication or other terminal signal forbids
+/// recovery even when the parser selected a server-error code first.
+fn consistent_temporary_stream_error(event: &Value) -> bool {
+    let codes = [
+        "/code",
+        "/error/code",
+        "/error/type",
+        "/response/error/code",
+        "/response/error/type",
+    ];
+    codes.into_iter().all(|pointer| {
+        event.pointer(pointer).is_none_or(|value| {
+            value.is_null()
+                || value
+                    .as_str()
+                    .and_then(temporary_server_error_code)
+                    .is_some()
+        })
+    }) && stream_error_statuses(event).all(|value| {
+        value
+            .as_u64()
+            .is_some_and(|status| (500..600).contains(&status))
+    })
+}
+
+fn classify_stream_failure(
+    event: &Value,
+    failure: &ResponsesStreamError,
+    direct_provider: bool,
+) -> astra_core::ClassifiedError {
+    use astra_core::ErrorKind;
+    if let Some((code, status)) = failure.mapped() {
+        if direct_provider && code == "provider_rate_limited" {
+            return rate_limit_error(event);
+        }
+        return error(provider_http_error_kind(status, code), code);
+    }
+    let code = match failure {
+        ResponsesStreamError::Provider(code) => code.as_deref(),
+        ResponsesStreamError::Codec(reason) => return error(ErrorKind::StreamTransport, reason),
+    };
+    let incomplete = event["type"] == "response.incomplete";
+    if direct_provider {
+        if let Some(kind) = failure.access_error_kind() {
+            return error(kind, kind.as_str());
+        }
+        if !incomplete
+            && code.and_then(temporary_server_error_code).is_some()
+            && consistent_temporary_stream_error(event)
+        {
+            return error(ErrorKind::ServerError, "server_error");
+        }
+    }
+    error(
+        ErrorKind::Unknown,
+        if incomplete {
+            "provider_incomplete"
+        } else {
+            "provider_failed"
+        },
+    )
+}
+
+fn stream_rejection_diagnostics(
+    route: &LlmExecutionRoute<'_>,
+    lease: Option<&astra_services::chatgpt::CredentialLease>,
+    request_id: Option<&str>,
+    event: &Value,
+) -> (Option<String>, Option<String>) {
+    let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()), false);
+    let field = |key: &str| {
+        [
+            event.pointer("/response/error"),
+            event.get("error"),
+            Some(event),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|error| error[key].as_str())
+        .and_then(recognized_stream_diagnostic)
+        .and_then(|value| project(value, 128))
+    };
+    let code = field("code");
+    let kind = field("type");
+    if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
+        return (code, kind);
+    }
+    let event_type = match event["type"].as_str() {
+        Some("error") => "error",
+        Some("response.failed") => "response.failed",
+        Some("response.incomplete") => "response.incomplete",
+        _ => "<unavailable>",
+    };
+    let safe_request_id =
+        request_id.and_then(|id| safe_provider_request_id(id, route, lease.map(|l| l.bearer())));
+    tracing::warn!(
+        target: "astra_runtime::llm_client",
+        provider_request_id = safe_request_id.as_deref().unwrap_or(""),
+        event_type,
+        upstream_code = code.as_deref().unwrap_or("<unavailable>"),
+        upstream_type = kind.as_deref().unwrap_or("<unavailable>"),
+        "Responses stream reported a provider error"
+    );
+    (code, kind)
+}
+
+fn only_fields(value: &Value, allowed: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|fields| fields.keys().all(|key| allowed.contains(&key.as_str())))
+}
+
+fn optional_string(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .is_none_or(|field| field.is_null() || field.is_string())
+}
+
+fn optional_reasoning_parts(item: &Value, key: &str, part_type: &str) -> bool {
+    item.get(key).is_none_or(|field| {
+        field.is_null()
+            || field.as_array().is_some_and(|parts| {
+                parts.iter().all(|part| {
+                    only_fields(part, &["type", "text"])
+                        && part["type"] == part_type
+                        && part["text"].is_string()
+                })
+            })
+    })
+}
+
+/// An empty assistant message is metadata, not visible text or a tool selection.
+fn response_item_before_output(item: &Value) -> bool {
+    let status = &item["status"];
+    if !status.is_null() && status != "in_progress" && status != "completed" {
+        return false;
+    }
+    match item["type"].as_str() {
+        Some("reasoning") => {
+            only_fields(
+                item,
+                &[
+                    "id",
+                    "type",
+                    "status",
+                    "summary",
+                    "content",
+                    "encrypted_content",
+                ],
+            ) && optional_string(item, "id")
+                && optional_string(item, "encrypted_content")
+                && optional_reasoning_parts(item, "summary", "summary_text")
+                && optional_reasoning_parts(item, "content", "reasoning_text")
+        }
+        Some("message") => {
+            only_fields(item, &["id", "type", "role", "status", "phase", "content"])
+                && optional_string(item, "id")
+                && optional_string(item, "phase")
+                && item["role"] == "assistant"
+                && item["content"].as_array().is_some_and(Vec::is_empty)
+        }
+        _ => false,
+    }
+}
+
+fn response_object_before_output(event: &Value) -> bool {
+    let response = &event["response"];
+    let status = &response["status"];
+    let consistent_status = status.is_null()
+        || match event["type"].as_str() {
+            Some("response.created") => status == "queued" || status == "in_progress",
+            Some("response.queued") => status == "queued",
+            Some("response.in_progress") => status == "in_progress",
+            Some("error") => status == "failed",
+            _ => false,
+        };
+    // Only output items can deliver content here. Echoed request configuration
+    // (including arbitrary schema property names) is opaque below its outer type.
+    consistent_status
+        && response["id"].as_str().is_some_and(|id| !id.is_empty())
+        && response["output"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(response_item_before_output))
+        && response.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| match key.as_str() {
+                "id" | "status" | "output" => true, // checked above
+                "object" => value.is_null() || value == "response",
+                "completed_at" | "error" | "incomplete_details" => value.is_null(),
+                "model"
+                | "previous_response_id"
+                | "prompt_cache_key"
+                | "prompt_cache_retention"
+                | "safety_identifier"
+                | "service_tier"
+                | "truncation"
+                | "user" => value.is_null() || value.is_string(),
+                "created_at" | "max_output_tokens" | "max_tool_calls" | "temperature"
+                | "top_logprobs" | "top_p" | "frequency_penalty" | "presence_penalty" => {
+                    value.is_null() || value.is_number()
+                }
+                "background" | "parallel_tool_calls" | "store" => {
+                    value.is_null() || value.is_boolean()
+                }
+                "metadata" | "reasoning" | "text" | "prompt" | "usage" | "conversation" => {
+                    value.is_null() || value.is_object()
+                }
+                "tools" => value.is_null() || value.is_array(),
+                "instructions" => value.is_null() || value.is_string() || value.is_array(),
+                "tool_choice" => value.is_null() || value.is_string() || value.is_object(),
+                _ => false,
+            })
+        })
+}
+
+fn reasoning_event_before_output(event: &Value) -> bool {
+    only_fields(
+        event,
+        &[
+            "type",
+            "sequence_number",
+            "event_id",
+            "item_id",
+            "output_index",
+            "content_index",
+            "summary_index",
+            "delta",
+            "text",
+            "part",
+        ],
+    ) && match event["type"].as_str() {
+        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+            event["delta"].is_string() && event.get("text").is_none() && event.get("part").is_none()
+        }
+        Some("response.reasoning_text.done" | "response.reasoning_summary_text.done") => {
+            event["text"].is_string() && event.get("delta").is_none() && event.get("part").is_none()
+        }
+        Some("response.reasoning_summary_part.added" | "response.reasoning_summary_part.done") => {
+            event.get("delta").is_none()
+                && event.get("text").is_none()
+                && only_fields(&event["part"], &["type", "text"])
+                && event["part"]["type"] == "summary_text"
+                && event["part"]["text"].is_string()
+        }
+        _ => false,
+    }
+}
+
+/// Tools become executable only at completion. Until then, even an empty
+/// tool_calls array can hide a selected tool or an argument fragment.
+fn before_response_output(event: &Value) -> bool {
+    if ![
+        "event_id",
+        "item_id",
+        "code",
+        "message",
+        "param",
+        "request_id",
+    ]
+    .into_iter()
+    .all(|key| optional_string(event, key))
+        || ![
+            "sequence_number",
+            "output_index",
+            "content_index",
+            "summary_index",
+        ]
+        .into_iter()
+        .all(|key| {
+            event
+                .get(key)
+                .is_none_or(|value| value.is_null() || value.as_u64().is_some())
+        })
+    {
+        return false;
+    }
+    match event["type"].as_str() {
+        Some("response.created" | "response.queued" | "response.in_progress") => {
+            only_fields(event, &["type", "sequence_number", "event_id", "response"])
+                && response_object_before_output(event)
+        }
+        Some("error") => {
+            only_fields(
+                event,
+                &[
+                    "type",
+                    "sequence_number",
+                    "event_id",
+                    "code",
+                    "message",
+                    "param",
+                    "status",
+                    "status_code",
+                    "request_id",
+                    "error",
+                    "response",
+                ],
+            ) && (event.get("response").is_none() || response_object_before_output(event))
+                && stream_error_statuses(event).all(Value::is_u64)
+                && event.get("error").is_none_or(|error| {
+                    only_fields(
+                        error,
+                        &["type", "code", "message", "param", "status", "status_code"],
+                    ) && ["type", "code", "message", "param"]
+                        .into_iter()
+                        .all(|key| optional_string(error, key))
+                })
+        }
+        Some("response.output_item.added" | "response.output_item.done") => {
+            only_fields(
+                event,
+                &[
+                    "type",
+                    "sequence_number",
+                    "event_id",
+                    "output_index",
+                    "item_id",
+                    "item",
+                ],
+            ) && response_item_before_output(&event["item"])
+                && event["item_id"]
+                    .as_str()
+                    .zip(event["item"]["id"].as_str())
+                    .is_none_or(|(outer, inner)| outer == inner)
+                && !(event["type"] == "response.output_item.done"
+                    && event["item"]["status"] == "in_progress")
+        }
+        Some("response.content_part.added" | "response.content_part.done") => {
+            let part = &event["part"];
+            only_fields(
+                event,
+                &[
+                    "type",
+                    "sequence_number",
+                    "event_id",
+                    "item_id",
+                    "output_index",
+                    "content_index",
+                    "part",
+                ],
+            ) && only_fields(part, &["type", "text", "annotations", "logprobs"])
+                && part["type"] == "output_text"
+                && part["text"] == ""
+                && ["annotations", "logprobs"].into_iter().all(|key| {
+                    part.get(key)
+                        .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+                })
+        }
+        Some(
+            "response.reasoning_text.delta"
+            | "response.reasoning_text.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done",
+        ) => reasoning_event_before_output(event),
+        _ => false,
+    }
+}
+
+/// Treat comment-only frames as heartbeats, but do not infer safety from
+/// ignored fields, empty data, or a named event contradicting its JSON type.
+fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
+    let mut event_name = None;
+    let mut saw_data = false;
+    let mut saw_field = false;
+    for line in block.split(['\r', '\n']) {
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        saw_field = true;
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "data" => saw_data = true,
+            "event" if !value.is_empty() && event_name.is_none() => event_name = Some(value),
+            "id" if !value.contains('\0') => {}
+            "retry" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {}
+            _ => return false,
+        }
+    }
+    if events.is_empty() {
+        return !saw_field;
+    }
+    saw_data
+        && events.len() == 1
+        && event_name.is_none_or(|name| events[0]["type"].as_str() == Some(name))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn collect(
     response: reqwest::Response,
+    request_id: Option<&str>,
     route: &LlmExecutionRoute<'_>,
     names: &HashSet<String>,
     cancel: LlmCancel<'_>,
@@ -477,9 +891,12 @@ pub(super) async fn collect(
     let mut reported_usage = serde_json::Map::new();
     let mut latest_usage = None;
     let mut rejected = false;
+    let mut diagnostics = (None, None);
+    let mut before_output = true;
+    let mut frames = SseBlankLineUtf8Buf::new();
+    let mut stream = response.bytes_stream().fuse();
+    let deadline = budget.map(|budget| TokioInstant::from_std(started + budget));
     let exchange = async {
-        let mut stream = response.bytes_stream();
-        let mut frames = SseBlankLineUtf8Buf::new();
         let mut size = 0usize;
         let mut idle_deadline = tokio::time::Instant::now() + stream_idle_timeout();
         let mut admitted_items = HashSet::new();
@@ -490,12 +907,9 @@ pub(super) async fn collect(
                 _=tokio::time::sleep_until(idle_deadline)=>return Err(error(astra_core::ErrorKind::ProviderDeadline,"stream_progress_deadline")),
                 value=stream.next()=>value,
             };
-            let chunk = next.transpose().map_err(|_| {
-                error(
-                    astra_core::ErrorKind::StreamTransport,
-                    "response_interrupted",
-                )
-            })?;
+            let chunk = next
+                .transpose()
+                .map_err(|cause| interrupted_stream(llm_transport_error_reason(&cause)))?;
             let mut input = chunk.as_deref().unwrap_or_default();
             loop {
                 let block = if chunk.is_none() {
@@ -538,13 +952,21 @@ pub(super) async fn collect(
                         "invalid_response_event",
                     )
                 })?;
+                before_output = before_output && sse_frame_before_output(&block, &parsed.events);
                 if parsed.stream_finished {
-                    return Err(error(
-                        astra_core::ErrorKind::StreamTransport,
-                        "response_completion_missing",
-                    ));
+                    return Err(interrupted_stream("done_before_terminal"));
                 }
                 for event in parsed.events {
+                    // observe_with_usage updates the stored ID. Check continuity
+                    // first so evidence from distinct responses cannot authorize a retry.
+                    before_output = before_output
+                        && before_response_output(&event)
+                        && accumulator
+                            .output
+                            .response_id
+                            .as_deref()
+                            .zip(event["response"]["id"].as_str())
+                            .is_none_or(|(previous, current)| previous == current);
                     if event["type"] == "response.output_item.added"
                         && event["item"]["type"] == "function_call"
                     {
@@ -570,43 +992,44 @@ pub(super) async fn collect(
                         idle_deadline =
                             tokio::time::Instant::now() + stream_idle_timeout_after_progress();
                     }
-                    let delta = observe_with_usage(
+                    let delta = match observe_with_usage(
                         &mut accumulator,
                         &event,
                         &mut reported_usage,
                         &mut latest_usage,
                         usage_observer,
-                    )
-                    .map_err(|failure| {
-                        if matches!(
-                            event["type"].as_str(),
-                            Some("response.failed" | "response.incomplete" | "error")
-                        ) {
-                            rejected = true;
-                        }
-                        match failure.mapped() {
-                            Some(("provider_rate_limited", _)) if direct_provider => {
-                                rate_limit_error(&event)
+                    ) {
+                        Ok(delta) => delta,
+                        Err(failure) => {
+                            // The decoder may leave later or torn frames in
+                            // the same chunk. Bare line endings carry no data.
+                            if input.iter().any(|byte| !matches!(byte, b'\r' | b'\n')) {
+                                before_output = false;
                             }
-                            Some((code, status)) => {
-                                error(provider_http_error_kind(status, code), code)
+                            let stream_reason = match event["type"].as_str() {
+                                Some("response.incomplete") => Some("provider_incomplete_event"),
+                                Some("response.failed") => Some("provider_failed_event"),
+                                Some("error") => Some("provider_error_event"),
+                                _ => None,
+                            };
+                            if matches!(
+                                event["type"].as_str(),
+                                Some("response.failed" | "response.incomplete" | "error")
+                            ) {
+                                rejected = true;
                             }
-                            None => match &failure {
-                                ResponsesStreamError::Provider(_) => match direct_provider
-                                    .then(|| failure.access_error_kind())
-                                    .flatten()
-                                {
-                                    Some(kind) => error(kind, kind.as_str()),
-                                    None => {
-                                        error(astra_core::ErrorKind::Unknown, "provider_rejected")
-                                    }
-                                },
-                                ResponsesStreamError::Codec(reason) => {
-                                    error(astra_core::ErrorKind::StreamTransport, reason)
-                                }
-                            },
+                            if matches!(failure, ResponsesStreamError::Provider(_)) {
+                                diagnostics =
+                                    stream_rejection_diagnostics(route, lease, request_id, &event);
+                            }
+                            let classified =
+                                classify_stream_failure(&event, &failure, direct_provider);
+                            return Err(match stream_reason {
+                                Some(reason) => attach_provider_stream_event(classified, reason),
+                                None => classified,
+                            });
                         }
-                    })?;
+                    };
                     if event["type"] == "response.reasoning_text.delta"
                         && event["delta"]
                             .as_str()
@@ -663,41 +1086,98 @@ pub(super) async fn collect(
                 }
             }
             if chunk.is_none() {
-                return Err(error(
-                    astra_core::ErrorKind::StreamTransport,
-                    "response_completion_missing",
-                ));
+                return Err(interrupted_stream("eof_before_terminal"));
             }
         }
     };
-    let outcome = {
-        let deadline = budget.map(|budget| TokioInstant::from_std(started + budget));
-        tokio::pin!(exchange);
+    let cancellation = async {
         tokio::select! {
             biased;
-            _=wait_llm_cancel(cancel)=>Err(error(astra_core::ErrorKind::Cancelled,"cancelled")),
-            _=wait_lease_cancel(lease)=>Err(error(astra_core::ErrorKind::Cancelled,"model_connection_unavailable")),
-            _=wait_optional_deadline(deadline)=>Err(error(astra_core::ErrorKind::ProviderDeadline,"provider_deadline")),
-            value=&mut exchange=>value,
+            _ = wait_llm_cancel(cancel) => error(astra_core::ErrorKind::Cancelled, "cancelled"),
+            _ = wait_lease_cancel(lease) => error(astra_core::ErrorKind::Cancelled, "model_connection_unavailable"),
         }
     };
-    outcome.map_err(|error| {
-        let (usage, presence) = latest_usage
-            .map(|(usage, presence)| (usage.to_qualified_json_map(presence), presence))
-            .unwrap_or_else(|| normalized_usage(&accumulator.output.usage));
-        StreamCollectError::Provider {
-            error,
-            rejected,
-            partial: LlmCallResult {
-                full_text: accumulator.output.text,
-                reasoning: accumulator.output.reasoning,
-                response_id: accumulator.output.response_id,
-                usage_presence: presence,
-                usage,
-                model_used: route.model_name.into(),
-                ..Default::default()
-            },
+    tokio::pin!(cancellation);
+    let mut failure = tokio::select! {
+        biased;
+        cancelled = &mut cancellation => cancelled,
+        _ = wait_optional_deadline(deadline) => error(astra_core::ErrorKind::ProviderDeadline, "provider_deadline"),
+        value = exchange => match value {
+            Ok(result) => return Ok(result),
+            Err(failure) => failure,
         }
+    };
+    if let Some(mut details) = failure
+        .details_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+    {
+        // A torn frame or a codec failure cannot prove absence of output.
+        before_output &= frames.buffered_bytes() == 0
+            && (failure.kind != astra_core::ErrorKind::StreamTransport
+                || matches!(
+                    details["code"].as_str(),
+                    Some("response_interrupted" | "response_completion_missing")
+                ));
+        if before_output && is_temporary_responses_error(&details) {
+            // The provider rejection is already known. The remaining budget
+            // only bounds how long we can wait for proof that no output follows.
+            let grace = TokioInstant::now() + Duration::from_millis(200);
+            let timeout = tokio::time::sleep_until(deadline.map_or(grace, |end| end.min(grace)));
+            tokio::pin!(timeout);
+            before_output = loop {
+                let tail = tokio::select! {
+                    biased;
+                    cancelled = &mut cancellation => {
+                        failure = cancelled;
+                        break false;
+                    }
+                    _ = &mut timeout => break false,
+                    tail = stream.next() => tail,
+                };
+                match tail {
+                    None => break true,
+                    Some(Ok(bytes)) if bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n')) => {}
+                    _ => break false,
+                }
+            };
+        }
+        if failure.kind != astra_core::ErrorKind::Cancelled {
+            details["stream_before_output"] = json!(before_output);
+            if details["code"] == "provider_failed"
+                && (diagnostics.0.as_deref() == Some("invalid_request_error")
+                    || diagnostics.1.as_deref() == Some("invalid_request_error"))
+            {
+                failure.message = "The model provider reported an invalid request. Check the selected model and its settings before retrying.".into();
+            }
+            if let Some(code) = diagnostics.0 {
+                details["upstream_code"] = code.into();
+            }
+            if let Some(kind) = diagnostics.1 {
+                details["upstream_type"] = kind.into();
+            }
+            if details["stream_failure_reason"] == "eof_before_terminal" {
+                details["direct_provider"] = json!(direct_provider);
+            }
+            failure = failure.with_details_json(details.to_string());
+        }
+    }
+    let (usage, presence) = latest_usage
+        .map(|(usage, presence)| (usage.to_qualified_json_map(presence), presence))
+        .unwrap_or_else(|| normalized_usage(&accumulator.output.usage));
+    Err(StreamCollectError::Provider {
+        error: failure,
+        rejected,
+        partial: LlmCallResult {
+            full_text: accumulator.output.text,
+            reasoning: accumulator.output.reasoning,
+            response_id: accumulator.output.response_id,
+            usage_presence: presence,
+            usage,
+            model_used: route.model_name.into(),
+            ..Default::default()
+        },
     })
 }
 

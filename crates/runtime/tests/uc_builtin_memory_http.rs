@@ -4,14 +4,10 @@ use astra_core::{
     JwtSettings, MatrixOneSettings, MemoriaSettings, SharedPool, config::UcNativeSettings,
 };
 use astra_memoria::MemoriaOperationError;
-use astra_runtime::turn::memory_prefetch::{
-    prefetch_memories_with_client, prefetch_session_start_memories_with_client,
-};
 use astra_runtime::{AppState, HealthChecker, MemoriaPort, ServiceInfo, build_app};
 use astra_services::{
     AuthService, DatabaseAuthService, FernetTokenEncryptor, auth::uc::UcNativeProvider,
 };
-use astra_turn_types::MemoryRetrievalOutcome;
 use async_trait::async_trait;
 use axum::{
     Json, Router,
@@ -100,6 +96,7 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
         axum::serve(listener, server).await.unwrap();
     });
     let settings = UcNativeSettings {
+        genesis_catalog_timeouts: Default::default(),
         genesis_usage_signing_key: None,
         issuer: base.clone(),
         adapter_url: base.clone(),
@@ -173,13 +170,11 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
         sqlx::query("INSERT INTO auth_external_identities (provider_id,external_subject,astra_user_id) VALUES (?, ?, ?)")
             .bind(&uc_provider_id).bind(&extra_subject).bind(&alice.user_id)
             .execute(pool.get()).await.unwrap();
-        assert!(alice_port.admits_operation(false).await.is_err());
-        assert_eq!(
-            prefetch_memories_with_client(&alice_port, "query", &alice.user_id, "session", 1)
-                .await
-                .outcome,
-            MemoryRetrievalOutcome::Unavailable
-        );
+        assert!(alice_port.resolve_tool_transport(false).await.is_err());
+        assert!(matches!(
+            alice_port.retrieve("query", Some("session"), 1).await,
+            Err(MemoriaOperationError::AuthorityUnavailable(_))
+        ));
         assert!(fixture.reads.lock().unwrap().is_empty());
         sqlx::query("DELETE FROM auth_external_identities WHERE provider_id = ? AND external_subject = ? AND astra_user_id = ?")
             .bind(&uc_provider_id).bind(&extra_subject).bind(&alice.user_id)
@@ -189,7 +184,7 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
         .bind(&uc_provider_id).bind(&alice.user_id).fetch_one(pool.get()).await.unwrap();
     sqlx::query("UPDATE auth_external_identities SET external_subject = '' WHERE provider_id = ? AND astra_user_id = ?")
         .bind(&uc_provider_id).bind(&alice.user_id).execute(pool.get()).await.unwrap();
-    assert!(alice_port.admits_operation(false).await.is_err());
+    assert!(alice_port.resolve_tool_transport(false).await.is_err());
     assert!(matches!(
         alice_port.retrieve("query", None, 1).await,
         Err(MemoriaOperationError::AuthorityUnavailable(_))
@@ -212,11 +207,12 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
     let before = fixture
         .authority_calls
         .load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(
-        prefetch_memories_with_client(&alice_port, "query", &alice.user_id, "session", 1)
+    assert!(
+        alice_port
+            .retrieve("query", Some("session"), 1)
             .await
-            .outcome,
-        MemoryRetrievalOutcome::Complete
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(
         fixture
@@ -228,29 +224,8 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
         *fixture.reads.lock().unwrap(),
         vec![a.owner_user_id.clone()]
     );
-    let before = fixture
-        .authority_calls
-        .load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(
-        prefetch_session_start_memories_with_client(&alice_port, &alice.user_id, "session")
-            .await
-            .outcome,
-        MemoryRetrievalOutcome::Complete
-    );
-    assert_eq!(
-        fixture
-            .authority_calls
-            .load(std::sync::atomic::Ordering::SeqCst),
-        before + 2
-    );
-    assert_eq!(fixture.reads.lock().unwrap().len(), 3);
-    assert!(matches!(
-        alice_port
-            .retrieve_for_prompt("query", &bob.user_id, "session", 1)
-            .await,
-        Err(MemoriaOperationError::Failed(_))
-    ));
-    assert_eq!(fixture.reads.lock().unwrap().len(), 3);
+    assert!(alice_port.bind_owner(&bob.user_id).is_err());
+    assert_eq!(fixture.reads.lock().unwrap().len(), 1);
     // Neither merely configuring a deployment key nor a different issuer
     // grants access to the previously authenticated UC account.
     for enabled in [false, true] {
@@ -277,12 +252,12 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
             isolated_auth.memoria_credentials().unwrap(),
             alice.user_id.clone(),
         );
-        assert!(!port.admits_operation(false).await.unwrap());
+        assert!(port.resolve_tool_transport(false).await.is_err());
         assert!(matches!(
             port.retrieve("query", None, 1).await,
             Err(MemoriaOperationError::Disabled(_))
         ));
-        assert_eq!(fixture.reads.lock().unwrap().len(), 3);
+        assert_eq!(fixture.reads.lock().unwrap().len(), 1);
     }
     assert_eq!(
         alice_port
@@ -293,18 +268,23 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
             .owner_user_id,
         a.owner_user_id
     );
-    assert!(alice_port.bind_owner(&bob.user_id).is_err());
     assert!(
-        !make_port("unknown-user")
-            .admits_operation(true)
+        make_port("unknown-user")
+            .resolve_tool_transport(true)
             .await
-            .unwrap()
+            .is_err()
     );
+    let tool = astra_tools::memoria::MemoriaToolGateway::new(None, None)
+        .require_composition_port()
+        .with_memoria_port(Arc::new(alice_port.clone()));
+    let receipt = tool
+        .call(
+            "remember",
+            &json!({"content":"test memory", "memory_type":"semantic"}),
+        )
+        .await;
     assert_eq!(
-        alice_port
-            .store("test memory", "semantic", None, None)
-            .await
-            .unwrap(),
+        serde_json::from_str::<Value>(&receipt).unwrap()["memory_id"],
         "stored-memory"
     );
 
@@ -331,38 +311,35 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
         let before = fixture
             .authority_calls
             .load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(
-            prefetch_session_start_memories_with_client(&alice_port, &alice.user_id, "session")
-                .await
-                .outcome,
-            MemoryRetrievalOutcome::NotAttempted
-        );
+        assert!(matches!(
+            alice_port.retrieve("query", Some("session"), 1).await,
+            Err(MemoriaOperationError::Disabled(_))
+        ));
         assert_eq!(
             fixture
                 .authority_calls
                 .load(std::sync::atomic::Ordering::SeqCst),
-            before + 2,
-            "disabled session-start lanes independently resolve current authority"
+            before + 1,
+            "the actual read resolves current authority"
         );
-        assert_eq!(fixture.reads.lock().unwrap().len(), 3);
-        assert!(!alice_port.admits_operation(true).await.unwrap());
+        assert_eq!(fixture.reads.lock().unwrap().len(), 1);
+        assert!(alice_port.resolve_tool_transport(true).await.is_err());
+        let denied = tool.call("remember", &json!({"content":"denied"})).await;
         assert!(
-            alice_port
-                .store("denied", "semantic", None, None)
-                .await
-                .is_err()
+            serde_json::from_str::<Value>(&denied)
+                .unwrap()
+                .get("error")
+                .is_some()
         );
     }
     for status in ["unavailable", "mismatch", "unknown-status"] {
         *fixture.status.lock().unwrap() = status.into();
-        assert!(alice_port.admits_operation(false).await.is_err());
-        assert_eq!(
-            prefetch_memories_with_client(&alice_port, "query", &alice.user_id, "session", 1)
-                .await
-                .outcome,
-            MemoryRetrievalOutcome::Unavailable
-        );
-        assert_eq!(fixture.reads.lock().unwrap().len(), 3);
+        assert!(alice_port.resolve_tool_transport(false).await.is_err());
+        assert!(matches!(
+            alice_port.retrieve("query", Some("session"), 1).await,
+            Err(MemoriaOperationError::AuthorityUnavailable(_))
+        ));
+        assert_eq!(fixture.reads.lock().unwrap().len(), 1);
     }
     *fixture.status.lock().unwrap() = "active".into();
     sqlx::query("UPDATE auth_users SET is_active = 0 WHERE user_id = ?")
@@ -370,18 +347,18 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
         .execute(pool.get())
         .await
         .unwrap();
-    assert!(!alice_port.admits_operation(false).await.unwrap());
+    assert!(alice_port.resolve_tool_transport(false).await.is_err());
     assert!(matches!(
         alice_port.retrieve("query", None, 1).await,
         Err(MemoriaOperationError::Disabled(_))
     ));
-    assert!(bob_port.admits_operation(false).await.unwrap());
+    assert!(bob_port.resolve_tool_transport(false).await.is_ok());
     // A retained/disconnected Memoria identity cannot become a new built-in
     // grant, even if an operator has also mapped this account to UC.
     sqlx::query("INSERT INTO auth_external_identities (provider_id,external_subject,astra_user_id) VALUES (?, ?, ?)")
         .bind("memoria:retained-fixture").bind(format!("retained-{nonce}")).bind(&bob.user_id)
         .execute(pool.get()).await.unwrap();
-    assert!(!bob_port.admits_operation(true).await.unwrap());
+    assert!(bob_port.resolve_tool_transport(true).await.is_err());
     assert!(matches!(
         bob_port.retrieve("query", None, 1).await,
         Err(MemoriaOperationError::Disabled(_))
@@ -391,12 +368,12 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
         .execute(pool.get())
         .await
         .unwrap();
-    assert!(!bob_port.admits_operation(false).await.unwrap());
+    assert!(bob_port.resolve_tool_transport(false).await.is_err());
     assert!(matches!(
         bob_port.retrieve("query", None, 1).await,
         Err(MemoriaOperationError::Disabled(_))
     ));
-    assert_eq!(fixture.reads.lock().unwrap().len(), 3);
+    assert_eq!(fixture.reads.lock().unwrap().len(), 1);
     assert_eq!(fixture.writes.lock().unwrap().len(), 2);
     server.abort();
 }

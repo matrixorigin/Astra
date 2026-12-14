@@ -69,10 +69,52 @@ recovery projection. Structured non-stream failures use the same bounded
 status/cause/request-ID diagnostics as streaming failures, never the raw
 provider body.
 
-Responses stream rejections settle the physical attempt and report the provider
-error without automatically replaying it. A later user turn may continue when
-the provider is available. Subscription and MOI gateway routes retain their own
-rejection contracts; SSE failures do not mutate a global model-name cooldown.
+A direct Responses HTTP 200 stream can end before a response ID or any output
+arrives. If the decoder confirms EOF before delivery, the turn can use its
+existing single recovery round with the retained conversation and tool results.
+The interrupted physical attempt retains its unknown delivery status. An early
+`[DONE]` marker is reported as `done_before_terminal` and does not qualify as
+clean EOF. When a transport, idle, deadline or server failure stops the run,
+the interruption reason and the failed terminal's `recovery_block` report why recovery stopped.
+The original error kind stays authoritative on both live and replayed terminals.
+A deadline before response headers carries no provider response evidence.
+The CLI explains the recovery decision for all four failures. Without a complete
+run ledger it labels tool counts as observations and request counts as lower
+bounds. Partial tool arguments never grant execution authority.
+
+Failed Responses stream steps reuse the serialized request's byte and item
+counts. They record recognized, filtered upstream error labels when available.
+Raw error prose, unknown labels, request contents and credentials stay out of
+these diagnostics. A diagnostic label never authorizes another attempt.
+When finalizing a turn after tool calls, an assistant item already in the
+current turn is not appended again, even if later tool-only items followed it.
+Different model item IDs can carry identical text.
+
+Responses stream rejections settle the physical attempt without replaying it.
+For direct Responses streams, a typed temporary server failure in an `error`
+event can use the existing single logical recovery round when the decoder
+confirms that no text or tool selection has been delivered. This includes an
+error in the first frame or after empty assistant-message metadata, provided the
+stream reaches EOF without more data. Only eligible errors wait for EOF, for at
+most 200 ms within the remaining provider budget. Expiry blocks recovery and
+preserves the provider rejection, trace reason and failed attempt. Response
+status and completion metadata must agree with the enclosing event. Conflicting
+item IDs, a change in response ID, or any non-5xx status on the error event or
+its nested error rule out recovery. Property names in echoed tool and output
+schemas do not count as delivered content. Unknown, conflicting or malformed
+events, missing EOF, incomplete responses and partial tool arguments do not
+qualify.
+The recovery round preserves any existing
+text-only tool boundary. Subscription and MOI gateway routes retain their own
+rejection contracts. SSE failures do not mutate a global model-name cooldown. A provider
+request ID is retained for logs, traces, or client errors only after shape
+validation and credential-aware filtering; exact matches and shared credential
+fragments of four or more bytes are withheld (the public `req_` prefix alone
+is not a credential fragment). This covers encoded Basic authorization and
+both decoded fields. Malformed Basic credentials suppress untrusted diagnostics.
+Responses SSE rejection logs contain only
+recognized, normalized machine codes and types; unrecognized values, stream
+error prose and output are withheld.
 For direct provider rate-limit events, an explicitly reported token or request
 dimension may be described without forwarding provider prose or shared usage.
 An unknown reset time is not presented as a fixed retry delay. Run errors do
@@ -655,7 +697,6 @@ upgrade execution workers before assigning them runs written by the new version.
 Primary agent       120k tokens   Personal Cloud
 3 subagents          84k tokens   Personal Cloud
 Compaction            8k tokens   Personal Cloud
-Memory extraction     skipped     no eligible route
 Reflection            3k tokens   Workspace
 ```
 
@@ -1079,7 +1120,7 @@ enum InferenceOwnerScope {
 
 Primary agent, subagent, summary and classification calls within a Run reuse
 that Run's execution authority. Work outside an active Run, including standalone
-completion calls and post-turn extraction, retains its session-owned accounting
+completion calls, retains its session-owned accounting
 boundary. Offering admission and authenticated ownership precede provider I/O. Producers must never invent a run ID to
 make auxiliary work billable, and consumers must never infer ownership from an
 operation label or prompt text.

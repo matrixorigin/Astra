@@ -173,7 +173,6 @@ pub(crate) struct ContinuationAnchor {
     pub recent_user_input: Option<String>,
     pub objective_context: Vec<String>,
     pub assistant_direction: Option<String>,
-    pub has_session_memory_recap: bool,
 }
 
 impl ContinuationAnchor {
@@ -188,13 +187,7 @@ impl ContinuationAnchor {
             recent_user_input,
             objective_context,
             assistant_direction,
-            has_session_memory_recap: false,
         }
-    }
-
-    pub(crate) fn with_session_memory_recap(mut self) -> Self {
-        self.has_session_memory_recap = true;
-        self
     }
 
     #[cfg(test)]
@@ -279,6 +272,12 @@ pub(crate) struct LocalContextAssemblyTrace {
 // NOTE: SessionState is per-session and NOT shared across sessions. In future
 // server/multi-session mode, ensure each session gets its own SessionState
 // instance to prevent cross-session data leakage (permissions, history, tokens).
+#[derive(Clone, Debug)]
+pub(crate) struct ImageSubmission {
+    pub(crate) submission_id: String,
+    pub(crate) parts: Vec<serde_json::Value>,
+}
+
 pub(crate) struct SessionState {
     pub session_id: Option<String>,
     /// Project-scoped recoverable session detected at startup.
@@ -295,7 +294,7 @@ pub(crate) struct SessionState {
     pub(crate) model_preference_warning: Option<String>,
     pub(crate) model_preferences: Option<super::model_preferences::InteractiveModelPreferences>,
     pub turn: u32,
-    pub last_response: Option<String>,
+    pub last_response: Option<std::sync::Arc<str>>,
     /// Session-scoped file edit journal — shared with ToolExecutors for undo.
     pub file_journal:
         std::sync::Arc<std::sync::Mutex<astra_turn_core::file_edit_journal::FileEditJournal>>,
@@ -329,9 +328,6 @@ pub(crate) struct SessionState {
     /// Local edit versions fence delayed cloud reads, including ABA edits.
     pub(crate) local_preference_revisions: std::collections::BTreeMap<&'static str, u64>,
     pub verbose_mode: bool,
-    /// User preference: enable background memory-extraction agent.
-    /// Synced via `pref_keys::AUTO_MEMORY_ENABLED`.
-    pub auto_memory_enabled: bool,
     /// User preference: send desktop notifications when turns complete.
     /// Synced via `pref_keys::NOTIFICATIONS_ENABLED`.
     pub notifications_enabled: bool,
@@ -441,7 +437,7 @@ pub(crate) struct SessionState {
     pub mcp_manager: std::sync::Arc<tokio::sync::RwLock<mcp_client::McpClientManager>>,
     /// Project-level instructions loaded from `.astra/instructions.md`.
     /// Injected into every turn's effective message as `<project_instructions>`.
-    pub project_instructions: Option<String>,
+    pub project_instructions: Option<std::sync::Arc<str>>,
     /// Session-local recovery and observation projection for child runs.
     pub agent_spawner: Option<std::sync::Arc<astra_runtime::orchestration::DynamicAgentSpawner>>,
     /// Session-scoped typed authority for every asynchronous work kind. Model
@@ -459,11 +455,6 @@ pub(crate) struct SessionState {
 
     /// Original user query at session start (for drift baseline comparison).
     pub drift_original_query: Option<String>,
-
-    /// Background session-memory.md extraction coordinator. `None` means
-    /// the current CLI path has no API-backed extraction service.
-    pub session_memory_port:
-        Option<std::sync::Arc<dyn astra_runtime::turn::cloud::memoria_compact::MemoriaPort>>,
 
     // ── Observability ──
     /// Global observability hub for profiles, traces, and feedback signals.
@@ -489,6 +480,8 @@ pub(crate) struct SessionState {
     // ── TUI mode overrides ──
     /// When set, `run_chat_turn` uses this render policy instead of `Stream`.
     pub tui_render_policy: Option<crate::cli::stream::stream_render::RenderPolicy>,
+    /// Attachments bound to one exact submission and its same-input retries.
+    pub image_submission: Option<ImageSubmission>,
     /// When set, `run_chat_turn` injects this channel into ChatTurnParams.
     pub tui_stream_event_tx: Option<crate::cli::chat_stream::StreamEventTx>,
     /// Live child-agent event lane; does not gate parent TurnComplete.
@@ -592,7 +585,6 @@ impl Default for SessionState {
             explain: ExplainMode::Off,
             local_preference_revisions: Default::default(),
             verbose_mode: true,
-            auto_memory_enabled: true,
             notifications_enabled: true,
             notification_method: crate::cli::notifications::NotificationMethod::Auto,
             notification_threshold_secs: 10,
@@ -650,7 +642,6 @@ impl Default for SessionState {
             resume_guidance: None,
             resume_restricted_tools: Vec::new(),
             drift_original_query: None,
-            session_memory_port: None,
 
             // Observability: hub is created at REPL startup, session on first turn
             observability_hub: None,
@@ -663,6 +654,7 @@ impl Default for SessionState {
             },
             csl_manager: None,
             tui_render_policy: None,
+            image_submission: None,
             tui_stream_event_tx: None,
             tui_agent_live_event_sink: None,
             tui_cancel_token: None,
@@ -700,6 +692,19 @@ fn default_auto_approve_from_env() -> bool {
     std::env::var("ASTRA_CLI_AUTO_APPROVE")
         .map(|value| value == "1")
         .unwrap_or(false)
+}
+
+/// The first server binding advances the epoch once. An explicit restore
+/// resets the session first, even if there was no previous session ID.
+pub(crate) fn is_initial_session_attachment(
+    previous: Option<&str>,
+    previous_epoch: u64,
+    current: Option<&str>,
+    epoch: u64,
+) -> bool {
+    previous.is_none()
+        && current.is_some_and(|id| !id.is_empty())
+        && previous_epoch.checked_add(1) == Some(epoch)
 }
 
 impl SessionState {
@@ -786,6 +791,10 @@ impl SessionState {
     pub fn set_session_id(&mut self, session_id: impl Into<String>) {
         let sid: String = session_id.into();
         if self.session_id.as_deref() != Some(sid.as_str()) {
+            // The first server-assigned id still belongs to the opening draft.
+            if self.session_id.is_some() {
+                self.image_submission = None;
+            }
             self.advance_session_attachment();
             // Attaching an identity does not establish historical billing coverage.
             self.total_session_cost = None;
@@ -801,6 +810,7 @@ impl SessionState {
 
     /// Clear the current session id and its session-scoped runtime state.
     pub fn clear_session_id(&mut self) {
+        self.image_submission = None;
         if self.session_id.is_some() {
             self.advance_session_attachment();
         } else {
@@ -819,6 +829,17 @@ impl SessionState {
         self.background_persistence_errors.clear();
     }
 
+    pub(crate) fn image_parts_for_turn(&self) -> &[serde_json::Value] {
+        self.image_submission
+            .as_ref()
+            .map_or(&[], |submission| submission.parts.as_slice())
+    }
+
+    /// Background notifications have neither user text nor a bound attachment.
+    pub(crate) fn has_turn_input(&self, line: &str) -> bool {
+        !line.trim().is_empty() || !self.image_parts_for_turn().is_empty()
+    }
+
     /// Reset session-scoped runtime state after starting a new session.
     ///
     /// Intentionally preserves user preferences, model selection, project
@@ -829,7 +850,9 @@ impl SessionState {
     /// Call `prepare_for_session_rebind().await` before using this at a
     /// session boundary to clear the asynchronously shared background-task view.
     pub fn reset_for_new_session(&mut self) {
+        self.image_submission = None;
         self.advance_session_attachment();
+        self.session_name = None;
         // A registry generation belongs to exactly one session. Old producers
         // may still be retiring after the bounded rebind deadline; replacing
         // the Arc keeps their late observations isolated from the new model
@@ -1076,6 +1099,7 @@ mod default_tests {
         let mut state = SessionState {
             pending_recovery: Some("stale".into()),
             run_id: Some("run-1".into()),
+            session_name: Some("old-session-name".into()),
             turn: 3,
             last_response: Some("answer".into()),
             continuation_anchor: Some(ContinuationAnchor::rendered_for_test("anchor")),
@@ -1108,6 +1132,7 @@ mod default_tests {
 
         assert!(state.pending_recovery.is_none());
         assert!(state.run_id.is_none());
+        assert!(state.session_name.is_none());
         assert_eq!(state.turn, 0);
         assert!(state.last_response.is_none());
         assert!(state.continuation_anchor.is_none());
@@ -1193,7 +1218,6 @@ mod default_tests {
             model: Some("gpt-5".into()),
             explain: ExplainMode::Verbose,
             verbose_mode: true,
-            auto_memory_enabled: false,
             notifications_enabled: false,
             notification_method: crate::cli::notifications::NotificationMethod::Bell,
             notification_threshold_secs: 30,
@@ -1207,7 +1231,6 @@ mod default_tests {
         assert_eq!(state.model.as_deref(), Some("gpt-5"));
         assert_eq!(state.explain, ExplainMode::Verbose);
         assert!(state.verbose_mode);
-        assert!(!state.auto_memory_enabled);
         assert!(!state.notifications_enabled);
         assert_eq!(
             state.notification_method,
@@ -1371,5 +1394,27 @@ mod plan_mode_invariant_tests {
             !state.plan_mode_active(),
             "switching back must clear plan_mode_active without any other state change"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_submission_reset_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_session_binding_preserves_the_opening_submission() {
+        let mut state = SessionState::default();
+        let submission = || ImageSubmission {
+            submission_id: "turn-a".into(),
+            parts: vec![serde_json::json!({"type":"image_url"})],
+        };
+        state.image_submission = Some(submission());
+        state.set_session_id("opening");
+        assert_eq!(state.image_parts_for_turn().len(), 1);
+        state.set_session_id("another");
+        assert!(state.image_parts_for_turn().is_empty());
+        state.image_submission = Some(submission());
+        state.reset_for_new_session();
+        assert!(state.image_parts_for_turn().is_empty());
     }
 }

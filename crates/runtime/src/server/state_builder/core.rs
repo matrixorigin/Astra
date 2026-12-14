@@ -80,8 +80,14 @@ pub(super) fn build_core_state(
     let execution_grant_signer = astra_services::ExecutionGrantSigner::new(execution_grant_key)
         .expect("derived execution grant key has the required length");
 
+    let state = AppState::new(
+        ServiceInfo::default(),
+        Arc::new(build_health_checker(settings, shared_pool, control_pool)),
+    );
+    let notices = state.run_admissions.clone();
     let session_context_coordinator: Arc<dyn astra_services::SessionContextCoordinator> = Arc::new(
-        astra_services::DatabaseSessionContextCoordinator::new(shared_pool.clone()),
+        astra_services::DatabaseSessionContextCoordinator::new(shared_pool.clone())
+            .with_capacity_notices(state.run_capacity.clone()),
     );
     let session_handoff_service = Arc::new(astra_services::DatabaseSessionHandoffService::new(
         shared_pool.clone(),
@@ -95,11 +101,6 @@ pub(super) fn build_core_state(
         .with_scope_encryptor(Arc::clone(shared_encryptor)),
     );
 
-    let state = AppState::new(
-        ServiceInfo::default(),
-        Arc::new(build_health_checker(settings, shared_pool, control_pool)),
-    );
-    let notices = state.run_admissions.clone();
     state
         .with_cors_origins(settings.api.cors_origins.clone())
         .with_shared_pool(shared_pool.clone())
@@ -167,19 +168,11 @@ pub(super) fn install_turn_persistence_services(
     state: AppState,
     settings: &AppSettings,
     shared_pool: &SharedPool,
-    memoria_port: Option<Arc<dyn astra_memoria::MemoriaPort>>,
 ) -> AppState {
-    let observation_port = if settings.has_memoria_observation_config() {
-        memoria_port
-    } else {
-        None
-    };
-    state
-        .with_turn_observer_worker(Arc::new(DatabaseTurnObserverWorker::new(observation_port)))
-        .with_turn_auxiliary_event_writer(Arc::new(
-            DatabaseTurnAuxiliaryEventWriter::new(settings.matrixone.clone())
-                .with_pool(shared_pool.clone()),
-        ))
+    state.with_turn_auxiliary_event_writer(Arc::new(
+        DatabaseTurnAuxiliaryEventWriter::new(settings.matrixone.clone())
+            .with_pool(shared_pool.clone()),
+    ))
 }
 
 pub(super) fn install_admin_services(

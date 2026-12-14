@@ -752,13 +752,61 @@ fn load_prepared_workspace_restore(
     prepared_workspace_restore_from_workspace(workspace, state)
 }
 
-fn apply_prepared_workspace_restore(state: &mut SessionState, prepared: &PreparedWorkspaceRestore) {
+fn apply_prepared_workspace_restore(
+    state: &mut SessionState,
+    prepared: &PreparedWorkspaceRestore,
+    session_id: &str,
+    projection_owner: Option<&astra_services::OwnerScope>,
+) {
+    // The prepared workspace can predate a rename in another terminal. Read
+    // the saved label after the restore write and rebind have completed.
+    let saved = match projection_owner {
+        Some(owner) => session_workspace::read_workspace_optional_for_owner(owner, session_id),
+        None => session_workspace::read_workspace_optional(session_id),
+    };
+    state.session_name = match saved {
+        Ok(Some(workspace)) => workspace.session_name,
+        Ok(None) => prepared
+            .workspace
+            .as_ref()
+            .and_then(|ws| ws.session_name.clone()),
+        Err(error) => {
+            tracing::warn!(%error, "could not read saved session name after resume");
+            None
+        }
+    };
     state.session_persistence_error = prepared.session_persistence_error.clone();
     session_startup::apply_session_runtime_config(
         state,
         prepared.runtime_config.clone(),
         prepared.config_version_id.clone(),
     );
+}
+
+/// Persist a display-name change before exposing it to the active session.
+/// Older sessions without workspace metadata remain resumable, but cannot be
+/// renamed until their local metadata has been rebuilt.
+pub(crate) fn rename_session(
+    state: &mut SessionState,
+    requested_name: &str,
+) -> Result<String, String> {
+    let name = requested_name.trim();
+    if name.is_empty() {
+        return Err("Usage: /rename <name>".to_string());
+    }
+    let session_id = state
+        .session_id
+        .clone()
+        .ok_or_else(|| "No active session to rename".to_string())?;
+    let updated = session_workspace::update_existing_workspace(&session_id, |workspace| {
+        workspace.session_name = Some(name.to_string());
+    })
+    .map_err(|error| format!("could not save session name: {error}"))?;
+    if updated.is_none() {
+        return Err("Local session metadata is unavailable; resume the session to rebuild it before renaming".to_string());
+    }
+    state.session_name = Some(name.to_string());
+    Ok(name.to_string())
 }
 
 fn persist_resumed_workspace_metadata(
@@ -1077,7 +1125,6 @@ async fn prepare_session_history(
 
 async fn apply_restored_session(
     profile: Option<&str>,
-    api: &astra_thin_client::ThinClient,
     state: &mut SessionState,
     mut restored: RestoredSession,
 ) -> Result<(), String> {
@@ -1340,14 +1387,8 @@ async fn apply_restored_session(
     if prepared_activation_is_admissible {
         restored_activation.extend(prepared_history.deferred_tool_activations.iter().cloned());
     }
-    let session_memory = super::slash_memory::load_current_session_memory_body_with_profile(
-        api,
-        profile,
-        &restored.session_id,
-    )
-    .await;
     // Workspace sidecars order their local projections by this counter. Read
-    // the local head again after all network awaits, and fence it through the
+    // the local head again after preparing history, and fence it through the
     // metadata write so another surface cannot advance behind this snapshot.
     if use_server_canonical && !restored_owner.is_current() {
         return Err("Server restore owner changed before local workspace publication".into());
@@ -1427,7 +1468,12 @@ async fn apply_restored_session(
                 .map(|model| model.to_string().into());
         }
     }
-    apply_prepared_workspace_restore(state, &prepared_workspace);
+    apply_prepared_workspace_restore(
+        state,
+        &prepared_workspace,
+        &restored.session_id,
+        use_server_canonical.then_some(&restored_owner.owner_scope),
+    );
 
     if let Some(step_restored) = step_restored {
         let summary = astra_pipeline::step_restore::restore_summary(&step_restored);
@@ -1515,7 +1561,7 @@ async fn apply_restored_session(
                 state.session_attachment_epoch,
             )
         });
-    state.last_response = state.history.last().map(|(_, resp)| resp.clone());
+    state.last_response = state.history.last().map(|(_, resp)| resp.as_str().into());
     state.last_turn_event = last_turn_event;
     let fallback_resume_messages;
     let canonical_resume_messages = if !restored_resume_messages.is_empty() {
@@ -1538,10 +1584,6 @@ async fn apply_restored_session(
         );
     session_projection::seed_continuation_objective_from_messages(state, canonical_resume_messages);
     session_projection::rebuild_continuation_anchor_from_live_state(state);
-    state.continuation_anchor = session_projection::merge_continuation_anchor_with_session_memory(
-        state.continuation_anchor.take(),
-        session_memory.as_deref(),
-    );
     let session_resume_hydration =
         match astra_turn_core::resume_hydration::build_resume_hydration_hint_from_messages(
             canonical_resume_messages,
@@ -1619,7 +1661,7 @@ pub(crate) async fn restore_session_into_state(
             "Session {session_id} has no resumable workspace/checkpoint state. Use /resume to inspect available sessions."
         ));
     };
-    apply_restored_session(profile, api, state, restored).await
+    apply_restored_session(profile, state, restored).await
 }
 
 #[cfg(test)]
@@ -1627,7 +1669,7 @@ mod resume_tests {
     use super::{
         apply_heavy_checkpoint_fallback, apply_restored_session, apply_resume_recovery_state,
         build_step_resume_guidance, restore_session_into_state, resume_persistence_warning,
-        session_restore_client,
+        session_restore_client, session_startup,
     };
     use crate::cli::permission_manager::PermissionMode;
     use crate::cli::session::session_state::SessionState;
@@ -2110,11 +2152,10 @@ mod resume_tests {
             resume_bundle: Some(bundle),
             ..Default::default()
         };
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let mut state = SessionState::default();
         state.set_session_id("current-session");
         state.history = vec![("current question".into(), "current answer".into())];
-        let error = apply_restored_session(None, &api, &mut state, restored.clone())
+        let error = apply_restored_session(None, &mut state, restored.clone())
             .await
             .unwrap_err();
         assert!(error.contains("TUI restore is unavailable"));
@@ -2122,7 +2163,7 @@ mod resume_tests {
         assert_eq!(state.session_id.as_deref(), Some("current-session"));
         assert_eq!(state.history[0].1, "current answer");
         std::fs::write(writer.path(), [0xff]).unwrap();
-        let error = apply_restored_session(None, &api, &mut state, restored)
+        let error = apply_restored_session(None, &mut state, restored)
             .await
             .unwrap_err();
         assert!(error.contains("cannot verify local continuation privacy boundary"));
@@ -2134,7 +2175,6 @@ mod resume_tests {
     async fn cloud_only_typed_resume_installs_the_selected_active_conversation() {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let session_id = format!("resume-typed-cloud-{}", uuid::Uuid::new_v4());
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let messages = vec![
             serde_json::json!({"role": "user", "content": "retain typed history"}),
             serde_json::json!({
@@ -2194,7 +2234,7 @@ mod resume_tests {
             .journal_event_seq = 100;
         let mut state = SessionState::default();
 
-        apply_restored_session(None, &api, &mut state, restored)
+        apply_restored_session(None, &mut state, restored)
             .await
             .expect("apply typed cloud resume");
 
@@ -2211,7 +2251,7 @@ mod resume_tests {
                 .any(|(_, assistant)| assistant == "done")
         );
         write_local_resumable_session(&session_id, 20);
-        apply_restored_session(None, &api, &mut state, server_restored)
+        apply_restored_session(None, &mut state, server_restored)
             .await
             .expect("Server journal authority must not compare replica clocks");
         assert_eq!(state.turn, 20);
@@ -2226,7 +2266,6 @@ mod resume_tests {
     async fn apply_restored_session_uses_checkpoint_compaction_state_for_resume_guidance() {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let session_id = format!("resume-compact-{}", uuid::Uuid::new_v4());
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         write_local_resumable_session(&session_id, 2);
         write_local_step_checkpoint_with_compaction_state(&session_id, 2);
 
@@ -2238,7 +2277,7 @@ mod resume_tests {
             ..Default::default()
         };
         let mut state = SessionState::default();
-        apply_restored_session(None, &api, &mut state, restored)
+        apply_restored_session(None, &mut state, restored)
             .await
             .expect("apply restored session");
 
@@ -2270,7 +2309,6 @@ mod resume_tests {
     async fn apply_restored_session_replaces_live_session_overrides() {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let session_id = format!("resume-overrides-{}", uuid::Uuid::new_v4());
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         write_local_resumable_session(&session_id, 2);
 
         let mut restored_overrides =
@@ -2298,7 +2336,7 @@ mod resume_tests {
         state.set_session_id("live-session");
         state.perm_manager.record_approval("bash", None, false);
 
-        apply_restored_session(None, &api, &mut state, restored)
+        apply_restored_session(None, &mut state, restored)
             .await
             .expect("apply restored session");
 
@@ -2321,7 +2359,6 @@ mod resume_tests {
     async fn apply_restored_session_rebuilds_corrupt_workspace_and_resumes() {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let session_id = format!("resume-bad-workspace-{}", uuid::Uuid::new_v4());
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         write_local_resumable_session(&session_id, 2);
 
         let workspace_path = astra_services::session_workspace::workspace_dir_for(&session_id)
@@ -2343,7 +2380,7 @@ mod resume_tests {
             ..Default::default()
         };
 
-        apply_restored_session(None, &api, &mut state, restored)
+        apply_restored_session(None, &mut state, restored)
             .await
             .expect("corrupt workspace should be rebuilt, not block resume");
 
@@ -2514,7 +2551,6 @@ mod resume_tests {
     async fn apply_restored_session_ignores_corrupt_checkpoint_when_journal_is_recoverable() {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let session_id = format!("resume-bad-step-{}", uuid::Uuid::new_v4());
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         write_local_resumable_session(&session_id, 2);
         write_invalid_local_step_checkpoint(&session_id, 2);
 
@@ -2532,7 +2568,7 @@ mod resume_tests {
             ..Default::default()
         };
 
-        apply_restored_session(None, &api, &mut state, restored)
+        apply_restored_session(None, &mut state, restored)
             .await
             .expect("the journal is a valid degraded recovery source");
 
@@ -2552,7 +2588,6 @@ mod resume_tests {
     async fn apply_restored_session_surfaces_unreadable_local_journal() {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let session_id = format!("resume-bad-journal-{}", uuid::Uuid::new_v4());
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let journal_path = session_journal::journal_file_path(&session_id);
         std::fs::create_dir_all(&journal_path).unwrap();
         let read_error = std::fs::read(&journal_path)
@@ -2578,7 +2613,7 @@ mod resume_tests {
         .unwrap();
         let cursor = active.cursor().clone();
         state.active_conversation = Some(active);
-        let error = apply_restored_session(None, &api, &mut state, restored)
+        let error = apply_restored_session(None, &mut state, restored)
             .await
             .expect_err("unreadable local journal should abort restore");
 
@@ -2600,7 +2635,6 @@ mod resume_tests {
      {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let session_id = format!("resume-cloud-fallback-{}", uuid::Uuid::new_v4());
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         write_local_resumable_session(&session_id, 2);
         write_invalid_local_step_checkpoint(&session_id, 2);
         let mut objective =
@@ -2641,7 +2675,7 @@ mod resume_tests {
             ..Default::default()
         };
         let mut state = SessionState::default();
-        apply_restored_session(None, &api, &mut state, restored)
+        apply_restored_session(None, &mut state, restored)
             .await
             .expect("the canonical local journal should keep resume working");
 
@@ -2789,11 +2823,9 @@ mod resume_tests {
         )
         .unwrap();
 
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let mut state = SessionState::default();
         apply_restored_session(
             None,
-            &api,
             &mut state,
             RestoredSession {
                 session_id,
@@ -2819,7 +2851,6 @@ mod resume_tests {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let _credentials_guard = crate::tests::isolate_credentials();
         let _token_guard = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
 
         for (with_csl, with_commit, from_cloud) in [
             (false, true, false),
@@ -2900,7 +2931,7 @@ mod resume_tests {
                 }
             };
             let mut state = SessionState::default();
-            apply_restored_session(None, &api, &mut state, restored)
+            apply_restored_session(None, &mut state, restored)
                 .await
                 .unwrap();
 
@@ -3023,7 +3054,6 @@ mod resume_tests {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let _credentials_guard = crate::tests::isolate_credentials();
         let _token_guard = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         for damaged in [
             b"{\"type\":\"turn_delta\"".as_slice(),
             b"{\"content\":\"\xe4\xb8",
@@ -3052,7 +3082,6 @@ mod resume_tests {
             };
             let error = apply_restored_session(
                 None,
-                &api,
                 &mut state,
                 RestoredSession {
                     session_id,
@@ -3392,27 +3421,6 @@ mod resume_tests {
             state.config_version_id.as_deref(),
             Some(expected_version.as_str())
         );
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/memory/search"))
-            .and(wiremock::matchers::body_json(
-                serde_json::json!({"query": "restored config", "top_k": 5}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let memory_api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-        crate::cli::slash::slash_memory::handle_memory_domain_command(
-            "/memory",
-            "search restored config",
-            &memory_api,
-            &mut state,
-            Some("fixture-token"),
-        )
-        .await
-        .unwrap();
-        server.verify().await;
         assert_eq!(
             serde_json::to_value(
                 &state
@@ -3475,7 +3483,6 @@ mod resume_tests {
         let previous_version = state.config_version_id.clone();
         crate::cli::slash::slash_state::start_fresh_session(
             &fresh_api,
-            None,
             "fixture-token",
             &mut state,
         )
@@ -3502,15 +3509,6 @@ mod resume_tests {
             .expect(1)
             .mount(&fresh_server)
             .await;
-        Mock::given(method("POST"))
-            .and(path("/memory/search"))
-            .and(wiremock::matchers::body_json(
-                serde_json::json!({"query":"fresh config","top_k":7}),
-            ))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-            .expect(2)
-            .mount(&fresh_server)
-            .await;
         let mut fresh_config = astra_config::RuntimeConfig::load();
         fresh_config.explain.report_format =
             Some(astra_config::runtime_config::ExplainReportFormat::Text);
@@ -3529,7 +3527,6 @@ mod resume_tests {
         );
         crate::cli::slash::slash_state::start_fresh_session(
             &fresh_api,
-            None,
             "fixture-token",
             &mut state,
         )
@@ -3582,15 +3579,6 @@ mod resume_tests {
                 .unwrap(),
                 serde_json::to_value(&fresh_config).unwrap()
             );
-            crate::cli::slash::slash_memory::handle_memory_domain_command(
-                "/memory",
-                "search fresh config",
-                &fresh_api,
-                &mut state,
-                Some("fixture-token"),
-            )
-            .await
-            .unwrap();
         }
         fresh_server.verify().await;
         assert_eq!(
@@ -3620,6 +3608,11 @@ mod resume_tests {
         ws.discovered_skills = vec!["session-recovery".to_string()];
         ws.last_persistence_error = Some("failed to append turn event".to_string());
         session_workspace::write_workspace(&ws).unwrap();
+        session_workspace::update_existing_workspace(&session_id, |workspace| {
+            workspace.session_name = Some("模型-catalog-debug".to_string());
+        })
+        .unwrap()
+        .unwrap();
 
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let mut state = SessionState {
@@ -3666,6 +3659,91 @@ mod resume_tests {
         assert!(
             state.journal.is_some(),
             "switch should initialize a journal"
+        );
+        assert_eq!(state.session_name.as_deref(), Some("模型-catalog-debug"));
+
+        let renamed = super::rename_session(&mut state, "renamed 模型").unwrap();
+        assert_eq!(renamed, "renamed 模型");
+        assert_eq!(state.session_name.as_deref(), Some("renamed 模型"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("renamed 模型")
+        );
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn restore_publishes_name_saved_after_preparation() {
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let sid = "concurrent-resume-rename";
+        let mut state = crate::cli::session::session_state::SessionState::default();
+        let mut workspace = session_workspace::WorkspaceMetadata::new(sid, "default");
+        workspace.session_name = Some("Before rename".into());
+        session_workspace::write_workspace(&workspace).unwrap();
+        let prepared =
+            super::prepared_workspace_restore_from_workspace(Some(workspace), &state).unwrap();
+        session_workspace::update_existing_workspace(sid, |workspace| {
+            workspace.session_name = Some("Current name".into());
+        })
+        .unwrap();
+
+        super::apply_prepared_workspace_restore(&mut state, &prepared, sid, None);
+        assert_eq!(state.session_name.as_deref(), Some("Current name"));
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn explicit_launch_name_overrides_restored_workspace_name() {
+        let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
+            "default", None,
+        )
+        .unwrap();
+        let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
+        let _creds_guard = crate::tests::isolate_credentials();
+        let _token_guard = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let session_id = format!("launch-name-override-{}", uuid::Uuid::new_v4());
+        write_local_resumable_session(&session_id, 2);
+
+        session_workspace::update_existing_workspace(&session_id, |workspace| {
+            workspace.session_name = Some("saved-label".to_string());
+        })
+        .unwrap()
+        .unwrap();
+
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
+        let mut state = SessionState {
+            session_name: Some("new-label".into()),
+            ..Default::default()
+        };
+        restore_session_into_state(&session_id, None, &api, &mut state)
+            .await
+            .expect("local resume should restore the saved workspace");
+
+        // Restore remains authoritative until startup applies the explicit
+        // launch override. Interactive resume stops at this saved label.
+        assert_eq!(state.session_name.as_deref(), Some("saved-label"));
+        session_startup::apply_launch_name_after_restore(&mut state, Some("new-label")).unwrap();
+        assert_eq!(state.session_name.as_deref(), Some("new-label"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("new-label")
+        );
+
+        // An unnamed launch must not erase the override on a later restore.
+        session_startup::apply_launch_name_after_restore(&mut state, None).unwrap();
+        assert_eq!(state.session_name.as_deref(), Some("new-label"));
+        assert_eq!(
+            session_workspace::read_workspace(&session_id)
+                .unwrap()
+                .session_name
+                .as_deref(),
+            Some("new-label")
         );
     }
 
@@ -4054,12 +4132,11 @@ mod resume_tests {
 
     #[serial_test::serial]
     #[tokio::test]
-    async fn server_restore_fences_fresh_local_workspace_head_after_memory_await() {
+    async fn server_restore_fences_fresh_local_workspace_head() {
         use crate::cli::turn::turn_commit::commit_primary_turn;
         use astra_turn_core::{
             active_conversation::ActiveConversation, context_assembly_trace::ContextAssemblyTrace,
         };
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let _credentials = crate::tests::isolate_credentials();
         let sid = format!("resume-workspace-race-{}", uuid::Uuid::new_v4());
@@ -4107,101 +4184,59 @@ mod resume_tests {
         let remote = local_head.clone();
         let restored = canonical_server_test_restore(&sid, 3, &remote);
 
-        // Hold the actual optional memory response until another admitted local
-        // surface has committed turn4 and its real workspace/context sidecar.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let (memory_seen_tx, memory_seen_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let body = serde_json::json!({"memories":[{
-            "memory_id":"synthetic-session-memory", "session_id":sid,
-            "content":astra_runtime::session_memory::runner::encode_session_memory_entry(&sid, "## Active Goals\n- Continue\n"),
-            "memory_type":"working",
-        }]}).to_string();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            loop {
-                let count = socket.read(&mut buffer).await.unwrap();
-                assert!(count > 0);
-                request.extend_from_slice(&buffer[..count]);
-                if let Some(header_end) =
-                    request.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    let headers = std::str::from_utf8(&request[..header_end]).unwrap();
-                    let content_length = headers
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-                        .map(|(_, value)| value.trim().parse::<usize>().unwrap())
-                        .unwrap_or(0);
-                    if request.len() >= header_end + 4 + content_length {
-                        break;
-                    }
-                }
-            }
-            assert!(request.starts_with(b"POST /memory/retrieve "));
-            memory_seen_tx.send(()).unwrap();
-            release_rx.await.unwrap();
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
-        });
-        let api = astra_thin_client::ThinClient::new(&origin, None).unwrap();
         let mut state = SessionState::default();
         let rebind_cache = state.bg_task_list_cache.clone();
         let rebind_gate = rebind_cache.read().await;
-        let restore = apply_restored_session(None, &api, &mut state, restored.clone());
+        let lease = session_journal::SessionExecutionLease::try_acquire(&sid).unwrap();
+        let mut fourth = SessionState::default();
+        fourth.set_session_id(&sid);
+        fourth.turn = 4;
+        fourth.journal = Some(session_journal::JournalWriter::new(&sid).unwrap());
+        fourth.active_conversation = Some(local_head.clone());
+        let mut result = crate::tests::stub_stream_result("local answer 4");
+        result.final_messages = local_head.materialize();
+        result.final_messages.extend([
+            serde_json::json!({"role":"user", "content":"local question 4"}),
+            serde_json::json!({"role":"assistant", "content":"local answer 4"}),
+        ]);
+        let trace = ContextAssemblyTrace {
+            turn_id: "local-trace-4".into(),
+            session_id: sid.clone(),
+            ..Default::default()
+        };
+        result.pending_context_assembly_trace = Some((4, trace.to_json_value()));
+        let primary = commit_primary_turn(
+            &mut fourth,
+            "local question 4",
+            &mut result,
+            std::time::Instant::now(),
+        );
+        assert!(primary.outcome.turn_persisted);
+        primary.deferred_sidecars.unwrap().execute(false).unwrap();
+        let workspace = session_workspace::read_workspace(&sid).unwrap();
+        assert_eq!(workspace.turn_count, 4);
+        assert_eq!(
+            workspace.last_context_trace.unwrap().turn_id,
+            "local-trace-4"
+        );
+        session_workspace::update_workspace(
+            &sid,
+            || unreachable!(),
+            |workspace| {
+                workspace
+                    .discovered_skills
+                    .push("concurrent-local-skill".into());
+                workspace.summary = Some("local turn4 workspace evidence".into());
+                workspace.checkpoints.push(4);
+            },
+        )
+        .unwrap();
+        let revision = session_workspace::read_workspace(&sid)
+            .unwrap()
+            .projection_revision;
+        drop(lease);
+        let restore = apply_restored_session(None, &mut state, restored.clone());
         let advance = async {
-            memory_seen_rx.await.unwrap();
-            let lease = session_journal::SessionExecutionLease::try_acquire(&sid).unwrap();
-            let mut fourth = SessionState::default();
-            fourth.set_session_id(&sid);
-            fourth.turn = 4;
-            fourth.journal = Some(session_journal::JournalWriter::new(&sid).unwrap());
-            fourth.active_conversation = Some(local_head.clone());
-            let mut result = crate::tests::stub_stream_result("local answer 4");
-            result.final_messages = local_head.materialize();
-            result.final_messages.extend([
-                serde_json::json!({"role":"user", "content":"local question 4"}),
-                serde_json::json!({"role":"assistant", "content":"local answer 4"}),
-            ]);
-            let trace = ContextAssemblyTrace {
-                turn_id: "local-trace-4".into(),
-                session_id: sid.clone(),
-                ..Default::default()
-            };
-            result.pending_context_assembly_trace = Some((4, trace.to_json_value()));
-            let primary = commit_primary_turn(
-                &mut fourth,
-                "local question 4",
-                &mut result,
-                std::time::Instant::now(),
-            );
-            assert!(primary.outcome.turn_persisted);
-            primary.deferred_sidecars.unwrap().execute(false).unwrap();
-            let workspace = session_workspace::read_workspace(&sid).unwrap();
-            assert_eq!(workspace.turn_count, 4);
-            assert_eq!(
-                workspace.last_context_trace.unwrap().turn_id,
-                "local-trace-4"
-            );
-            session_workspace::update_workspace(
-                &sid,
-                || unreachable!(),
-                |workspace| {
-                    workspace
-                        .discovered_skills
-                        .push("concurrent-local-skill".into());
-                    workspace.summary = Some("local turn4 workspace evidence".into());
-                    workspace.checkpoints.push(4);
-                },
-            )
-            .unwrap();
-            let revision = session_workspace::read_workspace(&sid)
-                .unwrap()
-                .projection_revision;
-            drop(lease);
-            release_tx.send(()).unwrap();
             // prepare_for_session_rebind is gated, so this observation is after
             // restore publication but before startup can repair a lost trace.
             loop {
@@ -4231,12 +4266,8 @@ mod resume_tests {
             tokio::join!(restore, advance)
         })
         .await
-        .expect("memory/publication/rebind gates must all complete");
+        .expect("publication/rebind gates must complete");
         outcome.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), server)
-            .await
-            .unwrap()
-            .unwrap();
         assert_eq!(
             state.turn, 4,
             "restore must use the local head read under the publication lease"
@@ -4263,7 +4294,7 @@ mod resume_tests {
         );
         let _busy = session_journal::SessionExecutionLease::try_acquire(&sid).unwrap();
         let mut contender = SessionState::default();
-        let error = apply_restored_session(None, &api, &mut contender, restored)
+        let error = apply_restored_session(None, &mut contender, restored)
             .await
             .unwrap_err();
         assert!(error.contains("active execution"), "{error}");
@@ -4317,7 +4348,7 @@ mod resume_tests {
             let server = MockServer::start().await;
             let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
             let mut state = SessionState::default();
-            apply_restored_session(None, &api, &mut state, restored.clone())
+            apply_restored_session(None, &mut state, restored.clone())
                 .await
                 .unwrap();
             let prior_requests = server.received_requests().await.unwrap().len();
@@ -4475,7 +4506,7 @@ mod resume_tests {
                 .unwrap()
                 .with_bearer_provider(std::sync::Arc::new(ConflictingAdmissionTestBearer));
             let mut state = SessionState::default();
-            apply_restored_session(None, &api, &mut state, restored.clone())
+            apply_restored_session(None, &mut state, restored.clone())
                 .await
                 .unwrap();
             Mock::given(method("POST")).and(path("/auth/refresh"))
@@ -4565,7 +4596,7 @@ mod resume_tests {
             let server = MockServer::start().await;
             let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
             let mut state = SessionState::default();
-            apply_restored_session(None, &api, &mut state, restored.clone())
+            apply_restored_session(None, &mut state, restored.clone())
                 .await
                 .unwrap();
             let prior_requests = server.received_requests().await.unwrap().len();
@@ -4668,7 +4699,6 @@ mod resume_tests {
     #[tokio::test]
     async fn apply_restored_session_uses_remote_cache_totals_without_local_journal() {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
         let mut state = SessionState::default();
         let session_id = format!("resume-remote-cache-{}", uuid::Uuid::new_v4());
 
@@ -4693,7 +4723,7 @@ mod resume_tests {
             ..Default::default()
         };
 
-        apply_restored_session(None, &api, &mut state, restored)
+        apply_restored_session(None, &mut state, restored)
             .await
             .expect("remote restore should succeed without local journal");
 
@@ -4712,58 +4742,35 @@ mod resume_tests {
 
     #[serial_test::serial]
     #[tokio::test]
-    async fn restore_session_into_state_merges_session_memory_into_anchor() {
+    async fn restoring_a_session_does_not_read_optional_historical_memory() {
         let (_tmp, _guard) = crate::tests::isolated_sessions_dir();
         let _creds_guard = crate::tests::isolate_credentials();
-        let session_id = format!("resume-memory-anchor-{}", uuid::Uuid::new_v4());
+        let session_id = format!("resume-without-memory-{}", uuid::Uuid::new_v4());
         write_local_resumable_session(&session_id, 2);
         write_profile_with_token(&session_id);
-
-        let memory_body = "# Session Memory
-
-## Active Goals
-- Improve prompt cache behavior
-
-## Pending Todos
-- Add shutdown flush
-
-## Current State
-- Resume should carry session memory forward
-
-## Completed
-- Removed legacy memory extraction
-";
-        let encoded = astra_runtime::session_memory::runner::encode_session_memory_entry(
-            &session_id,
-            memory_body,
-        );
 
         let server = MockServer::start().await;
         mock_canonical_resume(&server, &session_id, 3).await;
         Mock::given(method("POST"))
             .and(path("/memory/retrieve"))
-            .and(header_exists("authorization"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "memories": [{
-                    "memory_id": "mem-1",
-                    "content": encoded,
-                    "memory_type": "working",
-                    "session_id": session_id
-                }]
-            })))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(0)
             .mount(&server)
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
-
         let mut state = SessionState::default();
         restore_session_into_state(&session_id, None, &api, &mut state)
             .await
-            .unwrap();
+            .expect("the canonical session must restore without a memory read");
+        server.verify().await;
 
-        let anchor = state.continuation_anchor.expect("continuation anchor");
-        assert!(anchor.contains("[Session memory recap]"), "{anchor}");
-        assert!(anchor.contains("Improve prompt cache behavior"), "{anchor}");
-        assert!(anchor.contains("Add shutdown flush"), "{anchor}");
+        assert_eq!(state.session_id.as_deref(), Some(session_id.as_str()));
+        assert!(
+            state
+                .history
+                .iter()
+                .any(|(_, answer)| answer == "remote restored")
+        );
     }
 
     #[serial_test::serial]

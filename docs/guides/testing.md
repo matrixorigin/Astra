@@ -938,59 +938,20 @@ make test-offline
 make test-online
 ```
 
-## Durable session-memory regressions
+## Model-directed memory regressions
 
-Use a designated isolated MatrixOne database and the environment described in
-this guide; these tests must not run against QA, production or a populated local
-database. The runtime fixture uses a loopback Memoria backend and synthetic
-identities, with no live model or Memoria credentials.
-
-```bash
-ASTRA_TEST_DB_IT=1 ASTRA_TEST_DATABASE="$ASTRA_DATABASE" \
-  cargo test -p astra-services --test session_memory_lifecycle_db_it -- --ignored --test-threads=1
-ASTRA_TEST_DB_IT=1 ASTRA_TEST_DATABASE="$ASTRA_DATABASE" \
-  cargo test -p astra-runtime --lib session_memory::durable::tests -- --ignored --test-threads=1
-cargo test -p astra-cli --lib cli::session::session_startup::tests::cli_ -- --test-threads=1
-```
-
-The database tests cover canonical-context handoff recovery, shared fencing and
-lease takeover. Runtime tests exercise authenticated exit/close/status HTTP
-routes and partial-stage retry after lost receipts. CLI tests cover distinct
-Astra/Memoria owners and unsuccessful queue acknowledgments without purge.
-
-## Real Memoria observer authentication smoke
-
-`memoria_observer_live` checks the production observer worker against a real
-Memoria with owner-scoped authentication support (#250 or later) and its database.
-Use only a dedicated local test service. Supply `ASTRA_TEST_MEMORIA_OBSERVER_URL`
-(a loopback HTTP origin) and `ASTRA_TEST_MEMORIA_OBSERVER_KEY` privately through
-the test process environment; do not put credentials in command arguments or
-commit them. The test creates unique synthetic owners and retains their test
-memories. It rejects remote origins and redirects.
+Use a designated isolated MatrixOne database for database-backed tests; never
+point these tests at QA, production or a populated local database. Loopback
+fixtures use synthetic identities and do not require live memory credentials.
 
 ```bash
-ASTRA_TEST_MEMORIA_OBSERVER_LIVE=1 cargo test -p astra-runtime \
-  --features live-provider-tests --test memoria_observer_live \
-  live_memoria_owner_observe -- --ignored --exact --nocapture
+cargo test -p astra-runtime --lib memoria_inventory_tests
+cargo test -p astra-runtime --lib memory_tool_
+cargo test -p astra-cli --lib cli::slash::slash_memory::tests
 ```
 
-The feature, ignored-test selection and explicit opt-in are all required, so
-ordinary offline and database CI lanes cannot enable it via inherited credentials.
-It verifies that the legacy impersonation header fails with 400, the production
-self-hosted observer succeeds with `X-User-Id`, the target owner's session contains
-stored memories, and a second owner's view of the same session is empty. This is
-an observer authentication/storage check, not MOI identity or prompt recall E2E.
-With extraction disabled on the same local backend, run the raw-storage check
-to submit two consecutive observations and read back the confirmation together
-with the original question:
-
-```bash
-ASTRA_TEST_MEMORIA_OBSERVER_LIVE=1 cargo test -p astra-runtime \
-  --features live-provider-tests --lib live_memoria_preserves_cross_run_confirmation_in_raw_storage -- --ignored
-```
-
-The deterministic `turn_observer_authority` target remains the offline contract
-suite; it does not substitute for the real-backend smoke.
+The MOI fresh-database journey also checks that closing a Session does not enqueue
+memory work while explicit memory operations retain owner and grant checks.
 
 ## What "done" Means
 

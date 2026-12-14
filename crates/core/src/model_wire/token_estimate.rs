@@ -79,15 +79,33 @@ pub fn estimate_json_tokens(value: &serde_json::Value) -> usize {
     }
 }
 
-/// Opaque continuation bytes have no known token conversion. Keep the rough
-/// encoded-text estimate visible, but do not use it as a definitive overflow
-/// verdict. The provider tokenizer resolves this uncertainty at dispatch.
+/// Opaque continuation bytes have no known token conversion. Only provider
+/// usage can account for their contribution to the input window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessageTokenEstimate {
     pub text_tokens: usize,
-    pub opaque_estimated_tokens: usize,
     pub opaque_bytes: usize,
     pub transport_metadata_bytes: usize,
+}
+
+/// Recognize the canonical data URL shape admitted for user images.
+pub fn inline_image_url(part: &Value) -> Option<&str> {
+    if part["type"] != "image_url"
+        || part.as_object()?.len() != 2
+        || part["image_url"].as_object()?.len() != 1
+    {
+        return None;
+    }
+    let url = part["image_url"]["url"].as_str()?;
+    let (header, data) = url.split_once(',')?;
+    (matches!(
+        header,
+        "data:image/png;base64"
+            | "data:image/jpeg;base64"
+            | "data:image/webp;base64"
+            | "data:image/gif;base64"
+    ) && !data.is_empty())
+    .then_some(url)
 }
 
 pub fn measure_message(message: &Value) -> MessageTokenEstimate {
@@ -124,6 +142,28 @@ pub fn measure_message(message: &Value) -> MessageTokenEstimate {
                     }
                 }
             }
+        } else if key == "content"
+            && object.get("role").and_then(Value::as_str) == Some("user")
+            && value.is_array()
+        {
+            // Image token usage depends on the provider and resolution. Count the
+            // message envelope and text here; encoded transport bytes are not text.
+            let tokens = value
+                .as_array()
+                .expect("array checked")
+                .iter()
+                .map(|part| {
+                    if inline_image_url(part).is_some() {
+                        1
+                    } else {
+                        estimate_json_tokens(part)
+                    }
+                })
+                .fold(1usize, usize::saturating_add);
+            result.text_tokens = result
+                .text_tokens
+                .saturating_add(estimate_str_tokens(key) + 1)
+                .saturating_add(tokens);
         } else if reasoning && key == "encrypted_content" && value.is_string() {
             result.add_opaque(value.as_str().expect("string checked"));
         } else {
@@ -140,9 +180,6 @@ pub fn measure_message(message: &Value) -> MessageTokenEstimate {
 impl MessageTokenEstimate {
     fn add_opaque(&mut self, encoded: &str) {
         self.opaque_bytes = self.opaque_bytes.saturating_add(encoded.len());
-        self.opaque_estimated_tokens = self
-            .opaque_estimated_tokens
-            .saturating_add(estimate_str_tokens(encoded));
     }
 }
 
@@ -175,6 +212,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn user_image_encoding_is_not_prompt_text() {
+        let message = |data: &str| json!({"role":"user","content":[{"type":"text","text":"inspect"},{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}}]});
+        let small = message("AAAA");
+        let large = message(&"AAAA".repeat(80));
+        assert_eq!(
+            measure_message(&small).text_tokens,
+            measure_message(&large).text_tokens
+        );
+        assert!(
+            measure_message(&json!({"role":"user","content":large.to_string()})).text_tokens
+                > measure_message(&large).text_tokens
+        );
+    }
+
+    #[test]
     fn sealed_storage_is_uncertainty_not_plaintext_occupancy() {
         let plain = json!({"role":"assistant","content":"answer"});
         let mut sealed = plain.clone();
@@ -182,7 +234,6 @@ mod tests {
         let measured = measure_message(&sealed);
         assert_eq!(measured.text_tokens, measure_message(&plain).text_tokens);
         assert_eq!(measured.opaque_bytes, 100_000);
-        assert!(measured.opaque_estimated_tokens > 0);
         assert!(measured.transport_metadata_bytes > measured.opaque_bytes);
     }
 

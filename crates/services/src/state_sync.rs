@@ -170,8 +170,6 @@ pub mod pref_keys {
     pub const EXPLAIN_MODE: &str = "explain_mode";
     /// JSON array of persistently blocked tool names (survives across sessions).
     pub const BLOCKED_TOOLS: &str = "blocked_tools";
-    /// Background memory-extraction agent. "true"/"false". Default: true.
-    pub const AUTO_MEMORY_ENABLED: &str = "auto_memory_enabled";
     /// Desktop notifications on turn completion. "true"/"false". Default: true.
     pub const NOTIFICATIONS_ENABLED: &str = "notifications_enabled";
     /// Notification delivery method: "auto", "osc9", "bell", or "off". Default: "auto".

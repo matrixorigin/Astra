@@ -255,6 +255,7 @@ fn detached_reconciliation_timeout() -> std::time::Duration {
     }
 }
 const MAX_FOREGROUND_ADMISSION_RECOVERIES: u32 = 1;
+
 #[cfg(not(test))]
 const PROVIDER_SETTLEMENT_RETRY_BASE: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(not(test))]
@@ -4753,6 +4754,7 @@ mod tests {
         persistence: Arc<dyn InferenceLedgerPersistence>,
     ) -> DurableInferenceLedger {
         let execution = astra_services::AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             responses_reasoning_history: None,
             inference_protocol: None,

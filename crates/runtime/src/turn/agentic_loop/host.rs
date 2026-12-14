@@ -61,7 +61,7 @@ use astra_pipeline::step_recorder::StepRecorder;
 use astra_text_utils::semantic_dedup::SemanticDedup;
 use astra_turn_core::chat_turn_heuristics::TaskExecutionProfile;
 use astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum;
-use astra_turn_core::compaction_types::{CompactionEvent, CompactionTier};
+use astra_turn_core::compaction_types::{CompactionEvent, CompactionKind, CompactionTier};
 use astra_turn_core::guardrails::turn_guard::TurnGuard;
 use astra_turn_core::guardrails::verdict_audit::AgenticVerdictAuditEvent;
 use astra_turn_core::headless_tool_body_preview::HeadlessStderrStyle;
@@ -968,7 +968,7 @@ pub trait AgenticLoopHost: Send {
         None
     }
 
-    /// Optional host-specific pre-turn compaction hook.
+    /// Optional inline summarization for automatic and manual compaction.
     ///
     /// Hosts that can build the exact next-turn system prompt may override
     /// this to run cache-friendly inline summarization before the next LLM
@@ -984,8 +984,9 @@ pub trait AgenticLoopHost: Send {
         &mut self,
         _state: &mut AgenticLoopState,
         _pressure: f64,
-    ) -> Option<CompactionEvent> {
-        None
+        _kind: CompactionKind,
+    ) -> Result<Option<CompactionEvent>, &'static str> {
+        Ok(None)
     }
 
     /// Valid tool names from the host's tool schemas.
@@ -1075,8 +1076,8 @@ pub trait AgenticLoopHost: Send {
 
     /// The final user-visible output is now immutable and available to the
     /// host. This is intentionally a separate lifecycle boundary from full
-    /// turn settlement: checkpointing, telemetry, memory extraction, and
-    /// remote projections may continue afterwards, but they must not make an
+    /// turn settlement: checkpointing, telemetry and remote projections may
+    /// continue afterwards, but they must not make an
     /// already-visible answer look as though the model is still generating.
     ///
     /// Implementations may publish a typed output-settled event here. The
@@ -2150,7 +2151,6 @@ pub(crate) struct DurableUserIntentState {
 pub struct UserIntentState {
     durable: DurableUserIntentState,
     /// Local evidence only. A recovered Run begins a new window at its next acknowledgement.
-    pub(crate) observer_guidance: Option<super::observer_guidance::ObserverGuidanceBoundary>,
     /// Process-local readiness hint for this provider's durable intent lane.
     /// It is not an applied cursor or a second input queue.
     pub(crate) wake: Option<tokio::sync::watch::Receiver<i64>>,
@@ -2983,10 +2983,7 @@ pub struct RecentRoundSummary {
     pub completion_tokens: u64,
     pub tool_calls_returned: u32,
     pub tool_call_names: Vec<String>,
-    /// Offset from the current turn's wall-clock anchor when provider I/O
-    /// began. This survives post-loop batch persistence.
-    pub start_offset_ms: u64,
-    pub duration_ms: u64,
+    pub duration_ms: Option<u64>,
     pub finish_reason: Option<String>,
 }
 
@@ -3808,8 +3805,8 @@ pub struct AgenticLoopState {
     /// Used by the CLI to inject `round_index` into the bridge payload so the
     /// system prompt can include round budget directives.
     pub current_round_index: u32,
-    /// Actual number of LLM calls completed in this turn (not inflated by
-    /// progressive penalty).  Used for round budget guidance injection.
+    /// Logical host iterations used by the round budget. The recorder owns
+    /// observed provider requests, including retries within an iteration.
     pub llm_rounds_completed: u32,
     /// Number of history messages that were visible to the most recent LLM
     /// request. Microcompact uses this to avoid rewriting older, already-sent
@@ -4021,18 +4018,6 @@ pub struct AgenticLoopState {
     /// interruption context for structured resumption.
     pub interruption: Option<astra_turn_core::interruption::InterruptionRecord>,
 
-    // ── Session Facts (L1a ground truth) ──
-    /// System-tracked session state updated every turn from tool call records.
-    /// Used for facts-first anchor, injection, compaction, and microcompact pin list.
-    pub session_facts: astra_turn_types::session_facts::SessionFacts,
-
-    // ── Session-memory extraction (LLM-backed L1) ──
-    /// Shared service for explicit session finalization and sub-run wiring.
-    /// Ordinary turn completion does not schedule extraction or duplicate its
-    /// inputs. The service owns selector resolution, debounce and worker custody.
-    pub memory_extraction_service:
-        Option<std::sync::Arc<crate::session_memory::MemoryExtractionService>>,
-
     // ── Approval checkpoint persistence ──
     /// Approval overrides synchronized from CLI's PermissionManager before each turn.
     /// Written to HeavyCheckpoint so approval decisions survive session restarts.
@@ -4214,8 +4199,6 @@ impl AgenticLoopState {
             permission_handler: None,
             runtime_tool_executor: None,
             interruption: None,
-            session_facts: Default::default(),
-            memory_extraction_service: None,
             approval_overrides: None,
             session_turn: 0,
             canonical_turn_chain_id: None,
@@ -4295,7 +4278,7 @@ impl AgenticLoopState {
                 .is_some()
     }
 
-    /// Count one provider round owned by this execution.
+    /// Charge one host iteration to the round budget.
     pub fn record_local_llm_round(&mut self) {
         self.llm_rounds_completed = self.llm_rounds_completed.saturating_add(1);
     }
@@ -5387,7 +5370,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
         };
 
         let TurnExecutionPhase {
-            llm_wall_start,
+            llm_elapsed_ms,
             turn_result,
         } = match execute_turn_and_ingest_phase(
             host,
@@ -5504,7 +5487,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                     turn_start_time,
                 },
                 TurnExecutionPhase {
-                    llm_wall_start,
+                    llm_elapsed_ms,
                     turn_result,
                 },
             )
@@ -5521,7 +5504,7 @@ pub(crate) async fn run_agentic_loop_impl<H: AgenticLoopHost>(
                 turn_start_time,
             },
             TurnExecutionPhase {
-                llm_wall_start,
+                llm_elapsed_ms,
                 turn_result,
             },
         )
@@ -8741,14 +8724,6 @@ pub(crate) mod tests {
         assert!(outcome.is_ok(), "expected Ok but got: {:?}", outcome);
 
         assert_eq!(host.final_output_ready, vec!["done"]);
-        assert_eq!(
-            state.session_facts.recent_tool_calls.len(),
-            1,
-            "one executed tool must contribute one fact at the shared loop exit"
-        );
-        assert_eq!(state.session_facts.recent_tool_calls[0].name, "bash");
-        assert!(state.session_facts.recent_tool_calls[0].ok);
-
         let mut terminal_counts = std::collections::BTreeMap::new();
         for event in state.step_recorder.events() {
             if matches!(
@@ -9490,7 +9465,7 @@ pub(crate) mod tests {
         // presentation budget plus bounded compaction annotations, rather
         // than replaying either original 50 000-character payload.
         const FOLD_BOUND_CHARS: usize =
-            astra_turn_core::tool_result_sanitize::READ_FILE_MODEL_RESULT_CHARS + 1_000;
+            astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS + 1_000;
         assert!(
             tool_contents
                 .iter()
@@ -9896,7 +9871,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn context_overflow_unique_receipts_use_authorized_artifact_recovery() {
-        for direct in [false, true] {
+        for (direct, pairs) in [(false, 4), (true, 4), (false, 5), (true, 20)] {
             let mut host = MockHost::new(vec![
                 context_overflow_response(),
                 text_result("Recovered after compaction", 100, 10, None),
@@ -9905,6 +9880,7 @@ pub(crate) mod tests {
             let mut state = make_state();
             state.max_turn_input_tokens = 100_000;
             state.messages = unique_context_history();
+            state.messages.truncate(1 + 2 * pairs);
             assert!(
                 super::super::lifecycle::estimate_context_pressure_for_state(&state).0
                     < CompactionTier::pre_turn_trigger(state.max_turn_input_tokens)
@@ -9926,7 +9902,7 @@ pub(crate) mod tests {
             assert!(
                 host.history_artifacts[0]
                     .transcript_json
-                    .contains("CONFIRMED_RESOURCE_19")
+                    .contains(&format!("CONFIRMED_RESOURCE_{}", pairs - 1))
             );
             assert!(
                 serde_json::to_string(&host.executed_messages[1])
@@ -11335,7 +11311,7 @@ pub(crate) mod tests {
             InterruptionStateSummary {
                 has_checkpoint: true,
                 tool_calls_completed: 2,
-                turns_completed: 3,
+                turns_completed: Some(3),
                 remaining_turns: 0,
                 error_detail: None,
                 stall_signal: None,
@@ -14626,9 +14602,17 @@ print(json.dumps({'context': 'user said: ' + msg}))
         state.step_recorder =
             astra_pipeline::step_recorder::StepRecorder::new("user", "session", "task")
                 .with_invocation_run_id("run-1");
-        for (turn, reason) in [
-            (1, "invalid_sse_frame_json_eof"),
-            (2, "invalid_sse_tail_json_eof"),
+        for (turn, kind, reason) in [
+            (
+                1,
+                astra_core::ErrorKind::StreamTransport,
+                "invalid_sse_frame_json_eof",
+            ),
+            (
+                2,
+                astra_core::ErrorKind::Unknown,
+                "provider_incomplete_event",
+            ),
         ] {
             state.step_recorder.begin_turn(turn);
             state.step_recorder.begin_llm_round(
@@ -14637,7 +14621,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 "invocation",
                 0,
             );
-            let error = astra_core::ClassifiedError::new(astra_core::ErrorKind::StreamTransport, "private error")
+            let error = astra_core::ClassifiedError::new(kind, "private error")
                 .with_details_json(serde_json::json!({"stream_failure_reason": reason, "request_id":"req_0123456789abcdef", "partial_reasoning":"private reasoning"}).to_string());
             state.step_recorder.fail_llm_round(
                 "model",
@@ -14718,12 +14702,13 @@ print(json.dumps({'context': 'user said: ' + msg}))
             ),
         );
         assert!(report.contains("invalid_sse_frame_json_eof"));
-        assert!(report.contains("invalid_sse_tail_json_eof"));
+        assert!(report.contains("provider_incomplete_event"));
         assert!(report.contains("req_0123456789abcdef"));
         assert!(!report.contains("private reasoning"));
         let local_reflect = crate::turn::inspection_service::local_reflect_from_snapshot(
             &snapshot,
             astra_core::ObservationFacet::Errors,
+            10,
         );
         assert!(local_reflect.contains("invalid_sse_frame_json_eof"));
         assert!(local_reflect.contains("provider_http_status=200"));

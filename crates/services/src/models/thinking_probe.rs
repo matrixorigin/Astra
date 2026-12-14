@@ -814,6 +814,8 @@ mod tests {
             &model,
             fields[1],
             Some(fields[0]),
+            None,
+            None,
             Some(protocol),
         )
         .await;

@@ -151,14 +151,14 @@ impl ProviderFailureEntry {
     }
 }
 
-pub fn render_provider_failures(snapshot: &IntrospectSnapshot) -> String {
+pub fn render_provider_failures(snapshot: &IntrospectSnapshot, limit: usize) -> String {
     if snapshot.provider_failures.is_empty() {
         return String::new();
     }
     let mut text = String::from(
         "## Recent Model Request Failures\nCurrent run; at most 10 failures from the last 512 step events. Earlier events may be absent.\n",
     );
-    for entry in &snapshot.provider_failures {
+    for entry in snapshot.provider_failures.iter().take(limit) {
         text.push_str(&format!("- {}\n", entry.summary()));
     }
     text
@@ -607,7 +607,7 @@ pub struct RoundSnapshotEntry {
     pub completion_tokens: u64,
     pub tool_calls_returned: u32,
     pub tool_call_names: Vec<String>,
-    pub duration_ms: u64,
+    pub duration_ms: Option<u64>,
     pub finish_reason: Option<String>,
 }
 
@@ -620,8 +620,8 @@ pub struct StepLatencySnapshotEntry {
     pub first_tool_name: Option<String>,
     pub tool_call_count: u32,
     pub skipped_tool_count: u32,
-    pub tool_execution_ms: u64,
-    pub max_tool_execution_ms: u64,
+    pub tool_execution_ms: Option<u64>,
+    pub max_tool_execution_ms: Option<u64>,
     pub terminal_event_kind: Option<String>,
     pub dominant_phase: String,
 }
@@ -897,9 +897,7 @@ pub fn render_introspect_request(
         ObservationFacet::Noise => render_injection_freshness(snapshot),
         ObservationFacet::Errors => render_errors(snapshot),
         ObservationFacet::Overview => render_all(snapshot),
-        ObservationFacet::Cache | ObservationFacet::SessionMemory => {
-            render_edge_local_unavailable(&live_request)
-        }
+        ObservationFacet::Cache => render_edge_local_unavailable(&live_request),
     };
     let body = if let Some(usage) = judgment_usage_view(snapshot, request) {
         format!("{body}\n\n{}", usage.render_for_depth(request.depth))
@@ -1251,18 +1249,22 @@ fn render_summary(s: &IntrospectSnapshot) -> String {
         ));
     }
     if let Some(effective_input_limit_tokens) = frame.context.effective_input_limit_tokens {
-        if let Some(estimated_input_tokens) = frame.context.estimated_input_tokens {
+        let measured = frame
+            .request_usage
+            .map(|usage| usage.total_input())
+            .filter(|&tokens| tokens > 0);
+        if let Some(input) = measured.or(frame.context.estimated_input_tokens) {
+            let source = if measured.is_some() {
+                "last request"
+            } else {
+                "estimate"
+            };
             out.push_str(&format!(
-                "Effective input budget: {}/{} tokens ({:.0}% used)\n",
-                estimated_input_tokens,
-                effective_input_limit_tokens,
-                (estimated_input_tokens as f64 / effective_input_limit_tokens as f64) * 100.0,
+                "Effective input budget: {input}/{effective_input_limit_tokens} tokens ({:.0}% used, {source})\n",
+                input as f64 / effective_input_limit_tokens as f64 * 100.0,
             ));
         } else {
-            out.push_str(&format!(
-                "Effective input budget: {} tokens (usage estimate unavailable)\n",
-                effective_input_limit_tokens,
-            ));
+            out.push_str(&format!("Effective input budget: {effective_input_limit_tokens} tokens (usage unavailable)\n"));
         }
     }
     if !s.capacity_provider_coverage.is_empty() {
@@ -1570,7 +1572,7 @@ pub fn render_recent_rounds(s: &IntrospectSnapshot) -> String {
             r.cache_creation_tokens,
             r.completion_tokens,
             tools_label,
-            r.duration_ms,
+            fmt_opt_ms(r.duration_ms),
             finish,
         ));
     }
@@ -1601,14 +1603,14 @@ pub fn render_recent_rounds(s: &IntrospectSnapshot) -> String {
     out
 }
 
-/// Render per-step attribution for model wait vs tools.
+/// Render measured per-step timing without attributing unmeasured phases.
 pub fn render_step_latency(s: &IntrospectSnapshot) -> String {
     if s.step_latency.is_empty() {
         return "## Step Latency\n(No step latency data recorded yet.)".to_string();
     }
 
     let mut out = String::from(
-        "## Step Latency (model wait vs tools)\n\
+        "## Step Latency (observed timing)\n\
          | step | total | pre_tool | tool_ms | max_tool | calls | skipped | dominant | first_tool | terminal |\n\
          |------|-------|----------|---------|----------|-------|---------|----------|------------|----------|\n",
     );
@@ -1621,8 +1623,8 @@ pub fn render_step_latency(s: &IntrospectSnapshot) -> String {
             entry.step_id,
             fmt_opt_ms(entry.total_ms),
             fmt_opt_ms(entry.pre_tool_wait_ms),
-            entry.tool_execution_ms,
-            entry.max_tool_execution_ms,
+            fmt_opt_ms(entry.tool_execution_ms),
+            fmt_opt_ms(entry.max_tool_execution_ms),
             entry.tool_call_count,
             entry.skipped_tool_count,
             entry.dominant_phase,
@@ -1636,7 +1638,7 @@ pub fn render_step_latency(s: &IntrospectSnapshot) -> String {
             "\nLatest: dominant={} pre_tool={} tool_ms={} first_tool={}\n",
             last.dominant_phase,
             fmt_opt_ms(last.pre_tool_wait_ms),
-            last.tool_execution_ms,
+            fmt_opt_ms(last.tool_execution_ms),
             last.first_tool_name.as_deref().unwrap_or("-"),
         ));
     }
@@ -1719,7 +1721,7 @@ pub fn render_errors(s: &IntrospectSnapshot) -> String {
     if s.tool_errors.is_empty() {
         return format!(
             "## Recent Tool Errors\n(No tool failures in this live runtime projection. Admission rejections and durable session alerts may exist outside this recent-tool view; use reflect for session-wide evidence.)\n{}",
-            render_provider_failures(s)
+            render_provider_failures(s, s.provider_failures.len())
         );
     }
     let mut out = String::from(
@@ -1785,7 +1787,7 @@ pub fn render_errors(s: &IntrospectSnapshot) -> String {
             }
         }
     }
-    out.push_str(&render_provider_failures(s));
+    out.push_str(&render_provider_failures(s, s.provider_failures.len()));
     out
 }
 
@@ -1940,7 +1942,7 @@ pub(crate) fn test_runtime_feedback(
             effective_input_limit_tokens: Some(800_000),
             estimated_input_tokens: Some(132_000),
             estimated_cache_eligible_tokens: Some(95_000),
-            token_pressure: Some(0.72),
+            token_pressure: Some(145_000.0 / 800_000.0),
             compaction_tier: crate::compaction_types::CompactionTier::Normal,
         },
         request_usage: Some(crate::token_accounting::TokenAccounting::from_fields(
@@ -2549,7 +2551,7 @@ mod tests {
             !output.contains('\n'),
             "hint must be a single line: {output}"
         );
-        assert!(output.contains("pressure=72%"));
+        assert!(output.contains("pressure=18%"));
         assert!(output.contains("prompt_cache_read_share=66%"));
         assert!(output.contains("prompt_cache_scope=current_runtime_snapshot"));
         assert!(output.contains("input_total=145000"));
@@ -2693,11 +2695,25 @@ mod tests {
         assert!(output.contains("cache_regression"));
         assert!(output.contains("Current model: deepseek-v4-flash"));
         assert!(output.contains("Provider context window: 1000000 tokens"));
-        assert!(output.contains("Effective input budget: 132000/800000 tokens"));
+        assert!(
+            output
+                .contains("Effective input budget: 145000/800000 tokens (18% used, last request)")
+        );
         assert!(output.contains("Goal: implement streaming resume"));
         assert!(output.contains("### Turn-start session execution state"));
         // Should NOT contain full tool table
         assert!(!output.contains("| Tool |"));
+    }
+
+    #[test]
+    fn missing_request_usage_labels_the_estimate_without_using_the_run_total() {
+        let mut snapshot = sample_snapshot();
+        let frame = snapshot.runtime_feedback.as_mut().unwrap();
+        frame.request_usage = None;
+        frame.context.token_pressure = Some(132_000.0 / 800_000.0);
+        let summary = render_introspect(&snapshot, IntrospectTextDepth::Summary);
+        assert!(summary.contains("132000/800000 tokens"));
+        assert!(summary.contains("used, estimate)"));
     }
 
     #[test]
@@ -2889,13 +2905,13 @@ mod tests {
     #[test]
     fn render_json_edge_only_facet_reports_unavailable_without_unrelated_runtime_noise() {
         let req = IntrospectRequest::from_args(&serde_json::json!({
-            "facet": "session_memory",
+            "facet": "cache",
             "format": "json"
         }));
         let out = render_introspect_request(&sample_snapshot(), &req);
         let report: IntrospectReport = serde_json::from_str(&out).expect("json report");
 
-        assert_eq!(report.view.facet, "session_memory");
+        assert_eq!(report.view.facet, "cache");
         assert_eq!(
             report.view.data_coverage.source,
             "edge_local_artifacts_unavailable"
@@ -2917,7 +2933,7 @@ mod tests {
         assert!(report.evidence.is_empty());
         assert!(report.action_hints.is_empty());
         assert_eq!(
-            report.view.data_coverage.providers["local_journal"].status,
+            report.view.data_coverage.providers["local_cache_captures"].status,
             "missing"
         );
         assert_report_refs_are_valid(&report);
@@ -3050,11 +3066,11 @@ mod tests {
     #[test]
     fn unavailable_message_explains_missing_edge_provider() {
         let req = IntrospectRequest::from_args(&serde_json::json!({
-            "facet": "session_memory"
+            "facet": "cache"
         }));
         let out = render_introspect_request(&IntrospectSnapshot::default(), &req);
         assert!(out.contains("Introspect Unavailable"), "{out}");
-        assert!(out.contains("facet=session_memory"), "{out}");
+        assert!(out.contains("facet=cache"), "{out}");
         assert!(out.contains("CLI/Edge-local session artifacts"), "{out}");
         assert!(
             out.contains("no CLI/Edge-local artifact provider is attached"),
@@ -3065,7 +3081,7 @@ mod tests {
     #[test]
     fn unavailable_message_explains_source_policy_exclusion() {
         let req = IntrospectRequest::from_args(&serde_json::json!({
-            "facet": "session_memory",
+            "facet": "cache",
             "source_policy": "cloud_only"
         }));
         let out = render_introspect_request(&IntrospectSnapshot::default(), &req);
@@ -3191,7 +3207,7 @@ mod tests {
                     cache_read_tokens: 7000,
                     tool_calls_returned: 2,
                     tool_call_names: vec!["bash".into(), "read_file".into()],
-                    duration_ms: 1500,
+                    duration_ms: Some(1500),
                     finish_reason: Some("tool_calls".into()),
                     ..Default::default()
                 },
@@ -3204,7 +3220,7 @@ mod tests {
                     cache_read_tokens: 7300,
                     tool_calls_returned: 0,
                     tool_call_names: vec![],
-                    duration_ms: 900,
+                    duration_ms: Some(900),
                     finish_reason: Some("stop".into()),
                     ..Default::default()
                 },
@@ -3236,7 +3252,7 @@ mod tests {
     }
 
     #[test]
-    fn render_step_latency_attributes_model_wait_vs_tool_time() {
+    fn render_step_latency_shows_observed_timing_without_attribution() {
         let snap = IntrospectSnapshot {
             step_latency: vec![StepLatencySnapshotEntry {
                 step_id: "turn-1-step-3".into(),
@@ -3245,10 +3261,10 @@ mod tests {
                 first_tool_name: Some("bash".into()),
                 tool_call_count: 1,
                 skipped_tool_count: 0,
-                tool_execution_ms: 8,
-                max_tool_execution_ms: 8,
+                tool_execution_ms: Some(8),
+                max_tool_execution_ms: Some(8),
                 terminal_event_kind: Some("StepIncomplete".into()),
-                dominant_phase: "model_wait".into(),
+                dominant_phase: "unknown".into(),
             }],
             ..Default::default()
         };
@@ -3258,9 +3274,9 @@ mod tests {
         assert!(out.contains("## Step Latency"));
         assert!(out.contains("turn-1-step-3"));
         assert!(out.contains(
-            "| turn-1-step-3 | 8978 | 8000 | 8 | 8 | 1 | 0 | model_wait | bash | StepIncomplete |"
+            "| turn-1-step-3 | 8978 | 8000 | 8 | 8 | 1 | 0 | unknown | bash | StepIncomplete |"
         ));
-        assert!(out.contains("Latest: dominant=model_wait pre_tool=8000 tool_ms=8"));
+        assert!(out.contains("Latest: dominant=unknown pre_tool=8000 tool_ms=8"));
     }
 
     #[test]

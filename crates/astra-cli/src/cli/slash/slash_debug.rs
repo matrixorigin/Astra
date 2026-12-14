@@ -726,7 +726,9 @@ fn show_summary(summary: &TurnSummary) {
                 step,
                 interruption.resumable,
                 interruption.tool_calls_completed,
-                interruption.turns_completed,
+                interruption
+                    .turns_completed
+                    .map_or_else(|| "unknown".to_string(), |turns| turns.to_string()),
                 interruption.remaining_turns,
             );
         }
@@ -802,7 +804,7 @@ struct InterruptionSummary {
     resumable: bool,
     agentic_step: Option<u32>,
     tool_calls_completed: u64,
-    turns_completed: u64,
+    turns_completed: Option<u64>,
     remaining_turns: u64,
 }
 
@@ -902,7 +904,9 @@ fn project_journal_turns(
                         .unwrap_or(false),
                     agentic_step: event.agentic_step,
                     tool_calls_completed: number("tool_calls_completed"),
-                    turns_completed: number("turns_completed"),
+                    turns_completed: interruption
+                        .and_then(|value| value.get("turns_completed"))
+                        .and_then(serde_json::Value::as_u64),
                     remaining_turns: number("remaining_turns"),
                 });
             }

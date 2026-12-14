@@ -46,6 +46,10 @@ The server default runtime must not imply:
 
 Server may expose a tool only when a provider contract explicitly grants that capability and safety policy permits it.
 
+CLI-local and Edge providers omit `publish_artifact` from discovery. The
+server workspace adapter requires an artifact store and cannot implicitly
+publish a path owned by a remote executor.
+
 A skill fork isolates model context while inheriting the parent's selected
 execution boundary. For a selected Server sandbox, its file executor and
 sandbox policy use that exact root; a missing or relative root is rejected.
@@ -82,6 +86,24 @@ missing bounds and invalid values keep their usual meaning. Tool status and
 deduplication use the same ordered range while the original arguments remain
 available for audit.
 
+Ordinary text reads have an 8,000-character presentation budget; an explicit
+line range may use up to 24,000 characters. Source size, byte limits and
+context pressure can make either result smaller. When complete numbered lines
+are omitted, the result identifies the actual delivered boundary for a follow-up
+range. If the first line alone exceeds the budget, the reader preserves its
+head and tail around one omission notice. A partial line grants no full-read
+or overwrite authority. When an ordinary read can only return a sampled
+outline, the CLI directs the model to read the target range and apply an
+exact edit with `str_replace` or `multi_edit`.
+
+The CLI runs adjacent eligible reads concurrently and preserves order across
+writes and approvals. Every eligible attempt, including a single read or an
+approved retry, uses the same process-wide capacity. Waiting for approval
+and delivering callbacks do not occupy execution slots.
+Generic retained tool results also provide a larger initial preview within the
+existing inline budget; the artifact handle remains available when the full
+result does not fit.
+
 ### Foreground Bash output
 
 The CLI keeps command output in the existing private task capture, bounded by
@@ -90,6 +112,16 @@ it provides the task ID for `task_output` if those controls are available.
 Timeout, cancellation and capture failures identify output as incomplete while
 preserving the observed execution result. The task's output can be evicted
 under the existing retention budget or become unavailable after session close.
+
+When a different run queues independently executable work on the same stream,
+the CLI can release a retained foreground wait. The same rule applies when
+the work arrives in one read or during command preparation, including for
+child runs without foreground UI. A batch with multiple wait owners cannot
+be released as a group. The original command keeps its task ID, owner and
+deadline. Each request still passes the ordinary approval
+and execution gates. A release never grants permission or cancels a command.
+Large task output previews put observation status, the cursor if available,
+and other control fields before a bounded log sample.
 
 The foreground Edge executor has no task reader. It returns a bounded, redacted
 preview and states when output is truncated or incomplete. Neither executor
@@ -553,10 +585,13 @@ unavailable label is reported as unknown rather than silently as the root.
 
 Tool-output governance preserves retained plaintext segments and decoded JSON
 string content, including line endings and whitespace. It removes injection lines
-and redacts credentials; JSON serialization may normalize the surrounding format. Reapplying governance must preserve the same governed result; display
-projections cannot replace full journal evidence. CLI and Server journal records
-use the same governed content without UI-only diff attachments; the original
-callback and local UI output remain separate.
+and redacts credentials; JSON serialization may normalize the surrounding format.
+When a potentially sensitive value cannot be parsed, governance reports that it
+withheld the remaining output. A file read may require a separate range after the
+withheld field. Reapplying governance must preserve the same governed result;
+display projections cannot replace full journal evidence. CLI and Server journal
+records use the same governed content without UI-only diff attachments; the
+original callback and local UI output remain separate.
 
 Tool output crossing runtime boundaries must be enveloped:
 

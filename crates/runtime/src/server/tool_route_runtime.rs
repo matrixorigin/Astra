@@ -27,7 +27,9 @@ use astra_turn_core::tool::registry::meta::tool_meta;
 pub(crate) trait ToolRouteObserver: Send + Sync {
     fn note_dispatch_started(&self, boundary: &ToolRouteBoundary, started_at: Instant);
 
-    fn note_dispatch_finished(
+    /// A route may fail before transport handoff. Report its result without
+    /// inventing a dispatch timestamp or execution duration.
+    fn note_route_finished(
         &self,
         boundary: &ToolRouteBoundary,
         result: &astra_tools::ToolResult,
@@ -51,7 +53,6 @@ pub(crate) struct ExecutedToolRoute {
     pub(crate) boundary: ToolRouteBoundary,
     pub(crate) result: astra_tools::ToolResult,
     pub(crate) accepted_send: Option<crate::orchestration::agent_tool::AcceptedAgentSend>,
-    pub(crate) duration_ms: u64,
 }
 
 pub(crate) async fn execute_tool_route_before_completion_events<L>(
@@ -63,7 +64,7 @@ pub(crate) async fn execute_tool_route_before_completion_events<L>(
 where
     L: ServerLocalToolTransport<RuntimeToolExecutionResult> + ?Sized,
 {
-    let boundary = ToolRouteBoundary::new(request, route);
+    let mut boundary = ToolRouteBoundary::new(request, route);
     emit_optional_work_surface_event(
         context.work_surface_events,
         &context.binding_fields,
@@ -79,14 +80,7 @@ where
     )
     .await;
 
-    // This is the semantic dispatch boundary.  Approval and provider
-    // admission that happen inside the route remain part of the measured
-    // interval, while routing-event/fanout delivery before this point cannot
-    // inflate tool execution time.
-    let dispatch_started_at = Instant::now();
-    if let Some(observer) = context.route_observer.as_deref() {
-        observer.note_dispatch_started(&boundary, dispatch_started_at);
-    }
+    let mut dispatch_start = None;
     let RuntimeToolExecutionResult {
         mut result,
         accepted_send,
@@ -97,23 +91,39 @@ where
             context.local_transport,
             context.cancel_token.clone(),
             batch,
+            || {
+                let started = tokio::time::Instant::now().into_std();
+                dispatch_start = Some((started, astra_pipeline::step_protocol::epoch_ms()));
+                if let Some(observer) = context.route_observer.as_deref() {
+                    observer.note_dispatch_started(&boundary, started);
+                }
+            },
         )
         .await;
-    let dispatch_finished_at = Instant::now();
+    let finished = tokio::time::Instant::now().into_std();
+    if let Some((started_at, started_at_ms)) = dispatch_start {
+        boundary.dispatch = Some(crate::server::tool_route_boundary::ToolDispatchTiming {
+            started_at,
+            started_at_ms,
+        });
+        boundary.duration_ms = Some(finished.duration_since(started_at).as_millis() as u64);
+    }
     if let Some(observer) = context.route_observer.as_deref() {
-        observer.note_dispatch_finished(&boundary, &result, dispatch_finished_at);
+        observer.note_route_finished(&boundary, &result, finished);
     }
 
+    if route == ToolExecutionRouteKind::EdgeBound {
+        boundary.duration_ms = result
+            .metadata
+            .as_mut()
+            .and_then(|fields| fields.remove("edge_execution_ms"))
+            .and_then(|value| value.as_u64());
+    }
     boundary.attach_binding_metadata(&mut result, context.execution_service.tool_registry());
-    // Preserve the existing work-surface duration contract. Explain uses the
-    // observer's independent dispatch timestamps above so route projection
-    // timing remains backwards-compatible for callers that consume it.
-    let duration_ms = boundary.elapsed_ms();
     ExecutedToolRoute {
         boundary,
         result,
         accepted_send,
-        duration_ms,
     }
 }
 

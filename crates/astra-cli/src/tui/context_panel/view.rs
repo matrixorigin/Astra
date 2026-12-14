@@ -26,7 +26,7 @@
 //! │ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶ ⛶     ⛁ Current turn   1.0k   (1.0%)      │
 //! │                           ⛶ Free          54.8k  (54.8%)      │
 //! │                                                                │
-//! │ Tools · /tool                                                  │
+//! │ Tools · /stats tools                                           │
 //! │   └ read_file           1.2k tokens                            │
 //! │   └ write_file          0.9k tokens                            │
 //! │                                                                │
@@ -45,7 +45,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Widget, Wrap};
 
 use super::model::{
     Category, CategoryKind, ContextBreakdown, HistoryEvidenceSource, HistorySummary, MemoryItem,
-    PressureBand, Section, SkillItem, ToolItem, TurnDetail,
+    Section, SkillItem, ToolItem, TurnDetail,
 };
 
 /// Grid geometry. The grid lives in the left column of the two-pane
@@ -172,15 +172,27 @@ pub(crate) fn render_with(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let band = b.band();
     let theme = crate::tui::theme::current();
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme.gutter_frozen))
-        .title(title_line(b, band));
+        .title(title_line(b));
     let inner = outer.inner(area);
     outer.render(area, buf);
+    render_content(b, inner, buf, scroll, state);
+}
 
+pub(crate) fn render_content(
+    b: &ContextBreakdown,
+    inner: Rect,
+    buf: &mut Buffer,
+    scroll: u16,
+    state: ViewState,
+) {
+    if inner.is_empty() {
+        return;
+    }
+    let theme = crate::tui::theme::current();
     if !b.has_observable_data() {
         let msg = Line::from(Span::styled(
             "  no context trace yet — run a turn first",
@@ -667,12 +679,15 @@ fn append_skill_section(
         return;
     }
     let all_zero = skills.iter().all(|s| s.tokens == 0);
-    let heading = if all_zero {
-        "Skills · /skills (no token breakdown)"
+    out.push(if all_zero {
+        section_heading_raw(
+            &format!("{} (no token breakdown)", Section::Skills.label()),
+            focused,
+            expanded,
+        )
     } else {
-        "Skills · /skills"
-    };
-    out.push(section_heading_raw(heading, focused, expanded));
+        section_heading_for(Section::Skills, focused, expanded)
+    });
     for s in skills {
         if s.tokens == 0 {
             out.push(Line::from(vec![
@@ -1135,24 +1150,17 @@ fn append_memory_focus(out: &mut Vec<Line<'static>>, focus: &super::model::Memor
             ]));
         }
     }
-    if !focus.repository_injected.is_empty() {
+    if !focus.prompt_injected.is_empty() {
         out.push(Line::from(vec![
             Span::raw("    └ "),
             Span::styled(
-                format!(
-                    "Prompt-injected repository memories ({})",
-                    focus.repository_injected.len()
-                ),
+                format!("Prompt memory context ({})", focus.prompt_injected.len()),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
         ]));
-        for r in &focus.repository_injected {
+        for r in &focus.prompt_injected {
             out.push(Line::from(vec![
                 Span::raw("        └ "),
-                Span::styled(
-                    format!("{}: ", r.source_label),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
                 Span::raw(format!(
                     "\"{}\"",
                     astra_turn_core::context_assembly_trace::preview_snippet(&r.preview, 100)
@@ -1168,34 +1176,6 @@ fn append_memory_focus(out: &mut Vec<Line<'static>>, focus: &super::model::Memor
             ]));
         }
     }
-    if let Some(r) = focus.session_injected.as_ref() {
-        out.push(Line::from(vec![
-            Span::raw("    └ "),
-            Span::styled(
-                "Prompt-injected session snapshot".to_string(),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        out.push(Line::from(vec![
-            Span::raw("        └ "),
-            Span::styled(
-                format!("{}: ", r.source_label),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(format!(
-                "\"{}\"",
-                astra_turn_core::context_assembly_trace::preview_snippet(&r.preview, 100)
-            )),
-            Span::styled(
-                format!("   {} tokens", fmt_tokens(r.tokens)),
-                Style::default().add_modifier(Modifier::DIM),
-            ),
-            Span::styled(
-                format!("  (rel {:.2})", r.relevance),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
-    }
 }
 
 fn append_memory_focus_collapsed(out: &mut Vec<Line<'static>>, focus: &super::model::MemoryFocus) {
@@ -1208,23 +1188,12 @@ fn append_memory_focus_collapsed(out: &mut Vec<Line<'static>>, focus: &super::mo
             ),
         ]));
     }
-    let session_count = usize::from(focus.session_injected.is_some());
-    let repository_count = focus.repository_injected.len();
-    if session_count > 0 || repository_count > 0 {
-        let mut parts = Vec::new();
-        if session_count > 0 {
-            parts.push("1 session snapshot".to_string());
-        }
-        if repository_count > 0 {
-            parts.push(format!(
-                "{repository_count} repository {}",
-                if repository_count == 1 {
-                    "memory"
-                } else {
-                    "memories"
-                }
-            ));
-        }
+    let injected_count = focus.prompt_injected.len();
+    if injected_count > 0 {
+        let summary = format!(
+            "{injected_count} {}",
+            if injected_count == 1 { "item" } else { "items" }
+        );
         out.push(Line::from(vec![
             Span::raw("    └ "),
             Span::styled(
@@ -1232,7 +1201,7 @@ fn append_memory_focus_collapsed(out: &mut Vec<Line<'static>>, focus: &super::mo
                 Style::default().add_modifier(Modifier::BOLD),
             ),
             Span::raw(" "),
-            Span::styled(parts.join(" + "), Style::default().fg(Color::DarkGray)),
+            Span::styled(summary, Style::default().fg(Color::DarkGray)),
         ]));
     }
 }
@@ -1665,7 +1634,8 @@ fn section_row(label: &str, tokens: u32) -> Line<'static> {
     ])
 }
 
-fn title_line(b: &ContextBreakdown, band: PressureBand) -> Line<'static> {
+pub(crate) fn title_line(b: &ContextBreakdown) -> Line<'static> {
+    let band = b.band();
     if !b.has_observable_data() {
         return Line::from(Span::styled(
             " Context · no evidence yet ",
@@ -2174,7 +2144,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_section_renders_rejected_and_repository_on_expand() {
+    fn memory_section_renders_rejected_and_prompt_context_on_expand() {
         let mut t = trace(100_000, 1_000, 0, 500, 0, 0);
         t.memory.memories_selected = vec![MemorySelection {
             memory_id: "m1".into(),
@@ -2219,57 +2189,16 @@ mod tests {
         assert!(text.contains("42ms"), "latency missing: {text}");
         assert!(text.contains("Rejected (1)"), "rejected header: {text}");
         assert!(text.contains("below threshold"), "reason: {text}");
-        t.system_prompt.session_memory_injected = Some(MemoryInjection {
-            memory_id: "sess".into(),
-            memory_type: "working".into(),
-            tokens: 120,
-            relevance_score: 1.0,
-            content_preview: "# Session Memory\n## Session Title\nAstra self reflection".into(),
-        });
-        let b = ContextBreakdown::from_trace(&t);
-        let state = ViewState {
-            focus: Some(Section::Memory),
-            expanded: Some(Section::Memory),
-            selected_item: 0,
-            drilled: false,
-        };
-        let text: String = build_lines_with(&b, 80, state)
-            .iter()
-            .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(text.contains("retrieval bug"), "query missing: {text}");
-        assert!(text.contains("7 candidates"), "candidates missing: {text}");
-        assert!(text.contains("42ms"), "latency missing: {text}");
-        assert!(text.contains("Rejected (1)"), "rejected header: {text}");
-        assert!(text.contains("below threshold"), "reason: {text}");
         assert!(
-            text.contains("Prompt-injected repository memories (1)"),
+            text.contains("Prompt memory context (1)"),
             "repo header: {text}"
         );
-        assert!(text.contains("Repository memory"), "repo label: {text}");
         assert!(text.contains("# Project rules"), "repo preview: {text}");
-        assert!(
-            text.contains("Prompt-injected session snapshot"),
-            "session header: {text}"
-        );
-        assert!(text.contains("Session memory"), "session label: {text}");
-        assert!(
-            text.contains("# Session Memory ⏎ ## Session Title"),
-            "session preview: {text}"
-        );
     }
 
     #[test]
     fn memory_section_collapsed_distinguishes_prompt_only_injection() {
         let mut t = trace(100_000, 0, 0, 0, 0, 0);
-        t.system_prompt.session_memory_injected = Some(MemoryInjection {
-            memory_id: "sess".into(),
-            memory_type: "working".into(),
-            tokens: 120,
-            relevance_score: 1.0,
-            content_preview: "# Session Memory".into(),
-        });
         t.system_prompt.repository_memories = vec![MemoryInjection {
             memory_id: "repo".into(),
             memory_type: "repository".into(),
@@ -2294,8 +2223,7 @@ mod tests {
             "collapsed summary regressed: {text}"
         );
         assert!(
-            text.contains("prompt injections:")
-                && text.contains("1 session snapshot + 1 repository memory"),
+            text.contains("prompt injections:") && text.contains("1 item"),
             "prompt-only summary missing: {text}"
         );
     }
@@ -2974,7 +2902,7 @@ mod tests {
             .flat_map(|l| l.spans.iter().map(|s| s.content.as_ref()))
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(!text.contains("Tools · /tool"));
+        assert!(!text.contains("Tools · /stats tools"));
         assert!(!text.contains("Memory · /memory"));
         assert!(!text.contains("Skills"));
     }

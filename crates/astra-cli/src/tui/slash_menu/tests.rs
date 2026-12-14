@@ -178,17 +178,17 @@ fn filter_accepts_empty_slash() {
 #[test]
 fn move_down_advances_selection() {
     let mut menu = SlashMenu::new(items());
-    menu.move_down();
+    menu.move_down("/");
     assert_eq!(menu.selected(), Some(1));
-    menu.move_down();
+    menu.move_down("/");
     assert_eq!(menu.selected(), Some(2));
 }
 
 #[test]
 fn move_up_retreats_selection() {
     let mut menu = SlashMenu::new(items());
-    menu.move_down();
-    menu.move_down();
+    menu.move_down("/");
+    menu.move_down("/");
     menu.move_up();
     assert_eq!(menu.selected(), Some(1));
 }
@@ -197,10 +197,10 @@ fn move_up_retreats_selection() {
 fn move_down_wraps_from_last_to_first() {
     let mut menu = SlashMenu::new(items());
     for _ in 0..(menu.len() - 1) {
-        menu.move_down();
+        menu.move_down("/");
     }
     assert_eq!(menu.selected(), Some(menu.len() - 1));
-    menu.move_down();
+    menu.move_down("/");
     assert_eq!(menu.selected(), Some(0));
 }
 
@@ -217,7 +217,7 @@ fn selection_clamps_after_filter_shrinks_results() {
     let mut menu = SlashMenu::new(items());
     // Move selection down to 5.
     for _ in 0..5 {
-        menu.move_down();
+        menu.move_down("/");
     }
     assert_eq!(menu.selected(), Some(5));
 
@@ -232,7 +232,7 @@ fn selection_clamps_after_filter_shrinks_results() {
 fn empty_menu_ignores_navigation() {
     let mut menu = SlashMenu::new(items());
     menu.set_filter("/zzzzz");
-    menu.move_down();
+    menu.move_down("/");
     menu.move_up();
     assert_eq!(menu.selected(), None);
 }
@@ -302,8 +302,8 @@ fn selection_resets_on_command_to_subcommand_transition() {
     // otherwise they might land past the end of the sub list.
     let mut menu = SlashMenu::new(items_with_subs());
     menu.set_filter("/skill");
-    menu.move_down(); // selected = 1 if more than one command matches
-    menu.move_down();
+    menu.move_down("/skill"); // selected = 1 if more than one command matches
+    menu.move_down("/skill");
     menu.set_filter("/skill ");
     assert_eq!(menu.selected(), Some(0), "new mode starts at top");
 }
@@ -332,5 +332,41 @@ fn selected_item_in_subcommand_mode_returns_full_cmd_sub_name() {
     assert_eq!(
         menu.selected_item().map(|it| it.name.as_ref()),
         Some("/context dump")
+    );
+}
+
+#[test]
+fn navigation_starts_at_the_edge_of_unselected_child_suggestions() {
+    let mut menu = SlashMenu::new(items_with_subs());
+    for draft in ["/skill ", "/skill   ", "/skill s", "/skill BROWSE"] {
+        menu.set_filter(draft);
+        assert!(menu.enter_item(draft).is_none());
+        let first = menu.item(0).unwrap().name.clone();
+        menu.move_down(draft);
+        assert_eq!(menu.enter_item(draft).unwrap().name, first);
+        menu.set_filter("/skill");
+        menu.set_filter(draft);
+        menu.move_up();
+        assert_eq!(menu.enter_item(draft), menu.item(menu.len() - 1));
+        menu.set_filter("/skill");
+    }
+}
+
+#[test]
+fn down_advances_after_an_exact_child_match() {
+    let mut menu = SlashMenu::new(vec![SlashItem {
+        subcommands: &[
+            ("status", "Check status"),
+            ("status details", "More details"),
+        ],
+        ..SlashItem::simple("/session", "Inspect a session")
+    }]);
+    let draft = "/session status";
+    menu.set_filter(draft);
+    assert_eq!(menu.enter_item(draft).unwrap().name, draft);
+    menu.move_down(draft);
+    assert_eq!(
+        menu.enter_item(draft).unwrap().name,
+        "/session status details"
     );
 }

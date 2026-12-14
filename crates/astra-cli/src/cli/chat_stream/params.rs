@@ -156,12 +156,21 @@ pub enum StreamEvent {
     /// Provider-normalized lanes for the same physical request as
     /// `ContextWindowMeasured`.
     RequestTokenUsage(Option<astra_turn_types::RequestTokenUsage>),
+    RecoveredRequestContext {
+        window: Option<astra_turn_types::ContextWindowUsage>,
+        usage: Option<astra_turn_types::RequestTokenUsage>,
+    },
     /// Canonical, bounded runtime observation produced after one provider
     /// round. Consumers may display or persist it, but never treat this live
     /// projection as policy authority.
     RuntimeFeedback(Box<astra_turn_core::context_feedback::RuntimeFeedbackFrame>),
     /// LLM token chunk.
     Token {
+        model_item_id: Option<String>,
+        text: String,
+    },
+    /// Complete assistant text confirmed by the exact reattached run.
+    RecoveredAnswer {
         model_item_id: Option<String>,
         text: String,
     },
@@ -306,6 +315,11 @@ pub enum StreamEvent {
     /// a slow renderer cannot stall the SSE reader. This bounded snapshot is
     /// the repair boundary: consumers replace their live projection with the
     /// complete accumulator before treating the turn as settled.
+    ExplainAnalyzeRecovery {
+        run_id: String,
+        events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
+        complete: bool,
+    },
     ExplainAnalyzeSnapshot {
         events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
         delivery_degraded: bool,
@@ -358,6 +372,14 @@ pub enum ApprovalResponse {
     AlwaysAllow,
 }
 
+/// The authoritative outcome of submitting a remote approval response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalOutcome {
+    Confirmed,
+    Closed,
+    Unconfirmed,
+}
+
 impl ApprovalResponse {
     pub fn is_approved(&self) -> bool {
         matches!(self, Self::AllowOnce | Self::AlwaysAllow)
@@ -402,6 +424,8 @@ pub struct ApprovalRequest {
     /// when the caller has no structured args (rare).
     pub args: serde_json::Value,
     pub response_tx: tokio::sync::oneshot::Sender<ApprovalResponse>,
+    /// Present when the decision must also be confirmed by the Server.
+    pub(crate) outcome_rx: Option<tokio::sync::oneshot::Receiver<ApprovalOutcome>>,
     /// Optional enriched metadata. Stored as `Option<Box<…>>` so
     /// the empty case stays cheap on the message channel.
     pub(crate) metadata: Option<Box<crate::tui::approval::queue::ApprovalMetadata>>,
@@ -424,6 +448,7 @@ impl ApprovalRequest {
             reason,
             args,
             response_tx,
+            outcome_rx: None,
             metadata: None,
         }
     }
@@ -532,6 +557,8 @@ pub(crate) struct ChatTurnParams<'a> {
     /// Optional CLI owner snapshot used for in-turn auth refresh owner identity.
     pub(crate) auth_owner: Option<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
     pub(crate) message: &'a str,
+    /// Optional provider-compatible image content parts for this user turn.
+    pub(crate) parts: Vec<serde_json::Value>,
     /// Raw user intent captured before CLI prompt wrapping/runtime scaffolding.
     /// Runtime decision judges read this, not the prompt-facing `message`.
     pub(crate) user_intent: &'a str,
@@ -782,6 +809,7 @@ impl<'a> ChatTurnParams<'a> {
             token,
             auth_owner: ctx.auth_owner.clone(),
             message: ctx.message,
+            parts: Vec::new(),
             user_intent: ctx.message,
             input_runtime_required_texts: &[],
             input_runtime_volatile_texts: &[],

@@ -257,12 +257,21 @@ struct PendingDurableToolCompletion {
 
 pub(crate) struct PendingRuntimeToolCompletion {
     boundary: crate::server::tool_route_boundary::ToolRouteBoundary,
-    duration_ms: u64,
     binding_fields: Map<String, Value>,
     durable: Option<PendingDurableToolCompletion>,
 }
 
 impl PendingRuntimeToolCompletion {
+    pub(crate) fn duration_ms(&self) -> Option<u64> {
+        self.boundary.duration_ms
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+    ) -> Option<crate::server::tool_route_boundary::ToolDispatchTiming> {
+        self.boundary.dispatch
+    }
+
     pub(crate) fn invocation_identity(&self) -> Option<astra_turn_types::ToolInvocationIdentity> {
         if let Some(pending) = &self.durable {
             return Some(pending.identity.clone());
@@ -304,7 +313,6 @@ pub(crate) struct ConcurrentToolDispatch {
     step_deadline: Option<tokio::time::Instant>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     receipt_deadline: Option<tokio::time::Instant>,
-    dispatched: bool,
 }
 
 impl ConcurrentToolDispatch {
@@ -313,17 +321,7 @@ impl ConcurrentToolDispatch {
             step_deadline,
             permit: None,
             receipt_deadline: None,
-            dispatched: false,
         }
-    }
-
-    pub(crate) fn dispatched(&self) -> bool {
-        self.dispatched
-    }
-
-    pub(super) fn mark_dispatched(&mut self) {
-        debug_assert!(self.permit.is_some());
-        self.dispatched = true;
     }
 
     fn cutoffs(
@@ -5115,7 +5113,6 @@ impl RuntimeToolExecutor {
                 boundary,
                 result,
                 accepted_send: None,
-                duration_ms: 0,
             }
         } else {
             execute_tool_route_before_completion_events(&route_context, request, route, batch).await
@@ -5154,7 +5151,6 @@ impl RuntimeToolExecutor {
             result: executed.result,
             pending: Some(PendingRuntimeToolCompletion {
                 boundary: executed.boundary,
-                duration_ms: executed.duration_ms,
                 binding_fields: route_context.binding_fields,
                 durable,
             }),
@@ -5239,7 +5235,6 @@ impl RuntimeToolExecutor {
         };
         let PendingRuntimeToolCompletion {
             boundary,
-            duration_ms,
             binding_fields,
             durable,
         } = pending;
@@ -5253,7 +5248,7 @@ impl RuntimeToolExecutor {
             &self.session_id,
             &boundary,
             &result.result,
-            duration_ms,
+            boundary.duration_ms.unwrap_or_default(),
         )
         .await;
         result
@@ -6783,20 +6778,6 @@ pub(crate) mod tests {
         {
             unreachable!()
         }
-
-        async fn store(
-            &self,
-            _content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            unreachable!()
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            unreachable!()
-        }
     }
 
     #[test]
@@ -7377,6 +7358,14 @@ pub(crate) mod tests {
     impl astra_services::ReflectService for ReadyReflectService {
         fn is_configured(&self) -> bool {
             true
+        }
+
+        async fn check_session_access(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> astra_services::reflect::ServiceResult<()> {
+            Ok(())
         }
 
         async fn build_evidence(
@@ -10075,12 +10064,13 @@ pub(crate) mod tests {
 
         let result = executor
             .tool_execution_service
-            .execute_boundary_with_cancel(&boundary, &executor, None, Some(&mut batch))
+            .execute_boundary_with_cancel(&boundary, &executor, None, Some(&mut batch), || {
+                panic!("rejected request reached transport")
+            })
             .await;
         let fields = result.result.metadata.unwrap();
         assert_eq!(fields["error_kind"], "tool_timeout");
         assert_eq!(fields["execution_fact"], "not_executed");
-        assert!(!batch.dispatched());
     }
 
     #[tokio::test(start_paused = true)]
@@ -17802,51 +17792,6 @@ for line in sys.stdin:
 
         assert!(result.is_error, "{}", result.output);
         assert!(result.output.contains("memory_service_misconfigured"));
-    }
-
-    #[tokio::test]
-    async fn memory_session_audit_is_structured_and_does_not_call_recall() {
-        let journal_dir = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(journal_dir.path());
-        let (exec, _dir) = test_executor();
-        let result = exec
-            .execute("memory", &json!({"action": "session_audit"}))
-            .await;
-        let inventory: Value = serde_json::from_str(&result).expect("structured session audit");
-        assert_eq!(inventory["schema_version"].as_u64(), Some(2));
-        assert_eq!(
-            inventory["report_type"].as_str(),
-            Some("session_memory_extraction_audit")
-        );
-        assert_eq!(inventory["scope"].as_str(), Some("session"));
-        assert_eq!(
-            inventory["contains_memory_identities"].as_bool(),
-            Some(false)
-        );
-        assert_eq!(
-            inventory["session_id"].as_str(),
-            Some(exec.session_id.as_str())
-        );
-        assert!(inventory["successful_extraction_versions"].is_u64());
-        assert!(inventory["distinct_successful_turns"].is_u64());
-        assert!(inventory["duplicate_successful_turns"].is_array());
-    }
-
-    #[tokio::test]
-    async fn memory_session_audit_surfaces_local_journal_corruption() {
-        let journal_dir = tempfile::tempdir().unwrap();
-        let _guard = astra_services::session_journal::JournalDirGuard::new(journal_dir.path());
-        let (exec, _dir) = test_executor();
-        let path = astra_services::session_journal::journal_file_path(&exec.session_id);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, "{not-json}\n").unwrap();
-
-        let result = exec
-            .execute_with_metadata("memory", &json!({"action": "session_audit"}))
-            .await;
-
-        assert!(result.is_error, "{result:?}");
-        assert!(result.output.contains("cannot be exact"), "{result:?}");
     }
 
     #[tokio::test]

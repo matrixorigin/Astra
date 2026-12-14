@@ -101,6 +101,7 @@ impl ExternalCatalogModel {
             .unwrap_or_else(|| self.name.trim())
             .to_string();
         ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: self.id,

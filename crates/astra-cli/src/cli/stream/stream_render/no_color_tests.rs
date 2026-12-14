@@ -10,6 +10,8 @@ const CASE: &str = "ASTRA_TEST_TOOL_COLOR_CASE";
 fn tool_progress_respects_no_color() {
     if let Ok(case) = std::env::var(CASE) {
         render_tool_progress(&case);
+        // This child exits through the test harness, not the CLI's main cleanup.
+        crate::cli::stream::output_sink::finish_stderr_diagnostics();
         return;
     }
     let name = format!(
@@ -119,6 +121,9 @@ fn render_tool_progress(case: &str) {
         drop(raw);
     }
     crate::cli::stream::output_sink::write_stdout_line("tool-output-protocol-sentinel").unwrap();
+    // Test subprocesses bypass main, which normally drains the diagnostic writer
+    // before exit. Use the same shutdown path before asserting captured stderr.
+    crate::cli::stream::output_sink::finish_stderr_diagnostics();
 }
 
 fn wait_for_parent() {

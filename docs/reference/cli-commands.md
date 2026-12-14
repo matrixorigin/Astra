@@ -2,6 +2,43 @@
 
 Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 
+## Clipboard images
+
+With an image-capable model selected, press Ctrl+V in the idle composer to attach
+a PNG, JPEG, WebP, or GIF. A terminal that forwards Cmd+V as a key event supports
+that shortcut as well. Each message accepts up to four images totaling 2 MiB
+before Base64 encoding. You can edit your draft while the clipboard is read.
+While a paste is pending, Enter and Ctrl+Q leave the draft in place. Wait for
+the attachment confirmation before sending or pasting another image. The
+composer shows the attachment count separately from the editable text.
+Ctrl+X removes all attached images and cancels a pending paste, keeping your text.
+Esc closes an open completion menu first. When the draft has focus, Esc or
+Ctrl+C discards it and cancels any pending clipboard read.
+
+On Linux, Astra uses `wl-paste` in a Wayland session and `xclip` on X11.
+If the selected clipboard has an invalid or oversized image, Astra reports
+the problem and leaves the draft unchanged.
+
+Browsing history keeps your unsent images with the draft. Press Down to return
+to it. Adding an image to a recalled message creates a new draft. Any earlier
+unfinished draft returns after you send or discard the new one. Sent messages
+recall only their text. Paste images again to resend them. The message heading
+shows the image count, including for image-only messages. The transcript
+records the count. The timeline and journal digest label image-only messages
+so you can distinguish them from background activity.
+
+When local conversation history is saved, it includes the submitted images
+for session resume. Images stay separate from editable text and previews.
+
+You can send an image without text. If the session is busy, it waits like any
+other message. If the server confirms it rejected the upload before execution,
+the composer restores the draft with its images. During a running turn, Enter
+and Ctrl+Q keep image drafts in place. Send them once the turn finishes.
+
+A text-only model can continue the conversation using its text history and a
+marker where an earlier image appeared. Select an image-capable model to use the
+saved images again while they remain in the conversation context.
+
 ## Stdio app server
 
 `astra serve stdio` accepts JSON-RPC requests over piped stdin/stdout. A
@@ -9,12 +46,79 @@ Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 uses the same permission manager as the terminal. When a tool needs approval,
 `approval/requested` carries its approval ID; answer with `approval/respond`
 using `approvalId` and `decision` (`allow_once`, `always`, or `deny`).
-If the approval has already closed, `approval/respond` returns an error rather
-than confirming a decision that was not received.
+For a Server-owned approval, `approval/respond` succeeds after the Server
+confirms the decision, including a matching resolution for a queued response.
+If the approval has already closed, the error has `data.code: "approval_closed"`.
+`approval_unconfirmed` means the Server outcome is unknown; check the run before
+acting again. When a prompt closes, `approval/closed` identifies it with
+`threadId`, `turnId`, and `approvalId`; clients should remove that prompt.
 `turn/interrupt` closes pending approvals without authorizing execution.
+For a turn without a chat action identity, `turn_stop_unconfirmed` means the
+Server did not confirm cancellation. The run may still be active; check the
+session before retrying.
 The approval transport does not provide the `ask_user` question interface.
 Prompt execution without an approval transport or terminal prompt sink fails
 before a model request is admitted.
+
+### Send guidance while a turn is running
+
+When `initialize` reports `capabilities.activeRunGuidance: true`, send
+`turn/guide` with `threadId`, `turnId`, a client-generated UUID `intentId`,
+and the user's `text`. The CLI uses the same Server Run and login that were
+bound to that turn. It does not start another turn. New guidance may supersede
+an earlier approval when that action no longer reflects the user's direction.
+The existing Server Run binding is exposed as `turn/runBound` with `threadId`,
+`turnId`, and `runId`, including when an active action is observed again.
+Guidance requests are submitted in stdin order, while interrupt and approval
+handling remain independent. If an earlier request is unconfirmed, new
+guidance for that turn is rejected until the earlier intent is reconciled;
+this prevents later instructions from overtaking it. A successful RPC means
+the Server durably accepted the intent. The existing `turn/userIntentApplied`
+and `turn/userIntentReturned` events report the eventual decision and resolve
+the corresponding unconfirmed request. Buffered events are drained before turn
+completion; if output cannot be drained and the transport permits, a warning
+reports that live output or guidance outcomes may be unavailable.
+
+`turn/observe` restores that same Run and owner binding after process recovery,
+so a recovered active turn can accept `turn/guide`. The observation stream also
+forwards `turn/userIntentApplied` and `turn/userIntentReturned` events.
+
+A `guidance_unconfirmed` error means the intent may have reached the Server.
+Its data includes `intentId` and, when known, `runId`. If `attemptNotAdmitted` is
+true, this particular RPC was not admitted; an earlier attempt may still have
+been. A client that knows this was its first attempt can return or queue the
+input. Otherwise preserve the original identity and text and retry them exactly.
+When another unresolved intent prevents sending, `blockingIntentId` identifies
+the earlier input to reconcile first. `guidance_not_sent` identifies a rejected
+RPC; it does not by itself settle an earlier attempt. The Server's
+`guidance_intent_not_admitted` response confirms that no matching intent was
+accepted before the Run ended, so its text may be submitted as a new turn.
+`guidance_identity_conflict` rejects an input that does not match a locally
+confirmed intent; retain the original identity and text for correlation.
+
+The CLI keeps at most 64 local bindings without retaining guidance text. During
+the turn, a Server receipt or disposition can answer an exact retry without
+another POST. Successfully written facts are released at turn settlement;
+unwritten or unconfirmed facts remain available for exact retry. At capacity,
+confirmed facts and then older turns may be evicted; eviction does not establish
+an outcome. A successful stdout write does not prove client consumption. If the
+binding was released after the turn ended, the result remains unconfirmed. The
+client can inspect the existing
+`GET /chat/runs/{runId}/intents/{intentId}?expected_session_id={threadId}`
+status or the Run's disposition events before resending. The status is for the
+intent identity; the client must preserve and correlate the original text. If
+the Run identity was not received, preserve the unconfirmed message and observe
+the original action when possible; its outcome may remain unavailable.
+
+The FIFO admits at most 32 queued requests and includes queue time in the
+12-second admission deadline. An excess or expired attempt is not sent, but an
+earlier attempt may still be queued or admitted. A receipt's `duplicate` is null
+when local Server evidence proves acceptance without a new acknowledgement.
+A new intent still requires an active Run. Use `turn/interrupt` for an explicit
+stop.
+
+Stdio JSON-RPC IDs are strings of at most 512 bytes, numbers, or null. Invalid
+or oversized IDs are rejected without echoing the supplied value.
 
 ## Turn summary
 
@@ -27,6 +131,26 @@ output and auxiliary calls are excluded. Incomplete input accounting shows lower
 reported as zero. The `≥` counts are reported lower bounds; no cache
 percentage is shown without a complete input total. Session totals remain
 separate in parentheses.
+
+## Memory commands
+
+`astra memory list` shows up to 20 recent records, newest first, with their
+full IDs. Use `--type` to select a memory type and `--limit` to request
+1–500 records. When a next cursor is shown, pass it with `--cursor` and the same
+filters to view the next page. The TUI `/memory list` uses the same options and
+results; select **Next page**, then submit the prepared command.
+
+Each list response is limited to 4 MiB. If a page is too large, retry with a
+smaller `--limit`; if `--limit 1` still fails, one record exceeds the limit.
+Listing uses the authenticated Astra Server's `/memory/list` endpoint. Upgrade
+the Server when installing the CLI version with this endpoint.
+
+`astra memory search <query>` finds relevant memories and prints full IDs. A successful
+search may have zero matches. A failed search exits with a nonzero status. Use
+`astra memory show <id>` to inspect a record and
+`astra memory forget <id> --reason <text>` to permanently delete that exact
+record. An absent record or an unconfirmed deletion returns a nonzero exit
+status.
 
 ## Session audit
 
@@ -487,10 +611,51 @@ TUI before recent local inputs. The original draft stays in Unsent drafts after
 recall. Esc cancels search and leaves the original draft in place.
 Slash escapes are preserved, so resending `/exit` text keeps it a message; the
 transcript shows the original conversation text without the composer escape.
-Unknown or ambiguous single-slash actions still report a command error.
+With the command menu open, Enter runs a deliberately selected command or the
+first listed registered match for a command prefix, including ambiguous prefixes.
+If the command needs a required argument, it stays editable instead of running.
+Unregistered input, including absolute paths, is conversation text. Use Tab to
+complete a fuzzy suggestion before editing, or use the arrow keys to choose
+one explicitly. See the [workbench command reference](slash-commands.md).
 
 Older clients that always send a completion temperature must be upgraded before
 using an API-key Responses Offering.
+
+## Recovering an interrupted terminal connection
+
+If the interactive terminal loses its network connection after the Server has
+accepted a turn, keep the terminal open. Astra reconnects to the same run and
+checks its recorded result. Tool calls already dispatched are not resubmitted.
+Automatic observation lasts up to ten minutes and backs off between failed
+connections. While reconnecting, Astra continues to check for child tasks
+that need input, even if the main task sends no further updates. If a task
+needs approval or an answer, Astra checks its current status while continuing to
+receive events from the original run. If a status check fails temporarily,
+Astra checks again when the session view refreshes or the stream reconnects.
+A recorded final reply stays available if a status check times out.
+Reconnection restores task board updates, tool results, the confirmed tool
+count, and the last request's context usage when the Server records it.
+`/context` shows the recovered request's usage and includes fresh input,
+cache and output counts when the Server confirms them for that request.
+The reconnected terminal cannot grant approval or execute a local tool.
+A missing tool card alone does not interrupt recovery.
+
+If a recorded tool result has an unknown outcome, verify its effects before
+repeating it. Astra preserves the reported token totals even when the run fails
+and can still show a recovered partial reply. When Explain Analyze was enabled,
+Astra also checks whether the Server published the report.
+
+Press Ctrl+C during recovery to stop the original run. Keep the terminal open
+while Astra waits for confirmation. If the connection is unavailable, Astra
+retries the stop for up to ten minutes using the same account and run.
+Once the Server accepts the stop, Astra checks for settlement. If the run
+already finished, Astra retrieves its recorded reply when available.
+
+If the run was paused or requires an executor that disconnected, use
+`/session status` to inspect it. If the Server confirms completion but cannot
+supply the matching conversation revision, Astra keeps the recovered reply
+and reported tool outcomes locally. Use `/resume` to inspect the saved history
+before continuing.
 
 ## Workspace recovery
 

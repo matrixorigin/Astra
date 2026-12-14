@@ -337,6 +337,21 @@ impl ToolExecutor {
         self.record_write_impl(path, Some(content));
     }
 
+    pub(super) fn read_before_edit_hint(&self, rel: &str, bytes: u64) -> String {
+        // The automatic outline samples a prefix. It cannot establish a
+        // full-file digest, and repeating the same read cannot fix that.
+        if bytes > self.scaled_output_limit() as u64 {
+            return format!(
+                "Action required: use read_file on \"{rel}\" with start_line and end_line for the target lines. \
+                 Use str_replace or multi_edit with the exact old_str from that range."
+            );
+        }
+        format!(
+            "Action required: a full overwrite requires complete output from read_file(\"{rel}\") without start_line/end_line. \
+             For partial output, read the target range and use str_replace or multi_edit with the exact old_str."
+        )
+    }
+
     /// Check if a file has been modified since we last read/wrote it.
     /// Returns Err(message) if stale, unread, or unverifiable. Only an actual
     /// missing target may proceed without tracked content identity.
@@ -345,15 +360,15 @@ impl ToolExecutor {
     /// the model should make next, so the LLM can act without extra reasoning.
     pub(super) fn check_staleness(&self, path: &Path) -> Result<(), String> {
         let rel = self.project_relative_display(path);
-        match fs::metadata(path) {
-            Ok(_) => {}
+        let bytes = match fs::metadata(path) {
+            Ok(meta) => meta.len(),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 return Err(format!(
                     "Cannot inspect file '{rel}' before editing: {error}"
                 ));
             }
-        }
+        };
         let current_sha256 = file_content_sha256(path)
             .map_err(|error| format!("Cannot read file '{rel}' before editing: {error}"))?;
         let key = self.file_state_key(path);
@@ -361,22 +376,16 @@ impl ToolExecutor {
             .file_state
             .lock()
             .map_err(|_| format!("Cannot validate file state for '{rel}' before editing"))?;
-        if let Some(fs) = state.get(&key) {
-            if fs.content_sha256 != Some(current_sha256) {
-                return Err(format!(
-                    "File has been modified since last read (by user or linter). \
-                     Read it again before editing.\n\
-                     → Action required: call read_file(\"{rel}\") first, then retry."
-                ));
-            }
-        } else {
-            return Err(format!(
-                "File exists but has not been read yet. \
-                 Read it first before writing/editing.\n\
-                 → Action required: call read_file(\"{rel}\") first, then retry."
-            ));
-        }
-        Ok(())
+        let reason = match state.get(&key) {
+            Some(file) if file.content_sha256 == Some(current_sha256) => return Ok(()),
+            Some(_) => "File has been modified since last read (by user or linter).",
+            None => "File exists but has not been read yet.",
+        };
+        drop(state);
+        Err(format!(
+            "{reason}\n{}",
+            self.read_before_edit_hint(&rel, bytes)
+        ))
     }
 
     /// Register a file as "read" from an external source (e.g. skill execution

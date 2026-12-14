@@ -420,7 +420,10 @@ fn render_fetch_result(
         }
         Ok(result) => {
             let kind = match result.status {
-                401 | 403 => ErrorKind::Auth,
+                401 => ErrorKind::Auth,
+                // A forbidden response can represent permission, throttling,
+                // or another policy at the origin. Status alone cannot tell.
+                403 => ErrorKind::Unknown,
                 404 | 410 => ErrorKind::ToolNotFound,
                 429 => ErrorKind::RateLimit,
                 500..=599 => ErrorKind::ServerError,
@@ -1156,14 +1159,17 @@ mod convert {
                         }
                         "a" => {
                             let href = e.attr("href").unwrap_or("");
-                            let resolved = super::resolve_url(base_url, href).unwrap_or_default();
-                            out.push('[');
-                            let mark = out.len();
-                            walk_md(&child_el, base_url, out, state, depth + 1);
-                            trim_leading_space(out, mark);
-                            out.push_str("](");
-                            out.push_str(&resolved);
-                            out.push(')');
+                            if let Some(resolved) = super::resolve_visible_url(base_url, href) {
+                                out.push('[');
+                                let mark = out.len();
+                                walk_md(&child_el, base_url, out, state, depth + 1);
+                                trim_leading_space(out, mark);
+                                out.push_str("](");
+                                out.push_str(&resolved);
+                                out.push(')');
+                            } else {
+                                walk_md(&child_el, base_url, out, state, depth + 1);
+                            }
                         }
                         "strong" | "b" => {
                             out.push_str("**");
@@ -1260,9 +1266,11 @@ mod convert {
                         "img" => {
                             let alt = e.attr("alt").unwrap_or("");
                             if let Some(src) = e.attr("src").filter(|s| !s.is_empty())
-                                && let Some(resolved) = super::resolve_url(base_url, src)
+                                && let Some(resolved) = super::resolve_visible_url(base_url, src)
                             {
                                 out.push_str(&format!("![{alt}]({resolved})"));
+                            } else {
+                                out.push_str(alt);
                             }
                         }
                         _ => walk_md(&child_el, base_url, out, state, depth + 1),
@@ -1464,7 +1472,7 @@ mod extract {
             .ok()
             .and_then(|sel| doc.select(&sel).next())
             .and_then(|el| el.value().attr("href"))
-            .and_then(|href| super::resolve_url(base_url, href));
+            .and_then(|href| super::resolve_visible_url(base_url, href));
 
         PageMetadata {
             title,
@@ -1557,13 +1565,16 @@ mod extract {
             Some(h) => h.trim(),
             None => return,
         };
-        if should_skip(href) {
+        if href.is_empty() || href == "#" {
             return;
         }
-        let resolved = match super::resolve_url(base_url, href) {
+        let resolved = match super::resolve_visible_url(base_url, href) {
             Some(u) => u,
             None => return,
         };
+        if should_skip(&resolved) {
+            return;
+        }
         if !seen.insert(resolved.clone()) {
             return;
         }
@@ -1601,12 +1612,7 @@ mod extract {
     }
 
     fn should_skip(href: &str) -> bool {
-        href.is_empty()
-            || href == "#"
-            || href.starts_with("javascript:")
-            || href.starts_with("mailto:")
-            || href.starts_with("tel:")
-            || href.starts_with("data:")
+        href.starts_with("javascript:") || href.starts_with("mailto:") || href.starts_with("tel:")
     }
 }
 
@@ -1618,6 +1624,19 @@ fn resolve_url(base: &str, href: &str) -> Option<String> {
         .ok()
         .and_then(|b| b.join(href).ok())
         .map(|u| u.to_string())
+}
+
+/// Inline data URLs are payloads rather than navigable links for text consumers.
+fn resolve_visible_url(base: &str, href: &str) -> Option<String> {
+    if href
+        .trim_start()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    {
+        return None;
+    }
+    let resolved = resolve_url(base, href)?;
+    (!resolved.starts_with("data:")).then_some(resolved)
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -2238,6 +2257,26 @@ mod tests {
     }
 
     #[test]
+    fn text_extraction_omits_inline_data_but_keeps_descriptions_and_web_links() {
+        let doc = scraper::Html::parse_document(
+            r#"<html><head><link rel="canonical" href="DATA:text/plain;base64,YWJj"></head><body><p><img alt="chart" src="Da&#x09;Ta:image/png;base64,YWJj"><a href="DATA:text/plain;base64,YWJj">download</a><a href="/docs">docs</a></p></body></html>"#,
+        );
+        let md = to_markdown(&doc, "https://example.com");
+        assert!(md.contains("chart"), "{md}");
+        assert!(md.contains("download"), "{md}");
+        assert!(md.contains("[docs](https://example.com/docs)"), "{md}");
+        assert!(!md.to_ascii_lowercase().contains("data:"), "{md}");
+        let links = extract_links(&doc, "https://example.com", 10);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].href, "https://example.com/docs");
+        assert!(
+            extract_metadata(&doc, "https://example.com")
+                .canonical_url
+                .is_none()
+        );
+    }
+
+    #[test]
     fn md_code_block() {
         let doc = scraper::Html::parse_document(
             r#"<html><body><pre><code class="language-rs">fn f(){}</code></pre></body></html>"#,
@@ -2422,6 +2461,39 @@ mod tests {
         let output: Value = serde_json::from_str(&result.output).unwrap();
         assert_eq!(output["response"]["status"], 410);
         assert_eq!(output["response"]["content"], "Gone");
+    }
+
+    #[test]
+    fn http_status_classification_does_not_guess_ambiguous_forbidden_cause() {
+        for (status, expected_kind) in [
+            (401, "auth"),
+            (403, "unknown"),
+            (404, "tool_not_found"),
+            (429, "rate_limit"),
+            (503, "server_error"),
+        ] {
+            let response = transform(
+                "https://example.com/resource",
+                None,
+                status,
+                "application/json",
+                r#"{"message":"origin explanation"}"#,
+                &FetchConfig::default(),
+                Duration::ZERO,
+            );
+            let result =
+                render_fetch_result(Ok(Arc::new(response)), &FetchNetwork::direct_pinned());
+            assert!(result.is_error);
+            assert_eq!(result.metadata.unwrap()["error_kind"], expected_kind);
+            let output: Value = serde_json::from_str(&result.output).unwrap();
+            assert_eq!(output["response"]["status"], status);
+            assert!(
+                output["response"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("origin explanation")
+            );
+        }
     }
 
     // ── Empty Body Handling ───────────────────────────────────────────

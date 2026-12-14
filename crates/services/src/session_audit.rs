@@ -4011,7 +4011,7 @@ impl SessionAuditService for DatabaseSessionAuditService {
                COUNT(CASE WHEN event_type IN ('turn_error', 'error', 'tool_call_failed') THEN 1 END) AS error_count, \
                COUNT(CASE WHEN event_type = 'stall_detected' THEN 1 END) AS stall_count, \
                COUNT(CASE WHEN event_type = 'checkpoint' THEN 1 END) AS checkpoint_count, \
-               COUNT(CASE WHEN event_type = 'compact' THEN 1 END) AS compact_count, \
+               COUNT(CASE WHEN event_type IN ('compact', 'pipeline_compaction_audit') THEN 1 END) AS compact_count, \
                COUNT(CASE WHEN event_type = 'execution_boundary_opened' THEN 1 END) AS execution_boundary_opened_count, \
                COUNT(CASE WHEN event_type = 'execution_boundary_committed' THEN 1 END) AS execution_boundary_committed_count, \
                COUNT(CASE WHEN event_type = 'execution_boundary_aborted' THEN 1 END) AS execution_boundary_aborted_count, \

@@ -2,25 +2,16 @@ use serde_json::Value;
 
 /// Public actions exposed by the model-facing `memory` schema.
 pub const MEMORY_ACTIONS: &[&str] = &[
-    "remember",
-    "recall",
-    "session_audit",
-    "expand",
-    "forget",
-    "update",
-    "reflect",
-    "profile",
-    "feedback",
+    "remember", "recall", "expand", "forget", "update", "reflect", "profile", "feedback",
 ];
 
 pub const MEMORY_ACTIONS_DISPLAY: &str =
-    "remember, recall, session_audit, expand, forget, update, reflect, profile, feedback";
+    "remember, recall, expand, forget, update, reflect, profile, feedback";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryAction {
     Remember,
     Recall,
-    SessionAudit,
     Expand,
     Forget,
     Update,
@@ -34,7 +25,6 @@ impl MemoryAction {
         match self {
             Self::Remember => "remember",
             Self::Recall => "recall",
-            Self::SessionAudit => "session_audit",
             Self::Expand => "expand",
             Self::Forget => "forget",
             Self::Update => "update",
@@ -64,7 +54,6 @@ pub fn memory_action_from_args(args: &Value) -> Result<MemoryAction, String> {
         Some(Value::String(action)) if !action.trim().is_empty() => match action.as_str() {
             "remember" => Ok(MemoryAction::Remember),
             "recall" => Ok(MemoryAction::Recall),
-            "session_audit" => Ok(MemoryAction::SessionAudit),
             "expand" => Ok(MemoryAction::Expand),
             "forget" => Ok(MemoryAction::Forget),
             "update" => Ok(MemoryAction::Update),
@@ -115,9 +104,11 @@ mod tests {
             memory_action_from_args(&json!({"action": "store"})).expect_err("unknown must fail");
         assert!(unknown.contains("unknown `memory` action 'store'"));
 
-        let removed = memory_action_from_args(&json!({"action": "focus"}))
-            .expect_err("an action without a backend contract must not remain callable");
-        assert!(removed.contains("unknown `memory` action 'focus'"));
-        assert!(!removed.contains("focus, reflect"));
+        for action in ["focus", "session_audit"] {
+            let removed = memory_action_from_args(&json!({"action": action}))
+                .expect_err("an action without a backend contract must not remain callable");
+            assert!(removed.contains(&format!("unknown `memory` action '{action}'")));
+            assert!(!MEMORY_ACTIONS.contains(&action));
+        }
     }
 }

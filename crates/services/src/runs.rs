@@ -37,7 +37,7 @@ pub(crate) use terminal::TerminalReceiptRunIdentity;
 pub use terminal::{
     CanonicalRunTerminalReceipt, CanonicalRunTerminalRequest, CanonicalTerminalClaim,
     CanonicalTerminalContext, CanonicalTerminalOutcome, CanonicalTerminalTranscript,
-    CommittedRunTerminalReceipt,
+    CommittedRunTerminalReceipt, ContextCompactionStats,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -1279,6 +1279,8 @@ pub enum RunStartIdempotencyKind {
     ProviderTask,
     WorkTurn,
     ChatAction,
+    /// An explicit, bound action which has no new user input or assistant turn.
+    ContextCompaction,
 }
 
 /// Selects who owns model choice for one internal run-start request.
@@ -1308,6 +1310,10 @@ pub struct RunStartIdempotency {
 }
 
 impl RunStartIdempotency {
+    pub fn is_context_compaction(&self) -> bool {
+        self.kind == RunStartIdempotencyKind::ContextCompaction
+    }
+
     const CHAT_ACTION_PREFIX: &str = "act_";
 
     /// Resolve an interactive action in the authenticated account and Session.
@@ -1586,6 +1592,12 @@ impl std::fmt::Debug for ChatRequestData {
 }
 
 impl ChatRequestData {
+    pub fn is_context_compaction(&self) -> bool {
+        self.run_start_idempotency
+            .as_ref()
+            .is_some_and(RunStartIdempotency::is_context_compaction)
+    }
+
     #[must_use]
     pub fn has_agent_binding_runtime(&self) -> bool {
         self.agent_binding.is_some() || !self.agent_bindings.is_empty()
@@ -2118,7 +2130,15 @@ pub struct DurableRunOpening {
 #[serde(deny_unknown_fields)]
 pub struct RunInputOpening {
     pub original_input: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_parts: Vec<serde_json::Value>,
     pub context_authority: Option<crate::session_context_coordinator::RunContextAuthority>,
+}
+
+impl RunInputOpening {
+    pub fn user_content(&self) -> serde_json::Value {
+        crate::image_input::user_content(&self.original_input, &self.image_parts)
+    }
 }
 
 fn is_run_opening_fact(event: &serde_json::Value) -> bool {
@@ -2190,10 +2210,19 @@ impl DurableRunOpening {
 
     /// Data only: creation normalizes this input before any authority is bound.
     pub fn bind_input(&mut self, original_input: String) -> Result<(), String> {
+        self.bind_input_with_images(original_input, Vec::new())
+    }
+
+    pub fn bind_input_with_images(
+        &mut self,
+        original_input: String,
+        image_parts: Vec<serde_json::Value>,
+    ) -> Result<(), String> {
         if self.input.is_some() {
             return Err("Run opening input has already been captured".into());
         }
         self.input = Some(RunInputOpening {
+            image_parts,
             original_input,
             context_authority: None,
         });
@@ -2333,7 +2362,7 @@ fn normalize_run_opening(record: &mut DurableRunRecord) -> Result<(), String> {
             .opening
             .loaded_mut()?
             .ok_or("Run input requires an immutable opening")?
-            .bind_input(input.original_input)?;
+            .bind_input_with_images(input.original_input, input.image_parts)?;
     }
     Ok(())
 }
@@ -12355,6 +12384,14 @@ pub struct RunTreeNotice {
     /// An admission carries its exact Run ID. A Session deletion does not.
     pub run_id: Option<String>,
     pub confirmed: bool,
+    /// A committed or uncertain release may allow a new admission. This is
+    /// only a wake-up hint; it does not assert that the Session is idle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub capacity_changed: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 pub type RunTreeNotices = tokio::sync::broadcast::Sender<RunTreeNotice>;
@@ -12374,6 +12411,23 @@ impl Drop for PublishRunTreeNotice<'_> {
             session_id: self.session_id.to_owned(),
             run_id: self.run_id.map(str::to_owned),
             confirmed: self.confirmed,
+            capacity_changed: false,
+        });
+    }
+}
+
+pub(crate) fn notify_session_capacity(
+    sender: Option<&RunTreeNotices>,
+    user_id: &str,
+    session_id: &str,
+) {
+    if let Some(sender) = sender {
+        let _ = sender.send(RunTreeNotice {
+            user_id: user_id.to_owned(),
+            session_id: session_id.to_owned(),
+            run_id: None,
+            confirmed: false,
+            capacity_changed: true,
         });
     }
 }
@@ -12386,6 +12440,7 @@ impl Drop for PublishRunTreeNotice<'_> {
 pub struct DatabaseRunStateStore {
     pool: SharedPool,
     admission_notices: Option<RunTreeNotices>,
+    capacity_notices: Option<RunTreeNotices>,
     scope_encryptor: Option<std::sync::Arc<crate::auth::FernetTokenEncryptor>>,
     owner_pod_id: String,
     lease_ttl: Duration,
@@ -13078,6 +13133,9 @@ impl DatabaseRunStateStore {
             );
         }
 
+        if release_recovery_owner {
+            notify_session_capacity(self.capacity_notices.as_ref(), user_id, expected_session_id);
+        }
         Ok(StatusTransitionCommit {
             applied: true,
             recovery,
@@ -13094,6 +13152,7 @@ impl DatabaseRunStateStore {
         Self {
             pool,
             admission_notices: None,
+            capacity_notices: None,
             scope_encryptor: None,
             owner_pod_id: default_owner_pod_id(),
             lease_ttl: Self::DEFAULT_LEASE_TTL,
@@ -13172,8 +13231,13 @@ impl DatabaseRunStateStore {
         self
     }
 
-    pub fn with_admission_notices(mut self, sender: RunTreeNotices) -> Self {
-        self.admission_notices = Some(sender);
+    pub fn with_run_notices(
+        mut self,
+        admissions: RunTreeNotices,
+        capacity: RunTreeNotices,
+    ) -> Self {
+        self.admission_notices = Some(admissions);
+        self.capacity_notices = Some(capacity);
         self
     }
 
@@ -14933,6 +14997,8 @@ impl DatabaseRunStateStore {
             .map_err(sqlx::Error::Protocol)?
             .and_then(DurableRunOpening::input)
             .filter(|input| input.context_authority.is_some())
+            // Encoded images already count toward recovery_bytes and its I/O and memory limits.
+            // The input budget measures textual context tokens.
             .map(|input| astra_turn_types::json_serialized_len(&input.original_input))
             .transpose()
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
@@ -19086,6 +19152,11 @@ impl RunStateStore for DatabaseRunStateStore {
                 "recovered exact orphan cancellation commit acknowledgement"
             );
         }
+        notify_session_capacity(
+            self.capacity_notices.as_ref(),
+            request.user_id,
+            request.expected_session_id,
+        );
         Ok(true)
     }
 
@@ -21861,7 +21932,7 @@ impl RunStateStore for DatabaseRunStateStore {
                 return Err(deadline.timeout("execution_owner_cancellation", request.run_id));
             }
         };
-        match attempt {
+        let outcome = match attempt {
             ExecutionOwnerCancellationAttempt::Resolved(outcome) => {
                 if let Err(error) = connection
                     .restore_and_release(
@@ -21910,7 +21981,15 @@ impl RunStateStore for DatabaseRunStateStore {
                     Err(reconcile_error) => Err(format!("{commit_error}; {reconcile_error}")),
                 }
             }
+        }?;
+        if matches!(outcome, AtomicExecutionOwnerCancellation::Committed) {
+            notify_session_capacity(
+                self.capacity_notices.as_ref(),
+                request.user_id,
+                request.expected_session_id,
+            );
         }
+        Ok(outcome)
     }
 
     async fn update_run_usage_if_current_owner(
@@ -25604,6 +25683,9 @@ impl RunStateStore for DatabaseRunStateStore {
         .map_err(|source| db_error("release_owner_lease", run_id, source).to_string())?;
         let released = result.rows_affected() > 0;
         connection.release();
+        if released {
+            notify_session_capacity(self.capacity_notices.as_ref(), user_id, expected_session_id);
+        }
         Ok(released)
     }
 
@@ -25640,8 +25722,16 @@ impl RunStateStore for DatabaseRunStateStore {
         .await
         .map_err(|_| deadline.timeout("release_settled_recovery_lease", &claimed_run.run_id))?
         .map_err(|source| db_error("release_settled_recovery_lease", &claimed_run.run_id, source).to_string())?;
+        let released = result.rows_affected() > 0;
         connection.release();
-        Ok(result.rows_affected() > 0)
+        if released {
+            notify_session_capacity(
+                self.capacity_notices.as_ref(),
+                &claimed_run.user_id,
+                &claimed_run.session_id,
+            );
+        }
+        Ok(released)
     }
 
     async fn find_blocking_session_run(
@@ -28665,6 +28755,7 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     "cancellation_origin",
                     "context_not_saved",
                     "canonical_context_cursor",
+                    "context_compaction",
                     "outcome",
                     "finish_reason",
                     "error",
@@ -28676,6 +28767,9 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     "waiting_for",
                 ] {
                     insert_if_present(obj, &data, key);
+                }
+                if let Some(metadata) = crate::models::ModelErrorMetadata::from_details(&data) {
+                    obj.extend(metadata.wire_fields());
                 }
                 // C0 already persists the exact tool ledger with the terminal.
                 // Preserve that proof on replay without granting it to another
@@ -28736,7 +28830,7 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     );
                 }
             }
-            if let Some(metadata) = crate::models::ModelGatewayErrorMetadata::from_details(&data) {
+            if let Some(metadata) = crate::models::ModelErrorMetadata::from_details(&data) {
                 out.extend(metadata.wire_fields());
             }
             for key in ["run_id", "error_kind", "reason", "blocked"] {
@@ -30909,6 +31003,7 @@ mod tests {
                 binding: crate::session_context_coordinator::RunContextBinding::Absent,
             }),
             original_input: input,
+            image_parts: Vec::new(),
         }
     }
 
@@ -30973,6 +31068,31 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn immutable_opening_recovers_image_only_and_mixed_input() {
+        let part =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        for text in ["", "describe"] {
+            let mut opening =
+                DurableRunOpening::new(vec![make_event("run_started", json!({}))]).unwrap();
+            opening
+                .bind_input_with_images(text.to_owned(), vec![part.clone()])
+                .unwrap();
+            let encoded = opening.encode().unwrap().context_json.unwrap();
+            let loaded: RunInputOpening = serde_json::from_str(&encoded).unwrap();
+            let expected = if text.is_empty() {
+                json!([part])
+            } else {
+                json!([{"type":"text","text":text},part])
+            };
+            assert_eq!(loaded.user_content(), expected);
+        }
+        let legacy: RunInputOpening =
+            serde_json::from_value(json!({"original_input":"old","context_authority":null}))
+                .unwrap();
+        assert_eq!(legacy.user_content(), json!("old"));
     }
 
     #[test]
@@ -34770,6 +34890,9 @@ mod tests {
     #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
     async fn database_recovery_settlement_fences_stale_claims_and_reconciles_commit_ack_loss() {
         let (store, pool) = setup_database_run_state_store_it().await;
+        let (admissions, mut admitted) = tokio::sync::broadcast::channel(8);
+        let (capacity, mut observed) = tokio::sync::broadcast::channel(8);
+        let store = store.with_run_notices(admissions, capacity);
         let nonce = Uuid::new_v4();
         let user = format!("recovery-retire-u-{nonce}");
         let session = format!("recovery-retire-s-{nonce}");
@@ -34779,6 +34902,13 @@ mod tests {
         run.user_id = user.clone();
         run.session_id = session.clone();
         store.insert_run(run.clone()).await.unwrap();
+        let admission = admitted.try_recv().unwrap();
+        assert_eq!(admission.run_id.as_deref(), Some(run_id.as_str()));
+        assert!(admission.confirmed && !admission.capacity_changed);
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         store.append_event(&user, &session, &run_id,
             json!({"event_type": "fixture_fact", "idempotency_key": "existing-fact", "data": {}}))
             .await.unwrap();
@@ -34832,6 +34962,10 @@ mod tests {
         );
         assert_eq!(unchanged.status, STATUS_RUNNING);
         assert_eq!(unchanged.last_event_idx, current.run.last_event_idx);
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         assert!(
             store
                 .clone()
@@ -34845,6 +34979,20 @@ mod tests {
                 .await
                 .expect("the exact durable event receipt reconciles a lost acknowledgement")
         );
+        assert_eq!(
+            observed.try_recv().unwrap(),
+            RunTreeNotice {
+                user_id: user.clone(),
+                session_id: session.clone(),
+                run_id: None,
+                confirmed: false,
+                capacity_changed: true,
+            }
+        );
+        assert!(matches!(
+            admitted.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         let settled = store.load_run(&user, &run_id).await.unwrap().unwrap();
         assert_eq!(settled.status, STATUS_FAILED);
         assert!(settled.owner_pod_id.is_none());
@@ -34880,6 +35028,8 @@ mod tests {
             ToolInvocationTerminalOutcome,
         };
         let (store, pool) = setup_database_run_state_store_it().await;
+        let (notices, mut observed) = tokio::sync::broadcast::channel(8);
+        let store = store.with_run_notices(notices.clone(), notices);
         let suffix = Uuid::new_v4();
         let user = format!("activity-user-{suffix}");
         let session = format!("activity-session-{suffix}");
@@ -34939,6 +35089,7 @@ mod tests {
         } else {
             (remote_store, store, right)
         };
+        while observed.try_recv().is_ok() {}
         assert!(
             !losing_store
                 .release_owner_lease(&user, &session, &winner.run_id, winner.run_generation,)
@@ -34946,6 +35097,10 @@ mod tests {
                 .unwrap(),
             "another Server cannot retire the winner's lease"
         );
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         // Terminal publication may precede executor exit. Its still-live
         // lease must block admission even though no status blocks it now.
         sqlx::query("UPDATE agent_runs SET status = 'completed' WHERE user_id = ? AND run_id = ?")
@@ -34962,6 +35117,26 @@ mod tests {
                 .await
                 .unwrap()
         );
+        assert_eq!(
+            observed.try_recv().unwrap(),
+            RunTreeNotice {
+                user_id: user.clone(),
+                session_id: session.clone(),
+                run_id: None,
+                confirmed: false,
+                capacity_changed: true,
+            }
+        );
+        assert!(
+            !store
+                .release_owner_lease(&user, &session, &winner.run_id, winner.run_generation)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
         store
             .insert_run(next.clone())
             .await
@@ -39037,6 +39212,7 @@ mod tests {
         ));
         let opened = store.load_run(&user, &run_id).await.unwrap().unwrap();
         let receipt = CanonicalRunTerminalReceipt {
+            context_compaction: None,
             schema_version: 1,
             user_id: user.clone(),
             session_id: session.clone(),
@@ -39094,7 +39270,7 @@ mod tests {
         crate::storage::admit_session_execution_write(&mut tx, &session, &user)
             .await
             .unwrap();
-        let metadata = crate::models::ModelGatewayErrorMetadata::from_details(
+        let metadata = crate::models::ModelErrorMetadata::from_details(
             json!({"source":"moi_model_gateway", "retryable":false, "http_status":402})
                 .as_object()
                 .unwrap(),
@@ -39658,7 +39834,7 @@ mod tests {
         insert_active_database_session_fixture(&pool, &user_id, &session_id).await;
         let (admissions, mut observed) = tokio::sync::broadcast::channel(4);
         let store = DatabaseRunStateStore::new(pool.clone())
-            .with_admission_notices(admissions)
+            .with_run_notices(admissions.clone(), admissions)
             .with_owner_pod_id("create-ack-owner")
             .with_run_create_commit_ack_loss_once();
         let mut run = durable_run_record(&run_id);
@@ -39690,6 +39866,7 @@ mod tests {
                 session_id: session_id.clone(),
                 run_id: Some(run_id.clone()),
                 confirmed: true,
+                capacity_changed: false,
             },
         );
         assert!(matches!(
@@ -41539,6 +41716,7 @@ mod tests {
         digest.update(b"astra.run-terminal-transcript.v1\0");
         digest.update(0_u64.to_be_bytes());
         let receipt = CanonicalRunTerminalReceipt {
+            context_compaction: None,
             schema_version: 1,
             user_id: run.user_id.clone(),
             session_id: run.session_id.clone(),
@@ -46550,6 +46728,7 @@ mod tests {
             requested_model_policy: None,
             resolved_model_selection: None,
             admitted_model_execution: Some(AdmittedModelExecution {
+                supports_image_input: false,
                 usage_attestation: None,
                 responses_reasoning_history: None,
                 inference_protocol: None,

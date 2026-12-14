@@ -22,6 +22,12 @@ work, admitting a wait, queuing a message, or listing children does not prove
 that a child completed. An accepted control receipt is neutral coordination:
 it neither creates a failed-child obligation nor supplies positive validation
 evidence. Child results retain their terminal status and output requirements.
+During plan authoring a parent can collect results from existing children
+and fanout groups. Normal ownership and inbox checks still apply. Collection
+does not authorize launching, messaging or stopping children. Terminal timing
+uses the recorded end of execution across progress, journal and result views.
+Durable restore uses the run's creation and terminal timestamps when available.
+
 Fanout launch and replay receipts carry the group's canonical work-unit
 observation. Bounded terminal-event projection must preserve its exact control
 identity so presentation compaction cannot leave an accepted tool call open.

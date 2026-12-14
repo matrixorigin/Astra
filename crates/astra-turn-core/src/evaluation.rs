@@ -1043,7 +1043,6 @@ fn observation_coverage(record: &ToolCallRecord) -> Option<Vec<String>> {
                 | "stall"
                 | "noise"
                 | "cache"
-                | "session_memory"
         ) {
             return None;
         }

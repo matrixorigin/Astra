@@ -30,9 +30,10 @@ enum Scenario {
     LockTimeout,
 }
 
+pub(super) static KEY: LazyLock<rsa::RsaPrivateKey> =
+    LazyLock::new(|| rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap());
+
 async fn journey(scenario: Scenario) {
-    static KEY: LazyLock<rsa::RsaPrivateKey> =
-        LazyLock::new(|| rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap());
     let server = MockServer::start().await;
     let origin = server.uri();
     let issuer = format!("{origin}/realms/test");

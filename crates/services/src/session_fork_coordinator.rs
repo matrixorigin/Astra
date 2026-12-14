@@ -1106,48 +1106,11 @@ fn verified_memory_owner(
     Ok(Some(owner))
 }
 
-// Both the recovered worker and interactive admission must verify the same
-// retained owner and memory proof. Only the latter also has a caller to match.
+// Memory authority uses the retained owner and independently signed memory proof.
 const MEMORY_OWNER_PROJECTION: &str = "CAST(JSON_EXTRACT(s.`metadata`, '$.__astra_provider_scope_owner_v1') AS CHAR) AS scope_owner,
     JSON_UNQUOTE(JSON_EXTRACT(s.`metadata`, '$.__astra_provider_memory_scope_proof_v1')) AS memory_proof";
 
-pub async fn authorize_existing_provider_memory_session(
-    executor: impl sqlx::Executor<'_, Database = MySql>,
-    user_id: &str,
-    session_id: &str,
-    owner: &crate::runs::ProviderRunOwner,
-    encryptor: &crate::auth::FernetTokenEncryptor,
-) -> Result<(), SessionForkCoordinatorError> {
-    let mut query = sqlx::QueryBuilder::<MySql>::new("SELECT ");
-    push_provider_session_scope(&mut query, user_id, session_id);
-    query
-        .push(", ")
-        .push(MEMORY_OWNER_PROJECTION)
-        .push(" FROM agent_sessions s WHERE s.user_id = ")
-        .push_bind(user_id)
-        .push(" AND s.session_id = ")
-        .push_bind(session_id)
-        .push(" AND s.delete_requested_at IS NULL AND s.status <> 'deleting'");
-    let row = query
-        .build()
-        .fetch_optional(executor)
-        .await
-        .map_err(|source| database_error("load_memory_session_scope", source))?
-        .ok_or(SessionForkCoordinatorError::NotFound)?;
-    let facts = ProviderSessionScopeFacts::from_row(&row, user_id, session_id)
-        .map_err(|source| database_error("decode_memory_session_scope", source))?;
-    facts.authorize(
-        Some(owner),
-        Some(encryptor),
-        ProviderSessionScopeRequirement::BoundConversation,
-    )?;
-    if verified_memory_owner(&row, user_id, session_id, encryptor)?.as_ref() != Some(owner) {
-        return Err(SessionForkCoordinatorError::Forbidden);
-    }
-    Ok(())
-}
-
-/// Read the immutable provider binding used by memory recovery and tools.
+/// Read the immutable provider binding used by memory operations.
 /// This is identity evidence only; every memory operation still resolves IAM.
 pub(crate) async fn retained_provider_session_owner<'e, E>(
     executor: E,

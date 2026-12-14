@@ -589,9 +589,10 @@ mod tests {
             store.load().unwrap().current_profile.as_deref(),
             Some("fixture")
         );
-        store
-            .mutate(|data| data.current_profile = Some("updated".into()))
+        let (_, durable) = store
+            .try_mutate_durable(|data| data.current_profile = Some("updated".into()))
             .unwrap();
+        assert!(durable);
         assert_eq!(
             store.load().unwrap().current_profile.as_deref(),
             Some("updated")

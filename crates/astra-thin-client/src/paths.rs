@@ -166,11 +166,6 @@ pub fn session(id: &str) -> String {
     format!("/sessions/{id}")
 }
 
-#[inline]
-pub fn session_memory_finalize(id: &str) -> String {
-    format!("/sessions/{}/memory/finalize", model_segment(id))
-}
-
 pub fn session_run_activity(session_id: &str, run_id: &str) -> String {
     format!(
         "/sessions/{}/runs/{}/activity",
@@ -195,6 +190,12 @@ pub fn session_resume(id: &str) -> String {
 
 pub fn session_continuation_checkpoint(id: &str) -> String {
     format!("/sessions/{}/continuation-checkpoint", model_segment(id))
+}
+
+/// `POST` — compact the canonical context for one bound Session.
+#[inline]
+pub fn session_context_compact(id: &str) -> String {
+    format!("/sessions/{}/context:compact", model_segment(id))
 }
 
 #[inline]
@@ -398,6 +399,12 @@ pub fn skill(id: &str) -> String {
 pub const SKILLS_STATUS: &str = "/skills/status";
 
 /// Memory proxy routes (server uses POST for search).
+pub const MEMORY_LIST: &str = "/memory/list";
+
+pub fn memory_expand(id: &str) -> Option<String> {
+    is_safe_path_segment(id).then(|| format!("/memory/expand/{id}"))
+}
+
 pub const MEMORY_STORE: &str = "/memory/store";
 pub const MEMORY_SEARCH: &str = "/memory/search";
 pub const MEMORY_RETRIEVE: &str = "/memory/retrieve";
@@ -544,6 +551,18 @@ mod tests {
             "/sessions/jev-ledger-0f1e2d3c/close"
         );
         assert_eq!(session_close("a b?c#d"), "/sessions/a%20b%3Fc%23d/close");
+    }
+
+    #[test]
+    fn session_context_compact_path_encodes_opaque_id_as_one_segment() {
+        assert_eq!(
+            session_context_compact("session-1"),
+            "/sessions/session-1/context:compact"
+        );
+        assert_eq!(
+            session_context_compact("a b?c#d"),
+            "/sessions/a%20b%3Fc%23d/context:compact"
+        );
     }
 
     #[test]

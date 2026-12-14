@@ -472,20 +472,14 @@ impl RunnerConfig {
 
     pub fn with_required_session_subsystem_health(mut self) -> Self {
         self.require_session_subsystem_health = true;
-        // A session owns one active extraction plus one bounded latest-wins
-        // refresh. Each provider attempt has a 30-second deadline and the
-        // runtime resets its drain window only after observable handoff to the
-        // queued refresh. The harness watches the complete bounded contract;
-        // it must not label healthy sequential progress as data loss.
+        // Explicit subsystem settlement checks can wait for their evidence.
         self.session_settle_timeout = std::time::Duration::from_secs(75);
         self
     }
 
     pub fn with_required_memoria_subsystem_health(mut self) -> Self {
         self.require_memoria_subsystem_health = true;
-        // Memory extraction has the same bounded provider and refresh
-        // contract as the global health gate. Keep the wait long enough for
-        // the asynchronous worker to publish its durable settlement marker.
+        // Explicit subsystem settlement checks can wait for their evidence.
         self.session_settle_timeout = std::time::Duration::from_secs(75);
         self
     }

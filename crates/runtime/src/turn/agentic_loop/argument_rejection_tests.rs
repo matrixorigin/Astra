@@ -139,7 +139,7 @@ async fn server_edit_normalization_rejection_survives_durable_replay_and_callbac
         assert_eq!(first.is_error, !succeeds, "{first:?}");
         assert_eq!(replay.output, first.output);
         assert_eq!(replay.metadata.as_ref().unwrap()["invocation_replay"], true);
-        for produced in [first, replay] {
+        for (produced, replayed) in [(first, false), (replay, true)] {
             let fields = produced.metadata.as_ref().unwrap();
             assert_eq!(fields["workspace"]["kind"], "server_sandbox");
             assert_eq!(fields["executor"]["kind"], "server_local");
@@ -244,6 +244,8 @@ async fn server_edit_normalization_rejection_survives_durable_replay_and_callbac
                 record.disposition,
                 Some(if rejected {
                     ToolCallDisposition::Rejected
+                } else if replayed {
+                    ToolCallDisposition::Reused
                 } else {
                     ToolCallDisposition::Executed
                 }),
@@ -255,8 +257,13 @@ async fn server_edit_normalization_rejection_survives_durable_replay_and_callbac
                     Some(astra_core::ErrorKind::ToolInvalidArgs)
                 );
             }
-            assert_eq!(record.was_executed(), !rejected);
-            assert_eq!(state.provider_adaptation.safe_recovery_attempted, rejected);
+            assert_eq!(record.was_executed(), !rejected && !replayed);
+            // A fresh verification read advances recovery even when the edit was reused.
+            let progressed = succeeds || (!rejected && !replayed);
+            assert_eq!(
+                state.provider_adaptation.safe_recovery_attempted,
+                !progressed
+            );
             assert!(!state.provider_adaptation.safe_recovery_pending);
             assert_eq!(host.turn_count(), if succeeds { 3 } else { 2 });
         }

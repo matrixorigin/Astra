@@ -317,6 +317,7 @@ pub struct SettledRecorderContinuation {
     step_sequence: u32,
     current_step_sequence: u32,
     slot_counter: u32,
+    provider_requests: u32,
     tail_event_id: String,
 }
 
@@ -336,6 +337,7 @@ pub struct StepRecorder {
     step_sequence: u32,
     current_step_sequence: Option<u32>,
     slot_counter: u32,
+    provider_requests: u32,
     /// Optional file-backed persistence (JSONL) for events
     file_store: Option<FileBackedEventStore>,
     /// A host explicitly requested persistence once an authoritative session
@@ -360,6 +362,7 @@ impl StepRecorder {
             step_sequence: 0,
             current_step_sequence: None,
             slot_counter: 0,
+            provider_requests: 0,
             file_store: None,
             attach_persistence_on_session_adoption: false,
             persistence_required: false,
@@ -447,6 +450,7 @@ impl StepRecorder {
                 .current_step_sequence
                 .ok_or("recorder has no step sequence")?,
             slot_counter: self.slot_counter,
+            provider_requests: self.provider_requests,
             tail_event_id: self
                 .events
                 .last()
@@ -553,6 +557,7 @@ impl StepRecorder {
         recorder.step_sequence = saved.step_sequence;
         recorder.current_step_sequence = Some(saved.current_step_sequence);
         recorder.slot_counter = saved.slot_counter;
+        recorder.provider_requests = saved.provider_requests;
         recorder.persisted_tail_event_id = Some(saved.tail_event_id);
         Ok(recorder)
     }
@@ -669,6 +674,7 @@ impl StepRecorder {
             return;
         }
         self.events.clear();
+        self.provider_requests = 0;
         self.current_step = None;
         self.current_step_sequence = None;
         self.invocation_run_id = None;
@@ -740,6 +746,7 @@ impl StepRecorder {
         );
 
         self.emit(step.step_id(), StepEventType::StepCreated);
+        self.emit(step.step_id(), StepEventType::StepStarted);
         self.current_step = Some(step);
     }
 
@@ -775,7 +782,7 @@ impl StepRecorder {
     ) {
         self.transition_phase(StepAction::Plan);
         self.emit_with_payload(
-            StepEventType::StepStarted,
+            StepEventType::StepPlanPrepared,
             serde_json::json!({
                 "visible_tools": visible_tools,
                 "budget_pressure": budget_pressure,
@@ -794,7 +801,12 @@ impl StepRecorder {
         }
     }
 
-    /// Transition to ACT phase (before LLM call).
+    /// Observed request starts, including retries across a settled continuation.
+    /// Logical loop iterations and pre-request failures do not contribute.
+    pub fn provider_requests(&self) -> u32 {
+        self.provider_requests
+    }
+
     /// Record the start of an LLM API call. Pairs with [`Self::end_llm_round`].
     pub fn begin_llm_round(
         &mut self,
@@ -803,6 +815,7 @@ impl StepRecorder {
         invocation_id: &str,
         attempt_index: u32,
     ) {
+        self.provider_requests = self.provider_requests.saturating_add(1);
         self.emit_with_payload(
             StepEventType::LlmRoundStarted,
             serde_json::json!({
@@ -881,9 +894,10 @@ impl StepRecorder {
             .as_ref()
             .and_then(|value| value.get("qualified_usage"))
             .and_then(|value| astra_turn_types::CanonicalTokenUsage::from_json(value).ok());
-        let stream_reason = (error.kind == astra_core::ErrorKind::StreamTransport)
-            .then(|| details.as_ref()?.get("stream_failure_reason")?.as_str())
-            .flatten()
+        let stream_reason = details
+            .as_ref()
+            .and_then(|details| details.get("stream_failure_reason"))
+            .and_then(serde_json::Value::as_str)
             .and_then(astra_core::error_kind::validated_stream_failure_reason);
         let (provider_http_status, provider_request_id) = details
             .as_ref()
@@ -897,22 +911,54 @@ impl StepRecorder {
             .and_then(|value| value.pointer("/provider_terminal/status"))
             .and_then(serde_json::Value::as_str)
             == Some("succeeded");
+        let mut payload = serde_json::json!({
+            "model": model,
+            "purpose": purpose,
+            "error_kind": error.kind.as_str(),
+            "failure_stage": if details.as_ref().is_some_and(|value| value.get("provider_terminal").is_some()) { "settlement" } else if dispatch_started { "provider" } else { "admission" },
+            "dispatch_started": dispatch_started,
+            // Failure to observe success is not evidence that the
+            // provider did not complete; delivery can be unknown.
+            "provider_completed": provider_succeeded.then_some(true),
+            "deadline_phase": phase,
+            "stream_failure_reason": stream_reason,
+            "provider_request_id": provider_request_id,
+            "provider_http_status": provider_http_status,
+            "qualified_usage": usage,
+            "latency_ms": latency_ms,
+        });
+        if let Some(details) = details.as_ref().filter(|d| d["source"] == "responses") {
+            for key in ["upstream_code", "upstream_type"] {
+                if let Some(label) = details[key]
+                    .as_str()
+                    .and_then(astra_core::model_wire::responses::recognized_stream_diagnostic)
+                {
+                    payload[key] = label.into();
+                }
+            }
+            if let Some(composition) = details["request_composition"].as_object() {
+                for key in [
+                    "system_bytes",
+                    "conversation_bytes",
+                    "tool_schema_bytes",
+                    "provider_envelope_bytes",
+                    "system_items",
+                    "conversation_items",
+                    "tool_schema_items",
+                ] {
+                    if let Some(count) = composition.get(key).and_then(serde_json::Value::as_u64) {
+                        payload["request_composition"][key] = count.into();
+                    }
+                }
+            }
+        }
         self.emit_with_payload(
-            if provider_succeeded { StepEventType::LlmRoundCompleted } else { StepEventType::LlmRoundFailed },
-            serde_json::json!({
-                "model": model,
-                "purpose": purpose,
-                "error_kind": error.kind.as_str(),
-                "failure_stage": if details.as_ref().is_some_and(|value| value.get("provider_terminal").is_some()) { "settlement" } else if dispatch_started { "provider" } else { "admission" },
-                "dispatch_started": dispatch_started,
-                "provider_completed": provider_succeeded,
-                "deadline_phase": phase,
-                "stream_failure_reason": stream_reason,
-                "provider_request_id": provider_request_id,
-                "provider_http_status": provider_http_status,
-                "qualified_usage": usage,
-                "latency_ms": latency_ms,
-            }),
+            if provider_succeeded {
+                StepEventType::LlmRoundCompleted
+            } else {
+                StepEventType::LlmRoundFailed
+            },
+            payload,
         );
     }
 
@@ -977,7 +1023,8 @@ impl StepRecorder {
         self.begin_tool_with_key_and_args_preview(tool_name, call_id, idempotency_key, None);
     }
 
-    /// Record start of a tool execution with idempotency key and argument preview.
+    /// Open a lifecycle slot. Admission, queueing and receipt replay can all
+    /// occur before a transport handoff, which only the route owner can time.
     pub fn begin_tool_with_key_and_args_preview(
         &mut self,
         tool_name: &str,
@@ -1229,7 +1276,15 @@ impl StepRecorder {
         was_cached: bool,
         output: &str,
         execution_fact: Option<&str>,
+        dispatch_started_at_ms: Option<u64>,
     ) {
+        let mut fields = serde_json::Map::new();
+        if let Some(fact) = execution_fact {
+            fields.insert("execution_fact".to_string(), fact.into());
+        }
+        if let Some(started) = dispatch_started_at_ms {
+            fields.insert("dispatch_started_at_ms".to_string(), started.into());
+        }
         self.complete_tool_inner(
             tool_name,
             is_error,
@@ -1239,11 +1294,7 @@ impl StepRecorder {
             Some(call_id),
             args_preview,
             None,
-            execution_fact.map(|fact| {
-                let mut fields = serde_json::Map::new();
-                fields.insert("execution_fact".to_string(), fact.into());
-                fields
-            }),
+            (!fields.is_empty()).then_some(fields),
         );
     }
 
@@ -2082,7 +2133,13 @@ mod tests {
 
         assert!(rec.current_step().is_some());
         assert_eq!(rec.current_step().unwrap().action(), StepAction::Perceive);
-        assert_eq!(rec.events().len(), 1); // StepCreated
+        assert_eq!(rec.events().len(), 2);
+        assert_eq!(rec.events()[0].event_type, StepEventType::StepCreated);
+        assert_eq!(rec.events()[1].event_type, StepEventType::StepStarted);
+        assert_eq!(
+            rec.events()[1].caused_by,
+            vec![rec.events()[0].event_id.clone()]
+        );
     }
 
     #[test]
@@ -2124,6 +2181,8 @@ mod tests {
         .with_details_json(
             serde_json::json!({
                 "deadline": {"phase": "semantic_progress"},
+                "source": "responses",
+                "request_composition": {"conversation_items": 13, "system_bytes": "SECRET", "extra": "SECRET"},
                 "http_status": 200,
                 "partial_reasoning": "SECRET reasoning",
             })
@@ -2141,7 +2200,12 @@ mod tests {
         let payload = failures[0].payload.as_ref().unwrap();
         assert_eq!(payload["error_kind"], "provider_deadline");
         assert_eq!(payload["deadline_phase"], "semantic_progress");
+        assert_eq!(
+            payload["request_composition"],
+            serde_json::json!({"conversation_items": 13})
+        );
         assert_eq!(payload["provider_http_status"], 200);
+        assert!(payload["provider_completed"].is_null());
         assert_eq!(payload["latency_ms"], 41);
         assert!(payload["qualified_usage"].is_null());
         assert!(payload.get("input_tokens").is_none());
@@ -2245,7 +2309,12 @@ mod tests {
 
         let step = rec.current_step().unwrap();
         assert_eq!(step.execution.cursor.phase, StepAction::Plan);
-        assert!(rec.events().len() >= 2); // Created + Started
+        let events = rec.events();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].event_type, StepEventType::StepCreated);
+        assert_eq!(events[1].event_type, StepEventType::StepStarted);
+        assert_eq!(events[2].event_type, StepEventType::StepPlanPrepared);
+        assert_eq!(events[2].payload.as_ref().unwrap()["budget_pressure"], 0.3);
     }
 
     #[test]
@@ -2644,6 +2713,7 @@ mod tests {
             false,
             "file contents",
             None,
+            None,
         );
 
         let last = rec.events().last().unwrap();
@@ -2904,9 +2974,11 @@ mod tests {
             second.current_step().unwrap().step_id(),
             "sess-continued-run-task-2-turn-1-step-1"
         );
-        let created = second.events().last().unwrap();
+        let created = second.events().first().unwrap();
         assert_eq!(created.event_type, StepEventType::StepCreated);
         assert_eq!(created.caused_by, vec![previous_tail]);
+        assert_eq!(second.events()[1].event_type, StepEventType::StepStarted);
+        assert_eq!(second.events()[1].caused_by, vec![created.event_id.clone()]);
         let trace_context = created
             .payload
             .as_ref()
@@ -2939,6 +3011,8 @@ mod tests {
         let mut original =
             StepRecorder::with_persistence_for_run(TEST_USER_ID, "restore-session", "task", "run");
         original.begin_turn_with_context(7, 3);
+        original.begin_llm_round("model", InferencePurpose::PrimaryAgent, "request", 0);
+        original.end_llm_round("model", InferencePurpose::PrimaryAgent, 1, 1, 0, 0, 1);
         original.begin_act_with_slots(vec![ExecutionSlotSpec {
             tool_name: "read_file".into(),
             call_id: "call-1".into(),
@@ -3034,6 +3108,7 @@ mod tests {
         )
         .unwrap();
         assert!(restored.events().is_empty());
+        assert_eq!(restored.provider_requests(), 1);
         assert_eq!(
             serde_json::to_value(restored.current_step()).unwrap(),
             expected_step
@@ -3044,8 +3119,10 @@ mod tests {
             "already-settled step must not emit another terminal"
         );
         restored.begin_turn_with_context(7, 4);
-        let event = restored.events().last().unwrap();
+        let event = restored.events().first().unwrap();
         assert_eq!(event.caused_by, vec![tail]);
+        assert_eq!(restored.events()[1].event_type, StepEventType::StepStarted);
+        assert_eq!(restored.events()[1].caused_by, vec![event.event_id.clone()]);
         assert_eq!(
             event.payload.as_ref().unwrap()["trace_context"]["step_sequence"],
             1
@@ -3242,6 +3319,7 @@ mod tests {
             false,
             "file contents here",
             None,
+            None,
         );
 
         let events = rec.events();
@@ -3299,6 +3377,7 @@ mod tests {
             false,
             "output",
             None,
+            None,
         );
 
         let started_count = rec
@@ -3330,6 +3409,7 @@ mod tests {
             false,
             "a",
             None,
+            None,
         );
         rec.complete_tool_with_result_and_metadata(
             "read_file",
@@ -3340,6 +3420,7 @@ mod tests {
             false,
             "b",
             None,
+            None,
         );
         rec.complete_tool_with_result_and_metadata(
             "read_file",
@@ -3349,6 +3430,7 @@ mod tests {
             5,
             false,
             "c",
+            None,
             None,
         );
 

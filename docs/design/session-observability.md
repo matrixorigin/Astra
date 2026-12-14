@@ -28,6 +28,14 @@ A session should be explainable from durable projections and structured facts.
 Only the run owner publishes a settled run outcome. A root-scoped
 `run_error` is diagnostic evidence while the lifecycle owner settles the
 run; it must not release a Work controller or overwrite a later owner outcome.
+When an inference response was observed, its terminal error can carry bounded
+`provider_http_status`, `provider_request_id`, and `stream_failure_reason`
+facts through live delivery, durable replay, the shared CLI stream consumer,
+and the ordinary previous-run durable event projection. A settlement failure
+keeps these bounded facts alongside its own failure classification.
+These facts describe the observed response, not its cause; an HTTP 200 does not
+prove a streaming response completed. Arbitrary provider messages and response
+bodies are not part of this diagnostic contract.
 If the event channel closes, or the owner's terminal publication grace expires,
 the SSE adapter emits an existing error frame with code
 `stream_observation_interrupted`, kind `stream_transport` and
@@ -52,6 +60,14 @@ outcome or remove a paused run's resume binding. Accounting prefixes expanded fr
 durable terminal have no cursor; only the final owner receipt advances it.
 Interruption and a waiting event with execution_live false remain provisional,
 so a connection loss before the final projection keeps that root attachable.
+
+An incomplete execution can include a bounded public `reason` alongside its
+existing interruption kind. The owner supplies this reason from the observed
+runtime boundary; public messages and resume guidance use it without exposing
+raw provider or runtime diagnostics. A missing remote execution summary leaves
+its model-round count unknown rather than reporting zero, including in local
+interruption records and resume guidance. A forbidden Server response preserves
+the denial without inferring that credentials are invalid.
 
 Work continuation decoders validate Work control envelopes and reject structural
 session identity. The canonical server projector owns the runtime publication
@@ -106,7 +122,11 @@ Progress should be derived from durable events:
 - stream cursor advanced.
 
 The explicit CLI `journal digest` reads the complete authorized profile and
-attached account journals. Its summary keeps separate bounded recent samples
+attached account journals. The digest and session audit include manual
+`compact` and automatic `pipeline_compaction_audit` events in `compact_count`.
+Pressure notices and mirrored step traces do not represent additional
+compactions. The digest shows the strategy, affected items and tokens freed
+when recorded. Its summary keeps separate bounded recent samples
 of tool failures, including child rounds, and conflicting terminal errors.
 Tool samples include names and explicit execution dispositions when known.
 Samples retain exact, bounded producer scope when available; inconsistent or
@@ -152,6 +172,18 @@ observed ring-buffer loss and interrupted flushes per authorized source before
 filtering supplemental events. A missing loss marker does not prove complete
 coverage. Interruption records include the run and producing layer when known;
 older unscoped records remain unattributed.
+
+Long turns retain a bounded window of early and recent diagnostics. Events in
+the middle may be omitted; the first retained event after the gap records the
+number omitted. The first and latest retained traces also mark
+`turn_events_omitted` so remote observers can report known incomplete coverage
+without extra trace writes or queries, even if later traces are shed under
+pressure. This count includes all turn event types, not just trace spans.
+The window is flushed at the existing terminal boundary; an unexpected process
+exit can lose diagnostics that have not yet been flushed.
+Compaction-cascade alerts describe the onset of sustained pressure; repeated
+feedback within the same cascade does not emit the same alert every round.
+Compactions recorded during feedback are evaluated with that feedback snapshot.
 Delegation-group events are not sub-runs. Child model-round token observations
 are reported separately from qualified terminal totals; neither they nor
 model-returned tool requests establish billing or tool execution. Digest tool
@@ -244,6 +276,12 @@ Repeated tool requests can be normal monitoring or verification, including
 when their results change. The existing repetition observation remains
 advisory evidence, subject to the model's configured delivery policy. The
 threshold observation itself does not produce a user warning or pause the run.
+Automatic policy feedback presents bounded heuristic observations and their
+limits, rather than instructing the model to stop searching or synthesize.
+If that auxiliary observation cannot be continued, the runtime discards its
+stale state, records the reason in trace, and exposes an unavailable observation
+through the existing advisory and introspection channels. Tool, permission,
+verification, and run outcome authority remain with their respective owners.
 Tool activity continues on its existing progress path.
 Loop observation counts are not bridge failures: an introspection snapshot
 must not present them as a bridge circuit breaker. Bridge diagnostics are
@@ -259,6 +297,13 @@ a model-authored answer or change the canonical paused/recovery state.
 
 A safe provider recovery publishes its scheduled attempt before waiting again,
 without inventing task progress or adding an assistant-authored history message.
+On Responses disconnects, diagnostics retain a bounded transport reason and
+the provider request ID when available. For a confirmed failed root stream the
+CLI explains that the run stopped and keeps the diagnostic below the next
+action. Run totals require a complete ledger. When only local receipts exist,
+the CLI labels the observed outcomes and makes no claim that every call has
+settled. Without a confirmed terminal the client treats the run as potentially
+active.
 When recovery is exhausted, live and replayed interruption projections carry the
 same provider cause, factual completed-call/checkpoint counts and explicit next
 action. A zero-tool recovery does not erase preceding tool evidence. Selecting a
@@ -348,6 +393,26 @@ A missing terminal receipt preserves known batch
 membership. Callback records without a scheduling observation leave
 the batch fields unset. The digest reports `parallel: null` when it has no
 scheduling evidence.
+
+A step starts before plan preparation. Only distinct `LlmRoundStarted` events
+count as model requests. The recorder carries this count across handoffs.
+One loop iteration can make zero requests or several attempts.
+`ToolCallStarted` opens a lifecycle slot. On actual
+transport handoff the runtime measures dispatch and records
+`dispatch_started_at_ms` with the terminal event. Pre-dispatch delay includes
+preparation and scheduling. A replay or admission rejection has no new
+dispatch. If a route fails before handoff, Explain closes the admission
+with the failure reason and leaves tool execution time unset.
+Edge execution duration comes from the authenticated receipt and
+has no inferred server start offset.
+Summed tool durations may overlap, so neither subtracting them from elapsed
+time nor comparing them with it establishes the dominant phase. Missing or
+unknown execution durations remain unknown.
+
+The turn journal keeps the opening input and applied guidance separately.
+History, timeline and digest order guidance by event index and deduplicate
+by intent ID. The timeline shows each input. A bounded preview shows the
+input count and latest instruction when guidance was applied.
 
 Malformed non-critical stream events should be isolated when possible. Identity or cursor corruption should fail closed with structured error and should not corrupt durable run state.
 
@@ -501,6 +566,91 @@ commit; after those finish, it is released with the request. A still-active
 remote run remains protected by Server session-slot admission. An unconfirmed
 local execution or failed owner cleanup is not treated as a clean stream
 failure and retains its local exclusion until its own authority settles.
+
+During interactive CLI recovery, replayed requests prompt a check of the
+Run's current wait. Child prompts may be absent from the root journal.
+After the first verified attachment, the CLI follows confirmed Session tree
+reads across reconnects and backoff. Ready root frames take priority over
+status checks, so a historical prompt cannot hold up a buffered answer.
+For each observed interaction the CLI compares the Run GET's event count
+minus one with the Session tree's journal watermark. A Run's own status
+that needs no input supersedes waits through that index, even if the
+stream missed the resume. An inherited pause only masks the child's
+status and cannot retire its approval. Later and sibling waits remain visible.
+A confirmed terminal root ends interaction checks, including pending child
+reads, even in a truncated tree. The CLI continues reading the original
+stream for the reply and terminal receipt.
+A `run_resumed` event retires earlier checks for that Run. For child events
+without an index, tree reads that started before the resume are ignored
+for that child.
+The CLI coalesces pending hints by Run within the Session tree limit and
+checks up to two Runs concurrently. Inconclusive reads, overflow and stream
+gaps use the existing Session observer's coalesced refresh.
+
+Confirmed Run totals replace provisional counts on success and failure.
+The footer uses executed calls from a complete tool receipt when available
+and otherwise retains the count observed live.
+When a matching Explain Analyze publication confirms a complete replay,
+the turn footer derives primary and auxiliary usage from the replayed facts.
+The CLI preserves the completed reply, validated tool outcomes and applied
+guidance in the local transcript and journal even if continuation fails.
+Only a matching Server revision can advance the active conversation, with
+the Server's messages and cursor including any compaction.
+
+When the Server definitively rejects a new TUI message because a Run or a
+transient writer still owns the Session, the TUI holds that unadmitted message in
+memory and signals its existing Session observer to refresh. This coalesced wake
+uses the observer's normal rate limit and backoff; it may trigger an additional
+read but adds no separate polling path. The Run tree includes a derived
+`run_execution_active` hint from the same rows: a live executor lease and a
+durable active child still count even when the displayed status is terminal.
+While a message is waiting, a visible active Run triggers a coalesced refresh
+at the normal active-Run interval; without a queued message the existing
+observation cadence is unchanged. An incomplete tree cannot prove the absence
+of an unseen Run. The hint does not cover writers or reservations, and the
+Server still decides admission. A queued input subscribes to confirmed releases
+through the existing scoped observation stream, including when the release races
+the busy response. Other observers do not receive these notices. Admission
+notices and capacity hints use separate bounded buffers for local and peer
+delivery: a lost admission invalidates observation, while a lost capacity hint
+falls back to the existing safety read. There is no ordering guarantee between
+the two types, and a hint cannot grant admission. The first two busy rejections
+can request a coalesced refresh. If a notification is lost, a
+lease expires, or the stream is unavailable, later retries use existing safety
+reads and may wait for the normal 15- or 60-second observation cadence. Each
+retry repeats the existing admission SQL. The release itself adds no SQL, while
+establishing the observation stream and reauthorizing a delivered notice use
+the existing authentication and session-resolution paths. The input remains
+queued until admission, cancellation, or a non-retryable failure. Stopping the
+wait returns it to the composer. A 401 refreshes only the owner bound to the
+rejected bearer. Proven temporary credential and Run-tree failures keep the
+message queued. Native credential rotation uses its existing durable intent.
+Messages queued during an active turn retain that turn's login and Session
+through handoff. If either changes, unsent input is kept for review instead of
+being automatically sent under the replacement authority. A confirmed token
+rotation for the same login continues normally.
+Legacy credentials record the same uncertainty in their existing credential
+file and coordinate refresh across updated processes that share that file. A
+stalled legacy refresh has a bounded HTTP deadline. If its outcome cannot be
+established, it is not replayed and the user must sign in again. Independently
+copied credentials on another machine are outside this local fence. This path
+neither cancels the earlier Run nor
+replays its message or tools. The snapshot is a retry hint, not proof that
+execution or external effects have settled. A lost executor stream is not
+reattached by this mechanism. For restored Sessions, a rejected stale cursor
+uses the existing continuation refresh before retry; that cold path reads the
+canonical history from the Server.
+
+When a credential file is temporarily locked before a TUI turn starts, the
+already-bound login is retained while its credential is checked without
+blocking the terminal. The pending input remains in memory and retries after
+the lock becomes available; the user can continue typing or stop the wait. A
+stopped wait restores the unsent input. A replacement login is not adopted by
+that pending turn, even when it belongs to the same account. Before refresh
+dispatch, cancelling a credential read does not leave a worker waiting on the
+file lock. An already dispatched refresh retains its settlement owner. The
+same wait covers a sign-in connection failure that proves the refresh request
+did not reach its issuer; an unconfirmed refresh is never retried.
 
 CLI stream output, live guidance, and tool lifecycle events share their
 delivery order. If an observer remains unable to receive events, the client

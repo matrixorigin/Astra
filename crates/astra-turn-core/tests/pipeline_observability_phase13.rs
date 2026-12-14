@@ -88,6 +88,7 @@ fn cascade_responder_emits_alert() {
     stats.record_compaction(3000);
     stats.turns_executed = 6;
     stats.record_compaction(2000);
+    stats.turns_executed = 7;
 
     let feedback = ContextFeedback::from_usage(0, 800, 200, 300, false);
     let recovery = RecoveryState::default();

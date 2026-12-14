@@ -165,12 +165,13 @@ impl InjectionPreviews<'_> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnTiming {
     pub turn: u32,
-    pub context_assembly_ms: u64,
-    /// Time to first LLM token (ms). Measures server responsiveness.
-    pub ttft_ms: u64,
-    /// Total LLM round-trip time including full stream (ms).
-    pub llm_total_ms: u64,
-    pub tool_execution_ms: u64,
+    pub context_assembly_ms: Option<u64>,
+    /// Time from the turn's start to the first observed model output.
+    pub ttft_ms: Option<u64>,
+    /// Sum of observed provider-attempt durations, excluding preparation.
+    pub llm_total_ms: Option<u64>,
+    /// Sum of known tool-call durations; concurrent calls can overlap.
+    pub tool_execution_ms: Option<u64>,
     pub total_ms: u64,
 }
 

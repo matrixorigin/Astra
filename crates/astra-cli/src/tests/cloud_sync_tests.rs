@@ -2119,7 +2119,6 @@ async fn delayed_post_auth_sync_preserves_local_choices_and_merges_untouched_pre
             get(|| async {
                 Json(json!({"preferences":[
                     {"key":"explain_mode","value":"verbose"},
-                    {"key":"auto_memory_enabled","value":"true"},
                     {"key":"notifications_enabled","value":"true"},
                     {"key":"notification_method","value":"auto"},
                     {"key":"notification_threshold_secs","value":"99"}
@@ -2183,12 +2182,11 @@ async fn delayed_post_auth_sync_preserves_local_choices_and_merges_untouched_pre
     // exercise ABA: value equality alone must not erase explicit local intent.
     state.set_explain_mode(crate::ExplainMode::On);
     state.set_explain_mode(crate::ExplainMode::Off);
-    state.auto_memory_enabled = false;
     state.notifications_enabled = false;
     state.notification_method = crate::cli::notifications::NotificationMethod::Bell;
     cloud_sync::apply_post_auth_cloud_resync(None, &mut state, result, &baseline);
     assert_eq!(state.explain, crate::ExplainMode::Off);
-    assert!(!state.auto_memory_enabled && !state.notifications_enabled);
+    assert!(!state.notifications_enabled);
     assert_eq!(
         state.notification_method,
         crate::cli::notifications::NotificationMethod::Bell
@@ -2211,7 +2209,7 @@ async fn delayed_post_auth_sync_preserves_local_choices_and_merges_untouched_pre
     let prepared = cloud_sync::prepare_post_auth_cloud_resync(&owner).await;
     cloud_sync::apply_post_auth_cloud_resync(None, &mut state, prepared, &baseline);
     assert_eq!(state.explain, crate::ExplainMode::Verbose);
-    assert!(state.auto_memory_enabled && state.notifications_enabled);
+    assert!(state.notifications_enabled);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while SyncOutboxStore::local().status().unwrap().acked < 3 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;

@@ -4,10 +4,8 @@
 // 1. Business type → encode → Memoria payload structure
 // 2. Memoria response → decode → category identification
 // 3. Extraction response → parse → encode → batch payload
-// 4. Memory taxonomy prompt generation has independent encoding contracts
-// 5. Quality gate filters extraction output correctly
 
-use astra_prompts::memory_types::{self, MemoryCategory, MemoryPromptMode};
+use astra_prompts::memory_types::{self, MemoryCategory};
 
 // ── 1. Encode → Memoria payload roundtrip ─────────────────────────────────
 
@@ -172,75 +170,6 @@ fn extraction_to_batch_payload_full_pipeline() {
     assert_eq!(batch[3]["trust_tier"], "T2");
 }
 
-// ── 4. System prompt type taxonomy contract ──────────────────────────────
-
-// The memory taxonomy / memory-rules block used to be inlined into the
-// system prompt by `tool_conditional_section`; commit a1187f76 emptied
-// that emitter (tool descriptions already carry per-tool guidance) so
-// these tests now pin `memory_types::build_memory_prompt` directly,
-// which remains the single source of truth for the block and is still
-// reachable by any caller that wants to inject the taxonomy explicitly.
-
-#[test]
-fn full_mode_prompt_exercises_all_business_types() {
-    let prompt = memory_types::build_memory_prompt(MemoryPromptMode::Full);
-
-    // All 4 user-facing types present in taxonomy
-    assert!(prompt.contains("<name>user</name>"));
-    assert!(prompt.contains("<name>feedback</name>"));
-    assert!(prompt.contains("<name>project</name>"));
-    assert!(prompt.contains("<name>reference</name>"));
-
-    // Concrete examples (not vague instructions)
-    assert!(prompt.contains("data scientist"));
-    assert!(prompt.contains("don't mock the database"));
-    assert!(prompt.contains("merge freeze"));
-    assert!(prompt.contains("Linear project"));
-
-    // Anti-requirements: NO hardcoded trigger keywords
-    assert!(!prompt.contains("### Triggers:"));
-    assert!(!prompt.contains("关注|跟踪|留意"));
-
-    // What NOT to save
-    assert!(prompt.contains("derivable from the codebase"));
-    assert!(prompt.contains("git log"));
-
-    // Deduplication + staleness
-    assert!(prompt.contains("memory(action=update"));
-    assert!(prompt.contains("outdated"));
-}
-
-#[test]
-fn minimal_mode_prompt_omits_taxonomy() {
-    let prompt = memory_types::build_memory_prompt(MemoryPromptMode::Minimal);
-
-    assert!(prompt.contains("Memory Rules"));
-    assert!(!prompt.contains("<types>"));
-    assert!(!prompt.contains("What NOT to save"));
-}
-
-#[test]
-fn none_mode_prompt_is_empty() {
-    let prompt = memory_types::build_memory_prompt(MemoryPromptMode::None);
-    assert!(prompt.is_empty());
-}
-
-// ── 5. Quality gate integration ──────────────────────────────────────────
-
-// ── 6. Prompt builder vs memory_types consistency ────────────────────────
-
-#[test]
-fn prompt_builder_modes_match_memory_types_module() {
-    let none = memory_types::build_memory_prompt(MemoryPromptMode::None);
-    let minimal = memory_types::build_memory_prompt(MemoryPromptMode::Minimal);
-    let full = memory_types::build_memory_prompt(MemoryPromptMode::Full);
-
-    assert!(none.is_empty());
-    assert!(minimal.len() < full.len());
-    assert!(full.contains("<types>"));
-    assert!(!minimal.contains("<types>"));
-}
-
 // ── 7. V2 readiness ─────────────────────────────────────────────────────
 
 #[test]
@@ -257,65 +186,4 @@ fn v2_tag_names_are_unique() {
     let tags: Vec<&str> = MemoryCategory::ALL.iter().map(|c| c.v2_tag()).collect();
     let unique: std::collections::HashSet<&&str> = tags.iter().collect();
     assert_eq!(tags.len(), unique.len(), "V2 tags must be unique");
-}
-
-// ── 8. Boundary conditions ──────────────────────────────────────────────
-
-// ── 9. Journal event structure ─────────────────────────────────────────
-
-#[test]
-fn session_memory_extraction_journal_event_structure() {
-    let breadcrumbs = astra_services::session_journal::SessionMemoryExtractionBreadcrumbs {
-        messages_count: Some(7),
-        selector_model: Some("test-selector".to_string()),
-        attempt: Some(1),
-        llm_reason: None,
-        llm_detail: None,
-        persist_detail: None,
-    };
-    let evt = astra_services::session_journal::JournalEvent::session_memory_extraction(
-        Some("sess-42"),
-        3,
-        1200,
-        astra_services::session_journal::SessionMemoryExtractionOutcome::Extracted {
-            source: astra_services::session_journal::SessionMemoryExtractionSource::Llm,
-            bytes_written: 2048,
-        },
-        &breadcrumbs,
-    );
-
-    assert_eq!(
-        evt.event_type,
-        astra_services::session_journal::JournalEventType::SessionMemoryExtraction
-    );
-    assert_eq!(evt.turn, Some(3));
-    assert_eq!(evt.duration_ms, Some(1200));
-    assert_eq!(evt.session_id.as_deref(), Some("sess-42"));
-
-    let meta = evt.metadata.as_ref().unwrap();
-    assert_eq!(meta["outcome"], "extracted");
-    assert_eq!(meta["source"], "llm");
-    assert_eq!(meta["bytes_written"], 2048);
-    assert_eq!(meta["messages_count"], 7);
-    assert_eq!(meta["selector_model"], "test-selector");
-    assert_eq!(meta["attempt"], 1);
-}
-
-#[test]
-fn session_memory_extraction_journal_event_skipped() {
-    let breadcrumbs =
-        astra_services::session_journal::SessionMemoryExtractionBreadcrumbs::default();
-    let evt = astra_services::session_journal::JournalEvent::session_memory_extraction(
-        Some("sess-42"),
-        5,
-        0,
-        astra_services::session_journal::SessionMemoryExtractionOutcome::Skipped {
-            reason: astra_services::session_journal::SessionMemoryExtractionSkipReason::NoGrowth,
-        },
-        &breadcrumbs,
-    );
-
-    let meta = evt.metadata.as_ref().unwrap();
-    assert_eq!(meta["outcome"], "skipped");
-    assert_eq!(meta["reason"], "no_growth");
 }

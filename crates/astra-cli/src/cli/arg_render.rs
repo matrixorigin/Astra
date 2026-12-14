@@ -6,8 +6,7 @@
 
 use crate::cli::cli_config::cli_args::{
     AgentArgs, AgentSubcommand, BugArgs, BugSubcommand, DebugArgs, DiffArgs, DiffSubcommand,
-    GrepArgs, GrepSubcommand, MemoryArgs, MemorySubcommand, PermissionsArgs, PermissionsSubcommand,
-    ReviewArgs, ReviewSubcommand,
+    GrepArgs, GrepSubcommand, PermissionsArgs, PermissionsSubcommand, ReviewArgs, ReviewSubcommand,
 };
 
 /// Prepend optional system instructions to a user message.
@@ -21,36 +20,6 @@ pub(crate) fn apply_system_prompt(message: &str, system_prompt: Option<&str>) ->
 /// Join a slice of words with space separators.
 pub(crate) fn join_words(words: &[String]) -> String {
     words.join(" ")
-}
-
-/// Render [`MemoryArgs`] back into a stable textual argument list.
-pub(crate) fn render_memory_args(args: &MemoryArgs) -> String {
-    match &args.command {
-        None => String::new(),
-        Some(MemorySubcommand::List(cmd)) => {
-            let mut parts = Vec::new();
-            if let Some(ty) = &cmd.memory_type {
-                parts.push(format!("--type {ty}"));
-            }
-            if cmd.limit != 20 {
-                parts.push(format!("--limit {}", cmd.limit));
-            }
-            if parts.is_empty() {
-                String::new()
-            } else {
-                parts.join(" ")
-            }
-        }
-        Some(MemorySubcommand::Search(cmd)) => format!("search {}", join_words(&cmd.query)),
-        Some(MemorySubcommand::Show(cmd)) => format!("show {}", cmd.memory_id),
-        Some(MemorySubcommand::Forget(cmd)) => {
-            if let Some(reason) = &cmd.reason {
-                format!("forget {} --reason {}", cmd.memory_id, reason)
-            } else {
-                format!("forget {}", cmd.memory_id)
-            }
-        }
-    }
 }
 
 /// Render [`ReviewArgs`] back into a stable textual argument list.

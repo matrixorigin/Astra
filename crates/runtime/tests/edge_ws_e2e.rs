@@ -2023,7 +2023,8 @@ async fn saturated_settlement_leaves_work_pending_and_allows_reconnect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn slow_sockets_do_not_block_an_independent_edge() {
     let dispatch = Arc::new(TestEdgeDispatch::default());
-    let (addr, _state, server) = spawn_test_server_with_dispatch(Some(dispatch.clone())).await;
+    let (addr, _state, server) =
+        spawn_test_server_with_services(Some(dispatch.clone()), None, Some(16 * 1024)).await;
     // Leave one owner for each slow relay and the healthy peer.
     let owner_pressure = dispatch
         .limits

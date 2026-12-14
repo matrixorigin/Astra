@@ -198,6 +198,11 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
             "cache_creation_tokens": usage.map(|usage| usage.cache_creation_tokens),
             "output_tokens": usage.map(|usage| usage.output_tokens),
         }),
+        StreamEvent::RecoveredRequestContext { window, usage } => serde_json::json!({
+            "type": "recovered_request_context",
+            "window": window,
+            "usage": usage,
+        }),
         StreamEvent::RuntimeFeedback(frame) => serde_json::json!({
             "type": "runtime_feedback",
             "runtime_feedback": frame,
@@ -208,6 +213,12 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
         } => {
             serde_json::json!({"type": "token", "model_item_id": model_item_id, "text": text})
         }
+        StreamEvent::RecoveredAnswer {
+            model_item_id,
+            text,
+        } => serde_json::json!({
+            "type": "text_done", "model_item_id": model_item_id, "full_text": text,
+        }),
         StreamEvent::Thinking(active) => {
             serde_json::json!({"type": "thinking", "active": active})
         }
@@ -416,6 +427,13 @@ fn event_to_json(event: &StreamEvent, owner: &StreamEventOwner) -> String {
             }
             value
         }
+        StreamEvent::ExplainAnalyzeRecovery {
+            events, complete, ..
+        } => serde_json::json!({
+            "type": "explain_analyze_snapshot",
+            "events": events,
+            "delivery_degraded": !complete,
+        }),
         StreamEvent::ExplainAnalyzeSnapshot {
             events,
             delivery_degraded,

@@ -96,7 +96,6 @@
 //! | Writer                          | Layers emitted          | Abstract source                                                                                                       |
 //! | ------------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------- |
 //! | `memoria_compact.rs`            | abstract + detail       | LLM-synthesized in the same call that produces the compacted block. Prompt asks for "one-line topic < 150 chars".     |
-//! | `session_end_governance.rs`     | abstract + overview + detail | Deterministic from section counts, e.g. `"Session <sid>: N corrections, M learnings, K decisions"`. No extra LLM call. |
 //! | Short structural facts (pref, task, plan, insight) | abstract only | The fact *is* the abstract. Writer rejects its own input if it would exceed `ABSTRACT_MAX_CHARS`.             |
 //! | External/unstructured           | abstract only           | Writer synthesizes via simple heuristic (first sentence, trimmed, padded if < MIN). If even that fails, the write is refused at L2 — we do not ship unsynthesized content into the compact view. |
 //!
@@ -175,19 +174,6 @@ pub const NS_KNOWLEDGE: &str = "knowledge";
 pub const NS_LESSON: &str = "lesson";
 pub const NS_FEEDBACK: &str = "feedback";
 pub const NS_SESSION: &str = "session";
-
-/// Returns `true` when `content` is a `[@session/…]` tagged memory entry.
-///
-/// Session-namespace entries are injected through a dedicated session-memory
-/// lane rather than generic cross-session recall. Both the memory prefetch
-/// filter and the assembly-trace builder use this check so entries don't
-/// leak into the prompt through the wrong channel.
-///
-/// Uses `MemoryEntry::parse` as the sole schema boundary. Malformed rows are
-/// not granted namespace semantics by a textual prefix.
-pub fn is_session_namespace_memory(content: &str) -> bool {
-    MemoryEntry::parse(content).is_some_and(|entry| entry.ns == NS_SESSION)
-}
 
 // ── Status values ────────────────────────────────────────────────
 pub const ST_PENDING: &str = "pending";

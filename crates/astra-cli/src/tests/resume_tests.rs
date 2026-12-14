@@ -571,6 +571,7 @@ async fn server_restore_real_turn_keeps_rollback_checkpoint_and_journal_on_local
                     profile: None,
                     admission: None,
                     post_commit_tx: None,
+                    run_observer: None,
                     explain_analyze_terminal_degraded: None,
                 },
                 &mut ui,

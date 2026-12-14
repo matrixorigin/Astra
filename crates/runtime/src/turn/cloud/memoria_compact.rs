@@ -5,19 +5,33 @@
 //!
 //! Architecture:
 //! ```text
-//! 1. Messages exceed budget threshold
-//! 2. Retrieve typed current-session memory as separate runtime context
-//! 3. Truncate old messages (keep recent turns)
-//! 4. Return a validated summary candidate; the existing canonical owner commits it
+//! 1. Retrieve eligible working memory as separate runtime context.
+//! 2. Reserve its token cost before reducing duplicate or superseded inputs.
+//! 3. If needed, return a summary candidate for the canonical owner.
 //! ```
 
 use serde_json::{Value, json};
 
-use super::compaction::CompactResult;
-use super::compaction::compact_tiered_impl;
+use super::compaction::{
+    CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl,
+    prepare_conversation_summary, summary_spill_count,
+};
 use crate::prompts::{CompactConfig, CompactionTier};
-use astra_text_utils::str_preview::truncate_str;
+use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
+use astra_turn_core::cloud::history_summary::{history_summary_message, history_summary_text};
 use astra_turn_core::cloud_summary::SummaryLlmClient;
+
+/// Bind the configured provider to the authenticated owner and Session.
+/// A failed binding must never fall back to another account.
+pub(crate) fn bind_session_memory(
+    provider: &std::sync::Arc<dyn astra_memoria::MemoriaPort>,
+    user_id: &str,
+    session_id: &str,
+) -> Option<std::sync::Arc<dyn astra_memoria::MemoriaPort>> {
+    provider.bind_session(user_id, session_id).map_err(|error| {
+        tracing::warn!(user_id, session_id, error = %error, "memory provider scope binding failed");
+    }).ok()
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -30,7 +44,7 @@ pub struct MemoriaCompactConfig {
     pub min_tokens_for_retrieval: usize,
     /// Maximum memories to retrieve for context.
     pub max_memories: usize,
-    /// Maximum prompt tokens reserved for non-snapshot working memories.
+    /// Maximum prompt tokens reserved for working memories.
     pub max_memory_tokens: usize,
 }
 
@@ -47,99 +61,31 @@ impl Default for MemoriaCompactConfig {
 /// Parameters for a single compaction invocation.
 #[derive(Debug, Clone)]
 pub struct MemoriaCompactParams {
-    /// Total character budget for output messages.
-    pub budget_chars: usize,
-    /// Characters to keep from recent messages (high priority).
-    pub keep_chars: usize,
+    /// Input tokens available to history and retrieved working memory.
+    pub budget_tokens: usize,
     /// Compaction tier (affects aggressiveness).
     pub tier: CompactionTier,
     /// Number of recent turns to preserve.
     pub keep_recent_turns: usize,
-    /// Current token count before compaction.
-    pub current_tokens: usize,
-    /// Optional session facts for facts-first compaction (L1a ground truth).
-    /// When present, `build_facts_first_injection()` is used as the primary
-    /// memory context, with Memoria narrative as supplement.
-    pub session_facts: Option<astra_turn_types::session_facts::SessionFacts>,
+    /// Measured system and tool schema cost for retrieval eligibility.
+    pub fixed_tokens: usize,
 }
 
 impl Default for MemoriaCompactParams {
     fn default() -> Self {
         Self {
-            budget_chars: 0,
-            keep_chars: 0,
+            budget_tokens: 0,
             tier: CompactionTier::Normal,
             keep_recent_turns: 0,
-            current_tokens: 0,
-            session_facts: None,
+            fixed_tokens: 0,
         }
     }
 }
 
 pub use astra_memoria::{
     MemoriaMemory, MemoriaOperationError, MemoriaPort, MemoriaToolTransport, MemoryScope,
-    ReflectCandidate, ReflectSummary, confirmed_memory_id, parse_reflect_candidates,
-    parse_reflect_summary, validate_attested_strict_recall_payload, validate_strict_memories,
+    confirmed_memory_id, validate_attested_strict_recall_payload, validate_strict_memories,
 };
-
-fn cross_session_abstract(prefix: &str, evidence: &str) -> String {
-    let evidence = evidence
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or(evidence)
-        .trim()
-        .trim_start_matches(['-', '*', '#', ' ']);
-    let mut abstract_text = format!("{prefix}: {evidence}")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if abstract_text.chars().count() < astra_prompts::memory_proto::ABSTRACT_MIN_CHARS {
-        abstract_text.push_str(" — retained cross-session evidence");
-    }
-    if abstract_text.chars().count() > astra_prompts::memory_proto::ABSTRACT_MAX_CHARS {
-        abstract_text = abstract_text
-            .chars()
-            .take(astra_prompts::memory_proto::ABSTRACT_MAX_CHARS - 1)
-            .collect::<String>();
-        abstract_text.push('…');
-    }
-    abstract_text
-}
-
-/// Encode the canonical typed episode for every Memoria transport.
-pub fn encode_episode_memory(session_id: &str, overview: &str) -> String {
-    let goal = overview
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Goal: "))
-        .unwrap_or_else(|| overview.lines().next().unwrap_or(overview));
-    let abstract_text = cross_session_abstract(&format!("Session {session_id}"), goal);
-    astra_prompts::memory_proto::MemoryEntry::new_layered(
-        astra_prompts::memory_proto::NS_EPISODE,
-        astra_prompts::memory_proto::ST_SUMMARY,
-        &abstract_text,
-        Some(overview.trim()),
-        None,
-    )
-    .encode()
-}
-
-/// Encode the canonical typed semantic scene for every Memoria transport.
-pub fn encode_scene_memory(signal: &str, summary: &str) -> String {
-    let prefix = if signal.trim().is_empty() {
-        "Recurring cross-session pattern".to_string()
-    } else {
-        format!("Recurring pattern {}", signal.trim())
-    };
-    let abstract_text = cross_session_abstract(&prefix, summary);
-    astra_prompts::memory_proto::MemoryEntry::new_layered(
-        astra_prompts::memory_proto::NS_INSIGHT,
-        astra_prompts::memory_proto::ST_AUTO,
-        &abstract_text,
-        Some(summary.trim()),
-        None,
-    )
-    .encode()
-}
 
 // ---------------------------------------------------------------------------
 // HTTP Client Implementation
@@ -154,45 +100,21 @@ pub struct HttpMemoriaPort {
     owner_user_id: Option<String>,
     owner_binding_required: bool,
     owner_scoped_master: bool,
-    durable_main_branch: bool,
 }
 
 impl HttpMemoriaPort {
-    /// Durable receipts use main, independently of a user's Memoria checkout.
-    pub(crate) fn for_durable_session(mut self) -> Self {
-        self.durable_main_branch = true;
-        self
-    }
-
-    /// Unlike top-k recall, a destructive plan requires evidence that every
-    /// page was read. Overflow or an invalid pagination envelope fails closed.
-    pub(crate) async fn retrieve_scoped_inventory(
-        &self,
-        session_id: &str,
-        max_memories: usize,
-        memory_types: &[&str],
-    ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        self.list_scoped_typed(session_id, max_memories, memory_types, true)
-            .await
-    }
-
     async fn list_scoped_typed(
         &self,
         session_id: &str,
         top_k: usize,
         memory_types: &[&str],
-        complete_inventory: bool,
     ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
         let user_id = self.owner_user_id.as_deref().ok_or_else(|| {
             "typed Memoria retrieve requires an authenticated owner binding".to_string()
         })?;
         let scope = astra_memoria::MemoryScope::new(user_id, session_id)?;
         if top_k == 0 {
-            return if complete_inventory {
-                Err("finalization inventory requires a positive bound".into())
-            } else {
-                Ok(Vec::new())
-            };
+            return Ok(Vec::new());
         }
         let url = format!("{}/v1/memories", self.base_url.trim_end_matches('/'));
         let requested_types: Vec<Option<&str>> = if memory_types.is_empty() {
@@ -208,11 +130,7 @@ impl HttpMemoriaPort {
             loop {
                 let remaining = top_k - memories.len();
                 if remaining == 0 {
-                    return if complete_inventory {
-                        Err("finalization snapshot exceeds bounded inventory".into())
-                    } else {
-                        Ok(memories)
-                    };
+                    return Ok(memories);
                 }
                 let limit = remaining.min(500).to_string();
                 let mut query = vec![
@@ -226,7 +144,7 @@ impl HttpMemoriaPort {
                     query.push(("cursor", cursor));
                 }
                 let resp = self
-                    .request(reqwest::Method::GET, &url, None)?
+                    .request(reqwest::Method::GET, &url)?
                     .query(&query)
                     .send()
                     .await
@@ -244,7 +162,7 @@ impl HttpMemoriaPort {
                 }
                 let next = match data.get("next_cursor") {
                     Some(Value::Null) => None,
-                    None if !complete_inventory => None,
+                    None => None,
                     Some(Value::String(next))
                         if next.len() == 32
                             && next.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -278,84 +196,11 @@ impl HttpMemoriaPort {
         Ok(memories)
     }
 
-    fn scoped_body(&self, mut body: Value) -> Value {
-        if self.durable_main_branch {
-            body["branch"] = json!("main");
-        }
-        body
-    }
-
     pub(crate) fn from_transport(transport: MemoriaToolTransport) -> Self {
         let mut client = Self::new(transport.base_url, transport.credential)
             .with_owner_user_id(transport.owner_user_id);
         client.owner_scoped_master = transport.owner_scoped_master;
         client
-    }
-
-    pub(crate) async fn delete_confirmed_or_absent(&self, memory_id: &str) -> Result<(), String> {
-        astra_memoria::validate_memory_id(memory_id)?;
-        let encoded =
-            percent_encoding::utf8_percent_encode(memory_id, percent_encoding::NON_ALPHANUMERIC);
-        let url = format!(
-            "{}/v1/memories/{encoded}",
-            self.base_url.trim_end_matches('/')
-        );
-        let response = self
-            .request(reqwest::Method::DELETE, &url, None)?
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
-        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
-            Ok(())
-        } else {
-            Err(self.status_error("delete", response.status()))
-        }
-    }
-
-    /// Dedicated endpoint makes old backends fail before any write. The
-    /// deterministic receipt also rejects incompatible/mixed-version routing.
-    pub(crate) async fn store_idempotent(
-        &self,
-        content: &str,
-        memory_type: &str,
-        session_id: &str,
-        trust_tier: &str,
-        key: &str,
-    ) -> Result<String, String> {
-        use sha2::{Digest, Sha256};
-        let owner = self
-            .owner_user_id
-            .as_deref()
-            .ok_or("idempotent write requires an owner")?;
-        let identity = json!(["memoria.store.v1", owner, "main", key]);
-        let digest =
-            Sha256::digest(serde_json::to_vec(&identity).map_err(|error| error.to_string())?);
-        let expected: String = digest[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let url = format!(
-            "{}/v1/memories/idempotent",
-            self.base_url.trim_end_matches('/')
-        );
-        let response = self
-            .request(reqwest::Method::POST, &url, None)?
-            .json(
-                &json!({"content": content, "memory_type": memory_type, "session_id": session_id,
-                "trust_tier": trust_tier, "idempotency_key": key, "branch": "main"}),
-            )
-            .send()
-            .await
-            .map_err(|error| format!("idempotent memory store failed: {error}"))?;
-        if !response.status().is_success() {
-            return Err(self.status_error("idempotent store", response.status()));
-        }
-        let payload: Value = response.json().await.map_err(|error| error.to_string())?;
-        let id = confirmed_memory_id(&payload)?;
-        if id != expected {
-            return Err("memory backend returned an incompatible idempotency receipt".into());
-        }
-        Ok(id)
     }
 
     pub fn new(base_url: String, api_key: String) -> Self {
@@ -372,7 +217,6 @@ impl HttpMemoriaPort {
             owner_user_id: None,
             owner_binding_required: false,
             owner_scoped_master: false,
-            durable_main_branch: false,
         }
     }
 
@@ -407,25 +251,14 @@ impl HttpMemoriaPort {
         &self,
         method: reqwest::Method,
         url: &str,
-        requested_owner: Option<&str>,
     ) -> Result<reqwest::RequestBuilder, String> {
-        let requested_owner = requested_owner
-            .filter(|owner| !owner.is_empty())
-            .map(|owner| astra_memoria::MemoryScope::new(owner, "transport-owner"))
-            .transpose()?
-            .map(|scope| scope.user_id);
         let bound_owner = self
             .owner_user_id
             .as_deref()
             .map(|owner| astra_memoria::MemoryScope::new(owner, "transport-owner"))
             .transpose()?
             .map(|scope| scope.user_id);
-        if let (Some(bound), Some(requested)) = (bound_owner.as_deref(), requested_owner.as_deref())
-            && bound != requested
-        {
-            return Err("memory_scope_violation: requested owner differs from bound owner".into());
-        }
-        let owner = requested_owner.as_deref().or(bound_owner.as_deref());
+        let owner = bound_owner.as_deref();
         if self.owner_binding_required && owner.is_none() {
             return Err(
                 "Memoria master-key data request requires an authenticated owner binding".into(),
@@ -436,7 +269,7 @@ impl HttpMemoriaPort {
         } else {
             "Bearer"
         };
-        let mut request = self
+        let request = self
             .http
             .request(method, url)
             .header(
@@ -444,9 +277,6 @@ impl HttpMemoriaPort {
                 format!("{authorization_scheme} {}", self.api_key),
             )
             .header("X-Memoria-Tool", "astra");
-        if self.durable_main_branch {
-            request = request.query(&[("branch", "main")]);
-        }
         Ok(match owner {
             Some(owner) => request.header("X-User-Id", owner),
             None => request,
@@ -454,16 +284,6 @@ impl HttpMemoriaPort {
     }
 
     fn status_error(&self, operation: &str, status: reqwest::StatusCode) -> String {
-        if operation == "idempotent store"
-            && matches!(
-                status,
-                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
-            )
-        {
-            return format!(
-                "Memoria {operation} HTTP {status}: this backend does not provide the required idempotent write endpoint; upgrade Memoria before retrying session memory maintenance"
-            );
-        }
         if self.owner_scoped_master && status == reqwest::StatusCode::UNAUTHORIZED {
             return format!(
                 "Memoria {operation} HTTP {status}: owner-scoped authentication failed; verify MEMORIA_MASTER_KEY and upgrade Memoria to a version that supports the Memoria-Owner authorization scheme"
@@ -589,7 +409,7 @@ impl UserScopedMemoriaPort {
 
     // Compound operations check independent grants against one fresh identity
     // and workspace resolution. No grant or transport is cached between calls.
-    async fn transport_for_operations(
+    pub(crate) async fn transport_for_operations(
         &self,
         operations: &[bool],
     ) -> Result<MemoriaToolTransport, MemoriaOperationError> {
@@ -637,34 +457,15 @@ impl UserScopedMemoriaPort {
         }
     }
 
-    async fn client(
-        &self,
-        write: bool,
-    ) -> Result<(HttpMemoriaPort, String), MemoriaOperationError> {
-        let transport = self.transport(write).await?;
-        let owner_user_id = transport.owner_user_id.clone();
-        // This client is always owner-bound; unbound self-hosted templates
-        // continue to use HttpMemoriaPort::self_hosted and require bind_owner.
-        Ok((HttpMemoriaPort::from_transport(transport), owner_user_id))
+    async fn read_client(&self) -> Result<HttpMemoriaPort, MemoriaOperationError> {
+        Ok(HttpMemoriaPort::from_transport(
+            self.transport(false).await?,
+        ))
     }
 }
 
 #[async_trait::async_trait]
 impl MemoriaPort for UserScopedMemoriaPort {
-    async fn admits_operation(&self, write: bool) -> Result<bool, String> {
-        Ok(
-            match select_memoria_authority(
-                self.resolver
-                    .resolve_runtime_for_session(self.owner_user_id()?, self.session_id.as_deref())
-                    .await?,
-                self.self_hosted_fallback.is_some(),
-            ) {
-                MemoriaAuthoritySelection::Scoped(credential) => credential.access.allows(write),
-                MemoriaAuthoritySelection::SelfHosted => true,
-                MemoriaAuthoritySelection::Disabled => false,
-            },
-        )
-    }
     fn bind_owner(&self, user_id: &str) -> Result<std::sync::Arc<dyn MemoriaPort>, String> {
         if self
             .owner_user_id
@@ -724,30 +525,6 @@ impl MemoriaPort for UserScopedMemoriaPort {
             .map_err(|error| error.to_string())
     }
 
-    async fn resolve_observer_transport(&self) -> Result<Option<MemoriaToolTransport>, String> {
-        match self.transport(true).await {
-            Ok(transport) => Ok(Some(transport)),
-            Err(MemoriaOperationError::Disabled(_)) => Ok(None),
-            Err(error) => Err(error.to_string()),
-        }
-    }
-
-    async fn retrieve_for_prompt(
-        &self,
-        query: &str,
-        user_id: &str,
-        session_id: &str,
-        top_k: usize,
-    ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        if user_id != self.owner_user_id()? {
-            return Err("memory_scope_violation: requested owner differs from bound owner".into());
-        }
-        let (client, memoria_user_id) = self.client(false).await?;
-        client
-            .retrieve_for_prompt(query, &memoria_user_id, session_id, top_k)
-            .await
-    }
-
     async fn retrieve_ext(
         &self,
         query: &str,
@@ -755,9 +532,8 @@ impl MemoriaPort for UserScopedMemoriaPort {
         top_k: usize,
         filter_session: bool,
     ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        self.client(false)
+        self.read_client()
             .await?
-            .0
             .retrieve_ext(query, session_id, top_k, filter_session)
             .await
     }
@@ -769,107 +545,9 @@ impl MemoriaPort for UserScopedMemoriaPort {
         top_k: usize,
         memory_types: &[&str],
     ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        self.client(false)
+        self.read_client()
             .await?
-            .0
             .retrieve_scoped_typed(query, session_id, top_k, memory_types)
-            .await
-    }
-
-    async fn store(
-        &self,
-        content: &str,
-        memory_type: &str,
-        session_id: Option<&str>,
-        trust_tier: Option<&str>,
-    ) -> Result<String, String> {
-        self.client(true)
-            .await
-            .map_err(|error| error.to_string())?
-            .0
-            .store(content, memory_type, session_id, trust_tier)
-            .await
-    }
-
-    async fn purge_working(&self, session_id: &str) -> Result<u64, String> {
-        self.client(true)
-            .await
-            .map_err(|error| error.to_string())?
-            .0
-            .purge_working(session_id)
-            .await
-    }
-
-    async fn purge_memory_types(
-        &self,
-        session_id: &str,
-        memory_types: &[&str],
-    ) -> Result<u64, String> {
-        self.client(true)
-            .await
-            .map_err(|error| error.to_string())?
-            .0
-            .purge_memory_types(session_id, memory_types)
-            .await
-    }
-
-    async fn delete(&self, memory_id: &str) -> Result<(), String> {
-        self.client(true)
-            .await
-            .map_err(|error| error.to_string())?
-            .0
-            .delete(memory_id)
-            .await
-    }
-
-    async fn store_episode(&self, session_id: &str, overview: &str) -> Result<String, String> {
-        self.client(true)
-            .await
-            .map_err(|error| error.to_string())?
-            .0
-            .store_episode(session_id, overview)
-            .await
-    }
-
-    async fn store_scene(
-        &self,
-        session_id: &str,
-        signal: &str,
-        summary: &str,
-    ) -> Result<String, String> {
-        self.client(true)
-            .await
-            .map_err(|error| error.to_string())?
-            .0
-            .store_scene(session_id, signal, summary)
-            .await
-    }
-
-    async fn reflect_session(
-        &self,
-        session_id: &str,
-        force: bool,
-    ) -> Result<ReflectSummary, String> {
-        let transport = self
-            .resolve_read_write_transport()
-            .await?
-            .ok_or("reflection requires a read/write memory transport")?;
-        HttpMemoriaPort::from_transport(transport)
-            .reflect_session(session_id, force)
-            .await
-    }
-
-    async fn feedback(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        context: Option<&str>,
-    ) -> Result<(), String> {
-        self.client(true)
-            .await
-            .map_err(|error| error.to_string())?
-            .0
-            .feedback(memory_id, signal, context)
             .await
     }
 }
@@ -916,12 +594,7 @@ fn parse_strict_retrieved_memories(
     data: &Value,
     scope: &astra_memoria::MemoryScope,
 ) -> Result<Vec<MemoriaMemory>, String> {
-    astra_memoria::validate_strict_recall_payload(data, scope)?;
-    let entries = data
-        .as_array()
-        .or_else(|| data.get("memories").and_then(Value::as_array))
-        .or_else(|| data.get("items").and_then(Value::as_array))
-        .expect("strict payload validation guarantees a supported memory collection");
+    let entries = astra_memoria::validate_strict_recall_payload(data, scope)?;
     let memories = entries
         .iter()
         .enumerate()
@@ -938,6 +611,13 @@ fn parse_strict_retrieved_memories(
 impl MemoriaPort for HttpMemoriaPort {
     fn bind_owner(&self, user_id: &str) -> Result<std::sync::Arc<dyn MemoriaPort>, String> {
         let scope = astra_memoria::MemoryScope::new(user_id, "owner-binding-validation")?;
+        if self
+            .owner_user_id
+            .as_deref()
+            .is_some_and(|bound| bound != scope.user_id)
+        {
+            return Err("memory_scope_violation: requested owner differs from bound owner".into());
+        }
         Ok(std::sync::Arc::new(
             self.clone().with_owner_user_id(scope.user_id),
         ))
@@ -958,43 +638,6 @@ impl MemoriaPort for HttpMemoriaPort {
             owner_user_id: scope.user_id,
             owner_scoped_master: self.owner_scoped_master,
         }))
-    }
-
-    async fn retrieve_for_prompt(
-        &self,
-        query: &str,
-        user_id: &str,
-        session_id: &str,
-        top_k: usize,
-    ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        let url = format!(
-            "{}/v1/memories/retrieve",
-            self.base_url.trim_end_matches('/')
-        );
-        let mut body = json!({
-            "query": query,
-            "top_k": top_k,
-        });
-        if !session_id.trim().is_empty() {
-            body["session_id"] = json!(session_id);
-        }
-
-        let resp = self
-            .request(reqwest::Method::POST, &url, Some(user_id))?
-            .json(&self.scoped_body(body))
-            .send()
-            .await
-            .map_err(|e| format!("Memoria prompt retrieve failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(self.status_error("prompt retrieve", resp.status()).into());
-        }
-
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Memoria prompt retrieve parse failed: {e}"))?;
-        Ok(parse_retrieved_memories(&data))
     }
 
     async fn retrieve_ext(
@@ -1032,8 +675,8 @@ impl MemoriaPort for HttpMemoriaPort {
             }
         }
         let resp = self
-            .request(reqwest::Method::POST, &url, None)?
-            .json(&self.scoped_body(body))
+            .request(reqwest::Method::POST, &url)?
+            .json(&body)
             .send()
             .await
             .map_err(|e| format!("Memoria retrieve failed: {e}"))?;
@@ -1060,297 +703,8 @@ impl MemoriaPort for HttpMemoriaPort {
         top_k: usize,
         memory_types: &[&str],
     ) -> Result<Vec<MemoriaMemory>, astra_memoria::MemoriaOperationError> {
-        self.list_scoped_typed(session_id, top_k, memory_types, false)
+        self.list_scoped_typed(session_id, top_k, memory_types)
             .await
-    }
-
-    async fn store(
-        &self,
-        content: &str,
-        memory_type: &str,
-        session_id: Option<&str>,
-        trust_tier: Option<&str>,
-    ) -> Result<String, String> {
-        let url = format!("{}/v1/memories", self.base_url.trim_end_matches('/'));
-        let mut body = json!({
-            "content": content,
-            "memory_type": memory_type,
-        });
-        if let Some(sid) = session_id {
-            let user_id = self.owner_user_id.as_deref().ok_or_else(|| {
-                "session-scoped Memoria store requires an authenticated owner binding".to_string()
-            })?;
-            let scope = astra_memoria::MemoryScope::new(user_id, sid)?;
-            body["session_id"] = json!(scope.session_id);
-        }
-        if let Some(tier) = trust_tier {
-            body["trust_tier"] = json!(tier);
-        }
-
-        let resp = self
-            .request(reqwest::Method::POST, &url, None)?
-            .json(&self.scoped_body(body))
-            .send()
-            .await
-            .map_err(|e| format!("Memoria store failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp
-                .text()
-                .await
-                .unwrap_or_else(|_| "<body unreadable>".to_string());
-            return Err(format!(
-                "{}: {}",
-                self.status_error("store", status),
-                body.trim()
-            ));
-        }
-
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Memoria store parse failed: {e}"))?;
-
-        astra_memoria::confirmed_memory_id(&data)
-    }
-
-    /// Purge working memories for a session.
-    ///
-    /// Uses Memoria's `session_id` + `memory_types=["working"]` selector,
-    /// which is an exact filter on the session column — reliable even
-    /// for UUID-style session IDs. The prior implementation used
-    /// `topic="session:<uuid>"` which resolved via fulltext ngram
-    /// tokenization; UUID tokens never matched, so `purge_working` was
-    /// silently a no-op on every real session.
-    async fn purge_working(&self, session_id: &str) -> Result<u64, String> {
-        self.purge_memory_types(session_id, &["working"]).await
-    }
-
-    async fn purge_memory_types(
-        &self,
-        session_id: &str,
-        memory_types: &[&str],
-    ) -> Result<u64, String> {
-        if session_id.is_empty() {
-            return Err("purge_memory_types requires non-empty session_id".into());
-        }
-        if memory_types.is_empty() {
-            return Ok(0);
-        }
-        let user_id = self.owner_user_id.as_deref().ok_or_else(|| {
-            "session-scoped Memoria purge requires an authenticated owner binding".to_string()
-        })?;
-        let scope = astra_memoria::MemoryScope::new(user_id, session_id)?;
-        let url = format!("{}/v1/memories/purge", self.base_url.trim_end_matches('/'));
-        let body = json!({
-            "session_id": scope.session_id,
-            "memory_types": memory_types,
-            "reason": "session compaction cleanup",
-        });
-
-        let resp = self
-            .request(reqwest::Method::POST, &url, Some(&scope.user_id))?
-            .json(&self.scoped_body(body))
-            .send()
-            .await
-            .map_err(|e| format!("Memoria purge failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            return Err(self.status_error("purge", resp.status()));
-        }
-
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Memoria purge parse failed: {e}"))?;
-
-        // Memoria returns `{ "purged": N, ... }` (see `PurgeResponse`);
-        // prior v1 also emitted `deleted_count` for topic-mode. Accept
-        // either so this works against both shapes.
-        Ok(data
-            .get("purged")
-            .or_else(|| data.get("deleted_count"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0))
-    }
-
-    async fn delete(&self, memory_id: &str) -> Result<(), String> {
-        if memory_id.is_empty() {
-            return Err("delete requires a non-empty memory_id".into());
-        }
-        let url = format!("{}/v1/memories/purge", self.base_url.trim_end_matches('/'));
-        let resp = self
-            .request(reqwest::Method::POST, &url, None)?
-            .json(&self.scoped_body(json!({
-                "memory_ids": [memory_id],
-                "reason": "superseded session memory",
-            })))
-            .send()
-            .await
-            .map_err(|e| format!("Memoria delete failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(self.status_error("delete", resp.status()));
-        }
-        Ok(())
-    }
-
-    /// Persist an episodic session summary via v1 `/v1/memories` with
-    /// `memory_type=episodic`. The session_id is mandatory — episodes
-    /// without a session_id would never be cleaned up.
-    async fn store_episode(&self, session_id: &str, overview: &str) -> Result<String, String> {
-        if session_id.is_empty() {
-            return Err("store_episode requires non-empty session_id".into());
-        }
-        if overview.trim().is_empty() {
-            return Err("store_episode: empty overview".into());
-        }
-        let user_id = self
-            .owner_user_id
-            .as_deref()
-            .ok_or_else(|| "store_episode requires an authenticated owner binding".to_string())?;
-        let scope = astra_memoria::MemoryScope::new(user_id, session_id)?;
-        let url = format!("{}/v1/memories", self.base_url.trim_end_matches('/'));
-        let content = encode_episode_memory(session_id, overview);
-        let body = json!({
-            "content": content,
-            "memory_type": "episodic",
-            "session_id": scope.session_id,
-            "trust_tier": "T3",
-            "source": "astra:session_end_orchestrator",
-        });
-        let resp = self
-            .request(reqwest::Method::POST, &url, Some(&scope.user_id))?
-            .json(&self.scoped_body(body))
-            .send()
-            .await
-            .map_err(|e| format!("Memoria store_episode failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(self.status_error("store_episode", resp.status()));
-        }
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Memoria store_episode parse failed: {e}"))?;
-        astra_memoria::confirmed_memory_id(&data)
-    }
-
-    /// Persist a reflect scene candidate as a semantic memory with a stable
-    /// source label. Its typed content remains the recall protocol boundary.
-    async fn store_scene(
-        &self,
-        session_id: &str,
-        signal: &str,
-        summary: &str,
-    ) -> Result<String, String> {
-        if summary.trim().is_empty() {
-            return Err("store_scene: empty summary".into());
-        }
-        let url = format!("{}/v1/memories", self.base_url.trim_end_matches('/'));
-        let content = encode_scene_memory(signal, summary);
-        let mut body = json!({
-            "content": content,
-            "memory_type": "semantic",
-            "trust_tier": "T4",
-            "source": "astra:session_end_reflect",
-        });
-        if !session_id.is_empty() {
-            let user_id = self
-                .owner_user_id
-                .as_deref()
-                .ok_or_else(|| "store_scene requires an authenticated owner binding".to_string())?;
-            let scope = astra_memoria::MemoryScope::new(user_id, session_id)?;
-            body["session_id"] = json!(scope.session_id);
-        }
-        let resp = self
-            .request(reqwest::Method::POST, &url, None)?
-            .json(&self.scoped_body(body))
-            .send()
-            .await
-            .map_err(|e| format!("Memoria store_scene failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(self.status_error("store_scene", resp.status()));
-        }
-        let data: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("Memoria store_scene parse failed: {e}"))?;
-        astra_memoria::confirmed_memory_id(&data)
-    }
-
-    async fn reflect_session(
-        &self,
-        session_id: &str,
-        force: bool,
-    ) -> Result<ReflectSummary, String> {
-        let url = format!("{}/v1/reflect", self.base_url.trim_end_matches('/'));
-        // Use `candidates` mode so we always get the raw cluster list
-        // back. Memoria's `internal` mode synthesizes scenes server-side
-        // via its own LLM, but that requires LLM_API_KEY on the server —
-        // in the common case the backend is LLM-less. `candidates` works
-        // regardless and lets the client forward-feed the clusters as
-        // `astra:scene`-tagged memories so next-session prewarm sees them.
-        let mut body = json!({"force": force, "mode": "candidates"});
-        if !session_id.is_empty() {
-            let user_id = self.owner_user_id.as_deref().ok_or_else(|| {
-                "reflect_session requires an authenticated owner binding".to_string()
-            })?;
-            let scope = astra_memoria::MemoryScope::new(user_id, session_id)?;
-            body["session_id"] = json!(scope.session_id);
-        }
-        let resp = self
-            .request(reqwest::Method::POST, &url, None)?
-            .json(&self.scoped_body(body))
-            .send()
-            .await
-            .map_err(|e| format!("Memoria reflect failed: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!(
-                "{}: {}",
-                self.status_error("reflect", status),
-                text.chars().take(120).collect::<String>()
-            ));
-        }
-        let data: Value = serde_json::from_str(&text)
-            .map_err(|error| format!("Memoria reflect parse failed: {error}"))?;
-        Ok(astra_memoria::parse_reflect_summary(&data))
-    }
-
-    async fn feedback(
-        &self,
-        memory_id: &str,
-        signal: &str,
-        context: Option<&str>,
-    ) -> Result<(), String> {
-        if memory_id.is_empty() {
-            return Err("feedback: empty memory_id".into());
-        }
-        if !matches!(signal, "useful" | "irrelevant" | "outdated" | "wrong") {
-            return Err(format!("invalid feedback signal {signal:?}"));
-        }
-        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-        let encoded = utf8_percent_encode(memory_id, NON_ALPHANUMERIC).to_string();
-        let url = format!(
-            "{}/v1/memories/{}/feedback",
-            self.base_url.trim_end_matches('/'),
-            encoded
-        );
-        let mut body = json!({"signal": signal});
-        if let Some(ctx) = context {
-            body["context"] = json!(ctx);
-        }
-        let resp = self
-            .request(reqwest::Method::POST, &url, None)?
-            .json(&self.scoped_body(body))
-            .send()
-            .await
-            .map_err(|e| format!("Memoria feedback failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(self.status_error("feedback", resp.status()));
-        }
-        Ok(())
     }
 }
 
@@ -1358,58 +712,33 @@ impl MemoriaPort for HttpMemoriaPort {
 // Compaction Logic
 // ---------------------------------------------------------------------------
 
-fn build_session_memory_context(
-    memories: &[MemoriaMemory],
-    session_id: &str,
-    tier: CompactionTier,
-    facts_override: Option<&astra_turn_types::session_facts::SessionFacts>,
-) -> Option<String> {
-    let include_overview = matches!(tier, CompactionTier::AggressivePrune);
-    memories.iter().find_map(|memory| {
-        crate::session_memory::runner::decode_session_memory_prompt(
-            &memory.content,
-            session_id,
-            facts_override,
-            include_overview,
-        )
-    })
-}
-
-/// Preserve query-relevant current-session working memories that are not the
-/// canonical session snapshot. The snapshot has a dedicated lane; tool-written
-/// task notes, intermediate state, and session lessons still belong in the
-/// shared typed Memory lane after compaction.
+/// Preserve model-saved session working memories as bounded, attributed context.
 fn build_retrieved_working_memory_entries(
     memories: &[MemoriaMemory],
-    session_id: &str,
     max_tokens: usize,
+    more_may_exist: bool,
 ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
     if max_tokens == 0 {
         return Vec::new();
     }
 
-    let mut entries = Vec::new();
+    let mut candidates = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_content = std::collections::HashSet::new();
-    let mut remaining_tokens = max_tokens;
+    let mut candidate_tokens = 0_usize;
+    let mut omitted = more_may_exist;
 
     for memory in memories {
         if memory.memory_type != "working" {
             continue;
         }
-        if crate::session_memory::runner::decode_session_memory_entry(&memory.content, session_id)
-            .is_some()
-        {
-            continue;
-        }
-
         let memory_id = memory.memory_id.trim();
         let content = memory.content.trim();
-        if memory_id.is_empty()
-            || content.is_empty()
-            || !seen_ids.insert(memory_id.to_string())
-            || !seen_content.insert(content.to_string())
-        {
+        if memory_id.is_empty() || content.is_empty() {
+            omitted = true;
+            continue;
+        }
+        if !seen_ids.insert(memory_id.to_string()) || !seen_content.insert(content.to_string()) {
             continue;
         }
 
@@ -1418,72 +747,64 @@ fn build_retrieved_working_memory_entries(
             "Current-session working-memory evidence. It may be incomplete or stale; the latest user request and live tool results take precedence.\n{content}{freshness}"
         );
         let estimated_tokens = crate::prompts::estimate_str_tokens(&evidence).max(1);
-        let bounded_content = if estimated_tokens > remaining_tokens {
-            if !entries.is_empty() {
-                break;
-            }
-            truncate_str(&evidence, remaining_tokens.saturating_mul(4).max(1))
-        } else {
-            evidence
-        };
-        let bounded_tokens = crate::prompts::estimate_str_tokens(&bounded_content).max(1);
-        if bounded_tokens > remaining_tokens {
-            break;
+        if estimated_tokens > max_tokens {
+            omitted = true;
+            continue;
         }
 
         let score = memory
             .retrieval_score
             .filter(|score| score.is_finite())
             .unwrap_or(0.0);
-        entries.push(
-            astra_turn_core::context_sources::MemoryEntry::scored(bounded_content, score)
+        candidate_tokens = candidate_tokens.saturating_add(estimated_tokens);
+        candidates.push(
+            astra_turn_core::context_sources::MemoryEntry::scored(evidence, score)
                 .with_memory_identity(memory_id, "working")
-                .with_source("memoria.compaction_working"),
+                .with_source("memoria.compaction_working")
+                .with_token_estimate(u32::try_from(estimated_tokens).unwrap_or(u32::MAX)),
         );
-        remaining_tokens = remaining_tokens.saturating_sub(bounded_tokens);
-        if remaining_tokens == 0 {
-            break;
-        }
     }
 
+    // Account for the notice before selecting candidates, so a large earlier
+    // record cannot displace both the notice and a smaller useful record.
+    let notice = (omitted || candidate_tokens > max_tokens)
+        .then(|| {
+            astra_turn_core::context_sources::MemoryEntry::scored(
+                concat!(
+                    "Some session working memories may be missing from this context; ",
+                    "use the memory tool to recall them if relevant."
+                ),
+                1.0,
+            )
+            .with_source("memoria.compaction_inventory_notice")
+        })
+        .filter(|entry| entry.token_estimate as usize <= max_tokens);
+    let mut remaining_tokens = max_tokens.saturating_sub(
+        notice
+            .as_ref()
+            .map_or(0, |entry| entry.token_estimate as usize),
+    );
+    let mut entries = Vec::new();
+    for entry in candidates {
+        let tokens = entry.token_estimate as usize;
+        if tokens <= remaining_tokens {
+            remaining_tokens -= tokens;
+            entries.push(entry);
+        }
+    }
+    if let Some(notice) = notice {
+        entries.push(notice);
+    }
     entries
 }
 
 // ---------------------------------------------------------------------------
-// Unified budget for Memoria injection + LLM summary + truncated messages
-// ---------------------------------------------------------------------------
-
-#[must_use]
-fn adjusted_message_budget_chars(
-    budget_chars: usize,
-    memory_content_chars: usize,
-    summary_reserve_chars: usize,
-) -> usize {
-    budget_chars.saturating_sub(memory_content_chars.saturating_add(summary_reserve_chars))
-}
-
 /// Default retrieve query when the conversation yields no usable signals.
 const MEMORIA_RETRIEVE_QUERY_FALLBACK: &str = "current session state and open work";
 
 /// Collapse whitespace for a compact retrieval query string.
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn message_user_text(m: &Value) -> Option<String> {
-    if !astra_turn_types::is_human_user_message(m) {
-        return None;
-    }
-    let c = m.get("content")?;
-    if let Some(s) = c.as_str() {
-        let t = s.trim();
-        return if t.is_empty() {
-            None
-        } else {
-            Some(t.to_string())
-        };
-    }
-    None
 }
 
 /// Truncate by Unicode scalar count (not bytes) so we never split a codepoint.
@@ -1513,12 +834,6 @@ pub fn memoria_compact_retrieve_query(messages: &[Value]) -> String {
 
     let start = messages.len().saturating_sub(LOOKBACK_MESSAGES);
     let window = &messages[start..];
-
-    let user_focus = window
-        .iter()
-        .rev()
-        .find_map(message_user_text)
-        .map(|s| collapse_whitespace(&truncate_chars_prefix(&s, MAX_USER_CHARS)));
 
     let mut tool_names: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1553,8 +868,11 @@ pub fn memoria_compact_retrieve_query(messages: &[Value]) -> String {
 
     let mut parts: Vec<String> = Vec::new();
     parts.push("current session memory".to_string());
-    if let Some(u) = user_focus.filter(|s| !s.is_empty()) {
-        parts.push(format!("current user task: {u}"));
+    let user_focus = astra_turn_core::view::extract_latest_user_query(window);
+    let user_focus = user_focus.trim();
+    if !user_focus.is_empty() {
+        let focus = collapse_whitespace(&truncate_chars_prefix(user_focus, MAX_USER_CHARS));
+        parts.push(format!("current user task: {focus}"));
     }
     if !tool_names.is_empty() {
         parts.push(format!("recent tools: {}", tool_names.join(", ")));
@@ -1566,13 +884,17 @@ pub fn memoria_compact_retrieve_query(messages: &[Value]) -> String {
     parts.join(". ") + "."
 }
 
+pub(crate) fn retrieved_memory_tokens(
+    entries: &[astra_turn_core::context_sources::MemoryEntry],
+) -> usize {
+    entries
+        .iter()
+        .map(|entry| entry.token_estimate as usize)
+        .fold(0, usize::saturating_add)
+}
+
 /// Compact messages using Memoria for session context.
-///
-/// Flow:
-/// 1. If below threshold, skip (return original)
-/// 2. Retrieve the canonical working-memory snapshot for the session
-/// 3. Apply tier-based truncation
-/// 4. Optionally generate a typed runtime summary for this request
+/// Retrieval eligibility never gates mechanical reduction or summary generation.
 pub async fn compact_with_memoria(
     messages: &[Value],
     session_id: Option<&str>,
@@ -1586,8 +908,10 @@ pub async fn compact_with_memoria(
     // compaction cannot retrieve memory; actual reads still recheck consent.
     let memory_source = match (client, session_id) {
         (Some(client), Some(sid))
-            if params.current_tokens >= config.min_tokens_for_retrieval
-                && params.tier != CompactionTier::Normal =>
+            if params.tier != CompactionTier::Normal
+                && (params.fixed_tokens >= config.min_tokens_for_retrieval
+                    || crate::prompts::estimate_message_batch_tokens(messages)
+                        >= config.min_tokens_for_retrieval - params.fixed_tokens) =>
         {
             Some((client, sid))
         }
@@ -1615,87 +939,63 @@ pub async fn compact_with_memoria(
     } else {
         Vec::new()
     };
-    let session_memory_context = session_id.and_then(|sid| {
-        build_session_memory_context(&memories, sid, params.tier, params.session_facts.as_ref())
-    });
-    let retrieved_memory_entries = session_id
-        .map(|sid| build_retrieved_working_memory_entries(&memories, sid, config.max_memory_tokens))
-        .unwrap_or_default();
-    let memory_chars = session_memory_context
-        .as_ref()
-        .map_or(0, |text| text.chars().count())
-        .saturating_add(
-            retrieved_memory_entries
-                .iter()
-                .map(|entry| {
-                    usize::try_from(entry.token_estimate)
-                        .unwrap_or(usize::MAX)
-                        .saturating_mul(4)
-                })
-                .fold(0_usize, usize::saturating_add),
-        );
-    let budget_chars = adjusted_message_budget_chars(params.budget_chars, memory_chars, 0);
-    let mut result = compact_tiered_impl(
-        messages,
-        budget_chars,
-        params.keep_chars,
-        params.tier,
-        params.keep_recent_turns,
+    let retrieved_memory_entries = build_retrieved_working_memory_entries(
+        &memories,
+        config.max_memory_tokens,
+        config.max_memories > 0 && memories.len() >= config.max_memories,
     );
-    result.session_memory_context = session_memory_context;
+    let budget_tokens = params
+        .budget_tokens
+        .saturating_sub(retrieved_memory_tokens(&retrieved_memory_entries));
+    let mut result = compact_tiered_impl(messages, budget_tokens, params.tier, None);
     result.retrieved_memory_entries = retrieved_memory_entries;
-    let count = messages
-        .len()
-        .saturating_sub(params.keep_recent_turns.saturating_mul(2));
-    if let Some(cfg) = compact_config
-        && let Some(summary_client) = summary_client
-        && cfg.should_summarize(params.tier)
-        && super::compaction::serialized_message_chars(&result.messages) > budget_chars
-        && super::compaction::prepare_conversation_summary(
-            messages,
-            count,
-            astra_turn_core::cloud::history_summary::history_summary_message(String::new()),
-            0,
-            (budget_chars / 4) as u64,
-            None,
-            None,
-        )
-        .is_some()
-        && let Ok(public_history) = crate::turn::llm::model_origin::public_summary_history(messages)
+    // Each stage must improve the previous one. Use the reduced history for
+    // inference and installation so a recent duplicate cannot regain its body.
+    let history = &result.messages;
+    let (Some(cfg), Some(summary_client)) = (compact_config, summary_client) else {
+        return result;
+    };
+    if !cfg.should_summarize(params.tier)
+        || cfg.summary_token_budget < crate::prompts::estimate_str_tokens(REQUIRED_SUMMARY_HEADINGS)
+        || crate::prompts::estimate_message_batch_tokens(history) <= budget_tokens
+    {
+        return result;
+    }
+    let count = summary_spill_count(history, params.keep_recent_turns.saturating_mul(2), |_| {
+        crate::prompts::estimate_message_batch_tokens(&[history_summary_message(
+            REQUIRED_SUMMARY_HEADINGS.into(),
+        )])
+    });
+    if count > 0
+        && let Ok(public_history) = crate::turn::llm::model_origin::public_summary_history(history)
         && let Some(summary) = astra_turn_core::cloud_summary::generate_compact_summary(
             &public_history,
             summary_client,
         )
         .await
-        && summary.chars().count() <= cfg.summary_token_budget.saturating_mul(4).max(256)
-    {
-        let count =
-            super::compaction::adjust_spill_boundary_for_tool_pairs(messages, messages.len());
-        if let Some((candidate, _)) = super::compaction::prepare_conversation_summary(
-            messages,
+        && crate::prompts::estimate_str_tokens(&summary) <= cfg.summary_token_budget
+        && let Some((candidate, _)) = prepare_conversation_summary(
+            history,
             count,
-            astra_turn_core::cloud::history_summary::history_summary_message(summary.clone()),
+            history_summary_message(summary.clone()),
             0,
-            (budget_chars / 4) as u64,
+            budget_tokens as u64,
             None,
             None,
-        ) {
-            result.boundary = Some(
-                super::compaction::CompactBoundary::new(
-                    super::compaction::CompactTrigger::Auto,
-                    params.tier,
-                )
+        )
+    {
+        result.boundary = Some(
+            CompactBoundary::new(CompactTrigger::Auto, params.tier)
                 .with_pre_metrics(0, messages.len())
                 .with_post_count(candidate.messages.len()),
-            );
-            result.messages = candidate.messages;
-            // The existing request owner emits this summary once as a runtime
-            // preamble; canonical acceptance installs its history representation.
-            result.messages.retain(|message| {
-                astra_turn_core::cloud::history_summary::history_summary_text(message).is_none()
-            });
-            result.history_summary = Some(summary);
-        }
+        );
+        // The request owner delivers the summary exactly once, in canonical
+        // history when accepted or in the request preamble otherwise.
+        result.messages = candidate.messages;
+        result
+            .messages
+            .retain(|message| history_summary_text(message).is_none());
+        result.history_summary = Some(summary);
     }
 
     result
@@ -1718,6 +1018,7 @@ mod tests {
         assert!(template.resolve_tool_transport(false).await.is_err());
 
         let bound = template.bind_owner("astra-owner").unwrap();
+        assert!(bound.bind_session("another-owner", "session").is_err());
         let transport = bound.resolve_tool_transport(true).await.unwrap().unwrap();
         assert_eq!(transport.base_url, "http://memoria.local");
         assert_eq!(transport.owner_user_id, "astra-owner");
@@ -1762,122 +1063,6 @@ mod tests {
         );
     }
 
-    async fn capture_one_http_request(
-        status: &str,
-        response_body: &'static [u8],
-    ) -> (
-        std::net::SocketAddr,
-        Arc<Mutex<String>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let captured = Arc::new(Mutex::new(String::new()));
-        let captured_for_server = Arc::clone(&captured);
-        let status = status.to_string();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 4096];
-            loop {
-                let read = socket.read(&mut chunk).await.unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..read]);
-                let Some(header_end) = request.windows(4).position(|part| part == b"\r\n\r\n")
-                else {
-                    continue;
-                };
-                let headers = std::str::from_utf8(&request[..header_end]).unwrap_or_default();
-                let content_length = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.strip_prefix("content-length: ")
-                            .or_else(|| line.strip_prefix("Content-Length: "))
-                    })
-                    .and_then(|value| value.trim().parse::<usize>().ok())
-                    .unwrap_or_default();
-                if request.len().saturating_sub(header_end + 4) >= content_length {
-                    break;
-                }
-            }
-            *captured_for_server.lock().unwrap() = String::from_utf8(request).unwrap();
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response_body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.write_all(response_body).await.unwrap();
-        });
-        (address, captured, server)
-    }
-
-    #[tokio::test]
-    async fn missing_idempotent_endpoint_explains_the_backend_requirement() {
-        let (address, captured, server) =
-            capture_one_http_request("405 Method Not Allowed", b"{}").await;
-        let client = HttpMemoriaPort::new(format!("http://{address}"), "fixture".into())
-            .with_owner_user_id("owner");
-        let error = client
-            .store_idempotent("content", "working", "session", "T3", "key")
-            .await
-            .unwrap_err();
-        server.await.unwrap();
-        assert!(
-            captured
-                .lock()
-                .unwrap()
-                .starts_with("POST /v1/memories/idempotent ")
-        );
-        assert!(
-            error.contains("required idempotent write endpoint"),
-            "{error}"
-        );
-        assert!(error.contains("upgrade Memoria"), "{error}");
-    }
-
-    #[test]
-    fn long_term_episode_and_scene_writers_emit_recallable_layered_protocol() {
-        let episode = encode_episode_memory(
-            "session-9",
-            "Goal: make memory lifecycle explicit\nOutcome: typed recall is wired",
-        );
-        let episode = astra_prompts::memory_proto::MemoryEntry::parse(&episode)
-            .expect("typed episodic entry");
-        assert_eq!(episode.ns, astra_prompts::memory_proto::NS_EPISODE);
-        assert_eq!(episode.status, astra_prompts::memory_proto::ST_SUMMARY);
-        assert!(
-            (astra_prompts::memory_proto::ABSTRACT_MIN_CHARS
-                ..=astra_prompts::memory_proto::ABSTRACT_MAX_CHARS)
-                .contains(&episode.abstract_layer().chars().count())
-        );
-        assert!(
-            episode
-                .overview_layer()
-                .expect("overview")
-                .contains("Outcome:")
-        );
-        assert!(astra_prompts::memory_proto::is_prompt_recallable_status(
-            &episode.status
-        ));
-
-        let scene = encode_scene_memory(
-            "testing",
-            "- Behavior tests repeatedly caught cross-process identity loss",
-        );
-        let scene =
-            astra_prompts::memory_proto::MemoryEntry::parse(&scene).expect("typed semantic scene");
-        assert_eq!(scene.ns, astra_prompts::memory_proto::NS_INSIGHT);
-        assert_eq!(scene.status, astra_prompts::memory_proto::ST_AUTO);
-        assert!(
-            scene
-                .overview_layer()
-                .expect("overview")
-                .contains("identity loss")
-        );
-    }
-
     #[test]
     fn parse_retrieved_memories_skips_and_reports_malformed_entries() {
         let data = json!({
@@ -1917,6 +1102,7 @@ mod tests {
                 "user_id": "user-1",
                 "session_id": "session-1"
             }]}),
+            json!({"results": {"invalid": "collection"}}),
         ] {
             let error = parse_strict_retrieved_memories(&data, &scope)
                 .expect_err("strict retrieve must fail as one atomic response");
@@ -1942,9 +1128,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MemoriaPort for MockMemoriaPort {
-        async fn admits_operation(&self, _write: bool) -> Result<bool, String> {
-            panic!("read admission belongs to the operation")
-        }
         async fn retrieve_ext(
             &self,
             _query: &str,
@@ -1958,24 +1141,6 @@ mod tests {
                 return Err(error.clone());
             }
             Ok(self.memories.lock().unwrap().clone())
-        }
-
-        async fn store(
-            &self,
-            _content: &str,
-            _memory_type: &str,
-            _session_id: Option<&str>,
-            _trust_tier: Option<&str>,
-        ) -> Result<String, String> {
-            Ok("mem_123".to_string())
-        }
-
-        async fn purge_working(&self, _session_id: &str) -> Result<u64, String> {
-            Ok(0)
-        }
-
-        async fn delete(&self, _memory_id: &str) -> Result<(), String> {
-            Ok(())
         }
     }
 
@@ -2019,6 +1184,29 @@ mod tests {
     }
 
     #[test]
+    fn retrieve_query_uses_only_the_latest_human_turn_for_task_text() {
+        let image =
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
+        let query = |latest| {
+            memoria_compact_retrieve_query(&[user("old task"), latest, assistant("reply")])
+        };
+        assert_eq!(
+            query(
+                json!({"role": "user", "content": [image, {"type": "text", "text": "  new task  "}]})
+            ),
+            "current session memory. current user task: new task."
+        );
+        for latest in [
+            json!({"role": "user", "content": [image]}),
+            user("  "),
+            json!({"role": "user", "content": null}),
+            json!({"role": "user"}),
+        ] {
+            assert_eq!(query(latest), MEMORIA_RETRIEVE_QUERY_FALLBACK);
+        }
+    }
+
+    #[test]
     fn retrieve_query_ignores_user_role_runtime_authority() {
         let mut authority = user("runtime settlement is not the task");
         astra_turn_types::mark_append_only_required_context(
@@ -2054,103 +1242,11 @@ mod tests {
     }
 
     #[test]
-    fn build_session_memory_context_decodes_typed_session_entry() {
-        let memories = vec![MemoriaMemory {
-            memory_id: "m1".to_string(),
-            content: crate::session_memory::runner::encode_session_memory_entry(
-                "sess-1",
-                "## Active Goals\n- Fix memory\n",
-            ),
-            memory_type: "working".to_string(),
-            session_id: Some("sess-1".to_string()),
-            ..Default::default()
-        }];
-        let session_ctx =
-            build_session_memory_context(&memories, "sess-1", CompactionTier::CompactHistory, None)
-                .expect("session memory context");
-        assert!(session_ctx.contains("## Session State"));
-        assert!(session_ctx.contains("Fix memory"));
-        assert!(!session_ctx.contains(crate::session_memory::runner::SESSION_MEMORY_PREFIX));
-    }
-
-    #[test]
-    fn build_session_memory_context_uses_first_ranked_snapshot() {
+    fn retrieved_working_memory_entries_preserve_identity_and_content() {
         let memories = vec![
             MemoriaMemory {
-                memory_id: "m1".to_string(),
-                content: crate::session_memory::runner::encode_session_memory_entry(
-                    "sess-1",
-                    "## Active Goals\n- Fix memory\n",
-                ),
-                memory_type: "working".to_string(),
-                session_id: Some("sess-1".to_string()),
-                user_id: None,
-                retrieval_score: Some(0.9),
-                ..Default::default()
-            },
-            MemoriaMemory {
-                memory_id: "m2".to_string(),
-                content: crate::session_memory::runner::encode_session_memory_entry(
-                    "sess-1",
-                    "## Active Goals\n- Stale duplicate\n",
-                ),
-                memory_type: "working".to_string(),
-                session_id: Some("sess-1".to_string()),
-                retrieval_score: Some(0.8),
-                ..Default::default()
-            },
-        ];
-        let session_ctx =
-            build_session_memory_context(&memories, "sess-1", CompactionTier::CompactHistory, None)
-                .expect("session memory context");
-        assert!(session_ctx.contains("Fix memory"));
-        assert!(!session_ctx.contains("Stale duplicate"));
-    }
-
-    #[test]
-    fn build_session_memory_context_uses_overview_only_for_aggressive_prune() {
-        let memories = vec![MemoriaMemory {
-            memory_id: "m1".to_string(),
-            content: crate::session_memory::runner::encode_session_memory_entry(
-                "sess-1",
-                "## Current State\n- implementing pipeline source\n\n## Pending Todos\n- rerun binder\n",
-            ),
-            memory_type: "working".to_string(),
-            session_id: Some("sess-1".to_string()),
-            ..Default::default()
-        }];
-
-        let compact =
-            build_session_memory_context(&memories, "sess-1", CompactionTier::CompactHistory, None)
-                .expect("compact session memory");
-        assert!(compact.contains("Latest state"));
-        assert!(
-            !compact.contains("Open loops:"),
-            "compact mode should avoid overview text"
-        );
-
-        let overview = build_session_memory_context(
-            &memories,
-            "sess-1",
-            CompactionTier::AggressivePrune,
-            None,
-        )
-        .expect("overview session memory");
-        assert!(
-            overview.contains("Open loops:"),
-            "aggressive prune should carry overview"
-        );
-    }
-
-    #[test]
-    fn retrieved_working_memory_entries_exclude_snapshot_and_preserve_identity() {
-        let memories = vec![
-            MemoriaMemory {
-                memory_id: "snapshot-1".to_string(),
-                content: crate::session_memory::runner::encode_session_memory_entry(
-                    "sess-1",
-                    "## Current State\n- canonical snapshot\n",
-                ),
+                memory_id: "working-1".to_string(),
+                content: "[@session/active] Continue the migration".to_string(),
                 memory_type: "working".to_string(),
                 session_id: Some("sess-1".to_string()),
                 retrieval_score: Some(1.0),
@@ -2165,18 +1261,13 @@ mod tests {
                 ..Default::default()
             },
         ];
-
-        let entries = build_retrieved_working_memory_entries(&memories, "sess-1", 1_000);
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].memory_id.as_deref(), Some("working-2"));
-        assert_eq!(entries[0].memory_type.as_deref(), Some("working"));
-        assert_eq!(
-            entries[0].source.as_deref(),
-            Some("memoria.compaction_working")
-        );
-        assert!(entries[0].content.contains("server bridge"));
-        assert!(!entries[0].content.contains("canonical snapshot"));
+        let entries = build_retrieved_working_memory_entries(&memories, 1_000, false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].memory_id.as_deref(), Some("working-1"));
+        assert!(entries[0].content.contains("Continue the migration"));
+        assert_eq!(entries[1].memory_id.as_deref(), Some("working-2"));
+        assert_eq!(entries[1].memory_type.as_deref(), Some("working"));
+        assert!(entries[1].content.contains("server bridge"));
     }
 
     #[tokio::test]
@@ -2184,12 +1275,10 @@ mod tests {
         let msgs = vec![user("hello"), assistant("hi")];
         let config = MemoriaCompactConfig::default();
         let params = MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
+            budget_tokens: 2500,
             tier: CompactionTier::Normal,
             keep_recent_turns: 4,
-            current_tokens: 1000,
-            session_facts: None,
+            fixed_tokens: 1000,
         };
         let result = compact_with_memoria(
             &msgs,
@@ -2214,12 +1303,10 @@ mod tests {
         };
         let mock = MockMemoriaPort::new(vec![]);
         let mut params = MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
+            budget_tokens: 2500,
             tier: CompactionTier::TrimSchemas,
             keep_recent_turns: 4,
-            current_tokens: 1000, // Below threshold
-            session_facts: None,
+            fixed_tokens: 1000, // Below threshold
         };
 
         for (tokens, tier, session) in [
@@ -2227,7 +1314,7 @@ mod tests {
             (20_000, CompactionTier::Normal, Some("sess1")),
             (20_000, CompactionTier::TrimSchemas, None),
         ] {
-            params.current_tokens = tokens;
+            params.fixed_tokens = tokens;
             params.tier = tier;
             let result =
                 compact_with_memoria(&msgs, session, &config, &params, Some(&mock), None, None)
@@ -2241,68 +1328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_returns_session_memory_as_typed_context_without_mutating_history() {
-        let msgs = vec![
-            user("implement OAuth"),
-            assistant("I'll help with OAuth"),
-            user("use JWT"),
-        ];
-        let config = MemoriaCompactConfig {
-            min_tokens_for_retrieval: 100,
-            ..Default::default()
-        };
-        let mock = MockMemoriaPort::new(vec![MemoriaMemory {
-            memory_id: "m1".to_string(),
-            content: crate::session_memory::runner::encode_session_memory_entry(
-                "sess1",
-                "## Current State\n- Working on auth module\n",
-            ),
-            memory_type: "working".to_string(),
-            session_id: Some("sess1".to_string()),
-            retrieval_score: Some(0.8),
-            ..Default::default()
-        }]);
-        let params = MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
-            tier: CompactionTier::CompactHistory,
-            keep_recent_turns: 4,
-            current_tokens: 6000, // Above threshold
-            session_facts: None,
-        };
-
-        let result = compact_with_memoria(
-            &msgs,
-            Some("sess1"),
-            &config,
-            &params,
-            Some(&mock),
-            None,
-            None,
-        )
-        .await;
-
-        assert_eq!(
-            result.messages, msgs,
-            "history must remain real messages only"
-        );
-        assert_eq!(
-            mock.admissions.load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        let ctx_content = result
-            .session_memory_context
-            .as_deref()
-            .expect("typed session context");
-        assert!(
-            ctx_content.contains("Working on auth module"),
-            "typed context should carry the snapshot, got: {ctx_content}"
-        );
-        assert!(result.retrieved_memory_entries.is_empty());
-    }
-
-    #[tokio::test]
-    async fn compact_preserves_non_snapshot_working_memory_in_typed_dynamic_lane() {
+    async fn compact_preserves_model_saved_working_memory() {
         let msgs = vec![user("finish the migration"), assistant("continuing")];
         let config = MemoriaCompactConfig {
             min_tokens_for_retrieval: 100,
@@ -2317,12 +1343,10 @@ mod tests {
             ..Default::default()
         }]);
         let params = MemoriaCompactParams {
-            budget_chars: 10_000,
-            keep_chars: 2_000,
+            budget_tokens: 2500,
             tier: CompactionTier::CompactHistory,
             keep_recent_turns: 4,
-            current_tokens: 6_000,
-            session_facts: None,
+            fixed_tokens: 6_000,
         };
 
         let result = compact_with_memoria(
@@ -2337,7 +1361,6 @@ mod tests {
         .await;
 
         assert_eq!(result.messages, msgs);
-        assert!(result.session_memory_context.is_none());
         assert_eq!(result.retrieved_memory_entries.len(), 1);
         assert_eq!(
             result.retrieved_memory_entries[0].memory_id.as_deref(),
@@ -2348,6 +1371,106 @@ mod tests {
                 .content
                 .contains("server route still needs verification")
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_reports_budget_omissions_and_keeps_smaller_memories() {
+        let params = MemoriaCompactParams {
+            budget_tokens: 2500,
+            tier: CompactionTier::CompactHistory,
+            keep_recent_turns: 4,
+            fixed_tokens: 6_000,
+        };
+        let working = |id: &str, content: String| MemoriaMemory {
+            memory_id: id.into(),
+            content,
+            memory_type: "working".into(),
+            session_id: Some("sess1".into()),
+            ..Default::default()
+        };
+        for oversized in ["a".repeat(20_000), "\u{72b6}\u{6001}".repeat(4_000)] {
+            let mock = MockMemoriaPort::new(vec![
+                working("long", oversized),
+                working("short", "Verify the server route".into()),
+            ]);
+            let result = compact_with_memoria(
+                &[user("continue")],
+                Some("sess1"),
+                &MemoriaCompactConfig::default(),
+                &params,
+                Some(&mock),
+                None,
+                None,
+            )
+            .await;
+            let entries = &result.retrieved_memory_entries;
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.memory_id.as_deref() == Some("short"))
+            );
+            assert!(
+                !entries
+                    .iter()
+                    .any(|entry| entry.memory_id.as_deref() == Some("long"))
+            );
+            assert!(entries.iter().any(|entry| entry.source.as_deref()
+                == Some("memoria.compaction_inventory_notice")
+                && entry.content.contains("may be missing")));
+            assert!(
+                entries
+                    .iter()
+                    .map(|entry| entry.token_estimate as usize)
+                    .sum::<usize>()
+                    <= 4_000
+            );
+            assert_eq!(
+                mock.admissions.load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+
+        let mock = MockMemoriaPort::new(vec![
+            working("almost-full", "a".repeat(250)),
+            working("short", "Verify".into()),
+        ]);
+        let result = compact_with_memoria(
+            &[user("continue")],
+            Some("sess1"),
+            &MemoriaCompactConfig {
+                max_memory_tokens: 100,
+                ..Default::default()
+            },
+            &params,
+            Some(&mock),
+            None,
+            None,
+        )
+        .await;
+        assert!(result.retrieved_memory_entries.iter().any(|entry|
+            entry.source.as_deref() == Some("memoria.compaction_inventory_notice")));
+        assert!(
+            result
+                .retrieved_memory_entries
+                .iter()
+                .any(|entry| entry.memory_id.as_deref() == Some("short"))
+        );
+        assert!(
+            result
+                .retrieved_memory_entries
+                .iter()
+                .map(|entry| entry.token_estimate as usize)
+                .sum::<usize>()
+                <= 100
+        );
+
+        let entries = build_retrieved_working_memory_entries(
+            &[working("almost-full", "a".repeat(250))],
+            100,
+            false,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].memory_id.as_deref(), Some("almost-full"));
     }
 
     // ── Summary integration tests ────────────────────────────────────────────
@@ -2433,8 +1556,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn complete_summary_request_receives_prior_summary_as_historical_evidence() {
+    async fn summary_preserves_prior_evidence_and_keeps_recent_duplicates_linked() {
         let mut history = history_requiring_compaction();
+        // Both calls are in the reserved suffix. The older prefix still needs
+        // summarization after the duplicate has been reduced to a reference.
+        let body = "repeated observation ".repeat(400);
+        for message in &mut history {
+            if matches!(
+                message["tool_call_id"].as_str(),
+                Some("middle-2" | "middle-3")
+            ) {
+                message["content"] = json!(body);
+            }
+        }
         history.insert(0, json!({"role":"system", "content":"[Conversation compacted — 20 messages summarized]\n\nPRIOR_SUMMARY_ONLY_FACT"}));
         history.insert(
             1,
@@ -2459,12 +1593,10 @@ mod tests {
                 ..Default::default()
             },
             &MemoriaCompactParams {
-                budget_chars: 10000,
-                keep_chars: 2000,
+                budget_tokens: 2500,
                 tier: CompactionTier::AggressivePrune,
                 keep_recent_turns: 4,
-                current_tokens: 6000,
-                session_facts: None,
+                fixed_tokens: 6000,
             },
             Some(&MockMemoriaPort::new(vec![])),
             Some(&CompactConfig {
@@ -2478,6 +1610,16 @@ mod tests {
         assert!(result.boundary.is_some());
         assert!(result.history_summary.is_some());
         assert_eq!(result.messages.last(), Some(&authority));
+        let targets =
+            astra_turn_core::compression_types::duplicate_output_targets(&result.messages);
+        let duplicate = result
+            .messages
+            .iter()
+            .position(|m| m["tool_call_id"] == "middle-2")
+            .unwrap();
+        let target = &result.messages[targets[duplicate].expect("retained duplicate must resolve")];
+        assert_eq!(target["tool_call_id"], "middle-3");
+        assert_eq!(target["content"], body);
         assert!(
             result
                 .messages
@@ -2514,7 +1656,7 @@ mod tests {
             ..Default::default()
         }]);
         let summary = MockSummaryClient::failure();
-        let raw_budget = super::super::compaction::serialized_message_chars(&history) + 1;
+        let raw_budget = crate::prompts::estimate_message_batch_tokens(&history) + 1;
         let result = compact_with_memoria(
             &history,
             Some("session"),
@@ -2523,12 +1665,10 @@ mod tests {
                 ..Default::default()
             },
             &MemoriaCompactParams {
-                budget_chars: raw_budget,
-                keep_chars: 1000,
+                budget_tokens: raw_budget,
                 tier: CompactionTier::CompactHistory,
                 keep_recent_turns: 1,
-                current_tokens: 5000,
-                session_facts: None,
+                fixed_tokens: 5000,
             },
             Some(&memory),
             Some(&CompactConfig::default()),
@@ -2557,12 +1697,10 @@ mod tests {
             memoria.read_error = Some(error);
             let summary = MockSummaryClient::failure();
             let params = MemoriaCompactParams {
-                budget_chars: 10000,
-                keep_chars: 2000,
+                budget_tokens: 2500,
                 tier: CompactionTier::AggressivePrune,
                 keep_recent_turns: 4,
-                current_tokens: 6000,
-                session_facts: None,
+                fixed_tokens: 6000,
             };
             let result = compact_with_memoria(
                 &history_requiring_compaction(),
@@ -2664,12 +1802,10 @@ mod tests {
                 vec![]
             });
             let params = MemoriaCompactParams {
-                budget_chars: 10000,
-                keep_chars: 2000,
+                budget_tokens: 2500,
                 tier,
                 keep_recent_turns: 4,
-                current_tokens: 6000,
-                session_facts: None,
+                fixed_tokens: 6000,
             };
 
             let compact_config = CompactConfig {
@@ -2713,6 +1849,12 @@ mod tests {
             if summarized {
                 assert!(
                     result
+                        .messages
+                        .ends_with(&msgs[msgs.len() - params.keep_recent_turns * 2..]),
+                    "the accepted summary must preserve the reserved suffix"
+                );
+                assert!(
+                    result
                         .history_summary
                         .as_ref()
                         .unwrap()
@@ -2725,10 +1867,6 @@ mod tests {
                         .unwrap_or_default()
                         .contains("Switched from OAuth to JWT auth")),
                     "summary stays out of history"
-                );
-                assert!(
-                    result.session_memory_context.is_none(),
-                    "raw working text is not canonical session memory"
                 );
             }
         }
@@ -2747,12 +1885,10 @@ mod tests {
             "### Primary Request\nContinue\n### Pending Tasks\nFinish\n### Current Work\nImplementation\n### Current State\nIn progress",
         );
         let params = MemoriaCompactParams {
-            budget_chars: super::super::compaction::serialized_message_chars(&messages) + 1,
-            keep_chars: 2000,
+            budget_tokens: crate::prompts::estimate_message_batch_tokens(&messages) + 1,
             tier: CompactionTier::AggressivePrune,
             keep_recent_turns: 4,
-            current_tokens: 6000,
-            session_facts: None,
+            fixed_tokens: 6000,
         };
         let result = compact_with_memoria(
             &messages,
@@ -2771,54 +1907,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_summary_failure_preserves_uncovered_history() {
-        let msgs = history_requiring_compaction();
-        let config = MemoriaCompactConfig {
-            min_tokens_for_retrieval: 100,
-            ..Default::default()
-        };
-        let mock = MockMemoriaPort::new(vec![]);
+    async fn summary_preflight_counts_only_removable_evidence() {
         let params = MemoriaCompactParams {
-            budget_chars: 10000,
-            keep_chars: 2000,
+            budget_tokens: 1024,
+            tier: CompactionTier::CompactHistory,
+            keep_recent_turns: 2,
+            fixed_tokens: 0,
+        };
+        let client =
+            MockSummaryClient::success(&format!("{REQUIRED_SUMMARY_HEADINGS}\nReview the report."));
+        let large_reply = "earlier report ".repeat(400);
+        for (reply, budget, expected_calls) in [
+            (
+                "The test passed. Check the remaining release artifacts next.",
+                1024,
+                0,
+            ),
+            (large_reply.as_str(), 1, 0),
+            (large_reply.as_str(), 1024, 1),
+        ] {
+            let history = vec![
+                user("Continue"),
+                assistant(reply),
+                user("Review the report"),
+                assistant(&"retained report ".repeat(1000)),
+                user("What next?"),
+                assistant("Check the results."),
+            ];
+            let result = compact_with_memoria(
+                &history,
+                None,
+                &MemoriaCompactConfig::default(),
+                &params,
+                None,
+                Some(&CompactConfig {
+                    summary_token_budget: budget,
+                    ..Default::default()
+                }),
+                Some(&client),
+            )
+            .await;
+            assert_eq!(
+                client.calls.load(std::sync::atomic::Ordering::Relaxed),
+                expected_calls
+            );
+            assert_eq!(result.history_summary.is_some(), expected_calls > 0);
+            if expected_calls == 0 {
+                assert_eq!(result.messages, history);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_summary_failure_preserves_uncovered_history() {
+        let history = history_requiring_compaction();
+        let params = MemoriaCompactParams {
+            budget_tokens: 2500,
             tier: CompactionTier::AggressivePrune,
             keep_recent_turns: 4,
-            current_tokens: 6000,
-            session_facts: None,
+            fixed_tokens: 6000,
         };
+        for client in [
+            MockSummaryClient::failure(),
+            MockSummaryClient::success(&format!("```markdown\n{REQUIRED_SUMMARY_HEADINGS}\n```")),
+        ] {
+            let result = compact_with_memoria(
+                &history,
+                None,
+                &MemoriaCompactConfig::default(),
+                &params,
+                None,
+                Some(&CompactConfig::default()),
+                Some(&client),
+            )
+            .await;
 
-        let compact_config = CompactConfig {
-            enable_summary: true,
-            summary_min_tier: CompactionTier::AggressivePrune,
-            ..Default::default()
-        };
-        let summary_client = MockSummaryClient::failure();
-
-        let result = compact_with_memoria(
-            &msgs,
-            Some("sess1"),
-            &config,
-            &params,
-            Some(&mock),
-            Some(&compact_config),
-            Some(&summary_client as &dyn astra_turn_core::cloud_summary::SummaryLlmClient),
-        )
-        .await;
-
-        assert!(result.boundary.is_none());
-        assert_eq!(result.messages, msgs);
-        assert_eq!(
-            summary_client
-                .calls
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1
-        );
-        assert!(result.history_summary.is_none());
-        assert_eq!(
-            result.messages.last(),
-            msgs.last(),
-            "latest evidence survives summary failure"
-        );
+            assert_eq!(client.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+            assert!(result.boundary.is_none());
+            assert!(result.history_summary.is_none());
+            assert_eq!(result.messages, history);
+        }
     }
 
     // ──────────────────────────────────────────────────────────
@@ -2846,46 +2014,6 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────────────────
-    // message_user_text
-    // ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn message_user_text_from_user() {
-        let m = user("hello world");
-        assert_eq!(message_user_text(&m), Some("hello world".into()));
-    }
-
-    #[test]
-    fn message_user_text_from_assistant() {
-        let m = assistant("response");
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    #[test]
-    fn message_user_text_empty_content() {
-        let m = json!({"role": "user", "content": ""});
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    #[test]
-    fn message_user_text_whitespace_only() {
-        let m = json!({"role": "user", "content": "   \n  "});
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    #[test]
-    fn message_user_text_null_content() {
-        let m = json!({"role": "user", "content": null});
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    #[test]
-    fn message_user_text_missing_content() {
-        let m = json!({"role": "user"});
-        assert_eq!(message_user_text(&m), None);
-    }
-
-    // ──────────────────────────────────────────────────────────
     // truncate_chars_prefix
     // ──────────────────────────────────────────────────────────
 
@@ -2910,224 +2038,6 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────────────────
-    // adjusted_message_budget_chars
-    // ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn adjusted_budget_basic() {
-        assert_eq!(adjusted_message_budget_chars(1000, 200, 100), 700);
-    }
-
-    #[test]
-    fn adjusted_budget_underflow_saturates() {
-        assert_eq!(adjusted_message_budget_chars(100, 500, 500), 0);
-    }
-
-    #[test]
-    fn adjusted_budget_zero_deductions() {
-        assert_eq!(adjusted_message_budget_chars(1000, 0, 0), 1000);
-    }
-
-    // ──────────────────────────────────────────────────────────
-    // truncate_summary_for_budget
-    // ──────────────────────────────────────────────────────────
-
-    /// P3 regression: `purge_working` must send `session_id` +
-    /// `memory_types=["working"]` to Memoria's v1 purge endpoint, NOT a
-    /// topic-based fulltext query. Verified by running a one-shot TCP
-    /// mock that captures the request body and echoes a response.
-    #[tokio::test]
-    async fn purge_working_sends_session_id_selector_not_topic() {
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let captured = Arc::new(std::sync::Mutex::new(String::new()));
-        let captured_cl = captured.clone();
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            // Read until we see \r\n\r\n then the declared Content-Length.
-            loop {
-                let n = sock.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = std::str::from_utf8(&buf[..idx]).unwrap_or("");
-                    let cl: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            l.strip_prefix("content-length: ")
-                                .or_else(|| l.strip_prefix("Content-Length: "))
-                        })
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
-                    let body_so_far = buf.len() - idx - 4;
-                    if body_so_far >= cl {
-                        break;
-                    }
-                }
-            }
-            *captured_cl.lock().unwrap() = String::from_utf8(buf).unwrap();
-            let payload = b"{\"purged\": 3}";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            );
-            let _ = sock.write_all(response.as_bytes()).await;
-            let _ = sock.write_all(payload).await;
-            let _ = sock.shutdown().await;
-        });
-
-        let client = HttpMemoriaPort::new(format!("http://{addr}"), "test-key".to_string())
-            .with_owner_user_id("user-7");
-        let purged = client
-            .purge_working("8ae95566-f123-4abc-9def-0123456789ab")
-            .await
-            .expect("purge ok");
-        assert_eq!(purged, 3, "must parse `purged` from response");
-        server.await.unwrap();
-
-        let raw = captured.lock().unwrap().clone();
-        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
-        assert!(headers.starts_with("POST /v1/memories/purge HTTP/1.1"));
-        assert!(
-            headers
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("x-user-id: user-7")),
-            "purge must be routed to the bound owner: {headers}"
-        );
-        let json: serde_json::Value = serde_json::from_str(body)
-            .unwrap_or_else(|e| panic!("body parse fail: {e}, body=<{body}>"));
-        assert_eq!(
-            json.get("session_id").and_then(Value::as_str),
-            Some("8ae95566-f123-4abc-9def-0123456789ab"),
-            "session_id must be forwarded exactly"
-        );
-        let types = json
-            .get("memory_types")
-            .and_then(Value::as_array)
-            .expect("memory_types array");
-        assert_eq!(types.len(), 1);
-        assert_eq!(types[0].as_str(), Some("working"));
-        assert!(
-            json.get("topic").is_none(),
-            "must NOT send topic-based selector (ngram doesn't match UUIDs)"
-        );
-        assert!(
-            json.get("user_id").is_none(),
-            "transport identity must not be duplicated in the domain payload"
-        );
-    }
-
-    #[tokio::test]
-    async fn purge_working_rejects_empty_session_id() {
-        let client = HttpMemoriaPort::new("http://127.0.0.1:1".into(), "key".into());
-        let err = client.purge_working("").await.unwrap_err();
-        assert!(
-            err.contains("non-empty"),
-            "expected validation error: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn delete_uses_owner_scoped_purge_instead_of_master_delete() {
-        let (address, captured, server) =
-            capture_one_http_request("200 OK", br#"{"purged":1}"#).await;
-        let client =
-            HttpMemoriaPort::new_master(format!("http://{address}"), "master-key".to_string())
-                .with_owner_user_id("owner-7");
-
-        client.delete("memory-42").await.expect("scoped delete");
-        server.await.unwrap();
-
-        let raw = captured.lock().unwrap().clone();
-        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
-        assert!(headers.starts_with("POST /v1/memories/purge HTTP/1.1"));
-        assert!(
-            headers
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("x-user-id: owner-7"))
-        );
-        let body: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(body["memory_ids"], json!(["memory-42"]));
-        assert!(body.get("user_id").is_none());
-    }
-
-    #[tokio::test]
-    async fn all_store_paths_reject_invalid_http_write_receipts() {
-        for body in [
-            "{}",
-            r#"{"memory_id":""}"#,
-            r#"{"memory_id":" "}"#,
-            r#"{"memory_id":12}"#,
-            "not-json",
-        ] {
-            for operation in ["store", "episode", "scene"] {
-                let (address, _, server) =
-                    capture_one_http_request("201 Created", body.as_bytes()).await;
-                let client =
-                    HttpMemoriaPort::new_master(format!("http://{address}"), "test-key".into())
-                        .with_owner_user_id("owner-7");
-                let result = match operation {
-                    "store" => {
-                        client
-                            .store("a durable fact", "semantic", Some("session-9"), Some("T3"))
-                            .await
-                    }
-                    "episode" => {
-                        client
-                            .store_episode("session-9", "completed the migration")
-                            .await
-                    }
-                    _ => {
-                        client
-                            .store_scene("session-9", "pattern", "a recurring pattern")
-                            .await
-                    }
-                };
-                assert!(result.is_err(), "operation={operation}, body={body}");
-                server.await.unwrap();
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn episode_store_matches_memoria_schema_and_owner_routing() {
-        let response = br#"{"memory_id":"episode-1"}"#;
-        let (address, captured, server) = capture_one_http_request("201 Created", response).await;
-        let client =
-            HttpMemoriaPort::new_master(format!("http://{address}"), "master-key".to_string())
-                .with_owner_user_id("owner-7");
-
-        let id = client
-            .store_episode("session-9", "completed the migration")
-            .await
-            .expect("episode store");
-        assert_eq!(id, "episode-1");
-        server.await.unwrap();
-
-        let raw = captured.lock().unwrap().clone();
-        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
-        assert!(headers.starts_with("POST /v1/memories HTTP/1.1"));
-        assert!(
-            headers
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("x-user-id: owner-7"))
-        );
-        let body: Value = serde_json::from_str(body).unwrap();
-        assert_eq!(body["memory_type"], "episodic");
-        assert_eq!(body["session_id"], "session-9");
-        assert_eq!(body["source"], "astra:session_end_orchestrator");
-        assert!(body["source"].is_string());
-        assert!(body.get("user_id").is_none());
-        assert!(body.get("tags").is_none());
-    }
-
     #[tokio::test]
     async fn default_retrieve_scoped_typed_filters_memory_types_locally() {
         let client = MockMemoriaPort::new(vec![
@@ -3176,7 +2086,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prompt_retrieve_preserves_distinct_user_and_session_identity_on_wire() {
+    async fn retrieve_preserves_distinct_user_and_session_identity_on_wire() {
         use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -3221,11 +2131,12 @@ mod tests {
             socket.write_all(payload).await.unwrap();
         });
 
-        let client = HttpMemoriaPort::new(format!("http://{addr}"), "test-key".into());
+        let client = HttpMemoriaPort::new(format!("http://{addr}"), "test-key".into())
+            .with_owner_user_id("user-7");
         let memories = client
-            .retrieve_for_prompt("typed recall", "user-7", "session-9", 6)
+            .retrieve("typed recall", Some("session-9"), 6)
             .await
-            .expect("prompt retrieve");
+            .expect("retrieve");
         assert!(memories.is_empty());
         server.await.unwrap();
 
@@ -3256,55 +2167,59 @@ mod tests {
         let captured = Arc::new(std::sync::Mutex::new(String::new()));
         let captured_cl = captured.clone();
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            loop {
-                let n = sock.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = std::str::from_utf8(&buf[..idx]).unwrap_or("");
-                    let cl: usize = headers
-                        .lines()
-                        .find_map(|l| {
-                            l.strip_prefix("content-length: ")
-                                .or_else(|| l.strip_prefix("Content-Length: "))
-                        })
-                        .and_then(|v| v.trim().parse().ok())
-                        .unwrap_or(0);
-                    let body_so_far = buf.len() - idx - 4;
-                    if body_so_far >= cl {
+            for key in ["items", "results"] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
                         break;
                     }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = std::str::from_utf8(&buf[..idx]).unwrap_or("");
+                        let cl: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("content-length: ")
+                                    .or_else(|| l.strip_prefix("Content-Length: "))
+                            })
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        let body_so_far = buf.len() - idx - 4;
+                        if body_so_far >= cl {
+                            break;
+                        }
+                    }
                 }
+                *captured_cl.lock().unwrap() = String::from_utf8(buf).unwrap();
+                let payload = json!({key:[{"memory_id":"working-1","content":"snapshot","memory_type":"working","user_id":"user-7","session_id":"8ae95566-f123-4abc-9def-0123456789ab"}],"next_cursor":null}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+                let _ = sock.write_all(payload.as_bytes()).await;
+                let _ = sock.shutdown().await;
             }
-            *captured_cl.lock().unwrap() = String::from_utf8(buf).unwrap();
-            let payload = br#"{"items":[{"memory_id":"working-1","content":"snapshot","memory_type":"working","user_id":"user-7","session_id":"8ae95566-f123-4abc-9def-0123456789ab"}],"next_cursor":null}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                payload.len()
-            );
-            let _ = sock.write_all(response.as_bytes()).await;
-            let _ = sock.write_all(payload).await;
-            let _ = sock.shutdown().await;
         });
 
         let client = HttpMemoriaPort::new(format!("http://{addr}"), "test-key".to_string())
             .with_owner_user_id("user-7");
-        let memories = client
-            .retrieve_scoped_typed(
-                "session memory",
-                "8ae95566-f123-4abc-9def-0123456789ab",
-                7,
-                &["working"],
-            )
-            .await
-            .expect("typed retrieve ok");
-        assert_eq!(memories.len(), 1);
-        assert_eq!(memories[0].memory_id, "working-1");
+        for _ in 0..2 {
+            let memories = client
+                .retrieve_scoped_typed(
+                    "session memory",
+                    "8ae95566-f123-4abc-9def-0123456789ab",
+                    7,
+                    &["working"],
+                )
+                .await
+                .expect("typed retrieve ok");
+            assert_eq!(memories.len(), 1);
+            assert_eq!(memories[0].memory_id, "working-1");
+        }
         server.await.unwrap();
 
         let raw = captured.lock().unwrap().clone();
@@ -3327,24 +2242,26 @@ mod tests {
     async fn master_transport_fails_closed_without_owner_and_rejects_owner_mismatch() {
         let unbound = HttpMemoriaPort::new_master("http://127.0.0.1:1".into(), "master-key".into());
         let error = unbound
-            .store("content", "working", None, None)
+            .resolve_tool_transport(true)
             .await
-            .expect_err("master data request without an owner must fail before I/O");
+            .err()
+            .expect("master data request without an owner must fail before I/O");
         assert!(error.contains("requires an authenticated owner binding"));
 
         let invalid = unbound.clone().with_owner_user_id(" owner-a");
         let error = invalid
-            .store("content", "working", None, None)
+            .resolve_tool_transport(true)
             .await
-            .expect_err("invalid bound owner must fail before I/O");
+            .err()
+            .expect("invalid bound owner must fail before I/O");
         assert!(error.contains("memory scope user_id"));
 
         let bound = unbound.with_owner_user_id("owner-a");
         let error = bound
-            .retrieve_for_prompt("query", "owner-b", "session-1", 1)
-            .await
-            .expect_err("call-site owner must not override a bound owner");
-        assert!(error.to_string().starts_with("memory_scope_violation:"));
+            .bind_owner("owner-b")
+            .err()
+            .expect("call-site owner must not override a bound owner");
+        assert!(error.starts_with("memory_scope_violation:"));
     }
 
     #[tokio::test]
@@ -3453,79 +2370,6 @@ mod tests {
         let err = client.health_check().await.unwrap_err();
         assert!(err.contains("503"), "expected status in error: {err}");
         server.await.unwrap();
-    }
-
-    // ── P7: parse_reflect_candidates ──────────────────────────────────
-
-    #[test]
-    fn parse_reflect_candidates_returns_empty_when_no_field() {
-        let data = serde_json::json!({"scenes_created": 0});
-        assert!(parse_reflect_candidates(&data).is_empty());
-    }
-
-    #[test]
-    fn parse_reflect_candidates_flattens_memories_into_summary() {
-        let data = serde_json::json!({
-            "candidates": [
-                {
-                    "signal": "auth-redirect",
-                    "importance": 0.9,
-                    "memories": [
-                        {"memory_id": "m1", "content": "fixed OAuth callback"},
-                        {"memory_id": "m2", "content": "added state param"},
-                    ]
-                },
-                {
-                    "signal": "test-flake",
-                    "importance": 0.4,
-                    "memories": [
-                        {"memory_id": "m3", "content": "integration suite timeout"},
-                    ]
-                }
-            ]
-        });
-        let parsed = parse_reflect_candidates(&data);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].signal, "auth-redirect");
-        assert!((parsed[0].importance - 0.9).abs() < 1e-6);
-        assert_eq!(
-            parsed[0].summary,
-            "- fixed OAuth callback\n- added state param"
-        );
-        assert_eq!(parsed[1].signal, "test-flake");
-        assert_eq!(parsed[1].summary, "- integration suite timeout");
-    }
-
-    #[test]
-    fn parse_reflect_candidates_skips_empty_entries() {
-        let data = serde_json::json!({
-            "candidates": [
-                {"signal": "", "memories": []},
-                {"signal": "useful", "memories": [{"content": "x"}]},
-            ]
-        });
-        let parsed = parse_reflect_candidates(&data);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].signal, "useful");
-    }
-
-    #[test]
-    fn parse_reflect_candidates_trims_and_skips_empty_content() {
-        let data = serde_json::json!({
-            "candidates": [
-                {
-                    "signal": "x",
-                    "memories": [
-                        {"content": "   "},
-                        {"content": "real body"},
-                        {"content": ""},
-                    ]
-                }
-            ]
-        });
-        let parsed = parse_reflect_candidates(&data);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].summary, "- real body");
     }
 }
 

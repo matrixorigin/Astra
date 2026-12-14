@@ -7,8 +7,8 @@
 //! `tests/system_matrix_http_e2e.rs` setup; journey logic lives in `journey_*.rs`. See
 //! `docs/testing/system-e2e-matrix.md` for the capability ↔ route ↔ test mapping.
 
-#[path = "../support/memoria_observer_auth.rs"]
-mod memoria_observer_auth;
+#[path = "../support/memoria_mock_auth.rs"]
+mod memoria_mock_auth;
 
 use std::sync::Arc;
 
@@ -192,7 +192,7 @@ async fn build_state(
     if let Some(database) = database {
         settings.matrixone.database = database.to_string();
     }
-    // Runtime memory/observer clients are constructed by build_server_state,
+    // Runtime memory clients are constructed by build_server_state,
     // independently of the forwarder replaced below. Bind every client to
     // the fixture before construction; never let this mock-provider suite
     // observe or mutate the Memoria service configured in a developer's env.
@@ -270,11 +270,9 @@ async fn start_mock_memoria(memoria: Arc<E2eMemoriaStub>) -> String {
               body: axum::body::Bytes| {
             let memoria = memoria.clone();
             async move {
-                if let Err(status) = memoria_observer_auth::validate_observer_auth(
-                    &headers,
-                    MOCK_MEMORIA_MASTER_KEY,
-                    None,
-                ) {
+                if let Err(status) =
+                    memoria_mock_auth::validate_memory_auth(&headers, MOCK_MEMORIA_MASTER_KEY, None)
+                {
                     return status;
                 }
                 let Ok(mut payload) = serde_json::from_slice::<Value>(&body) else {
@@ -293,7 +291,7 @@ async fn start_mock_memoria(memoria: Arc<E2eMemoriaStub>) -> String {
         .route(
             "/v1/memories/retrieve",
             post(|headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
-                memoria_observer_auth::validate_observer_auth(&headers, MOCK_MEMORIA_MASTER_KEY, None)?;
+                memoria_mock_auth::validate_memory_auth(&headers, MOCK_MEMORIA_MASTER_KEY, None)?;
                 if body["query"] != "language preference" {
                     return Err(StatusCode::NOT_FOUND);
                 }
@@ -350,88 +348,6 @@ async fn start_mock_memoria(memoria: Arc<E2eMemoriaStub>) -> String {
     });
     tokio::task::yield_now().await;
     format!("http://{addr}")
-}
-
-#[tokio::test]
-async fn mock_memoria_accepts_production_observer_without_blanket_success() {
-    use astra_runtime::{DatabaseTurnObserverWorker, TurnObserverRequest, TurnObserverWorker};
-
-    let memoria = Arc::new(E2eMemoriaStub::default());
-    let base_url = start_mock_memoria(memoria.clone()).await;
-    // Mirror build_state: credentials inherited from CI/developer settings
-    // belong to the replaced upstream, not to this strict local mock.
-    let mut settings = astra_core::MemoriaSettings {
-        base_url: "http://127.0.0.1:1".to_owned(),
-        master_key: Some("different-upstream-test-key".to_owned()),
-        self_hosted_master_access: true,
-        issuer: None,
-        web_url: None,
-    };
-    bind_mock_memoria(&mut settings, base_url.clone());
-    let observer = DatabaseTurnObserverWorker::new(Some(Arc::new(
-        astra_runtime::turn::cloud::memoria_compact::HttpMemoriaPort::self_hosted(
-            settings.base_url,
-            settings.master_key.unwrap(),
-        ),
-    )));
-    tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        observer.run(TurnObserverRequest {
-            standalone_guidance: false,
-            user_id: "fixture-user".to_string(),
-            session_id: "fixture-session".to_string(),
-            messages: vec![
-                json!({"role": "user", "content": "fixture observation"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ],
-            turn_count: 1,
-            session_start: None,
-        }),
-    )
-    .await
-    .expect("local observer deadline")
-    .expect("production observer reaches fixture");
-
-    assert_eq!(memoria.observations.lock().await.len(), 1);
-    let rejected = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{base_url}/v1/observe"))
-        .header(
-            "Authorization",
-            format!("Memoria-Owner {MOCK_MEMORIA_MASTER_KEY}"),
-        )
-        .header("X-Impersonate-User", "fixture-user")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-
-    let foreign_credential = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{base_url}/v1/observe"))
-        .header("Authorization", "Memoria-Owner different-upstream-test-key")
-        .header("X-User-Id", "fixture-user")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(foreign_credential.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(memoria.observations.lock().await.len(), 1);
-
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{base_url}/unimplemented-operation"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
 
 pub async fn get_json(
@@ -804,22 +720,7 @@ impl MatrixE2eCtx {
 
     /// Configure the fixture Offering through the public model API. Scripts
     /// respond at the provider boundary; they never enter request context.
-    /// Background extraction may skip or resolve another deployment Offering.
-    /// This primary fixture does not own extraction cardinality. Strictly
-    /// matched background snapshots receive empty updates; owner tests need
-    /// their own extraction oracle.
-    pub async fn install_native_provider(&self, auth: &str, mut scripts: Vec<ProviderScript>) {
-        let fixture_model = format!("mock-{}", self.suffix);
-        let extraction_system=astra_turn_core::cloud::session_memory_extract::build_extraction_prompt("",&[])[0]["content"].clone();
-        scripts.push(ProviderScript::optional_background_json("sparse memory extraction for the live session",move |request|
-            request.path=="/v1/chat/completions" && request.body["model"]==fixture_model
-            && request.body["stream"]==false && request.body["temperature"]==0.0
-            && request.body["max_completion_tokens"]==2048 && request.body.get("tools").is_none()
-            && request.body["messages"].as_array().is_some_and(|messages| messages.len()==2
-                && messages[0]["role"]=="system" && messages[0]["content"]==extraction_system
-                && messages[1]["role"]=="user" && messages[1]["content"].as_str().is_some_and(|text|
-                    text.starts_with("## Current session memory:") && text.contains("## Recent conversation:") && text.ends_with("Output the sparse JSON update:"))),
-            json!({"choices":[{"index":0,"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":2,"total_tokens":15}})));
+    pub async fn install_native_provider(&self, auth: &str, scripts: Vec<ProviderScript>) {
         let gateway = ProviderGateway::start(scripts).await;
         let (status, body) = put_json(
             &self.app,
@@ -912,8 +813,8 @@ impl MatrixE2eCtx {
         phase("delete_edge");
         cleanup_edge_registry(&self.pool, &self.user_id, &self.edge_agent_id).await;
         // Each bootstrap creates an isolated mock Offering. Remove it before
-        // closing the pool so later memory-extraction/model-resolution paths
-        // do not fan out across every stale E2E fixture left in MatrixOne.
+        // closing the pool so later model resolution does not fan out across
+        // stale E2E fixtures left in MatrixOne.
         phase("delete_offering");
         let offering_cleanup = sqlx::query("DELETE FROM infra_llm_models WHERE model_id = ?")
             .bind(&self.model_offering_id)

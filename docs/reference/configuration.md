@@ -206,13 +206,13 @@ If `reasoning_offering_id` is not set, the server applies its governed default a
 
 ### Memoria
 
-- `MEMORIA_BASE_URL`, `MEMORIA_MASTER_KEY` — Memoria endpoint and deployment master secret. Configuring the secret alone does not grant end-user memory access. Server automatic observation requires a nonblank endpoint, deployment key, website, or issuer. Set `MEMORIA_BASE_URL` explicitly to enable observation on a deployment that uses the default loopback endpoint. Enabling observation applies to subsequent eligible completions.
+- `MEMORIA_BASE_URL`, `MEMORIA_MASTER_KEY` — Memoria endpoint and deployment master secret. Configuring the secret alone does not grant end-user memory access. Model-directed memory operations require current user authority.
 - `MEMORIA_SELF_HOSTED_MASTER_ACCESS` — exact value `1` explicitly allows active local password accounts with no scoped binding or retained Memoria identity to use owner-scoped master authentication when `MEMORIA_WEB_URL` is unset. Existing scoped owner/consent always wins; disconnect, inactive/deleted accounts and lookup errors never fall back. Requires a Memoria release containing `matrixorigin/Memoria#250` (available in 0.5.2, not 0.5.1). The Server default remains disabled; the self-hosted all-in-one example explicitly enables it with a compatible pinned image. Existing env files are not automatically upgraded.
 - `MEMORIA_ISSUER` — stable identity issuer URL; defaults to normalized `MEMORIA_BASE_URL`. Changing the issuer creates a different identity namespace. Keep it stable when changing only the service transport address.
 - `MEMORIA_WEB_URL` — Server-owned browser sign-in website, advertised through `GET /auth/methods`. Unset preserves password login. Requires HTTPS except for explicit loopback development URLs. The CLI does not read this environment variable.
 - `MEMORIA_EMBEDDING_PROVIDER`, `MEMORIA_EMBEDDING_MODEL`, `MEMORIA_EMBEDDING_DIM`, `MEMORIA_EMBEDDING_API_KEY`, `MEMORIA_EMBEDDING_BASE_URL`
 
-Scoped credentials drive login, refresh, memory proxy, explicit tools, recall, extraction and session-end governance. Self-hosted master access is an explicit per-user fallback on those same paths, never a replacement for a scoped binding or failed lookup. Runtime builders receive this policy from composition rather than independently reading environment variables. See [authentication](../design/authentication.md).
+Scoped credentials drive login, refresh, the memory proxy, explicit tools and recall. Self-hosted master access is an explicit per-user fallback on those same paths, never a replacement for a scoped binding or failed lookup. Runtime builders receive this policy from composition rather than independently reading environment variables. See [authentication](../design/authentication.md).
 
 ### Runtime tuning (optional)
 
@@ -327,6 +327,27 @@ The same settings are available under `[tui]` in `runtime.toml`.
 | Terminal glyphs | `glyphs = "unicode"` (default) or `ascii` | Next launch |
 | Terminal background hint | `background` accepts `"#RRGGBB"` or `"auto"` (default) | Next launch |
 
+Open `/config` during a run to filter settings, inspect their current values and
+preview changes. Esc opens the save choices if you edited a setting. Choose
+user or project scope to write the defaults. Saving does not change the
+configuration of work already running. The current session picks up eligible
+defaults when the turn settles. Saved session settings and invocation
+overrides retain priority.
+
+Editing the compression threshold or the number of recent turns to preserve
+selects the `custom` compression strategy so the saved values survive reload.
+Confirming an unchanged value keeps its preset. Reverting both limits before
+saving restores the original strategy.
+
+Astra uses your terminal's font. On macOS or Linux, choose a monospace font
+with a CJK fallback for Chinese text. Use ASCII glyphs if the prompt or
+selection markers render as missing characters. The empty composer shows a
+single optional Tip when it fits. Typing hides it. Turning off tips leaves
+command usage, required arguments and approval controls available. The status
+line below the input shows the model, thinking effort, permission mode,
+working directory and Git branch when available. On narrow terminals use
+`/info` for details and `/context` for the full budget.
+
 With the auto theme, Astra uses configured colors first, then the terminal's
 OSC 10/11 response, then `COLORFGBG`. A manual background or explicit theme
 skips color queries. The hint helps select the theme and blend its surfaces.
@@ -351,7 +372,7 @@ different derived report for the next capture.
 
 Server harness snapshot persistence, history/stream routes, the `harness_snapshots` trace category and its setting overlay are removed. The harness kernel keeps the same configured verifiers and limits with its existing bounded in-memory sink; CLI `/inspect` remains local. Configurations naming the retired category are unsupported. Persisted prompt hash-diffs and Context manifests are retired, together with the `prompt_assembly`/`context_assembly` categories and overlays. Configurations naming those categories are unsupported. Live Context traces, actual provider request evidence and explicitly enabled full LLM captures retain their independent controls.
 
-Server-loop Memoria observer and post-loop memory cleanup are fixed internal async best-effort side effects with bounded in-process concurrency. They are intentionally not environment-configurable; they must not hold run admission slots or become deployment-specific tuning surfaces.
+The model can call the memory tool when appropriate. Sessions do not schedule automatic extraction or session-end memory maintenance.
 
 ### Local `web_fetch` behind fake-IP DNS
 

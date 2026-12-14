@@ -395,6 +395,7 @@ pub(crate) async fn handle_review_command(
         token: tok,
         auth_owner,
         message: &prompt,
+        parts: Vec::new(),
         user_intent: &prompt,
         input_runtime_required_texts: &[],
         input_runtime_volatile_texts: &[],
@@ -469,7 +470,7 @@ pub(crate) async fn handle_review_command(
         crate::cli::session::session_startup::initialize_journal_pub(state, session_id);
         state.set_session_id(session_id.to_string());
     }
-    state.last_response = Some(sr.full_text.clone());
+    state.last_response = Some(sr.full_text.as_str().into());
     let review_input = format!("/review {arg}").trim().to_string();
     state
         .history
@@ -483,12 +484,14 @@ pub(crate) async fn handle_review_command(
 
     // Write turn event to journal (same as normal chat turns).
     if let Some(journal) = state.journal.as_ref() {
-        let tool_ms: u64 = sr
-            .tool_call_records
-            .iter()
-            .filter(|r| !r.is_synthetic_placeholder())
-            .map(|r| r.ms)
-            .sum();
+        let tool_ms = crate::cli::turn::turn_commit::local_tool_observability_is_complete(&sr)
+            .then(|| {
+                sr.tool_call_records
+                    .iter()
+                    .filter(|record| record.was_executed())
+                    .map(|record| record.ms)
+                    .sum()
+            });
         let mut turn_event = astra_services::session_journal::JournalEvent::turn(
             state.session_id.as_deref(),
             state.turn,
@@ -513,10 +516,7 @@ pub(crate) async fn handle_review_command(
         .with_context_time(sr.context_ms)
         .with_memoria_time(sr.memoria_ms);
         turn_event.llm_rounds = sr.llm_rounds;
-        turn_event.total_tool_ms = Some(tool_ms);
-        if let Some(dur) = turn_event.duration_ms {
-            turn_event.total_llm_ms = Some(dur.saturating_sub(tool_ms));
-        }
+        turn_event.total_tool_ms = tool_ms;
         state.last_turn_event = Some(turn_event.clone());
         crate::cli::cli_config::cli_utils::append_journal_event_or_warn(
             journal,

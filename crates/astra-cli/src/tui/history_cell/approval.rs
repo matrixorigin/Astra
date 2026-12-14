@@ -11,9 +11,9 @@
 //!   ← → move · Enter confirm · Ctrl+D reject
 //! ```
 //!
-//! The focused button uses a reversed pill (accent bg, contrasting fg);
-//! other buttons render plain/dim. Footer advertises the four key
-//! bindings so no training is required.
+//! The focused button uses a marked selected pill with the theme's readable
+//! selected foreground/background pair; other buttons render plain or dim.
+//! The footer advertises the key bindings only while this card has focus.
 //!
 //! Lives in `history_cell` but is NOT committed to scrollback — the
 //! bottom pane owns its lifetime (one live approval cell at a time,
@@ -90,6 +90,39 @@ fn compact_reason(reason: &str) -> String {
             "Needs approval before it runs.".to_string()
         }
         other => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ApprovalChrome {
+    top: &'static str,
+    bar: &'static str,
+    empty_bar: &'static str,
+    bottom: &'static str,
+}
+
+/// Keep the approval card's frame in the selected terminal glyph profile.
+/// The profile intentionally has no card-specific fields, so reuse its
+/// detail branches as the existing Unicode/ASCII source of truth.
+fn approval_chrome() -> ApprovalChrome {
+    approval_chrome_for(crate::tui::glyphs::current())
+}
+
+fn approval_chrome_for(glyphs: &crate::tui::glyphs::Glyphs) -> ApprovalChrome {
+    if glyphs.detail_branch == "+-" {
+        ApprovalChrome {
+            top: "+- ",
+            bar: "| ",
+            empty_bar: "|",
+            bottom: "`- ",
+        }
+    } else {
+        ApprovalChrome {
+            top: "╭─ ",
+            bar: "│ ",
+            empty_bar: "│",
+            bottom: "╰─ ",
+        }
     }
 }
 
@@ -380,27 +413,24 @@ impl ApprovalCell {
             let is_focused = self.focused && i == self.buttons.focus() && !disabled;
             let last = i + 1 == self.buttons.buttons().len();
             if is_focused {
-                // Cursor-style reversed pill with bracket markers so
-                // the focused button reads as a target even when the
-                // terminal strips background color (screen readers,
-                // monochrome, copy-paste).
+                // Keep a textual focus marker alongside the selected surface
+                // so the target remains clear in monochrome and copied text.
                 let sel_style = Style::default()
-                    .bg(theme.accent)
+                    .bg(theme.selected_bg)
                     .fg(theme.selected_fg)
                     .add_modifier(Modifier::BOLD);
-                let text = if last {
-                    format!(" {}", btn.label)
-                } else {
-                    format!(" {} ", btn.label)
-                };
+                let text = format!("[ {} ]", btn.label);
                 spans.push(Span::styled(text, sel_style));
             } else if disabled {
                 let text = if last {
-                    format!(" {}", btn.label)
+                    format!(" {} (disabled)", btn.label)
                 } else {
-                    format!(" {} ", btn.label)
+                    format!(" {} (disabled) ", btn.label)
                 };
-                spans.push(Span::styled(text, Style::default().fg(theme.dim)));
+                spans.push(Span::styled(
+                    text,
+                    Style::default().fg(theme.dim).add_modifier(Modifier::DIM),
+                ));
             } else {
                 // Subtle bracket outline so all buttons have the same
                 // shape as the focused one — just without the fill.
@@ -417,19 +447,23 @@ impl ApprovalCell {
 
     /// When the card is vertically clipped, keep the actual focused action
     /// visible rather than showing a row of buttons cut off before focus.
-    pub(crate) fn compact_focused_button_line(&self) -> Line<'static> {
+    pub(crate) fn compact_focused_button_line(&self, width: u16) -> Line<'static> {
         let row = self.button_line();
+        let chrome = approval_chrome();
         let mut spans = vec![Span::styled(
-            "│ ",
+            chrome.bar,
             Style::default().fg(crate::tui::theme::current().accent),
         )];
         if let Some(focused) = row.spans.get(self.buttons.focus() * 2) {
             spans.push(focused.clone());
         }
-        spans.push(Span::styled(
+        let hint = Span::styled(
             "  ←→ · Enter",
             Style::default().fg(crate::tui::theme::current().dim),
-        ));
+        );
+        if spans.iter().map(Span::width).sum::<usize>() + hint.width() <= usize::from(width) {
+            spans.push(hint);
+        }
         Line::from(spans)
     }
 
@@ -443,9 +477,9 @@ impl ApprovalCell {
 
 impl HistoryCell for ApprovalCell {
     fn display_lines(&self, _width: u16) -> Vec<Line<'static>> {
-        // Colors come from the active theme so the card remains
-        // legible on both dark and light terminals. `accent` is the
-        // card's identity color (border + focused pill); `muted` is
+        // Colors come from the active theme so the card remains legible on
+        // both dark and light terminals. `accent` is the card's identity
+        // color, `selected_*` belongs to the focused action, and `muted` is
         // for detail/reason rows and the unfocused hint.
         let theme = crate::tui::theme::current();
         let accent_style = Style::default().fg(theme.accent);
@@ -458,10 +492,12 @@ impl HistoryCell for ApprovalCell {
 
         let mut lines = Vec::new();
 
+        let chrome = approval_chrome();
+
         // ── Top border with embedded title ────────────────────────
         //     ╭─ Approval · Bash · agent foo · bastion-prod
         let mut top_spans = vec![
-            Span::styled("╭─ ".to_string(), accent_style),
+            Span::styled(chrome.top, accent_style),
             Span::styled(
                 format!("Approval · {}", humanize_tool_name(&self.tool)),
                 accent_style.add_modifier(Modifier::BOLD),
@@ -484,8 +520,8 @@ impl HistoryCell for ApprovalCell {
         // Body rows use a vertical accent bar on the left so the
         // card reads as one visual block, not a heap of bullet
         // points. Mirrors Cursor's inline tool cards.
-        let bar = Span::styled("│ ".to_string(), accent_style);
-        let empty_bar = Span::styled("│".to_string(), accent_style);
+        let bar = Span::styled(chrome.bar, accent_style);
+        let empty_bar = Span::styled(chrome.empty_bar, accent_style);
 
         if !self.header.is_empty() {
             lines.push(Line::from(vec![
@@ -608,11 +644,11 @@ impl HistoryCell for ApprovalCell {
         let bottom = if self.focused {
             let hint = "←→ move · Enter select · Ctrl+D reject";
             Line::from(vec![
-                Span::styled("╰─ ".to_string(), accent_style),
+                Span::styled(chrome.bottom, accent_style),
                 Span::styled(hint.to_string(), muted),
             ])
         } else {
-            Line::from(vec![Span::styled("╰─".to_string(), accent_style)])
+            Line::from(vec![Span::styled(chrome.bottom.trim_end(), accent_style)])
         };
         lines.push(bottom);
 
@@ -684,6 +720,10 @@ mod tests {
         assert!(
             rendered.contains("Enter select"),
             "Enter select hint missing on focused cell"
+        );
+        assert!(
+            rendered.contains("[ Yes ]"),
+            "focused action should have a text marker"
         );
     }
 
@@ -1054,6 +1094,38 @@ mod tests {
             rendered.contains("Can't remember · outside workspace"),
             "outside-workspace cell must advertise the disabled-Always state, got:\n{rendered}"
         );
+        assert!(
+            rendered.contains("Yes, and don't ask again (disabled)"),
+            "disabled persistent action must be explicit, got:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn focused_button_uses_readable_selected_theme_pair() {
+        let cell = ApprovalCell::new(1, "bash".into(), "run".into(), None, "reason".into(), true);
+        let buttons = cell.button_line();
+        let span = buttons.spans.first().expect("focused button");
+        let theme = crate::tui::theme::current();
+        assert_eq!(span.style.bg, Some(theme.selected_bg));
+        assert_eq!(span.style.fg, Some(theme.selected_fg));
+        assert!(span.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn approval_chrome_follows_unicode_and_ascii_profiles() {
+        let unicode = approval_chrome_for(crate::tui::glyphs::for_profile(
+            crate::tui::glyphs::GlyphProfile::Unicode,
+        ));
+        assert_eq!(unicode.top, "╭─ ");
+        assert_eq!(unicode.bar, "│ ");
+        assert_eq!(unicode.bottom, "╰─ ");
+
+        let ascii = approval_chrome_for(crate::tui::glyphs::for_profile(
+            crate::tui::glyphs::GlyphProfile::Ascii,
+        ));
+        assert_eq!(ascii.top, "+- ");
+        assert_eq!(ascii.bar, "| ");
+        assert_eq!(ascii.bottom, "`- ");
     }
 
     #[test]

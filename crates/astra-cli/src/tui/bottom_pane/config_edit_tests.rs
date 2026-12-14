@@ -383,7 +383,7 @@ fn save_prompt_has_a_preview_option_that_shows_diff() {
 }
 
 #[test]
-fn save_prompt_preview_any_key_returns_to_prompt() {
+fn save_prompt_preview_esc_returns_to_prompt() {
     let mut v = make_view();
     enter_dirty_state(&mut v);
     v.handle_key(key(KeyCode::Down));
@@ -631,12 +631,9 @@ fn render_fits_height_budget_at_reasonable_width() {
         }
     }
     assert!(
-        text.contains("memory")
-            || text.contains("compression")
-            || text.contains("memory")
-            || text.contains("Search"),
+        text.contains("memory") || text.contains("compression") || text.contains("Search"),
         "rendered buffer lacks any catalog content (first 200 chars): {}",
-        &text[..text.len().min(200)]
+        text.chars().take(200).collect::<String>()
     );
 }
 
@@ -647,4 +644,282 @@ fn render_at_narrow_width_degrades_gracefully() {
     let area = Rect::new(0, 0, 30, v.desired_height(30));
     let mut buf = Buffer::empty(area);
     v.render(area, &mut buf); // must not panic
+}
+
+fn render_settings(view: &ConfigEditView, width: u16, height: u16) -> String {
+    // Use a nonzero origin, as in a real bottom pane.
+    let area = Rect::new(3, 2, width, height);
+    let mut buf = Buffer::empty(area);
+    view.render(area, &mut buf);
+    let mut text = String::new();
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            text.push_str(buf[(x, y)].symbol());
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn toggle_selected(view: &mut ConfigEditView) {
+    for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Enter] {
+        view.handle_key(key(code));
+    }
+}
+
+#[test]
+fn filtered_tips_keep_the_pty_path_and_show_when_changes_take_effect() {
+    let mut view = make_view();
+    assert!(render_settings(&view, 80, 15).contains("Settings · type to filter"));
+    assert!(view.handle_paste("tips"));
+    for width in [32, 80] {
+        let text = render_settings(&view, width, 10);
+        assert!(text.contains("› Show terminal tips"), "{text}");
+        assert!(text.contains("Immediately on save"), "{text}");
+    }
+    toggle_selected(&mut view);
+    let text = render_settings(&view, 80, 15);
+    assert!(
+        text.contains("1 changed") && text.contains("On → Off"),
+        "{text}"
+    );
+    view.handle_key(key(KeyCode::Esc));
+    let prompt = render_settings(&view, 36, 10);
+    for expected in [
+        "Save changes?",
+        "Save for user",
+        "Save for project",
+        "runtime.toml",
+    ] {
+        assert!(prompt.contains(expected), "{prompt}");
+    }
+    view.handle_key(key(KeyCode::Esc));
+    assert_eq!(view.visible_ids(), vec!["tui.show_tips"]);
+    toggle_selected(&mut view);
+    assert!(!view.is_dirty());
+    assert_eq!(
+        view.working_config_for_test().tui.show_tips,
+        RuntimeConfig::default().tui.show_tips
+    );
+    view.handle_key(key(KeyCode::Esc));
+    assert!(view.is_complete());
+}
+
+#[test]
+fn confirming_the_current_trace_value_does_not_switch_profiles() {
+    let mut view = make_view();
+    view.select_by_id("trace.llm_exchanges");
+    view.handle_key(key(KeyCode::Enter));
+    view.handle_key(key(KeyCode::Enter));
+    assert!(!view.is_dirty());
+    assert_eq!(
+        view.working_config_for_test().trace.profile,
+        RuntimeConfig::default().trace.profile
+    );
+}
+
+#[test]
+fn empty_filter_results_can_be_cleared_without_closing_or_losing_changes() {
+    let mut view = make_view();
+    view.select_by_id("tui.show_tips");
+    toggle_selected(&mut view);
+    assert!(view.handle_paste("不存在的选项".repeat(16).as_str()));
+    let text = render_settings(&view, 30, 6);
+    assert!(
+        text.contains("No matching settings") && text.contains("Ctrl+U"),
+        "{text}"
+    );
+    view.handle_key(key(KeyCode::Enter));
+    assert!(!view.has_inner_editor());
+    view.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert!(!view.visible_ids().is_empty());
+    assert!(view.is_dirty());
+    assert!(view.handle_paste("theme"));
+    assert!(render_settings(&view, 32, 6).contains("Next launch"));
+}
+
+#[test]
+fn compact_editors_keep_the_active_choice_visible_and_consume_pastes() {
+    let mut view = make_view();
+    view.select_by_id("tui.show_tips");
+    view.handle_key(key(KeyCode::Enter));
+    assert!(view.handle_paste("/exit"));
+    assert!(render_settings(&view, 20, 1).contains("› On"));
+    view.handle_key(key(KeyCode::Esc));
+    view.select_by_id("tui.theme");
+    view.handle_key(key(KeyCode::Enter));
+    view.handle_key(key(KeyCode::Up));
+    assert!(render_settings(&view, 25, 2).contains("› plain"));
+    view.handle_key(key(KeyCode::Esc));
+    assert!(!view.is_dirty());
+}
+
+#[test]
+fn save_prompt_ignores_modified_shortcuts_and_scrolls_the_preview() {
+    let mut view = make_view();
+    view.select_by_id("compression.preserve_tool_calls");
+    toggle_selected(&mut view);
+    view.select_by_id("tui.show_tips");
+    toggle_selected(&mut view);
+    view.handle_key(key(KeyCode::Esc));
+    for c in ['d', 'u', 'p', '1', '2'] {
+        view.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        assert!(view.save_prompt_open_for_test() && !view.is_complete());
+    }
+    assert!(view.handle_paste("d"));
+    view.handle_key(ch('v'));
+    let first = render_settings(&view, 40, 3);
+    assert!(first.contains("compression.preserve_tool_calls"), "{first}");
+    assert!(!first.contains("tui.show_tips"), "{first}");
+    view.handle_key(key(KeyCode::Down));
+    let next = render_settings(&view, 40, 3);
+    assert!(
+        next.contains("tui.show_tips") && next.contains("On → Off"),
+        "{next}"
+    );
+    assert!(view.handle_paste("1"));
+    view.handle_key(key(KeyCode::Esc));
+    assert!(view.save_prompt_open_for_test());
+    view.handle_key(key(KeyCode::Up));
+    assert!(render_settings(&view, 32, 2).contains("› [d] Discard changes"));
+    view.handle_key(key(KeyCode::Esc));
+    assert!(view.is_dirty() && !view.is_complete());
+}
+
+fn replace_value(view: &mut ConfigEditView, id: &str, value: &str) {
+    view.select_by_id(id);
+    view.handle_key(key(KeyCode::Enter));
+    assert!(view.handle_paste(value));
+    view.handle_key(key(KeyCode::Enter));
+    assert!(!view.has_inner_editor());
+}
+
+fn finish_save(view: &mut ConfigEditView, scope: char) -> (ConfigEditDisposition, String) {
+    view.handle_key(key(KeyCode::Esc));
+    view.handle_key(ch(scope));
+    let Some(ViewResult::ConfigEdit {
+        disposition,
+        toml_body,
+    }) = view.completion().and_then(|c| c.result)
+    else {
+        panic!("expected a typed save");
+    };
+    (disposition, toml_body)
+}
+
+#[test]
+fn compression_edits_survive_default_save_and_reload() {
+    use astra_config::runtime_config::CompressionStrategy;
+    // Exercise the real file loader without inheriting a project or mutating
+    // HOME, the working directory, or the CLI overlay of parallel tests.
+    const CHILD: &str = "ASTRA_TEST_CONFIG_COMPRESSION_RELOAD";
+    if std::env::var_os(CHILD).is_none() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tui::bottom_pane::config_edit_tests::compression_edits_survive_default_save_and_reload", "--nocapture"])
+            .env(CHILD, "1")
+            .env("ASTRA_LOCAL_STATE_ROOT", state.path())
+            .env_remove("ASTRA_COMPRESSION_THRESHOLD")
+            .current_dir(workspace.path())
+            .output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(state.path().join("config/runtime.toml").is_file());
+        return;
+    }
+
+    for (id, value, threshold, turns) in [
+        ("compression.compression_threshold", "0.5", 0.5, 3),
+        ("compression.preserve_recent_turns", "7", 0.8, 7),
+    ] {
+        let mut view = make_view();
+        replace_value(&mut view, id, value);
+        let (disposition, body) = finish_save(&mut view, '1');
+        assert_eq!(disposition, ConfigEditDisposition::SaveUser);
+        crate::tui::config_edit_router::finalize(disposition, &body).unwrap();
+        let loaded = RuntimeConfig::load().compression;
+        assert_eq!(loaded.strategy, CompressionStrategy::Custom);
+        assert_eq!(loaded.compression_threshold, threshold);
+        assert_eq!(loaded.preserve_recent_turns, turns);
+    }
+}
+
+#[test]
+fn reverting_compression_limits_restores_the_preset_with_other_pending_edits() {
+    use astra_config::runtime_config::CompressionStrategy;
+    let mut view = make_view();
+    replace_value(&mut view, "memory.retrieval_top_k", "12");
+    replace_value(&mut view, "compression.compression_threshold", "0.5");
+    replace_value(&mut view, "compression.preserve_recent_turns", "7");
+    replace_value(&mut view, "compression.compression_threshold", "0.8");
+    assert_eq!(
+        view.working_config_for_test().compression.strategy,
+        CompressionStrategy::Custom
+    );
+    replace_value(&mut view, "compression.preserve_recent_turns", "3");
+    let (_, body) = finish_save(&mut view, '2');
+    let saved: RuntimeConfig = toml::from_str(&body).unwrap();
+    assert_eq!(saved.compression.strategy, CompressionStrategy::Balanced);
+    assert_eq!(saved.memory.retrieval_top_k, 12);
+}
+
+#[test]
+fn reverting_inherited_options_keeps_them_out_of_project_toml() {
+    let mut view = make_view();
+    replace_value(&mut view, "memory.retrieval_top_k", "12");
+    view.select_by_id("tui.show_tips");
+    toggle_selected(&mut view);
+    toggle_selected(&mut view);
+    for id in ["tui.theme", "tui.glyphs", "explain.report_format"] {
+        view.select_by_id(id);
+        for direction in [KeyCode::Down, KeyCode::Up] {
+            view.handle_key(key(KeyCode::Enter));
+            view.handle_key(key(direction));
+            view.handle_key(key(KeyCode::Enter));
+        }
+    }
+    replace_value(&mut view, "tui.background", "#123456");
+    replace_value(&mut view, "tui.background", "auto");
+    assert!(render_settings(&view, 80, 15).contains("1 changed"));
+    let (disposition, body) = finish_save(&mut view, '2');
+    assert_eq!(disposition, ConfigEditDisposition::SaveProject);
+    let saved: toml::Value = toml::from_str(&body).unwrap();
+    assert_eq!(saved["memory"]["retrieval_top_k"].as_integer(), Some(12));
+    for field in ["show_tips", "theme", "glyphs", "background"] {
+        assert!(
+            saved.get("tui").and_then(|tui| tui.get(field)).is_none(),
+            "{field}"
+        );
+    }
+    assert!(
+        saved
+            .get("explain")
+            .and_then(|cfg| cfg.get("report_format"))
+            .is_none()
+    );
+}
+
+#[test]
+fn filtered_height_keeps_the_tip_description_and_editor_near_the_footer() {
+    let mut view = make_view();
+    assert!(view.handle_paste("tips"));
+    for width in [42, 80, 120] {
+        let height = view.desired_height(width);
+        assert!(
+            (5..=7).contains(&height),
+            "{width} columns requested {height} rows"
+        );
+        let text = render_settings(&view, width, height);
+        assert!(text.contains("Show tips in the input box."), "{text}");
+        view.handle_key(key(KeyCode::Enter));
+        let height = view.desired_height(width);
+        assert!(height <= 7);
+        let text = render_settings(&view, width, height);
+        assert!(text.contains("› On") && text.contains("Off"), "{text}");
+        view.handle_key(key(KeyCode::Esc));
+    }
 }

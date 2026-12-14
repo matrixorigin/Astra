@@ -1389,7 +1389,6 @@ fn analysis_view_recent_event_previews(
             JournalEventType::StallDetected,
             JournalEventType::TurnEvaluation,
             JournalEventType::PipelineAlert,
-            JournalEventType::SessionMemoryExtraction,
             JournalEventType::AgentSpawned,
             JournalEventType::AgentTerminated,
             JournalEventType::InterruptionRecorded,
@@ -1421,7 +1420,6 @@ fn analysis_view_recent_event_previews(
             JournalEventType::DriftDetected,
             JournalEventType::TurnEvaluation,
             JournalEventType::PipelineAlert,
-            JournalEventType::SessionMemoryExtraction,
             JournalEventType::AgentSpawned,
             JournalEventType::AgentTerminated,
             JournalEventType::InterruptionRecorded,
@@ -1438,7 +1436,6 @@ fn analysis_view_recent_event_previews(
             JournalEventType::DriftDetected,
             JournalEventType::TurnEvaluation,
             JournalEventType::PipelineAlert,
-            JournalEventType::SessionMemoryExtraction,
             JournalEventType::AgentSpawned,
             JournalEventType::AgentTerminated,
             JournalEventType::InterruptionRecorded,
@@ -1674,7 +1671,6 @@ fn event_type_name(event_type: &JournalEventType) -> String {
         JournalEventType::LlmRound => "llm_round",
         JournalEventType::LlmRequestFull => "llm_request_full",
         JournalEventType::LlmResponseFull => "llm_response_full",
-        JournalEventType::SessionMemoryExtraction => "session_memory_extraction",
         JournalEventType::SubsystemDiagnostic => "subsystem_diagnostic",
         JournalEventType::SubsystemSettled => "subsystem_settled",
         JournalEventType::PipelineFeedback => "pipeline_feedback",
@@ -1765,11 +1761,6 @@ fn event_metadata_detail(event_type: &str, metadata: &serde_json::Value) -> Opti
         "pipeline_alert" => metadata
             .get("alert_message")
             .and_then(serde_json::Value::as_str)
-            .map(str::to_string),
-        "session_memory_extraction" => metadata
-            .get("llm_detail")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| metadata.get("reason").and_then(serde_json::Value::as_str))
             .map(str::to_string),
         "agent_spawned" => {
             let agent_id = metadata
@@ -1883,14 +1874,6 @@ fn event_preview_has_adverse_signal(event: &EventPreview) -> bool {
                     .get("nudge_count")
                     .and_then(serde_json::Value::as_u64)
                     .is_some_and(|count| count > 0)
-        }
-        "session_memory_extraction" => {
-            metadata
-                .get("outcome")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|outcome| matches!(outcome, "errored" | "failed"))
-                || metadata.get("source").and_then(serde_json::Value::as_str)
-                    == Some("rule_fallback")
         }
         "agent_terminated" => metadata
             .get("status")
@@ -3453,15 +3436,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let unrelated = JournalEvent::session_memory_extraction(
+        let unrelated = JournalEvent::pipeline_compaction_audit(
             Some(session_id),
             5,
-            1,
-            astra_services::session_journal::SessionMemoryExtractionOutcome::Skipped {
-                reason:
-                    astra_services::session_journal::SessionMemoryExtractionSkipReason::InFlight,
-            },
-            &astra_services::session_journal::SessionMemoryExtractionBreadcrumbs::default(),
+            serde_json::json!({"reason": "routine context trimming"}),
         );
         let artifacts = LoadedSelfSurfaceArtifacts {
             session_id: session_id.to_string(),

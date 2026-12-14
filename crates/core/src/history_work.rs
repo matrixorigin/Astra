@@ -31,7 +31,6 @@ pub enum HistoryWorkSite {
     CliContextDumpJournalHistoryMaterialization,
     CliContextDumpSerialization,
     CliDisplayHistoryProjectionClone,
-    CliMemoryInferenceRequestClone,
     CliPostCommitQueue,
     CliPromptContinuationSanitization,
     CliPromptNormalizationClone,
@@ -47,7 +46,6 @@ pub enum HistoryWorkSite {
     CliJournalDigestSerialization,
     CliSessionRestoreHydration,
     CliSessionRestoreCanonicalHistoryClone,
-    CliTurnUserInputProjection,
     CslMaterializedStateClone,
     CslPersistInputClone,
     CslSnapshotClone,
@@ -69,25 +67,18 @@ pub enum HistoryWorkSite {
     RuntimeContextMaterialization,
     TurnTraceHistoryClone,
     PromptCacheHistoryScan,
-    HistoryBudgetEstimationSerialization,
     LlmWireTraceClone,
     LlmWireTraceHash,
     ProviderWireAssembly,
     ProviderBodySerialization,
     LlmCaptureArtifactClone,
     LlmCaptureArtifactSerialization,
-    ServerObserverQueue,
-    ServerCompactionFixedContextClone,
     ServerToolPolicySchemaClone,
     ServerToolAdmissionSnapshotClone,
     DelegationContextClone,
     DelegationParentMessagesClone,
     ObservabilityRollbackSnapshotClone,
     ObservabilityRollbackRestoreClone,
-    MemoryExtractionHistoryClone,
-    MemoryExtractionPromptSanitization,
-    MemoryExtractionPayloadSerialization,
-    MemoryExtractionQueue,
     ForkPrefixMaterialization,
     ForkPrefixHash,
     ForkToolSchemaHash,
@@ -123,7 +114,7 @@ pub enum HistoryWorkSite {
 }
 
 impl HistoryWorkSite {
-    const COUNT: usize = 103;
+    const COUNT: usize = 94;
 
     /// Current instrumented sites; retired producers do not retain zero-only entries.
     pub const ALL: [Self; Self::COUNT] = [
@@ -141,7 +132,6 @@ impl HistoryWorkSite {
         Self::CliContextDumpJournalHistoryMaterialization,
         Self::CliContextDumpSerialization,
         Self::CliDisplayHistoryProjectionClone,
-        Self::CliMemoryInferenceRequestClone,
         Self::CliPostCommitQueue,
         Self::CliPromptContinuationSanitization,
         Self::CliPromptNormalizationClone,
@@ -157,7 +147,6 @@ impl HistoryWorkSite {
         Self::CliJournalDigestSerialization,
         Self::CliSessionRestoreHydration,
         Self::CliSessionRestoreCanonicalHistoryClone,
-        Self::CliTurnUserInputProjection,
         Self::CslMaterializedStateClone,
         Self::CslPersistInputClone,
         Self::CslSnapshotClone,
@@ -179,25 +168,18 @@ impl HistoryWorkSite {
         Self::RuntimeContextMaterialization,
         Self::TurnTraceHistoryClone,
         Self::PromptCacheHistoryScan,
-        Self::HistoryBudgetEstimationSerialization,
         Self::LlmWireTraceClone,
         Self::LlmWireTraceHash,
         Self::ProviderWireAssembly,
         Self::ProviderBodySerialization,
         Self::LlmCaptureArtifactClone,
         Self::LlmCaptureArtifactSerialization,
-        Self::ServerObserverQueue,
-        Self::ServerCompactionFixedContextClone,
         Self::ServerToolPolicySchemaClone,
         Self::ServerToolAdmissionSnapshotClone,
         Self::DelegationContextClone,
         Self::DelegationParentMessagesClone,
         Self::ObservabilityRollbackSnapshotClone,
         Self::ObservabilityRollbackRestoreClone,
-        Self::MemoryExtractionHistoryClone,
-        Self::MemoryExtractionPromptSanitization,
-        Self::MemoryExtractionPayloadSerialization,
-        Self::MemoryExtractionQueue,
         Self::ForkPrefixMaterialization,
         Self::ForkPrefixHash,
         Self::ForkToolSchemaHash,
@@ -252,7 +234,6 @@ impl HistoryWorkSite {
             }
             Self::CliContextDumpSerialization => "cli_context_dump_serialization",
             Self::CliDisplayHistoryProjectionClone => "cli_display_history_projection_clone",
-            Self::CliMemoryInferenceRequestClone => "cli_memory_inference_request_clone",
             Self::CliPostCommitQueue => "cli_post_commit_queue",
             Self::CliPromptContinuationSanitization => "cli_prompt_continuation_sanitization",
             Self::CliPromptNormalizationClone => "cli_prompt_normalization_clone",
@@ -270,7 +251,6 @@ impl HistoryWorkSite {
             Self::CliSessionRestoreCanonicalHistoryClone => {
                 "cli_session_restore_canonical_history_clone"
             }
-            Self::CliTurnUserInputProjection => "cli_turn_user_input_projection",
             Self::CslMaterializedStateClone => "csl_materialized_state_clone",
             Self::CslPersistInputClone => "csl_persist_input_clone",
             Self::CslSnapshotClone => "csl_snapshot_clone",
@@ -292,25 +272,18 @@ impl HistoryWorkSite {
             Self::RuntimeContextMaterialization => "runtime_context_materialization",
             Self::TurnTraceHistoryClone => "turn_trace_history_clone",
             Self::PromptCacheHistoryScan => "prompt_cache_history_scan",
-            Self::HistoryBudgetEstimationSerialization => "history_budget_estimation_serialization",
             Self::LlmWireTraceClone => "llm_wire_trace_clone",
             Self::LlmWireTraceHash => "llm_wire_trace_hash",
             Self::ProviderWireAssembly => "provider_wire_assembly",
             Self::ProviderBodySerialization => "provider_body_serialization",
             Self::LlmCaptureArtifactClone => "llm_capture_artifact_clone",
             Self::LlmCaptureArtifactSerialization => "llm_capture_artifact_serialization",
-            Self::ServerObserverQueue => "server_observer_queue",
-            Self::ServerCompactionFixedContextClone => "server_compaction_fixed_context_clone",
             Self::ServerToolPolicySchemaClone => "server_tool_policy_schema_clone",
             Self::ServerToolAdmissionSnapshotClone => "server_tool_admission_snapshot_clone",
             Self::DelegationContextClone => "delegation_context_clone",
             Self::DelegationParentMessagesClone => "delegation_parent_messages_clone",
             Self::ObservabilityRollbackSnapshotClone => "observability_rollback_snapshot_clone",
             Self::ObservabilityRollbackRestoreClone => "observability_rollback_restore_clone",
-            Self::MemoryExtractionHistoryClone => "memory_extraction_history_clone",
-            Self::MemoryExtractionPromptSanitization => "memory_extraction_prompt_sanitization",
-            Self::MemoryExtractionPayloadSerialization => "memory_extraction_payload_serialization",
-            Self::MemoryExtractionQueue => "memory_extraction_queue",
             Self::ForkPrefixMaterialization => "fork_prefix_materialization",
             Self::ForkPrefixHash => "fork_prefix_hash",
             Self::ForkToolSchemaHash => "fork_tool_schema_hash",
@@ -371,7 +344,6 @@ impl HistoryWorkSite {
             Self::CliDisplayHistoryProjectionClone | Self::CliSessionRestoreHydration => {
                 "cli.session_continuation"
             }
-            Self::CliMemoryInferenceRequestClone => "cli.session.memory_inference",
             Self::CliPromptContinuationSanitization => "cli.chat_stream.load_turn_messages",
             Self::CliPromptNormalizationClone | Self::CliPromptPayloadClone => {
                 "cli.chat_stream.prepare_payload"
@@ -388,7 +360,6 @@ impl HistoryWorkSite {
                 "cli.journal_digest"
             }
             Self::CliSessionRestoreCanonicalHistoryClone => "cli.session_restore",
-            Self::CliTurnUserInputProjection => "cli.stream_settlement",
             Self::CslMaterializedStateClone
             | Self::CslPersistInputClone
             | Self::CslSnapshotClone => "turn_core.csl_manager",
@@ -411,14 +382,11 @@ impl HistoryWorkSite {
             Self::RuntimeContextMaterialization => "runtime.context",
             Self::TurnTraceHistoryClone => "turn_core.turn_trace_collector",
             Self::PromptCacheHistoryScan => "turn_core.prompt_cache_diagnostics",
-            Self::HistoryBudgetEstimationSerialization => "runtime.turn.wire_assembly",
             Self::LlmWireTraceClone | Self::LlmWireTraceHash => "runtime.turn.llm_context",
             Self::ProviderWireAssembly | Self::ProviderBodySerialization => "runtime.turn.bridge",
             Self::LlmCaptureArtifactClone | Self::LlmCaptureArtifactSerialization => {
                 "runtime.turn.llm_capture"
             }
-            Self::ServerObserverQueue => "runtime.server.observer",
-            Self::ServerCompactionFixedContextClone => "runtime.server.compaction",
             Self::ServerToolPolicySchemaClone => "runtime.server.tool_policy",
             Self::ServerToolAdmissionSnapshotClone => "runtime.server.tool_admission_snapshot",
             Self::DelegationContextClone | Self::DelegationParentMessagesClone => {
@@ -427,11 +395,6 @@ impl HistoryWorkSite {
             Self::ObservabilityRollbackSnapshotClone | Self::ObservabilityRollbackRestoreClone => {
                 "runtime.observability.rollback"
             }
-            Self::MemoryExtractionHistoryClone | Self::MemoryExtractionQueue => {
-                "runtime.services.memory"
-            }
-            Self::MemoryExtractionPromptSanitization => "runtime.session_memory.runner",
-            Self::MemoryExtractionPayloadSerialization => "runtime.turn.services.memory",
             Self::ForkPrefixMaterialization => "turn_core.csl_fork",
             Self::ForkPrefixHash | Self::ForkToolSchemaHash => "turn_core.fork_prefix",
             Self::ForkPrefixReconstruction => "runtime.orchestration.fork_reconstruct",
@@ -479,7 +442,6 @@ impl HistoryWorkSite {
             // Phase 1 commits before installing live state, removing the
             // whole-session rollback copy from turn settlement.
             Self::CliSettlementRollbackSnapshot
-            | Self::CliTurnUserInputProjection
             | Self::ObservabilityRollbackSnapshotClone
             | Self::ObservabilityRollbackRestoreClone => 1,
             Self::ResumeHintHistoryClone
@@ -501,7 +463,6 @@ impl HistoryWorkSite {
             | Self::DelegationParentMessagesClone => 5,
             Self::RuntimeContextMaterialization
             | Self::PromptCacheHistoryScan
-            | Self::HistoryBudgetEstimationSerialization
             | Self::CompactionHistoryClone
             | Self::CompactionHistorySerialization
             | Self::CloudHistoryGroupingClone
@@ -510,9 +471,7 @@ impl HistoryWorkSite {
             | Self::CliPromptContinuationSanitization
             | Self::CliPromptNormalizationClone
             | Self::CliPromptPayloadClone
-            | Self::ServerCompactionFixedContextClone
             | Self::ServerToolPolicySchemaClone
-            | Self::MemoryExtractionPromptSanitization
             | Self::ToolSchemaCacheStabilizationClone
             | Self::ToolSchemaWireSortSerialization => 6,
             Self::LlmWireTraceClone

@@ -2,6 +2,7 @@ pub(crate) mod agent_transcript_view;
 pub(crate) mod ask_user_view;
 pub(crate) mod background_task_view;
 pub(crate) mod chat_composer;
+mod command_panel;
 pub(crate) mod config_edit_view;
 pub(crate) mod context_panel_view;
 pub(crate) mod footer;
@@ -45,7 +46,7 @@ mod slash_integration_tests;
 #[cfg(test)]
 mod update_notice_tests;
 
-use chat_composer::{ChatComposer, ComposerAction};
+use chat_composer::{ChatComposer, ComposerAction, ComposerDraft};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use footer::Footer;
 use ratatui::{
@@ -77,21 +78,23 @@ const MAX_PENDING_INTENTS: usize = 64;
 const MAX_PENDING_BYTES: usize = 1024 * 1024;
 
 enum UnsentDraft {
-    Returned(String),
-    Parked(String),
+    Returned {
+        text: String,
+        scope: Option<Arc<RootIntentScope>>,
+    },
+    Parked(ComposerDraft),
 }
 
 impl UnsentDraft {
     fn text(&self) -> &str {
         match self {
-            Self::Returned(text) | Self::Parked(text) => text,
+            Self::Returned { text, .. } => text,
+            Self::Parked(draft) => &draft.text,
         }
     }
 
-    fn into_text(self) -> String {
-        match self {
-            Self::Returned(text) | Self::Parked(text) => text,
-        }
+    fn has_images(&self) -> bool {
+        matches!(self, Self::Parked(draft) if !draft.images.is_empty())
     }
 }
 
@@ -101,7 +104,10 @@ enum ModelCatalogState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NextTurnSubmission {
-    Interactive(String),
+    Interactive {
+        text: String,
+        scope: Option<Arc<RootIntentScope>>,
+    },
     Guidance(PendingUserIntent),
     Conversation {
         target: crate::tui::event_loop::SessionContinuationTarget,
@@ -110,9 +116,13 @@ pub(crate) enum NextTurnSubmission {
 }
 
 impl NextTurnSubmission {
+    pub(crate) fn interactive(text: String) -> Self {
+        Self::Interactive { text, scope: None }
+    }
+
     pub(crate) fn text(&self) -> &str {
         match self {
-            Self::Interactive(text) => text,
+            Self::Interactive { text, .. } => text,
             Self::Guidance(intent) => &intent.text,
             Self::Conversation { content, .. } => content,
         }
@@ -172,7 +182,7 @@ pub(crate) struct BottomPane {
     /// only after the current turn settles, so current tools and the footer
     /// cannot disagree about which policy actually governed execution.
     staged_permission_mode: Option<crate::cli::permission_manager::PermissionMode>,
-    /// A local presentation clock. No tip is written to the transcript.
+    /// Local presentation only. Tips are never written to history.
     tip_rotation: Option<(std::time::Instant, u64)>,
 }
 
@@ -288,7 +298,7 @@ impl RootIntentScope {
     }
 
     pub(crate) fn visible_in(&self, session_id: Option<&str>, epoch: u64) -> bool {
-        if !self.owner.can_view_local_draft() {
+        if !self.owner.can_view_presentation() {
             return false;
         }
         match astra_core::sync_poison::recover_mutex_lock(&self.session_binding).as_deref() {
@@ -298,12 +308,12 @@ impl RootIntentScope {
     }
 
     pub(crate) fn owner_can_view(&self) -> bool {
-        self.owner.can_view_local_draft()
+        self.owner.can_view_presentation()
     }
 
     fn returned_unbound_visible_in(&self, session_id: Option<&str>) -> bool {
         session_id.is_none()
-            && self.owner.can_view_local_draft()
+            && self.owner.can_view_presentation()
             && astra_core::sync_poison::recover_mutex_lock(&self.session_binding).is_none()
     }
 
@@ -323,6 +333,15 @@ impl RootIntentScope {
             }
             None => session_id.is_none() && epoch == self.attachment_epoch,
         }
+    }
+
+    pub(crate) fn owner(&self) -> crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot {
+        self.owner.clone()
+    }
+
+    pub(crate) fn permits_handoff(&self, session_id: Option<&str>, epoch: u64) -> bool {
+        self.owner == crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()
+            && self.attached_in(session_id, epoch)
     }
 
     fn same_session(&self, other: &Self) -> bool {
@@ -528,18 +547,38 @@ impl BottomPane {
     }
 
     pub fn set_skill_items(&mut self, items: Vec<skill_popup::SkillItem>) {
+        let extras = items
+            .iter()
+            .map(|item| (format!("info {}", item.name), item.description.clone()))
+            .collect();
+        self.update_slash_completions("/skill", extras);
+        let first_load = self.skill_items.is_empty() && self.composer.draft_text().starts_with('$');
         self.skill_items = items;
+        if let Some(popup) = &mut self.skill_popup {
+            popup.refresh(self.skill_items.clone());
+        } else if first_load {
+            self.sync_popups();
+        }
     }
 
     pub(crate) fn set_session_attachment(&mut self, session_id: Option<&str>, epoch: u64) {
-        if self
-            .session_attachment
-            .as_ref()
-            .is_some_and(|(id, previous_epoch)| {
-                id.as_deref() != session_id || *previous_epoch != epoch
-            })
+        if let Some((id, previous_epoch)) = &self.session_attachment
+            && (id.as_deref() != session_id || *previous_epoch != epoch)
         {
             self.composer.cancel_history_search();
+            if self.footer.recovered_request_context {
+                self.footer.settle_recovered_request_context(None, None);
+                self.footer.recovered_request_context = false;
+            }
+            if !crate::cli::session::session_state::is_initial_session_attachment(
+                id.as_deref(),
+                *previous_epoch,
+                session_id,
+                epoch,
+            ) {
+                self.composer.discard_images();
+                self.restored_drafts.retain(|draft| !draft.has_images());
+            }
         }
         let mut count = 0usize;
         let mut bytes = 0usize;
@@ -562,6 +601,9 @@ impl BottomPane {
         });
         self.detached_editor_limit_notice |= lost_edits;
         self.session_attachment = Some((session_id.map(str::to_owned), epoch));
+        if self.composer.is_empty() {
+            self.restore_next_draft();
+        }
     }
 
     /// Check an explicit switch before changing sessions. None denotes a
@@ -717,6 +759,9 @@ impl BottomPane {
             .iter()
             .filter(|entry| match entry {
                 NextTurnSubmission::Guidance(intent) => self.intent_is_visible(intent),
+                NextTurnSubmission::Interactive {
+                    scope: Some(scope), ..
+                } => self.root_scope_visible(scope),
                 _ => true,
             })
     }
@@ -736,11 +781,18 @@ impl BottomPane {
     /// tab-completing `/mcp inspect`, `/mcp tools`, `/mcp ping`, etc. shows
     /// the live server and tool names.
     pub fn update_mcp_completions(&mut self, extras: Vec<(String, String)>) {
-        if let Some(item) = self.slash_items.iter_mut().find(|i| i.name == "/mcp") {
+        self.update_slash_completions("/mcp", extras);
+    }
+
+    fn update_slash_completions(&mut self, command: &str, extras: Vec<(String, String)>) {
+        if let Some(item) = self.slash_items.iter_mut().find(|i| i.name == command) {
+            if item.extra_subcommands == extras {
+                return;
+            }
             item.extra_subcommands = extras;
-            // Drop any open menu so it re-builds with the new completions
-            // next time the user types.
-            self.slash_menu = None;
+            if let Some(menu) = &mut self.slash_menu {
+                menu.refresh_children(item);
+            }
         }
     }
 
@@ -805,10 +857,9 @@ impl BottomPane {
             // composer's old unbracketed tail must not capture later keys.
             self.composer.release_paste_focus_at(now);
         }
-        if self
-            .active_view_mut()
-            .is_some_and(|view| view.handle_paste(text))
-        {
+        if let Some(view) = self.active_view_mut() {
+            // A panel without a text field must never paste into a hidden editor.
+            view.handle_paste(text);
             return;
         }
         self.composer.handle_paste(text);
@@ -1449,7 +1500,7 @@ impl BottomPane {
         if runtime_content.is_empty() {
             return None;
         }
-        let target = if let Some(index) = self
+        let (target, command_input) = if let Some(index) = self
             .pending_user_intents
             .iter()
             .position(|pending| pending.intent_id == intent_id)
@@ -1462,18 +1513,27 @@ impl BottomPane {
             }
             self.pending_user_intents
                 .remove(index)
-                .map(|pending| pending.target)
-                .unwrap_or(PendingUserIntentTarget::ActiveRun)
+                .map(|pending| {
+                    (
+                        pending.target,
+                        pending.wire_text.is_some().then_some(pending.text),
+                    )
+                })
+                .unwrap_or((PendingUserIntentTarget::ActiveRun, None))
         } else {
-            PendingUserIntentTarget::ActiveRun
+            (PendingUserIntentTarget::ActiveRun, None)
+        };
+        let (text, wire_text) = match command_input {
+            Some(command) => (command, Some(runtime_content.to_string())),
+            None => (runtime_content.to_string(), None),
         };
         self.applied_user_intent_ids.insert(intent_id.to_string());
         Some(PendingUserIntent {
             intent_id: intent_id.to_string(),
             delivery,
             status,
-            text: runtime_content.to_string(),
-            wire_text: None,
+            text,
+            wire_text,
             retry_draft: None,
             target,
             turn_id: None,
@@ -1673,14 +1733,55 @@ impl BottomPane {
             let text = input.as_ref();
             if !text.trim().is_empty() {
                 let draft = if self.composer.is_history_search_active() {
-                    UnsentDraft::Parked(text.to_owned())
+                    UnsentDraft::Parked(ComposerDraft {
+                        text: text.to_owned(),
+                        ..Default::default()
+                    })
                 } else {
-                    UnsentDraft::Returned(text.to_owned())
+                    UnsentDraft::Returned {
+                        text: text.to_owned(),
+                        scope: None,
+                    }
                 };
                 self.restored_drafts.push_back(draft);
             }
         }
         self.restore_next_draft();
+    }
+
+    pub(crate) fn restore_separate_draft(&mut self, draft: ComposerDraft) {
+        self.restored_drafts.push_front(UnsentDraft::Parked(draft));
+        self.restore_next_draft();
+    }
+
+    pub(crate) fn attach_image(&mut self, part: serde_json::Value) {
+        if let Some(draft) = self.composer.attach_image(part) {
+            self.restored_drafts.push_front(UnsentDraft::Parked(draft));
+        }
+        self.sync_popups();
+    }
+
+    pub(crate) fn has_parked_images(&self) -> bool {
+        self.composer.suspended_images() || self.restored_drafts.iter().any(UnsentDraft::has_images)
+    }
+
+    pub(crate) fn restore_scoped_input(&mut self, text: String, scope: Arc<RootIntentScope>) {
+        if !text.trim().is_empty() {
+            self.restored_drafts.push_back(UnsentDraft::Returned {
+                text,
+                scope: Some(scope),
+            });
+            self.restore_next_draft();
+        }
+    }
+
+    fn draft_is_visible(&self, draft: &UnsentDraft) -> bool {
+        match draft {
+            UnsentDraft::Returned {
+                scope: Some(scope), ..
+            } => self.root_scope_visible(scope),
+            UnsentDraft::Returned { scope: None, .. } | UnsentDraft::Parked(_) => true,
+        }
     }
 
     fn restore_next_draft(&mut self) -> bool {
@@ -1693,20 +1794,36 @@ impl BottomPane {
         if self.restored_drafts.is_empty()
             || self.composer.paste_burst_active()
             || self.composer.is_history_search_active()
+            || self.composer.image_read_pending()
+            || self.composer.has_visible_images()
         {
             return false;
         }
+        let Some(first_visible) = self
+            .restored_drafts
+            .iter()
+            .position(|draft| self.draft_is_visible(draft))
+        else {
+            return false;
+        };
+        // Keep drafts for other owners or Sessions parked in place. Work on
+        // the visible suffix once, rather than rescanning it for every merge.
+        let mut visible_suffix = self.restored_drafts.split_off(first_visible);
         let mut raw = self.composer.text();
         let had_visible_draft = !raw.is_empty();
         let mut changed = false;
         let compatible = if !had_visible_draft {
-            raw = self
-                .restored_drafts
-                .pop_front()
-                .expect("nonempty drafts")
-                .into_text();
+            let first = visible_suffix.pop_front().expect("visible draft");
+            let mergeable = !first.has_images();
+            raw = match first {
+                UnsentDraft::Returned { text, .. } => text,
+                UnsentDraft::Parked(draft) => {
+                    self.composer.images = draft.images;
+                    draft.text
+                }
+            };
             changed = true;
-            conversation(&raw)
+            mergeable && conversation(&raw)
         } else {
             conversation(&self.composer.expanded_raw_text())
         };
@@ -1714,16 +1831,21 @@ impl BottomPane {
             // Keep the first fragment's composer encoding and paste placeholders.
             // Only later fragments lose their leading literal escape; they no
             // longer occupy a command boundary in the combined conversation.
-            while self.restored_drafts.front().is_some_and(|draft| {
-                (!had_visible_draft || matches!(draft, UnsentDraft::Returned(_)))
-                    && conversation(draft.text())
-            }) {
-                let next = self.restored_drafts.pop_front().expect("checked front");
+            while let Some(draft) = visible_suffix.front() {
+                if !self.draft_is_visible(draft)
+                    || draft.has_images()
+                    || (had_visible_draft && matches!(draft, UnsentDraft::Parked(_)))
+                    || !conversation(draft.text())
+                {
+                    break;
+                }
+                let next = visible_suffix.pop_front().expect("visible draft");
                 raw.push_str("\n\n");
                 raw.push_str(parse_submission(next.text()).text());
                 changed = true;
             }
         }
+        self.restored_drafts.append(&mut visible_suffix);
         if changed {
             self.replace_composer_text(&raw);
         }
@@ -1819,8 +1941,11 @@ impl BottomPane {
         if text.trim().is_empty() {
             return false;
         }
-        self.queued_next_turn_submissions
-            .push_back(NextTurnSubmission::Interactive(text));
+        let submission = NextTurnSubmission::Interactive {
+            text,
+            scope: self.active_root_scope.clone(),
+        };
+        self.queued_next_turn_submissions.push_back(submission);
         true
     }
 
@@ -1938,9 +2063,13 @@ impl BottomPane {
     }
 
     pub(crate) fn current_model_catalog(&self) -> &[astra_services::ModelListItemResponse] {
+        self.loaded_model_catalog().unwrap_or_default()
+    }
+
+    pub(crate) fn loaded_model_catalog(&self) -> Option<&[astra_services::ModelListItemResponse]> {
         match &self.model_catalog {
-            Some(ModelCatalogState::Ready(rows)) => rows,
-            _ => &[],
+            Some(ModelCatalogState::Ready(rows)) => Some(rows),
+            _ => None,
         }
     }
 
@@ -2264,16 +2393,13 @@ impl BottomPane {
         if let Some(view) = self.active_view_mut()
             && view.is_transcript_view()
         {
-            let (approval, hint, status) = visible_view_footers(
-                terminal_height,
-                view.conversation_tab_id().is_some(),
+            let layout = command_panel::ViewLayout::new(
+                Rect::new(0, 0, width, terminal_height),
+                view.as_ref(),
                 has_approvals,
                 view.hint_keys().is_some(),
-                view.reserve_status_footer(),
             );
-            let content_height = terminal_height
-                .saturating_sub(u16::from(approval) + u16::from(hint) + u16::from(status));
-            view.fit_conversation_workspace(content_height, width);
+            view.fit_conversation_workspace(layout.body.height, layout.body.width);
         }
     }
 
@@ -2571,36 +2697,56 @@ impl BottomPane {
         0
     }
 
-    pub(super) fn has_composer_hints(&self, width: u16) -> bool {
-        width >= 34
-            && !self.has_active_view()
-            && (!self.composer.is_empty() || !self.has_pending_approvals())
-            && self.mention_menu.is_none()
-            && self.skill_popup.is_none()
+    fn command_path(
+        &self,
+    ) -> Option<(
+        &'static crate::cli::command_registry::CommandMeta,
+        Option<&str>,
+    )> {
+        let command = self.composer.draft_text().trim();
+        if !command.starts_with('/') || command.contains(['\n', '\r']) {
+            return None;
+        }
+        let (root, sub) = command
+            .split_once(char::is_whitespace)
+            .map_or((command, None), |(root, rest)| {
+                (root, Some(rest.trim_start()))
+            });
+        let meta = crate::cli::command_registry::resolve_command_meta(root)
+            .filter(|meta| meta.is_available_in_tui())?;
+        Some((meta, sub))
     }
 
-    fn composer_hints(&self) -> &'static str {
-        if let Some(menu) = &self.slash_menu {
-            if menu.is_empty() {
-                "Esc close menu"
-            } else if matches!(
-                super::slash_dispatch::parse_submission(&self.composer.text()),
-                super::slash_dispatch::SubmissionInput::Command(_)
-            ) {
-                "↑↓ select · Tab insert · Enter run · Esc close menu"
-            } else {
-                "↑↓ select · Tab insert · Esc close menu"
-            }
-        } else if matches!(
-            self.task_status,
-            TaskStatus::Cancelling | TaskStatus::Exiting
-        ) {
-            "Ctrl+G agents · Ctrl+O transcript · Shift+↓ background"
-        } else if self.task_status.is_active() {
-            "Enter guide · Ctrl+Q queue · Ctrl+G agents · Ctrl+O transcript · Ctrl+T tasks · Shift+Enter newline"
-        } else {
-            "Ctrl+G agents · Ctrl+O transcript · Ctrl+T tasks · / commands · Shift+Enter newline"
+    fn composer_hints(&self, width: u16) -> Option<std::borrow::Cow<'static, str>> {
+        use std::borrow::Cow;
+        if width < 12
+            || self.slash_menu.is_some()
+            || self.has_active_view()
+            || self.mention_menu.is_some()
+            || self.skill_popup.is_some()
+            || self.composer.is_history_search_active()
+            || self.composer.is_empty()
+        {
+            return None;
         }
+        if let Some((meta, sub)) = self.command_path() {
+            return (meta.tui_requires_argument(sub)
+                || (self.tip_rotation.is_some()
+                    && self.composer.draft_text().ends_with(' ')
+                    && meta.tui_argument_hint(sub).is_some()))
+            .then(|| Cow::Owned(meta.tui_usage(sub)));
+        }
+        (self.tip_rotation.is_some()
+            && self.task_status.is_active()
+            && !matches!(
+                self.task_status,
+                TaskStatus::Cancelling | TaskStatus::Exiting
+            ))
+        .then_some(Cow::Borrowed("Enter guide · Ctrl+Q queue"))
+    }
+
+    pub(super) fn has_composer_hints(&self, width: u16) -> bool {
+        self.composer_hints(width).is_some()
     }
 
     pub fn sync_popups(&mut self) {
@@ -2608,7 +2754,7 @@ impl BottomPane {
         // Up/Down — otherwise a history entry starting with '/' or '@'
         // opens a menu that captures arrow keys and blocks further
         // history traversal.
-        if self.composer.is_browsing_history() {
+        if self.composer.is_browsing_history() || self.composer.has_visible_images() {
             self.slash_menu = None;
             self.close_mention();
             self.skill_popup = None;
@@ -2986,45 +3132,26 @@ impl BottomPane {
 
     pub fn desired_height(&self, width: u16) -> u16 {
         if let Some(view) = self.active_view() {
-            let mut h = view.desired_height(width);
-            // A modal owns input focus, but pending approvals still need a
-            // visible, non-interactive signal so they do not disappear from
-            // the user's mental model while the card itself is hidden.
-            if self.has_pending_approvals() {
-                h = h.saturating_add(1);
-            }
-            // Reserve a 1-row footer when the view advertises a hint.
-            if view.hint_keys().is_some() {
-                h = h.saturating_add(1);
-            }
-            // …and another row for the status line when the view
-            // opts in (panels that want context preserved).
-            if view.reserve_status_footer() {
-                h = h.saturating_add(1);
-            }
-            return h;
+            return command_panel::desired_height(view, width, self.has_pending_approvals());
         }
         let content_h = self.composer.desired_height(width);
         let approval_h = self.focused_approval_height(width);
         let queue_h = self.user_intent_height();
         let next_turn_queue_h = self.next_turn_submission_height();
         let popup_h = self.command_popup_height() + self.composer.history_suggestions_height();
-        // One quiet row above the composer is reserved for the context rail.
-        // Keeping it stable avoids shifting the input when the first usage
-        // measurement arrives; before that it simply acts as breathing room.
         content_h
             + approval_h
             + queue_h
             + next_turn_queue_h
             + popup_h
-            + 2
+            + 2 // Stable context rail above the input and workspace status below.
             + u16::from(self.has_composer_hints(width))
             + self.notice_lines(width).len() as u16
     }
 
     /// The composer and its cursor must use the same constrained rectangles,
     /// including when the terminal cannot fit every queue and popup row.
-    fn composer_areas(&self, area: Rect) -> [Rect; 8] {
+    fn composer_areas(&self, area: Rect) -> [Rect; 9] {
         let mut remaining = area.height;
         let mut take = |desired: u16| {
             let height = desired.min(remaining);
@@ -3045,8 +3172,8 @@ impl BottomPane {
         let popup = take(command_rows.min(1));
         let queue = take(self.user_intent_height());
         let next_turn_queue = take(self.next_turn_submission_height());
-        let context = take(1);
         let footer = take(1);
+        let context = take(1);
         // History is optional even when it has a candidate. Leave room for
         // live output and status before allocating the list on short screens.
         let popup = popup
@@ -3067,6 +3194,7 @@ impl BottomPane {
             row(popup),
             row(footer),
             row(hints),
+            row(remaining), // Installation notices use spare space only.
         ]
     }
 
@@ -3171,6 +3299,12 @@ impl BottomPane {
                 .is_some_and(|view| view.slash_reclaims_focus())
         {
             self.pop_active_view_at(now);
+            if self
+                .active_view()
+                .is_some_and(|parent| parent.dismiss_after_child_accept())
+            {
+                self.pop_active_view_at(now);
+            }
             self.start_composer_draft("/");
             return BottomPaneAction::Consumed;
         }
@@ -3249,14 +3383,18 @@ impl BottomPane {
             }
             return BottomPaneAction::Consumed;
         }
-        if let Some(a) = self.handle_slash_menu_key(key, now) {
-            return a;
-        }
-        if let Some(a) = self.handle_skill_popup_key(key) {
-            return a;
-        }
-        if let Some(a) = self.handle_mention_menu_key(key) {
-            return a;
+        // While a paste is pending, leave submission and editing with the
+        // composer. A popup must not commit or replace a partial draft.
+        if !self.composer.image_read_pending() {
+            if let Some(a) = self.handle_slash_menu_key(key, now) {
+                return a;
+            }
+            if let Some(a) = self.handle_skill_popup_key(key) {
+                return a;
+            }
+            if let Some(a) = self.handle_mention_menu_key(key) {
+                return a;
+            }
         }
         if key.code == KeyCode::BackTab {
             return BottomPaneAction::CyclePermissionMode;
@@ -3432,9 +3570,27 @@ impl BottomPane {
             }
             return Some(BottomPaneAction::ViewAction(request.action));
         }
+        if let Some(selection) = view.take_detail_selection() {
+            return Some(BottomPaneAction::ViewCompleted {
+                result: Some(selection),
+                reopen: None,
+            });
+        }
         if view.is_complete() {
-            let completion = view.completion();
+            let mut completion = view.completion();
             self.pop_active_view_at(now);
+            if let Some(outcome) = &mut completion
+                && self
+                    .active_view()
+                    .is_some_and(|parent| parent.dismiss_after_child_accept())
+            {
+                // A detail already has a live parent. Esc reveals it without
+                // reloading. A committed Work action leaves both panels.
+                outcome.reopen = None;
+                if matches!(outcome.result, Some(view::ViewResult::WorkAction { .. })) {
+                    self.pop_active_view_at(now);
+                }
+            }
             return Some(match completion {
                 Some(vc) => BottomPaneAction::ViewCompleted {
                     result: vc.result,
@@ -3483,7 +3639,10 @@ impl BottomPane {
                 Some(BottomPaneAction::Consumed)
             }
             KeyCode::Down => {
-                self.slash_menu.as_mut().unwrap().move_down();
+                self.slash_menu
+                    .as_mut()
+                    .unwrap()
+                    .move_down(self.composer.draft_text());
                 Some(BottomPaneAction::Consumed)
             }
             KeyCode::PageUp => {
@@ -3511,7 +3670,7 @@ impl BottomPane {
                     .map(|i| i.name.to_string())
                 {
                     self.composer.set_text(&format!("{picked} "));
-                    self.slash_menu = None;
+                    self.sync_popups();
                 }
                 Some(BottomPaneAction::Consumed)
             }
@@ -3540,7 +3699,7 @@ impl BottomPane {
                     .map(|i| i.name.to_string())
                 {
                     self.composer.set_text(&format!("{picked} "));
-                    self.slash_menu = None;
+                    self.sync_popups();
                     Some(BottomPaneAction::Consumed)
                 } else {
                     None
@@ -3559,33 +3718,39 @@ impl BottomPane {
                     }
                     self.sync_popups();
                 }
-                // Prospective fuzzy matches are suggestions, not implicit
-                // commands. An unregistered path must reach the agent even
-                // when the menu happens to highlight a similar command.
-                if matches!(
-                    crate::tui::slash_dispatch::parse_submission(&self.composer.text()),
-                    crate::tui::slash_dispatch::SubmissionInput::Conversation(_)
-                ) {
+                let draft = self.composer.draft_text();
+                let chosen = self.slash_menu.as_ref().and_then(|menu| {
                     if explicit_followup {
-                        let text = self.composer.clear_and_submit();
-                        self.slash_menu = None;
-                        return Some(BottomPaneAction::QueueFollowUp(text));
+                        menu.followup_item(draft)
+                    } else {
+                        menu.enter_item(draft)
                     }
-                    return None; // Let the composer submit the exact text.
-                }
-                if let Some(picked) = self
-                    .slash_menu
-                    .as_ref()
-                    .and_then(|m| m.selected_item())
-                    .map(|i| i.name.to_string())
-                {
-                    self.composer.clear_draft();
+                });
+                if let Some(item) = chosen {
+                    let picked = item.name.to_string();
+                    if item.requires_argument() {
+                        self.composer.set_text(&format!("{picked} "));
+                        self.sync_popups();
+                        return Some(BottomPaneAction::Consumed);
+                    }
+                    self.composer.submit_completion_at(&picked, now);
                     self.slash_menu = None;
                     return Some(if explicit_followup {
                         BottomPaneAction::QueueFollowUp(picked)
                     } else {
                         BottomPaneAction::SubmitInput(picked)
                     });
+                }
+                if explicit_followup {
+                    if self
+                        .command_path()
+                        .is_some_and(|(meta, sub)| meta.tui_requires_argument(sub))
+                    {
+                        return Some(BottomPaneAction::Consumed);
+                    }
+                    let text = self.composer.clear_and_submit();
+                    self.slash_menu = None;
+                    return Some(BottomPaneAction::QueueFollowUp(text));
                 }
                 None
             }
@@ -3653,7 +3818,23 @@ impl BottomPane {
                 self.park_drafts(drafts);
                 BottomPaneAction::Consumed
             }
+            ComposerAction::Submit | ComposerAction::QueueFollowUp
+                if self.composer.has_visible_images() =>
+            {
+                BottomPaneAction::SubmitImage(self.composer.expanded_raw_text().into_owned())
+            }
             ComposerAction::Submit | ComposerAction::QueueFollowUp => {
+                if self
+                    .command_path()
+                    .is_some_and(|(meta, sub)| meta.tui_requires_argument(sub))
+                {
+                    if !self.composer.draft_text().ends_with(' ') {
+                        self.composer
+                            .set_text(&format!("{} ", self.composer.draft_text()));
+                        self.sync_popups();
+                    }
+                    return BottomPaneAction::Consumed;
+                }
                 let text = self.composer.clear_and_submit();
                 self.slash_menu = None;
                 self.close_mention();
@@ -3791,9 +3972,15 @@ impl BottomPane {
         }
         changed |= self.dismiss_closed_views_at(now);
         // Flush paste burst buffer when idle timeout expires.
-        if self.composer.flush_paste_burst_at(now) {
+        let paste_flushed = self.composer.flush_paste_burst_at(now);
+        if paste_flushed {
             self.sync_popups();
-            self.restore_next_draft();
+        }
+        // A returned draft can become visible after the account binding
+        // settles. Restore it in an empty composer without waiting for input.
+        let draft_restored =
+            (paste_flushed || self.composer.is_empty()) && self.restore_next_draft();
+        if paste_flushed || draft_restored {
             self.refresh_history_suggestions(history);
             changed = true;
         }
@@ -3814,7 +4001,7 @@ impl BottomPane {
         self.replace_composer_text(text);
     }
 
-    fn park_drafts(&mut self, drafts: Vec<String>) {
+    fn park_drafts(&mut self, drafts: Vec<ComposerDraft>) {
         for draft in drafts.into_iter().rev() {
             self.restored_drafts.push_front(UnsentDraft::Parked(draft));
         }
@@ -3836,58 +4023,31 @@ impl BottomPane {
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
         self.composer.clear_painted_history_suggestions();
         if let Some(view) = self.active_view() {
-            // Stack optional footers under the view area:
-            //   [view]
-            //   [status line]     — when reserve_status_footer()
-            //   [hint bar]        — when hint_keys() is Some
-            let want_status = view.reserve_status_footer();
             let hint = view.hint_keys();
-            let hidden_approvals = self.approval_queue.len();
-            let (show_approval, show_hint, show_status) = visible_view_footers(
-                area.height,
-                view.conversation_tab_id().is_some(),
-                hidden_approvals > 0,
+            let layout = command_panel::ViewLayout::new(
+                area,
+                view,
+                self.has_pending_approvals(),
                 hint.is_some(),
-                want_status,
             );
-            let footer_rows =
-                u16::from(show_approval) + u16::from(show_hint) + u16::from(show_status);
-            if footer_rows > 0 {
-                let view_h = area.height - footer_rows;
-                let view_rect = Rect::new(area.x, area.y, area.width, view_h);
-                view.render(view_rect, buf);
-                let mut y = area.y + view_h;
-                if show_approval {
-                    render_hidden_approval_attention(
-                        hidden_approvals,
-                        Rect::new(area.x, y, area.width, 1),
-                        buf,
-                    );
-                    y += 1;
-                }
-                if show_status {
-                    self.footer.render(Rect::new(area.x, y, area.width, 1), buf);
-                    y += 1;
-                }
-                if let Some(h) = hint.filter(|_| show_hint) {
-                    render_hint_bar(&h, Rect::new(area.x, y, area.width, 1), buf);
-                }
-                return;
+            if let Some(frame) = layout.frame {
+                command_panel::render_frame(view, frame, hint.as_deref(), &self.task_status, buf);
             }
-            view.render(area, buf);
+            view.render(layout.body, buf);
+            if let Some(row) = layout.approval {
+                render_hidden_approval_attention(self.approval_queue.len(), row, buf);
+            }
+            if let Some(row) = layout.status {
+                self.footer.render(row, buf);
+            }
+            if let (Some(row), Some(hint)) = (layout.hint, hint) {
+                render_hint_bar(&hint, row, buf);
+            }
             return;
         }
 
         // Keep installation notices below the composer/status strip, outside
         // conversation history. Modal views retain their existing layout.
-        let notice_lines = self.notice_lines(area.width);
-        let notice_h = (notice_lines.len() as u16).min(area.height.saturating_sub(3));
-        let content_area = Rect::new(area.x, area.y, area.width, area.height - notice_h);
-        ratatui::widgets::Paragraph::new(notice_lines).render(
-            Rect::new(area.x, content_area.bottom(), area.width, notice_h),
-            buf,
-        );
-        let area = content_area;
         let [
             approval,
             guidance,
@@ -3897,7 +4057,13 @@ impl BottomPane {
             popup,
             footer,
             hints,
+            notices,
         ] = self.composer_areas(area);
+        let notice_lines = self.notice_lines(area.width);
+        let show_notices = !notices.is_empty() && !notice_lines.is_empty();
+        if show_notices {
+            ratatui::widgets::Paragraph::new(notice_lines).render(notices, buf);
+        }
         self.render_focused_approval(approval, buf);
         self.render_pending_user_intents(guidance, buf);
         self.render_queued_next_turn_submissions(queued, buf);
@@ -3909,7 +4075,7 @@ impl BottomPane {
             self.composer_tip(),
         );
         if let Some(ref menu) = self.slash_menu {
-            slash_popup_render::render_composer(menu, popup, buf);
+            slash_popup_render::render_composer(menu, self.composer.draft_text(), popup, buf);
         } else if let Some(ref menu) = self.mention_menu {
             mention_popup_render::render(menu, popup, buf);
         } else if let Some(ref skills) = self.skill_popup {
@@ -3921,14 +4087,41 @@ impl BottomPane {
             self.composer.render_history_suggestions(popup, buf);
         }
         self.footer.render(footer, buf);
-        if !hints.is_empty() {
-            render_hint_bar(self.composer_hints(), hints, buf);
+        if !hints.is_empty()
+            && let Some(hint) = self.composer_hints(area.width)
+        {
+            if hint.starts_with('/') {
+                buf.set_stringn(
+                    hints.x,
+                    hints.y,
+                    &*hint,
+                    usize::from(hints.width),
+                    Style::default().fg(super::theme::current().dim),
+                );
+            } else {
+                render_hint_bar(&hint, hints, buf);
+            }
         }
     }
 
     fn notice_lines(&self, width: u16) -> Vec<Line<'static>> {
         let style = Style::default().fg(super::theme::current().warn);
         let mut lines = Vec::new();
+        if self.composer.image_read_pending() {
+            lines.push(Line::styled(
+                "Reading clipboard image… Send when attached.",
+                style,
+            ));
+        }
+        if self.composer.has_visible_images() {
+            lines.push(Line::styled(
+                format!(
+                    "Images attached: {} · Ctrl+X to remove",
+                    self.composer.images.len()
+                ),
+                style,
+            ));
+        }
         if let Some(notice) = &self.update_notice {
             lines.push(Line::styled(notice.clone(), style));
         }
@@ -3947,7 +4140,11 @@ impl BottomPane {
                 style,
             ));
         }
-        if let Some(next) = self.restored_drafts.front() {
+        let mut visible_drafts = self
+            .restored_drafts
+            .iter()
+            .filter(|draft| self.draft_is_visible(draft));
+        if let Some(next) = visible_drafts.next() {
             let preview: String = next
                 .text()
                 .chars()
@@ -3957,7 +4154,7 @@ impl BottomPane {
             lines.push(Line::styled(
                 format!(
                     "Unsent drafts ({}) · send or clear this draft to edit next: {preview}",
-                    self.restored_drafts.len(),
+                    1 + visible_drafts.count(),
                 ),
                 style,
             ));
@@ -3985,7 +4182,7 @@ impl BottomPane {
             // The final three rows are breathing space, buttons and key hints.
             // Compact them only if all request, risk and reason rows still fit.
             let mut compact = lines[..lines.len().saturating_sub(3)].to_vec();
-            compact.push(cell.compact_focused_button_line());
+            compact.push(cell.compact_focused_button_line(area.width));
             if Paragraph::new(compact.clone())
                 .wrap(Wrap { trim: false })
                 .line_count(area.width)
@@ -4057,7 +4254,7 @@ impl BottomPane {
         let Some(first) = submissions.next() else {
             return;
         };
-        let command = matches!(first, NextTurnSubmission::Interactive(text)
+        let command = matches!(first, NextTurnSubmission::Interactive { text, .. }
             if super::slash_dispatch::parse_submission(text).is_command());
         let title = if command {
             "Command queued · after current work"
@@ -4077,49 +4274,18 @@ impl BottomPane {
 
     pub fn cursor_position(&self, area: Rect) -> Option<(u16, u16)> {
         if let Some(view) = self.active_view() {
-            let (approval, hint, status) = visible_view_footers(
-                area.height,
-                view.conversation_tab_id().is_some(),
+            let layout = command_panel::ViewLayout::new(
+                area,
+                view,
                 self.has_pending_approvals(),
                 view.hint_keys().is_some(),
-                view.reserve_status_footer(),
             );
-            let footer_rows = u16::from(approval) + u16::from(hint) + u16::from(status);
-            let content = Rect::new(
-                area.x,
-                area.y,
-                area.width,
-                area.height.saturating_sub(footer_rows),
-            );
-            return view.cursor_pos(content);
+            return view.cursor_pos(layout.body);
         }
-
-        let notice_h =
-            (self.notice_lines(area.width).len() as u16).min(area.height.saturating_sub(3));
-        let area = Rect::new(area.x, area.y, area.width, area.height - notice_h);
 
         let [_, _, _, _, composer, ..] = self.composer_areas(area);
         self.composer.cursor_position(composer)
     }
-}
-
-fn visible_view_footers(
-    height: u16,
-    conversation: bool,
-    approval: bool,
-    hint: bool,
-    status: bool,
-) -> (bool, bool, bool) {
-    let mut remaining = height.saturating_sub(if conversation { 3 } else { 1 });
-    let mut take = |wanted: bool| {
-        if wanted && remaining > 0 {
-            remaining -= 1;
-            true
-        } else {
-            false
-        }
-    };
-    (take(approval), take(hint), take(status))
 }
 
 /// A pending conversation can acquire its canonical run identity while its
@@ -4199,18 +4365,26 @@ fn render_hint_bar(hint: &str, area: Rect, buf: &mut Buffer) {
     if area.is_empty() || area.width <= 2 {
         return;
     }
-    use ratatui::widgets::Widget;
-    use unicode_width::UnicodeWidthStr;
+    Widget::render(hint_line(hint, usize::from(area.width) - 2), area, buf);
+}
 
+fn hint_line(hint: &str, mut remaining: usize) -> Line<'_> {
     let theme = super::theme::current();
     let dim = Style::default().fg(theme.dim);
     let key = Style::default().fg(theme.accent_dim());
-    let mut remaining = usize::from(area.width) - 2;
     let mut spans = vec![Span::raw("  ")];
+    // Preserve the way out on narrow screens without reordering actions.
+    let mut escape = hint
+        .split(" · ")
+        .find(|item| item.starts_with("Esc ") && item.width() <= remaining);
     for item in hint.split(" · ") {
+        if escape == Some(item) {
+            escape = None;
+        }
         let gap = if spans.len() > 1 { " · " } else { "" };
         let width = gap.width() + item.width();
-        if width > remaining {
+        let reserved = escape.map_or(0, |action| " · ".width() + action.width());
+        if width + reserved > remaining {
             continue;
         }
         remaining -= width;
@@ -4224,7 +4398,7 @@ fn render_hint_bar(hint: &str, area: Rect, buf: &mut Buffer) {
             spans.push(Span::styled(item, key));
         }
     }
-    Widget::render(Line::from(spans), area, buf);
+    Line::from(spans)
 }
 
 /// Keep hidden approvals observable without competing with the modal for
@@ -4276,6 +4450,8 @@ pub(crate) enum ApprovalActivation {
 #[derive(Debug)]
 pub(crate) enum BottomPaneAction {
     SubmitInput(String),
+    /// The composer retains this draft until the turn accepts image input.
+    SubmitImage(String),
     /// A composer-only delivery choice. The active loop retains conversational
     /// input in its existing local FIFO; idle input and local controls use the
     /// ordinary dispatcher. This does not transfer custody to the Server.

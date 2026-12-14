@@ -3,6 +3,7 @@ import type {
   AgentFailedEvent,
   AgentInterruptedEvent,
   RunErrorEvent,
+  RunFinishedEvent,
   RunInterruptedEvent,
   ToolCallEvent,
   WorkspaceState,
@@ -62,6 +63,16 @@ describe('public SDK types', () => {
       run_id: 'run-1',
       message: 'failed',
       error_code: 'canonical_persistence_failed',
+      provider_http_status: 200,
+      provider_request_id: 'req_0123456789abcdef',
+      stream_failure_reason: 'provider_incomplete_event',
+    };
+    const runFinished: RunFinishedEvent = {
+      type: 'run_finished',
+      status: 'failed',
+      error_kind: 'unknown',
+      provider_http_status: 200,
+      stream_failure_reason: 'provider_incomplete_event',
     };
     const interrupted: RunInterruptedEvent = {
       type: 'run_interrupted',
@@ -94,6 +105,7 @@ describe('public SDK types', () => {
       state.workspace?.kind,
       toolCall.workspace?.kind,
       runError.message,
+      runFinished.provider_http_status,
       interrupted.waiting_for,
       failedAgent.error,
       cancelledAgent.reason,
@@ -102,6 +114,7 @@ describe('public SDK types', () => {
       'edge_workspace',
       'edge_workspace',
       'failed',
+      200,
       'user_resume',
       'failed',
       'parent stopped',

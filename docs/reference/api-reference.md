@@ -247,6 +247,12 @@ resume preflight return `503` when their saved Run state cannot be read, with a
 neutral retry message and no storage details or error code. Missing and
 foreign-owned Runs return `404`. A rejected preflight does not change the Run.
 
+Session Run trees include `run_execution_active` when the visible durable Run
+rows can establish whether a Run or its executor still occupies the Session.
+When a truncated tree cannot rule out an unseen Run, the field is absent. It is
+a hint, not an admission decision: writers, reservations, and concurrent
+changes are checked separately by the Server.
+
 ### POST /chat/runs/{run_id}/permission-mode
 
 The authenticated owner can select a permission policy for an active root run.

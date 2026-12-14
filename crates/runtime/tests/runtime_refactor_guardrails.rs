@@ -145,6 +145,8 @@ async fn build_app_keeps_core_http_and_websocket_surfaces_registered() {
     .await;
     assert_ne!(delegate, StatusCode::NOT_FOUND);
 
+    let chat_body_limit = astra_services::image_input::max_chat_body_bytes()
+        .expect("default image configuration produces a valid chat body limit");
     let oversized_chat_stream = request_status(
         build_app(build_guardrail_state()),
         request(
@@ -154,14 +156,33 @@ async fn build_app_keeps_core_http_and_websocket_surfaces_registered() {
                 ("authorization", "Bearer test-token"),
                 ("content-type", "application/json"),
             ],
-            Body::from(vec![b'a'; 4 * 1024 * 1024 + 1]),
+            Body::from(vec![b'a'; chat_body_limit + 1]),
         ),
     )
     .await;
     assert_eq!(
         oversized_chat_stream,
         StatusCode::PAYLOAD_TOO_LARGE,
-        "build_app must keep the 4 MiB request body limit on /chat/stream"
+        "build_app must reject bodies above the configured request limit on /chat/stream"
+    );
+
+    let oversized_unrelated_route = request_status(
+        build_app(build_guardrail_state()),
+        request(
+            "POST",
+            "/agent-bindings",
+            &[
+                ("authorization", "Bearer test-token"),
+                ("content-type", "application/json"),
+            ],
+            Body::from(vec![b'a'; 4 * 1024 * 1024 + 1]),
+        ),
+    )
+    .await;
+    assert_eq!(
+        oversized_unrelated_route,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "unrelated routes must retain the global 4 MiB request body limit"
     );
 }
 

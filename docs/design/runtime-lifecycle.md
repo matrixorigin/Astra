@@ -25,11 +25,23 @@ do not grant that transition or another tool-execution attempt.
 A provider attempt that ends with affirmative no-delivery evidence may reserve
 one safe recovery per executed-tool progress epoch. Preparation and reconnect
 do not consume or replenish that reservation; dispatch consumes its pending
-request. The selected route's admitted thinking capability controls the recovery
+request. A transient provider error event requires provisional reasoning and
+explicitly empty text and tool calls. On a Responses body read failure or
+premature EOF, an observed response ID can establish that inference began even
+when the model exposes no reasoning summary. The decoder must also confirm
+that the stream stayed before visible or tool output. A selected tool, argument
+fragment, unknown output event or malformed frame prevents this recovery.
+The selected route's admitted thinking capability controls the recovery
 request. Only positively supported thinking suppression uses the short recovery
 slice; low effort, mandatory thinking and preserved exact controls retain the
 ordinary provider budget, always clamped by the run's original deadline. A
 recovery cannot start host continuations or silently switch models.
+
+A tool-free response with an explicit output limit may use the existing single
+output continuation. When there is no replayable assistant item, the next
+request carries only the limit observation alongside the retained history.
+Another limit ends the attempt with the `output_limit` interruption. Diagnostic
+details report the actual continuation count and whether any visible text arrived.
 
 Scheduling the recovery publishes a lifecycle observation before the next
 provider wait. If that bounded recovery also fails, the interruption retains
@@ -335,8 +347,7 @@ authority. Observation loss after admission keeps the existing continuation for
 reconnection rather than treating the Run as failed or dispatching another turn.
 
 The shared loop exit owns terminal rendering, SessionFacts and the final
-checkpoint. Canonical Context retains conversation input; memory extraction
-is owned by explicit Session close/finalize, without a second per-turn handoff. Execution/tool phases return outcomes;
+checkpoint. Canonical Context retains conversation input. Models manage memory through explicit tool calls; Session lifecycle transitions do not schedule extraction. Execution/tool phases return outcomes;
 they do not independently finalize the same turn. A retained input wait keeps
 its unfinished execution and is not a terminal settlement. SessionEnd is emitted
 once at that shared boundary, after cancellation and final text normalization.
@@ -1252,7 +1263,7 @@ run a separate diagnostic repair transaction. They do not create the product
 graph stream, persist its typed facts, or publish a graph artifact. Resume carries the run's
 durable Explain request so recovery cannot accidentally change that capture
 policy. Delegated child runs do not inherit the root's Explain request.
-hook DB writes, observer extraction, and auxiliary events keep their existing
+Hook DB writes and auxiliary events keep their existing
 owners. Removing the unused snapshot-link updater does not remove context
 snapshots or their introspection reads. Automatic request/response attribution
 requires exact owned capture identities; it must not infer links from the latest

@@ -32,7 +32,7 @@
 #   judgment_default      — true on one model: bind it for memory judgments after load
 #   description           — Human-readable description (shown in model list)
 #   tags                  — Capability tags (list). Used for model selection:
-#                             "selector"  — cheap model for intent/memory extraction
+#                             "selector"  — inexpensive model for selection tasks
 #                             "code"      — suitable for coding tasks
 #                             "chat"      — suitable for conversational tasks
 #                             "reasoning" — suitable for complex reasoning/planning
@@ -74,7 +74,7 @@
 #     reuse_scope: conversation_turns
 # Optional snapshots use canonical history, dedupe unchanged facts within a
 # human turn, and expire on supersession or a new human turn;
-# they are excluded from human speech, display, and memory extraction.
+# they are excluded from human speech and display.
 # A prefix-caching OpenAI-compatible deployment verified to treat marked
 # runtime context after a human message as evidence may instead select
 # `volatile_placement: tail_after_user`. Keep `volatile_delivery: all` to

@@ -545,6 +545,8 @@ pub(crate) struct WorkContinueArgs {
     pub message: Vec<String>,
 }
 
+pub(crate) const DEFAULT_MEMORY_LIST_LIMIT: u32 = 20;
+
 #[derive(Args, Debug)]
 #[command(
     after_help = "Examples:\n  astra memory list\n  astra memory list --type profile\n  astra memory search 用户偏好\n  astra memory show <memory_id>\n  astra memory forget <memory_id>"
@@ -562,19 +564,32 @@ pub(crate) enum MemorySubcommand {
     Search(MemorySearchArgs),
     /// Show full content of a single memory by id.
     Show(MemoryShowArgs),
-    /// Soft-delete a memory by id (can be restored by an admin).
+    /// Permanently delete one memory by ID.
     Forget(MemoryForgetArgs),
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemoryListArgs {
     /// Filter to a single memory_type (profile / semantic / procedural /
     /// episodic / working). When omitted, all types are listed.
     #[arg(long = "type")]
     pub memory_type: Option<String>,
     /// Maximum number of entries to print.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = DEFAULT_MEMORY_LIST_LIMIT, value_parser = clap::value_parser!(u32).range(1..=500))]
     pub limit: u32,
+    /// Continue from the cursor returned by a previous list request.
+    #[arg(long)]
+    pub cursor: Option<String>,
+}
+
+impl Default for MemoryListArgs {
+    fn default() -> Self {
+        Self {
+            memory_type: None,
+            limit: DEFAULT_MEMORY_LIST_LIMIT,
+            cursor: None,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -586,7 +601,7 @@ pub(crate) struct MemorySearchArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct MemoryShowArgs {
-    /// Memory id to inspect (UUID from `astra memory list`).
+    /// Full memory ID from `astra memory list`.
     pub memory_id: String,
 }
 
@@ -594,7 +609,7 @@ pub(crate) struct MemoryShowArgs {
 pub(crate) struct MemoryForgetArgs {
     /// Memory id to delete.
     pub memory_id: String,
-    /// Optional reason for the audit trail.
+    /// Reason to record in the audit trail.
     #[arg(long)]
     pub reason: Option<String>,
 }

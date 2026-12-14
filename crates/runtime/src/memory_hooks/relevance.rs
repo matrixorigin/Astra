@@ -1,9 +1,7 @@
-//! Memory relevance filtering via a cheap selector model.
+//! Memory relevance filtering with a caller-supplied inference client.
 //!
 //! Filters retrieved memories/lessons to only those clearly relevant
 //! to the current task, reducing prompt noise and token waste.
-//! Uses the cheapest `selector`-tagged model from the registry
-//! (resolved via `resolve_memory_offerings` from the model DB).
 
 use std::collections::HashSet;
 use std::time::Duration;

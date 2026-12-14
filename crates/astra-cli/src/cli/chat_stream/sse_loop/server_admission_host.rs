@@ -262,6 +262,7 @@ pub(crate) struct CliServerAdmissionHost<'a> {
     pub term_width: usize,
     pub render_policy: RenderPolicy,
     pub message: &'a str,
+    pub parts: Vec<Value>,
     pub user_intent: &'a str,
     pub input_runtime_required_texts: &'a [String],
     pub input_runtime_volatile_texts: &'a [String],
@@ -971,6 +972,7 @@ impl CliServerAdmissionHost<'_> {
                     term_width: self.term_width,
                     render_policy: self.render_policy,
                     message: self.message,
+                    parts: &self.parts,
                     user_intent: self.user_intent,
                     semantic_query_override: self.semantic_query_override,
                     history: self.history,
@@ -1467,8 +1469,10 @@ impl CliServerAdmissionHost<'_> {
         &mut self,
         event: astra_turn_core::compaction_types::CompactionEvent,
     ) {
-        if !self.render_policy.is_silent() {
-            self.emit_headless_line(HeadlessStderrStyle::Dim, event.summary.clone());
+        if !self.render_policy.is_silent()
+            && let Some(notice) = event.user_notice()
+        {
+            self.emit_headless_line(HeadlessStderrStyle::Dim, notice.to_owned());
         }
         self.try_emit_stream_event(crate::cli::chat_stream::StreamEvent::Compaction(event));
     }
@@ -1884,11 +1888,13 @@ mod tests {
         accum.run_terminal = Some(
             astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal {
                 canonical_context_cursor: None,
+                last_request_context: None,
                 run_id: "root-run".to_string(),
                 owner_generation: Some(1),
                 status: astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Failed,
                 error: Some("already settled".to_string()),
                 error_kind: Some(astra_core::ErrorKind::ContractViolation),
+                recovery_block: None,
                 interruption: None,
             },
         );

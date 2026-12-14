@@ -437,8 +437,8 @@ mod tests {
             let mut events: Vec<_> = (0..80)
                 .map(|index| EvidenceEvent {
                     event_id: format!("noise-{index}"),
-                    event_type: "session_memory_extraction".into(),
-                    content: "routine memory detail".into(),
+                    event_type: "pipeline_feedback".into(),
+                    content: "routine pipeline detail".into(),
                     ..Default::default()
                 })
                 .collect();

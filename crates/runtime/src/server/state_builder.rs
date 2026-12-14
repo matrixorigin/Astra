@@ -65,12 +65,7 @@ pub async fn build_server_state(
         core::derive_runtime_subkey(&settings.runtime_root_secret, b"run-observation-peer"),
     )?;
     let memoria_port = runtime::build_memoria_port(&settings, &state);
-    let state = core::install_turn_persistence_services(
-        state,
-        &settings,
-        &shared_pool,
-        memoria_port.clone(),
-    );
+    let state = core::install_turn_persistence_services(state, &settings, &shared_pool);
     let state =
         core::install_admin_services(state, &settings, &shared_pool, control_pool.as_ref())?;
     let state = core::install_execution_services(state, &shared_pool)?

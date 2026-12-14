@@ -2452,19 +2452,11 @@ mod tests {
                         }),
                     },
                     crate::session_capture::JournalEvent {
-                        event_type: "session_memory_extraction".into(),
-                        raw: serde_json::json!({
-                        "turn": 3,
-                        "ts": (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339(),
-                        "metadata": {"run_id": "run-test", "outcome": "extracted", "source": "rule_fallback"}
-                        }),
-                    },
-                    crate::session_capture::JournalEvent {
                         event_type: "subsystem_settled".into(),
                         raw: serde_json::json!({
                         "turn": 3,
                         "ts": (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339(),
-                        "metadata": {"run_id": "run-test", "subsystem": "post_loop_memory"}
+                        "metadata": {"run_id": "run-test", "subsystem": "artifact_flush"}
                         }),
                     },
                 ],
@@ -2575,7 +2567,7 @@ mod tests {
             raw: serde_json::json!({
                 "ts": (chrono::Utc::now() + chrono::Duration::minutes(1)).to_rfc3339(),
                 "turn": 1,
-                "metadata": {"run_id": "run-test", "subsystem": "post_loop_memory"}
+                "metadata": {"run_id": "run-test", "subsystem": "artifact_flush"}
             }),
         };
         let loader = DelayedSessionLoader {
@@ -2619,7 +2611,7 @@ mod tests {
             "nested-memory",
             vec![Criterion::AllOf {
                 criteria: vec![Criterion::SessionSubsystemHealthy {
-                    settled_subsystem: Some("post_loop_memory".into()),
+                    settled_subsystem: Some("artifact_flush".into()),
                 }],
             }],
         );
@@ -2657,17 +2649,17 @@ mod tests {
             events: vec![
                 turn,
                 crate::session_capture::JournalEvent {
-                    event_type: "session_memory_extraction".into(),
+                    event_type: "subsystem_diagnostic".into(),
                     raw: serde_json::json!({
                         "turn": 1,
-                        "metadata": {"run_id": "run-test", "outcome": "errored", "reason": "owner auth rejected"}
+                        "metadata": {"run_id": "run-test", "severity": "error", "subsystem": "artifact_flush", "operation": "write", "code": "failed"}
                     }),
                 },
                 crate::session_capture::JournalEvent {
                     event_type: "subsystem_settled".into(),
                     raw: serde_json::json!({
                         "turn": 1,
-                        "metadata": {"run_id": "run-test", "subsystem": "post_loop_memory"}
+                        "metadata": {"run_id": "run-test", "subsystem": "artifact_flush"}
                     }),
                 },
             ],
@@ -2810,7 +2802,7 @@ mod tests {
                         event_type: "subsystem_settled".into(),
                         raw: serde_json::json!({
                             "turn": 1,
-                            "metadata": {"subsystem": "post_loop_memory"}
+                            "metadata": {"subsystem": "artifact_flush"}
                         }),
                     },
                 ],
@@ -3980,7 +3972,7 @@ mod tests {
                         event_type: "subsystem_settled".into(),
                         raw: serde_json::json!({
                             "ts": fresh_timestamp.to_rfc3339(), "turn": 1,
-                            "metadata": {"run_id": "run-test", "subsystem": "post_loop_memory"}
+                            "metadata": {"run_id": "run-test", "subsystem": "artifact_flush"}
                         }),
                     });
             }
@@ -4024,7 +4016,7 @@ mod tests {
                         Criterion::ExitCode { code: 5 },
                         if expects_settlement {
                             Criterion::SessionSubsystemHealthy {
-                                settled_subsystem: Some("post_loop_memory".into()),
+                                settled_subsystem: Some("artifact_flush".into()),
                             }
                         } else {
                             Criterion::SessionEventCount {

@@ -92,12 +92,12 @@ impl RotationDiagnostic {
                     match FileExt::try_lock_exclusive(&file) {
                         Ok(()) => break,
                         Err(error)
-                            if error.kind() == std::io::ErrorKind::WouldBlock
+                            if crate::lock_is_contended(&error)
                                 && Instant::now() < lock_deadline =>
                         {
                             std::thread::sleep(std::time::Duration::from_millis(2));
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(error) if crate::lock_is_contended(&error) => {
                             return Ok(());
                         }
                         Err(_) => return Err("cannot lock sign-in diagnostic file".into()),

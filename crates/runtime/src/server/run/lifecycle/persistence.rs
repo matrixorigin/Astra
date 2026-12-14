@@ -1,4 +1,4 @@
-//! Canonical transcript persistence, hook writes and observers.
+//! Canonical transcript persistence and hook writes.
 //! Optional diagnostics use the existing ingestion owner; they never gate a turn.
 //!
 //! Extracted from [`super`] to keep the lifecycle module manageable.
@@ -21,7 +21,7 @@ use astra_services::coordination::AgentProfile;
 use astra_services::runs::{
     CanonicalRunTerminalReceipt, CanonicalRunTerminalRequest, CanonicalTerminalClaim,
     CanonicalTerminalContext, CanonicalTerminalOutcome, CanonicalTerminalTranscript,
-    DatabaseRunStateStore, DurableCancellationOrigin, RunStateStore,
+    ContextCompactionStats, DatabaseRunStateStore, DurableCancellationOrigin, RunStateStore,
 };
 use astra_services::session_context_coordinator::{
     DatabaseSessionContextCoordinator, PreparedSessionContextCommit, RunContextAuthority,
@@ -32,7 +32,6 @@ use astra_services::{
     WorkspaceCleanupDebtEntry, WorkspaceRecordEntry as StoredWorkspaceRecordEntry,
     WorkspaceRecordStoreError, WorkspaceStateStore,
 };
-use astra_turn_core::contracts::{TurnObserverOutcome, TurnObserverRequest, TurnObserverWorker};
 use astra_turn_core::trace_event::TraceContext;
 use astra_turn_types::{SessionCursorV1, transcript_content_hash, transcript_payload_identity};
 
@@ -40,9 +39,6 @@ use astra_turn_types::{SessionCursorV1, transcript_content_hash, transcript_payl
 use crate::MatrixOneSettings;
 use crate::server::run::engine::{RunOwnerLeaseTerminalAuthority, RunOwnerLeaseTerminalOperation};
 use crate::turn::agentic_loop::host::AgenticLoopState;
-use crate::turn::agentic_loop::observer_guidance::{
-    OBSERVER_DIALOGUE_BYTES, OBSERVER_EXCHANGE_BYTES, observer_dialogue,
-};
 #[cfg(test)]
 use crate::{DatabaseEventService, EventCreateRequestData, EventService};
 use astra_services::storage::admit_session_event_write;
@@ -52,119 +48,10 @@ use super::{
     persist_turn_diagnostics_journal,
 };
 
-const METRIC_TURN_OBSERVER_DISPATCHES_TOTAL: &str = "astra_turn_observer_dispatches_total";
-const METRIC_TURN_OBSERVER_RUNS_TOTAL: &str = "astra_turn_observer_runs_total";
-
-fn register_turn_observer_metrics(registry: &astra_turn_core::pipeline_metrics::MetricsRegistry) {
-    registry.register_counter(
-        METRIC_TURN_OBSERVER_DISPATCHES_TOTAL,
-        "Server-loop turn observer dispatches by mode and low-cardinality outcome.",
-    );
-    registry.register_counter(
-        METRIC_TURN_OBSERVER_RUNS_TOTAL,
-        "Server-loop turn observer worker runs by mode and low-cardinality outcome.",
-    );
-}
-
-fn record_turn_observer_dispatch_metrics(
-    registry: Option<&Arc<astra_turn_core::pipeline_metrics::MetricsRegistry>>,
-    mode: &'static str,
-    outcome: &'static str,
-) {
-    let Some(registry) = registry else {
-        return;
-    };
-    register_turn_observer_metrics(registry);
-    registry.increment_counter(
-        METRIC_TURN_OBSERVER_DISPATCHES_TOTAL,
-        &[("mode", mode), ("outcome", outcome)],
-        1,
-    );
-}
-
-fn record_turn_observer_run_metrics(
-    registry: Option<&Arc<astra_turn_core::pipeline_metrics::MetricsRegistry>>,
-    mode: &'static str,
-    outcome: &'static str,
-) {
-    let Some(registry) = registry else {
-        return;
-    };
-    register_turn_observer_metrics(registry);
-    registry.increment_counter(
-        METRIC_TURN_OBSERVER_RUNS_TOTAL,
-        &[("mode", mode), ("outcome", outcome)],
-        1,
-    );
-}
-
-/// Process-owned, bounded optional work. Tasks retain requests, never loop state
-/// or workspace cleanup. Overload and cancellation are explicit metric outcomes.
-pub(crate) struct TurnObserverTasks {
-    slots: Arc<tokio::sync::Semaphore>,
-    tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
-    last_capacity_warning: std::sync::Mutex<Option<tokio::time::Instant>>,
-}
-
-impl Default for TurnObserverTasks {
-    fn default() -> Self {
-        Self {
-            slots: Arc::new(tokio::sync::Semaphore::new(4)),
-            tasks: Default::default(),
-            last_capacity_warning: Default::default(),
-        }
-    }
-}
-
-impl TurnObserverTasks {
-    fn warn_at_capacity(&self, session_id: &str, run_id: &str) {
-        tracing::debug!(
-            target: "astra_runtime::turn_observer",
-            session_id, run_id, outcome = "capacity_full",
-            "Observer admission unavailable before eligibility was checked"
-        );
-        // A burst must not queue terminal work behind the diagnostic.
-        let Ok(mut last) = self.last_capacity_warning.try_lock() else {
-            return;
-        };
-        let now = tokio::time::Instant::now();
-        if last.is_some_and(|previous| now.duration_since(previous) < Duration::from_secs(60)) {
-            return;
-        }
-        *last = Some(now);
-        drop(last);
-        tracing::warn!(
-            target: "astra_runtime::turn_observer",
-            session_id, run_id, outcome = "capacity_full",
-            "Observer capacity full before turn eligibility was checked"
-        );
-    }
-
-    pub(crate) fn stop(&self) {
-        self.slots.close();
-        self.tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .abort_all();
-    }
-}
-
-struct ObserverCancellationMetric {
-    metrics: Option<Arc<astra_turn_core::pipeline_metrics::MetricsRegistry>>,
-    completed: bool,
-}
-impl Drop for ObserverCancellationMetric {
-    fn drop(&mut self) {
-        if !self.completed {
-            record_turn_observer_run_metrics(self.metrics.as_ref(), "async", "cancelled");
-        }
-    }
-}
-
 /// Bundles all handles needed by post-loop best-effort persistence calls.
 ///
-/// Root execution shares canonical transcript settlement, derived hooks and
-/// observers. These consumers cannot authorize conversation writes.
+/// Root execution shares canonical transcript settlement and derived hooks.
+/// These consumers cannot authorize conversation writes.
 pub(crate) struct PostLoopPersistContext {
     pub(crate) shared_pool: Option<SharedPool>,
     pub(crate) user_id: String,
@@ -174,10 +61,7 @@ pub(crate) struct PostLoopPersistContext {
     pub(crate) owner_lease_duration: Option<Duration>,
     pub(crate) terminal_authority: Option<RunOwnerLeaseTerminalAuthority>,
     pub(crate) owner_pod_id: Option<String>,
-    pub(crate) user_message: String,
-    pub(crate) observer_worker: Option<Arc<dyn TurnObserverWorker>>,
-    pub(crate) observer_tasks: Arc<TurnObserverTasks>,
-    pub(crate) metrics_registry: Option<Arc<astra_turn_core::pipeline_metrics::MetricsRegistry>>,
+    pub(crate) user_message: TranscriptInput,
 }
 
 impl PostLoopPersistContext {
@@ -210,14 +94,11 @@ impl PostLoopPersistContext {
     pub(crate) async fn run_after_core(
         &self,
         state: &AgenticLoopState,
-        loop_success: bool,
         canonical_result: Result<(), String>,
     ) -> Result<(), String> {
         if let Err(error) = canonical_result {
-            // Memory extraction and session-end hooks are derived
-            // from the canonical turn. Publishing any of
-            // them after the canonical transaction
-            // failed creates a second, contradictory source of truth. Retain
+            // Session-end hooks are derived from the canonical turn. Publishing
+            // them after a failed transaction creates a contradictory source of truth. Retain
             // the classified terminal failure and append-only provider/tool
             // evidence, but fail closed before derived state escapes.
             return Err(format!("canonical transaction failed: {error}"));
@@ -225,14 +106,6 @@ impl PostLoopPersistContext {
 
         crate::turn::agentic_loop::finalization::persist_completed_context_trace(state).await;
 
-        if loop_success
-            && let Some(worker) = self
-                .observer_worker
-                .as_ref()
-                .filter(|worker| worker.is_configured())
-        {
-            fire_server_loop_observer(self, worker.clone(), state);
-        }
         crate::skills::hooks::fire_session_end(
             &state.skills.session_event_hooks,
             state.current_session_id.as_deref().unwrap_or(""),
@@ -287,10 +160,11 @@ impl PostLoopPersistContext {
         error_message: Option<&str>,
         error_code: Option<&str>,
         error_kind: Option<astra_core::ErrorKind>,
-        error_metadata: Option<&astra_services::models::ModelGatewayErrorMetadata>,
+        error_metadata: Option<&astra_services::models::ModelErrorMetadata>,
         cancellation_origin: Option<astra_turn_core::orchestration_types::CancellationOrigin>,
         context_commit: Option<&PreparedSessionContextCommit>,
         context_not_saved: bool,
+        context_compaction: Option<ContextCompactionStats>,
     ) -> Result<Option<CanonicalTerminalSettlementCommit>, String> {
         let Some(pool) = self.shared_pool.as_ref() else {
             return Ok(None);
@@ -322,6 +196,7 @@ impl PostLoopPersistContext {
                 tool_calls: state.total_tool_calls,
                 context_commit,
                 context_not_saved,
+                context_compaction,
             },
             terminal_operation,
         )
@@ -343,7 +218,6 @@ impl PostLoopPersistContext {
             &self.session_id,
             &self.run_id,
             None,
-            &self.user_message,
             state,
         )
         .filter(|item| terminal_assistant_source_event_id == Some(item.source_event_id.as_str()));
@@ -366,7 +240,7 @@ pub(crate) struct CanonicalLoopAppend<'a> {
     pub(crate) expected_owner_generation: Option<u64>,
     pub(crate) owner_lease_duration: Option<Duration>,
     pub(crate) trace_context: Option<TraceContext>,
-    pub(crate) user_message: &'a str,
+    pub(crate) user_message: &'a TranscriptInput,
     pub(crate) include_terminal_assistant: bool,
 }
 
@@ -380,7 +254,7 @@ pub(crate) struct CanonicalTerminalSettlement<'a> {
     pub(crate) error_message: Option<&'a str>,
     pub(crate) error_code: Option<&'a str>,
     pub(crate) error_kind: Option<astra_core::ErrorKind>,
-    pub(crate) error_metadata: Option<&'a astra_services::models::ModelGatewayErrorMetadata>,
+    pub(crate) error_metadata: Option<&'a astra_services::models::ModelErrorMetadata>,
     pub(crate) cancellation_origin:
         Option<astra_turn_core::orchestration_types::CancellationOrigin>,
     pub(crate) prompt_tokens: u64,
@@ -388,6 +262,7 @@ pub(crate) struct CanonicalTerminalSettlement<'a> {
     pub(crate) tool_calls: u32,
     pub(crate) context_commit: Option<&'a PreparedSessionContextCommit>,
     pub(crate) context_not_saved: bool,
+    pub(crate) context_compaction: Option<ContextCompactionStats>,
 }
 
 #[derive(Clone, Debug)]
@@ -663,6 +538,7 @@ async fn prepare_canonical_terminal(
             })
             .map(astra_turn_core::interruption::InterruptionRecord::public_projection),
         context,
+        context_compaction: settlement.context_compaction,
         transcript: CanonicalTerminalTranscript {
             item_count: u32::try_from(items.len()).map_err(|_| "raw transcript count overflow")?,
             digest: format!("{:x}", hash.finalize()),
@@ -673,7 +549,7 @@ async fn prepare_canonical_terminal(
                 .map(|item| item.source_event_id.clone()),
         },
         usage: state.qualified_usage,
-        llm_rounds: Some(state.llm_rounds_completed),
+        llm_rounds: Some(state.step_recorder.provider_requests()),
         last_request_context: state.terminal_request_context(),
         tool_ledger: (ledger.validate().is_ok() && ledger.attempted == settlement.tool_calls)
             .then_some(ledger),
@@ -836,6 +712,13 @@ async fn persist_server_loop_canonical_append_attempt(
                         error_metadata: None,
                         ..*current
                     };
+                    // Unlike a chat turn, a cancelled manual action has no
+                    // new input or evidence to preserve.
+                    if current.context_compaction.take().is_some() {
+                        current.context_commit = None;
+                        prepared.receipt.context_compaction = None;
+                        prepared.receipt.context = CanonicalTerminalContext::Unchanged;
+                    }
                     prepared.receipt.outcome = CanonicalTerminalOutcome::Cancelled {
                         origin: DurableCancellationOrigin::User,
                     };
@@ -1186,75 +1069,6 @@ pub(crate) fn restore_step_checkpoint_runtime_state(
     Ok(())
 }
 
-/// Count cloned heap payload without allocating a second serialized history.
-fn json_value_payload_bytes(value: &Value) -> u64 {
-    match value {
-        Value::Null => 0,
-        Value::Bool(_) => 1,
-        Value::Number(_) => {
-            u64::try_from(std::mem::size_of::<serde_json::Number>()).unwrap_or(u64::MAX)
-        }
-        Value::String(value) => value.len().try_into().unwrap_or(u64::MAX),
-        Value::Array(values) => values.iter().fold(0_u64, |bytes, value| {
-            bytes.saturating_add(json_value_payload_bytes(value))
-        }),
-        Value::Object(values) => json_map_payload_bytes(values),
-    }
-}
-
-fn json_map_payload_bytes(values: &Map<String, Value>) -> u64 {
-    values.iter().fold(0_u64, |bytes, (key, value)| {
-        bytes
-            .saturating_add(key.len().try_into().unwrap_or(u64::MAX))
-            .saturating_add(json_value_payload_bytes(value))
-    })
-}
-
-fn server_observer_request_retained_bytes(request: &TurnObserverRequest) -> u64 {
-    request
-        .messages
-        .iter()
-        .fold(
-            request
-                .user_id
-                .len()
-                .saturating_add(request.session_id.len())
-                .try_into()
-                .unwrap_or(u64::MAX),
-            |bytes, message| bytes.saturating_add(json_map_payload_bytes(message)),
-        )
-        .saturating_add(
-            request
-                .session_start
-                .as_ref()
-                .map_or(0, json_value_payload_bytes),
-        )
-        .saturating_add(
-            u64::try_from(std::mem::size_of_val(&request.turn_count)).unwrap_or(u64::MAX),
-        )
-}
-
-fn reserve_server_observer_request(
-    request: &TurnObserverRequest,
-) -> Option<astra_core::history_work::QueueBytesReservation> {
-    reserve_server_observer_request_when(
-        request,
-        astra_core::history_work::instrumentation_enabled(),
-    )
-}
-
-fn reserve_server_observer_request_when(
-    request: &TurnObserverRequest,
-    instrumentation_enabled: bool,
-) -> Option<astra_core::history_work::QueueBytesReservation> {
-    instrumentation_enabled.then(|| {
-        astra_core::history_work::QueueBytesReservation::for_site(
-            astra_core::history_work::HistoryWorkSite::ServerObserverQueue,
-            server_observer_request_retained_bytes(request),
-        )
-    })
-}
-
 fn trace_hash(parts: &[&str]) -> String {
     let mut hasher = Sha256::new();
     for part in parts {
@@ -1340,8 +1154,37 @@ pub(crate) struct TranscriptPersistItem {
     pub(crate) source_event_id: String,
 }
 
+/// Display metadata only. Image bytes belong to the immutable Run opening.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct TranscriptInput {
+    pub(crate) content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) image_count: Option<std::num::NonZeroUsize>,
+}
+
+impl TranscriptInput {
+    pub(crate) fn new(content: impl Into<String>, image_count: usize) -> Self {
+        Self {
+            content: content.into(),
+            image_count: std::num::NonZeroUsize::new(image_count),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.content.is_empty() && self.image_count.is_none()
+    }
+}
+
+impl From<&astra_services::runs::RunInputOpening> for TranscriptInput {
+    fn from(input: &astra_services::runs::RunInputOpening) -> Self {
+        Self::new(&input.original_input, input.image_parts.len())
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TranscriptPersistPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) image_count: Option<std::num::NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1377,7 +1220,7 @@ fn transcript_items_from_server_loop(
     session_id: &str,
     run_id: &str,
     trace_context: Option<&TraceContext>,
-    user_message: &str,
+    user_message: &TranscriptInput,
     state: &AgenticLoopState,
     include_terminal_assistant: bool,
 ) -> Vec<TranscriptPersistItem> {
@@ -1389,8 +1232,13 @@ fn transcript_items_from_server_loop(
         core_items.push(TranscriptPersistItem {
             run_id: Some(run_id.to_string()),
             role: "user",
-            content: user_message.to_string(),
-            payload: None,
+            content: user_message.content.clone(),
+            payload: user_message
+                .image_count
+                .map(|count| TranscriptPersistPayload {
+                    image_count: Some(count),
+                    ..Default::default()
+                }),
             source_event_id: trace.root_event_id.clone(),
         });
     }
@@ -1403,14 +1251,8 @@ fn transcript_items_from_server_loop(
             source_event_id: trace_event_id("user_intent", &[run_id, &intent.intent_id]),
         });
     }
-    let assistant = terminal_assistant_transcript_item(
-        user_id,
-        session_id,
-        run_id,
-        Some(&trace),
-        user_message,
-        state,
-    );
+    let assistant =
+        terminal_assistant_transcript_item(user_id, session_id, run_id, Some(&trace), state);
 
     if include_terminal_assistant && let Some(assistant) = assistant {
         core_items.push(assistant);
@@ -1423,7 +1265,6 @@ fn terminal_assistant_transcript_item(
     session_id: &str,
     run_id: &str,
     trace_context: Option<&TraceContext>,
-    _user_message: &str,
     state: &AgenticLoopState,
 ) -> Option<TranscriptPersistItem> {
     if state.final_text.is_empty() {
@@ -2338,283 +2179,11 @@ async fn append_session_transcript_items_in_tx(
     Ok(())
 }
 
-/// Fire the Memoria observer after the server-driven loop completes.
-/// This sends the conversation messages to the Memoria `/v1/observe` endpoint
-/// for cross-session knowledge extraction.
-fn fire_server_loop_observer(
-    context: &PostLoopPersistContext,
-    observer_worker: Arc<dyn TurnObserverWorker>,
-    state: &AgenticLoopState,
-) {
-    let owner = &context.observer_tasks;
-    let metrics_registry = &context.metrics_registry;
-    // Reserve capacity before copying any transcript. No queue of blocked runs
-    // or requests is retained outside the four process-owned slots.
-    let permit = match owner.slots.clone().try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(error) => {
-            let outcome = match error {
-                tokio::sync::TryAcquireError::Closed => "stopped",
-                tokio::sync::TryAcquireError::NoPermits => {
-                    owner.warn_at_capacity(&context.session_id, &context.run_id);
-                    "capacity_full"
-                }
-            };
-            record_turn_observer_dispatch_metrics(metrics_registry.as_ref(), "async", outcome);
-            return;
-        }
-    };
-    let Some(request) = build_server_loop_observer_request(
-        &context.user_id,
-        &context.session_id,
-        &context.user_message,
-        state,
-    ) else {
-        record_turn_observer_dispatch_metrics(
-            metrics_registry.as_ref(),
-            "async",
-            "skipped_ineligible",
-        );
-        return;
-    };
-    let mut tasks = owner
-        .tasks
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A permit may have been obtained just before shutdown closed admission.
-    // Serialize this check/spawn with stop's abort_all so no task escapes it.
-    if owner.slots.is_closed() {
-        record_turn_observer_dispatch_metrics(metrics_registry.as_ref(), "async", "stopped");
-        return;
-    }
-    while tasks.try_join_next().is_some() {}
-    let cancellation = ObserverCancellationMetric {
-        metrics: metrics_registry.clone(),
-        completed: false,
-    };
-    record_turn_observer_dispatch_metrics(metrics_registry.as_ref(), "async", "scheduled");
-    let reservation = reserve_server_observer_request(&request);
-    let metrics_registry = metrics_registry.clone();
-    tasks.spawn(async move {
-        let _reservation = reservation;
-        let _permit = permit;
-        let mut cancellation = cancellation;
-        let session = request.session_id.clone();
-        let _result = run_server_loop_observer_request(
-            observer_worker.as_ref(),
-            &session,
-            request,
-            "async",
-            metrics_registry.as_ref(),
-        )
-        .await;
-        // run_server_loop_observer_request records success/denial/timeout/error.
-        cancellation.completed = true;
-    });
-}
-
-/// Retain the adjacent public exchange so the extractor can interpret a reply
-/// with its context. Do not cross tool or rewritten history boundaries.
-fn observer_preceding_exchange<'a>(
-    state: &'a AgenticLoopState,
-    session_id: &str,
-    current_input: &str,
-) -> Result<Option<(&'a str, &'a str)>, ()> {
-    use astra_turn_types::{is_human_user_message, is_runtime_owned_message, model_replay_origin};
-    let index = state
-        .messages
-        .iter()
-        .rposition(is_human_user_message)
-        .ok_or(())?;
-    if state.messages[index]["content"].as_str().map(str::trim) != Some(current_input.trim()) {
-        return Err(());
-    }
-    let history = &state.messages[..index];
-    if state.session_turn <= 1
-        && history.iter().all(|m| {
-            matches!(m["role"].as_str(), Some("system" | "developer"))
-                || is_runtime_owned_message(m)
-        })
-    {
-        return Ok(None);
-    }
-    let (prior_assistant, earlier) = history.split_last().ok_or(())?;
-    let reply = prior_assistant["content"].as_str().ok_or(())?.trim();
-    if prior_assistant["role"] != "assistant" || reply.is_empty() {
-        return Err(());
-    }
-
-    // Check the public evidence regardless of how the assistant ended its
-    // reply. A trailing instruction can follow the question being answered.
-    let prior_user = earlier.last().ok_or(())?;
-    if !is_human_user_message(prior_user)
-        || is_runtime_owned_message(prior_assistant)
-        || prior_assistant.get("tool_calls").is_some()
-        || prior_assistant.get("function_call").is_some()
-        || crate::turn::agentic_loop::finalization::terminal_context_omitted(prior_assistant)
-    {
-        return Err(());
-    }
-    for value in [prior_user, prior_assistant] {
-        if value
-            .get(astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD)
-            .is_some()
-        {
-            let origin = model_replay_origin(value).ok_or(())?;
-            if origin.runtime_generated || origin.session_id != session_id {
-                return Err(());
-            }
-        }
-    }
-    let opening = prior_user["content"].as_str().ok_or(())?.trim();
-    if opening.is_empty() {
-        return Err(());
-    }
-    Ok(Some((opening, reply)))
-}
-
-fn build_server_loop_observer_request(
-    user_id: &str,
-    session_id: &str,
-    user_message: &str,
-    state: &AgenticLoopState,
-) -> Option<TurnObserverRequest> {
-    let calls = &state.stall.tool_call_records;
-    if calls.len() != state.total_tool_calls as usize {
-        return None;
-    }
-
-    let applied = state.user_intents.applied_user_intents();
-    let mut answer = state.final_text.as_str();
-    let mut first_tool = 0;
-    if let Some(last) = applied.last() {
-        let boundary = state.user_intents.observer_guidance.as_ref()?;
-        if state.canonical_turn_chain_id.as_deref() != Some(last.intent_id.as_str()) {
-            return None;
-        }
-        // Guidance acknowledgement already owns the user evidence. An absent
-        // or stale assistant message cannot invalidate that independent input.
-        if !answer.is_empty()
-            && !state.messages.last().is_some_and(|message| {
-                message["role"] == "assistant"
-                    && message["content"].as_str() == Some(answer)
-                    && astra_turn_types::turn_message_provenance(message)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|stamp| stamp.turn_chain_id == last.intent_id)
-            })
-        {
-            answer = "";
-        }
-        first_tool = boundary.settled_tool_count;
-    }
-    if calls
-        .get(first_tool..)?
-        .iter()
-        .any(|call| call.name == "memory")
-    {
-        return None;
-    }
-
-    let mut content = if applied.is_empty() {
-        if user_message.len() > OBSERVER_DIALOGUE_BYTES || user_message.trim().is_empty() {
-            return None;
-        }
-        user_message.to_owned()
-    } else {
-        state.guided_observer_content(user_message)?
-    };
-    let message = |role, content: String| {
-        serde_json::Map::from_iter([
-            ("role".to_owned(), serde_json::Value::from(role)),
-            ("content".to_owned(), serde_json::Value::String(content)),
-        ])
-    };
-    let mut standalone_guidance = state
-        .user_intents
-        .observer_guidance
-        .as_ref()
-        .is_some_and(|w| w.standalone);
-    let mut messages = Vec::with_capacity(2);
-    if applied.is_empty() {
-        match observer_preceding_exchange(state, session_id, user_message) {
-            Ok(Some((opening, reply))) => {
-                if let Some(dialogue) = observer_dialogue(&[
-                    ("user", opening),
-                    ("assistant", reply),
-                    ("user", &content),
-                ]) {
-                    content = dialogue;
-                } else {
-                    standalone_guidance = true;
-                }
-            }
-            Ok(None) => {}
-            Err(()) => standalone_guidance = true,
-        }
-    }
-    // Only the extractor can tell if a user statement stands on its own.
-    // Never send omitted history or the current answer as substitute evidence.
-    if standalone_guidance
-        || answer.trim().is_empty()
-        || content.len() + "[user]: \n[assistant]: \n".len() + answer.len()
-            > OBSERVER_EXCHANGE_BYTES
-    {
-        answer = "";
-    }
-    messages.push(message("user", content));
-    if !answer.is_empty() {
-        messages.push(message("assistant", answer.to_owned()));
-    }
-
-    let turn_count = if state.session_turn > 0 {
-        state.session_turn
-    } else {
-        state.max_turns.saturating_sub(state.remaining_turns) as u32
-    } as i64;
-    Some(TurnObserverRequest {
-        standalone_guidance,
-        user_id: user_id.to_string(),
-        session_id: session_id.to_string(),
-        messages,
-        turn_count,
-        session_start: None,
-    })
-}
-
-async fn run_server_loop_observer_request(
-    observer_worker: &dyn TurnObserverWorker,
-    session_id: &str,
-    request: TurnObserverRequest,
-    mode: &'static str,
-    metrics_registry: Option<&Arc<astra_turn_core::pipeline_metrics::MetricsRegistry>>,
-) -> Result<TurnObserverOutcome, String> {
-    let result = tokio::time::timeout(Duration::from_secs(60), observer_worker.run(request))
-        .await
-        .map_err(|_| "memoria observer attempt timed out".to_string())
-        .and_then(|result| result);
-    let outcome = match &result {
-        Ok(TurnObserverOutcome::Observed) => "success",
-        Ok(TurnObserverOutcome::NotConfigured) => "not_configured",
-        Ok(TurnObserverOutcome::AccessDisabled) => "access_disabled",
-        Ok(TurnObserverOutcome::Empty) => "empty",
-        Err(e) => {
-            astra_core::agent_error!(
-                "server-loop",
-                "failed to run observer for session {session_id}: {e}"
-            );
-            "error"
-        }
-    };
-    record_turn_observer_run_metrics(metrics_registry, mode, outcome);
-    result
-}
-
 pub(crate) fn build_run_turn_complete_event_with_interruption(
     total_tool_calls: u32,
     total_observation_tool_calls: u32,
     tools_used: &[String],
-    llm_rounds_completed: u32,
+    provider_requests: u32,
     tool_ledger_receipt: &astra_turn_core::tool_ledger_receipt::ToolLedgerReceipt,
     token_usage_coverage: astra_turn_core::chat_turn_sse_dispatch::TokenUsageCoverage,
     final_text: &str,
@@ -2663,7 +2232,7 @@ pub(crate) fn build_run_turn_complete_event_with_interruption(
         astra_core::canonical_names::normalize_name_list(tools_used.iter().cloned());
     tools_used.sort_unstable();
     event.insert("tools_used".to_string(), json!(tools_used));
-    event.insert("llm_rounds".to_string(), json!(llm_rounds_completed));
+    event.insert("llm_rounds".to_string(), json!(provider_requests));
     event.insert(
         "tool_ledger_receipt".to_string(),
         json!(tool_ledger_receipt),
@@ -2871,10 +2440,7 @@ mod tests {
             terminal_authority: None,
             owner_pod_id: None,
 
-            user_message: "work".to_string(),
-            observer_worker: None,
-            observer_tasks: Default::default(),
-            metrics_registry: None,
+            user_message: TranscriptInput::new("work", 0),
         }
     }
 
@@ -3221,916 +2787,6 @@ mod tests {
         observer.close().await;
     }
 
-    #[tokio::test]
-    async fn canonical_failure_does_not_dispatch_memory_observer() {
-        let writer = Arc::new(CaptureObserverWorker::new(false));
-        let mut persist = test_post_loop_persist_context("canonical-failure-session");
-        persist.observer_worker = Some(writer.clone());
-        let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-        state.telemetry.all_selected_skills.push("review".into());
-
-        let error = persist
-            .run_after_core(
-                &state,
-                false,
-                Err("canonical transaction unavailable".to_string()),
-            )
-            .await
-            .expect_err("derived state must fail closed without canonical facts");
-
-        assert!(error.contains("canonical transaction unavailable"));
-        assert!(
-            writer.requests.lock().expect("capture lock").is_empty(),
-            "a failed canonical transaction must not dispatch derived work"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(history_work)]
-    async fn ephemeral_burst_does_not_hold_cleanup_and_cancellation_releases_capacity() {
-        let worker = Arc::new(CaptureObserverWorker::new(true));
-        let dispatcher = Arc::new(TurnObserverTasks::default());
-        let registry = Arc::new(astra_turn_core::pipeline_metrics::MetricsRegistry::new());
-        registry.register_counter("astra_turn_observer_runs_total", "test");
-        registry.register_counter("astra_turn_observer_dispatches_total", "test");
-        for index in 0..32 {
-            let mut persist = test_post_loop_persist_context(&format!("ephemeral-{index}"));
-            persist.observer_worker = Some(worker.clone());
-            persist.observer_tasks = dispatcher.clone();
-            persist.metrics_registry = Some(registry.clone());
-            let state = observer_test_state();
-            // This is the post-terminal boundary called before workspace/state
-            // cleanup. It must return while accepted observers remain held.
-            let dispatched = tokio::time::timeout(
-                Duration::from_secs(1),
-                persist.run_after_core(&state, true, Ok(())),
-            )
-            .await
-            .expect("optional memory must not hold run cleanup");
-            dispatched.expect("observation overload cannot fail completed Run cleanup");
-            drop(state);
-        }
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while worker.calls.load(Ordering::SeqCst) < 4 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(worker.calls.load(Ordering::SeqCst), 4);
-        assert_eq!(dispatcher.slots.available_permits(), 0);
-        assert!(
-            registry
-                .render_prometheus()
-                .contains("outcome=\"capacity_full\"} 28")
-        );
-        dispatcher.stop();
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while dispatcher.slots.available_permits() != 4 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(
-            registry
-                .render_prometheus()
-                .contains("outcome=\"cancelled\"} 4")
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn observer_capacity_rejection_is_unclassified_and_warns_without_metrics() {
-        let dispatcher = Arc::new(TurnObserverTasks::default());
-        let permits = dispatcher.slots.clone().try_acquire_many_owned(4).unwrap();
-        let worker = Arc::new(CaptureObserverWorker::new(false));
-        let mut state = observer_test_state();
-        state.current_run_id = Some("remote-run-must-not-be-logged".into());
-        let registry = Arc::new(astra_turn_core::pipeline_metrics::MetricsRegistry::new());
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let writer = log.reopen().unwrap();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || writer.try_clone().unwrap())
-            .finish();
-        let trace = tracing::Dispatch::new(subscriber);
-        let dispatch = |session, input: &str, metrics| {
-            let context = PostLoopPersistContext {
-                observer_tasks: dispatcher.clone(),
-                user_message: input.to_string(),
-                run_id: "fixture-run".into(),
-                metrics_registry: metrics,
-                ..test_post_loop_persist_context(session)
-            };
-            tracing::dispatcher::with_default(&trace, || {
-                fire_server_loop_observer(&context, worker.clone(), &state);
-            });
-        };
-        dispatch("first-session", "private-fixture-input", None);
-        dispatch("ineligible-session", "", Some(registry.clone()));
-        tokio::time::advance(Duration::from_secs(60)).await;
-        dispatch("next-session", "private-fixture-input", None);
-        let output = std::fs::read_to_string(log.path()).unwrap();
-        assert_eq!(output.matches("Observer capacity full").count(), 2);
-        assert!(output.contains("first-session") && output.contains("next-session"));
-        assert_eq!(output.matches("Observer admission unavailable").count(), 3);
-        assert!(output.contains("ineligible-session"));
-        assert!(output.contains("fixture-run"));
-        assert!(!output.contains("remote-run-must-not-be-logged"));
-        assert!(!output.contains("private-fixture-input"));
-        let metrics = registry.render_prometheus();
-        assert!(metrics.contains(r#"outcome="capacity_full"} 1"#));
-        assert!(!metrics.contains("skipped_ineligible"));
-        drop(permits);
-        dispatch("ineligible-session", "", Some(registry.clone()));
-        assert!(
-            registry
-                .render_prometheus()
-                .contains(r#"outcome="skipped_ineligible"} 1"#)
-        );
-        assert_eq!(dispatcher.slots.available_permits(), 4);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn observer_capacity_warning_is_bounded_under_concurrency() {
-        #[derive(Clone, Default)]
-        struct Warnings(Arc<AtomicUsize>);
-        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                if event.metadata().target() == "astra_runtime::turn_observer"
-                    && *event.metadata().level() == tracing::Level::WARN
-                {
-                    self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        let owner = TurnObserverTasks::default();
-        let warnings = Warnings::default();
-        let subscriber =
-            tracing::Dispatch::new(tracing_subscriber::registry().with(warnings.clone()));
-        let runtime = tokio::runtime::Handle::current();
-        std::thread::scope(|scope| {
-            for _ in 0..16 {
-                let (owner, subscriber, runtime) = (&owner, &subscriber, &runtime);
-                scope.spawn(move || {
-                    let _entered = runtime.enter();
-                    tracing::dispatcher::with_default(subscriber, || {
-                        owner.warn_at_capacity("session", "run");
-                    });
-                });
-            }
-        });
-        assert_eq!(warnings.0.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stalled_observation_times_out_while_another_session_finishes() {
-        let mut held = test_post_loop_persist_context("held");
-        let mut healthy = test_post_loop_persist_context("healthy");
-        let registry = Arc::new(astra_turn_core::pipeline_metrics::MetricsRegistry::new());
-        let worker = Arc::new(CaptureObserverWorker::new(false));
-        held.metrics_registry = Some(registry.clone());
-        healthy.metrics_registry = Some(registry.clone());
-        healthy.observer_tasks = held.observer_tasks.clone();
-        held.observer_worker = Some(Arc::new(CaptureObserverWorker::new(true)));
-        healthy.observer_worker = Some(worker.clone());
-        let state = observer_test_state();
-        held.run_after_core(&state, true, Ok(())).await.unwrap();
-        healthy.run_after_core(&state, false, Ok(())).await.unwrap();
-        healthy.run_after_core(&state, true, Ok(())).await.unwrap();
-        tokio::task::yield_now().await;
-        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(held.observer_tasks.slots.available_permits(), 3);
-        tokio::time::advance(Duration::from_secs(61)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(held.observer_tasks.slots.available_permits(), 4);
-        let metrics = registry.render_prometheus();
-        assert!(metrics.contains(r#"mode="async",outcome="success"} 1"#));
-        assert!(metrics.contains(r#"mode="async",outcome="error"} 1"#));
-    }
-
-    struct CaptureObserverWorker {
-        calls: AtomicUsize,
-        requests: std::sync::Mutex<Vec<TurnObserverRequest>>,
-        started: Notify,
-        release: Notify,
-        block_until_released: bool,
-    }
-
-    impl CaptureObserverWorker {
-        fn new(block_until_released: bool) -> Self {
-            Self {
-                calls: AtomicUsize::new(0),
-                requests: std::sync::Mutex::new(Vec::new()),
-                started: Notify::new(),
-                release: Notify::new(),
-                block_until_released,
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl TurnObserverWorker for CaptureObserverWorker {
-        async fn run(&self, request: TurnObserverRequest) -> Result<TurnObserverOutcome, String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.requests.lock().expect("capture lock").push(request);
-            self.started.notify_waiters();
-            if self.block_until_released {
-                self.release.notified().await;
-            }
-            Ok(TurnObserverOutcome::Observed)
-        }
-    }
-
-    fn observer_test_state() -> AgenticLoopState {
-        let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-        state.messages = vec![
-            json!({"role": "user", "content": "hello"}),
-            json!({"role": "assistant", "content": "world"}),
-        ];
-        state.final_text = "world".into();
-        state.session_turn = 1;
-        state.max_turns = 12;
-        state.remaining_turns = 8;
-        state
-    }
-
-    #[tokio::test]
-    async fn server_loop_observer_unconfigured_is_not_reported_as_success_or_denial() {
-        let registry = Arc::new(astra_turn_core::pipeline_metrics::MetricsRegistry::new());
-        let worker = crate::DatabaseTurnObserverWorker::new(None);
-        let request = build_server_loop_observer_request(
-            "user-1",
-            "session-1",
-            "hello",
-            &observer_test_state(),
-        )
-        .unwrap();
-        run_server_loop_observer_request(&worker, "session-1", request, "durable", Some(&registry))
-            .await
-            .unwrap();
-        let rendered = registry.render_prometheus();
-        assert!(rendered.contains(
-            "astra_turn_observer_runs_total{mode=\"durable\",outcome=\"not_configured\"} 1"
-        ));
-        assert!(!rendered.contains("outcome=\"success\""));
-        assert!(!rendered.contains("outcome=\"access_disabled\""));
-    }
-
-    #[test]
-    fn server_loop_observer_request_uses_session_turn_count() {
-        let state = observer_test_state();
-        let request = build_server_loop_observer_request("user-1", "session-1", "hello", &state)
-            .expect("observer request");
-
-        assert_eq!(request.user_id, "user-1");
-        assert_eq!(request.session_id, "session-1");
-        assert_eq!(request.messages.len(), 2);
-        assert_eq!(request.turn_count, 1);
-    }
-
-    #[test]
-    fn server_loop_observer_retains_the_immediate_public_question_for_a_new_run() {
-        let mut state = observer_test_state();
-        state.messages = vec![
-            json!({"role":"user","content":"I prefer Rust."}),
-            json!({"role":"assistant","content":"Use Go instead?"}),
-            json!({"role":"user","content":"Yes."}),
-            json!({"role":"assistant","content":"Okay."}),
-        ];
-        state.final_text = "Okay.".into();
-        let build = |state: &AgenticLoopState| {
-            build_server_loop_observer_request("owner", "session", "Yes.", state)
-        };
-        let request = build(&state).unwrap();
-        let stored_user_record = |request: &TurnObserverRequest| {
-            assert_eq!(request.messages.len(), 2);
-            assert_eq!(request.messages[0]["role"], "user");
-            assert_eq!(request.messages[1]["content"], "Okay.");
-            serde_json::from_str::<serde_json::Value>(
-                request.messages[0]["content"].as_str().unwrap(),
-            )
-            .unwrap()
-        };
-        assert_eq!(
-            stored_user_record(&request),
-            json!([
-                ["user", "I prefer Rust."],
-                ["assistant", "Use Go instead?"],
-                ["user", "Yes."]
-            ])
-        );
-        state.messages[1]["content"] = json!("Use Go instead? Reply yes or no.");
-        assert_eq!(
-            stored_user_record(&build(&state).unwrap())[1][1],
-            "Use Go instead? Reply yes or no."
-        );
-        state
-            .messages
-            .insert(1, json!({"role":"tool","content":"private tool payload"}));
-        let isolated = build(&state).unwrap();
-        assert!(isolated.standalone_guidance);
-        assert_eq!(
-            json!(isolated.messages),
-            json!([{"role":"user","content":"Yes."}])
-        );
-    }
-
-    #[cfg(feature = "live-provider-tests")]
-    #[tokio::test]
-    #[ignore = "requires a dedicated loopback Memoria 0.5.3+ with extraction disabled"]
-    async fn live_memoria_preserves_cross_run_confirmation_in_raw_storage() {
-        mod local_observer {
-            include!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/support/local_observer.rs"
-            ));
-        }
-        use crate::turn::cloud::memoria_compact::HttpMemoriaPort;
-        let (base, key) = local_observer::local_observer_config();
-        let worker = crate::DatabaseTurnObserverWorker::new(Some(Arc::new(
-            HttpMemoriaPort::self_hosted(base.clone(), key.clone()),
-        )));
-        let owner = format!("astra_obs_{}", Uuid::new_v4().simple());
-        let session = Uuid::new_v4().to_string();
-        let mut state = observer_test_state();
-        let opening = "Help me choose a language for schema migrations.";
-        let question = "Use Go for schema migrations?";
-        state.messages = vec![
-            json!({"role":"user","content":opening}),
-            json!({"role":"assistant","content":question}),
-        ];
-        state.final_text = question.into();
-        let first = build_server_loop_observer_request(&owner, &session, opening, &state).unwrap();
-        assert_eq!(
-            worker.run(first).await.unwrap(),
-            TurnObserverOutcome::Observed
-        );
-        state.session_turn += 1;
-        state.messages.push(json!({"role":"user","content":"Yes."}));
-        state.final_text.clear();
-        let confirmation =
-            build_server_loop_observer_request(&owner, &session, "Yes.", &state).unwrap();
-        assert_eq!(
-            worker.run(confirmation).await.unwrap(),
-            TurnObserverOutcome::Observed
-        );
-
-        let body: Value = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap()
-            .get(format!("{base}/v1/memories"))
-            .header("Authorization", format!("Memoria-Owner {key}"))
-            .header("X-User-Id", &owner)
-            .query(&[("session_id", session.as_str()), ("limit", "100")])
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let items = body["items"].as_array().unwrap();
-        assert!(items.iter().all(|item| item["content"] != "Yes."));
-        let expected = json!([["user", opening], ["assistant", question], ["user", "Yes."]]);
-        assert!(items.iter().any(|item| {
-            item["session_id"] == session
-                && item["content"]
-                    .as_str()
-                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                    .as_ref()
-                    == Some(&expected)
-        }));
-    }
-
-    #[test]
-    fn observer_isolates_current_input_when_previous_evidence_is_unusable() {
-        for input in ["I prefer Rust for new projects.", "Use that one."] {
-            let mut state = observer_test_state();
-            state.session_turn = 2;
-            for previous in [
-                vec![
-                    json!({"role":"assistant","tool_calls":[{"function":{"name":"tool_search"}}]}),
-                    json!({"role":"tool","content":"private result"}),
-                    json!({"role":"assistant","content":"Which one?"}),
-                ],
-                vec![json!({"role":"assistant","content":"界".repeat(2000)})],
-                vec![
-                    json!({"role":"assistant","content":"rewritten", "_astra_omitted_terminal_response":true}),
-                ],
-                vec![json!({"role":"assistant","content":"unverified",
-                            (astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD):{}})],
-                vec![],
-            ] {
-                state.messages = vec![json!({"role":"user","content":"Previous request."})];
-                state.messages.extend(previous);
-                state.messages.push(json!({"role":"user","content":input}));
-                state
-                    .messages
-                    .push(json!({"role":"assistant","content":state.final_text}));
-                let request = build_server_loop_observer_request("u", "s", input, &state).unwrap();
-                assert!(request.standalone_guidance);
-                assert_eq!(
-                    json!(request.messages),
-                    json!([{"role":"user","content":input}])
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn observer_gives_the_full_extraction_budget_to_required_evidence() {
-        let mut state = observer_test_state();
-        let input = "Yes.";
-        let available = OBSERVER_DIALOGUE_BYTES
-            - observer_dialogue(&[("user", "x"), ("assistant", ""), ("user", input)])
-                .unwrap()
-                .len();
-        for (reply, fits) in [
-            ("x".repeat(available), true),
-            ("x".repeat(available + 1), false),
-            ("\"".repeat(available), false),
-        ] {
-            state.messages = vec![
-                json!({"role":"user","content":"x"}),
-                json!({"role":"assistant","content":reply}),
-                json!({"role":"user","content":input}),
-            ];
-            let request = build_server_loop_observer_request("u", "s", input, &state).unwrap();
-            assert_eq!(request.standalone_guidance, !fits);
-            if fits {
-                assert_eq!(request.messages.len(), 1);
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(
-                        request.messages[0]["content"].as_str().unwrap()
-                    )
-                    .unwrap(),
-                    json!([["user", "x"], ["assistant", reply], ["user", input]])
-                );
-            } else {
-                assert_eq!(
-                    json!(request.messages),
-                    json!([{"role":"user","content":input}])
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn observer_keeps_the_final_answer_only_when_the_exchange_fits() {
-        let mut state = observer_test_state();
-        let framing = "[user]: \n[assistant]: \n".len();
-        let limit = OBSERVER_EXCHANGE_BYTES - framing - "hello".len();
-        for (answer, expected_messages) in [("x".repeat(limit), 2), ("x".repeat(limit + 1), 1)] {
-            state.final_text = answer.clone();
-            let request = build_server_loop_observer_request("u", "s", "hello", &state).unwrap();
-            assert_eq!(request.messages.len(), expected_messages);
-            assert_eq!(request.messages[0]["content"], "hello");
-            if expected_messages == 2 {
-                assert_eq!(request.messages[1]["content"], answer);
-            }
-        }
-    }
-
-    #[test]
-    fn server_loop_observer_never_exports_provider_reasoning() {
-        let mut state = observer_test_state();
-        state.messages[1][astra_core::model_wire::responses::CONTINUATION_KEY] = json!({
-            "items":[{"type":"reasoning", "content":[
-                {"type":"reasoning_text", "text":"ghp_abcdefghijklmnopqrstuvwxyz0123456789"}
-            ]}]
-        });
-        let request =
-            build_server_loop_observer_request("user-1", "session-1", "hello", &state).unwrap();
-        let payload = serde_json::to_string(&request.messages).unwrap();
-        assert!(!payload.contains("_astra_responses"));
-        assert!(!payload.contains("reasoning_text"));
-        assert!(!payload.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
-        assert!(
-            state.messages[1]
-                .get(astra_core::model_wire::responses::CONTINUATION_KEY)
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn server_loop_observer_excludes_structured_memory_operation_turns() {
-        let mut state = observer_test_state();
-        state.messages = vec![
-            json!({"role":"user","content":"Remember the release date."}),
-            json!({
-                "role":"assistant",
-                "tool_calls":[{"id":"memory-call","function":{"name":"memory","arguments":"{}"}}]
-            }),
-            json!({"role":"tool","tool_call_id":"memory-call","content":"{\"memory_id\":\"m1\"}"}),
-            json!({"role":"assistant","content":"Stored. Memory m1 is active."}),
-            json!({"role":"user","content":"Rust ownership prevents data races."}),
-            json!({"role":"assistant","content":"That is a useful fact."}),
-        ];
-
-        state.final_text = "That is a useful fact.".into();
-        let input = "Rust ownership prevents data races.";
-        let build = |state: &AgenticLoopState| {
-            build_server_loop_observer_request("user-1", "session-1", input, state)
-        };
-        let request = build(&state).unwrap();
-        assert!(request.standalone_guidance);
-        assert_eq!(
-            json!(request.messages),
-            json!([{"role":"user","content":input}])
-        );
-        state.total_tool_calls = 1;
-        assert!(build(&state).is_none(), "missing tool evidence");
-        state
-            .stall
-            .tool_call_records
-            .push(astra_services::session_journal::ToolCallRecord {
-                name: "memory".into(),
-                ..Default::default()
-            });
-        assert!(
-            build(&state).is_none(),
-            "memory tool evidence survives compaction"
-        );
-        state.stall.tool_call_records[0].name = "tool_search".into();
-        let limit = "界".repeat(500);
-        state.messages = vec![json!({"role":"user","content":limit})];
-        state.final_text = limit.clone();
-        let bounded =
-            build_server_loop_observer_request("user-1", "session-1", &limit, &state).unwrap();
-        assert_eq!(bounded.messages[0]["content"], limit);
-        assert_eq!(bounded.messages[1]["content"], limit);
-        let correction = format!("{limit} – actually, cancel that.");
-        assert_eq!(
-            build_server_loop_observer_request("user-1", "session-1", &correction, &state)
-                .unwrap()
-                .messages[0]["content"],
-            correction
-        );
-        let exact = "x".repeat(OBSERVER_DIALOGUE_BYTES);
-        let exact_request = build_server_loop_observer_request("u", "s", &exact, &state).unwrap();
-        assert_eq!(exact_request.messages.len(), 1);
-        assert_eq!(exact_request.messages[0]["content"], exact);
-        assert!(build_server_loop_observer_request("u", "s", &(exact + "x"), &state).is_none());
-        state.final_text = correction;
-        let request = build(&state).unwrap();
-        assert_eq!(
-            serde_json::json!(request.messages),
-            json!([{"role":"user","content":input}])
-        );
-    }
-
-    #[test]
-    fn server_loop_observer_preserves_contiguous_acknowledged_user_evidence() {
-        use crate::turn::agentic_loop::{
-            execution_phase::apply_acknowledged_user_intents, host::tests::MockHost,
-        };
-        use crate::turn::run_control::QueuedUserIntent;
-        let mut state = observer_test_state();
-        state.message = "old opening".into();
-        state.messages = vec![json!({"role":"user","content":state.message})];
-        let mut host = MockHost::new(vec![]);
-        let intent = |index, input| QueuedUserIntent {
-            intent_id: format!("intent-{index}"),
-            event_index: index,
-            delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-            status: astra_turn_types::UserIntentStatus::Applied,
-            input,
-        };
-        apply_acknowledged_user_intents(&mut host, &mut state, &[intent(1, json!("old guidance"))]);
-        apply_acknowledged_user_intents(
-            &mut host,
-            &mut state,
-            &[
-                intent(2, json!("Keep Rust.")),
-                intent(
-                    3,
-                    crate::turn::run_control::runtime_notification_input("private runtime update"),
-                ),
-                intent(4, json!("Remove Python.")),
-            ],
-        );
-        let build = |state: &AgenticLoopState| {
-            build_server_loop_observer_request("user", "session", "old opening", state)
-        };
-        let expected = "old opening\n\nold guidance\n\nKeep Rust.\n\nRemove Python.";
-        assert_eq!(
-            json!(build(&state).unwrap().messages),
-            json!([{"role":"user","content":expected}]),
-            "omit the stale answer predating the acknowledged input"
-        );
-        state.final_text = "Applied both corrections.".into();
-        state.push_prompt_history_message(json!({"role":"assistant","content":state.final_text}));
-        assert_eq!(
-            json!(build(&state).unwrap().messages),
-            json!([
-                {"role":"user","content":expected}, {"role":"assistant","content":state.final_text}
-            ])
-        );
-        apply_acknowledged_user_intents(
-            &mut host,
-            &mut state,
-            &[intent(5, json!("Recall the original preference."))],
-        );
-        state.total_tool_calls = 1;
-        state
-            .stall
-            .tool_call_records
-            .push(astra_services::session_journal::ToolCallRecord {
-                name: "memory".into(),
-                ..Default::default()
-            });
-        assert!(build(&state).is_none());
-        // The next two batches start after memory. The second must preserve
-        // the first without reviving any earlier input or excluded tool result.
-        apply_acknowledged_user_intents(&mut host, &mut state, &[intent(6, json!("Use Rust."))]);
-        apply_acknowledged_user_intents(&mut host, &mut state, &[intent(7, json!("Two workers."))]);
-        state.final_text = "界".repeat(501);
-        assert_eq!(
-            json!(build(&state).unwrap().messages),
-            json!([
-                {"role":"user","content":"Use Rust.\n\nTwo workers."}
-            ])
-        );
-        // A short reply cannot establish its own meaning across a budget gap.
-        apply_acknowledged_user_intents(
-            &mut host,
-            &mut state,
-            &[intent(8, json!("界".repeat(2000)))],
-        );
-        assert!(build(&state).is_none());
-        apply_acknowledged_user_intents(
-            &mut host,
-            &mut state,
-            &[intent(9, json!("Switch to Go."))],
-        );
-        assert!(build(&state).is_none());
-        state.user_intents.observer_guidance = None;
-        assert!(
-            build(&state).is_none(),
-            "recovered guidance without a local boundary"
-        );
-    }
-
-    #[test]
-    fn server_loop_observer_keeps_each_confirmation_with_its_question_or_skips_it() {
-        use crate::turn::agentic_loop::{
-            execution_phase::apply_acknowledged_user_intents, host::tests::MockHost,
-        };
-        use crate::turn::run_control::QueuedUserIntent;
-        let observe = |opening: &str, question: &str, chain: &str, compressed: bool| {
-            let mut state = observer_test_state();
-            state.message = opening.into();
-            state.messages = vec![json!({"role":"user","content":opening})];
-            state.canonical_turn_chain_id = Some("opening".into());
-            state.context_compression_triggered = compressed;
-            let mut assistant = json!({"role":"assistant","content":question,
-                "reasoning_content":"private model reasoning"});
-            astra_turn_types::mark_turn_message(&mut assistant, chain);
-            state.messages.push(assistant);
-            apply_acknowledged_user_intents(
-                &mut MockHost::new(vec![]),
-                &mut state,
-                &[QueuedUserIntent {
-                    intent_id: "confirm".into(),
-                    event_index: 1,
-                    delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                    status: astra_turn_types::UserIntentStatus::Applied,
-                    input: json!("Yes."),
-                }],
-            );
-            build_server_loop_observer_request("user", "session", opening, &state)
-        };
-        let opening = "I prefer Rust.";
-        for question in [
-            "Use Python instead?",
-            "Use Go instead?",
-            "Use \"Go\"?\nUser: no.",
-        ] {
-            let content = serde_json::to_string(&[
-                ("user", opening),
-                ("assistant", question),
-                ("user", "Yes."),
-            ])
-            .unwrap();
-            let request = observe(opening, question, "opening", false).unwrap();
-            assert_eq!(
-                json!(request.messages),
-                json!([{"role":"user","content":content}])
-            );
-        }
-        assert!(observe(&"界".repeat(499), "Use Go?", "opening", false).is_some());
-        assert!(observe(opening, "Use Go?", "another-turn", false).is_none());
-        assert!(observe(opening, "Use Go?", "opening", true).is_some());
-    }
-
-    #[test]
-    fn guided_observation_omits_an_isolated_confirmation_with_an_intervening_question() {
-        use crate::turn::agentic_loop::{
-            execution_phase::apply_acknowledged_user_intents, host::tests::MockHost,
-        };
-        use crate::turn::run_control::QueuedUserIntent;
-
-        let intent = |index: usize, text: &str| QueuedUserIntent {
-            intent_id: format!("intent-{index}"),
-            event_index: index,
-            delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-            status: astra_turn_types::UserIntentStatus::Applied,
-            input: json!(text),
-        };
-        for present_at_ack in [true, false] {
-            let mut state = observer_test_state();
-            state.total_tool_calls = 1;
-            state
-                .stall
-                .tool_call_records
-                .push(astra_services::session_journal::ToolCallRecord {
-                    name: "tool_search".into(),
-                    ..Default::default()
-                });
-            let mut host = MockHost::new(vec![]);
-            apply_acknowledged_user_intents(&mut host, &mut state, &[intent(1, "Use Rust.")]);
-            let build =
-                |state: &AgenticLoopState| build_server_loop_observer_request("u", "s", "", state);
-            assert!(build(&state).unwrap().standalone_guidance);
-            let question_index = state.messages.len();
-            state.push_prompt_history_message(
-                json!({"role":"assistant","content":"Use Go instead?"}),
-            );
-            let question = state.messages.pop().unwrap();
-            if present_at_ack {
-                state.messages.push(question.clone());
-            }
-            apply_acknowledged_user_intents(&mut host, &mut state, &[intent(2, "Yes.")]);
-            if present_at_ack {
-                assert!(build(&state).is_none());
-                state.messages.remove(question_index);
-            } else {
-                assert!(build(&state).is_some());
-                state.messages.insert(question_index, question);
-            }
-            assert!(
-                build(&state).is_none(),
-                "a history rewrite must not produce a stale confirmation"
-            );
-        }
-    }
-
-    #[test]
-    fn guided_observation_keeps_tool_result_gaps_across_acknowledgements() {
-        use crate::turn::agentic_loop::{
-            execution_phase::apply_acknowledged_user_intents, host::tests::MockHost,
-        };
-        use crate::turn::run_control::QueuedUserIntent;
-
-        let opening = "Check the project language.";
-        for result in [
-            Some(json!({"role":"tool","content":"private result"})),
-            Some(json!({"role":"user","tool_call_id":"call","content":"private result"})),
-            Some(
-                json!({"role":"user","content":[{"type":"tool_result","content":"private result"}]}),
-            ),
-            None, // History was rewritten. The completed call still witnesses a gap.
-        ] {
-            let mut state = observer_test_state();
-            state.message = opening.into();
-            state.messages = vec![json!({"role":"user","content":state.message})];
-            state.messages.extend(result);
-            state.canonical_turn_chain_id = Some("opening".into());
-            state.total_tool_calls = 1;
-            state
-                .stall
-                .tool_call_records
-                .push(astra_services::session_journal::ToolCallRecord {
-                    name: "tool_search".into(),
-                    ..Default::default()
-                });
-            for (index, text) in ["Use that instead.", "Yes."].iter().enumerate() {
-                apply_acknowledged_user_intents(
-                    &mut MockHost::new(vec![]),
-                    &mut state,
-                    &[QueuedUserIntent {
-                        intent_id: format!("guidance-{index}"),
-                        event_index: index + 1,
-                        delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                        status: astra_turn_types::UserIntentStatus::Applied,
-                        input: json!(text),
-                    }],
-                );
-                let request =
-                    build_server_loop_observer_request("u", "s", opening, &state).unwrap();
-                assert!(request.standalone_guidance);
-                assert_eq!(
-                    json!(request.messages),
-                    json!([{"role":"user","content": if index == 0 { *text } else { "Use that instead.\n\nYes." }}])
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn guided_observation_verifies_public_evidence_across_history_rewrites() {
-        use crate::turn::agentic_loop::{
-            execution_phase::apply_acknowledged_user_intents, host::tests::MockHost,
-        };
-        use crate::turn::run_control::QueuedUserIntent;
-        let opening = "I prefer Rust.";
-        let mut state = observer_test_state();
-        state.message = opening.into();
-        state.messages = vec![
-            json!({"role":"system","content":"older history"}),
-            json!({"role":"user","content":opening}),
-        ];
-        state.canonical_turn_chain_id = Some("opening".into());
-        state.push_prompt_history_message(json!({"role":"assistant","content":"Use Go instead?"}));
-        apply_acknowledged_user_intents(
-            &mut MockHost::new(vec![]),
-            &mut state,
-            &[QueuedUserIntent {
-                intent_id: "confirm".into(),
-                event_index: 1,
-                delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                status: astra_turn_types::UserIntentStatus::Applied,
-                input: json!("Yes."),
-            }],
-        );
-        let expected = state.guided_observer_content(opening).unwrap();
-        state.context_compression_triggered = true;
-        state.messages.remove(0);
-        assert_eq!(state.guided_observer_content(opening), Some(expected));
-        state.messages[1]["content"] = json!("Use Python instead?");
-        assert!(state.guided_observer_content(opening).is_none());
-        state.messages.remove(1);
-        assert!(state.guided_observer_content(opening).is_none());
-    }
-
-    #[test]
-    fn history_payload_work_counts_nested_payload_without_json_serialization() {
-        let messages = vec![json!({
-            "role": "user",
-            "content": ["hi", {"text": "nested"}],
-        })];
-
-        assert_eq!(json_value_payload_bytes(&messages[0]), 27);
-    }
-
-    #[test]
-    #[serial_test::serial(history_work)]
-    fn server_observer_queue_reservation_releases_bytes_on_drop() {
-        let state = observer_test_state();
-        let request = build_server_loop_observer_request("user-1", "session-1", "hello", &state)
-            .expect("observer request");
-        assert!(
-            reserve_server_observer_request_when(&request, false).is_none(),
-            "disabled instrumentation must not retain or inspect queue payload"
-        );
-        let expected_bytes = server_observer_request_retained_bytes(&request);
-        let scenario =
-            astra_core::history_work::HistoryWorkScenario::begin("server-observer-queue-drop")
-                .expect("exclusive history-work scenario");
-
-        {
-            let reservation = reserve_server_observer_request_when(&request, true)
-                .expect("explicitly enabled instrumentation");
-            assert_eq!(reservation.bytes(), expected_bytes);
-        }
-
-        let report = scenario.finish().expect("history-work report");
-        let measurement = report
-            .scoped
-            .measurement(astra_core::history_work::HistoryWorkSite::ServerObserverQueue);
-        assert_eq!(measurement.events, 1);
-        assert_eq!(measurement.bytes, expected_bytes);
-        assert_eq!(measurement.queue_peak_bytes, expected_bytes);
-        assert_eq!(measurement.queue_current_bytes, 0);
-    }
-
-    #[test]
-    fn server_loop_observer_turn_count_does_not_use_agent_loop_rounds_when_session_turn_exists() {
-        let mut state = observer_test_state();
-        state.session_turn = 1;
-        state.max_turns = 12;
-        state.remaining_turns = 10;
-        let request = build_server_loop_observer_request("user-1", "session-1", "hello", &state)
-            .expect("observer request");
-
-        assert_eq!(
-            request.turn_count, 1,
-            "observer turn_count is a session/user-turn sequence, not the \
-             number of LLM/tool-loop rounds consumed inside this turn",
-        );
-    }
-
     #[test]
     fn delegated_trace_has_producer_local_root_and_inherited_causal_chain() {
         let parent = server_trace_context("user-1", "session-1", "root-run", 4);
@@ -4169,6 +2825,45 @@ mod tests {
     }
 
     #[test]
+    fn transcript_retains_images_without_copying_bytes_or_creating_background_input() {
+        let state = crate::turn::agentic_loop::host::make_test_loop_state();
+        for text in ["", "describe"] {
+            let opening = astra_services::runs::RunInputOpening {
+                original_input: text.into(),
+                image_parts: vec![
+                    json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}),
+                ],
+                context_authority: None,
+            };
+            let input = TranscriptInput::from(&opening);
+            for terminal in [false, true] {
+                let items = transcript_items_from_server_loop(
+                    "u", "s", "r", None, &input, &state, terminal,
+                );
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].role, "user");
+                assert_eq!(items[0].content, text);
+                assert_eq!(
+                    serde_json::to_value(&items[0].payload).unwrap(),
+                    json!({"image_count":1})
+                );
+            }
+        }
+        assert!(
+            transcript_items_from_server_loop(
+                "u",
+                "s",
+                "r",
+                None,
+                &TranscriptInput::default(),
+                &state,
+                true
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn conversation_history_keeps_original_input_and_final_answer_without_tool_copies() {
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
         state.final_text = "implemented the fix".into();
@@ -4188,7 +2883,7 @@ mod tests {
             "s",
             "r",
             None,
-            "original request",
+            &TranscriptInput::new("original request", 0),
             &state,
             true,
         );
@@ -4208,7 +2903,7 @@ mod tests {
             "s",
             "r",
             None,
-            "original request",
+            &TranscriptInput::new("original request", 0),
             &state,
             false,
         );
@@ -4237,7 +2932,7 @@ mod tests {
             "session-1",
             "run-1",
             None,
-            "翻译下面的内容：你好",
+            &TranscriptInput::new("翻译下面的内容：你好", 0),
             &state,
             true,
         );
@@ -4261,8 +2956,7 @@ mod tests {
         state.final_text = "same answer".into();
         state.final_text_model_item_id = Some("accepted-A".into());
         state.current_model_item_id = Some("partial-P".into());
-        let accepted =
-            terminal_assistant_transcript_item("u", "s", "run", None, "", &state).unwrap();
+        let accepted = terminal_assistant_transcript_item("u", "s", "run", None, &state).unwrap();
         let payload = accepted.payload.as_ref().unwrap();
         assert_eq!(payload.model_item_id.as_deref(), Some("accepted-A"));
         assert!(payload.reasoning.is_none());
@@ -4301,8 +2995,7 @@ mod tests {
         );
 
         state.final_text_model_item_id = Some("resume-B".into());
-        let resumed =
-            terminal_assistant_transcript_item("u", "s", "run", None, "", &state).unwrap();
+        let resumed = terminal_assistant_transcript_item("u", "s", "run", None, &state).unwrap();
         assert_eq!(resumed.content, accepted.content);
         let stale = stored_transcript_fixture(&accepted, accepted.payload.clone());
         assert!(
@@ -4624,8 +3317,7 @@ mod tests {
             completion_tokens: 2,
             tool_calls_returned: 1,
             tool_call_names: vec!["read_file".to_string()],
-            start_offset_ms: 10,
-            duration_ms: 20,
+            duration_ms: Some(20),
             finish_reason: Some("tool_calls".to_string()),
         });
         state
@@ -4667,10 +3359,7 @@ mod tests {
             terminal_authority: None,
             owner_pod_id: None,
 
-            user_message: "initial one".to_string(),
-            observer_worker: None,
-            observer_tasks: Default::default(),
-            metrics_registry: None,
+            user_message: TranscriptInput::new("initial one", 0),
         };
         let terminal_assistant_source_event_id = persist
             .persist_canonical_transcript_in_transaction(&state, true)
@@ -4913,7 +3602,7 @@ mod tests {
                 expected_owner_generation: Some(authority.owner_generation),
                 owner_lease_duration: Some(Duration::from_secs(45)),
                 trace_context: None,
-                user_message: "produce an answer",
+                user_message: &TranscriptInput::new("produce an answer", 0),
                 include_terminal_assistant: true,
             },
             &state,
@@ -4933,6 +3622,7 @@ mod tests {
                 tool_calls: 3,
                 context_commit: None,
                 context_not_saved: false,
+                context_compaction: None,
             },
             None,
         )
@@ -5056,7 +3746,7 @@ mod tests {
                 expected_owner_generation: Some(authority.owner_generation),
                 owner_lease_duration: Some(Duration::from_secs(45)),
                 trace_context: None,
-                user_message: "produce an answer",
+                user_message: &TranscriptInput::new("produce an answer", 0),
                 include_terminal_assistant: true,
             },
             &state,
@@ -5079,6 +3769,7 @@ mod tests {
                 tool_calls: 5,
                 context_commit: None,
                 context_not_saved: false,
+                context_compaction: None,
             },
             None,
         )
@@ -5351,6 +4042,7 @@ mod tests {
                 tool_calls: 0,
                 context_commit: Some(&context),
                 context_not_saved: false,
+                context_compaction: None,
             };
             persist_server_loop_canonical_terminal_settlement(
                 &pool,
@@ -5361,7 +4053,7 @@ mod tests {
                     expected_owner_generation: Some(admitted.authority.generation),
                     owner_lease_duration: Some(Duration::from_secs(45)),
                     trace_context: None,
-                    user_message: &request.message,
+                    user_message: &TranscriptInput::new(&request.message, 0),
                     include_terminal_assistant: true,
                 },
                 &state,
@@ -5514,6 +4206,12 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+    async fn late_user_cancellation_does_not_advance_context_or_emit_manual_compaction_stats() {
+        assert_canonical_terminal(TerminalCase::UserCancellationManualCompaction).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
     async fn cancellation_survives_context_authority_change() {
         assert_canonical_terminal(TerminalCase::UserCancellationFenced).await;
         assert_canonical_terminal(TerminalCase::UserCancellationEmptyFenced).await;
@@ -5541,6 +4239,7 @@ mod tests {
         LateGuidance,
         RawCollision,
         UserCancellation,
+        UserCancellationManualCompaction,
         UserCancellationFenced,
         UserCancellationEmptyFenced,
         UserCancellationResourceLimit,
@@ -5552,6 +4251,7 @@ mod tests {
             matches!(
                 self,
                 Self::UserCancellation
+                    | Self::UserCancellationManualCompaction
                     | Self::UserCancellationFenced
                     | Self::UserCancellationEmptyFenced
                     | Self::UserCancellationResourceLimit
@@ -5616,11 +4316,27 @@ mod tests {
             astra_services::runs::DurableRunStartClaim::Started { .. }
         ));
         let admitted = participant.admission.take().unwrap();
+        let base_cursor = admitted
+            .authority
+            .base_head
+            .as_ref()
+            .map(|head| head.cursor.clone());
         let generation = admitted.authority.generation;
         let store = DatabaseRunStateStore::new(pool.clone()).with_owner_pod_id(owner);
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
         let initial_rounds = 3;
         state.llm_rounds_completed = initial_rounds;
+        state.step_recorder.begin_turn(0);
+        for attempt in 0..initial_rounds {
+            let purpose = astra_turn_types::InferencePurpose::PrimaryAgent;
+            state
+                .step_recorder
+                .begin_llm_round("model", purpose, "request", attempt);
+            state
+                .step_recorder
+                .end_llm_round("model", purpose, 1, 1, 0, 0, 1);
+        }
+        state.step_recorder.end_turn(true);
         state.final_text = if case == TerminalCase::OversizedReplay {
             "committed answer 中文🙂".repeat(100_000)
         } else {
@@ -5640,8 +4356,8 @@ mod tests {
                 .unwrap(),
         );
         let incomplete = case == TerminalCase::Incomplete || case.user_cancelled();
-        // The partial-output fixture runs one tool round and one failed model round.
-        let expected_rounds = initial_rounds + if incomplete { 2 } else { 0 };
+        // The mock host advances the loop without contacting a provider.
+        let expected_rounds = initial_rounds;
         if incomplete {
             use astra_turn_core::interruption::{
                 InterruptionKind, InterruptionRecord, InterruptionStateSummary, ResumeAction,
@@ -5651,7 +4367,7 @@ mod tests {
                 ResumeAction::ContinueImmediately,
                 InterruptionStateSummary {
                     tool_calls_completed: 3,
-                    turns_completed: 2,
+                    turns_completed: Some(2),
                     remaining_turns: 5,
                     error_detail: Some("private-terminal-diagnostic".into()),
                     stall_signal: Some("private-stall-signal".into()),
@@ -5846,7 +4562,15 @@ mod tests {
                 context.as_ref()
             },
             context_not_saved: case == TerminalCase::UserCancellationResourceLimit,
+            context_compaction: (case == TerminalCase::UserCancellationManualCompaction).then_some(
+                ContextCompactionStats {
+                    tokens_before: 100,
+                    tokens_after: 50,
+                    messages_removed: 2,
+                },
+            ),
         };
+        let input = TranscriptInput::new(&request.message, 0);
         let append = || CanonicalLoopAppend {
             user_id: &user,
             session_id: &session,
@@ -5854,7 +4578,7 @@ mod tests {
             expected_owner_generation: Some(generation),
             owner_lease_duration: Some(Duration::from_secs(45)),
             trace_context: None,
-            user_message: &request.message,
+            user_message: &input,
             include_terminal_assistant: true,
         };
         if case == TerminalCase::Completed {
@@ -5921,8 +4645,11 @@ mod tests {
             assert_eq!(status.accounting.unwrap()["llm_rounds"], expected_rounds);
             assert!(current.owner_pod_id.is_none());
             assert_eq!(slot, 0);
-            let expected_cursor =
-                (!case.context_lost()).then(|| context.as_ref().unwrap().cursor());
+            let expected_cursor = if case == TerminalCase::UserCancellationManualCompaction {
+                base_cursor.clone()
+            } else {
+                (!case.context_lost()).then(|| context.as_ref().unwrap().cursor())
+            };
             assert_eq!(
                 head.as_ref().map(|head| head.cursor.clone()),
                 expected_cursor
@@ -6073,6 +4800,11 @@ mod tests {
                 assert!(stored.receipt.error_code.is_none());
                 assert!(stored.receipt.error_metadata.is_none());
                 assert!(stored.receipt.interruption.is_none());
+                if case == TerminalCase::UserCancellationManualCompaction {
+                    assert_eq!(stored.receipt.context, CanonicalTerminalContext::Unchanged);
+                    assert!(stored.receipt.context_compaction.is_none());
+                    assert!(completion[0]["data"].get("context_compaction").is_none());
+                }
                 if case.context_lost() {
                     assert_eq!(stored.receipt.context, CanonicalTerminalContext::Revoked);
                     assert_eq!(completion[0]["data"]["context_not_saved"], true);
@@ -6302,7 +5034,15 @@ mod tests {
                     astra_services::runs::DurableRunStartClaim::Started { .. }
                 ));
                 let next = next.admission.take().unwrap();
-                if case.context_lost() {
+                if case == TerminalCase::UserCancellationManualCompaction {
+                    assert_eq!(
+                        next.authority
+                            .base_head
+                            .as_ref()
+                            .map(|head| head.cursor.clone()),
+                        base_cursor
+                    );
+                } else if case.context_lost() {
                     assert!(next.authority.base_head.is_none());
                 } else {
                     let mut messages = coordinator
@@ -7102,23 +5842,17 @@ mod tests {
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
         state.final_text = "identity-backed answer".into();
         state.session_turn = 7;
-        let expected = terminal_assistant_transcript_item(
-            &user_id,
-            &session_id,
-            &run_id,
-            None,
-            "inspect identity",
-            &state,
-        )
-        .expect("terminal assistant item")
-        .source_event_id;
+        let expected =
+            terminal_assistant_transcript_item(&user_id, &session_id, &run_id, None, &state)
+                .expect("terminal assistant item")
+                .source_event_id;
 
         let early_items = transcript_items_from_server_loop(
             &user_id,
             &session_id,
             &run_id,
             None,
-            "inspect identity",
+            &TranscriptInput::new("inspect identity", 0),
             &state,
             false,
         );
@@ -7134,7 +5868,7 @@ mod tests {
                 expected_owner_generation: Some(authority.owner_generation),
                 owner_lease_duration: Some(Duration::from_secs(45)),
                 trace_context: None,
-                user_message: "inspect identity",
+                user_message: &TranscriptInput::new("inspect identity", 0),
                 include_terminal_assistant: true,
             },
             &state,
@@ -7214,15 +5948,9 @@ mod tests {
             serde_json::from_str::<Value>(&enriched).unwrap()["reasoning"],
             "durable reasoning"
         );
-        let replay = terminal_assistant_transcript_item(
-            &user_id,
-            &session_id,
-            &run_id,
-            None,
-            "inspect identity",
-            &state,
-        )
-        .unwrap();
+        let replay =
+            terminal_assistant_transcript_item(&user_id, &session_id, &run_id, None, &state)
+                .unwrap();
         persist_session_transcript_items(&pool, &user_id, &session_id, &[replay])
             .await
             .expect("replay after enrichment");
@@ -7321,7 +6049,7 @@ mod tests {
                 expected_owner_generation: None,
                 owner_lease_duration: None,
                 trace_context: None,
-                user_message: "wrong owner append",
+                user_message: &TranscriptInput::new("wrong owner append", 0),
                 include_terminal_assistant: true,
             },
             &state,
@@ -7397,7 +6125,7 @@ mod tests {
                 expected_owner_generation: Some(authority.owner_generation),
                 owner_lease_duration: Some(Duration::from_secs(45)),
                 trace_context: None,
-                user_message: "chunk rollback",
+                user_message: &TranscriptInput::new("chunk rollback", 0),
                 include_terminal_assistant: true,
             },
             &state,

@@ -50,6 +50,9 @@ pub use session_run_tree::{
 
 pub const WORK_API_MAJOR_HEADER: &str = "x-astra-work-api-major";
 pub const WORK_API_MAJOR: &str = "1";
+/// Maximum encoded size of one memory-list page at the Server and client boundaries.
+pub const MEMORY_LIST_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MEMORY_LIST_TOO_LARGE: &str = "Memory list response exceeds 4 MiB; retry with a smaller --limit. If --limit 1 still fails, one record is too large.";
 /// Major version of the interactive run/tool contract shared by CLI, Web,
 /// and Server. Version 3 carries the server-authored Edge command-timeout
 /// cap. A missing or different value is a deployment mismatch, not a
@@ -896,8 +899,35 @@ pub struct AuthReauthenticateRequest {
     pub purpose: ReauthenticationPurpose,
 }
 
+/// A bound Session action. Only the Server may supply history or a replacement.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactSessionRequest {
+    pub client_action_id: uuid::Uuid,
+    pub model_selection: Option<astra_turn_types::ModelSelection>,
+    pub requested_model_policy: Option<astra_turn_types::RequestedModelPolicy>,
+    pub attached_session_cursor: Option<astra_turn_types::SessionCursorV1>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactSessionStatus {
+    Applied,
+    Unchanged,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CompactSessionResponse {
+    pub run_id: String,
+    pub status: CompactSessionStatus,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub messages_removed: usize,
+    pub canonical_context_cursor: Option<astra_turn_types::SessionCursorV1>,
+}
+
 #[cfg(feature = "server")]
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ChatRequest {
     pub message: String,

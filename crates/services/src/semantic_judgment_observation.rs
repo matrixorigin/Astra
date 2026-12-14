@@ -437,10 +437,14 @@ fn project_semantic_judgment_observations_for_owners(
                 continue;
             }
         };
-        if metadata
-            .get("dropped_events_before")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n > 0)
+        if ["dropped_events_before", "turn_events_omitted"]
+            .into_iter()
+            .any(|key| {
+                metadata
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0)
+            })
         {
             gaps.insert(Gap::JournalEvictionObserved);
         }

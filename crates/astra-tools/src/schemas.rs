@@ -2214,10 +2214,10 @@ fn all_tool_schemas_core() -> Vec<Value> {
                     "properties": {
                         "command": {"type": "string", "description": BASH_COMMAND_GUIDANCE},
                         "description": {"type":"string","maxLength":512,"description":"Optional short task label for the user; execution still uses command exactly."},
-                        "yield_time_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Wait this long before returning a running task's id; 0 yields immediately. When omitted, wait for completion unless stdin is open or the user releases the wait. Requires a retained shell task owner. This is not a process timeout.","x-astra-discovery-summary":"Wait before returning a running task id; 0 yields immediately. Omit to wait for completion. This is not a process timeout."},
+                        "yield_time_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Wait this long before returning a running task's id; 0 yields immediately. When omitted, wait for completion unless stdin is open, the wait is released, or another run needs the executor. Requires a retained shell task owner. This is not a process timeout.","x-astra-discovery-summary":"Wait before returning a running task id; 0 yields immediately. A shared executor may yield to another run. This is not a process timeout."},
                         "stdin": {"type":"boolean","default":false,"description":"Keep an input pipe open for targeted task_input calls; when yield_time_ms is omitted, return the task id immediately. Requires a retained shell task owner. Defaults to closed stdin; does not allocate a PTY.","x-astra-discovery-summary":"Keep stdin open for task_input and return a task id; this is not a PTY."},
                         "workdir": {"type": "string", "minLength": 1, "description": "Existing execution directory for this call only; defaults to the selected workspace and does not change it. Local absolute paths may use existing sandbox grants; restrictive relative paths stay inside the workspace. Generic Server execution stays workspace-only. Directory selection never adds permission. Executors without pinned-directory support reject unsupported directories."},
-                    "timeout": {"type": "number", "default": crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS, "description": "Outer execution timeout in seconds. Set this field to a larger value for long builds/tests, e.g. cargo build or full test suites. A `timeout ...` program inside command does not extend Astra's outer timeout."},
+                    "timeout": {"type": "number", "default": crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS, "description": "Outer execution timeout in seconds. Omit for the command default or use 120 for two minutes. Only yield_time_ms uses milliseconds. A `timeout` inside the command does not extend Astra's outer timeout."},
                         "force": {"type": "boolean", "description": "Bypass the per-session identical-command cache."},
                         "source_artifacts": {
                             "type": "array",
@@ -2235,7 +2235,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read file contents. Fields: path,start_line,end_line,outline; ranges are inclusive 1-based and reversed bounds are reordered; omit end_line to read through EOF; outline=true returns signatures. Complete source-read opaque markers may be copied unchanged to the corresponding editor; never recover hidden text.",
+                "description": "Read file contents. Ranges are inclusive 1-based; reversed bounds are reordered. Omit end_line to read through EOF; outline=true returns signatures. Ordinary reads allow up to 8,000 characters; an explicit line range allows up to 24,000, subject to source and context limits. Truncated results identify a continuation when available. Complete source-read opaque markers may be copied unchanged to the corresponding editor; never recover hidden text.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2525,15 +2525,15 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Memory evidence. Recall is advisory. Reuse exact memory_id or selection_id; never invent IDs.",
+                "description": "Save, recall or manage useful facts, preferences and context when appropriate. Recall is fallible; never store secrets.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["remember","recall","session_audit","expand","forget","update","reflect","profile","feedback"],
-                            "description": "Operation. session_audit reports extraction lifecycle, not stored records; recall is ranked, not a count."
+                            "enum": ["remember","recall","expand","forget","update","reflect","profile","feedback"],
+                            "description": "Operation. Recall is ranked, not a count."
                         },
                         "content": {"type": "string"},
                         "query": {"type": "string"},
@@ -2555,7 +2555,6 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "description": "Category."
                         },
                         "top_k": {"type": "integer"},
-                        "min_confidence": {"type": "number"},
                         "scope": {
                             "type": "string",
                             "enum": ["all","session"],
@@ -2843,7 +2842,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                     "x-astra-discovery-summary": "History: explain={\"target\":\"previous\"} (or run+run_id). ONE query/run; live facet is not history.",
                     "properties": {
                         "topic": {"type": "string", "enum": ["overview","runtime","execution","knowledge"], "description": "Area: runtime is default; execution covers errors/trace, knowledge covers context artifacts."},
-                        "facet": {"type": "string", "enum": ["session","overview","recent","errors","trace","volatile","stall","noise","cache","session_memory"], "description": "Live runtime observation facet."},
+                        "facet": {"type": "string", "enum": ["session","overview","recent","errors","trace","volatile","stall","noise","cache"], "description": "Live runtime observation facet."},
                         "depth": {"type": "string", "enum": ["hint","summary","diagnostic","forensic"], "description": "Default/hint/summary project bounded execution facts. diagnostic/forensic include full live data or raw Explain artifact pages when available."},
                         "horizon": {"type": "string", "enum": ["now","current_turn","recent","turn","session","cross_session"], "description": "Window label for live observation. Historical labels return a marked recent live projection, not exact execution history; use Explain with an exact run or reflect for persisted history."},
                         "question": {"type": "string", "description": "Optional context label; it does not widen evidence."},
@@ -5251,6 +5250,11 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(actions, crate::memory_tool_contract::MEMORY_ACTIONS);
+        assert!(
+            memory["function"]["parameters"]["properties"]
+                .get("min_confidence")
+                .is_none()
+        );
     }
 
     #[test]
@@ -5312,16 +5316,8 @@ mod tests {
         assert_eq!(
             enum_values(&properties["facet"]),
             vec![
-                "session",
-                "overview",
-                "recent",
-                "errors",
-                "trace",
-                "volatile",
-                "stall",
-                "noise",
+                "session", "overview", "recent", "errors", "trace", "volatile", "stall", "noise",
                 "cache",
-                "session_memory",
             ],
             "introspect facet schema must expose canonical leaf facets"
         );
@@ -5915,7 +5911,8 @@ mod tests {
             bash.pointer("/function/parameters/properties/timeout/description")
                 .and_then(Value::as_str)
                 .is_some_and(|description| {
-                    description.contains("Outer execution timeout")
+                    description.contains("timeout in seconds")
+                        && description.contains("120 for two minutes")
                         && description.contains("does not extend Astra's outer timeout")
                 })
         );

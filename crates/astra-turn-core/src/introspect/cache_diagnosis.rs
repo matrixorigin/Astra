@@ -1437,7 +1437,7 @@ mod tests {
                 completion_tokens: 120,
                 tool_calls_returned: 1,
                 tool_call_names: vec!["rg".into()],
-                duration_ms: 40,
+                duration_ms: Some(40),
                 finish_reason: Some("tool_calls".into()),
             },
             RoundSnapshotEntry {
@@ -1451,7 +1451,7 @@ mod tests {
                 completion_tokens: 90,
                 tool_calls_returned: 0,
                 tool_call_names: Vec::new(),
-                duration_ms: 35,
+                duration_ms: Some(35),
                 finish_reason: Some("stop".into()),
             },
         ];

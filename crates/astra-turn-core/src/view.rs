@@ -3,22 +3,14 @@ use serde_json::{Map, Value, json};
 
 use super::history::find_tool_call_safe_split;
 
+/// Select the human turn before projecting its text. An image-only request
+/// has no retrieval query and must not revive an earlier objective.
 pub fn extract_latest_user_query(messages: &[Value]) -> String {
     messages
         .iter()
         .rev()
-        .find_map(|message| {
-            let object = message.as_object()?;
-            if astra_turn_types::is_human_user_message(message) {
-                object
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .filter(|content| !content.is_empty())
-                    .map(ToString::to_string)
-            } else {
-                None
-            }
-        })
+        .find(|message| astra_turn_types::is_human_user_message(message))
+        .and_then(crate::prompt_facing::extract_text_content)
         .unwrap_or_default()
 }
 
@@ -128,9 +120,20 @@ mod tests {
     }
 
     #[test]
-    fn extract_user_query_skips_empty_content() {
-        let msgs = vec![user("real"), user("")];
-        assert_eq!(extract_latest_user_query(&msgs), "real");
+    fn latest_human_turn_bounds_retrieval_even_without_text() {
+        let image = json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}});
+        let history = [user("old objective"), assistant("old answer")];
+        let plan = |parts: Value| {
+            let current = [
+                user("old objective"),
+                json!({"role":"user","content":parts}),
+                json!({"role":"tool","content":"tool output"}),
+            ];
+            plan_retrieval_inputs(&history, &current, 1, 2)
+        };
+        assert!(plan(json!([image])).is_none());
+        let plan = plan(json!([{"type":"text","text":"describe"}, image])).unwrap();
+        assert_eq!(plan.user_query, "describe");
     }
 
     // ──────────────────────────────────────────────────────────

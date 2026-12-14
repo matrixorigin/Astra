@@ -67,7 +67,6 @@ pub mod observability;
 pub use astra_plan as plan;
 pub mod prompts;
 pub mod server;
-pub mod session_memory;
 pub mod tool_registry;
 pub mod turn;
 
@@ -205,14 +204,9 @@ pub use orchestration::AgentHistoryRecord;
 
 // ── Re-exports: turn engine ──────────────────────────────────────────────────
 
-pub use astra_turn_core::contracts::{
-    TurnAuxiliaryEventRecord, TurnAuxiliaryEventWriter, TurnObserverOutcome, TurnObserverRequest,
-    TurnObserverWorker,
-};
+pub use astra_turn_core::contracts::{TurnAuxiliaryEventRecord, TurnAuxiliaryEventWriter};
 
-pub use turn::services::{
-    DatabaseTraceEventWriter, DatabaseTurnAuxiliaryEventWriter, DatabaseTurnObserverWorker,
-};
+pub use turn::services::{DatabaseTraceEventWriter, DatabaseTurnAuxiliaryEventWriter};
 
 pub use astra_turn_core::{
     action_compensation::{
@@ -226,10 +220,6 @@ pub use astra_turn_core::{
     cloud_cache_diagnostics::{
         CacheBreakCause, CacheBreakDetector, CacheBreakEvent, CacheFingerprint, diff_fingerprints,
     },
-    cloud_session_memory_extract::{
-        SESSION_MEMORY_TEMPLATE, SessionMemoryState, build_extraction_prompt, extract_section,
-        should_extract as should_extract_session_memory,
-    },
     cloud_summary::{SummaryLlmClient, SummaryResponse},
     complete::build_turn_complete_event,
     execution_state::normalize_execution_state,
@@ -237,7 +227,6 @@ pub use astra_turn_core::{
         RecoveredEventRow, append_recovered_events, find_tool_call_safe_split,
         merge_tool_results_into_history,
     },
-    observer::{build_observer_messages, should_run_observer},
     response_guard::{is_prompt_leaked, is_repetition_loop},
     stall::{
         DivergenceStatus, SERVER_STALL_WINDOW, canonical_tool_args, detect_divergence,
@@ -267,6 +256,5 @@ pub use astra_config::runtime_config;
 pub use astra_config::user_profile;
 pub use astra_text_utils::semantic_dedup;
 pub use astra_text_utils::text_tokenize;
-pub use astra_turn_core::cloud_session_facts::update_from_journal_event;
 pub use astra_turn_types::session_facts::{ErrorFact, FileEntry, SessionFacts, ToolFact};
 pub use matrix_cloud_runtime::{MatrixCloudRuntime, matrix_settings_from_env};

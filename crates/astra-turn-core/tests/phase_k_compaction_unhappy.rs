@@ -14,10 +14,10 @@
 //!   7. Interleaved non-tool messages between tool results: indexing stays
 //!      correct (regression guard for off-by-one).
 
-use astra_turn_core::cloud_session_facts::SessionFacts;
 use astra_turn_core::microcompact::{
     compact_tool_results, compact_tool_results_adaptive, compact_tool_results_state_aware,
 };
+use astra_turn_types::session_facts::SessionFacts;
 use serde_json::{Value, json};
 
 const CLEARED_PLACEHOLDER: &str = "[tool result cleared to free context]";
@@ -150,7 +150,7 @@ fn phase_k_interleaved_user_messages_do_not_break_indexing() {
 fn phase_k_state_aware_pins_active_files() {
     let big = "x".repeat(3000);
     let facts = SessionFacts {
-        active_files: vec![astra_turn_core::cloud_session_facts::FileEntry {
+        active_files: vec![astra_turn_types::session_facts::FileEntry {
             path: "/active.rs".to_string(),
             last_action: "read".to_string(),
             turn: 1,

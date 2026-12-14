@@ -137,6 +137,8 @@ pub struct RunUserIntentResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionTranscriptItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_count: Option<usize>,
     /// Physical model response represented by this item, not a stream watermark.
     pub model_item_id: Option<String>,
     pub session_id: String,
@@ -715,6 +717,7 @@ pub enum StreamEvent {
         index: Option<u64>,
         status: Option<String>,
         error: Option<String>,
+        raw: Value,
     },
     Usage {
         input_tokens: Option<u64>,
@@ -999,6 +1002,7 @@ pub fn classify_stream_event(value: Value) -> Result<StreamEvent, crate::error::
             index: obj.get("index").and_then(Value::as_u64),
             status: optional_str(&obj, "status"),
             error: optional_str(&obj, "error"),
+            raw,
         },
         "usage" => StreamEvent::Usage {
             input_tokens: obj.get("input_tokens").and_then(|v| v.as_u64()),
@@ -1868,7 +1872,9 @@ mod tests {
             "status": "failed",
             "owner_generation": 4,
             "index": 7,
-            "error": "boom"
+            "error": "boom",
+            "provider_http_status": 200,
+            "stream_failure_reason": "provider_incomplete_event"
         });
         match classify_stream_event(finished).unwrap() {
             StreamEvent::RunFinished {
@@ -1877,12 +1883,15 @@ mod tests {
                 index,
                 status,
                 error,
+                raw,
             } => {
                 assert_eq!(index, Some(7));
                 assert_eq!(owner_generation, Some(4));
                 assert_eq!(run_id.as_deref(), Some("run-1"));
                 assert_eq!(status.as_deref(), Some("failed"));
                 assert_eq!(error.as_deref(), Some("boom"));
+                assert_eq!(raw["provider_http_status"], 200);
+                assert_eq!(raw["stream_failure_reason"], "provider_incomplete_event");
             }
             other => panic!("unexpected {other:?}"),
         }
