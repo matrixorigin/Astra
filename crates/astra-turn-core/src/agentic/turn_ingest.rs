@@ -398,20 +398,20 @@ pub fn terminal_assistant_message_to_append(
         .iter()
         .rposition(astra_turn_types::is_human_user_message)
         .unwrap_or(0);
-    let already_materialized = messages[current_turn_start..]
+    // A later tool-only round can fail after the last visible response was
+    // already committed. Its model item still identifies the original text.
+    let mut assistants = messages[current_turn_start..]
         .iter()
         .rev()
-        .find(|message| {
-            message.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
-        })
-        .is_some_and(|message| match model_item_id {
-            Some(id) => astra_turn_types::model_item_id(message) == Some(id),
-            None => {
-                astra_turn_types::model_item_id(message).is_none()
-                    && crate::prompt_facing::extract_text_content(message)
-                        .is_some_and(|content| content.trim() == trimmed)
-            }
-        });
+        .filter(|message| message["role"] == "assistant");
+    let already_materialized = match model_item_id {
+        Some(id) => assistants.any(|message| astra_turn_types::model_item_id(message) == Some(id)),
+        None => assistants.next().is_some_and(|message| {
+            astra_turn_types::model_item_id(message).is_none()
+                && crate::prompt_facing::extract_text_content(message)
+                    .is_some_and(|content| content.trim() == trimmed)
+        }),
+    };
     if !already_materialized {
         let mut message = serde_json::json!({
             "role": "assistant",
@@ -695,6 +695,24 @@ mod tests {
     #[test]
     fn terminal_history_uses_current_turn_and_model_identity() {
         for (messages, identity, should_append) in [
+            (
+                vec![
+                    json!({"role":"user","content":"answer"}),
+                    json!({"role":"assistant","content":"same","model_item_id":"A"}),
+                    json!({"role":"assistant","model_item_id":"B","tool_calls":[{"id":"call"}]}),
+                    json!({"role":"tool","tool_call_id":"call","content":"done"}),
+                ],
+                Some("A"),
+                false,
+            ),
+            (
+                vec![
+                    json!({"role":"assistant","content":"same","model_item_id":"A"}),
+                    json!({"role":"user","content":"new turn"}),
+                ],
+                Some("A"),
+                true,
+            ),
             (
                 vec![
                     json!({"role":"user","content":"answer"}),

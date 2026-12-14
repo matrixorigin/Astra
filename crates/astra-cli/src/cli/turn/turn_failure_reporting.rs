@@ -213,20 +213,29 @@ fn admission_rejection_message(draft_restored: bool) -> String {
     message
 }
 
-fn stopped_model_stream(failure: &crate::TurnFailure) -> Option<String> {
+fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     use astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus;
     let partial = &failure.partial;
     let terminal = partial.observed_run_terminal.as_ref()?;
     if terminal.status != DurableRunTerminalStatus::Failed
         || partial.run_id.as_deref() != Some(terminal.run_id.as_str())
-        || !matches!(
-            terminal.error_kind,
-            Some(astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle)
-        )
     {
         return None;
     }
-    let mut message = String::from("The model response was interrupted and this run stopped.");
+    use astra_core::ErrorKind;
+    let mut message = match terminal.error_kind? {
+        ErrorKind::StreamTransport | ErrorKind::StreamIdle => {
+            "The model response was interrupted and this run stopped."
+        }
+        ErrorKind::ProviderDeadline if terminal.recovery_block.is_some() => {
+            "The model request timed out and this run stopped."
+        }
+        ErrorKind::ServerError if terminal.recovery_block.is_some() => {
+            "The model provider reported an error and this run stopped."
+        }
+        _ => return None,
+    }
+    .to_owned();
     // A failed root can carry only the local tool receipts. Label those
     // observations without turning an incomplete list into a run total.
     let ledger = partial.canonical_tool_outcomes();
@@ -234,7 +243,13 @@ fn stopped_model_stream(failure: &crate::TurnFailure) -> Option<String> {
         session_journal::ToolOutcomeSummary::from_records(&partial.tool_call_records)
     });
     let unknown = tools.unknown.saturating_add(tools.started_unknown);
-    if tools.executed > 0 || unknown > 0 {
+    if ledger.is_none() && tools.requested < partial.tool_calls_count {
+        message.push_str(&format!(
+            "\nLocal records cover {} requests. Astra observed at least {} tool requests.",
+            tools.requested, partial.tool_calls_count
+        ));
+    }
+    if tools.executed > 0 || unknown > 0 || tools.rejected > 0 {
         let label = if ledger.is_some() {
             "Tool calls"
         } else {
@@ -244,20 +259,36 @@ fn stopped_model_stream(failure: &crate::TurnFailure) -> Option<String> {
             "\n{label} · {} succeeded · {} failed",
             tools.succeeded, tools.failed
         ));
+        if tools.rejected > 0 {
+            message.push_str(&format!(" · {} rejected", tools.rejected));
+        }
         if ledger.is_some() || unknown > 0 {
             message.push_str(&format!(" · {unknown} unconfirmed"));
         }
     }
     if unknown > 0 {
         message.push_str("\nCheck the effects of unconfirmed calls before repeating them.");
-    } else if ledger.is_none() && partial.tool_calls_count > 0 {
+    } else if ledger.is_none() && (partial.tool_calls_count > 0 || tools.requested > 0) {
         message.push_str("\nCheck prior tool results before repeating any actions.");
     }
     message.push('\n');
-    message.push_str(terminal.interruption.as_ref().map_or(
-        "Ask Astra to continue in this session. If it keeps happening, try another model.",
-        |interruption| interruption.user_message.as_str(),
-    ));
+    use astra_core::error_kind::ProviderRecoveryBlock;
+    message.push_str(match terminal.recovery_block {
+        Some(ProviderRecoveryBlock::RecoveryExhausted) => {
+            "Astra already tried to recover once. Continue in this session or try another model."
+        }
+        Some(ProviderRecoveryBlock::NoTurnsRemaining) => {
+            "No turns remained for automatic recovery. Continue in this session."
+        }
+        Some(ProviderRecoveryBlock::OutputOrUncertainDelivery) => {
+            "Astra could not rule out partial output. Review it before continuing in this session."
+        }
+        Some(ProviderRecoveryBlock::DoneBeforeTerminal) => {
+            "The provider ended the stream before confirming completion. Continue in this session."
+        }
+        Some(_) => "Astra could not confirm that retrying was safe. Continue in this session.",
+        None => "Ask Astra to continue in this session. If it keeps happening, try another model.",
+    });
     message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
     message.push_str(&failure.error);
     Some(message)
@@ -319,7 +350,7 @@ pub(crate) fn report_turn_failure(
         ui.show_error("  LLM provider credentials invalid — check model API key configuration.");
     } else if is_auth_error(&failure.error) {
         ui.show_error("  Session expired. Run /login to refresh.");
-    } else if let Some(message) = stopped_model_stream(failure) {
+    } else if let Some(message) = stopped_model_request(failure) {
         ui.show_error(&message);
     } else if failure.partial.observed_run_terminal.is_none()
         && failure.partial.run_id.is_some()
@@ -492,23 +523,21 @@ mod tests {
 
     #[test]
     fn stopped_stream_preserves_diagnostics_and_uses_only_confirmed_tool_counts() {
-        use astra_turn_core::chat_turn_sse_dispatch::{
-            DurableRunTerminal, DurableRunTerminalStatus,
+        use astra_turn_core::chat_turn_sse_dispatch::durable_run_terminal_from_event;
+        let terminal = |kind: &str| {
+            let event = astra_services::runs::transform_run_event_for_client(serde_json::json!({
+                "event_type":"run_finished",
+                "data":{"run_id":"run-1","status":"failed","owner_generation":1,"error_kind":kind,
+                    "source":"provider_recovery",
+                    "recovery_block":"recovery_exhausted"}
+            }));
+            durable_run_terminal_from_event(&event).unwrap()
         };
         let mut failure = crate::TurnFailure {
             error: "[stream_transport] model stream ended (request_id=req_test)".into(),
             partial: crate::PartialTurnData {
                 run_id: Some("run-1".into()),
-                observed_run_terminal: Some(DurableRunTerminal {
-                    run_id: "run-1".into(),
-                    status: DurableRunTerminalStatus::Failed,
-                    error_kind: Some(astra_core::ErrorKind::StreamTransport),
-                    error: None,
-                    owner_generation: None,
-                    last_request_context: None,
-                    canonical_context_cursor: None,
-                    interruption: None,
-                }),
+                observed_run_terminal: terminal("stream_transport"),
                 tool_calls_count: 68,
                 tool_outcomes: Some(session_journal::ToolOutcomeSummary {
                     requested: 68,
@@ -520,22 +549,37 @@ mod tests {
                 ..Default::default()
             },
         };
-        let message = super::stopped_model_stream(&failure).unwrap();
+        let message = super::stopped_model_request(&failure).unwrap();
         assert!(message.contains("run stopped"));
         assert!(message.contains("64 succeeded · 4 failed · 0 unconfirmed"));
-        assert!(message.contains("continue in this session"));
+        assert!(message.contains("already tried to recover once"));
         assert!(message.ends_with(&failure.error));
         let tools = failure.partial.tool_outcomes.as_mut().unwrap();
         tools.started_unknown = 1;
         tools.succeeded -= 1;
-        assert!(
-            super::stopped_model_stream(&failure)
-                .unwrap()
-                .contains("before repeating")
-        );
+        for (kind, explanation) in [
+            ("stream_transport", "interrupted"),
+            ("stream_idle", "interrupted"),
+            ("provider_deadline", "timed out"),
+            ("server_error", "provider reported an error"),
+        ] {
+            failure.partial.observed_run_terminal = terminal(kind);
+            let message = super::stopped_model_request(&failure).unwrap();
+            assert!(message.contains(explanation));
+            assert!(message.contains("already tried to recover once"));
+            assert!(message.contains("effects of unconfirmed calls"));
+        }
+        failure
+            .partial
+            .observed_run_terminal
+            .as_mut()
+            .unwrap()
+            .recovery_block = None;
+        assert!(super::stopped_model_request(&failure).is_none());
+        failure.partial.observed_run_terminal = terminal("stream_transport");
         failure.partial.tool_calls_count = 69;
         assert!(
-            !super::stopped_model_stream(&failure)
+            !super::stopped_model_request(&failure)
                 .unwrap()
                 .contains("succeeded")
         );
@@ -548,14 +592,26 @@ mod tests {
                 ..Default::default()
             })
             .to_vec();
-        let observed = super::stopped_model_stream(&failure).unwrap();
+        failure
+            .partial
+            .tool_call_records
+            .push(session_journal::ToolCallRecord {
+                name: "read_file".into(),
+                disposition: Some(session_journal::ToolCallDisposition::Rejected),
+                ..Default::default()
+            });
+        let observed = super::stopped_model_request(&failure).unwrap();
+        assert!(observed.contains("Local records cover 3 requests."));
+        assert!(observed.contains("at least 69 tool requests"));
+        assert!(!observed.contains("of 69"));
+        assert!(observed.contains("1 rejected"));
         assert!(observed.contains("Observed tool calls · 1 succeeded · 1 failed"));
         assert!(!observed.contains("0 unconfirmed"));
         assert!(failure.partial.canonical_tool_outcomes().is_none());
         failure.partial.run_id = Some("other".into());
-        assert!(super::stopped_model_stream(&failure).is_none());
+        assert!(super::stopped_model_request(&failure).is_none());
         failure.partial.observed_run_terminal = None;
-        assert!(super::stopped_model_stream(&failure).is_none());
+        assert!(super::stopped_model_request(&failure).is_none());
     }
 
     #[tokio::test]

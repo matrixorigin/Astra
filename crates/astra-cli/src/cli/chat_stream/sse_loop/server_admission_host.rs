@@ -1894,6 +1894,7 @@ mod tests {
                 status: astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Failed,
                 error: Some("already settled".to_string()),
                 error_kind: Some(astra_core::ErrorKind::ContractViolation),
+                recovery_block: None,
                 interruption: None,
             },
         );
