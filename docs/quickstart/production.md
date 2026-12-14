@@ -78,10 +78,18 @@ be closed. `ASTRA_EDGE_FOREGROUND=1` (also `true` or `yes`) keeps that same
 command in the foreground. Containers, sandbox processes, and non-interactive
 starts stay in the foreground.
 
-The command prints `status`, `logs`, and `stop` with the installed executable
-path and the state directory used at startup. The printed commands also work
-from a new terminal when the installer selected a custom state directory. Running the connect command again leaves the background
-runner in place and hands it the command's credential, which is used from its
+Run `astra-edge list` to see locally managed Runners, including stopped
+records. The list shows each Edge ID, server URL, state, and workspace.
+
+The connection summary shows the Edge ID and server URL, followed by copyable
+`status`, `logs`, and `stop` commands. These commands use the Edge ID to select
+local records. If the same ID is present on multiple servers, `status` shows
+all matches and the printed `logs` and `stop` commands include the server URL
+to select the intended Runner. The hints use the matching MOI launcher
+when available and include the state directory when the command needs it.
+
+Running the connect command again leaves the background runner in place
+and hands it the command's credential, which is used from its
 next connection attempt, including an attempt whose old credential was just
 rejected; work already admitted keeps running. If a new credential cannot
 authenticate, the runner continues with the credential that last authenticated,

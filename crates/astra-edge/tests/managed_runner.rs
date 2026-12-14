@@ -100,6 +100,82 @@ impl Drop for Runner {
     }
 }
 
+fn seed_stopped_runner(state: &Path, slot: &str, edge_id: &str, server: &str) {
+    let dir = state.join("edge-runners").join(slot);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("metadata.json"),
+        serde_json::json!({
+            "edge_id": edge_id,
+            "server_url": server,
+            "workspace": "/workspace",
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn printed_management_command<'a>(output: &'a str, action: &str) -> &'a str {
+    let selector = format!(" {action} --edge-id ");
+    output
+        .lines()
+        .find(|line| line.contains(&selector))
+        .unwrap()
+        .trim_start()
+}
+
+#[test]
+fn list_shows_local_runner_records_and_is_discoverable() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let run = |argument: &str| {
+        Command::new(env!("CARGO_BIN_EXE_astra-edge"))
+            .env_clear()
+            .env("HOME", root.path())
+            .env("ASTRA_LOCAL_STATE_ROOT", &state)
+            .arg(argument)
+            .output()
+            .unwrap()
+    };
+    let help = run("--help");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    for action in ["list", "status", "logs", "stop"] {
+        assert!(
+            help_text
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{action} "))),
+            "{help_text}"
+        );
+    }
+    let empty = run("list");
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No managed runners."));
+
+    for (slot, edge_id, server) in [
+        ("a", "runner-one", "wss://qa.example.test/edge/ws"),
+        ("b", "runner-one", "wss://prod.example.test/edge/ws"),
+        ("c", "runner-two", "wss://prod.example.test/edge/ws"),
+    ] {
+        seed_stopped_runner(&state, slot, edge_id, server);
+    }
+    let listing = run("list");
+    assert!(listing.status.success(), "{listing:?}");
+    let rows = String::from_utf8_lossy(&listing.stdout);
+    for (id, host) in [
+        ("runner-one", "qa"),
+        ("runner-one", "prod"),
+        ("runner-two", "prod"),
+    ] {
+        assert!(
+            rows.lines().any(|line| line.contains(id)
+                && line.contains(&format!("wss://{host}.example.test/edge/ws"))
+                && line.contains("stopped")
+                && line.contains("/workspace")),
+            "{rows}"
+        );
+    }
+}
+
 type Socket = WebSocketStream<TcpStream>;
 
 // Tungstenite fixes the handshake callback's error type.
@@ -212,12 +288,11 @@ async fn terminal_close_reconnect_and_stop_preserve_invocation_custody() {
             .read_to_string(&mut printed)
             .unwrap();
         assert!(!printed.contains("synthetic-pty-credential"));
+        assert!(printed.contains("Edge ID"));
+        assert!(printed.contains("Server URL"));
         let run_printed = |action: &str| {
-            let prefix = format!("{action}: ");
-            let command = printed
-                .lines()
-                .find_map(|line| line.trim_start().strip_prefix(&prefix))
-                .unwrap();
+            let command = printed_management_command(&printed, action);
+            assert!(!command.contains("--server-url"), "{command}");
             Command::new("/bin/sh")
                 .env_clear()
                 .env("HOME", runner.root.path())
@@ -326,6 +401,59 @@ async fn terminal_close_reconnect_and_stop_preserve_invocation_custody() {
     })
     .await
     .expect("managed runner journey timed out");
+}
+
+#[tokio::test]
+async fn printed_stop_selects_the_connected_server_when_the_id_is_shared() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runner = Runner::new(&listener);
+        let state = runner.root.path().join("state");
+        let other = "wss://other.example.test/edge/ws";
+        seed_stopped_runner(&state, "other", EDGE_ID, other);
+
+        let (mut parent, terminal) = runner.launch();
+        let mut socket = accept(&listener).await;
+        authenticate(&mut socket).await;
+        assert!(wait_for_parent(&mut parent).await.success());
+        drop(terminal);
+        let mut printed = String::new();
+        parent
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut printed)
+            .unwrap();
+
+        assert!(!printed_management_command(&printed, "status").contains("--server-url"));
+        for action in ["logs", "stop"] {
+            let command = printed_management_command(&printed, action);
+            assert!(
+                command.contains("--server-url") && command.contains(&runner.server),
+                "{command}"
+            );
+        }
+        let ambiguous = runner
+            .command()
+            .args(["stop", "--edge-id", EDGE_ID])
+            .output()
+            .unwrap();
+        assert_eq!(ambiguous.status.code(), Some(2));
+        runner.phase("connected");
+
+        let stopped = Command::new("/bin/sh")
+            .env_clear()
+            .env("HOME", runner.root.path())
+            .current_dir("/")
+            .args(["-c", printed_management_command(&printed, "stop")])
+            .output()
+            .unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
+        runner.phase("stopped");
+        assert!(state.join("edge-runners/other/metadata.json").is_file());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

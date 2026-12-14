@@ -682,11 +682,10 @@ fn running_instance(
         eprintln!(
             "Stop it with: {}",
             management_command(
-                executable,
-                root,
+                &management_prefix(executable, root),
                 "stop",
                 &record.edge_id,
-                &record.server_url
+                Some(&record.server_url)
             )
         );
         return 1;
@@ -1184,6 +1183,7 @@ fn stop_unaccepted_child(child: &mut Child) -> Result<(), String> {
 
 #[derive(Clone, Copy)]
 enum Action {
+    List,
     Status,
     Stop,
     Logs,
@@ -1196,7 +1196,7 @@ struct Management {
 }
 
 const MANAGEMENT_USAGE: &str =
-    "Usage: astra-edge status|stop|logs [--edge-id ID] [--server-url URL]";
+    "Usage: astra-edge list|status|stop|logs [--edge-id ID] [--server-url URL]";
 
 fn usage_request(action: Action) -> Management {
     Management {
@@ -1208,6 +1208,7 @@ fn usage_request(action: Action) -> Management {
 
 fn parse_management(args: &[String]) -> Option<Management> {
     let action = match args.first().map(String::as_str) {
+        Some("list") => Action::List,
         Some("status") => Action::Status,
         Some("stop") => Action::Stop,
         Some("logs") => Action::Logs,
@@ -1282,7 +1283,7 @@ fn run_management(root: &Path, request: Management) -> i32 {
     );
     // An unreadable live runner may be the one this request means, so it is
     // never stopped or reported absent by elimination.
-    if uninspectable && !matches!(request.action, Action::Status) {
+    if uninspectable && matches!(request.action, Action::Stop | Action::Logs) {
         return 1;
     }
     let selected = match select_instances(
@@ -1297,6 +1298,7 @@ fn run_management(root: &Path, request: Management) -> i32 {
     };
     drop(registry);
     match request.action {
+        Action::List => print_list(&selected).max(i32::from(uninspectable)),
         Action::Status => {
             let mut code = i32::from(uninspectable);
             for record in selected {
@@ -1335,6 +1337,7 @@ fn select_instances<'a>(
             return Err(1);
         }
         match action {
+            Action::List => return Ok(matched),
             Action::Status | Action::Stop => {
                 eprintln!("No managed runner.");
                 return Err(0);
@@ -1345,7 +1348,7 @@ fn select_instances<'a>(
             }
         }
     }
-    let allow_many = matches!(action, Action::Status);
+    let allow_many = matches!(action, Action::List | Action::Status);
     if matched.len() > 1 && !allow_many {
         let hint = match (edge_id, server_url) {
             (None, _) => "pass --edge-id and --server-url",
@@ -1515,6 +1518,44 @@ fn phase_label(dir: &Path) -> io::Result<String> {
         Some(phase) => phase,
     }
     .to_string())
+}
+
+fn print_list(records: &[&Record]) -> i32 {
+    if records.is_empty() {
+        println!("No managed runners.");
+        return 0;
+    }
+    println!("Edge ID\tServer URL\tState\tWorkspace");
+    let mut code = 0;
+    for record in records {
+        let phase = phase_label(&record.dir).unwrap_or_else(|error| {
+            eprintln!("Error: cannot inspect the runner lock: {error}");
+            "unknown".into()
+        });
+        if phase == "unknown" {
+            code = 1;
+        }
+        println!(
+            "{}\t{}\t{}\t{}",
+            list_cell(&record.edge_id),
+            list_cell(&record.server_url),
+            list_cell(&phase),
+            list_cell(&record.workspace)
+        );
+    }
+    code
+}
+
+fn list_cell(value: &str) -> String {
+    let mut cell = String::new();
+    for ch in value.chars() {
+        if ch.is_control() {
+            cell.extend(ch.escape_default());
+        } else {
+            cell.push(ch);
+        }
+    }
+    cell
 }
 
 fn print_status(record: &Record) -> i32 {
@@ -1692,9 +1733,9 @@ fn list_instances(root: &Path) -> io::Result<Instances> {
             Err(error) => instances.unreadable.push((entry.path(), error)),
         }
     }
-    instances
-        .records
-        .sort_by(|left, right| left.edge_id.cmp(&right.edge_id));
+    instances.records.sort_by(|left, right| {
+        (&left.edge_id, &left.server_url).cmp(&(&right.edge_id, &right.server_url))
+    });
     Ok(instances)
 }
 
@@ -1907,36 +1948,168 @@ fn print_connected(executable: &Path, root: &Path, edge_id: &str, server_url: &s
 }
 
 fn print_actions(executable: &Path, root: &Path, edge_id: &str, server_url: &str) {
-    eprintln!("  edge-id: {edge_id}");
-    eprintln!("  server: {server_url}");
-    eprintln!(
-        "  status: {}",
-        management_command(executable, root, "status", edge_id, server_url)
-    );
-    eprintln!(
-        "  logs: {}",
-        management_command(executable, root, "logs", edge_id, server_url)
-    );
-    eprintln!(
-        "  stop: {}",
-        management_command(executable, root, "stop", edge_id, server_url)
-    );
+    eprintln!("  Edge ID     {edge_id}");
+    eprintln!("  Server URL  {server_url}");
+    eprintln!();
+    let prefix = management_prefix(executable, root);
+    let server = (!runner_is_unique(root, edge_id, server_url)).then_some(server_url);
+    for action in ["status", "logs", "stop"] {
+        let selector = if action == "status" { None } else { server };
+        eprintln!(
+            "  {}",
+            management_command(&prefix, action, edge_id, selector)
+        );
+    }
+}
+
+fn runner_is_unique(root: &Path, edge_id: &str, server_url: &str) -> bool {
+    let Ok(_registry) = lock_registry(root) else {
+        return false;
+    };
+    let Ok(instances) = list_instances(root) else {
+        return false;
+    };
+    if instances.unreadable.iter().any(|(dir, _)| {
+        !matches!(
+            (instance_is_locked(dir), start_lock_is_held(dir)),
+            (Ok(false), Ok(false))
+        )
+    }) {
+        return false;
+    }
+    let mut matched = instances
+        .records
+        .iter()
+        .filter(|record| record.edge_id == edge_id);
+    matched
+        .next()
+        .is_some_and(|record| same_destination(&record.server_url, server_url))
+        && matched.next().is_none()
+}
+
+fn management_prefix(executable: &Path, root: &Path) -> String {
+    let default_root = astra_core::local_state::default_local_state_root();
+    management_prefix_with(
+        executable,
+        root,
+        &default_root,
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+fn management_prefix_with(
+    executable: &Path,
+    root: &Path,
+    default_root: &Path,
+    path: Option<&std::ffi::OsStr>,
+) -> String {
+    let launcher = managed_launcher_for(executable, root);
+    let program = launcher.as_deref().unwrap_or(executable);
+    let mut directories: Vec<_> = path.into_iter().flat_map(std::env::split_paths).collect();
+    // The MOI launcher prepends these entries for its child, even when the
+    // user's shell was installed with --no-modify-path.
+    if let Some(bin) = launcher.as_deref().and_then(Path::parent)
+        && let Some(client) = bin.parent()
+        && directories.starts_with(&[bin.to_path_buf(), client.join("current")])
+    {
+        directories.drain(..2);
+    }
+    let first_on_path = directories
+        .into_iter()
+        .map(|dir| dir.join("astra-edge"))
+        .find(|path| is_executable(path));
+    let name = if first_on_path
+        .as_ref()
+        .is_some_and(|path| same_file_path(path, program))
+    {
+        "astra-edge".to_string()
+    } else {
+        shell_quote(&program.to_string_lossy())
+    };
+    if launcher.is_some() || root == default_root {
+        name
+    } else {
+        format!(
+            "ASTRA_LOCAL_STATE_ROOT={} {name}",
+            shell_quote(&root.to_string_lossy())
+        )
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+}
+
+fn same_file_path(left: &Path, right: &Path) -> bool {
+    left.canonicalize()
+        .ok()
+        .zip(right.canonicalize().ok())
+        .is_some_and(|(left, right)| left == right)
+}
+
+/// Only use a launcher whose generated invocation reproduces this binary and
+/// state root. Standalone installs and unrecognized launchers use the binary
+/// directly. Keep this check aligned with MOI's client_setup.sh.
+fn managed_launcher_for(executable: &Path, root: &Path) -> Option<PathBuf> {
+    let client = astra_core::client_installation::managed_root(executable).ok()??;
+    let launcher = client.join("bin/astra-edge");
+    if !is_executable(&launcher) || !same_file_path(&client.join("current/astra-edge"), executable)
+    {
+        return None;
+    }
+    let mut script = String::new();
+    File::open(&launcher)
+        .ok()?
+        .take(8193)
+        .read_to_string(&mut script)
+        .ok()?;
+    if script.len() > 8192 {
+        return None;
+    }
+    let lines: Vec<_> = script.lines().collect();
+    let [
+        "#!/bin/sh",
+        "# MOI client launcher. No credentials are embedded.",
+        "set -eu",
+        client_line,
+        api_line,
+        state_line,
+        r#"export MOI_ASTRA_BINARY="$client_root/bin/astra""#,
+        r#"export PATH="$client_root/bin:$client_root/current:$PATH""#,
+        r#"exec "$client_root/current/astra-edge" "$@""#,
+    ] = lines.as_slice()
+    else {
+        return None;
+    };
+    // The API URL is a single-quoted assignment in the generated launcher.
+    let api = api_line
+        .strip_prefix("export ASTRA_API_URL='")?
+        .strip_suffix("'")?;
+    if api.contains('\'')
+        || *client_line != format!("client_root={}", shell_quote(client.to_str()?))
+        || *state_line
+            != format!(
+                "export ASTRA_LOCAL_STATE_ROOT={}",
+                shell_quote(root.to_str()?)
+            )
+    {
+        return None;
+    }
+    Some(launcher)
 }
 
 fn management_command(
-    executable: &Path,
-    root: &Path,
+    prefix: &str,
     action: &str,
     edge_id: &str,
-    server_url: &str,
+    server_url: Option<&str>,
 ) -> String {
-    format!(
-        "ASTRA_LOCAL_STATE_ROOT={} {} {action} --edge-id {} --server-url {}",
-        shell_quote(&root.display().to_string()),
-        shell_quote(&executable.display().to_string()),
-        shell_quote(edge_id),
-        shell_quote(server_url)
-    )
+    let mut command = format!("{prefix} {action} --edge-id {}", shell_quote(edge_id));
+    if let Some(server_url) = server_url {
+        command.push_str(" --server-url ");
+        command.push_str(&shell_quote(server_url));
+    }
+    command
 }
 
 fn shell_quote(value: &str) -> String {
@@ -2796,13 +2969,13 @@ mod tests {
             "https://example.test/"
         ));
         assert!(!same_destination("https://a.example", "https://b.example"));
-        let command = management_command(
+        let prefix = management_prefix_with(
             Path::new("/opt/My Tools/astra-edge"),
             Path::new("/test state/it's mine"),
-            "stop",
-            "runner-abc",
-            &left.server_url,
+            Path::new("/default/state"),
+            None,
         );
+        let command = management_command(&prefix, "stop", "runner-abc", Some(&left.server_url));
         assert_eq!(
             command,
             format!(
@@ -2811,6 +2984,95 @@ mod tests {
             )
         );
         assert_eq!(shell_quote("/tmp/a'b"), "'/tmp/a'\\''b'");
+    }
+
+    #[test]
+    fn management_hints_prefer_the_matching_launcher_and_preserve_custom_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let client = root.join("moi client");
+        let release = client.join("releases").join("a".repeat(64));
+        let bin = client.join("bin");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(
+            client.join("installation.json"),
+            serde_json::json!({"schema": astra_core::client_installation::PROTOCOL}).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&release, client.join("current")).unwrap();
+        let executable = release.join("astra-edge");
+        std::fs::write(&executable, "").unwrap();
+        set_mode(&executable, 0o755);
+        let default_root = root.join(".astra");
+        let launcher = bin.join("astra-edge");
+        let script = format!(
+            r#"#!/bin/sh
+# MOI client launcher. No credentials are embedded.
+set -eu
+client_root={}
+export ASTRA_API_URL='https://example.test'
+export ASTRA_LOCAL_STATE_ROOT={}
+export MOI_ASTRA_BINARY="$client_root/bin/astra"
+export PATH="$client_root/bin:$client_root/current:$PATH"
+exec "$client_root/current/astra-edge" "$@"
+"#,
+            shell_quote(client.to_str().unwrap()),
+            shell_quote(default_root.to_str().unwrap()),
+        );
+        std::fs::write(&launcher, script).unwrap();
+        set_mode(&launcher, 0o755);
+        assert_eq!(
+            management_prefix_with(
+                &executable,
+                &default_root,
+                &default_root,
+                Some(bin.as_os_str())
+            ),
+            "astra-edge"
+        );
+        let launcher_only_path =
+            std::env::join_paths([bin.clone(), client.join("current")]).unwrap();
+        assert_eq!(
+            management_prefix_with(
+                &executable,
+                &default_root,
+                &default_root,
+                Some(&launcher_only_path)
+            ),
+            shell_quote(launcher.to_str().unwrap())
+        );
+        let shell_path =
+            std::env::join_paths([bin.clone(), client.join("current"), bin.clone()]).unwrap();
+        assert_eq!(
+            management_prefix_with(&executable, &default_root, &default_root, Some(&shell_path)),
+            "astra-edge"
+        );
+        let shadow = root.join("shadow");
+        std::fs::create_dir(&shadow).unwrap();
+        let other = shadow.join("astra-edge");
+        std::fs::write(&other, "").unwrap();
+        set_mode(&other, 0o755);
+        let shadowed_path =
+            std::env::join_paths([bin.clone(), client.join("current"), shadow, bin]).unwrap();
+        assert_eq!(
+            management_prefix_with(
+                &executable,
+                &default_root,
+                &default_root,
+                Some(&shadowed_path)
+            ),
+            shell_quote(launcher.to_str().unwrap())
+        );
+        let custom_root = root.join("other state");
+        assert_eq!(
+            management_prefix_with(&executable, &custom_root, &default_root, None),
+            format!(
+                "ASTRA_LOCAL_STATE_ROOT={} {}",
+                shell_quote(custom_root.to_str().unwrap()),
+                shell_quote(executable.to_str().unwrap())
+            )
+        );
     }
 
     #[test]

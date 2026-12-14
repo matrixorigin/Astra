@@ -41,9 +41,18 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+const MANAGED_RUNNER_HELP: &str = "\
+Managed Runner commands:
+  list     List local Runner records
+  status   Show Runner status and log path
+  logs     Read a Runner's local logs
+  stop     Stop a managed Runner
+
+Filter with --edge-id ID or --server-url URL.";
+
 /// Astra remote edge agent — execute tool calls locally for web sessions.
 #[derive(Parser, Debug)]
-#[command(name = "astra-edge", version, about)]
+#[command(name = "astra-edge", version, about, after_help = MANAGED_RUNNER_HELP)]
 struct Args {
     /// Astra API/WebSocket base URL. Accepts http(s)://host[:port] or ws(s)://host[:port]/edge/ws.
     ///
