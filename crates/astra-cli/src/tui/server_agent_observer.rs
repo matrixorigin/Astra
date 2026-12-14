@@ -13,6 +13,8 @@ use astra_thin_client::{
 };
 use futures_util::{FutureExt, StreamExt};
 
+use crate::cli::turn::{RunWaitFilter, SESSION_RUN_NODE_LIMIT};
+
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const ROOT_ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const QUIET_POLL_INTERVAL: Duration = Duration::from_secs(15);
@@ -21,7 +23,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const NOTICE_FRAME_TIMEOUT: Duration = Duration::from_secs(45);
 const NOTICE_CAPABILITY_RETRY_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
-const SESSION_RUN_NODE_LIMIT: u32 = 200;
+
 static CREDENTIAL_CAPTURE: LazyLock<Arc<tokio::sync::Mutex<()>>> =
     LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
 
@@ -119,6 +121,25 @@ struct ObserverState {
     notice_stream_ready: bool,
     missing_admission_reads: u8,
     pending_admissions: Vec<String>,
+}
+
+impl ObserverState {
+    fn confirmed_tree_after(
+        &self,
+        session_id: &str,
+        after: Instant,
+    ) -> Option<&SessionRunTreeSnapshot> {
+        if self.session_id != session_id
+            || self.projection.truth_state != ServerAgentTruthState::Confirmed
+            || self.last_successful_fetch_started_at? < after
+        {
+            return None;
+        }
+        self.projection
+            .snapshot
+            .as_ref()
+            .filter(|tree| tree.session_id == session_id)
+    }
 }
 
 impl ServerAgentObserver {
@@ -376,8 +397,19 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
         self.maybe_start_notices();
     }
 
-    fn notify_busy(&self, session_id: &str) {
+    fn request_session_refresh(&self, session_id: &str) {
         self.schedule_refresh(false, Some(session_id));
+    }
+
+    fn waiting_task(
+        &self,
+        session_id: &str,
+        root_id: &str,
+        filter: &mut RunWaitFilter,
+    ) -> Option<String> {
+        let state = lock_state(&self.inner, "waiting_task");
+        let tree = state.confirmed_tree_after(session_id, filter.since)?;
+        filter.waiting_task(tree, root_id, state.last_successful_fetch_started_at?)
     }
 
     fn capacity_hint_since(&self, session_id: &str, after: Instant) -> bool {
@@ -423,17 +455,11 @@ impl crate::cli::turn::turn_entry::SessionRunObserver for ServerAgentObserver {
             // using the observer's existing coalescing and failure backoff.
             invalidate_observed_tree(&mut state);
         }
-        let projection = &state.projection;
-        // Only a read started after the rejection can provide a fresh hint.
-        // A truncated tree can omit runs, so the Server still decides
-        // admission.
-        if projection.truth_state == ServerAgentTruthState::Confirmed
-            && state
-                .last_successful_fetch_started_at
-                .is_some_and(|started| started >= after)
-            && projection.snapshot.as_ref().is_some_and(|snapshot| {
-                snapshot.session_id == session_id
-                    && snapshot.run_execution_active != Some(true)
+        // A truncated tree may omit runs, so the Server still decides admission.
+        if state
+            .confirmed_tree_after(session_id, after)
+            .is_some_and(|snapshot| {
+                snapshot.run_execution_active != Some(true)
                     && snapshot.runs.iter().all(|run| {
                         run.status.is_terminal()
                             || (run.status == astra_thin_client::SessionRunLifecycleStatus::Paused
@@ -2232,6 +2258,71 @@ mod tests {
     }
 
     #[test]
+    fn only_a_fresh_confirmed_wait_in_the_attached_tree_can_interrupt_recovery() {
+        use crate::cli::turn::turn_entry::SessionRunObserver;
+
+        let observer = observer("session-1");
+        let after = Instant::now() - Duration::from_secs(1);
+        let mut tree = snapshot("session-1", "waiting");
+        tree.runs[0].status = SessionRunLifecycleStatus::Waiting;
+        tree.runs[0].waiting_for = Some("tool_approval".into());
+        let mut filter = RunWaitFilter::new(after);
+        let mut sibling = tree.runs[0].clone();
+        sibling.run_id = "child-2".into();
+        sibling.waiting_for = Some("user_input".into());
+        tree.runs.push(sibling);
+        let publish = |started_at| {
+            apply_fetch_result(
+                &observer.inner,
+                0,
+                "session-1",
+                Ok(SnapshotFetchSuccess {
+                    snapshot: tree.clone(),
+                    access_token: "token".into(),
+                    started_at,
+                }),
+            );
+        };
+        let wait =
+            |root, filter: &mut RunWaitFilter| observer.waiting_task("session-1", root, filter);
+        publish(after - Duration::from_secs(1));
+        assert_eq!(wait("root-1", &mut filter), None);
+        publish(after);
+        assert_eq!(
+            wait("root-1", &mut filter).as_deref(),
+            Some("A child task is waiting for your approval.")
+        );
+        assert_eq!(
+            wait("child-1", &mut filter).as_deref(),
+            Some("The original task is waiting for your approval.")
+        );
+        assert_eq!(wait("other", &mut filter), None);
+        assert_eq!(observer.waiting_task("other", "root-1", &mut filter), None);
+
+        // The older read is still authoritative for the sibling. A newer
+        // read of the same revision can confirm a subsequent approval.
+        filter.resumed("child-1", None);
+        assert_eq!(wait("child-1", &mut filter), None);
+        assert_eq!(
+            wait("root-1", &mut filter).as_deref(),
+            Some("A child task is waiting for your answer.")
+        );
+        publish(Instant::now());
+        assert_eq!(
+            wait("child-1", &mut filter).as_deref(),
+            Some("The original task is waiting for your approval.")
+        );
+        // When replay carries a journal index it takes precedence over
+        // arrival time. This snapshot includes event 1.
+        filter.resumed("child-1", Some(0));
+        assert!(wait("child-1", &mut filter).is_some());
+        filter.resumed("child-1", Some(1));
+        assert_eq!(wait("child-1", &mut filter), None);
+        observer.request_session_refresh("session-1");
+        assert_eq!(wait("root-1", &mut filter), None);
+    }
+
+    #[test]
     fn busy_rejection_coalesces_a_fresh_read_for_the_bound_session() {
         use crate::cli::turn::turn_entry::SessionRunObserver;
 
@@ -2247,10 +2338,10 @@ mod tests {
             assert_eq!(refresh_interval(&state, None), COVERED_QUIET_POLL_INTERVAL);
         }
 
-        observer.notify_busy("other-session");
+        observer.request_session_refresh("other-session");
         assert!(!lock_state(&observer.inner, "test").refresh_pending);
-        observer.notify_busy("session-1");
-        observer.notify_busy("session-1");
+        observer.request_session_refresh("session-1");
+        observer.request_session_refresh("session-1");
         let mut state = lock_state(&observer.inner, "test");
         assert!(state.refresh_pending);
         assert_eq!(state.projection.truth_state, ServerAgentTruthState::Stale);
@@ -2278,7 +2369,7 @@ mod tests {
             // even if that result completes after the busy rejection.
             lock_state(&observer.inner, "test").request_in_flight = true;
             let after = Instant::now();
-            observer.notify_busy("session-1");
+            observer.request_session_refresh("session-1");
             let old_result = if old_read_failed {
                 Err(SnapshotFetchError::Transport(ThinClientError::Api {
                     status: reqwest::StatusCode::NOT_FOUND,

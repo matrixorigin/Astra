@@ -2323,7 +2323,8 @@ mod tests {
         let mut pending_run_error = None;
         let run_error = serde_json::json!({
             "event_type": "run_error",
-            "data": {"error": "boom"},
+            "data": {"error": "boom", "source": "provider_response",
+                "provider_http_status": 200, "stream_failure_reason": "provider_incomplete_event"},
             "index": 2
         });
         let run_finished = serde_json::json!({
@@ -2331,7 +2332,9 @@ mod tests {
             "data": {
                 "prompt_tokens": 7,
                 "completion_tokens": 3,
-                "tool_call_count": 2
+                "tool_call_count": 2,
+                "source": "provider_response", "provider_http_status": 200,
+                "stream_failure_reason": "provider_incomplete_event"
             },
             "index": 3
         });
@@ -2345,6 +2348,9 @@ mod tests {
                 "message": "boom",
                 "error": "boom",
                 "code": "RUN_ERROR",
+                "source": "provider_response",
+                "provider_http_status": 200,
+                "stream_failure_reason": "provider_incomplete_event",
                 "index": 2,
                 "run_id": "run-123"
             })]
@@ -2371,6 +2377,9 @@ mod tests {
                     "run_id": "run-123",
                     "status": "failed",
                     "error": "boom",
+                    "source": "provider_response",
+                    "provider_http_status": 200,
+                    "stream_failure_reason": "provider_incomplete_event",
                     "index": 3
                 })
             ]

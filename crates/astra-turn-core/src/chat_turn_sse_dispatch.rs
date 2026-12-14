@@ -333,8 +333,6 @@ pub struct ChatTurnSseAccum {
     pub system_prompt_breakdown: Option<Value>,
     /// Lightweight manifest trace from the shared LLM context assembler.
     pub context_manifest_trace: Option<Value>,
-    /// Latest physical request evidence from the reliable root terminal.
-    pub last_request_context: Option<astra_turn_types::TerminalRequestContext>,
     /// Exact tool names attached to the first physical provider request by
     /// the runtime. Thin clients assemble only the Edge-owned portion of the
     /// request, so their preflight report is not authoritative after the
@@ -382,6 +380,54 @@ pub struct StreamAppliedUserIntent {
     pub delivery: astra_turn_types::UserIntentDelivery,
     pub event_index: usize,
     pub content: String,
+}
+
+/// Parse one user-intent disposition after the caller has checked the root Run.
+pub fn parse_user_intent_disposition(
+    event: &Value,
+) -> Result<(StreamAppliedUserIntent, astra_turn_types::UserIntentStatus), &'static str> {
+    use astra_turn_types::UserIntentStatus;
+
+    let expected = match event.get("type").and_then(Value::as_str) {
+        Some("user_intent_applied") => UserIntentStatus::Applied,
+        Some("user_intent_returned") => UserIntentStatus::Returned,
+        _ => return Err("invalid disposition type"),
+    };
+    let status: UserIntentStatus =
+        serde_json::from_value(event.get("status").cloned().ok_or("missing status")?)
+            .map_err(|_| "invalid status")?;
+    if status != expected {
+        return Err("status disagrees with disposition type");
+    }
+    let intent_id = event
+        .get("intent_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or("missing intent_id")?
+        .to_string();
+    let delivery =
+        serde_json::from_value(event.get("delivery").cloned().ok_or("missing delivery")?)
+            .map_err(|_| "invalid delivery")?;
+    let event_index = event
+        .get("event_index")
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or("invalid event_index")?;
+    let content = event
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or("missing content")?
+        .to_string();
+    Ok((
+        StreamAppliedUserIntent {
+            intent_id,
+            delivery,
+            event_index,
+            content,
+        },
+        status,
+    ))
 }
 
 impl ChatTurnSseAccum {
@@ -495,9 +541,54 @@ impl ChatTurnSseAccum {
         }
     }
 
-    fn apply_terminal_request_context(
+    /// Aggregate usage embeds the last physical exchange. Run replay can
+    /// also send it as a separate context_usage frame. Replace both facts
+    /// together so an incomplete observation cannot inherit an older split.
+    pub fn record_last_request_usage(&mut self, event: &Value) {
+        let (usage, fields, total) = if event["type"] == "context_usage" {
+            (
+                Some(event),
+                [
+                    "input_tokens",
+                    "cached_input_tokens",
+                    "cache_creation_tokens",
+                    "output_tokens",
+                ],
+                event.get("input_total_tokens"),
+            )
+        } else {
+            let nested = event.get("usage");
+            let last = event
+                .get("last_request_usage")
+                .or_else(|| nested.and_then(|usage| usage.get("last_request_usage")));
+            let total = last
+                .and_then(|usage| usage.get("input_total_tokens"))
+                .or_else(|| event.get("last_request_input_tokens"))
+                .or_else(|| nested.and_then(|usage| usage.get("last_request_input_tokens")));
+            (
+                last,
+                [
+                    "prompt_tokens",
+                    "cache_read_tokens",
+                    "cache_creation_tokens",
+                    "completion_tokens",
+                ],
+                total,
+            )
+        };
+        self.current_request_usage = usage.and_then(|usage| {
+            let [fresh, read, created, output] = fields.map(|field| usage.get(field)?.as_u64());
+            astra_turn_types::RequestTokenUsage::try_new(fresh?, read?, created?, output?).ok()
+        });
+        self.current_request_input_tokens = total
+            .and_then(Value::as_u64)
+            .filter(|tokens| i64::try_from(*tokens).is_ok());
+    }
+
+    /// Reconcile the usage lanes with the terminal evidence of the last physical request.
+    pub fn apply_terminal_request_context(
         &mut self,
-        context: astra_turn_types::TerminalRequestContext,
+        context: &astra_turn_types::TerminalRequestContext,
     ) {
         let measured = (context.window.source
             == astra_turn_types::ContextWindowUsageSource::ProviderReported)
@@ -516,7 +607,6 @@ impl ChatTurnSseAccum {
             self.current_request_usage = None;
         }
         self.current_request_input_tokens = measured;
-        self.last_request_context = Some(context);
     }
 
     /// Run snapshots need the existing summary/identity deduplication boundary.
@@ -587,6 +677,8 @@ impl DurableRunTerminalStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableRunTerminal {
+    /// Latest physical request evidence from the reliable root terminal.
+    pub last_request_context: Option<astra_turn_types::TerminalRequestContext>,
     pub canonical_context_cursor: Option<astra_turn_types::SessionCursorV1>,
     pub run_id: String,
     /// Exact execution generation that authored this terminal fact.
@@ -659,6 +751,10 @@ pub fn durable_run_terminal_from_event(
         return Err("terminal interruption is inconsistent with the failed run".into());
     }
     Ok(Some(DurableRunTerminal {
+        last_request_context: event
+            .get("last_request_context")
+            .and_then(|value| serde::Deserialize::deserialize(value).ok())
+            .filter(astra_turn_types::TerminalRequestContext::is_valid),
         canonical_context_cursor: event
             .get("canonical_context_cursor")
             .map(|value| serde_json::from_value(value.clone()))
@@ -681,6 +777,7 @@ pub struct ServerLoopExecutionSummary {
     pub tool_calls_count: u32,
     pub observation_tool_calls_count: u32,
     pub tools_used: Vec<String>,
+    /// Observed primary provider requests, including retries.
     pub llm_rounds: u32,
     /// Fixed-size proof that every remotely attempted tool call reached one
     /// canonical terminal class under the exact run generation.
@@ -713,9 +810,6 @@ impl ServerLoopExecutionSummary {
                 && run_id == Some(frame.identity.run_id.as_str())
                 && model_id == Some(frame.identity.model_id.as_str())
                 && self.tool_ledger_receipt.run_id == frame.identity.run_id
-                // An interrupted summary may include a failed provider
-                // attempt after its last successfully ingested feedback.
-                && frame.progress.llm_rounds_completed <= self.llm_rounds
         })
     }
 
@@ -1088,6 +1182,42 @@ fn structured_error_message(value: &Value) -> Option<String> {
     (!sanitized.trim().is_empty()).then_some(sanitized)
 }
 
+/// Preserve ordinary error metadata while accepting only bounded model facts.
+fn event_error_metadata(event: &Value) -> Option<Value> {
+    let flat = event
+        .as_object()
+        .and_then(astra_services::models::ModelErrorMetadata::from_details)
+        .map(|metadata| metadata.wire_fields());
+    let nested = event.get("metadata").cloned();
+    let Some(Value::Object(mut fields)) = nested.clone() else {
+        return flat.map(Value::Object).or(nested);
+    };
+    let nested_model = astra_services::models::ModelErrorMetadata::from_details(&fields)
+        .map(|metadata| metadata.wire_fields());
+    if nested_model.is_some() || flat.is_some() {
+        for key in ["source", "retryable", "action", "http_status"] {
+            fields.remove(key);
+        }
+    }
+    for key in [
+        "provider_http_status",
+        "provider_request_id",
+        "stream_failure_reason",
+    ] {
+        fields.remove(key);
+    }
+    match (nested_model, flat) {
+        (Some(mut nested), Some(flat)) if nested.get("source") == flat.get("source") => {
+            nested.extend(flat);
+            fields.extend(nested);
+        }
+        (_, Some(flat)) => fields.extend(flat),
+        (Some(nested), None) => fields.extend(nested),
+        (None, None) => {}
+    }
+    Some(Value::Object(fields))
+}
+
 fn apply_one_event(
     event: &Value,
     accum: &mut ChatTurnSseAccum,
@@ -1315,56 +1445,14 @@ fn apply_one_event(
             if event_run_id.is_none() || event_run_id != accum.root_identity.run_id() {
                 return;
             }
-            let returned =
-                event.get("type").and_then(Value::as_str) == Some("user_intent_returned");
-            let parsed = (|| {
-                let status: astra_turn_types::UserIntentStatus =
-                    serde_json::from_value(event.get("status").cloned().ok_or("missing status")?)
-                        .map_err(|_| "invalid status")?;
-                let expected = if returned {
-                    astra_turn_types::UserIntentStatus::Returned
-                } else {
-                    astra_turn_types::UserIntentStatus::Applied
-                };
-                if status != expected {
-                    return Err("status disagrees with disposition type");
-                }
-                let intent_id = event
-                    .get("intent_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or("missing intent_id")?
-                    .to_string();
-                let delivery = serde_json::from_value(
-                    event.get("delivery").cloned().ok_or("missing delivery")?,
-                )
-                .map_err(|_| "invalid delivery")?;
-                let event_index = event
-                    .get("event_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .ok_or("invalid event_index")?;
-                let content = event
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .ok_or("missing content")?
-                    .to_string();
-                Ok::<_, &'static str>(StreamAppliedUserIntent {
-                    intent_id,
-                    delivery,
-                    event_index,
-                    content,
-                })
-            })();
-            match parsed {
-                Ok(intent) if returned => {
+            match parse_user_intent_disposition(event) {
+                Ok((intent, astra_turn_types::UserIntentStatus::Returned)) => {
                     effects.push(SseRenderEffect::GuidanceDisposition {
                         intent,
                         status: astra_turn_types::UserIntentStatus::Returned,
                     });
                 }
-                Ok(intent) => {
+                Ok((intent, _)) => {
                     if let Some(existing) = accum
                         .applied_user_intents
                         .iter()
@@ -1894,30 +1982,7 @@ fn apply_one_event(
                     .and_then(|count| u32::try_from(count).ok());
             }
             if matches!(usage_scope, Some("run_total" | "logical_request_total")) {
-                // `/chat/stream` carries the final physical exchange inside
-                // its terminal accounting event.  The run endpoint expands
-                // the same value into a separate `context_usage` event, but
-                // accepting the explicit nested form here keeps both
-                // transports semantically identical.
-                let last_request = event
-                    .get("last_request_usage")
-                    .or_else(|| nested.and_then(|usage| usage.get("last_request_usage")));
-                let physical = last_request.and_then(|usage| {
-                    astra_turn_types::RequestTokenUsage::try_new(
-                        usage.get("prompt_tokens")?.as_u64()?,
-                        usage.get("cache_read_tokens")?.as_u64()?,
-                        usage.get("cache_creation_tokens")?.as_u64()?,
-                        usage.get("completion_tokens")?.as_u64()?,
-                    )
-                    .ok()
-                });
-                accum.current_request_usage = physical;
-                accum.current_request_input_tokens = last_request
-                    .and_then(|usage| usage.get("input_total_tokens"))
-                    .or_else(|| event.get("last_request_input_tokens"))
-                    .or_else(|| nested.and_then(|usage| usage.get("last_request_input_tokens")))
-                    .and_then(Value::as_u64)
-                    .filter(|tokens| i64::try_from(*tokens).is_ok());
+                accum.record_last_request_usage(event);
             } else {
                 accum.current_request_usage = (|| {
                     astra_turn_types::RequestTokenUsage::try_new(
@@ -1935,39 +2000,7 @@ fn apply_one_event(
                     .filter(|tokens| i64::try_from(*tokens).is_ok());
             }
         }
-        "context_usage" => {
-            // This event is emitted by the server alongside terminal run
-            // accounting.  It carries the last physical provider exchange,
-            // which is the only authoritative measure of the next context.
-            let read_u64 = |field: &str| event.get(field).and_then(|value| value.as_u64());
-            let usage = match (
-                read_u64("input_tokens"),
-                read_u64("cached_input_tokens"),
-                read_u64("cache_creation_tokens"),
-                read_u64("output_tokens"),
-            ) {
-                (
-                    Some(fresh_input_tokens),
-                    Some(cache_read_tokens),
-                    Some(cache_creation_tokens),
-                    Some(output_tokens),
-                ) => astra_turn_types::RequestTokenUsage::try_new(
-                    fresh_input_tokens,
-                    cache_read_tokens,
-                    cache_creation_tokens,
-                    output_tokens,
-                )
-                .ok(),
-                _ => None,
-            };
-            // An incomplete latest observation must not inherit measured
-            // context/cache evidence from a previous physical request.
-            accum.current_request_usage = usage;
-            accum.current_request_input_tokens = event
-                .get("input_total_tokens")
-                .and_then(Value::as_u64)
-                .filter(|tokens| i64::try_from(*tokens).is_ok());
-        }
+        "context_usage" => accum.record_last_request_usage(event),
         "run_error" => {
             // Fanout descendants cannot fail the root observation stream.
             if accum
@@ -2003,6 +2036,7 @@ fn apply_one_event(
                 .get("error_code")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            accum.error_metadata = event_error_metadata(event);
             accum.error_kind = event
                 .get("error_kind")
                 .or_else(|| event.get("error_code"))
@@ -2081,7 +2115,7 @@ fn apply_one_event(
                 .get("error_code")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            accum.error_metadata = event.get("metadata").cloned();
+            accum.error_metadata = event_error_metadata(event);
             accum.error_kind = event
                 .get("error_kind")
                 .and_then(|v| v.as_str())
@@ -2312,6 +2346,41 @@ fn apply_one_event(
                                 Some("Root failure contradicted by terminal outcome".into());
                             return;
                         }
+                        if accum.error_kind != Some(astra_core::ErrorKind::ContractViolation)
+                            && matches!(
+                                terminal.status,
+                                DurableRunTerminalStatus::Failed
+                                    | DurableRunTerminalStatus::Cancelled
+                            )
+                        {
+                            let prior_error_kind = accum.error_kind.or_else(|| {
+                                accum
+                                    .error_code
+                                    .as_deref()
+                                    .and_then(astra_core::ErrorKind::parse_tag)
+                            });
+                            let terminal_error_code =
+                                event.get("error_code").and_then(Value::as_str);
+                            // A typed owner terminal can confirm an earlier attempt-shaped
+                            // error as the root failure; do not discard its metadata merely
+                            // because the pre-terminal error was still marked pending.
+                            let same_root_failure = accum.error_message.is_some()
+                                && terminal
+                                    .error_kind
+                                    .is_none_or(|kind| Some(kind) == prior_error_kind)
+                                && terminal.error.as_deref().is_none_or(|message| {
+                                    Some(message) == accum.error_message.as_deref()
+                                })
+                                && terminal_error_code
+                                    .is_none_or(|code| Some(code) == accum.error_code.as_deref())
+                                && (terminal.error_kind.is_some()
+                                    || terminal.error.is_some()
+                                    || terminal_error_code.is_some());
+                            let metadata = event_error_metadata(event);
+                            if metadata.is_some() || !same_root_failure {
+                                accum.error_metadata = metadata;
+                            }
+                        }
                         if terminal.owner_generation.is_some()
                             && accum.error_message.is_some()
                             && accum.error_kind != Some(astra_core::ErrorKind::ContractViolation)
@@ -2350,7 +2419,6 @@ fn apply_one_event(
                                         .get("error_code")
                                         .and_then(Value::as_str)
                                         .map(str::to_owned);
-                                    accum.error_metadata = event.get("metadata").cloned();
                                     accum.pending_attempt_error = false;
                                 }
                                 DurableRunTerminalStatus::Completed
@@ -2375,16 +2443,7 @@ fn apply_one_event(
                                 DurableRunTerminalStatus::Completed
                                     | DurableRunTerminalStatus::Paused
                             );
-                        if let Some(context) = event
-                            .get("last_request_context")
-                            .and_then(|value| {
-                                serde_json::from_value::<astra_turn_types::TerminalRequestContext>(
-                                    value.clone(),
-                                )
-                                .ok()
-                            })
-                            .filter(astra_turn_types::TerminalRequestContext::is_valid)
-                        {
+                        if let Some(context) = terminal.last_request_context.as_ref() {
                             accum.apply_terminal_request_context(context);
                         }
                         accum.run_terminal = Some(terminal);
@@ -2454,7 +2513,7 @@ fn parse_server_loop_execution_summary(event: &Value) -> Option<ServerLoopExecut
     tool_ledger_receipt.validate().ok()?;
     // Usage coverage describes every logical provider call owned by the run,
     // including admission/settlement sidecars.  It is therefore independent
-    // of `llm_rounds`, which counts only primary agent rounds.  Telemetry is
+    // of `llm_rounds`, which counts primary request attempts.  Telemetry is
     // optional evidence and must never revoke an otherwise valid durable
     // terminal authority.
     let token_usage_coverage = event.get("token_usage_coverage").and_then(|coverage| {
@@ -2477,33 +2536,14 @@ fn parse_server_loop_execution_summary(event: &Value) -> Option<ServerLoopExecut
             && coverage.get("status").and_then(Value::as_str) == Some(parsed.status()))
         .then_some(parsed)
     });
-    let execution_is_interrupted = event
-        .get("execution_state")
-        .and_then(Value::as_object)
-        .and_then(|state| state.get("status"))
-        .and_then(Value::as_str)
-        == Some("interrupted");
-    // Runtime feedback is an observation watermark, not terminal authority.
-    // A producer may legitimately have no latest frame (for example after a
-    // restored or sidecar-only path), and malformed/stale telemetry must not
-    // turn a committed terminal into a transport failure.
+    // Feedback tracks logical loop progress. Preparation can fail before
+    // dispatch and a single iteration can retry. Select by frame validity
+    // and accepted identity (runtime_feedback_for), never by request count.
     let runtime_feedback = event
         .get("runtime_feedback")
         .and_then(|value| serde_json::from_value::<RuntimeFeedbackFrame>(value.clone()).ok())
-        .filter(|feedback| {
-            feedback.is_valid()
-                && if execution_is_interrupted {
-                    // The terminal counter includes the failed provider attempt;
-                    // runtime feedback describes only the last successfully
-                    // ingested round. It is therefore a watermark, not an equal
-                    // counter, on interrupted outcomes.
-                    feedback.progress.llm_rounds_completed <= llm_rounds
-                } else {
-                    feedback.progress.llm_rounds_completed == llm_rounds
-                }
-        });
+        .filter(RuntimeFeedbackFrame::is_valid);
     if observation_tool_calls_count > tool_calls_count
-        || llm_rounds == 0
         || (tool_calls_count == 0) != tools_used.is_empty()
     {
         return None;
@@ -2927,12 +2967,6 @@ mod tests {
                 server_turn
             );
         }
-        let mut interrupted = summary.clone();
-        interrupted.llm_rounds = 4;
-        assert_eq!(select(&interrupted), Some(frame.clone()));
-        let mut future = summary.clone();
-        future.llm_rounds = 2;
-        assert!(select(&future).is_none());
         let mut foreign_receipt = summary.clone();
         foreign_receipt.tool_ledger_receipt.run_id = "foreign-run".into();
         assert!(select(&foreign_receipt).is_none());
@@ -3531,6 +3565,129 @@ mod tests {
                     DurableRunTerminalStatus::Cancelled
                 }
             );
+        }
+    }
+
+    #[test]
+    fn root_failure_metadata_survives_replay_and_rejects_unbounded_fields() {
+        let mut accum = ChatTurnSseAccum::default();
+        let events = [
+            serde_json::json!({"type":"session_info","session_id":"s","run_id":"root"}),
+            serde_json::json!({"type":"run_error","run_id":"root","error":"provider failure","error_kind":"server_error", "source":"provider_response", "provider_http_status":200, "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event", "metadata":{"other":"retained", "provider_request_id":"secret", "stream_failure_reason":"secret"}}),
+            serde_json::json!({"type":"run_error","run_id":"child","error":"child failure","error_kind":"server_error", "source":"provider_response", "provider_request_id":"req_ffffffffffffffff"}),
+            serde_json::json!({"type":"run_finished","run_id":"root","owner_generation":1,"status":"failed","error":"provider failure","error_kind":"server_error"}),
+        ];
+        for event in events {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut accum,
+                &mut vec![],
+            );
+        }
+        let metadata = accum.error_metadata.unwrap();
+        assert_eq!(metadata["other"], "retained");
+        assert_eq!(metadata["provider_http_status"], 200);
+        assert_eq!(metadata["provider_request_id"], "req_0123456789abcdef");
+        assert_eq!(metadata["stream_failure_reason"], "provider_error_event");
+        assert!(!metadata.to_string().contains("secret"));
+
+        let mut replay = ChatTurnSseAccum::default();
+        for event in [
+            serde_json::json!({"type":"session_info","session_id":"s","run_id":"root"}),
+            serde_json::json!({"type":"run_finished","run_id":"root","owner_generation":1,"status":"failed","error":"provider failure","error_kind":"server_error", "source":"provider_response", "provider_http_status":999, "provider_request_id":"private-token", "stream_failure_reason":"private-body", "metadata":{"kept":true, "provider_request_id":"nested-secret"}}),
+        ] {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut replay,
+                &mut vec![],
+            );
+        }
+        let metadata = replay.error_metadata.unwrap();
+        assert_eq!(metadata["kept"], true);
+        assert!(metadata.get("provider_http_status").is_none());
+        assert!(metadata.get("provider_request_id").is_none());
+        assert!(metadata.get("stream_failure_reason").is_none());
+        assert!(!metadata.to_string().contains("private"));
+        assert!(!metadata.to_string().contains("nested-secret"));
+
+        let mut superseded = ChatTurnSseAccum::default();
+        for event in [
+            serde_json::json!({"type":"session_info","session_id":"s","run_id":"root"}),
+            serde_json::json!({"type":"run_error","run_id":"root","error":"first failure","error_kind":"server_error", "source":"provider_response", "provider_request_id":"req_0123456789abcdef"}),
+            serde_json::json!({"type":"run_finished","run_id":"root","owner_generation":2,"status":"failed","error":"different failure","error_kind":"server_error"}),
+        ] {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut superseded,
+                &mut vec![],
+            );
+        }
+        assert!(superseded.error_metadata.is_none());
+
+        let mut conflict = ChatTurnSseAccum::default();
+        dispatch_chat_turn_sse_event_block(
+            "data: {\"type\":\"session_info\",\"session_id\":\"s\",\"run_id\":\"root\"}\n\n",
+            &mut conflict,
+            &mut vec![],
+        );
+        conflict.error_kind = Some(astra_core::ErrorKind::ContractViolation);
+        conflict.error_message = Some("invalid stream".into());
+        let terminal = serde_json::json!({"type":"run_finished","run_id":"root","owner_generation":1,"status":"failed", "error":"provider failure","error_kind":"server_error", "source":"provider_response", "provider_http_status":200});
+        dispatch_chat_turn_sse_event_block(
+            &format!("data: {terminal}\n\n"),
+            &mut conflict,
+            &mut vec![],
+        );
+        assert_eq!(
+            conflict.error_kind,
+            Some(astra_core::ErrorKind::ContractViolation)
+        );
+        assert!(conflict.error_metadata.is_none());
+    }
+
+    #[test]
+    fn lifecycle_metadata_preserves_negotiated_gateway_recovery() {
+        let event = serde_json::json!({"source":"moi_model_gateway", "retryable":false,
+            "action":"purchase_credits", "http_status":402, "provider_http_status":200,
+            "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event",
+            "metadata":{"other":"retained"}});
+        let metadata = event_error_metadata(&event).unwrap();
+        assert_eq!(metadata["source"], "moi_model_gateway");
+        assert_eq!(metadata["retryable"], false);
+        assert_eq!(metadata["action"], "purchase_credits");
+        assert_eq!(metadata["http_status"], 402);
+        assert_eq!(metadata["provider_http_status"], 200);
+        assert_eq!(metadata["other"], "retained");
+
+        let combined = serde_json::json!({"source":"moi_model_gateway", "provider_http_status":200,
+            "metadata":{"source":"moi_model_gateway", "retryable":false,
+                "action":"purchase_credits", "http_status":402}});
+        let metadata = event_error_metadata(&combined).unwrap();
+        assert_eq!(metadata["action"], "purchase_credits");
+        assert_eq!(metadata["http_status"], 402);
+        assert_eq!(metadata["provider_http_status"], 200);
+
+        let nested = serde_json::json!({"metadata":{"source":"moi_model_gateway",
+            "retryable":"private", "action":"secret text", "http_status":"private",
+            "provider_request_id":"private", "other":"retained"}});
+        let metadata = event_error_metadata(&nested).unwrap();
+        assert_eq!(metadata["source"], "moi_model_gateway");
+        assert_eq!(metadata["other"], "retained");
+        for key in ["retryable", "action", "http_status", "provider_request_id"] {
+            assert!(metadata.get(key).is_none());
+        }
+        assert!(!metadata.to_string().contains("private"));
+        assert!(!metadata.to_string().contains("secret"));
+
+        let conflicting = serde_json::json!({"source":"provider_response", "provider_http_status":200,
+            "metadata":{"source":"moi_model_gateway", "retryable":true,
+                "action":"purchase_credits", "http_status":402, "other":"retained"}});
+        let metadata = event_error_metadata(&conflicting).unwrap();
+        assert_eq!(metadata["source"], "provider_response");
+        assert_eq!(metadata["provider_http_status"], 200);
+        assert_eq!(metadata["other"], "retained");
+        for key in ["retryable", "action", "http_status"] {
+            assert!(metadata.get(key).is_none());
         }
     }
 
@@ -4236,15 +4393,15 @@ mod tests {
     }
 
     #[test]
-    fn server_owned_terminal_authority_is_independent_of_optional_runtime_feedback() {
+    fn server_owned_terminal_accepts_zero_requests_and_discards_malformed_feedback() {
         for suffix in [
             format!(
-                ",\"continuation_owner\":\"server\",\"tool_calls_count\":0,\"observation_tool_calls_count\":0,\"tools_used\":[],\"llm_rounds\":2{}",
+                ",\"continuation_owner\":\"server\",\"tool_calls_count\":0,\"observation_tool_calls_count\":0,\"tools_used\":[],\"llm_rounds\":0{}",
                 tool_receipt_fragment("r", 1, 0, 0, true),
             ),
             format!(
                 ",\"continuation_owner\":\"server\",\"tool_calls_count\":0,\"observation_tool_calls_count\":0,\"tools_used\":[],\"llm_rounds\":3{}{}",
-                server_runtime_feedback_fragment(2),
+                r#","runtime_feedback":{}"#,
                 tool_receipt_fragment("r", 1, 0, 0, true),
             ),
         ] {
@@ -4257,7 +4414,7 @@ mod tests {
             assert!(accum.server_loop_terminal);
             let summary = accum
                 .server_execution_summary
-                .expect("durable terminal authority must survive absent or stale telemetry");
+                .expect("durable terminal authority must survive absent or malformed telemetry");
             assert!(summary.runtime_feedback.is_none());
             assert_eq!(accum.error_kind, None);
         }

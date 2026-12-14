@@ -203,6 +203,16 @@ fn probe_child() {
             let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
             let mut retries = std::collections::BTreeMap::new();
             runtime.block_on(async {
+                if draft_command == "/skill" {
+                    state
+                        .unified_skill_registry
+                        .register_mcp_skill(
+                            "fixture",
+                            "---\nname: draft-skill\ndescription: Draft test\n---\nTest",
+                        )
+                        .await
+                        .unwrap();
+                }
                 let result = slash_dispatch::dispatch(
                     &command,
                     &mut slash_dispatch::DispatchContext {

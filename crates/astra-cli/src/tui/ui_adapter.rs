@@ -8,6 +8,7 @@ pub(crate) struct TuiUiAdapter {
     tx: crate::tui::stream_bridge::TuiAppEventTx,
     restore_input_queue: RestoreInputQueue,
     submission_id: String,
+    pub(crate) image_draft_not_sent: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     continuation: Option<crate::tui::event_loop::SessionContinuationTarget>,
     scope: Option<std::sync::Arc<crate::tui::bottom_pane::RootIntentScope>>,
 }
@@ -24,6 +25,7 @@ impl TuiUiAdapter {
             tx,
             restore_input_queue,
             submission_id: submission_id.into(),
+            image_draft_not_sent: None,
             continuation,
             scope,
         }
@@ -66,6 +68,12 @@ impl ReplUiAdapter for TuiUiAdapter {
     }
 
     fn restore_input(&mut self, text: &str, session_id: Option<&str>) -> bool {
+        if let Some(not_sent) = &self.image_draft_not_sent {
+            // Preserve the caller's admission evidence. The complete draft
+            // belongs to the event loop, even when preflight returns an error.
+            not_sent.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
         let request = RestoreInputRequest {
             text: if self.continuation.is_some() {
                 text.to_string()
@@ -77,32 +85,25 @@ impl ReplUiAdapter for TuiUiAdapter {
             session_id: session_id.map(str::to_string),
             submission_id: self.submission_id.clone(),
         };
-        let queued = match self.restore_input_queue.lock() {
-            Ok(mut queue) => {
-                if !queue
-                    .iter()
-                    .any(|pending| pending.submission_id == request.submission_id)
-                {
-                    queue.push_back(request.clone());
-                }
-                true
+        {
+            let mut queue = astra_core::sync_poison::recover_mutex_lock(&self.restore_input_queue);
+            if !queue
+                .iter()
+                .any(|pending| pending.submission_id == request.submission_id)
+            {
+                queue.push_back(request.clone());
             }
-            Err(error) => {
-                tracing::warn!(%error, "TUI restore-input fallback queue unavailable");
-                false
-            }
-        };
+        }
         let submission_id = request.submission_id.clone();
         match self.tx.try_send(TuiAppEvent::RestoreInput(request)) {
             Ok(()) => true,
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => queued,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
             Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                // The event loop owns both the channel and the fallback drain.
+                // The event loop owns both the channel and the draft queue.
                 // A closed channel means that loop is gone, so a queued restore
                 // would never be applied.
-                if let Ok(mut queue) = self.restore_input_queue.lock() {
-                    queue.retain(|pending| pending.submission_id != submission_id);
-                }
+                astra_core::sync_poison::recover_mutex_lock(&self.restore_input_queue)
+                    .retain(|pending| pending.submission_id != submission_id);
                 tracing::warn!(
                     "TUI application event queue closed before restoring rejected input"
                 );

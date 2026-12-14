@@ -382,6 +382,7 @@ mod tests {
 
     fn jev_item(active: bool) -> ModelListItem {
         ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: "offer-jev".into(),

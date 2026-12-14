@@ -126,7 +126,9 @@ async fn reversed_ranges_are_normalized_for_small_large_and_empty_files() {
         !large.is_error && large.output.contains("330\tline 330:"),
         "{large:?}"
     );
-    assert!(large.output.contains("330–459"), "{large:?}");
+    assert!(large.output.contains("459\tline 459:"), "{large:?}");
+    assert!(!large.output.contains("line 329:"), "{large:?}");
+    assert!(!large.output.contains("line 460:"), "{large:?}");
     let empty = executor
         .execute_with_metadata(
             "read_file",

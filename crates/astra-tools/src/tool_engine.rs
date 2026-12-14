@@ -66,7 +66,7 @@ pub struct ToolInvocationMetadata<'a> {
     /// Absolute cutoff for read-only task observation. The dispatch owner
     /// reserves result settlement separately; waits must not restart this cutoff.
     pub observation_deadline: Option<std::time::Instant>,
-    /// Release epoch captured by the foreground UI for this invocation only.
+    /// Release epoch captured at dispatch, independent of UI visibility.
     pub foreground_wait_epoch: Option<crate::detach::ForegroundWaitEpoch>,
     pub run_id: Option<&'a str>,
     pub turn_chain_id: Option<&'a str>,

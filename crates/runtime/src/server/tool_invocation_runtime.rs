@@ -1630,6 +1630,14 @@ fn project_terminal_outcome(
                 .or_insert(Value::Bool(*retryable));
         }
     }
+    if replay
+        && matches!(
+            state,
+            ToolInvocationState::Succeeded | ToolInvocationState::Failed
+        )
+    {
+        super::tool_transport_metadata::mark_receipt_reused(&mut result);
+    }
     annotate_durable_state(&mut result, state, replay);
     result
 }

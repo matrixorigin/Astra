@@ -87,6 +87,7 @@ pub const MODEL_RESULT_PRESENTATION_FIELD: &str = "model_result_presentation";
 const MODEL_RESULT_PRESENTATION_SCHEMA_VERSION: u64 = 1;
 const SOURCE_BOUNDED_MODEL_PROJECTION_KIND: &str = "source_bounded";
 const NATIVE_RECOVERY_MODEL_PROJECTION_KIND: &str = "native_recovery";
+const SNAPSHOT_MODEL_PROJECTION_KIND: &str = "snapshot";
 
 /// Authority for choosing the model-facing form of a tool result.
 ///
@@ -101,6 +102,9 @@ pub enum ModelResultPresentation {
     /// Use the generic bounded inline projection, but keep recovery with the
     /// source tool instead of substituting a generic artifact protocol.
     NativeRecovery,
+    /// Preserve a bounded view and identify the exact retained snapshot when
+    /// the view omits evidence. The handle itself grants no read authority.
+    Snapshot,
     SourceBounded,
 }
 
@@ -120,6 +124,7 @@ pub fn model_result_presentation(
     match contract.get("kind").and_then(Value::as_str) {
         Some(SOURCE_BOUNDED_MODEL_PROJECTION_KIND) => ModelResultPresentation::SourceBounded,
         Some(NATIVE_RECOVERY_MODEL_PROJECTION_KIND) => ModelResultPresentation::NativeRecovery,
+        Some(SNAPSHOT_MODEL_PROJECTION_KIND) => ModelResultPresentation::Snapshot,
         _ => ModelResultPresentation::Generic,
     }
 }
@@ -180,6 +185,23 @@ impl ToolResult {
                     "kind": NATIVE_RECOVERY_MODEL_PROJECTION_KIND,
                 }),
             );
+        self
+    }
+
+    /// Preserve a bounded snapshot together with its immutable recovery identity.
+    #[must_use]
+    pub fn with_snapshot_model_projection(mut self) -> Self {
+        if !self.is_error {
+            self.metadata
+                .get_or_insert_with(serde_json::Map::new)
+                .insert(
+                    MODEL_RESULT_PRESENTATION_FIELD.to_string(),
+                    json!({
+                        "schema_version": MODEL_RESULT_PRESENTATION_SCHEMA_VERSION,
+                        "kind": SNAPSHOT_MODEL_PROJECTION_KIND,
+                    }),
+                );
+        }
         self
     }
 

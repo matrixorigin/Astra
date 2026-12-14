@@ -29,6 +29,7 @@ mod tests {
     #[test]
     fn record_plan_with_report() {
         let mut rec = StepRecorder::new("test-user", "sid", "tid");
+        rec.begin_turn(1);
         let rep = ToolSelectionReport {
             visible_tools: vec!["bash".into()],
             visible_count: 1,
@@ -37,6 +38,10 @@ mod tests {
         };
         record_agentic_step_plan_after_payload_prep(&mut rec, Some(&rep), 0.3);
         let event = rec.events().last().expect("plan event");
+        assert_eq!(
+            event.event_type,
+            astra_pipeline::step_protocol::StepEventType::StepPlanPrepared
+        );
         assert_eq!(
             event.payload.as_ref().unwrap()["visible_tools"],
             serde_json::json!(["bash"])

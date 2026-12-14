@@ -1,6 +1,5 @@
 ---
 source: crates/astra-cli/src/tui/history_cell/approval.rs
-assertion_line: 1123
 expression: "render_at(&cell, 80)"
 ---
 ╭─ Approval · Edit File
@@ -10,5 +9,5 @@ expression: "render_at(&cell, 80)"
 │ writes outside workspace
 │ Can't remember · outside workspace
 │
-│  Yes   Yes, and don't ask again   No
+│ [ Yes ]  Yes, and don't ask again (disabled)   No
 ╰─ ←→ move · Enter select · Ctrl+D reject

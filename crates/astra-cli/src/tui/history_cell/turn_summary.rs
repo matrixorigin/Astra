@@ -749,6 +749,7 @@ mod tests {
     #[test]
     fn from_persist_rejects_wrong_variant() {
         let wrong = TurnEvent::User {
+            image_count: 0,
             ts: None,
             text: "x".into(),
         };

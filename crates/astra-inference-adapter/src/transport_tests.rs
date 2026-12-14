@@ -128,6 +128,56 @@ async fn stalled_rejection_body_is_bounded_and_does_not_mask_cancellation() {
 }
 
 #[tokio::test]
+async fn rejection_receipt_omits_request_ids_that_overlap_device_credentials() {
+    let provider = Provider::start(Router::new().route(
+        "/",
+        post(|| async {
+            (
+                StatusCode::FORBIDDEN,
+                [("x-request-id", "req_0000aaaa0000aaaa")],
+                axum::Json(json!({"error": {
+                    "code": "permission_denied",
+                    "request_id": "req_0000bbbb0000bbbb"
+                }})),
+            )
+        }),
+    ))
+    .await;
+    let transport = transport();
+    let body = ExactProviderRequest::compile(
+        &json!({"model":"fixture","stream":true}),
+        ProviderProtocol::OpenAiCompatible,
+        1024,
+    )
+    .unwrap();
+    let attempt = transport
+        .prepare(
+            &format!("{}?fixture=aaaa0000", provider.endpoint),
+            provider_headers(ProviderProtocol::OpenAiCompatible, "bbbb0000", []).unwrap(),
+            &body,
+            None,
+        )
+        .unwrap();
+    let (events, _receiver) = mpsc::channel(1);
+    let terminal = transport
+        .execute(
+            attempt,
+            ResponseMode::Sse,
+            ExecutionLimits::default(),
+            Instant::now() + Duration::from_secs(10),
+            &CancellationToken::new(),
+            &events,
+        )
+        .await;
+
+    assert_eq!(terminal.status, ExecutionStatus::HttpError);
+    let evidence = terminal.http_error.unwrap();
+    assert_eq!(evidence.status, 403);
+    assert_eq!(evidence.code.as_deref(), Some("permission_denied"));
+    assert!(evidence.request_id.is_none());
+}
+
+#[tokio::test]
 async fn rejected_or_redirected_requests_never_redispatch_or_forward_auth() {
     for status in [
         StatusCode::TEMPORARY_REDIRECT,

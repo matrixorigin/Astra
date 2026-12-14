@@ -2052,6 +2052,7 @@ function transcriptItemToMessage(
     runId: item.run_id ?? undefined,
     role: item.role,
     content: item.content,
+    imageCount: item.image_count,
     reasoning: reasoning || undefined,
     reasoningStatus,
     artifacts: artifacts.length > 0 ? artifacts : undefined,
@@ -2187,7 +2188,7 @@ async function syncBackendTranscript(
     record.activeRun = reconciled;
     record.messages = parsed.items.flatMap(item => {
       if (item.kind === "opening") return [{ id: item.id, role: "user" as const,
-        content: item.content, createdAt: item.created_at, status: "complete" as const }];
+        content: item.content, imageCount: item.image_count, createdAt: item.created_at, status: "complete" as const }];
       if (item.kind === "failure") return [{ id: item.id, runId: item.run_id, role: "assistant" as const,
         content: item.failure.message, createdAt: item.created_at, status: "failed" as const }];
       if (item.kind === "cancellation") return [{ id: item.id, runId: item.run_id, role: "assistant" as const,

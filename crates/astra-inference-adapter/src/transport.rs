@@ -418,6 +418,60 @@ async fn read_body_stream<E>(
     })
 }
 
+/// Capture only the request fields that can hold device credentials. This is
+/// kept in local memory and only used to filter the bounded HTTP receipt.
+fn receipt_secrets(request: &reqwest::Request) -> Option<Vec<String>> {
+    const MAX_FIELDS: usize = 32;
+    const MAX_FIELD_BYTES: usize = 8 * 1024;
+    let mut secrets = Vec::new();
+    let mut record = |value: &str| {
+        if value.is_empty() {
+            return Some(());
+        }
+        if secrets.len() == MAX_FIELDS || value.len() > MAX_FIELD_BYTES {
+            return None;
+        }
+        secrets.push(value.to_owned());
+        Some(())
+    };
+    for (name, value) in request.headers() {
+        if name == reqwest::header::AUTHORIZATION {
+            let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+            record(token.trim())?;
+        } else if name == "x-api-key" || value.is_sensitive() {
+            record(value.to_str().ok()?)?;
+        }
+    }
+    for (_, value) in request.url().query_pairs() {
+        record(&value)?;
+    }
+    if let Some(query) = request.url().query() {
+        for (_, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+            record(value)?;
+        }
+    }
+    Some(secrets)
+}
+
+fn device_http_evidence(
+    status: u16,
+    body: Option<&str>,
+    header_id: Option<String>,
+    secrets: Option<&[String]>,
+) -> astra_core::error_kind::ProviderHttpEvidence {
+    let mut evidence =
+        astra_core::error_kind::ProviderHttpEvidence::from_response(status, body, header_id);
+    evidence.request_id = evidence.request_id.filter(|id| {
+        secrets.is_some_and(|secrets| {
+            !astra_core::error_kind::overlaps_provider_secret(id, secrets, true)
+        })
+    });
+    evidence
+}
+
 impl ProviderTransport {
     /// Backpressure is bounded by the caller's bounded channel plus one decoded
     /// event. Cancellation/deadline also interrupt a blocked consumer send.
@@ -452,6 +506,7 @@ impl ProviderTransport {
             return terminal;
         }
         let byte_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let secrets = receipt_secrets(&attempt.request);
         let work = async {
             terminal.delivery = DeliveryEvidence::MayHaveDispatched;
             let response = self.send_once(attempt).await.map_err(|error| {
@@ -474,12 +529,12 @@ impl ProviderTransport {
                 let http_status = response.status().as_u16();
                 let header_id =
                     astra_core::error_kind::provider_header_request_id(response.headers());
-                terminal.http_error =
-                    Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
-                        http_status,
-                        None,
-                        header_id.clone(),
-                    ));
+                terminal.http_error = Some(device_http_evidence(
+                    http_status,
+                    None,
+                    header_id.clone(),
+                    secrets.as_deref(),
+                ));
                 let body = response.bytes_stream().inspect_ok(|chunk| {
                     byte_count.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 });
@@ -493,12 +548,12 @@ impl ProviderTransport {
                 )
                 .await
                 {
-                    terminal.http_error =
-                        Some(astra_core::error_kind::ProviderHttpEvidence::from_response(
-                            http_status,
-                            std::str::from_utf8(&body.bytes).ok(),
-                            header_id,
-                        ));
+                    terminal.http_error = Some(device_http_evidence(
+                        http_status,
+                        std::str::from_utf8(&body.bytes).ok(),
+                        header_id,
+                        secrets.as_deref(),
+                    ));
                 }
                 return Err(ExecutionStatus::HttpError);
             }

@@ -307,6 +307,15 @@ pub(super) fn run_opening_user_input(request: &astra_services::runs::ChatRequest
     }
 }
 
+pub(super) fn run_opening_images(
+    request: &astra_services::runs::ChatRequestData,
+) -> impl Iterator<Item = &serde_json::Value> {
+    request.parts.iter().filter(|part| {
+        !is_runtime_reconciliation_request(request)
+            && astra_core::model_wire::token_estimate::inline_image_url(part).is_some()
+    })
+}
+
 pub(crate) fn run_start_context_from_request(
     request: &astra_services::runs::ChatRequestData,
     execution_bindings: Option<&ExecutionBindingSnapshot>,
@@ -335,6 +344,7 @@ pub(crate) fn run_start_context_from_request(
         });
     RunStartContext {
         original_input: Some(run_opening_user_input(request).to_owned()),
+        image_parts: run_opening_images(request).cloned().collect(),
         initial_execution_contract: None,
         execution_authentication: request.execution_authentication.clone(),
         delegation_authority: crate::orchestration::DelegationAuthority::Allowed,
@@ -352,6 +362,12 @@ pub(crate) fn run_start_context_from_request(
             let mut fields = execution_bindings
                 .map(binding_snapshot_fields)
                 .unwrap_or_default();
+            if request.is_context_compaction() {
+                fields.insert(
+                    "operation".into(),
+                    Value::String("context_compaction".into()),
+                );
+            }
             // Observation only. A caller can still identify its admitted message after losing the Run receipt.
             if let Some(id) = request
                 .context

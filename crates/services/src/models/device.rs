@@ -375,6 +375,7 @@ fn admitted(
         request_body_overrides: None,
         context_window: Some(definition.context_window.get()),
         max_completion_tokens: Some(definition.max_output_tokens.get()),
+        supports_image_input: false,
         header_overrides: HashMap::new(),
         completions_url_override: None,
         request_timeout_ms: None,

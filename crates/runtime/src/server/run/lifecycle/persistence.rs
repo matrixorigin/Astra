@@ -21,7 +21,7 @@ use astra_services::coordination::AgentProfile;
 use astra_services::runs::{
     CanonicalRunTerminalReceipt, CanonicalRunTerminalRequest, CanonicalTerminalClaim,
     CanonicalTerminalContext, CanonicalTerminalOutcome, CanonicalTerminalTranscript,
-    DatabaseRunStateStore, DurableCancellationOrigin, RunStateStore,
+    ContextCompactionStats, DatabaseRunStateStore, DurableCancellationOrigin, RunStateStore,
 };
 use astra_services::session_context_coordinator::{
     DatabaseSessionContextCoordinator, PreparedSessionContextCommit, RunContextAuthority,
@@ -61,7 +61,7 @@ pub(crate) struct PostLoopPersistContext {
     pub(crate) owner_lease_duration: Option<Duration>,
     pub(crate) terminal_authority: Option<RunOwnerLeaseTerminalAuthority>,
     pub(crate) owner_pod_id: Option<String>,
-    pub(crate) user_message: String,
+    pub(crate) user_message: TranscriptInput,
 }
 
 impl PostLoopPersistContext {
@@ -160,10 +160,11 @@ impl PostLoopPersistContext {
         error_message: Option<&str>,
         error_code: Option<&str>,
         error_kind: Option<astra_core::ErrorKind>,
-        error_metadata: Option<&astra_services::models::ModelGatewayErrorMetadata>,
+        error_metadata: Option<&astra_services::models::ModelErrorMetadata>,
         cancellation_origin: Option<astra_turn_core::orchestration_types::CancellationOrigin>,
         context_commit: Option<&PreparedSessionContextCommit>,
         context_not_saved: bool,
+        context_compaction: Option<ContextCompactionStats>,
     ) -> Result<Option<CanonicalTerminalSettlementCommit>, String> {
         let Some(pool) = self.shared_pool.as_ref() else {
             return Ok(None);
@@ -195,6 +196,7 @@ impl PostLoopPersistContext {
                 tool_calls: state.total_tool_calls,
                 context_commit,
                 context_not_saved,
+                context_compaction,
             },
             terminal_operation,
         )
@@ -216,7 +218,6 @@ impl PostLoopPersistContext {
             &self.session_id,
             &self.run_id,
             None,
-            &self.user_message,
             state,
         )
         .filter(|item| terminal_assistant_source_event_id == Some(item.source_event_id.as_str()));
@@ -239,7 +240,7 @@ pub(crate) struct CanonicalLoopAppend<'a> {
     pub(crate) expected_owner_generation: Option<u64>,
     pub(crate) owner_lease_duration: Option<Duration>,
     pub(crate) trace_context: Option<TraceContext>,
-    pub(crate) user_message: &'a str,
+    pub(crate) user_message: &'a TranscriptInput,
     pub(crate) include_terminal_assistant: bool,
 }
 
@@ -253,7 +254,7 @@ pub(crate) struct CanonicalTerminalSettlement<'a> {
     pub(crate) error_message: Option<&'a str>,
     pub(crate) error_code: Option<&'a str>,
     pub(crate) error_kind: Option<astra_core::ErrorKind>,
-    pub(crate) error_metadata: Option<&'a astra_services::models::ModelGatewayErrorMetadata>,
+    pub(crate) error_metadata: Option<&'a astra_services::models::ModelErrorMetadata>,
     pub(crate) cancellation_origin:
         Option<astra_turn_core::orchestration_types::CancellationOrigin>,
     pub(crate) prompt_tokens: u64,
@@ -261,6 +262,7 @@ pub(crate) struct CanonicalTerminalSettlement<'a> {
     pub(crate) tool_calls: u32,
     pub(crate) context_commit: Option<&'a PreparedSessionContextCommit>,
     pub(crate) context_not_saved: bool,
+    pub(crate) context_compaction: Option<ContextCompactionStats>,
 }
 
 #[derive(Clone, Debug)]
@@ -536,6 +538,7 @@ async fn prepare_canonical_terminal(
             })
             .map(astra_turn_core::interruption::InterruptionRecord::public_projection),
         context,
+        context_compaction: settlement.context_compaction,
         transcript: CanonicalTerminalTranscript {
             item_count: u32::try_from(items.len()).map_err(|_| "raw transcript count overflow")?,
             digest: format!("{:x}", hash.finalize()),
@@ -546,7 +549,7 @@ async fn prepare_canonical_terminal(
                 .map(|item| item.source_event_id.clone()),
         },
         usage: state.qualified_usage,
-        llm_rounds: Some(state.llm_rounds_completed),
+        llm_rounds: Some(state.step_recorder.provider_requests()),
         last_request_context: state.terminal_request_context(),
         tool_ledger: (ledger.validate().is_ok() && ledger.attempted == settlement.tool_calls)
             .then_some(ledger),
@@ -709,6 +712,13 @@ async fn persist_server_loop_canonical_append_attempt(
                         error_metadata: None,
                         ..*current
                     };
+                    // Unlike a chat turn, a cancelled manual action has no
+                    // new input or evidence to preserve.
+                    if current.context_compaction.take().is_some() {
+                        current.context_commit = None;
+                        prepared.receipt.context_compaction = None;
+                        prepared.receipt.context = CanonicalTerminalContext::Unchanged;
+                    }
                     prepared.receipt.outcome = CanonicalTerminalOutcome::Cancelled {
                         origin: DurableCancellationOrigin::User,
                     };
@@ -1144,8 +1154,37 @@ pub(crate) struct TranscriptPersistItem {
     pub(crate) source_event_id: String,
 }
 
+/// Display metadata only. Image bytes belong to the immutable Run opening.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct TranscriptInput {
+    pub(crate) content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) image_count: Option<std::num::NonZeroUsize>,
+}
+
+impl TranscriptInput {
+    pub(crate) fn new(content: impl Into<String>, image_count: usize) -> Self {
+        Self {
+            content: content.into(),
+            image_count: std::num::NonZeroUsize::new(image_count),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.content.is_empty() && self.image_count.is_none()
+    }
+}
+
+impl From<&astra_services::runs::RunInputOpening> for TranscriptInput {
+    fn from(input: &astra_services::runs::RunInputOpening) -> Self {
+        Self::new(&input.original_input, input.image_parts.len())
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct TranscriptPersistPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) image_count: Option<std::num::NonZeroUsize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model_item_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1181,7 +1220,7 @@ fn transcript_items_from_server_loop(
     session_id: &str,
     run_id: &str,
     trace_context: Option<&TraceContext>,
-    user_message: &str,
+    user_message: &TranscriptInput,
     state: &AgenticLoopState,
     include_terminal_assistant: bool,
 ) -> Vec<TranscriptPersistItem> {
@@ -1193,8 +1232,13 @@ fn transcript_items_from_server_loop(
         core_items.push(TranscriptPersistItem {
             run_id: Some(run_id.to_string()),
             role: "user",
-            content: user_message.to_string(),
-            payload: None,
+            content: user_message.content.clone(),
+            payload: user_message
+                .image_count
+                .map(|count| TranscriptPersistPayload {
+                    image_count: Some(count),
+                    ..Default::default()
+                }),
             source_event_id: trace.root_event_id.clone(),
         });
     }
@@ -1207,14 +1251,8 @@ fn transcript_items_from_server_loop(
             source_event_id: trace_event_id("user_intent", &[run_id, &intent.intent_id]),
         });
     }
-    let assistant = terminal_assistant_transcript_item(
-        user_id,
-        session_id,
-        run_id,
-        Some(&trace),
-        user_message,
-        state,
-    );
+    let assistant =
+        terminal_assistant_transcript_item(user_id, session_id, run_id, Some(&trace), state);
 
     if include_terminal_assistant && let Some(assistant) = assistant {
         core_items.push(assistant);
@@ -1227,7 +1265,6 @@ fn terminal_assistant_transcript_item(
     session_id: &str,
     run_id: &str,
     trace_context: Option<&TraceContext>,
-    _user_message: &str,
     state: &AgenticLoopState,
 ) -> Option<TranscriptPersistItem> {
     if state.final_text.is_empty() {
@@ -2146,7 +2183,7 @@ pub(crate) fn build_run_turn_complete_event_with_interruption(
     total_tool_calls: u32,
     total_observation_tool_calls: u32,
     tools_used: &[String],
-    llm_rounds_completed: u32,
+    provider_requests: u32,
     tool_ledger_receipt: &astra_turn_core::tool_ledger_receipt::ToolLedgerReceipt,
     token_usage_coverage: astra_turn_core::chat_turn_sse_dispatch::TokenUsageCoverage,
     final_text: &str,
@@ -2195,7 +2232,7 @@ pub(crate) fn build_run_turn_complete_event_with_interruption(
         astra_core::canonical_names::normalize_name_list(tools_used.iter().cloned());
     tools_used.sort_unstable();
     event.insert("tools_used".to_string(), json!(tools_used));
-    event.insert("llm_rounds".to_string(), json!(llm_rounds_completed));
+    event.insert("llm_rounds".to_string(), json!(provider_requests));
     event.insert(
         "tool_ledger_receipt".to_string(),
         json!(tool_ledger_receipt),
@@ -2403,7 +2440,7 @@ mod tests {
             terminal_authority: None,
             owner_pod_id: None,
 
-            user_message: "work".to_string(),
+            user_message: TranscriptInput::new("work", 0),
         }
     }
 
@@ -2788,6 +2825,45 @@ mod tests {
     }
 
     #[test]
+    fn transcript_retains_images_without_copying_bytes_or_creating_background_input() {
+        let state = crate::turn::agentic_loop::host::make_test_loop_state();
+        for text in ["", "describe"] {
+            let opening = astra_services::runs::RunInputOpening {
+                original_input: text.into(),
+                image_parts: vec![
+                    json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}}),
+                ],
+                context_authority: None,
+            };
+            let input = TranscriptInput::from(&opening);
+            for terminal in [false, true] {
+                let items = transcript_items_from_server_loop(
+                    "u", "s", "r", None, &input, &state, terminal,
+                );
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].role, "user");
+                assert_eq!(items[0].content, text);
+                assert_eq!(
+                    serde_json::to_value(&items[0].payload).unwrap(),
+                    json!({"image_count":1})
+                );
+            }
+        }
+        assert!(
+            transcript_items_from_server_loop(
+                "u",
+                "s",
+                "r",
+                None,
+                &TranscriptInput::default(),
+                &state,
+                true
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn conversation_history_keeps_original_input_and_final_answer_without_tool_copies() {
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
         state.final_text = "implemented the fix".into();
@@ -2807,7 +2883,7 @@ mod tests {
             "s",
             "r",
             None,
-            "original request",
+            &TranscriptInput::new("original request", 0),
             &state,
             true,
         );
@@ -2827,7 +2903,7 @@ mod tests {
             "s",
             "r",
             None,
-            "original request",
+            &TranscriptInput::new("original request", 0),
             &state,
             false,
         );
@@ -2856,7 +2932,7 @@ mod tests {
             "session-1",
             "run-1",
             None,
-            "翻译下面的内容：你好",
+            &TranscriptInput::new("翻译下面的内容：你好", 0),
             &state,
             true,
         );
@@ -2880,8 +2956,7 @@ mod tests {
         state.final_text = "same answer".into();
         state.final_text_model_item_id = Some("accepted-A".into());
         state.current_model_item_id = Some("partial-P".into());
-        let accepted =
-            terminal_assistant_transcript_item("u", "s", "run", None, "", &state).unwrap();
+        let accepted = terminal_assistant_transcript_item("u", "s", "run", None, &state).unwrap();
         let payload = accepted.payload.as_ref().unwrap();
         assert_eq!(payload.model_item_id.as_deref(), Some("accepted-A"));
         assert!(payload.reasoning.is_none());
@@ -2920,8 +2995,7 @@ mod tests {
         );
 
         state.final_text_model_item_id = Some("resume-B".into());
-        let resumed =
-            terminal_assistant_transcript_item("u", "s", "run", None, "", &state).unwrap();
+        let resumed = terminal_assistant_transcript_item("u", "s", "run", None, &state).unwrap();
         assert_eq!(resumed.content, accepted.content);
         let stale = stored_transcript_fixture(&accepted, accepted.payload.clone());
         assert!(
@@ -3243,8 +3317,7 @@ mod tests {
             completion_tokens: 2,
             tool_calls_returned: 1,
             tool_call_names: vec!["read_file".to_string()],
-            start_offset_ms: 10,
-            duration_ms: 20,
+            duration_ms: Some(20),
             finish_reason: Some("tool_calls".to_string()),
         });
         state
@@ -3286,7 +3359,7 @@ mod tests {
             terminal_authority: None,
             owner_pod_id: None,
 
-            user_message: "initial one".to_string(),
+            user_message: TranscriptInput::new("initial one", 0),
         };
         let terminal_assistant_source_event_id = persist
             .persist_canonical_transcript_in_transaction(&state, true)
@@ -3529,7 +3602,7 @@ mod tests {
                 expected_owner_generation: Some(authority.owner_generation),
                 owner_lease_duration: Some(Duration::from_secs(45)),
                 trace_context: None,
-                user_message: "produce an answer",
+                user_message: &TranscriptInput::new("produce an answer", 0),
                 include_terminal_assistant: true,
             },
             &state,
@@ -3549,6 +3622,7 @@ mod tests {
                 tool_calls: 3,
                 context_commit: None,
                 context_not_saved: false,
+                context_compaction: None,
             },
             None,
         )
@@ -3672,7 +3746,7 @@ mod tests {
                 expected_owner_generation: Some(authority.owner_generation),
                 owner_lease_duration: Some(Duration::from_secs(45)),
                 trace_context: None,
-                user_message: "produce an answer",
+                user_message: &TranscriptInput::new("produce an answer", 0),
                 include_terminal_assistant: true,
             },
             &state,
@@ -3695,6 +3769,7 @@ mod tests {
                 tool_calls: 5,
                 context_commit: None,
                 context_not_saved: false,
+                context_compaction: None,
             },
             None,
         )
@@ -3967,6 +4042,7 @@ mod tests {
                 tool_calls: 0,
                 context_commit: Some(&context),
                 context_not_saved: false,
+                context_compaction: None,
             };
             persist_server_loop_canonical_terminal_settlement(
                 &pool,
@@ -3977,7 +4053,7 @@ mod tests {
                     expected_owner_generation: Some(admitted.authority.generation),
                     owner_lease_duration: Some(Duration::from_secs(45)),
                     trace_context: None,
-                    user_message: &request.message,
+                    user_message: &TranscriptInput::new(&request.message, 0),
                     include_terminal_assistant: true,
                 },
                 &state,
@@ -4130,6 +4206,12 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+    async fn late_user_cancellation_does_not_advance_context_or_emit_manual_compaction_stats() {
+        assert_canonical_terminal(TerminalCase::UserCancellationManualCompaction).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
     async fn cancellation_survives_context_authority_change() {
         assert_canonical_terminal(TerminalCase::UserCancellationFenced).await;
         assert_canonical_terminal(TerminalCase::UserCancellationEmptyFenced).await;
@@ -4157,6 +4239,7 @@ mod tests {
         LateGuidance,
         RawCollision,
         UserCancellation,
+        UserCancellationManualCompaction,
         UserCancellationFenced,
         UserCancellationEmptyFenced,
         UserCancellationResourceLimit,
@@ -4168,6 +4251,7 @@ mod tests {
             matches!(
                 self,
                 Self::UserCancellation
+                    | Self::UserCancellationManualCompaction
                     | Self::UserCancellationFenced
                     | Self::UserCancellationEmptyFenced
                     | Self::UserCancellationResourceLimit
@@ -4232,11 +4316,27 @@ mod tests {
             astra_services::runs::DurableRunStartClaim::Started { .. }
         ));
         let admitted = participant.admission.take().unwrap();
+        let base_cursor = admitted
+            .authority
+            .base_head
+            .as_ref()
+            .map(|head| head.cursor.clone());
         let generation = admitted.authority.generation;
         let store = DatabaseRunStateStore::new(pool.clone()).with_owner_pod_id(owner);
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
         let initial_rounds = 3;
         state.llm_rounds_completed = initial_rounds;
+        state.step_recorder.begin_turn(0);
+        for attempt in 0..initial_rounds {
+            let purpose = astra_turn_types::InferencePurpose::PrimaryAgent;
+            state
+                .step_recorder
+                .begin_llm_round("model", purpose, "request", attempt);
+            state
+                .step_recorder
+                .end_llm_round("model", purpose, 1, 1, 0, 0, 1);
+        }
+        state.step_recorder.end_turn(true);
         state.final_text = if case == TerminalCase::OversizedReplay {
             "committed answer 中文🙂".repeat(100_000)
         } else {
@@ -4256,8 +4356,8 @@ mod tests {
                 .unwrap(),
         );
         let incomplete = case == TerminalCase::Incomplete || case.user_cancelled();
-        // The partial-output fixture runs one tool round and one failed model round.
-        let expected_rounds = initial_rounds + if incomplete { 2 } else { 0 };
+        // The mock host advances the loop without contacting a provider.
+        let expected_rounds = initial_rounds;
         if incomplete {
             use astra_turn_core::interruption::{
                 InterruptionKind, InterruptionRecord, InterruptionStateSummary, ResumeAction,
@@ -4462,7 +4562,15 @@ mod tests {
                 context.as_ref()
             },
             context_not_saved: case == TerminalCase::UserCancellationResourceLimit,
+            context_compaction: (case == TerminalCase::UserCancellationManualCompaction).then_some(
+                ContextCompactionStats {
+                    tokens_before: 100,
+                    tokens_after: 50,
+                    messages_removed: 2,
+                },
+            ),
         };
+        let input = TranscriptInput::new(&request.message, 0);
         let append = || CanonicalLoopAppend {
             user_id: &user,
             session_id: &session,
@@ -4470,7 +4578,7 @@ mod tests {
             expected_owner_generation: Some(generation),
             owner_lease_duration: Some(Duration::from_secs(45)),
             trace_context: None,
-            user_message: &request.message,
+            user_message: &input,
             include_terminal_assistant: true,
         };
         if case == TerminalCase::Completed {
@@ -4537,8 +4645,11 @@ mod tests {
             assert_eq!(status.accounting.unwrap()["llm_rounds"], expected_rounds);
             assert!(current.owner_pod_id.is_none());
             assert_eq!(slot, 0);
-            let expected_cursor =
-                (!case.context_lost()).then(|| context.as_ref().unwrap().cursor());
+            let expected_cursor = if case == TerminalCase::UserCancellationManualCompaction {
+                base_cursor.clone()
+            } else {
+                (!case.context_lost()).then(|| context.as_ref().unwrap().cursor())
+            };
             assert_eq!(
                 head.as_ref().map(|head| head.cursor.clone()),
                 expected_cursor
@@ -4689,6 +4800,11 @@ mod tests {
                 assert!(stored.receipt.error_code.is_none());
                 assert!(stored.receipt.error_metadata.is_none());
                 assert!(stored.receipt.interruption.is_none());
+                if case == TerminalCase::UserCancellationManualCompaction {
+                    assert_eq!(stored.receipt.context, CanonicalTerminalContext::Unchanged);
+                    assert!(stored.receipt.context_compaction.is_none());
+                    assert!(completion[0]["data"].get("context_compaction").is_none());
+                }
                 if case.context_lost() {
                     assert_eq!(stored.receipt.context, CanonicalTerminalContext::Revoked);
                     assert_eq!(completion[0]["data"]["context_not_saved"], true);
@@ -4918,7 +5034,15 @@ mod tests {
                     astra_services::runs::DurableRunStartClaim::Started { .. }
                 ));
                 let next = next.admission.take().unwrap();
-                if case.context_lost() {
+                if case == TerminalCase::UserCancellationManualCompaction {
+                    assert_eq!(
+                        next.authority
+                            .base_head
+                            .as_ref()
+                            .map(|head| head.cursor.clone()),
+                        base_cursor
+                    );
+                } else if case.context_lost() {
                     assert!(next.authority.base_head.is_none());
                 } else {
                     let mut messages = coordinator
@@ -5718,23 +5842,17 @@ mod tests {
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
         state.final_text = "identity-backed answer".into();
         state.session_turn = 7;
-        let expected = terminal_assistant_transcript_item(
-            &user_id,
-            &session_id,
-            &run_id,
-            None,
-            "inspect identity",
-            &state,
-        )
-        .expect("terminal assistant item")
-        .source_event_id;
+        let expected =
+            terminal_assistant_transcript_item(&user_id, &session_id, &run_id, None, &state)
+                .expect("terminal assistant item")
+                .source_event_id;
 
         let early_items = transcript_items_from_server_loop(
             &user_id,
             &session_id,
             &run_id,
             None,
-            "inspect identity",
+            &TranscriptInput::new("inspect identity", 0),
             &state,
             false,
         );
@@ -5750,7 +5868,7 @@ mod tests {
                 expected_owner_generation: Some(authority.owner_generation),
                 owner_lease_duration: Some(Duration::from_secs(45)),
                 trace_context: None,
-                user_message: "inspect identity",
+                user_message: &TranscriptInput::new("inspect identity", 0),
                 include_terminal_assistant: true,
             },
             &state,
@@ -5830,15 +5948,9 @@ mod tests {
             serde_json::from_str::<Value>(&enriched).unwrap()["reasoning"],
             "durable reasoning"
         );
-        let replay = terminal_assistant_transcript_item(
-            &user_id,
-            &session_id,
-            &run_id,
-            None,
-            "inspect identity",
-            &state,
-        )
-        .unwrap();
+        let replay =
+            terminal_assistant_transcript_item(&user_id, &session_id, &run_id, None, &state)
+                .unwrap();
         persist_session_transcript_items(&pool, &user_id, &session_id, &[replay])
             .await
             .expect("replay after enrichment");
@@ -5937,7 +6049,7 @@ mod tests {
                 expected_owner_generation: None,
                 owner_lease_duration: None,
                 trace_context: None,
-                user_message: "wrong owner append",
+                user_message: &TranscriptInput::new("wrong owner append", 0),
                 include_terminal_assistant: true,
             },
             &state,
@@ -6013,7 +6125,7 @@ mod tests {
                 expected_owner_generation: Some(authority.owner_generation),
                 owner_lease_duration: Some(Duration::from_secs(45)),
                 trace_context: None,
-                user_message: "chunk rollback",
+                user_message: &TranscriptInput::new("chunk rollback", 0),
                 include_terminal_assistant: true,
             },
             &state,

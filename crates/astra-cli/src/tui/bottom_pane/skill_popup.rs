@@ -1,10 +1,12 @@
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Color, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Widget,
 };
+
+use unicode_width::UnicodeWidthStr;
 
 const MAX_VISIBLE: usize = 10;
 
@@ -18,145 +20,159 @@ pub(crate) struct SkillItem {
 pub(crate) struct SkillPopup {
     items: Vec<SkillItem>,
     filter: String,
-    selected: usize,
+    matches: Vec<usize>,
+    selected: Option<usize>,
 }
 
 impl SkillPopup {
     pub fn new(items: Vec<SkillItem>) -> Self {
         Self {
+            matches: (0..items.len()).collect(),
             items,
             filter: String::new(),
-            selected: 0,
+            selected: Some(0),
         }
+    }
+
+    pub fn refresh(&mut self, items: Vec<SkillItem>) {
+        let selected = self.selected_name();
+        self.items = items;
+        self.refilter();
+        self.selected = self
+            .matches
+            .iter()
+            .position(|&i| Some(&self.items[i].name) == selected.as_ref());
     }
 
     pub fn set_filter(&mut self, text: &str) {
-        let first_line = text.lines().next().unwrap_or("");
-        self.filter = first_line.strip_prefix('$').unwrap_or("").to_lowercase();
-        if self.selected >= self.filtered().len().max(1) {
-            self.selected = 0;
+        let filter = text.strip_prefix('$').unwrap_or("").to_lowercase();
+        if filter != self.filter {
+            self.filter = filter;
+            self.refilter();
+            self.selected = Some(0);
         }
     }
 
-    fn filtered(&self) -> Vec<&SkillItem> {
-        if self.filter.is_empty() {
-            self.items.iter().collect()
-        } else {
-            self.items
-                .iter()
-                .filter(|item| {
-                    item.name.to_lowercase().contains(&self.filter)
-                        || item.description.to_lowercase().contains(&self.filter)
-                })
-                .collect()
-        }
+    fn refilter(&mut self) {
+        self.matches.clear();
+        self.matches
+            .extend(self.items.iter().enumerate().filter_map(|(i, item)| {
+                (self.filter.is_empty()
+                    || item.name.to_lowercase().contains(&self.filter)
+                    || item.description.to_lowercase().contains(&self.filter))
+                .then_some(i)
+            }));
     }
 
     pub fn move_up(&mut self) {
-        let len = self.filtered().len();
+        let len = self.matches.len();
         if len > 0 {
-            self.selected = if self.selected == 0 {
-                len - 1
-            } else {
-                self.selected - 1
-            };
+            self.selected = Some((self.selected.unwrap_or(0) + len - 1) % len);
         }
     }
 
     pub fn move_down(&mut self) {
-        let len = self.filtered().len();
+        let len = self.matches.len();
         if len > 0 {
-            self.selected = (self.selected + 1) % len;
+            self.selected = Some(self.selected.map_or(0, |i| (i + 1) % len));
         }
     }
 
     pub fn selected_name(&self) -> Option<String> {
-        self.filtered().get(self.selected).map(|i| i.name.clone())
+        let index = *self.matches.get(self.selected?)?;
+        Some(self.items[index].name.clone())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.filtered().is_empty()
+        self.matches.is_empty()
     }
 
     pub fn height(&self) -> u16 {
-        let n = self.filtered().len();
-        if n == 0 {
-            return 0;
-        }
-        let items_h = n.min(MAX_VISIBLE) as u16;
-        items_h + 2 // items + blank + hint
+        self.matches.len().min(MAX_VISIBLE) as u16 + 1
     }
 
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
-        if area.width == 0 || area.height == 0 {
+        use crate::tui::history_cell::truncate_by_width;
+        if area.is_empty() {
             return;
         }
-
-        let filtered = self.filtered();
-        if filtered.is_empty() {
+        let theme = crate::tui::theme::current();
+        let dim = Style::default().fg(theme.dim);
+        if self.is_empty() {
+            Line::styled("Skills changed · Esc close", dim).render(area, buf);
             return;
         }
-
-        let dim = Style::default().fg(Color::DarkGray);
-
-        let visible_start = if self.selected >= MAX_VISIBLE {
-            self.selected - MAX_VISIBLE + 1
-        } else {
-            0
-        };
-        let visible_end = (visible_start + MAX_VISIBLE).min(filtered.len());
-
-        let mut y = area.y;
-        for (i, item) in filtered
-            .iter()
-            .enumerate()
-            .skip(visible_start)
-            .take(visible_end - visible_start)
-        {
-            if y >= area.bottom() {
-                break;
-            }
-            let is_sel = i == self.selected;
-
-            let tag = format!("[{}]", item.source);
-            let name_w = 18;
-            let tag_w = tag.len() + 1;
-            let padded_name = format!("{:<width$}", item.name, width = name_w);
-            let desc_budget = (area.width as usize).saturating_sub(2 + name_w + tag_w + 1);
-            let desc: String = item.description.chars().take(desc_budget).collect();
-
-            let line = if is_sel {
-                let sel = Style::default()
-                    .fg(crate::tui::theme::current().accent)
-                    .add_modifier(ratatui::style::Modifier::BOLD);
-                Line::from(vec![
-                    Span::styled("  ", sel),
-                    Span::styled(padded_name, sel),
-                    Span::styled(format!("{tag} "), sel),
-                    Span::styled(desc, sel),
-                ])
+        let capacity = usize::from(area.height.saturating_sub(1).max(1)).min(MAX_VISIBLE);
+        let start = (self.selected.unwrap_or(0) + 1).saturating_sub(capacity);
+        for (row, &i) in self.matches.iter().skip(start).take(capacity).enumerate() {
+            let item = &self.items[i];
+            let selected = Some(row + start) == self.selected;
+            let marker = if selected {
+                crate::tui::glyphs::current().prompt
             } else {
-                Line::from(vec![
-                    Span::raw("  "),
-                    Span::raw(padded_name),
-                    Span::styled(
-                        format!("{tag} "),
-                        Style::default().fg(crate::tui::theme::current().accent),
-                    ),
-                    Span::styled(desc, dim),
-                ])
+                "  "
             };
-            Widget::render(line, Rect::new(area.x, y, area.width, 1), buf);
-            y += 1;
+            let style = if selected {
+                Style::default()
+                    .fg(theme.selected_fg)
+                    .bg(theme.selected_bg)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg)
+            };
+            let width = usize::from(area.width).saturating_sub(2);
+            let name = truncate_by_width(&item.name, if width < 36 { width } else { width / 2 });
+            let pad = 18_usize.saturating_sub(name.width()).clamp(1, 18);
+            let mut spans = vec![Span::styled(marker, style), Span::styled(name, style)];
+            if width >= 36 {
+                spans.push(Span::styled(
+                    format!("{}[{}] {}", " ".repeat(pad), item.source, item.description),
+                    dim,
+                ));
+            }
+            buf.set_line(area.x, area.y + row as u16, &Line::from(spans), area.width);
         }
+        if area.height > 1 {
+            let hint = if self.selected.is_none() {
+                "Skills changed · ↑↓ select · Esc close"
+            } else {
+                "Enter insert · ↑↓ select · Esc close"
+            };
+            super::render_hint_bar(
+                hint,
+                Rect::new(area.x, area.bottom() - 1, area.width, 1),
+                buf,
+            );
+        }
+    }
+}
 
-        // Blank + hint
-        if y < area.bottom() {
-            y += 1;
-        }
-        if y < area.bottom() {
-            let hint = Line::from(Span::styled("  Press enter to insert or esc to close", dim));
-            Widget::render(hint, Rect::new(area.x, y, area.width, 1), buf);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_window_follows_the_selected_skill_through_refresh() {
+        let mut items = (0..6)
+            .map(|n| SkillItem {
+                name: format!("检查{n}"),
+                source: "Test".into(),
+                description: String::new(),
+            })
+            .collect::<Vec<_>>();
+        let mut popup = SkillPopup::new(items.clone());
+        popup.move_up();
+        let area = Rect::new(0, 0, 16, 2);
+        let mut buf = Buffer::empty(area);
+        popup.render(area, &mut buf);
+        let text = crate::tui::testing::render::buffer_to_string(&buf);
+        assert!(text.replace(' ', "").contains("检查5"), "{text}");
+        assert_eq!(buf[(2, 0)].symbol(), "检");
+        assert_eq!(buf[(4, 0)].symbol(), "查");
+        items.reverse();
+        popup.refresh(items);
+        assert_eq!(popup.selected_name().as_deref(), Some("检查5"));
+        popup.refresh(vec![]);
+        assert!(popup.selected_name().is_none());
     }
 }

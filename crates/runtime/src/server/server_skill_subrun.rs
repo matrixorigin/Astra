@@ -1319,6 +1319,14 @@ mod tests {
             true
         }
 
+        async fn check_session_access(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> astra_services::reflect::ServiceResult<()> {
+            Ok(())
+        }
+
         async fn build_evidence(
             &self,
             _user_id: &str,

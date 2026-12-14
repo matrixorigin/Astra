@@ -350,13 +350,14 @@ fn render_for_with_bash_hint(
             IndicatorState::Thinking { .. } => "Thinking".into(),
             IndicatorState::Tool { name, .. } => label_for_tool(name),
             IndicatorState::WaitingModel { .. } => "Starting".into(),
-            IndicatorState::WaitingInput { started_at } => {
-                if now.saturating_duration_since(*started_at) < Duration::from_secs(5) {
-                    "Agent input (last report)".into()
-                } else {
-                    DEFAULT_TURN_LABEL.into()
-                }
+            // A heartbeat is historical evidence. Only the approval owner
+            // can establish that the user actually needs to act.
+            IndicatorState::WaitingInput { started_at }
+                if now.saturating_duration_since(*started_at) < Duration::from_secs(5) =>
+            {
+                "Agent input (last report)".into()
             }
+            IndicatorState::WaitingInput { .. } => "No recent update".into(),
             IndicatorState::AwaitingApproval { .. } => "Approval needed".into(),
             IndicatorState::Idle => return None,
         }
@@ -370,6 +371,17 @@ fn render_for_with_bash_hint(
         };
 
     let width = usize::from(width);
+
+    // Reserve the actionable interrupt affordance before laying out activity
+    // and telemetry. A long token report must never push the only visible
+    // stop/background action off the row. On compact terminals, retain the
+    // key chord and drop the explanatory words first.
+    let action_hint = render_action_hint(state, bash_background_hint_enabled, can_interrupt, width);
+    let action_width = action_hint
+        .as_deref()
+        .map(|hint| hint.width() + 2)
+        .unwrap_or(0);
+    let content_width = width.saturating_sub(action_width);
     let elapsed = elapsed.map(fmt_duration_coarse);
     let core_width = label.width() + elapsed.as_ref().map_or(0, |text| 2 + text.width());
     let attention = approval_pending
@@ -382,25 +394,31 @@ fn render_for_with_bash_hint(
     let symbol = if attention { "!" } else { star_frame(now) };
     let mut spans = Vec::new();
     let mut used = 0;
-    if core_width.saturating_add(2) <= width {
+    if core_width.saturating_add(2) <= content_width {
         spans.push(Span::styled(format!("{symbol} "), star_style));
         used += 2;
     }
-    let visible_label = clip_cells(label, width.saturating_sub(used));
+    let visible_label = clip_cells(label, content_width.saturating_sub(used));
     used += visible_label.width();
     spans.push(Span::styled(visible_label, label_style));
     if let Some(elapsed) = elapsed
-        && used + 2 + elapsed.width() <= width
+        && used + 2 + elapsed.width() <= content_width
     {
         used += 2 + elapsed.width();
         spans.push(Span::styled(format!("  {elapsed}"), text_style));
     }
 
-    // Approval is actionable; keep it ahead of the approximate counter.
-    if (approval_pending || matches!(state, IndicatorState::AwaitingApproval { .. }))
-        && let Some(activity) = activity
-    {
-        append_field(&mut spans, &mut used, width, activity, dim, text_style);
+    // The current action is more useful than approximate telemetry. Keep the
+    // tool, approval, or waiting detail ahead of the reported token counter.
+    if let Some(activity) = activity {
+        append_field(
+            &mut spans,
+            &mut used,
+            content_width,
+            activity,
+            dim,
+            text_style,
+        );
     }
     if let Some(usage) = reported_usage {
         // Feedback exposes reported subtotals. A zero lane can be missing
@@ -416,65 +434,101 @@ fn render_for_with_bash_hint(
         let output = display(usage.completion);
         let value = format!("reported input {input} / output {output} tok");
         let before = used;
-        append_field(&mut spans, &mut used, width, &value, dim, text_style);
+        append_field(
+            &mut spans,
+            &mut used,
+            content_width,
+            &value,
+            dim,
+            text_style,
+        );
         if used == before {
             // Keep the latest provider-reported snapshot visible on medium
             // widths instead of dropping token telemetry altogether.
             let compact = format!("reported in {input} / out {output} tok");
-            append_field(&mut spans, &mut used, width, &compact, dim, text_style);
+            append_field(
+                &mut spans,
+                &mut used,
+                content_width,
+                &compact,
+                dim,
+                text_style,
+            );
         }
     }
-    if !approval_pending
-        && !matches!(state, IndicatorState::AwaitingApproval { .. })
-        && let Some(activity) = activity
-    {
-        let available = width.saturating_sub(used + 3);
-        if available >= 4 {
-            let activity = clip_cells(activity, available);
-            append_field(&mut spans, &mut used, width, &activity, dim, text_style);
-        }
+    if let Some(hint) = action_hint {
+        spans.push(Span::raw(
+            " ".repeat(width.saturating_sub(used + hint.width())),
+        ));
+        spans.push(Span::styled(hint, dim));
     }
+    Some(Line::from(spans))
+}
 
-    if !matches!(
+fn render_action_hint(
+    state: &IndicatorState,
+    bash_background_hint_enabled: bool,
+    can_interrupt: bool,
+    width: usize,
+) -> Option<String> {
+    if matches!(
         state,
         IndicatorState::Cancelling { .. } | IndicatorState::Exiting { .. }
     ) {
-        let stop = "Ctrl+C to stop";
-        let background = (bash_background_hint_enabled
-            && matches!(state, IndicatorState::Tool { name, .. } if name == "bash"))
-        .then(|| {
-            format!(
-                "{} to background",
-                crate::tui::background_shortcut::ctrl_b_background_shortcut()
-            )
-        });
-        let combined = background
-            .as_ref()
-            .filter(|_| can_interrupt)
-            .map(|background| {
+        return None;
+    }
+
+    let stop = "Ctrl+C to stop";
+    let background = (bash_background_hint_enabled
+        && matches!(state, IndicatorState::Tool { name, .. } if name == "bash"))
+    .then(|| {
+        format!(
+            "{} to background",
+            crate::tui::background_shortcut::ctrl_b_background_shortcut()
+        )
+    });
+    let full = if can_interrupt {
+        background.as_ref().map_or_else(
+            || stop.to_string(),
+            |background| {
                 format!(
                     "{background}{}{stop}",
                     crate::tui::glyphs::current().status_separator
                 )
-            });
-        let hint = combined
-            .as_deref()
-            .filter(|hint| used + 2 + hint.width() <= width)
-            .or({
-                if can_interrupt {
-                    Some(stop)
-                } else {
-                    background.as_deref()
-                }
-            });
-        if let Some(hint) = hint
-            && used + 2 + hint.width() <= width
-        {
-            spans.push(Span::raw(" ".repeat(width - used - hint.width())));
-            spans.push(Span::styled(hint.to_string(), dim));
-        }
+            },
+        )
+    } else {
+        background.clone().unwrap_or_default()
+    };
+    if full.is_empty() {
+        return None;
     }
-    Some(Line::from(spans))
+
+    // Keep a small amount of room for the state label. This avoids rendering
+    // only a key hint on a very narrow terminal while still protecting the
+    // interrupt action on normal compact layouts.
+    if width >= full.width() + 2 + 10 {
+        return Some(full);
+    }
+
+    let compact = if can_interrupt {
+        if bash_background_hint_enabled
+            && matches!(state, IndicatorState::Tool { name, .. } if name == "bash")
+        {
+            format!(
+                "{}{}Ctrl+C",
+                crate::tui::background_shortcut::ctrl_b_background_shortcut(),
+                crate::tui::glyphs::current().status_separator
+            )
+        } else {
+            "Ctrl+C".to_string()
+        }
+    } else if background.is_some() {
+        crate::tui::background_shortcut::ctrl_b_background_shortcut().to_string()
+    } else {
+        String::new()
+    };
+    (width >= compact.width() + 2 + 10).then_some(compact)
 }
 
 fn append_field(
@@ -923,6 +977,27 @@ mod tests {
         let w_text = text_of(&w);
         assert!(w_text.contains("Starting"));
 
+        let waiting = render_for(
+            &IndicatorState::WaitingInput { started_at: t0 },
+            None,
+            None,
+            None,
+            t0,
+        )
+        .unwrap();
+        assert!(text_of(&waiting).contains("Agent input (last report)"));
+
+        let stale_wait = render_for(
+            &IndicatorState::WaitingInput { started_at: t0 },
+            None,
+            None,
+            None,
+            t0 + Duration::from_secs(6),
+        )
+        .unwrap();
+        let stale_text = text_of(&stale_wait);
+        assert!(stale_text.contains("No recent update"), "{stale_text}");
+
         let a = render_for(
             &IndicatorState::AwaitingApproval { started_at: t0 },
             None,
@@ -933,6 +1008,42 @@ mod tests {
         .unwrap();
         let a_text = text_of(&a);
         assert!(a_text.contains("Approval needed"));
+    }
+
+    #[test]
+    fn action_hint_precedes_reported_usage_and_survives_compact_width() {
+        let t0 = Instant::now();
+        let mut indicator = StatusIndicator::new();
+        indicator.begin_turn(t0);
+        indicator.set_state(IndicatorState::Tool {
+            name: "bash".into(),
+            started_at: t0,
+        });
+        indicator.set_reported_usage(TokenAccounting::from_fields(100, 900, 200, 20));
+
+        let wide = text_of(
+            &indicator
+                .render_at_with_context(t0 + Duration::from_secs(3), 100, false, true)
+                .unwrap(),
+        );
+        assert!(wide.contains("Bash"), "{wide}");
+        assert!(wide.contains("reported input"), "{wide}");
+        assert!(wide.contains("Ctrl+C to stop"), "{wide}");
+        assert!(
+            wide.find("Bash").unwrap() < wide.find("reported input").unwrap(),
+            "activity must precede telemetry: {wide}"
+        );
+
+        let compact = text_of(
+            &indicator
+                .render_at_with_context(t0 + Duration::from_secs(3), 46, false, true)
+                .unwrap(),
+        );
+        assert!(compact.contains("Ctrl+C"), "{compact}");
+        assert!(
+            !compact.contains("reported input"),
+            "the action must remain visible before telemetry: {compact}"
+        );
     }
 
     // ── token counter ────────────────────────────────────────────

@@ -8,6 +8,36 @@ use crate::tui::task_status::TaskStatus;
 use ratatui::{buffer::Buffer, layout::Rect};
 use std::time::Instant;
 
+#[test]
+fn restored_image_draft_stays_separate_from_other_unsent_messages() {
+    let mut pane = BottomPane::new();
+    let image_draft = "Describe this";
+    pane.composer.set_text("A different draft");
+    pane.restore_separate_draft(super::ComposerDraft {
+        text: image_draft.to_owned(),
+        images: vec![serde_json::json!({"type":"image_url"})],
+    });
+    pane.restore_into_composer("A returned message");
+
+    assert_eq!(pane.composer.text(), "A different draft");
+    assert!(pane.has_parked_images());
+    let area = Rect::new(0, 0, 90, 12);
+    assert!(!render_text(&pane, area).contains("Images attached"));
+    pane.composer.set_text("");
+    assert!(pane.restore_next_draft());
+    assert_eq!(pane.composer.text(), image_draft);
+    assert!(!pane.has_parked_images());
+    assert!(!pane.restore_next_draft());
+    assert_eq!(pane.composer.text(), image_draft);
+    assert!(pane.composer.has_visible_images());
+    let screen = render_text(&pane, area);
+    assert!(screen.contains("Images attached: 1"), "{screen}");
+    assert!(screen.contains("Ctrl+X"));
+    pane.composer.clear_draft();
+    assert!(pane.restore_next_draft());
+    assert_eq!(pane.composer.text(), "A returned message");
+}
+
 #[serial_test::serial]
 #[test]
 fn scoped_unsent_message_is_visible_only_to_its_original_account_and_session() {
@@ -40,7 +70,7 @@ fn scoped_unsent_message_is_visible_only_to_its_original_account_and_session() {
     let mut pane = BottomPane::new();
     pane.set_session_attachment(Some("session-a"), 1);
     login("other");
-    pane.restore_scoped_input("private queued message".into(), scope);
+    pane.restore_scoped_input("private queued message".into(), scope.clone());
     assert!(pane.composer.is_empty());
     assert!(!render_text(&pane, Rect::new(0, 0, 90, 10)).contains("private queued message"));
     login("owner");
@@ -48,6 +78,17 @@ fn scoped_unsent_message_is_visible_only_to_its_original_account_and_session() {
     assert!(!pane.restore_next_draft());
     pane.set_session_attachment(Some("session-a"), 3);
     assert_eq!(pane.composer.text(), "private queued message");
+
+    // Account replacement can briefly make the saved draft inaccessible
+    // without changing the attached session.
+    pane.replace_composer_text("");
+    login("other");
+    pane.restore_scoped_input("return after sign-in".into(), scope);
+    pane.pre_draw_session_tick(std::time::Instant::now(), &[]);
+    assert!(pane.composer.is_empty());
+    login("owner");
+    pane.pre_draw_session_tick(std::time::Instant::now(), &[]);
+    assert_eq!(pane.composer.text(), "return after sign-in");
 }
 
 fn accept_guidance(pane: &mut BottomPane, intent_id: &str, text: &str) {
@@ -463,18 +504,32 @@ fn active_turn_keeps_the_composer_focused_on_input() {
 }
 
 #[test]
-fn idle_composer_uses_a_clean_prompt_without_permanent_key_legend() {
-    let pane = BottomPane::new();
-
-    let rendered = render_text(&pane, Rect::new(0, 0, 80, 5));
-    assert!(
-        rendered.contains("Message Astra"),
-        "idle composer should render a short prompt; got {rendered:?}"
-    );
-    assert!(
-        !rendered.contains("Alt+E editor") && !rendered.contains("Shift+Enter newline"),
-        "idle composer should leave shortcuts in help and command discovery; got {rendered:?}"
-    );
+fn idle_composer_keeps_frame_tip_and_status_without_the_key_legend() {
+    let mut pane = BottomPane::new();
+    seed_footer(&mut pane);
+    pane.set_tips_enabled(true);
+    for width in [24, 42, 80, 140] {
+        let height = pane.desired_height(width);
+        assert_eq!(height, 5);
+        let text = render_text(&pane, Rect::new(0, 0, width, height));
+        let lines: Vec<_> = text.lines().collect();
+        assert!(
+            lines[1].starts_with('╭') && lines[3].starts_with('╰'),
+            "{text}"
+        );
+        assert!(lines[2].starts_with("│› Message Astra"), "{text}");
+        assert_eq!(lines[2].contains("Tip  "), width >= 80, "{text}");
+        assert!(lines[4].contains("Ask"), "{text}");
+        if width >= 80 {
+            for field in ["sonnet-4.6", "~/github/astra", "⎇ enqueue"] {
+                assert!(lines[4].contains(field), "{text}");
+            }
+        }
+        assert!(
+            !text.contains("Ctrl+G agents") && !text.contains("Shift+Enter newline"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -551,7 +606,7 @@ fn deferred_commands_show_when_they_run() {
             .any(|line| line.trim_end().ends_with("/config")),
         "{text:?}"
     );
-    assert!(text.contains("Enter guide · Ctrl+Q queue"), "{text:?}");
+    assert!(!text.contains("Ctrl+Q queue"), "{text:?}");
 }
 
 #[test]
@@ -560,9 +615,11 @@ fn typing_does_not_allocate_a_second_tutorial_row() {
     pane.set_task_status(TaskStatus::TurnRunning {
         started_at: Instant::now(),
     });
+    pane.set_tips_enabled(true);
     pane.composer.set_text("review the latest diff");
 
-    let rendered = render_text(&pane, Rect::new(0, 0, 80, 5));
+    let rendered = render_text(&pane, Rect::new(0, 0, 80, pane.desired_height(80)));
+    assert!(rendered.contains("Enter guide · Ctrl+Q queue"));
     assert!(
         rendered.contains("review the latest diff"),
         "typed text should remain visible inside the composer; got {rendered:?}"
@@ -1028,10 +1085,11 @@ fn returned_guidance_from_another_attached_client_does_not_mutate_the_composer()
 #[test]
 fn snapshot_idle_bottom_surface_80() {
     let mut pane = BottomPane::new();
+    pane.set_tips_enabled(true);
     seed_footer(&mut pane);
     crate::tui::testing::assert_tui_snapshot!(
         "bottom_surface_idle_80",
-        snapshot_text(&pane, Rect::new(0, 0, 80, 6))
+        snapshot_text(&pane, Rect::new(0, 0, 80, pane.desired_height(80)))
     );
 }
 
@@ -1042,9 +1100,11 @@ fn snapshot_active_bottom_surface_80() {
         started_at: Instant::now(),
     });
     seed_footer(&mut pane);
+    pane.set_tips_enabled(true);
+    pane.composer.set_text("review patch.rs");
     crate::tui::testing::assert_tui_snapshot!(
         "bottom_surface_active_80",
-        snapshot_text(&pane, Rect::new(0, 0, 80, 6))
+        snapshot_text(&pane, Rect::new(0, 0, 80, pane.desired_height(80)))
     );
 }
 
@@ -1055,9 +1115,11 @@ fn snapshot_active_bottom_surface_narrow_42() {
         started_at: Instant::now(),
     });
     seed_footer(&mut pane);
+    pane.set_tips_enabled(true);
+    pane.composer.set_text("review patch.rs");
     crate::tui::testing::assert_tui_snapshot!(
         "bottom_surface_active_42",
-        snapshot_text(&pane, Rect::new(0, 0, 42, 6))
+        snapshot_text(&pane, Rect::new(0, 0, 42, pane.desired_height(42)))
     );
 }
 

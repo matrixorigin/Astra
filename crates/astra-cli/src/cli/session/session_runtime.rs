@@ -141,7 +141,19 @@ pub(crate) async fn discover_external_pipeline_capabilities(
         tokio::task::spawn_blocking(manifest_loader::collect_mcp_server_configs).await;
     let mut mcp_failures = Vec::new();
     match config_result {
-        Ok(configs) => {
+        Ok(mut configs) => {
+            // A user refresh can reuse the live manager. Retry missing or
+            // failed MCP sources without replacing healthy connections.
+            {
+                use mcp_client::ConnectionState;
+                let manager = manager.read().await;
+                configs.retain(|config| {
+                    matches!(
+                        manager.server_state(&config.name),
+                        None | Some(ConnectionState::Failed | ConnectionState::Disconnected)
+                    )
+                });
+            }
             for (name, result) in connect_mcp_configs(configs, &manager, &registry).await {
                 if let Err(error) = result {
                     mcp_failures.push(McpConnectionFailure { name, error });
@@ -2624,93 +2636,32 @@ pub(crate) fn restored_journal_state_from_append_order_events(
 pub(crate) fn turn_error_history_pairs(
     event: &session_journal::JournalEvent,
 ) -> Vec<(String, String)> {
-    let mut inputs = Vec::new();
-    if let Some(input) = event
-        .user_input
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        inputs.push(input.to_string());
-    }
-    inputs.extend(applied_user_intents_from_turn_metadata(
-        event.metadata.as_ref(),
-    ));
     let failure = event.error.as_deref().unwrap_or("turn failed");
-    inputs
+    event
+        .user_inputs()
         .into_iter()
         .map(|input| (input, format!("[Previous turn failed: {failure}]")))
         .collect()
 }
 
 fn restored_turn_history_pairs(event: &session_journal::JournalEvent) -> Vec<(String, String)> {
-    let base = event.user_input.clone().unwrap_or_default();
-    let assistant = event.assistant_output.clone().unwrap_or_default();
-    let applied_intents = applied_user_intents_from_turn_metadata(event.metadata.as_ref());
-
-    let mut inputs = Vec::with_capacity(1 + applied_intents.len());
-    if !base.trim().is_empty() {
-        inputs.push(base);
-    }
-    inputs.extend(applied_intents);
-
-    if inputs.is_empty() {
-        return vec![(String::new(), assistant)];
-    }
-
-    let mut pairs = Vec::with_capacity(inputs.len());
-    let last_idx = inputs.len() - 1;
-    for (idx, input) in inputs.into_iter().enumerate() {
-        let output = if idx == last_idx {
-            assistant.clone()
-        } else {
-            String::new()
-        };
-        pairs.push((input, output));
-    }
-    pairs
+    successful_turn_history_pairs(
+        event.user_inputs(),
+        event.assistant_output.clone().unwrap_or_default(),
+    )
 }
 
-fn applied_user_intents_from_turn_metadata(metadata: Option<&serde_json::Value>) -> Vec<String> {
-    #[derive(serde::Deserialize)]
-    struct StoredUserIntent {
-        intent_id: String,
-        delivery: astra_turn_types::UserIntentDelivery,
-        status: astra_turn_types::UserIntentStatus,
-        event_index: usize,
-        content: String,
-    }
-
-    let mut intents = metadata
-        .and_then(|metadata| metadata.get("user_intents"))
-        .and_then(serde_json::Value::as_array)
+pub(crate) fn successful_turn_history_pairs(
+    mut inputs: Vec<String>,
+    assistant: String,
+) -> Vec<(String, String)> {
+    let Some(last) = inputs.pop() else {
+        return Vec::new();
+    };
+    inputs
         .into_iter()
-        .flatten()
-        .filter_map(
-            |entry| match serde_json::from_value::<StoredUserIntent>(entry.clone()) {
-                Ok(intent)
-                    if !intent.intent_id.trim().is_empty()
-                        && !intent.content.trim().is_empty()
-                        && intent.delivery
-                            == astra_turn_types::UserIntentDelivery::GuideCurrentRun
-                        && intent.status == astra_turn_types::UserIntentStatus::Applied =>
-                {
-                    Some(intent)
-                }
-                Ok(_) => None,
-                Err(error) => {
-                    tracing::warn!(error = %error, "ignored malformed session user intent");
-                    None
-                }
-            },
-        )
-        .collect::<Vec<_>>();
-    intents.sort_by_key(|intent| intent.event_index);
-    let mut seen = std::collections::HashSet::new();
-    intents
-        .into_iter()
-        .filter(|intent| seen.insert(intent.intent_id.clone()))
-        .map(|intent| intent.content.trim().to_string())
+        .map(|input| (input, String::new()))
+        .chain(std::iter::once((last, assistant)))
         .collect()
 }
 
@@ -3012,6 +2963,8 @@ mod tests {
                 .env("HOME", home.path())
                 .env("ASTRA_CLI_CREDENTIALS_DIR", home.path())
                 .env("TERM", "xterm-256color")
+                .env_remove("ASTRA_ACCESS_TOKEN")
+                .env_remove("ASTRA_TEST_BANNER_AUTH")
                 .env_remove("CI")
                 .env_remove("NO_COLOR");
             // crossterm queries `/dev/tty`; make that the test PTY rather than
@@ -3143,11 +3096,10 @@ mod tests {
 
     use super::{
         ACCESS_TOKEN_REFRESH_SKEW_SECS, BannerTextStyle, RestoredSessionState, ServerDefaultModel,
-        SilentRefreshError, access_token_needs_refresh, applied_user_intents_from_turn_metadata,
-        create_pipeline_modules, current_access_token, current_git_root,
-        default_model_selection_from_access, ensure_state_default_model,
-        fetch_server_model_catalog, fresh_access_token, git_root_from, initialize_session_state,
-        load_server_model_access, model_default_invalid_reason_message,
+        SilentRefreshError, access_token_needs_refresh, create_pipeline_modules,
+        current_access_token, current_git_root, default_model_selection_from_access,
+        ensure_state_default_model, fetch_server_model_catalog, fresh_access_token, git_root_from,
+        initialize_session_state, load_server_model_access, model_default_invalid_reason_message,
         model_selection_for_name_from_catalog, pending_recovery_status_line,
         resolve_server_default_model, resolve_server_model_selection, restore_history_from_journal,
         restore_session_state_from_journal, restored_journal_state,
@@ -3214,6 +3166,7 @@ mod tests {
         ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: offering_id.to_string(),
             access_id: "self-hosted".to_string(),
             access_kind: ModelAccessKind::SelfHosted,
@@ -4151,13 +4104,10 @@ mod tests {
                     5,
                     100,
                 )
-                .with_applied_user_intents([(
-                    "intent-2",
-                    astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                    astra_turn_types::UserIntentStatus::Applied,
-                    2,
-                    "2",
-                )]),
+                .with_turn_inputs(
+                    &[],
+                    &[crate::test_utils::applied_guidance("intent-2", 2, "2")],
+                ),
             )
             .unwrap();
 
@@ -4190,22 +4140,13 @@ mod tests {
                     5,
                     100,
                 )
-                .with_applied_user_intents([
-                    (
-                        "intent-retry-1",
-                        astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                        astra_turn_types::UserIntentStatus::Applied,
-                        2,
-                        "retry",
-                    ),
-                    (
-                        "intent-retry-2",
-                        astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-                        astra_turn_types::UserIntentStatus::Applied,
-                        3,
-                        "retry",
-                    ),
-                ]),
+                .with_turn_inputs(
+                    &[],
+                    &[
+                        crate::test_utils::applied_guidance("intent-retry-1", 2, "retry"),
+                        crate::test_utils::applied_guidance("intent-retry-2", 3, "retry"),
+                    ],
+                ),
             )
             .unwrap();
 
@@ -4241,8 +4182,11 @@ mod tests {
             ]
         });
 
+        let mut event =
+            astra_services::session_journal::JournalEvent::turn(None, 1, None, "", "", 0, 0, 0, 0);
+        event.metadata = Some(metadata);
         assert_eq!(
-            applied_user_intents_from_turn_metadata(Some(&metadata)),
+            event.user_inputs(),
             vec!["second".to_string(), "third".to_string()]
         );
     }
@@ -4654,13 +4598,14 @@ mod tests {
             "approval callback failed",
             10,
         )
-        .with_applied_user_intents([(
-            "intent-recovered",
-            astra_turn_types::UserIntentDelivery::GuideCurrentRun,
-            astra_turn_types::UserIntentStatus::Applied,
-            17,
-            "do not modify",
-        )]);
+        .with_turn_inputs(
+            &[],
+            &[crate::test_utils::applied_guidance(
+                "intent-recovered",
+                17,
+                "do not modify",
+            )],
+        );
         event.tokens_in = Some(80);
         event.tokens_out = Some(6);
         event.cache_read_tokens = Some(70);

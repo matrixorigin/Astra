@@ -12,30 +12,19 @@ use astra_services::SessionArtifactStore;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::super::agentic::turn_intent::{
+    MESSAGE_PREVIEW_MAX_CHARS, message_preview, previous_exchange,
+};
 use super::super::agentic_loop::host::AgenticLoopState;
 use super::super::prompt_cache::PromptCacheConfig;
 
-const ACTIVE_TURN_FRAME_MAX_CHARS: usize = 2_000;
 const ACTIVE_TURN_FRAME_INSTRUCTION: &str =
     "This frame identifies the latest human request and its immediately preceding exchange.";
-
-fn bounded_active_turn_text(value: &str) -> (String, bool) {
-    let mut chars = value.chars();
-    let mut bounded = chars
-        .by_ref()
-        .take(ACTIVE_TURN_FRAME_MAX_CHARS)
-        .collect::<String>();
-    let truncated = chars.next().is_some();
-    if truncated {
-        bounded.push_str("...");
-    }
-    (bounded, truncated)
-}
 
 /// Build the dynamic, typed anchor for one real human turn.
 ///
 /// The full canonical transcript remains available to the model. This frame
-/// only identifies the latest request and its nearest textual exchange so an
+/// only identifies the latest request and its immediately preceding exchange so an
 /// elliptical follow-up does not accidentally promote an old topic. It lives
 /// in the volatile lane; the stable focus policy remains the cacheable rule.
 fn active_turn_frame_payload(messages: &[Value], user_content: &str) -> Option<Value> {
@@ -51,43 +40,23 @@ fn active_turn_frame_payload(messages: &[Value], user_content: &str) -> Option<V
         return None;
     }
 
-    let mut prior_assistant = None;
-    let mut prior_user = None;
-    for message in messages[..current_index].iter().rev() {
-        if message.get("role").and_then(Value::as_str) == Some("assistant")
-            && prior_assistant.is_none()
-        {
-            if let Some(text) = astra_turn_core::prompt_facing::extract_text_content(message)
-                .filter(|text| !text.trim().is_empty())
-            {
-                prior_assistant = Some(bounded_active_turn_text(&text));
-            }
-            continue;
-        }
-        if astra_turn_types::is_human_user_message(message) && prior_assistant.is_some() {
-            if let Some(text) = astra_turn_core::prompt_facing::extract_text_content(message)
-                .filter(|text| !text.trim().is_empty())
-            {
-                prior_user = Some(bounded_active_turn_text(&text));
-            }
-            break;
-        }
-    }
-
-    let (current_preview, current_truncated) = bounded_active_turn_text(&current_text);
+    let previous = previous_exchange(&messages[..current_index]);
+    let (current_preview, current_truncated) = message_preview(&current_text);
     let mut payload = json!({
         "schema": "active_turn_frame.v1",
         "instruction": ACTIVE_TURN_FRAME_INSTRUCTION,
         "latest_user_message_preview": current_preview,
         "latest_user_message_truncated": current_truncated,
         "canonical_source": "conversation_history",
-        "preview_limit_chars": ACTIVE_TURN_FRAME_MAX_CHARS,
+        "preview_limit_chars": MESSAGE_PREVIEW_MAX_CHARS,
     });
-    if let Some((prior_user, truncated)) = prior_user {
+    if let Some(text) = previous.user {
+        let (prior_user, truncated) = message_preview(&text);
         payload["immediate_prior_user_request_preview"] = Value::String(prior_user);
         payload["immediate_prior_user_request_truncated"] = Value::Bool(truncated);
     }
-    if let Some((prior_assistant, truncated)) = prior_assistant {
+    if let Some((_, text)) = previous.assistant {
+        let (prior_assistant, truncated) = message_preview(&text);
         payload["immediate_prior_assistant_response_preview"] = Value::String(prior_assistant);
         payload["immediate_prior_assistant_response_truncated"] = Value::Bool(truncated);
     }
@@ -4133,6 +4102,36 @@ mod context_cache_contract_tests {
         }));
         state.commit_volatile_attempt_lease();
         assert!(state.volatile_pending.is_empty());
+    }
+
+    #[test]
+    fn active_turn_frame_stops_at_unanswered_human_input() {
+        let image =
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
+        for (content, expected) in [
+            (json!([image]), None),
+            (
+                json!([image, {"type": "text", "text": "new task"}]),
+                Some("new task"),
+            ),
+        ] {
+            let messages = [
+                json!({"role": "user", "content": "old task"}),
+                json!({"role": "assistant", "content": "old reply"}),
+                json!({"role": "user", "content": content}),
+                json!({"role": "user", "content": "continue"}),
+            ];
+            let frame = active_turn_frame_payload(&messages, "continue").unwrap();
+            assert_eq!(
+                frame["immediate_prior_user_request_preview"].as_str(),
+                expected
+            );
+            assert!(
+                frame
+                    .get("immediate_prior_assistant_response_preview")
+                    .is_none()
+            );
+        }
     }
 
     #[test]

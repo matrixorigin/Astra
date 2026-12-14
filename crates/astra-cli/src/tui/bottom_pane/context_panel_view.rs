@@ -284,9 +284,17 @@ impl ContextPanelView {
 }
 
 impl BottomPaneView for ContextPanelView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/context")
+    }
+
+    fn command_title(&self, _width: usize) -> Option<ratatui::text::Line<'static>> {
+        Some(panel_view::title_line(&self.breakdown))
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        let inner_w = area.width.saturating_sub(2);
-        let inner_h = area.height.saturating_sub(2);
+        let inner_w = area.width;
+        let inner_h = area.height;
         self.last_inner_width.set(inner_w);
         self.last_viewport_rows.set(inner_h);
 
@@ -294,11 +302,11 @@ impl BottomPaneView for ContextPanelView {
         let total = panel_view::line_count_with(&self.breakdown, inner_w, state);
         let max_scroll = total.saturating_sub(inner_h);
         let scroll = self.scroll.min(max_scroll);
-        panel_view::render_with(&self.breakdown, area, buf, scroll, state);
+        panel_view::render_content(&self.breakdown, area, buf, scroll, state);
     }
 
     fn desired_height(&self, _width: u16) -> u16 {
-        panel_view::desired_height(&self.breakdown)
+        panel_view::desired_height(&self.breakdown).saturating_sub(2)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
@@ -587,7 +595,7 @@ mod tests {
     #[test]
     fn page_keys_jump_by_viewport_height() {
         let mut v = ContextPanelView::new(big_breakdown());
-        prime_viewport(&v, 80, 12); // 10 visible rows
+        prime_viewport(&v, 80, 12);
         let visible = v.last_viewport_rows.get();
         assert!(visible > 0);
         v.handle_key(press(KeyCode::PageDown));

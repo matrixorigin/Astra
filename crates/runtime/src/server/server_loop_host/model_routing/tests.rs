@@ -366,6 +366,7 @@ impl ModelService for Catalog {
             .unwrap()
             .values()
             .map(|model| ModelListItem {
+                supports_image_input: false,
                 supported_reasoning_efforts: None,
                 thinking_protocol: None,
                 offering_id: model.offering_id.clone(),

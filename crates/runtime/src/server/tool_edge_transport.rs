@@ -189,7 +189,10 @@ pub(crate) async fn execute_edge_bound(
 
     if durable_routing && let Some(dispatch) = edge_dispatch_service.as_deref() {
         match recover_edge_result(&request, binding, &plan, dispatch).await {
-            Ok(Some(result)) => return result,
+            Ok(Some(mut result)) => {
+                super::tool_transport_metadata::mark_receipt_reused(&mut result);
+                return result;
+            }
             Ok(None) => {}
             Err(reason) => {
                 diagnostics.push(format!("edge-dispatch: {reason}"));
@@ -553,14 +556,14 @@ async fn try_edge_websocket(
                     result = wait => result,
                     _ = token.cancelled() => {
                         // An observer must not cancel another owner's dispatch.
-                        return EdgeTransportAttempt::Delivered(cancelled_result().await);
+                        return EdgeTransportAttempt::Delivered(cancelled_result().await).into_replay();
                     }
                 }
             } else {
                 wait.await
             };
             return match result {
-                Ok(Some(result_json)) => receipts.deliver(&result_json),
+                Ok(Some(result_json)) => receipts.deliver(&result_json).into_replay(),
                 Ok(None) => {
                     EdgeTransportAttempt::TransportDisconnected("terminal result not received")
                 }
@@ -573,7 +576,7 @@ async fn try_edge_websocket(
         Ok(Some(astra_services::multi_agent::EdgeDirectDispatchAdmission::Terminal(
             result_json,
         ))) => {
-            return receipts.deliver(&result_json);
+            return receipts.deliver(&result_json).into_replay();
         }
         Ok(None) => {
             tracing::debug!(
@@ -730,6 +733,7 @@ async fn try_edge_websocket(
         edge_result.is_error,
         ToolTransportKind::EdgeWs,
         edge_result.tool_result_fields,
+        edge_result.duration_ms,
     ))
 }
 
@@ -1033,7 +1037,7 @@ async fn try_edge_dispatch(
     {
         Ok(astra_services::multi_agent::EdgeDispatchAdmission::Pending) => {}
         Ok(astra_services::multi_agent::EdgeDispatchAdmission::Terminal(result_json)) => {
-            return receipts.deliver(&result_json);
+            return receipts.deliver(&result_json).into_replay();
         }
         Err(astra_services::multi_agent::EdgeDispatchAdmissionError::Rejected(error)) => {
             return EdgeTransportAttempt::AdmissionRejected(error);
@@ -1254,6 +1258,15 @@ fn edge_cancellation_result(
     result
 }
 
+impl EdgeTransportAttempt {
+    fn into_replay(mut self) -> Self {
+        if let Self::Delivered(result) = &mut self {
+            super::tool_transport_metadata::mark_receipt_reused(result);
+        }
+        self
+    }
+}
+
 /// All durable reads for this invocation share the same receipt validation.
 struct EdgeDispatchReceipts<'a> {
     request: &'a ToolExecutionRequest,
@@ -1291,6 +1304,7 @@ impl EdgeDispatchReceipts<'_> {
             is_error,
             transport,
             result.tool_result_fields,
+            Some(result.duration_ms),
         ))
     }
 

@@ -57,6 +57,7 @@ pub(crate) fn genesis_execution() -> AdmittedModelExecution {
 }
 
 pub(crate) struct ServiceBackedOffering {
+    user_id: &'static str,
     execution: AdmittedModelExecution,
     calls: Mutex<Vec<(String, String)>>,
     authorized: AtomicBool,
@@ -64,7 +65,12 @@ pub(crate) struct ServiceBackedOffering {
 
 impl ServiceBackedOffering {
     pub(crate) fn new(execution: AdmittedModelExecution) -> Self {
+        Self::for_user(USER_ID, execution)
+    }
+
+    pub(crate) fn for_user(user_id: &'static str, execution: AdmittedModelExecution) -> Self {
         Self {
+            user_id,
             execution,
             calls: Mutex::new(Vec::new()),
             authorized: AtomicBool::new(true),
@@ -100,8 +106,8 @@ impl ModelService for ServiceBackedOffering {
             .unwrap()
             .push((user_id.clone(), offering_id.clone()));
         if self.authorized.load(Ordering::SeqCst)
-            && user_id == USER_ID
-            && offering_id == OFFERING_ID
+            && user_id == self.user_id
+            && offering_id == self.execution.offering_id
         {
             Ok(self.execution.clone())
         } else {

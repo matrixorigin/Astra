@@ -393,7 +393,17 @@ pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
         }
         StreamEvent::ContextWindowMeasured(tokens) => TuiAppEvent::ContextWindowMeasured(tokens),
         StreamEvent::RequestTokenUsage(usage) => TuiAppEvent::RequestTokenUsage(usage),
+        StreamEvent::RecoveredRequestContext { window, usage } => {
+            TuiAppEvent::RecoveredRequestContext { window, usage }
+        }
         StreamEvent::RuntimeFeedback(frame) => TuiAppEvent::ReportedRunUsage(frame.run_usage?),
+        StreamEvent::RecoveredAnswer {
+            model_item_id,
+            text,
+        } => TuiAppEvent::RecoveredAnswer {
+            model_item_id,
+            text,
+        },
         StreamEvent::Token {
             model_item_id,
             text,
@@ -541,6 +551,15 @@ pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
             TuiAppEvent::PermissionAutoApproved { tool, reason }
         }
         StreamEvent::ExplainAnalyze(event) => TuiAppEvent::ExplainAnalyze(event),
+        StreamEvent::ExplainAnalyzeRecovery {
+            run_id,
+            events,
+            complete,
+        } => TuiAppEvent::ExplainAnalyzeRecovery {
+            run_id,
+            events,
+            complete,
+        },
         StreamEvent::ExplainAnalyzeSnapshot {
             events,
             delivery_degraded,

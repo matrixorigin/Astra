@@ -61,6 +61,7 @@ async fn committed_terminal_guidance_withholding_survives_late_physical_completi
     digest.update(b"astra.run-terminal-transcript.v1\0");
     digest.update(0_u64.to_be_bytes());
     let receipt = CanonicalRunTerminalReceipt {
+        context_compaction: None,
         schema_version: 1,
         user_id: fixture.user_id.clone(),
         session_id: fixture.session_id.clone(),

@@ -1,6 +1,6 @@
 //! Plan-mode UI helpers extracted from `event_loop.rs`.
 //!
-//! Handles plan-mode transition notices, explicit `/plan <goal>` parsing,
+//! Handles plan-mode transition notices, explicit `/plan [goal]` parsing,
 //! and UI snapshotting when entering/exiting plan mode.
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,13 +56,10 @@ pub(crate) fn commit_plan_transition_notice(
     }
 }
 
+/// An empty goal requests a plan for the current task and still starts a turn.
 pub(crate) fn slash_plan_goal(text: &str) -> Option<&str> {
-    let rest = text.trim().strip_prefix("/plan")?;
-    if !rest.is_empty() && !rest.chars().next().is_some_and(char::is_whitespace) {
-        return None;
-    }
-    let goal = rest.trim();
-    (!goal.is_empty()).then_some(goal)
+    let (root, goal) = super::slash_dispatch::resolved_slash(text);
+    (root == "/plan").then_some(goal)
 }
 
 #[cfg(test)]
@@ -70,10 +67,14 @@ mod tests {
     use super::slash_plan_goal;
 
     #[test]
-    fn inline_plan_goal_requires_an_exact_command_token() {
+    fn inline_plan_goal_uses_the_registered_command_or_a_unique_prefix() {
         assert_eq!(slash_plan_goal("/plan ship it"), Some("ship it"));
         assert_eq!(slash_plan_goal("  /plan   ship it  "), Some("ship it"));
-        assert_eq!(slash_plan_goal("/plan"), None);
+        assert_eq!(slash_plan_goal("/plan"), Some(""));
+        assert_eq!(slash_plan_goal(" /pla "), Some(""));
+        assert_eq!(slash_plan_goal("/pla\tship it"), Some("ship it"));
+        assert_eq!(slash_plan_goal("//plan ship it"), None);
+        assert_eq!(slash_plan_goal("plan ship it"), None);
         assert_eq!(slash_plan_goal("/planner ship it"), None);
     }
 }

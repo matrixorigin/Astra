@@ -4,6 +4,9 @@
 //! the model should keep a stable tool surface for exploration, while
 //! implementation side effects are denied at execution/admission time.
 
+use astra_turn_types::agent_tool_contract::{
+    AgentAction, AgentFanoutAction, agent_action_from_args, agent_fanout_action_from_args,
+};
 use serde_json::Value;
 
 /// Whether `tool_name` is a plan-control tool that must always remain callable.
@@ -19,6 +22,13 @@ fn is_plan_internal_authoring_tool(tool_name: &str, args: &Value) -> bool {
     }
 
     match tool_name {
+        // Result collection can acknowledge an existing delivery. Keep the
+        // normal inbox and ownership gates, without permitting new work.
+        "agent" => matches!(agent_action_from_args(args), Ok(AgentAction::GetResult)),
+        "agent_fanout" => matches!(
+            agent_fanout_action_from_args(args),
+            Ok(AgentFanoutAction::GetResults)
+        ),
         "memory" => matches!(
             args.get("action").and_then(Value::as_str),
             Some("recall" | "expand" | "profile" | "remember" | "update")
@@ -111,6 +121,9 @@ mod tests {
     #[test]
     fn plan_mode_blocks_external_mutations_but_allows_plan_internal_authoring() {
         for (tool, args) in [
+            ("agent", json!({"action":"spawn"})),
+            ("agent", json!({"action":"send_message"})),
+            ("agent_fanout", json!({"action":"stop_group"})),
             ("write_file", json!({"path": "plan.txt", "content": "x"})),
             (
                 "str_replace",
@@ -133,6 +146,12 @@ mod tests {
         }
 
         for (tool, args) in [
+            ("agent", json!({"action":"list"})),
+            ("agent", json!({"action":"get_result", "agent_id":"child"})),
+            (
+                "agent_fanout",
+                json!({"action":"get_results","group_id":"group"}),
+            ),
             ("read_file", json!({"path": "src/lib.rs"})),
             ("grep", json!({"pattern": "needle", "path": "src"})),
             ("glob", json!({"pattern": "**/*.rs"})),

@@ -60,6 +60,13 @@ impl TurnContext {
 /// the bottom pane, the new loop handles scrollback.
 pub(crate) fn translate(ev: TuiAppEvent, ctx: TurnContext) -> Option<AppEvent> {
     match ev {
+        TuiAppEvent::RecoveredAnswer {
+            model_item_id,
+            text,
+        } => Some(AppEvent::wire(WireEvent::RecoveredAnswer {
+            model_item_id,
+            text,
+        })),
         TuiAppEvent::Token {
             model_item_id,
             text,
@@ -158,6 +165,15 @@ pub(crate) fn translate(ev: TuiAppEvent, ctx: TurnContext) -> Option<AppEvent> {
         TuiAppEvent::SystemWarning(msg) => Some(AppEvent::wire(WireEvent::SystemWarning(msg))),
         TuiAppEvent::SystemInfo(msg) => Some(AppEvent::wire(WireEvent::SystemInfo(msg))),
         TuiAppEvent::ExplainAnalyze(fact) => Some(AppEvent::wire(WireEvent::ExplainAnalyze(fact))),
+        TuiAppEvent::ExplainAnalyzeRecovery {
+            run_id,
+            events,
+            complete,
+        } => Some(AppEvent::wire(WireEvent::ExplainAnalyzeRecovery {
+            run_id,
+            events,
+            complete,
+        })),
         TuiAppEvent::ExplainAnalyzeSnapshot {
             events,
             delivery_degraded,
@@ -177,6 +193,7 @@ pub(crate) fn translate(ev: TuiAppEvent, ctx: TurnContext) -> Option<AppEvent> {
         | TuiAppEvent::ContextWindowEstimated(_)
         | TuiAppEvent::ContextSystemPromptTokens(_)
         | TuiAppEvent::ContextWindowMeasured(_)
+        | TuiAppEvent::RecoveredRequestContext { .. }
         | TuiAppEvent::RequestTokenUsage(_)
         | TuiAppEvent::ReportedRunUsage(_)
         | TuiAppEvent::RestoreInput(_)

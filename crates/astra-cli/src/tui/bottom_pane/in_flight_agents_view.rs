@@ -598,6 +598,10 @@ fn fanout_header(
 const PAGE_STEP: usize = 8;
 
 impl BottomPaneView for InFlightAgentsView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/agent")
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
         if area.height == 0 || area.width == 0 {
             return;

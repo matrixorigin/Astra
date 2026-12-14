@@ -409,7 +409,7 @@ impl From<ExitCode> for i32 {
 }
 
 fn maybe_load_project_instructions(state: &mut SessionState) {
-    state.project_instructions = discover_project_instructions();
+    state.project_instructions = discover_project_instructions().map(Into::into);
 }
 
 fn validated_cli_session_arg(session_id: &str) -> Result<&str, String> {
@@ -6193,7 +6193,8 @@ mod exit_code_tests {
                 run_id: Some("failed-root".into()),
                 failure_kind: Some(astra_core::ErrorKind::StreamTransport),
                 observed_run_terminal: Some(astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal {
-                canonical_context_cursor: None,
+                    canonical_context_cursor: None,
+                    last_request_context: None,
                     run_id: "failed-root".into(), owner_generation: Some(4),
                     status: astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus::Failed,
                     error: Some("provider stream stopped".into()),
@@ -8273,6 +8274,7 @@ mod one_shot_persistence_tests {
             deferred_tool_activations: Vec::new(),
             run_transcript_messages: Vec::new(),
             applied_user_intents: Vec::new(),
+            remote_guidance_projection: None,
         };
 
         let settlement = persist_headless_session_state(
@@ -8411,6 +8413,7 @@ mod one_shot_persistence_tests {
             deferred_tool_activations: Vec::new(),
             run_transcript_messages: Vec::new(),
             applied_user_intents: Vec::new(),
+            remote_guidance_projection: None,
         };
 
         let exit_code = finalize_one_shot_stream_result_with_request_lease(

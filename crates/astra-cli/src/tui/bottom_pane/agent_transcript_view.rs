@@ -1759,6 +1759,7 @@ fn project_durable_transcript(
                 id,
                 Arc::new(
                     crate::tui::history_cell::user::UserCell::new(item.content.clone())
+                        .with_image_count(item.image_count.unwrap_or_default())
                         .with_timestamp(item.created_at.clone()),
                 ),
                 1,
@@ -4444,6 +4445,7 @@ mod tests {
         astra_thin_client::SessionTranscriptPage {
             session_id: "session-1".into(),
             items: vec![astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: "session-1".into(),
                 item_seq: 7,
@@ -4463,6 +4465,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transcript_renders_image_only_user_input() {
+        let mut view = loading_view(100, 24);
+        let mut response = page();
+        let item = &mut response.items[0];
+        item.role = "user".into();
+        item.content.clear();
+        item.reasoning = None;
+        item.image_count = Some(2);
+        view.apply_page(response, true, AgentTranscriptSource::DurableServer);
+        assert!(rendered(&view).contains("2 images"));
+    }
+
     fn transcript_page_with_assistant_lines(
         count: i64,
     ) -> astra_thin_client::SessionTranscriptPage {
@@ -4470,6 +4485,7 @@ mod tests {
             session_id: "session-1".into(),
             items: (0..count)
                 .map(|item_seq| astra_thin_client::SessionTranscriptItem {
+                    image_count: None,
                     model_item_id: None,
                     session_id: "session-1".into(),
                     item_seq,
@@ -4981,6 +4997,7 @@ mod tests {
     fn durable_delegation_row_keeps_child_payload_out_of_parent_view() {
         let mut view = loading_view(100, 24);
         let item = |item_seq, role: &str, content: &str| astra_thin_client::SessionTranscriptItem {
+            image_count: None,
             model_item_id: None,
             session_id: "session-1".into(),
             item_seq,
@@ -5643,6 +5660,7 @@ mod tests {
             astra_thin_client::SessionTranscriptPage {
                 session_id: "session-1".into(),
                 items: vec![astra_thin_client::SessionTranscriptItem {
+                    image_count: None,
                     model_item_id: None,
                     session_id: "session-1".into(),
                     item_seq: 11,
@@ -6023,6 +6041,7 @@ mod tests {
                 session_id: "session-1".into(),
                 items: vec![
                     astra_thin_client::SessionTranscriptItem {
+                        image_count: None,
                         model_item_id: None,
                         session_id: "session-1".into(),
                         item_seq: 7,
@@ -6042,6 +6061,7 @@ mod tests {
                         created_at: "2026-07-12T00:00:00".into(),
                     },
                     astra_thin_client::SessionTranscriptItem {
+                        image_count: None,
                         model_item_id: None,
                         session_id: "session-1".into(),
                         item_seq: 8,
@@ -6063,6 +6083,7 @@ mod tests {
                         created_at: "2026-07-12T00:00:01".into(),
                     },
                     astra_thin_client::SessionTranscriptItem {
+                        image_count: None,
                         model_item_id: None,
                         session_id: "session-1".into(),
                         item_seq: 9,
@@ -6151,6 +6172,7 @@ mod tests {
                     source_event_id: &str,
                     evidence: astra_turn_types::AgentTranscriptEvidence| {
             astra_thin_client::SessionTranscriptItem {
+                image_count: None,
                 model_item_id: None,
                 session_id: "session-1".into(),
                 item_seq,
@@ -6217,6 +6239,7 @@ mod tests {
     #[test]
     fn durable_projection_retains_canonical_event_and_component_identity() {
         let items = vec![astra_thin_client::SessionTranscriptItem {
+            image_count: None,
             model_item_id: None,
             session_id: "session-1".into(),
             item_seq: i64::MAX,
@@ -6542,6 +6565,7 @@ mod tests {
                 session_id: "session-1".into(),
                 items: vec![
                     astra_thin_client::SessionTranscriptItem {
+                        image_count: None,
                         model_item_id: None,
                         session_id: "session-1".into(),
                         item_seq: -101,
@@ -6561,6 +6585,7 @@ mod tests {
                         created_at: "2026-07-12T00:00:00".into(),
                     },
                     astra_thin_client::SessionTranscriptItem {
+                        image_count: None,
                         model_item_id: None,
                         session_id: "session-1".into(),
                         item_seq: -102,

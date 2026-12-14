@@ -913,6 +913,7 @@ pub(super) async fn collect_response(
         let decoded = if route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses) {
             responses::collect_stream(
                 futures_util::stream::iter(chunks),
+                None,
                 &route,
                 false,
                 authorized_tool_names,

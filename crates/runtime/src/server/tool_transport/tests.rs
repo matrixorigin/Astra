@@ -123,6 +123,7 @@ struct StaticEdgeDispatch {
     return_result: bool,
     result_status: &'static str,
     terminal_admission_result: Option<String>,
+    retained: Option<astra_services::multi_agent::EdgeDispatchObservation>,
     wait_result_override: Option<String>,
     timeout_server_receipt:
         Option<astra_services::multi_agent::edge_dispatch::EdgeDispatchServerReceiptKind>,
@@ -153,6 +154,7 @@ impl Default for StaticEdgeDispatch {
             return_result: true,
             result_status: "completed",
             terminal_admission_result: None,
+            retained: None,
             wait_result_override: None,
             timeout_server_receipt: None,
             admission_error: None,
@@ -200,15 +202,24 @@ impl StaticEdgeDispatch {
                 edge_agent_id: request.executor.executor_id.clone(),
                 status: "completed".to_string(),
                 output: output.to_string(),
-                duration_ms: 0,
+                duration_ms: 12,
                 tool_result_fields: None,
             },
         );
+        let body = serde_json::to_string(&result).unwrap();
         Self {
             return_result: false,
-            terminal_admission_result: Some(
-                serde_json::to_string(&result).expect("terminal result fixture must serialize"),
-            ),
+            terminal_admission_result: Some(body.clone()),
+            retained: Some(astra_services::multi_agent::EdgeDispatchObservation {
+                edge_owner_user_id: request.user_id.clone(),
+                turn_chain_id: request.turn_chain_id.clone(),
+                request_id: plan.dispatch_request_id().into(),
+                edge_agent_id: request.executor.executor_id.clone(),
+                tool_name: Some(request.tool_name.clone()),
+                status: "completed".into(),
+                result_json: Some(body),
+                result_too_large: false,
+            }),
             ..Self::default()
         }
     }
@@ -479,6 +490,13 @@ impl astra_services::multi_agent::EdgeDispatchService for StaticEdgeDispatch {
         exact: Option<(&str, &str)>,
     ) -> Result<Vec<astra_services::multi_agent::EdgeDispatchObservation>, String> {
         self.inspection_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(row) = &self.retained {
+            assert_eq!(
+                exact,
+                Some((row.turn_chain_id.as_str(), row.request_id.as_str()))
+            );
+            return Ok(vec![row.clone()]);
+        }
         if self.inserted_identities.lock().unwrap().iter().any(|id| {
             id.user_id == user_id
                 && id.session_id == session_id
@@ -1429,7 +1447,7 @@ async fn boundary_execution_uses_frozen_route_without_recomputing() {
     let boundary = ToolRouteBoundary::new(request, ToolExecutionRouteKind::Unsupported);
 
     let result = service
-        .execute_boundary_with_cancel(&boundary, &local, None, None)
+        .execute_boundary_with_cancel(&boundary, &local, None, None, || {})
         .await;
 
     assert!(result.is_error, "{result:?}");
@@ -1790,10 +1808,12 @@ fn edge_bound_execution_plan_builds_dispatch_payload_and_delivery_metadata() {
         false,
         ToolTransportKind::EdgeLedger,
         None,
+        Some(19),
     );
     assert!(!result.is_error);
     assert_eq!(result.output, "ok");
     let metadata = result.metadata.expect("delivery metadata");
+    assert_eq!(metadata["edge_execution_ms"], 19);
     assert_eq!(metadata["workspace"]["kind"], "edge_workspace");
     assert_eq!(metadata["executor"]["kind"], "edge_agent");
     assert_eq!(metadata["executor"]["transport"], "edge_ledger");
@@ -2655,24 +2675,25 @@ async fn cloud_workspace_blocks_without_server_reroute() {
 async fn edge_offline_does_not_call_server_local() {
     let service = ToolExecutionService::new_for_test();
     let local = CountingLocalTransport::new();
-    let result = service
-        .execute(
-            request(
-                "bash",
-                WorkspaceBinding::edge_workspace(
-                    "MacBook Pro",
-                    "/Users/test/project",
-                    WorkspaceAuthority::ReadWrite,
-                ),
-                ExecutorBinding::edge_agent(
-                    "edge-macbook-1",
-                    "MacBook Pro",
-                    ToolTransportKind::EdgeWs,
-                    ExecutorStatus::Offline,
-                ),
-            ),
-            &local,
-        )
+    let request = request(
+        "bash",
+        WorkspaceBinding::edge_workspace(
+            "MacBook Pro",
+            "/Users/test/project",
+            WorkspaceAuthority::ReadWrite,
+        ),
+        ExecutorBinding::edge_agent(
+            "edge-macbook-1",
+            "MacBook Pro",
+            ToolTransportKind::EdgeWs,
+            ExecutorStatus::Offline,
+        ),
+    );
+    let boundary = ToolRouteBoundary::new(request, ToolExecutionRouteKind::EdgeBound);
+    let result: astra_tools::ToolResult = service
+        .execute_boundary_with_cancel(&boundary, &local, None, None, || {
+            panic!("Edge transport cannot report a local execution")
+        })
         .await;
 
     assert!(result.is_error, "{result:?}");
@@ -3606,6 +3627,13 @@ async fn concurrent_authorized_retries_only_reauthorize_the_durable_claimant() {
     for handle in handles {
         let result = handle.await.expect("authorized retry join");
         assert!(!result.is_error, "{result:?}");
+        let fields = result.metadata.as_ref().unwrap();
+        if result.output == "ledger-result" {
+            assert_eq!(fields["disposition"], "reused");
+            assert!(!fields.contains_key("edge_execution_ms"));
+        } else {
+            assert_eq!(fields["edge_execution_ms"], 3);
+        }
         outputs.push(result.output);
     }
     outputs.sort();
@@ -3946,21 +3974,27 @@ async fn terminal_durable_dispatch_replays_without_socket_redispatch() {
         &tool_request,
         "durable-result",
     ));
-    let service = ToolExecutionService::builder()
+    let connected = ToolExecutionService::builder()
         .edge_connection_pool(pool)
-        .edge_dispatch_service(dispatch)
+        .edge_dispatch_service(dispatch.clone())
         .build();
-    let result = service
-        .execute(tool_request, &CountingLocalTransport::new())
-        .await;
-
-    assert!(!result.is_error, "{result:?}");
-    assert_eq!(result.output, "durable-result");
-    assert!(
-        rx.try_recv().is_err(),
-        "terminal durable evidence must replay without crossing the socket boundary again"
-    );
-    assert_eq!(result.metadata.unwrap()["transport"], "edge_ledger");
+    let lost_route = ToolExecutionService::builder()
+        .edge_registry_service(Arc::new(StaticEdgeRegistry { agents: vec![] }))
+        .edge_dispatch_service(dispatch.clone())
+        .build();
+    for service in [connected, lost_route] {
+        let result = service
+            .execute(tool_request.clone(), &CountingLocalTransport::new())
+            .await;
+        assert!(!result.is_error, "{result:?}");
+        assert_eq!(result.output, "durable-result");
+        let fields = result.metadata.unwrap();
+        assert_eq!(fields["transport"], "edge_ledger");
+        assert_eq!(fields["disposition"], "reused");
+        assert!(!fields.contains_key("edge_execution_ms"));
+    }
+    assert!(rx.try_recv().is_err(), "a receipt must not dispatch again");
+    assert_eq!(dispatch.inspection_reads.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -4115,6 +4149,7 @@ async fn edge_ws_result_preserves_tool_result_fields() {
         other => panic!("expected tool request, got {other:?}"),
     };
     let mut fields = serde_json::Map::new();
+    fields.insert("edge_execution_ms".into(), serde_json::json!(9000));
     fields.insert("exit_code".to_string(), serde_json::json!(7));
     fields.insert(
         "result_class".to_string(),
@@ -4137,6 +4172,7 @@ async fn edge_ws_result_preserves_tool_result_fields() {
     assert!(result.is_error, "{result:?}");
     assert_eq!(result.output, "failed");
     let metadata = result.metadata.expect("edge ws metadata");
+    assert_eq!(metadata["edge_execution_ms"], 5);
     assert_eq!(metadata["transport"], "edge_ws");
     assert_eq!(metadata["exit_code"], 7);
     assert_eq!(metadata["result_class"], "execution_error");
@@ -5549,7 +5585,7 @@ async fn selected_offer_route_mismatch_blocks_execution_without_provider_fallbac
         ToolExecutionRouteKind::ServerRuntime,
     );
     let result = service
-        .execute_boundary_with_cancel(&boundary, &local, None, None)
+        .execute_boundary_with_cancel(&boundary, &local, None, None, || {})
         .await;
 
     assert!(result.is_error, "{result:?}");

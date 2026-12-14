@@ -78,6 +78,10 @@ pub(super) fn add_routes(router: Router<AppState>) -> Router<AppState> {
             post(session::session_handlers::attach_session_handler),
         )
         .route(
+            "/sessions/{session_id}/context:compact",
+            post(chat_handlers::compact_session_handler),
+        )
+        .route(
             "/sessions/{session_id}/context/segments:batchGet",
             post(session::session_handlers::get_session_segments_handler),
         )

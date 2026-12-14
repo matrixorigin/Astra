@@ -134,6 +134,10 @@ impl PtyAstra {
             .env("ASTRA_API_URL", api_url)
             .env("TERM", "xterm-256color")
             .env_remove("ASTRA_CLI_CREDENTIALS_DIR")
+            .env_remove("STY")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
+            .env_remove("WAYLAND_SOCKET")
             .env_remove("TMUX")
             .env_remove("ZELLIJ_SESSION_NAME")
             .envs(extra_env.iter().copied())
@@ -236,7 +240,7 @@ impl PtyAstra {
         self.wait_for_screen(&selected_row, UI_TRANSITION_TIMEOUT, |screen| {
             screen
                 .lines()
-                .any(|line| line.trim_start().starts_with('›') && line.contains(&selected_row))
+                .any(|line| panel_row(line).starts_with('›') && line.contains(&selected_row))
         });
         self.write(b"\r");
     }
@@ -248,7 +252,7 @@ impl PtyAstra {
         let selected = |screen: &str| {
             let lines: Vec<_> = screen.lines().collect();
             let header = lines.iter().rposition(|line| {
-                let line = line.trim_start();
+                let line = panel_row(line);
                 line.starts_with("Conversations") || line.starts_with("Agent runs")
             })?;
             lines[header + 1..].iter().rev().find_map(|line| {
@@ -492,9 +496,15 @@ fn required_live_env(name: &str) -> String {
         .unwrap_or_else(|| panic!("ignored live PTY journey requires {name}"))
 }
 
+// Ignore only the command panel's outer border. Keep row contents and
+// selection markers exact so a neighboring row can never satisfy the test.
+fn panel_row(line: &str) -> &str {
+    line.trim().trim_matches('│').trim()
+}
+
 fn selected_task_slot(screen: &str) -> Option<usize> {
     screen.lines().find_map(|line| {
-        let numbered = line.trim_start().strip_prefix('›')?.trim_start();
+        let numbered = panel_row(line).strip_prefix('›')?.trim_start();
         let (_, slot) = numbered.split_once(". slot ")?;
         slot.split_once(':')?.0.parse().ok()
     })
@@ -623,7 +633,7 @@ async fn completed_turn_does_not_restart_when_background_shell_finishes() {
             screen.contains("Latest output")
                 && screen
                     .lines()
-                    .any(|line| line.trim() == "background-task-finished")
+                    .any(|line| panel_row(line) == "background-task-finished")
                 && screen
                     .lines()
                     .any(|line| line.contains("Esc list") && !line.contains("S stop"))
@@ -1079,7 +1089,8 @@ async fn active_turn_guidance_preserves_order_and_steers_queued_turns() {
                 && screen
                     .lines()
                     .any(|line| line.starts_with('╭') && line.ends_with('╮'))
-                && screen.contains("Enter guide · Ctrl+Q queue")
+                && screen.contains("│↳ Message Astra")
+                && !screen.contains("Enter guide · Ctrl+Q queue")
         },
     );
     astra.record_frame("Queue and live composer");
@@ -1785,8 +1796,17 @@ async fn deferred_plan_keeps_later_guidance_behind_earlier_messages() {
         assert!(sent_rx.try_recv().is_err());
         astra.paste_and_submit("/plan inspect first");
         astra.wait_for("Plan queued behind earlier input", UI_TRANSITION_TIMEOUT);
-        astra.paste_and_submit("later question");
+        astra.write(b"\x1b[200~later question\x1b[201~");
         astra.wait_for("later question", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\r");
+        // The pending preview can fold this message behind earlier input.
+        // Wait for the composer to acknowledge submission and then verify the
+        // exact message and ordering using the requests and applied events.
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+        assert!(
+            sent_rx.try_recv().is_err(),
+            "later question overtook earlier guidance"
+        );
         assert!(
             permission_rx.try_recv().is_err(),
             "plan mode cannot overtake earlier guidance"
@@ -2144,6 +2164,18 @@ async fn active_model_picker_does_not_finalize_a_running_shell() {
     .unwrap();
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(home.path())
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    git(&["init", "--quiet"]);
+    std::fs::write(home.path().join("review file.txt"), "before\n").unwrap();
+    git(&["add", "--", "review file.txt"]);
+    std::fs::write(home.path().join("review file.txt"), "after\n").unwrap();
     let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Run the gated task.");
@@ -2151,6 +2183,53 @@ async fn active_model_picker_does_not_finalize_a_running_shell() {
     astra.write(b"\r");
     astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
     assert!(mock.tool_results().is_empty());
+    // Each command must remain local, even while a foreground tool holds
+    // the turn. Closing a panel must return to that same running shell.
+    for (command, title, close) in [
+        ("/help", "Featured", b"\x1b"),
+        ("/info", "System info", b"\x1b"),
+        ("/session", "Snapshot at turn start", b"\x1b"),
+        ("/config", "Settings · type to filter", b"\x1b"),
+        ("/context", "Tab focus", b"\x1b"),
+        ("/instructions", "Project Instructions", b"\x1b"),
+        ("/inspect state", "Runtime Inspector", b"\x1b"),
+        ("/allow rules", "Permission Rules", b"\x1b"),
+        ("/allow trace", "Permission Trace", b"\x1b"),
+        ("/mcp", "No MCP servers connected", b"\x1b"),
+        ("/worktrees", "Worktrees (", b"\x1b"),
+        ("/history", "Transcript · Root", b"\x0f"),
+        ("/diff unstaged \"review file.txt\"", "+after", b"\x1b"),
+    ] {
+        astra.paste_and_submit(command);
+        astra.wait_for(title, UI_TRANSITION_TIMEOUT);
+        if matches!(
+            command,
+            "/config" | "/session" | "/allow rules" | "/inspect state" | "/mcp"
+        ) {
+            astra.wait_for("Esc close", UI_TRANSITION_TIMEOUT);
+            astra.record_frame(&format!("Running tool with {command}"));
+        }
+        astra.write(close);
+        astra.wait_for_absent(title, UI_TRANSITION_TIMEOUT);
+        astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+        assert!(mock.tool_results().is_empty(), "{command}");
+        assert!(mock.cancellation_requests().is_empty(), "{command}");
+    }
+    astra.paste_and_submit("/stats");
+    astra.wait_for("╭─ /stats ─", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~cost\x1b[201~\r");
+    astra.wait_for("╭─ /stats cost ", UI_TRANSITION_TIMEOUT);
+    astra.record_frame("Running tool with statistics detail");
+    astra.write(b"\x1b");
+    astra.wait_for("╭─ /stats ─", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("╭─ /stats ", UI_TRANSITION_TIMEOUT);
+    disable_tips_in_settings(&mut astra, home.path());
+    astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+    astra.record_frame("Running tool after saving settings");
+    assert!(mock.tool_results().is_empty());
+    assert!(mock.cancellation_requests().is_empty());
+    assert_eq!(mock.received_requests().len(), 1);
     astra.paste_and_submit("/model");
     astra.wait_for("Select model", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b");
@@ -2606,7 +2685,7 @@ async fn guidance_releases_foreground_shell_and_reply_arrives_before_it_finishes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn active_plan_releases_only_the_current_foreground_tool_wait() {
+async fn active_plan_preserves_the_current_foreground_tool_wait() {
     use axum::{Json, extract::Path, routing::post};
     let _journey = pty_journey_lock().lock().await;
     let (permissions, mut permission_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2647,21 +2726,18 @@ async fn active_plan_releases_only_the_current_foreground_tool_wait() {
         .unwrap()
         .unwrap();
     assert_eq!(request["mode"], "plan");
-    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
-    while mock.tool_results().is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "plan request did not release the foreground wait\n{}",
-            astra.screen_diagnostic()
-        );
-        astra.receive(Duration::from_millis(25));
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        !home.path().join("release-background").exists(),
-        "the foreground process must still be running"
-    );
+    // Use another command as a round trip through the UI loop after the
+    // permission request. Neither command releases the foreground wait.
+    astra.paste_and_submit("/help");
+    astra.wait_for("Featured", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_absent("Featured", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Running Bash", UI_TRANSITION_TIMEOUT);
+    assert!(mock.tool_results().is_empty());
+    assert!(mock.cancellation_requests().is_empty());
     std::fs::write(home.path().join("release-background"), "go").unwrap();
+    astra.wait_for("Which option should I choose?", UI_TRANSITION_TIMEOUT);
+    assert!(!mock.tool_results().is_empty());
     astra.signal(nix::sys::signal::Signal::SIGHUP);
     assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
@@ -2709,6 +2785,366 @@ async fn sighup_during_an_active_turn_detaches_without_cancelling_the_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctrl_c_after_transport_disconnect_stops_the_observed_run() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    let _journey = pty_journey_lock().lock().await;
+    let attached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let observed = attached.clone();
+    let routes = axum::Router::new().route(
+        "/chat/runs/mock-run-1/stream",
+        axum::routing::get(move || async move {
+            observed.notify_one();
+            std::future::pending::<String>().await
+        }),
+    );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("keep this exact run");
+    tokio::time::timeout(UI_TRANSITION_TIMEOUT, attached.notified())
+        .await
+        .expect("original run reattached");
+    astra.wait_for("Reconnecting to the original task", UI_TRANSITION_TIMEOUT);
+    astra.write(&[0x03]);
+    astra.wait_for_screen(
+        "cancelled original run and available composer",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("Message Astra") && !mock.cancellation_requests().is_empty(),
+    );
+    assert_eq!(mock.cancellation_requests(), ["mock-run-1"]);
+    assert_eq!(mock.received_requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use astra_turn_types::tool_ledger_receipt::{ToolLedgerReceipt, ToolLedgerResultClassCounts};
+    use axum::routing::get;
+    let _journey = pty_journey_lock().lock().await;
+    let attached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let observed = attached.clone();
+    let root = get(move || {
+        let observed = observed.clone();
+        async move {
+            observed.notify_one();
+            let binding = serde_json::json!({
+                "type":"session_info","session_id":"mock-session","run_id":"mock-run-1"
+            });
+            let child = serde_json::json!({
+                "type":"approval_required", "session_id":"mock-child-session",
+                "run_id":"mock-child", "request_id":"old-approval"
+            });
+            let answer = serde_json::json!({
+                "type":"text_done","index":0,"run_id":"mock-run-1",
+                "full_text":"partial answer recovered"
+            });
+            let ledger = ToolLedgerReceipt::new(
+                "mock-run-1",
+                1,
+                2,
+                2,
+                0,
+                ToolLedgerResultClassCounts {
+                    succeeded: 2,
+                    ..Default::default()
+                },
+                2,
+                "a".repeat(64),
+                true,
+            );
+            ledger
+                .validate()
+                .expect("verified root tool ledger fixture");
+            let usage = serde_json::json!({
+                "type":"usage","usage_scope":"run_total","input_tokens":100000,"output_tokens":72
+            });
+            let context = serde_json::json!({
+                "type":"context_usage","input_tokens":88000,
+                "cached_input_tokens":0,"cache_creation_tokens":0,"output_tokens":60
+            });
+            let terminal = serde_json::json!({
+                "type":"run_finished","index":1,"run_id":"mock-run-1",
+                "status":"completed","owner_generation":1,"tool_ledger_receipt":ledger,
+                "last_request_context":{
+                    "window":{"used_tokens":88000,"limit_tokens":120000,"source":"provider_reported"},
+                    "request_identity":null
+                }
+            });
+            (
+                [("content-type", "text/event-stream")],
+                format!(
+                    "data: {binding}\n\ndata: {child}\n\ndata: {answer}\n\ndata: {usage}\n\ndata: {context}\n\ndata: {terminal}\n\n"
+                ),
+            )
+        }
+    });
+    let routes = axum::Router::new()
+        .route("/chat/runs/mock-run-1/stream", root)
+        .route(
+            "/chat/runs/mock-child",
+            get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("recover this same run");
+    tokio::time::timeout(UI_TRANSITION_TIMEOUT, attached.notified())
+        .await
+        .expect("the original run was observed after its stream disconnected");
+    astra.wait_for_screen(
+        "recovered answer, confirmed tool count, context and available composer",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("Message Astra")
+                && screen.contains("partial answer recovered")
+                && screen.contains("2 tools")
+                && screen.contains("ctx 88k / 120k")
+        },
+    );
+
+    let screen = astra.current_screen();
+    assert!(
+        !screen.contains("partialpartial answer recovered"),
+        "replayed answer must reconcile the rendered prefix\n{screen}"
+    );
+    assert_eq!(
+        mock.received_requests().len(),
+        1,
+        "do not submit the prompt again"
+    );
+    assert!(mock.cancellation_requests().is_empty());
+
+    astra.paste_and_submit("/context");
+    astra.wait_for_screen(
+        "recovered provider measurement and request lanes",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("88.0k used")
+                && screen.contains("fresh 88.0k")
+                && screen.contains("output 60")
+                && !screen.contains("current prompt")
+        },
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnected_child_approval_offers_an_actionable_stop_command() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::{
+        Json,
+        response::sse::{Event, Sse},
+        routing::get,
+    };
+    use futures_util::{StreamExt, stream};
+    let _journey = pty_journey_lock().lock().await;
+    let routes = axum::Router::new()
+        .route(
+            "/chat/runs/mock-run-1/stream",
+            get(|| async {
+                let binding = serde_json::json!({"type":"session_info","session_id":"mock-session","run_id":"mock-run-1"});
+                let request = serde_json::json!({
+                    "type":"approval_required","session_id":"mock-child-session",
+                    "run_id":"mock-child","request_id":"approval-before-tool"
+                });
+                let earlier = serde_json::json!({
+                    "type":"approval_required","session_id":"other-session",
+                    "run_id":"other-child","request_id":"other-approval"
+                });
+                let frames = stream::iter([binding, earlier, request])
+                    .map(|frame| Ok::<_, std::convert::Infallible>(Event::default().data(frame.to_string())))
+                    .chain(stream::pending());
+                Sse::new(frames)
+            }),
+        )
+        .route("/sessions/mock-session/runs", get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }))
+        .route("/chat/runs/other-child", get(std::future::pending::<String>))
+        .route(
+            "/chat/runs/mock-child",
+            get(|| async {
+                Json(serde_json::json!({
+                    "run_id":"mock-child","session_id":"mock-child-session",
+                    "status":"waiting","waiting_for":"tool_approval",
+                }))
+            }),
+        );
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Wait for the child");
+    astra.wait_for(
+        "child task is waiting for your approval",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.wait_for_screen(
+        "stop and resume commands",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            let text = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.contains("session cancel mock-session")
+                && text.contains("--resume mock-session")
+                && screen.contains("Message Astra")
+        },
+    );
+    assert!(mock.cancellation_requests().is_empty());
+    assert_eq!(mock.received_requests().len(), 1);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChildPrompt {
+    DuringDisconnect,
+    RepeatedDisconnects,
+    DuringGap,
+    AfterReadFailure,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnected_root_surfaces_child_input_across_disconnects() {
+    check_reconnected_child_prompt(ChildPrompt::DuringDisconnect).await;
+    check_reconnected_child_prompt(ChildPrompt::RepeatedDisconnects).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnected_quiet_root_recovers_child_input_after_a_gap_or_failed_read() {
+    check_reconnected_child_prompt(ChildPrompt::DuringGap).await;
+    check_reconnected_child_prompt(ChildPrompt::AfterReadFailure).await;
+}
+
+async fn check_reconnected_child_prompt(case: ChildPrompt) {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use axum::{
+        Json,
+        http::StatusCode,
+        response::{
+            IntoResponse,
+            sse::{Event, Sse},
+        },
+        routing::get,
+    };
+    use futures_util::{StreamExt, stream};
+    use serde_json::json;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    let _journey = pty_journey_lock().lock().await;
+    let attachments = Arc::new(AtomicUsize::new(0));
+    let streams = attachments.clone();
+    let current = attachments.clone();
+    let first_read = Arc::new(tokio::sync::Notify::new());
+    let read = first_read.clone();
+    let read_after_bind = Arc::new(AtomicBool::new(false));
+
+    // The child prompt never appears on the root stream. Wait for a tree
+    // read before the first interruption. Later attachments may fail immediately.
+    let run_stream = get(move || {
+        let first = streams.fetch_add(1, Ordering::SeqCst) == 0;
+        let read = read.clone();
+        async move {
+            let binding =
+                json!({"type":"session_info","session_id":"mock-session","run_id":"mock-run-1"});
+            let interruption = stream::once(async move {
+                if first {
+                    read.notified().await;
+                }
+                match (case, first) {
+                    (ChildPrompt::RepeatedDisconnects, _)
+                    | (ChildPrompt::DuringDisconnect, true) => {
+                        json!({
+                            "type":"error", "code":"stream_observation_interrupted",
+                            "error_kind":"stream_transport", "run_id":"mock-run-1"
+                        })
+                    }
+                    (ChildPrompt::DuringGap, _) => json!({
+                        "type":"stream_gap", "run_id":"mock-run-1", "dropped_event_count":1,
+                        "repair":"refresh_run_snapshot"
+                    }),
+                    _ => std::future::pending().await,
+                }
+            });
+            let events = stream::iter([binding])
+                .chain(interruption)
+                .chain(stream::pending())
+                .map(|frame| {
+                    Ok::<_, std::convert::Infallible>(Event::default().data(frame.to_string()))
+                });
+            Sse::new(events)
+        }
+    });
+    let tree = get(move || {
+        let count = current.load(Ordering::SeqCst);
+        let first = count > 0 && !read_after_bind.swap(true, Ordering::SeqCst);
+        if first {
+            first_read.notify_one();
+        }
+        async move {
+            if first && case == ChildPrompt::AfterReadFailure {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            let waiting = match case {
+                ChildPrompt::DuringDisconnect | ChildPrompt::RepeatedDisconnects => count > 1,
+                _ => count > 0 && !first,
+            };
+            let mut snapshot = json!({
+                "schema_version": astra_thin_client::SESSION_RUN_TREE_SCHEMA_VERSION,
+                "session_id": "mock-session", "snapshot_revision": if waiting { "waiting" } else { "running" },
+                "observed_at": "2026-12-11T00:00:00Z", "node_limit": 200, "truncated": false,
+                "runs": [{
+                    "run_id": "child", "root_run_id": "mock-run-1", "parent_run_id": "mock-run-1",
+                    "depth": 1, "status": if waiting { "waiting" } else { "running" },
+                    "waiting_for": waiting.then_some("user_input"),
+                    "run_event_high_watermark": 1, "total_tool_calls": 0,
+                    "available_actions": [], "created_at": "", "updated_at": ""
+                }],
+            });
+            if case == ChildPrompt::DuringGap && !waiting {
+                // A quiet tree has no fast poll. Only the gap signals a refresh.
+                snapshot["runs"] = json!([]);
+            }
+            Json(snapshot).into_response()
+        }
+    });
+    let routes = axum::Router::new()
+        .route("/chat/runs/mock-run-1/stream", run_stream)
+        .route("/sessions/mock-session/runs", tree);
+    let mock = MockLlmServer::start_with_routes(MockScenario::InterruptedStream, routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Wait for child input");
+    astra.wait_for_screen(
+        "child prompt and available composer",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("child task is waiting for your answer")
+                && screen.contains("Message Astra")
+        },
+    );
+    let count = attachments.load(Ordering::SeqCst);
+    match case {
+        ChildPrompt::RepeatedDisconnects => assert!(count >= 2),
+        ChildPrompt::DuringDisconnect => assert_eq!(count, 2),
+        _ => assert_eq!(count, 1),
+    }
+    assert!(mock.cancellation_requests().is_empty());
+    assert_eq!(mock.received_requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
     let _journey = pty_journey_lock().lock().await;
     let mock =
@@ -2743,7 +3179,7 @@ async fn ctrl_c_projects_stopping_until_a_slow_turn_settles() {
     assert_eq!(mock.received_requests()[0]["message"], message);
     astra.paste_and_submit("/session");
     astra.wait_for("Session ·", UI_TRANSITION_TIMEOUT);
-    astra.wait_for("session id", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Session ID", UI_TRANSITION_TIMEOUT);
     assert_eq!(
         mock.received_requests().len(),
         1,
@@ -2776,18 +3212,17 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
     let server = MockServer::start().await;
-    for (cursor, items, next, calls) in [
+    // Returning from details keeps the page and does not refetch it.
+    for (cursor, items, next) in [
         (
             None,
             serde_json::json!([{"memory_id":CURSOR, "memory_type":"working", "content":"current working note"}]),
             Some(CURSOR),
-            2,
         ),
         (
             Some(CURSOR),
             serde_json::json!([{"memory_id":"older", "memory_type":"working", "content":"older user memory"}]),
             None,
-            2,
         ),
     ] {
         let mut mock = Mock::given(method("GET"))
@@ -2801,7 +3236,7 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
         mock.respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "items":items,"next_cursor":next
         })))
-        .expect(calls)
+        .expect(1)
         .mount(&server)
         .await;
     }
@@ -3018,11 +3453,11 @@ async fn ctrl_o_round_trip_preserves_composer_draft_in_a_real_pty() {
     });
     astra.record_frame("Context inspector");
     astra.write(b"\x1b");
-    astra.wait_for_screen("chat restored after context", UI_TRANSITION_TIMEOUT, |screen| {
-        let note = screen.lines().position(|line| line.contains("Opened context panel"));
-        let prompt = screen.lines().position(|line| line.contains("Message Astra"));
-        matches!((note, prompt), (Some(note), Some(prompt)) if prompt > note && prompt - note <= 4)
-    });
+    astra.wait_for_screen(
+        "chat restored after context",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("Message Astra") && !screen.contains("Context · partial evidence"),
+    );
     astra.record_frame("Chat after closing context inspector");
     astra.paste_and_submit("/exit");
     let status = astra.wait_for_exit(Duration::from_secs(10));
@@ -3036,6 +3471,12 @@ async fn config_save_updates_composer_tips_in_the_current_terminal() {
     seed_trusted_workspace(home.path());
     let mut astra = PtyAstra::spawn(home.path(), "http://127.0.0.1:9");
     astra.wait_for("· Tip", UI_TRANSITION_TIMEOUT);
+    disable_tips_in_settings(&mut astra, home.path());
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+fn disable_tips_in_settings(astra: &mut PtyAstra, home: &std::path::Path) {
     astra.paste_and_submit("/config");
     astra.wait_for("Settings · type to filter", UI_TRANSITION_TIMEOUT);
     astra.write(b"tips");
@@ -3060,10 +3501,8 @@ async fn config_save_updates_composer_tips_in_the_current_terminal() {
                 .any(|line| line.contains("Message Astra") && !line.contains("· Tip"))
         },
     );
-    let config = std::fs::read_to_string(home.path().join(".astra/config/runtime.toml")).unwrap();
+    let config = std::fs::read_to_string(home.join(".astra/config/runtime.toml")).unwrap();
     assert!(config.contains("show_tips = false"));
-    astra.signal(nix::sys::signal::Signal::SIGHUP);
-    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3759,11 +4198,82 @@ async fn hidden_busy_followup_remains_queued_until_release(writer: bool) {
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn copy_uses_the_cleaned_ordinary_root_answer() {
+fn spawn_with_clipboard(
+    home: &std::path::Path,
+    api_url: &str,
+    command: &str,
+    script: &str,
+    ssh: bool,
+) -> PtyAstra {
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
+    PtyAstra::seed_standalone_profile(home);
+    let bin = home.join("clipboard-bin");
+    std::fs::create_dir(&bin).unwrap();
+    let clipboard = bin.join(command);
+    std::fs::write(&clipboard, script).unwrap();
+    std::fs::set_permissions(&clipboard, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
+            .unwrap();
+    PtyAstra::spawn_with_env(
+        home,
+        api_url,
+        "pty-journey-token",
+        &["--model", "mock-model"],
+        &[
+            ("PATH", path.as_os_str()),
+            ("WAYLAND_DISPLAY", OsStr::new("test")),
+            ("SSH_TTY", OsStr::new(if ssh { "/dev/pts/1" } else { "" })),
+        ],
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = spawn_with_clipboard(
+        home.path(),
+        &mock.base_url,
+        "wl-paste",
+        "#!/bin/sh\nexec /bin/sleep 10\n",
+        false,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"/");
+    astra.wait_for("Tab insert", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x16");
+    astra.wait_for_screen("pending paste with menu", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Tab insert") && screen.contains("Reading clipboard image")
+    });
+    astra.write(b"\x1b");
+    astra.wait_for_screen(
+        "draft after menu dismissal",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            !screen.contains("Tab insert")
+                && screen.contains("│› /")
+                && screen.contains("Reading clipboard image")
+        },
+    );
+    astra.write(b"\x1b");
+    astra.wait_for_screen("discarded draft", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Message Astra") && !screen.contains("Reading clipboard image")
+    });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_uses_the_cleaned_ordinary_root_answer() {
     let _journey = pty_journey_lock().lock().await;
     let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
         axum::Router::new(),
@@ -3773,29 +4283,12 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
     .unwrap();
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
-    PtyAstra::seed_standalone_profile(home.path());
-    let bin = home.path().join("clipboard-bin");
-    std::fs::create_dir(&bin).unwrap();
-    let clipboard = bin.join("wl-copy");
-    std::fs::write(
-        &clipboard,
-        "#!/bin/sh\nexec /bin/cat > \"$HOME/copied-answer\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&clipboard, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&inherited_path)))
-            .unwrap();
-    let mut astra = PtyAstra::spawn_with_env(
+    let mut astra = spawn_with_clipboard(
         home.path(),
         &mock.base_url,
-        "pty-journey-token",
-        &["--model", "mock-model"],
-        &[
-            ("PATH", path.as_os_str()),
-            ("WAYLAND_DISPLAY", OsStr::new("test")),
-        ],
+        "wl-copy",
+        "#!/bin/sh\nexec /bin/cat > \"$HOME/copied-answer\"\n",
+        false,
     );
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("Report the saved result.");
@@ -3812,6 +4305,97 @@ async fn copy_uses_the_cleaned_ordinary_root_answer() {
         std::fs::read(home.path().join("copied-answer")).unwrap(),
         b"Visible completed answer."
     );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let answer = "SSH 复制成功。";
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
+        axum::Router::new(),
+        "SSH 复制成功。<think>hidden</think>",
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    // A working remote desktop helper must not swallow the user's copy.
+    let mut astra = spawn_with_clipboard(
+        home.path(),
+        &mock.base_url,
+        "wl-copy",
+        "#!/bin/sh\nexec /bin/cat > \"$HOME/wrong-desktop\"\n",
+        true,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Report the saved result.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for(answer, UI_TRANSITION_TIMEOUT);
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    assert!(!astra.output.windows(5).any(|b| b == b"\x1b]52;"));
+    astra.paste_and_submit("/copy");
+    astra.wait_for("Sent to terminal clipboard", UI_TRANSITION_TIMEOUT);
+    let sequence = format!("\x1b]52;c;{}\x07", STANDARD.encode(answer));
+    let raw = String::from_utf8_lossy(&astra.output);
+    assert_eq!(raw.matches("\x1b]52;").count(), 1);
+    assert!(raw.contains(&sequence));
+    assert!(!home.path().join("wrong-desktop").exists());
+    let screen = astra.current_screen();
+    assert!(
+        !screen.contains("Copied the") && !screen.contains("hidden"),
+        "{screen}"
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compact_distinguishes_idle_command_feedback_from_a_running_turn() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _journey = pty_journey_lock().lock().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let routes = axum::Router::new().route(
+        "/sessions/mock-session/context:compact",
+        axum::routing::post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(serde_json::json!({
+                    "run_id": "manual-compact", "status": "unchanged",
+                    "tokens_before": 123, "tokens_after": 123, "messages_removed": 0,
+                    "canonical_context_cursor": null
+                }))
+            }
+        }),
+    );
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(routes)
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("no bound Server session", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Open a session.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("was not queued", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    astra.paste_and_submit("/compact");
+    astra.wait_for("Context already compact", UI_TRANSITION_TIMEOUT);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.received_requests().len(), 1);
+    assert!(mock.cancellation_requests().is_empty());
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
@@ -5253,9 +5837,9 @@ async fn ctrl_g_reopens_a_child_transcript_after_completion() {
     astra.write(b"\x1b");
     astra.wait_for_screen("return to selected run", UI_TRANSITION_TIMEOUT, |screen| {
         screen.contains("Last activity")
-            && screen.lines().any(|line| {
-                line.trim_start().starts_with('›') && line.contains("Mock child review")
-            })
+            && screen
+                .lines()
+                .any(|line| panel_row(line).starts_with('›') && line.contains("Mock child review"))
     });
     astra.write(b"\r");
     astra.wait_for("child_evidence_visible", UI_TRANSITION_TIMEOUT);
@@ -5550,7 +6134,10 @@ async fn new_plan_goal_keeps_prior_snapshot_as_reference() {
         let completed_turn = format!("turn {}", index + 1);
         // A streamed reply can appear while the composer still routes input as guidance.
         astra.wait_for_screen("plan turn settled", UI_TRANSITION_TIMEOUT, |screen| {
-            screen.contains(&completed_turn) && screen.contains("Ctrl+T tasks · / commands")
+            screen.contains(&completed_turn)
+                && screen.contains("│› Message Astra")
+                && !screen.contains("Working")
+                && !screen.contains("Ctrl+C to stop")
         });
     }
     astra.signal(nix::sys::signal::Signal::SIGHUP);

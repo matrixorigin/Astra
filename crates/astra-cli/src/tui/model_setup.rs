@@ -62,7 +62,9 @@ pub(crate) fn choices(
         })
         .unzip();
     pane.push_view(Box::new(
-        ListSelectionView::new(items, Some(title.into())).with_results(results),
+        ListSelectionView::new(items, Some(title.into()))
+            .with_command("/model")
+            .with_results(results),
     ));
 }
 
@@ -107,10 +109,12 @@ pub(crate) fn open(pane: &mut BottomPane, action: Action) {
         }];
         pane.push_view(Box::new(
             ListSelectionView::new(items, Some("Sign in to configure your models".into()))
+                .with_command("/model")
                 .with_results(vec![ViewResult::InsertCommand("/login".into())]),
         ));
         return;
     }
+
     pane.pending_model_setup_read = Some(action);
 }
 
@@ -325,6 +329,7 @@ fn model_form_with_values(
                 }))
             },
         )
+        .with_command("/model add")
         .with_initial_values(values)
         .while_valid(move || form_owner.is_current()),
     ));

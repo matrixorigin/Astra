@@ -1476,6 +1476,74 @@ pub struct JournalProducerScope {
     pub local_turn: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AppliedStreamUserIntent {
+    pub intent_id: String,
+    pub delivery: UserIntentDelivery,
+    pub status: UserIntentStatus,
+    pub event_index: usize,
+    pub content: String,
+}
+
+pub fn ordered_applied_user_intents(
+    intents: &[AppliedStreamUserIntent],
+) -> Vec<&AppliedStreamUserIntent> {
+    let mut ordered = intents.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|intent| intent.event_index);
+    let mut seen = std::collections::HashSet::new();
+    ordered
+        .into_iter()
+        .filter(|intent| {
+            intent.status == UserIntentStatus::Applied
+                && intent.delivery == UserIntentDelivery::GuideCurrentRun
+                && !intent.intent_id.trim().is_empty()
+                && !intent.content.trim().is_empty()
+                && seen.insert(intent.intent_id.as_str())
+        })
+        .collect()
+}
+
+/// A human opening can have no text. Only the root transcript's first row
+/// can establish an image opening, never later guidance or a background wake.
+pub fn opening_user_input<'a>(text: &'a str, transcript: &[serde_json::Value]) -> Option<&'a str> {
+    if !text.trim().is_empty() {
+        return Some(text);
+    }
+    transcript
+        .first()
+        .filter(|row| {
+            astra_turn_types::is_human_user_message(row)
+                && row["image_count"].as_u64().is_some_and(|count| count > 0)
+        })
+        .map(|_| "")
+}
+
+/// Preserve the opening even when only its images carry content.
+pub fn ordered_user_inputs(
+    opening: Option<&str>,
+    intents: &[AppliedStreamUserIntent],
+) -> Vec<String> {
+    opening
+        .into_iter()
+        .chain(
+            ordered_applied_user_intents(intents)
+                .into_iter()
+                .map(|intent| intent.content.trim()),
+        )
+        .map(str::to_owned)
+        .collect()
+}
+
+fn recorded_user_input(text: &str) -> Option<String> {
+    opening_user_input(text, &[]).map(|input| {
+        if journal_content_redact_enabled() {
+            journal_content_marker(input)
+        } else {
+            truncate(input, 500)
+        }
+    })
+}
+
 /// A single journal event (one line in the JSONL file).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JournalEvent {
@@ -1499,7 +1567,7 @@ pub struct JournalEvent {
     /// LLM model used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// User input text (for turn events).
+    /// Opening text for turn events. An image-only opening has empty text. A wake has no opening.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_input: Option<String>,
     /// Assistant response text (for turn events).
@@ -2932,7 +3000,7 @@ impl JournalWriter {
 pub struct LlmRoundRecord {
     pub purpose: InferencePurpose,
     pub ttft_ms: Option<u64>,
-    pub duration_ms: u64,
+    pub duration_ms: Option<u64>,
     /// Fresh input tokens for this provider call. Cache buckets are disjoint.
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
@@ -2961,7 +3029,7 @@ impl LlmRoundRecord {
         Self {
             purpose,
             ttft_ms: None,
-            duration_ms: 0,
+            duration_ms: None,
             prompt_tokens: 0,
             completion_tokens: 0,
             cache_read_tokens: 0,
@@ -3238,9 +3306,8 @@ impl TurnEventBuffer {
         }
         evt.agentic_step = r.agentic_step;
         evt.round = Some(self.round);
-        evt.offset_ms = Some(self.offset_ms().saturating_sub(r.duration_ms));
         evt.ttft_ms = r.ttft_ms;
-        evt.duration_ms = Some(r.duration_ms);
+        evt.duration_ms = r.duration_ms;
         evt.tokens_in = Some(r.prompt_tokens);
         evt.tokens_out = Some(r.completion_tokens);
         if r.cache_read_tokens > 0 {
@@ -3260,8 +3327,8 @@ impl TurnEventBuffer {
         // schema stores generic metadata plus token counters, so without
         // these bounded scalar fields a normal `llm_round` loses its duration
         // and TTFT and reflection cannot explain where a session spent time.
-        if r.duration_ms > 0 {
-            meta.insert("duration_ms".into(), serde_json::json!(r.duration_ms));
+        if let Some(duration_ms) = r.duration_ms {
+            meta.insert("duration_ms".into(), serde_json::json!(duration_ms));
         }
         if let Some(ttft_ms) = r.ttft_ms {
             meta.insert("ttft_ms".into(), serde_json::json!(ttft_ms));
@@ -6005,13 +6072,12 @@ impl JournalEvent {
         let mut evt = Self::base(JournalEventType::Turn, session_id);
         evt.turn = Some(turn);
         evt.model = model.map(|s| s.to_string());
-        if journal_content_redact_enabled() {
-            evt.user_input = Some(journal_content_marker(user_input));
-            evt.assistant_output = Some(journal_content_marker(assistant_output));
+        evt.user_input = recorded_user_input(user_input);
+        evt.assistant_output = Some(if journal_content_redact_enabled() {
+            journal_content_marker(assistant_output)
         } else {
-            evt.user_input = Some(truncate(user_input, 500));
-            evt.assistant_output = Some(truncate(assistant_output, 10000));
-        }
+            truncate(assistant_output, 10000)
+        });
         evt.tool_count = Some(tool_count);
         evt.tokens_in = Some(tokens_in);
         evt.tokens_out = Some(tokens_out);
@@ -6099,28 +6165,44 @@ impl JournalEvent {
         self
     }
 
-    /// Attach typed user intents that were applied while the run was active.
-    /// The top-level `user_input` remains the human-readable turn input; this
-    /// ledger preserves identity and delivery semantics for replay and audit.
-    pub fn with_applied_user_intents<'a, I>(mut self, intents: I) -> Self
-    where
-        I: IntoIterator<
-            Item = (
-                &'a str,
-                UserIntentDelivery,
-                UserIntentStatus,
-                usize,
-                &'a str,
-            ),
-        >,
-    {
+    /// Opening input followed by applied guidance, in durable event order.
+    pub fn user_inputs(&self) -> Vec<String> {
+        let intents = self
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("user_intents"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| match AppliedStreamUserIntent::deserialize(entry) {
+                Ok(intent) => Some(intent),
+                Err(error) => {
+                    tracing::warn!(%error, "ignored malformed session user intent");
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        ordered_user_inputs(self.user_input.as_deref(), &intents)
+    }
+
+    /// Complete the opening from the run-local transcript before recording guidance.
+    pub fn with_turn_inputs(
+        mut self,
+        transcript: &[serde_json::Value],
+        intents: &[AppliedStreamUserIntent],
+    ) -> Self {
+        if self.user_input.is_none() {
+            self.user_input = opening_user_input("", transcript).map(str::to_owned);
+        }
         let redacted = journal_content_redact_enabled();
         let events = intents
-            .into_iter()
-            .filter_map(|(intent_id, delivery, status, event_index, content)| {
-                let intent_id = intent_id.trim();
-                let content = content.trim();
-                if intent_id.is_empty() || content.is_empty() || status != UserIntentStatus::Applied
+            .iter()
+            .filter_map(|intent| {
+                let intent_id = intent.intent_id.trim();
+                let content = intent.content.trim();
+                if intent_id.is_empty()
+                    || content.is_empty()
+                    || intent.status != UserIntentStatus::Applied
                 {
                     return None;
                 }
@@ -6131,9 +6213,9 @@ impl JournalEvent {
                 };
                 Some(serde_json::json!({
                     "intent_id": intent_id,
-                    "delivery": delivery,
-                    "status": status,
-                    "event_index": event_index,
+                    "delivery": intent.delivery,
+                    "status": intent.status,
+                    "event_index": intent.event_index,
                     "content": content,
                 }))
             })
@@ -6166,11 +6248,7 @@ impl JournalEvent {
         let mut evt = Self::base(JournalEventType::TurnError, session_id);
         evt.turn = Some(turn);
         evt.model = model.map(|s| s.to_string());
-        if journal_content_redact_enabled() {
-            evt.user_input = Some(journal_content_marker(user_input));
-        } else {
-            evt.user_input = Some(truncate(user_input, 500));
-        }
+        evt.user_input = recorded_user_input(user_input);
         evt.error = Some(truncate(error, 500));
         evt.duration_ms = Some(duration_ms);
         evt
@@ -11711,7 +11789,7 @@ mod turn_event_buffer_tests {
     fn late_session_binding_retrofits_first_round_events() {
         let mut buf = TurnEventBuffer::begin_turn(None, 1);
         buf.record_llm_round(LlmRoundRecord {
-            duration_ms: 20,
+            duration_ms: Some(20),
             prompt_tokens: 100,
             completion_tokens: 10,
             ..LlmRoundRecord::new(InferencePurpose::PrimaryAgent)
@@ -11747,7 +11825,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-1"), 1);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
-            duration_ms: 500,
+            duration_ms: Some(500),
             prompt_tokens: 1000,
             completion_tokens: 200,
             cache_read_tokens: 0,
@@ -11766,7 +11844,7 @@ mod turn_event_buffer_tests {
 
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
-            duration_ms: 300,
+            duration_ms: Some(300),
             prompt_tokens: 2000,
             completion_tokens: 100,
             cache_read_tokens: 500,
@@ -11815,7 +11893,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-1"), 5);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(42),
-            duration_ms: 800,
+            duration_ms: Some(800),
             prompt_tokens: 3000,
             completion_tokens: 400,
             cache_read_tokens: 1000,
@@ -11880,7 +11958,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-embed"), 2);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(10),
-            duration_ms: 200,
+            duration_ms: Some(200),
             prompt_tokens: 100,
             completion_tokens: 20,
             cache_read_tokens: 0,
@@ -12013,7 +12091,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-turn"), 7);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
-            duration_ms: 500,
+            duration_ms: Some(500),
             prompt_tokens: 5000,
             completion_tokens: 200,
             cache_read_tokens: 0,
@@ -12043,7 +12121,7 @@ mod turn_event_buffer_tests {
         // Simulate a text-only response (0 tool calls)
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(48521),
-            duration_ms: 120000,
+            duration_ms: Some(120000),
             prompt_tokens: 24829,
             completion_tokens: 1281,
             cache_read_tokens: 0,
@@ -12077,7 +12155,7 @@ mod turn_event_buffer_tests {
         // Normal round
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(100),
-            duration_ms: 500,
+            duration_ms: Some(500),
             prompt_tokens: 10000,
             completion_tokens: 200,
             cache_read_tokens: 0,
@@ -12094,7 +12172,7 @@ mod turn_event_buffer_tests {
         // Tagged sub-call round
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
-            duration_ms: 0,
+            duration_ms: Some(0),
             prompt_tokens: 54000,
             completion_tokens: 500,
             cache_read_tokens: 0,
@@ -12158,7 +12236,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-rl"), 2);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(50),
-            duration_ms: 200,
+            duration_ms: Some(200),
             prompt_tokens: 8000,
             completion_tokens: 0,
             cache_read_tokens: 0,
@@ -12185,7 +12263,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-tb"), 5);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
-            duration_ms: 100,
+            duration_ms: Some(100),
             prompt_tokens: 128000,
             completion_tokens: 50,
             cache_read_tokens: 64000,
@@ -12216,7 +12294,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-flush"), 1);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: None,
-            duration_ms: 100,
+            duration_ms: Some(100),
             prompt_tokens: 500,
             completion_tokens: 50,
             cache_read_tokens: 0,
@@ -12260,7 +12338,7 @@ mod turn_event_buffer_tests {
         let mut buf = TurnEventBuffer::begin_turn(Some("sess-interrupted"), 1);
         buf.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(50),
-            duration_ms: 200,
+            duration_ms: Some(200),
             prompt_tokens: 1000,
             completion_tokens: 100,
             cache_read_tokens: 0,
@@ -13592,7 +13670,7 @@ mod turn_event_buffer_tests {
         let mut buf1 = TurnEventBuffer::begin_turn(Some("sess-e2e-turn"), 1);
         buf1.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(988),
-            duration_ms: 1831,
+            duration_ms: Some(1831),
             prompt_tokens: 9375,
             completion_tokens: 11,
             cache_read_tokens: 0,
@@ -13625,7 +13703,7 @@ mod turn_event_buffer_tests {
         let mut buf2 = TurnEventBuffer::begin_turn(Some("sess-e2e-turn"), 2);
         buf2.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(2388),
-            duration_ms: 3500,
+            duration_ms: Some(3500),
             prompt_tokens: 10070,
             completion_tokens: 30,
             cache_read_tokens: 0,
@@ -13641,7 +13719,7 @@ mod turn_event_buffer_tests {
         });
         buf2.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(1200),
-            duration_ms: 7121,
+            duration_ms: Some(7121),
             prompt_tokens: 19744,
             completion_tokens: 539,
             cache_read_tokens: 0,
@@ -13674,7 +13752,7 @@ mod turn_event_buffer_tests {
         let mut buf3 = TurnEventBuffer::begin_turn(Some("sess-e2e-turn"), 3);
         buf3.record_llm_round(LlmRoundRecord {
             ttft_ms: Some(21633),
-            duration_ms: 85243,
+            duration_ms: Some(85243),
             prompt_tokens: 21454,
             completion_tokens: 1347,
             cache_read_tokens: 0,

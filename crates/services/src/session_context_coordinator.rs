@@ -1118,7 +1118,7 @@ impl DatabaseSessionContextCoordinator {
                     "uncommitted Run input belongs to another Context".into(),
                 ));
             }
-            messages.push(serde_json::json!({"role":"user","content":input.original_input}));
+            messages.push(serde_json::json!({"role":"user","content":input.user_content()}));
         }
         if !pending.is_empty() {
             return Err(SessionContextCoordinatorError::NeedsRepair(

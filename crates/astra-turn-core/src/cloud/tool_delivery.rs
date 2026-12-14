@@ -47,6 +47,7 @@ fn terminal_tool_result(
 ) -> EdgeDeliveredToolResult {
     EdgeDeliveredToolResult {
         execution_completion: None,
+        reported_duration_ms: None,
         tool_call_id: String::new(),
         status: status.to_string(),
         tool_result_fields: Some(Map::from_iter([
@@ -214,6 +215,8 @@ impl EdgeToolRoundDelivery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeDeliveredToolResult {
     pub execution_completion: Option<astra_turn_types::task_resolution::ToolExecutionEvidenceRef>,
+    /// Executor-reported duration from the authenticated callback body.
+    pub reported_duration_ms: Option<u64>,
     pub tool_call_id: String,
     pub status: String,
     pub tool_result_fields: Option<Map<String, Value>>,
@@ -227,6 +230,7 @@ fn structured_tool_result(
     if let Some(side_effects_maybe) = timeout_side_effects_maybe {
         return EdgeDeliveredToolResult {
             execution_completion: None,
+            reported_duration_ms: None,
             tool_call_id: tool_call_id.to_string(),
             status: "timed_out".to_string(),
             tool_result_fields: Some(Map::from_iter([
@@ -258,6 +262,7 @@ fn structured_tool_result(
     else {
         return EdgeDeliveredToolResult {
             execution_completion: None,
+            reported_duration_ms: None,
             tool_call_id: tool_call_id.to_string(),
             status: "missing_ledger".to_string(),
             tool_result_fields: Some(Map::from_iter([
@@ -281,6 +286,7 @@ fn structured_tool_result(
         execution_completion: ledger_entry
             .and_then(|entry| entry.get("execution_completion"))
             .and_then(|reference| serde_json::from_value(reference.clone()).ok()),
+        reported_duration_ms: body.get("duration_ms").and_then(Value::as_u64),
         tool_call_id: tool_call_id.to_string(),
         status: body
             .get("status")
@@ -1283,9 +1289,10 @@ mod tests {
                     "request_id": "c_nested",
                     "status": "completed",
                     "output": "done",
-                    "duration_ms": 5,
+                    "duration_ms": 0,
                     "tool_result_fields": {
-                        "runtime_environment_advertisement": {"schema_version": 1}
+                        "runtime_environment_advertisement": {"schema_version": 1},
+                        "duration_ms": 999
                     }
                 }
             }),
@@ -1293,6 +1300,7 @@ mod tests {
 
         let delivery =
             wait_tool_result_ledger_for_tool(&ledger, uid, &tc, Duration::from_millis(60)).await;
+        assert_eq!(delivery.tool_results[0].reported_duration_ms, Some(0));
         let fields = delivery.tool_results[0]
             .tool_result_fields
             .as_ref()

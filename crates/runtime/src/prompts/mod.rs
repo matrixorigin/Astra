@@ -7,7 +7,6 @@
 mod context;
 mod system;
 
-pub use astra_prompts::extraction::{COMPACT_UNIFIED_PROMPT, parse_compact_response};
 pub use astra_prompts::memory_proto;
 pub use context::{
     CacheAwareEstimate, CompactConfig, CompactionTier, ContextBudget, ContextWindowPolicy,
@@ -17,8 +16,9 @@ pub use context::{
     estimate_tokens_cache_aware, estimate_tokens_cache_aware_split,
 };
 pub(crate) use context::{
-    MODEL_FRAMING_TOKENS, PER_MESSAGE_OVERHEAD, estimate_single_message_tokens,
-    estimate_wire_input_tokens, measured_prompt_tokens_from_manifest,
+    MODEL_FRAMING_TOKENS, PER_MESSAGE_OVERHEAD, estimate_message_batch_tokens,
+    estimate_single_message_tokens, estimate_wire_input_tokens,
+    measured_prompt_tokens_from_manifest,
 };
 pub use system::{
     CacheScope, DeferredToolsPromptBlock, PARALLEL_BATCHING_NUDGE_THRESHOLD, PromptOverrides,
@@ -100,9 +100,8 @@ mod tests {
             sections
                 .planning_protocol
                 .text
-                .contains("Discover before reading")
+                .contains("Discover unknown paths before reading")
         );
-        assert!(sections.planning_protocol.text.contains("Never guess"));
     }
 
     // ── Token estimation & context budget tests ──
@@ -184,7 +183,7 @@ mod tests {
             sections
                 .planning_protocol
                 .text
-                .contains("Executable acceptance")
+                .contains("verify the requested")
         );
     }
 }

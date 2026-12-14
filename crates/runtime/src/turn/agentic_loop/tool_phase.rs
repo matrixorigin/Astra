@@ -283,15 +283,10 @@ fn settled_round_has_failed_call(settled_tool_calls: &[ToolCallRecord]) -> bool 
 fn record_provider_round_observation(
     state: &mut AgenticLoopState,
     turn_result: &super::host::HostTurnResult,
-    duration_ms: u64,
+    duration_ms: Option<u64>,
     tool_calls_returned: u32,
     tool_call_names: Vec<String>,
 ) {
-    let start_offset_ms = state
-        .turn_event_buffer
-        .as_ref()
-        .map(|buffer| buffer.offset_ms().saturating_sub(duration_ms))
-        .unwrap_or_default();
     state.push_recent_round(super::host::RecentRoundSummary {
         qualified_usage: turn_result.accum.qualified_usage,
         purpose: state.inference_purpose,
@@ -305,7 +300,6 @@ fn record_provider_round_observation(
         completion_tokens: turn_result.accum.completion_tokens,
         tool_calls_returned,
         tool_call_names,
-        start_offset_ms,
         duration_ms,
         finish_reason: Some(
             super::host::synthesise_finish_reason(None, tool_calls_returned > 0).to_string(),
@@ -1394,7 +1388,7 @@ async fn settle_text_only_provider_attempts<H: AgenticLoopHost>(
 fn record_text_only_provider_round(
     state: &mut AgenticLoopState,
     turn_result: &super::host::HostTurnResult,
-    duration_ms: u64,
+    duration_ms: Option<u64>,
     tool_records: Vec<ToolCallRecord>,
 ) {
     let (tool_calls_returned, tool_call_names) =
@@ -1436,6 +1430,21 @@ fn record_text_only_provider_round(
     }
 }
 
+fn observed_tool_execution_ms(
+    records: &[astra_services::session_journal::ToolCallRecord],
+    attempted_calls: usize,
+) -> Option<u64> {
+    if records.len() < attempted_calls || records.iter().any(|record| record.outcome_is_unknown()) {
+        return None;
+    }
+    Some(
+        records
+            .iter()
+            .filter(|record| record.was_executed())
+            .fold(0_u64, |total, record| total.saturating_add(record.ms)),
+    )
+}
+
 pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
     host: &'a mut H,
     state: &'a mut AgenticLoopState,
@@ -1447,7 +1456,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
     // Keep one borrowed execution body, with the same cancellation/drop owner.
     Box::pin(async move {
         let TurnExecutionPhase {
-            llm_wall_start,
+            llm_elapsed_ms,
             turn_result,
         } = phase;
         let mut edge_tool_round = Vec::new();
@@ -1488,7 +1497,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 finish_reason.as_deref(),
             )
             .await?;
-            let provider_round_duration_ms = prep.turn_start_time.elapsed().as_millis() as u64;
+            let provider_round_duration_ms = llm_elapsed_ms;
             let tool_records = state.stall.tool_call_records[records_start..].to_vec();
             record_text_only_provider_round(
                 state,
@@ -1599,7 +1608,12 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 ignored_rounds = state.budget_wrapup_ignored_rounds,
                 "budget wrapup ignored after lockout — aborting turn",
             );
-            observe_turn_end_without_tools(state, prep.turn_start_time, turn_result.ttft_ms);
+            observe_turn_end_without_tools(
+                state,
+                prep.turn_start_time,
+                llm_elapsed_ms,
+                turn_result.ttft_ms,
+            );
             state.step_recorder.end_turn(false);
             return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
         }
@@ -1629,7 +1643,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         // accepted. Record it before executing any requested tool so an
         // introspection call in this very batch can inspect the round that asked
         // for it, without claiming that any tool outcome already exists.
-        let provider_round_duration_ms = prep.turn_start_time.elapsed().as_millis() as u64;
+        let provider_round_duration_ms = llm_elapsed_ms;
         record_provider_round_observation(
             state,
             &turn_result,
@@ -1712,6 +1726,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &mut state.stall.events,
             &mut state.turn_guard,
         );
+        let attempted_tool_count = attempted_logical_calls.len();
 
         let valid_tool_names = host.valid_tool_names().clone();
         let deferred_tool_names = host.deferred_tool_names();
@@ -1794,9 +1809,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         for record in &mut state.stall.tool_call_records[round_records_start..evo_records_before] {
             if record.round.is_none() {
                 record.round = Some(obs_llm_round);
-            }
-            if record.start_offset_ms.is_none() {
-                record.start_offset_ms = Some(tool_record_turn_start.elapsed().as_millis() as u64);
             }
         }
         let transcript_append_start = state.messages.len();
@@ -2010,9 +2022,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                     rec.batch_id = Some(format!("edge-b-{obs_llm_round}-{batch}"));
                     rec.parallel = Some(true);
                 }
-                if rec.start_offset_ms.is_none() {
-                    rec.start_offset_ms = Some(tool_record_turn_start.elapsed().as_millis() as u64);
-                }
             }
             new_records.to_vec()
         };
@@ -2021,6 +2030,9 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             .runtime_policy_evaluation
             .preflight_history(state.stall.tool_call_records.len())
             .err();
+        if let Some(error) = policy_history_error {
+            super::execution_phase::reset_unavailable_policy(state, error);
+        }
         let verification_error = state
             .stall
             .verification_frontier
@@ -2118,9 +2130,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         }
         match verification_error
             .is_none()
-            .then_some(())
-            .filter(|_| policy_history_error.is_none())
-            .is_some()
             .then(|| canonical_work_settlement_boundary(&round_tool_calls, &new_tool_results))
             .flatten()
         {
@@ -2168,12 +2177,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             state.step_recorder.end_turn(false);
             return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
         }
-        if let Some(error) = policy_history_error {
-            super::execution_phase::finish_unavailable_policy(state, error);
-            state.step_recorder.end_turn(false);
-            return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
-        }
-
         if matches!(
             admitted_tool_call_control,
             super::host::AdmittedToolCallControl::PermissionModePending
@@ -2477,15 +2480,15 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             state.telemetry.observability_session.as_ref(),
         ) {
             let total_ms = prep.turn_start_time.elapsed().as_millis() as u64;
-            let ctx_asm_ms = (llm_wall_start - prep.turn_start_time).as_millis() as u64;
-            let tool_exec_ms: u64 = edge_tool_round.iter().map(|e| e.duration_ms).sum();
+            let tool_exec_ms = observed_tool_execution_ms(
+                &state.stall.tool_call_records[round_records_start..],
+                attempted_tool_count,
+            );
             let timing = crate::observability::TurnTiming {
                 turn: session_turn_number(state),
-                context_assembly_ms: ctx_asm_ms,
-                ttft_ms: turn_result.ttft_ms.unwrap_or(0),
-                llm_total_ms: total_ms
-                    .saturating_sub(ctx_asm_ms)
-                    .saturating_sub(tool_exec_ms),
+                context_assembly_ms: None,
+                ttft_ms: turn_result.ttft_ms,
+                llm_total_ms: llm_elapsed_ms,
                 tool_execution_ms: tool_exec_ms,
                 total_ms,
             };
@@ -2493,10 +2496,10 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 target: "astra_timing",
                 session_turn = timing.turn,
                 total_ms = timing.total_ms,
-                ctx_assembly_ms = timing.context_assembly_ms,
-                ttft_ms = timing.ttft_ms,
-                llm_ms = timing.llm_total_ms,
-                tool_exec_ms = timing.tool_execution_ms,
+                ctx_assembly_ms = ?timing.context_assembly_ms,
+                ttft_ms = ?timing.ttft_ms,
+                llm_ms = ?timing.llm_total_ms,
+                tool_exec_ms = ?timing.tool_execution_ms,
                 "turn completed"
             );
             let mut session_guard = astra_core::sync_poison::recover_rwlock_write(session);
@@ -2513,21 +2516,24 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
 
         let policy_subject = host.runtime_policy_subject(state);
         let mut policy_state = std::mem::take(&mut state.stall.runtime_policy_evaluation);
-        let policy_update = crate::turn::runtime_policy::evaluate_tool_boundary_with_thresholds(
-            &mut policy_state,
-            policy_subject,
-            &state.stall.tool_call_records,
-            state.llm_rounds_completed,
-            state.evaluation_thresholds,
-            state.turn_guard.recovery_evidence(),
-        );
+        let policy_update = if policy_history_error.is_none() {
+            crate::turn::runtime_policy::evaluate_tool_boundary_with_thresholds(
+                &mut policy_state,
+                policy_subject,
+                &state.stall.tool_call_records,
+                state.llm_rounds_completed,
+                state.evaluation_thresholds,
+                state.turn_guard.recovery_evidence(),
+            )
+        } else {
+            Ok(None)
+        };
         state.stall.runtime_policy_evaluation = policy_state;
         let policy_update = match policy_update {
             Ok(update) => update,
             Err(error) => {
-                super::execution_phase::finish_unavailable_policy(state, error);
-                state.step_recorder.end_turn(false);
-                return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
+                super::execution_phase::reset_unavailable_policy(state, error);
+                None
             }
         };
         if let Some(policy_feedback) = policy_update {
@@ -2593,6 +2599,31 @@ mod tests {
         MockHost, make_edge_tool, make_state, text_result,
     };
     use crate::turn::agentic_loop::host::{build_introspect_snapshot, introspect_token_pressure};
+
+    #[test]
+    fn observed_tool_timing_includes_server_calls_and_preserves_unknown_outcomes() {
+        let completed = ToolCallRecord {
+            name: "server-read".into(),
+            ok: true,
+            ms: 800,
+            ..Default::default()
+        };
+        let edge = ToolCallRecord {
+            name: "edge-read".into(),
+            ok: true,
+            ms: 900,
+            ..Default::default()
+        };
+        let records = [completed.clone(), edge];
+        assert_eq!(observed_tool_execution_ms(&records, 2), Some(1_700));
+        assert_eq!(observed_tool_execution_ms(&records, 3), None);
+        let unknown = ToolCallRecord {
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Unknown),
+            ..completed
+        };
+        assert_eq!(observed_tool_execution_ms(&[unknown], 1), None);
+        assert_eq!(observed_tool_execution_ms(&[], 0), Some(0));
+    }
 
     #[test]
     fn tool_group_budget_counts_json_expansion_and_reserves_results() {
@@ -3746,11 +3777,9 @@ mod tests {
         let snapshot = build_introspect_snapshot(&state, "turn-start lifecycle".to_string(), None);
         assert_eq!(snapshot.lifecycle_summary, "turn-start lifecycle");
         assert_eq!(snapshot.step_latency.len(), 1);
-        assert_eq!(
-            snapshot.step_latency[0].first_tool_name.as_deref(),
-            Some("bash")
-        );
-        assert_eq!(snapshot.step_latency[0].tool_execution_ms, 8);
+        assert_eq!(snapshot.step_latency[0].first_tool_name, None);
+        assert_eq!(snapshot.step_latency[0].pre_tool_wait_ms, None);
+        assert_eq!(snapshot.step_latency[0].tool_execution_ms, Some(8));
         assert_eq!(
             snapshot.step_latency[0].terminal_event_kind.as_deref(),
             Some("StepIncomplete")
@@ -3857,11 +3886,11 @@ mod tests {
             &mut host,
             &state,
             &[json!({
-                "id":"call-reflect", "type":"function", "function":{"name":"reflect", "arguments":"{\"facet\":\"errors\"}"}
+                "id":"call-reflect", "type":"function", "function":{"name":"reflect", "arguments":"{\"facet\":\"errors\",\"horizon\":\"now\"}"}
             })],
         );
         let result = executor
-            .execute_with_metadata("reflect", &json!({"facet":"errors"}))
+            .execute_with_metadata("reflect", &json!({"facet":"errors","horizon":"now"}))
             .await;
         assert!(!result.is_error, "{result:?}");
         assert!(
@@ -3888,7 +3917,7 @@ mod tests {
         })];
         let (count, names) = provider_tool_call_facts(&turn_result.accum.tool_calls);
 
-        record_provider_round_observation(&mut state, &turn_result, 9, count, names);
+        record_provider_round_observation(&mut state, &turn_result, Some(9), count, names);
         let snapshot = build_introspect_snapshot(&state, String::new(), None);
 
         assert_eq!(snapshot.recent_rounds.len(), 1);
@@ -4064,7 +4093,7 @@ mod tests {
             ..Default::default()
         };
 
-        record_text_only_provider_round(&mut state, &turn_result, 7, vec![rejected]);
+        record_text_only_provider_round(&mut state, &turn_result, Some(7), vec![rejected]);
 
         assert_eq!(state.recent_rounds.len(), 1);
         assert_eq!(state.recent_rounds[0].tool_calls_returned, 1);

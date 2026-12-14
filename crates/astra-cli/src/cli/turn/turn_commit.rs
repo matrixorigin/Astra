@@ -602,9 +602,13 @@ fn extend_runtime_sidecar_events(
     }
 }
 
-fn local_tool_observability_is_complete(result: &StreamResult) -> bool {
+pub(crate) fn local_tool_observability_is_complete(result: &StreamResult) -> bool {
     !result.tool_record_coverage_partial
         && (result.tool_calls_count == 0 || !result.tool_call_records.is_empty())
+        && result
+            .tool_call_records
+            .iter()
+            .all(|record| !record.outcome_is_unknown())
 }
 
 fn build_primary_turn_event(
@@ -621,12 +625,11 @@ fn build_primary_turn_event(
     // post-commit worker enriches them after the primary turn is durable.
     let turn_observability_events = std::mem::take(&mut result.turn_observability_events);
 
-    let effective_user_input = result.effective_user_input(line);
     let mut turn_event = session_journal::JournalEvent::turn(
         state.session_id.as_deref(),
         state.turn,
         astra_core::model_override::normalize_model_override(state.model.as_deref()),
-        &effective_user_input,
+        line,
         &result.full_text,
         result.tool_calls_count,
         result.prompt_tokens,
@@ -652,16 +655,10 @@ fn build_primary_turn_event(
     // authority alongside any local detail window so offline journal tools do
     // not silently turn remote failures into successes.
     result.apply_canonical_tool_outcomes(&mut turn_event);
-    turn_event =
-        turn_event.with_applied_user_intents(result.applied_user_intents.iter().map(|intent| {
-            (
-                intent.intent_id.as_str(),
-                intent.delivery,
-                intent.status,
-                intent.event_index,
-                intent.content.as_str(),
-            )
-        }));
+    turn_event = turn_event.with_turn_inputs(
+        &result.run_transcript_messages,
+        &result.applied_user_intents,
+    );
 
     turn_event.llm_rounds = result.llm_rounds;
     if local_tool_observability_is_complete(result) {
@@ -672,9 +669,6 @@ fn build_primary_turn_event(
             .map(|record| record.ms)
             .sum();
         turn_event.total_tool_ms = Some(tool_ms);
-        if let Some(duration) = turn_event.duration_ms {
-            turn_event.total_llm_ms = Some(duration.saturating_sub(tool_ms));
-        }
     }
     if let Some(interruption) = result.interruption.as_ref() {
         turn_event.metadata = Some(merge_interruption_metadata(
@@ -849,6 +843,13 @@ pub(super) mod tests {
         .with_producer_scope(Some("server-run"))
     }
 
+    // Parallel account tests can rebind the process owner after the writer opens.
+    fn journal_events(state: &SessionState) -> Vec<session_journal::JournalEvent> {
+        let writer = state.journal.as_ref().expect("session journal");
+        session_journal::read_journal_for_owner(writer.owner_scope(), writer.session_id())
+            .expect("read the writer's journal")
+    }
+
     fn commit_primary_and_project_sidecars(
         state: &mut SessionState,
         line: &str,
@@ -947,6 +948,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn journal_does_not_infer_model_time_from_parallel_tool_durations() {
+        let state = SessionState {
+            turn: 1,
+            ..Default::default()
+        };
+        let mut result = crate::tests::stub_stream_result("done");
+        result.tool_calls_count = 2;
+        result.tool_call_records = ["read_file", "grep"]
+            .into_iter()
+            .map(|name| session_journal::ToolCallRecord {
+                name: name.into(),
+                ok: true,
+                ms: 500,
+                parallel: Some(true),
+                ..Default::default()
+            })
+            .collect();
+
+        let (event, _) = build_primary_turn_event(&state, "review", &mut result, Instant::now());
+        assert_eq!(event.total_tool_ms, Some(1000));
+        assert_eq!(event.total_llm_ms, None);
+    }
+
+    #[test]
     #[serial_test::serial]
     fn new_lineage_uses_account_owner_while_existing_local_lineage_keeps_its_identity() {
         let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
@@ -1010,7 +1035,7 @@ pub(super) mod tests {
 
         let primary = commit_primary_turn(&mut state, "inspect", &mut result, Instant::now());
         assert!(primary.outcome.turn_persisted);
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         assert!(
             events
                 .iter()
@@ -1055,7 +1080,7 @@ pub(super) mod tests {
             .expect("durable turn should enqueue derived projections")
             .execute(false)
             .unwrap();
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         assert!(
             events
                 .iter()
@@ -1227,11 +1252,7 @@ pub(super) mod tests {
                 .contains("does not match")
         );
         assert!(commit.deferred_sidecars.is_none());
-        assert!(
-            session_journal::read_journal("writer-session")
-                .unwrap()
-                .is_empty()
-        );
+        assert!(journal_events(&state).is_empty());
     }
 
     #[test]
@@ -1393,7 +1414,7 @@ pub(super) mod tests {
         sidecars.execute(false).unwrap();
         sidecars.execute(true).unwrap();
 
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         assert_eq!(
             events
                 .iter()
@@ -1454,7 +1475,7 @@ pub(super) mod tests {
         let expected = serde_json::to_value(result.turn_diagnostics.as_ref().unwrap()).unwrap();
         commit_primary_and_project_sidecars(&mut state, "git status", &mut result, Instant::now());
 
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         let event = events
             .iter()
             .find(|event| event.event_type == session_journal::JournalEventType::TurnEvaluation)
@@ -1503,8 +1524,7 @@ pub(super) mod tests {
         );
         assert!(primary.outcome.turn_persisted);
 
-        let items = session_journal::read_journal(&sid)
-            .expect("journal should be readable")
+        let items = journal_events(&state)
             .into_iter()
             .filter_map(|event| event.transcript_item)
             .collect::<Vec<_>>();
@@ -1647,7 +1667,7 @@ pub(super) mod tests {
 
         commit_primary_and_project_sidecars(&mut state, "continue", &mut result, Instant::now());
 
-        let events = session_journal::read_journal(&sid).unwrap();
+        let events = journal_events(&state);
         let turn_event = events
             .iter()
             .find(|event| event.event_type == session_journal::JournalEventType::Turn)
@@ -1803,7 +1823,7 @@ pub(super) mod tests {
                 .is_empty(),
             "checkpoint index must not reference rolled-back checkpoint"
         );
-        let events = session_journal::read_journal(&sid).expect("journal should remain readable");
+        let events = journal_events(&state);
         assert!(
             !events.iter().any(|event| matches!(
                 event.event_type,
@@ -1833,8 +1853,12 @@ pub(super) mod tests {
             state.session_persistence_error.is_none(),
             "clean commit should clear stale persistence errors"
         );
-        let persisted = astra_services::session_workspace::read_workspace(&sid)
-            .expect("clean commit should refresh workspace metadata");
+        let persisted = astra_services::session_workspace::read_workspace_optional_for_owner(
+            state.journal.as_ref().unwrap().owner_scope(),
+            &sid,
+        )
+        .unwrap()
+        .expect("clean commit should refresh workspace metadata");
         assert!(
             persisted.last_persistence_error.is_none(),
             "successful commit should clear persisted degradation state"

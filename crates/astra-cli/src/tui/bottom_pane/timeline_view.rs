@@ -22,18 +22,31 @@ impl TimelineView {
 }
 
 impl BottomPaneView for TimelineView {
+    fn command_path(&self) -> Option<&str> {
+        Some("/timeline")
+    }
+
+    fn command_title(&self, _width: usize) -> Option<ratatui::text::Line<'static>> {
+        Some(timeline_view::title_line(&self.timeline))
+    }
+
     fn render(&self, area: Rect, buf: &mut Buffer) {
-        timeline_view::render(&self.timeline, area, buf);
+        timeline_view::render_content(&self.timeline, area, buf);
     }
 
     fn desired_height(&self, _width: u16) -> u16 {
-        timeline_view::desired_height(&self.timeline)
+        timeline_view::desired_height(&self.timeline).saturating_sub(2)
     }
 
     fn handle_key(&mut self, key: KeyEvent) {
         if self.timeline.is_drilled() {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
-                self.timeline.exit_drill();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.timeline.exit_drill(),
+                KeyCode::Down => self.timeline.scroll_drill(1),
+                KeyCode::Up => self.timeline.scroll_drill(-1),
+                KeyCode::PageDown => self.timeline.scroll_drill(5),
+                KeyCode::PageUp => self.timeline.scroll_drill(-5),
+                _ => {}
             }
             return;
         }
@@ -86,7 +99,7 @@ impl BottomPaneView for TimelineView {
 
     fn hint_keys(&self) -> Option<String> {
         if self.timeline.is_drilled() {
-            Some("Esc back".into())
+            Some("↑↓ scroll · PgUp/PgDn page · Esc back".into())
         } else {
             Some("↑↓ navigate · Enter trace · PgUp/PgDn page · Esc close".into())
         }
@@ -132,7 +145,7 @@ mod tests {
                 total_tool_ms: None,
                 total_llm_ms: None,
                 tool_calls: Vec::new(),
-                user_input: None,
+                user_inputs: Vec::new(),
                 assistant_output: None,
             },
             TimelineTurn {
@@ -156,7 +169,7 @@ mod tests {
                 total_tool_ms: None,
                 total_llm_ms: None,
                 tool_calls: Vec::new(),
-                user_input: None,
+                user_inputs: Vec::new(),
                 assistant_output: None,
             },
         ]);

@@ -166,9 +166,34 @@ submits the planning instruction only after the exact permission application is
 acknowledged. Repeating `/plan` requests planning again; `/allow auto` or the
 permission picker leaves Plan mode. If the task ends or the request is superseded first, the original
 command is returned for editing while the same session remains attached; it is
-never inserted into a different session. An already-running tool continues,
-but its current foreground wait is released when the command is entered.
-Other commands that need the mutable Session are queued with explicit feedback.
+never inserted into a different session. The request leaves a running tool and
+its foreground wait intact. Ctrl+B explicitly moves that work to the background.
+
+The idle and active dispatchers share a read-only `PanelContext` for command
+views. A panel identifies the command path and running activity along its
+top edge. Focused keys stay on the lower edge, with session status outside
+the panel. Measurement, drawing and cursor placement share one content
+rectangle. Approvals and conversation tabs retain their own presentation.
+Nested Work and memory pages use the existing view stack so returning
+preserves selection without repeating reads.
+
+During execution the transcript and agent views use the same live sources
+as Ctrl+O and Ctrl+G. Session, statistics and inspection panels label
+turn-start values. Context can show live occupancy before assembly evidence
+is available. Account reads and pagination use the admitted owner and
+session attachment. Late results respect the current focus. The settings
+editor saves defaults with the same scope and validation as idle editing.
+Tips can change immediately. The existing configuration router refreshes
+effective settings after the same session settles. Commands that require
+exclusive session access wait in the local queue with explicit feedback.
+Opening and closing a view never submits guidance or interrupts a tool.
+The explicit `/stop` and `/exit` controls retain their lifecycle behavior.
+
+Only a user-initiated TUI copy can emit an OSC 52 clipboard request. Desktop
+helpers run off the input loop. The TUI writes bounded, Base64-encoded
+requests between frames and reports terminal delivery as unconfirmed.
+Transcript content and redirected output cannot emit this control sequence.
+
 Live controls use the credentials admitted for the physical run. A static
 gateway bearer is never replaced or refreshed using an unrelated saved profile.
 Local notices and catalog errors remain visible during execution without

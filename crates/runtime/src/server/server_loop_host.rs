@@ -60,6 +60,7 @@ use crate::turn::agentic_loop::host::{
     TurnInteractionMode, TurnInteractionPolicy, TurnPhaseKind, TurnPhaseOutcome, TurnPhaseReceipt,
     complete_turn_phase, interaction_scoped_tool_restrictions,
 };
+use crate::turn::cloud::compaction::CompactResult;
 use crate::turn::llm::client::{
     LlmCall, LlmCallResult, LlmCancel, LlmStreamUpdate, OwnedLlmExecutionRoute, RuntimeToolChoice,
     call_prepared_llm_and_collect_with_stream_callback, prepare_streaming_call_with_origin,
@@ -1015,11 +1016,8 @@ static BUILTIN_TOOL_CONTRACTS: OnceLock<astra_runtime_env::ToolRegistry> = OnceL
 fn observed_ttft_ms(
     first_stream_update_ms: Option<u64>,
     first_visible_text_ms: Option<u64>,
-    completed_ms: u64,
-) -> u64 {
-    first_stream_update_ms
-        .or(first_visible_text_ms)
-        .unwrap_or(completed_ms)
+) -> Option<u64> {
+    first_stream_update_ms.or(first_visible_text_ms)
 }
 
 /// Whether a root run that owns a canonical Work graph may perform this call
@@ -1199,16 +1197,22 @@ fn runtime_control_tool_call_admission(
 }
 
 fn pre_turn_summary_spill_count(messages: &[Value]) -> usize {
+    use crate::turn::cloud::compaction::{conversation_summary_message, summary_spill_count};
+    use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
+
     let keep_recent = (messages.len() / 4).max(4);
-    crate::turn::cloud::compaction::adjust_spill_boundary_for_tool_pairs(
-        messages,
-        messages.len().saturating_sub(keep_recent),
-    )
+    summary_spill_count(messages, keep_recent, |count| {
+        crate::prompts::estimate_message_batch_tokens(&[conversation_summary_message(
+            count,
+            REQUIRED_SUMMARY_HEADINGS,
+        )])
+    })
 }
 
 fn apply_pre_turn_summary(
     state: &mut AgenticLoopState,
     pressure: f64,
+    kind: CompactionKind,
     summary_text: String,
     spill_count: usize,
 ) -> Option<CompactionEvent> {
@@ -1219,9 +1223,7 @@ fn apply_pre_turn_summary(
     let (candidate, sent_prefix) = crate::turn::cloud::compaction::prepare_conversation_summary(
         &state.messages,
         spill_count,
-        astra_turn_core::cloud::history_summary::history_summary_message(format!(
-            "[Conversation compacted — {spill_count} messages summarized]\n\n{summary_text}"
-        )),
+        crate::turn::cloud::compaction::conversation_summary_message(spill_count, &summary_text),
         state.pinned_tool_schema_tokens as usize,
         max_tokens,
         crate::prompts::measured_prompt_tokens_from_manifest(
@@ -1240,7 +1242,7 @@ fn apply_pre_turn_summary(
     state.context_compression_triggered = true;
 
     Some(CompactionEvent::new(
-        CompactionKind::PreTurnSummary,
+        kind,
         pressure,
         tokens_freed,
         tokens_before,
@@ -1510,22 +1512,24 @@ fn preserve_exhausted_output_cap_as_interruption(
         return false;
     }
 
-    state.interruption = Some(astra_turn_core::interruption::InterruptionRecord::new(
-        astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete,
-        astra_turn_core::interruption::ResumeAction::ContinueImmediately,
-        crate::turn::agentic_loop::lifecycle::interruption_state_summary(
-            state,
-            Some(
-                "The provider exhausted the bounded output-cap retry without completing its response. The partial response is preserved and the session can continue."
-                    .to_string(),
-            ),
-        ),
-    ).with_reason(astra_turn_core::interruption::InterruptionReason::OutputLimit));
+    let detail = format!(
+        "The provider reached its output limit. Continuations used: {}. Visible text received: {}.",
+        state.hooks.completion_settlement.output_cap_continuations,
+        crate::turn::llm::client::text_has_actionable_content(&result.full_text),
+    );
+    state.interruption = Some(
+        astra_turn_core::interruption::InterruptionRecord::new(
+            astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete,
+            astra_turn_core::interruption::ResumeAction::ContinueImmediately,
+            crate::turn::agentic_loop::lifecycle::interruption_state_summary(state, Some(detail)),
+        )
+        .with_reason(astra_turn_core::interruption::InterruptionReason::OutputLimit),
+    );
     true
 }
 
 /// A provider output cap is a transport boundary, not proof that the model
-/// reached a semantic answer.  Give a text-only response one continuation
+/// reached a semantic answer.  Give a tool-free response one continuation
 /// opportunity before surfacing the resumable interruption.  The retry is
 /// deliberately bounded to one logical continuation and is only eligible when
 /// the provider reported a typed length boundary without tool calls; ordinary
@@ -1533,7 +1537,7 @@ fn preserve_exhausted_output_cap_as_interruption(
 const MAX_OUTPUT_CAP_CONTINUATIONS: u8 = 1;
 
 fn output_cap_continuation_prompt() -> &'static str {
-    "The previous assistant response ended at the provider output limit before the task was complete. Continue from its last point without restarting or repeating the analysis. Make the next concrete tool call or give a concise final result; do not spend another response narrating the same derivation."
+    "The response reached its output limit. Continue from its last point using the available evidence. Choose the next concrete tool call or give a concise final result."
 }
 
 fn merge_output_cap_continuation(prefix: &str, continuation: &str) -> String {
@@ -1595,7 +1599,7 @@ fn provider_retry_assistant(result: &LlmCallResult) -> Value {
 }
 
 fn provider_retry_has_replayable_response(result: &LlmCallResult) -> bool {
-    !result.full_text.is_empty()
+    crate::turn::llm::client::text_has_actionable_content(&result.full_text)
         || result
             .provider_continuation
             .as_ref()
@@ -3871,8 +3875,7 @@ pub struct ServerAgenticLoopHost {
     explain_analyze_context: Option<ExplainAnalyzeContext>,
     explain_analyze_open_nodes: HashMap<String, ExplainAnalyzeNode>,
     explain_analyze_tool_route_observer: Option<Arc<ExplainAnalyzeToolRouteObserver>>,
-    explain_analyze_admission_parents:
-        Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeToolRouteParent>>>,
+    explain_analyze_admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeNode>>>,
     explain_analyze_admission_nodes: HashMap<String, String>,
     explain_analyze_admission_decision_details:
         HashMap<String, astra_turn_types::ExplainAnalyzeDecisionDetailV1>,
@@ -4526,25 +4529,33 @@ impl ServerAgenticLoopHost {
         messages: &'a [Value],
         state: &AgenticLoopState,
     ) -> Result<std::borrow::Cow<'a, [Value]>, astra_core::ClassifiedError> {
-        let (Some(run_id), Some(route)) =
-            (state.current_run_id.as_deref(), self.model_replay_route())
-        else {
-            return Ok(std::borrow::Cow::Borrowed(messages));
+        let projected = match (state.current_run_id.as_deref(), self.model_replay_route()) {
+            (Some(run_id), Some(route)) => {
+                let scope = crate::turn::llm::model_origin::ReplayScope {
+                    encryptor: &self.encryptor,
+                    user_id: &self.user_id,
+                    session_id: &self.session_id,
+                    allowed_session_ids: self.private_reasoning_origins.as_ref(),
+                    run_id,
+                    selection_revision: state
+                        .run_settings_observation
+                        .model()
+                        .and_then(|settings| settings.applied.as_ref())
+                        .map(|applied| applied.selection.revision),
+                    route: &route,
+                };
+                crate::turn::llm::model_origin::project(&scope, messages)?
+            }
+            _ => std::borrow::Cow::Borrowed(messages),
         };
-        let scope = crate::turn::llm::model_origin::ReplayScope {
-            encryptor: &self.encryptor,
-            user_id: &self.user_id,
-            session_id: &self.session_id,
-            allowed_session_ids: self.private_reasoning_origins.as_ref(),
-            run_id,
-            selection_revision: state
-                .run_settings_observation
-                .model()
-                .and_then(|settings| settings.applied.as_ref())
-                .map(|applied| applied.selection.revision),
-            route: &route,
-        };
-        crate::turn::llm::model_origin::project(&scope, messages)
+        if self
+            .admitted_model_execution
+            .as_ref()
+            .is_some_and(|execution| !execution.supports_image_input)
+        {
+            return Ok(project_text_only_image_history(projected));
+        }
+        Ok(projected)
     }
 
     fn attest_current_model_message(&self, state: &AgenticLoopState, message: &mut Value) {
@@ -5149,14 +5160,6 @@ struct ExplainAnalyzeProviderAttemptSpan {
     usage_presence: crate::turn::token_usage::TokenUsagePresence,
 }
 
-#[derive(Clone)]
-struct ExplainAnalyzeToolRouteParent {
-    node_id: String,
-    parent_node_id: Option<String>,
-    round_index: Option<u32>,
-    started_at: Instant,
-}
-
 struct ExplainAnalyzeToolRouteSpan {
     node: ExplainAnalyzeNode,
     start_event: Option<Value>,
@@ -5175,7 +5178,7 @@ struct ExplainAnalyzeToolRouteSpan {
 struct ExplainAnalyzeToolRouteObserver {
     context: Option<ExplainAnalyzeContext>,
     sender: Option<ServerEventSender>,
-    admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeToolRouteParent>>>,
+    admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeNode>>>,
     spans: std::sync::Mutex<HashMap<String, ExplainAnalyzeToolRouteSpan>>,
 }
 
@@ -5183,7 +5186,7 @@ impl ExplainAnalyzeToolRouteObserver {
     fn new(
         context: Option<ExplainAnalyzeContext>,
         sender: Option<ServerEventSender>,
-        admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeToolRouteParent>>>,
+        admission_parents: Arc<std::sync::Mutex<HashMap<String, ExplainAnalyzeNode>>>,
     ) -> Self {
         Self {
             context,
@@ -5191,6 +5194,13 @@ impl ExplainAnalyzeToolRouteObserver {
             admission_parents,
             spans: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn take_admission(&self, call_id: &str) -> Option<ExplainAnalyzeNode> {
+        self.admission_parents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(call_id)
     }
 
     fn drain_spans(&self) -> HashMap<String, ExplainAnalyzeToolRouteSpan> {
@@ -5222,12 +5232,7 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
         if spans.contains_key(call_id) {
             return;
         }
-        let parent = self
-            .admission_parents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(call_id)
-            .cloned();
+        let parent = self.take_admission(call_id);
         let parent_node_id = parent
             .as_ref()
             // Admission is a sibling stage under the tool batch. The measured
@@ -5239,18 +5244,8 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
         let (admission_terminal_event, admission_terminal_sent_live) = parent
             .as_ref()
             .map(|parent| {
-                let admission_node = ExplainAnalyzeNode::new(
-                    context,
-                    parent.node_id.clone(),
-                    parent.parent_node_id.clone(),
-                    astra_turn_types::ExplainAnalyzeNodeKindV1::Admission,
-                    bounded_explain_analyze_label("Waiting to dispatch", boundary.tool_name()),
-                    parent.started_at,
-                    parent.round_index,
-                    None,
-                );
                 let event = context.event(
-                    &admission_node,
+                    parent,
                     astra_turn_types::ExplainAnalyzeTransitionV1::Finished,
                     started_at,
                     Some(
@@ -5272,11 +5267,6 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
                 (event, sent_live)
             })
             .unwrap_or((None, false));
-        if parent.is_some()
-            && let Ok(mut parents) = self.admission_parents.lock()
-        {
-            parents.remove(call_id);
-        }
         let node = ExplainAnalyzeNode::new(
             context,
             format!("{}/tool/{}", context.root_node_id, context.next_event_id()),
@@ -5314,7 +5304,7 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
         );
     }
 
-    fn note_dispatch_finished(
+    fn note_route_finished(
         &self,
         boundary: &crate::server::tool_route_boundary::ToolRouteBoundary,
         result: &astra_tools::ToolResult,
@@ -5330,8 +5320,25 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
             .spans
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(span) = spans.get_mut(call_id) else {
-            return;
+        // A route failure before handoff closes the original admission.
+        // Its elapsed time is not evidence of a tool execution.
+        let span = if let Some(span) = spans.get_mut(call_id) {
+            span
+        } else {
+            let Some(node) = self.take_admission(call_id) else {
+                return;
+            };
+            spans
+                .entry(call_id.to_owned())
+                .or_insert(ExplainAnalyzeToolRouteSpan {
+                    node,
+                    start_event: None,
+                    start_sent_live: false,
+                    admission_terminal_event: None,
+                    admission_terminal_sent_live: false,
+                    terminal_event: None,
+                    terminal_sent_live: false,
+                })
         };
         if span.terminal_event.is_some() {
             return;
@@ -5342,8 +5349,11 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
                 .as_millis(),
         )
         .unwrap_or(u64::MAX);
+        let admission = span.node.kind == astra_turn_types::ExplainAnalyzeNodeKindV1::Admission;
         let outcome = if result.is_error {
             astra_turn_types::ExplainAnalyzeOutcomeV1::Failed
+        } else if admission {
+            astra_turn_types::ExplainAnalyzeOutcomeV1::Resolved
         } else {
             astra_turn_types::ExplainAnalyzeOutcomeV1::Succeeded
         };
@@ -5362,7 +5372,7 @@ impl ToolRouteObserver for ExplainAnalyzeToolRouteObserver {
         );
         // If the start was lost to bounded delivery, retain both facts for
         // host reconciliation so consumers never observe finish-before-start.
-        if span.start_sent_live
+        if (admission || span.start_sent_live)
             && let Some(sender) = self.sender.as_ref()
         {
             span.terminal_sent_live = span
@@ -5605,6 +5615,39 @@ impl crate::turn::llm::client::ProviderAttemptObserver
             },
         );
     }
+}
+
+fn project_text_only_image_history(
+    mut messages: std::borrow::Cow<'_, [Value]>,
+) -> std::borrow::Cow<'_, [Value]> {
+    use astra_core::model_wire::token_estimate::inline_image_url;
+
+    let has_images = messages.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| inline_image_url(part).is_some()))
+    });
+    if has_images {
+        for message in messages
+            .to_mut()
+            .iter_mut()
+            .filter(|message| message["role"] == "user")
+        {
+            if let Some(parts) = message["content"].as_array_mut() {
+                for part in parts
+                    .iter_mut()
+                    .filter(|part| inline_image_url(part).is_some())
+                {
+                    *part = serde_json::json!({
+                        "type": "text",
+                        "text": "[This message contained an image that the selected model cannot see.]"
+                    });
+                }
+            }
+        }
+    }
+    messages
 }
 
 fn split_canonical_and_provider_budget_messages(
@@ -8249,16 +8292,68 @@ impl ServerAgenticLoopHost {
         )
     }
 
+    /// Extend the current request using the same authority and history layout
+    /// for both retry causes. A textless cap has no assistant item to replay.
+    fn project_provider_retry(
+        state: &mut AgenticLoopState,
+        mut messages: Vec<Value>,
+        assistant: Option<Value>,
+        content: &str,
+        kind: crate::turn::wire_assembly::RuntimeAuthorityKind,
+        volatile_kind: crate::turn::agentic_loop::host::VolatileKind,
+        capability: astra_turn_core::cache_placement::CacheCapability,
+    ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+        // An assistant decision expires all prior NextAssistantDecision
+        // authorities. Only a retry without one needs to inspect older frames.
+        let history = if let Some(reply) = &assistant {
+            messages.push(reply.clone());
+            std::slice::from_ref(reply)
+        } else {
+            &state.messages[..]
+        };
+        let (projected, frame) = Self::project_required_runtime_authority(
+            messages,
+            history,
+            content,
+            kind,
+            astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
+            capability,
+        )?;
+        if matches!(
+            capability.volatile_placement,
+            astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail
+        ) {
+            let frame = frame.ok_or_else(|| {
+                astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::ContractViolation,
+                    "append-only provider retry did not produce fresh canonical authority",
+                )
+            })?;
+            if let Some(reply) = assistant {
+                state.append_provider_retry_transition(reply, frame)?;
+            } else {
+                state.extend_append_only_runtime_messages([frame])?;
+            }
+        } else {
+            if let Some(reply) = assistant {
+                state.push_prompt_history_message(reply);
+            }
+            state.push_volatile_payload_for_active_attempt(
+                volatile_kind,
+                Value::String(content.into()),
+            );
+        }
+        Ok(projected)
+    }
+
     fn project_required_runtime_authority(
-        provider_messages: &[Value],
+        mut projected: Vec<Value>,
         canonical_history: &[Value],
         content: &str,
         kind: crate::turn::wire_assembly::RuntimeAuthorityKind,
         lifetime: astra_turn_types::RuntimeAuthorityLifetime,
-        _provider: &str,
         cache_capability: astra_turn_core::cache_placement::CacheCapability,
     ) -> Result<(Vec<Value>, Option<Value>), astra_core::ClassifiedError> {
-        let mut projected = provider_messages.to_vec();
         let mut new_append_only_runtime_message = None;
         if matches!(
             cache_capability.volatile_placement,
@@ -12934,19 +13029,7 @@ impl ServerAgenticLoopHost {
         self.explain_analyze_admission_nodes
             .insert(call_id.to_string(), node_id);
         if let Ok(mut parents) = self.explain_analyze_admission_parents.lock() {
-            parents.insert(
-                call_id.to_string(),
-                ExplainAnalyzeToolRouteParent {
-                    node_id: self
-                        .explain_analyze_admission_nodes
-                        .get(call_id)
-                        .cloned()
-                        .expect("admission node was just inserted"),
-                    parent_node_id: node.parent_node_id.clone(),
-                    round_index: Some(round_index),
-                    started_at: node.started_at,
-                },
-            );
+            parents.insert(call_id.to_string(), node.clone());
         }
         self.start_explain_analyze_node(node);
     }
@@ -13309,14 +13392,10 @@ impl ServerAgenticLoopHost {
         let mut spans = observer.drain_spans().into_iter().collect::<Vec<_>>();
         spans.sort_by_key(|(_, span)| span.node.started_at);
         for (call_id, span) in spans {
-            // The route observer closes dispatch admission at the same
-            // instant it starts the measured tool node. Keep the host's
-            // admission map in sync for cancellation/terminal cleanup.
+            // The observer closed admission at handoff or at the route failure.
+            // Terminal cleanup must not close the same node a second time.
             if let Some(node_id) = self.explain_analyze_admission_nodes.remove(&call_id) {
                 self.explain_analyze_open_nodes.remove(&node_id);
-            }
-            if let Ok(mut parents) = self.explain_analyze_admission_parents.lock() {
-                parents.remove(&call_id);
             }
             self.reconcile_explain_analyze_observer_fact(
                 span.admission_terminal_event,
@@ -15368,7 +15447,7 @@ impl ServerAgenticLoopHost {
                     Some(stop),
                 )
                 .await;
-                (tc, receipt, work, role, started.elapsed())
+                (tc, receipt, work, role)
             }
         };
         let observe_recorded = |host: &mut Self,
@@ -15729,11 +15808,10 @@ impl ServerAgenticLoopHost {
         let mut batches = batches.into_iter().enumerate();
         loop {
             // Dropping `next()` leaves every in-flight receipt in its owning collection.
-            while let Some(Some((tc, receipt, work, role, elapsed))) =
+            while let Some(Some((tc, receipt, work, role))) =
                 disconnected.run_until_cancelled(waits.next()).await
             {
-                let result =
-                    self.collected_edge_tool_result(run_id, tc, receipt, work, role, elapsed);
+                let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role);
                 results_by_id.insert(result.request_id.clone(), result);
             }
             let Some((batch_number, batch)) = batches.next() else {
@@ -16232,7 +16310,7 @@ impl ServerAgenticLoopHost {
                                 tc,
                                 Ok(&frozen_work_attribution),
                             );
-                            let (_, receipt, work, _, _) = wait_for_receipt(
+                            let (_, receipt, work, _) = wait_for_receipt(
                                 tc,
                                 identity,
                                 ToolReceiptWait::Observer(&selected_edge_agent_id),
@@ -16578,8 +16656,8 @@ impl ServerAgenticLoopHost {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(receipt_deadline), if !receipt_stop.is_cancelled() => receipt_stop.cancel(),
-                Some((tc, receipt, work, role, elapsed)) = waits.next() => {
-                    let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role, elapsed);
+                Some((tc, receipt, work, role)) = waits.next() => {
+                    let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role);
                     results_by_id.insert(result.request_id.clone(), result);
                 }
             }
@@ -16614,10 +16692,9 @@ impl ServerAgenticLoopHost {
         receipt: astra_turn_core::cloud_tool_delivery::EdgeToolRoundDelivery,
         work: WorkInvocationAttribution,
         role: ToolReceiptWait<'_>,
-        elapsed: Duration,
     ) -> astra_turn_core::sse_stream_host::EdgeToolExecResult {
         let disconnected = self.client_executor_is_disconnected();
-        let mut result = if !receipt.receipt_missing
+        if !receipt.receipt_missing
             || self
                 .client_cancel_token
                 .as_deref()
@@ -16632,9 +16709,7 @@ impl ServerAgenticLoopHost {
                 "This tool was submitted. Its result could not be confirmed."
             };
             self.edge_action_outcome_unknown_result(tc, reason, Some(work))
-        };
-        result.duration_ms = elapsed.as_millis() as u64;
-        result
+        }
     }
 
     fn edge_result_from_delivery(
@@ -16664,15 +16739,16 @@ impl ServerAgenticLoopHost {
             })
             .unwrap_or("")
             .to_string();
-        let (status, execution_completion, fields) = match delivery.tool_results.into_iter().next()
-        {
-            Some(result) => (
-                result.status,
-                result.execution_completion,
-                result.tool_result_fields,
-            ),
-            None => ("unknown".into(), None, None),
-        };
+        let (status, execution_completion, fields, reported_duration_ms) =
+            match delivery.tool_results.into_iter().next() {
+                Some(result) => (
+                    result.status,
+                    result.execution_completion,
+                    result.tool_result_fields,
+                    result.reported_duration_ms,
+                ),
+                None => ("unknown".into(), None, None, None),
+            };
         let tool_result_fields =
             self.edge_result_fields_with_runtime(&id, &tool_name, &args, fields);
 
@@ -16697,7 +16773,7 @@ impl ServerAgenticLoopHost {
             output,
             tool_result_fields: Some(tool_result_fields),
             status,
-            duration_ms: 0,
+            duration_ms: reported_duration_ms.unwrap_or_default(),
         }
     }
 
@@ -17978,19 +18054,16 @@ impl ServerAgenticLoopHost {
         )
     }
 
-    /// Run the Memoria compaction step and return the full `CompactResult`
-    /// (messages + boundary). The boundary is what the caller inspects to
-    /// decide whether to append the P2 continuation prompt — the bridge path
-    /// does this inline, so we expose the same signal here for parity.
+    /// Only the owner that installs a canonical summary can distinguish it
+    /// from a request-local projection. Carry that decision into the event.
     async fn compact_messages_via_memoria(
         &self,
         state: &mut AgenticLoopState,
         messages: &[Value],
-        system_messages: &[Value],
-        visible_tools: &[Value],
+        fixed_tokens: usize,
         tier: CompactionTier,
         llm_cfg: &ResolvedTurnLlmConfig,
-    ) -> crate::turn::cloud::compaction::CompactResult {
+    ) -> (CompactResult, CompactionKind) {
         let compact_config = crate::prompts::CompactConfig::default();
         let mut summary_client = self.summary_client(
             llm_cfg,
@@ -18016,11 +18089,12 @@ impl ServerAgenticLoopHost {
             session_id: &self.session_id,
             model_name: &llm_cfg.model_name,
             context_window: llm_cfg.context_window,
+            max_completion_tokens: llm_cfg.max_completion_tokens,
             memoria_client: self.memoria_client.as_deref(),
             summary_client,
             tier,
         };
-        let mut result = ctx.compact(messages, system_messages, visible_tools).await;
+        let mut result = ctx.compact(messages, fixed_tokens).await;
         if let Some(client) = accounted_client {
             client.settle(state);
         }
@@ -18053,23 +18127,23 @@ impl ServerAgenticLoopHost {
             // onto the accepted history, leaving later tool results eligible.
             state.last_request_message_count = Some(state.messages.len());
             state.finish_canonical_rewrite(Some(rewrite_permit));
+            return (result, CompactionKind::PreTurnSummary);
         }
-        result
+        (result, CompactionKind::WireAssembly)
     }
 
     async fn compact_messages_for_request(
         &self,
         state: &mut AgenticLoopState,
         messages: &[Value],
-        system_messages: &[Value],
-        visible_tools: &[Value],
+        fixed_tokens: usize,
         tier: CompactionTier,
         llm_cfg: &ResolvedTurnLlmConfig,
-    ) -> Result<crate::turn::cloud::compaction::CompactResult, astra_core::ClassifiedError> {
+    ) -> Result<(CompactResult, CompactionKind), astra_core::ClassifiedError> {
         let cancellation = state.cancellation.clone();
         tokio::select! {
             biased;
-            result = self.compact_messages_via_memoria(state, messages, system_messages, visible_tools, tier, llm_cfg) => Ok(result),
+            result = self.compact_messages_via_memoria(state, messages, fixed_tokens, tier, llm_cfg) => Ok(result),
             _ = crate::turn::llm::client::wait_llm_cancel(request_llm_cancel(&cancellation)) => {
                 Err(astra_core::ClassifiedError::new(
                     astra_core::ErrorKind::Cancelled,
@@ -18162,7 +18236,7 @@ impl ServerAgenticLoopHost {
             );
             let available_output_tokens = candidate_status
                 .model_limit
-                .saturating_sub(candidate_status.known_input_tokens())
+                .saturating_sub(candidate_status.estimated_input_tokens)
                 .saturating_sub(candidate_status.reserved_protocol_tokens);
             if !candidate_status.hard_limit_exceeded() {
                 // Keep the typed candidate for the caller.  The consolidated
@@ -18327,7 +18401,6 @@ impl ServerAgenticLoopHost {
     fn admitted_work_turn_result(
         &mut self,
         state: &mut AgenticLoopState,
-        turn_started: Instant,
         provider_result: &LlmCallResult,
         aggregate_usage: Option<crate::turn::token_usage::TokenUsage>,
     ) -> Result<Option<HostTurnResult>, astra_core::ClassifiedError> {
@@ -18433,7 +18506,7 @@ impl ServerAgenticLoopHost {
         accum.has_tool_calls = true;
         Ok(Some(HostTurnResult {
             accum,
-            ttft_ms: Some(turn_started.elapsed().as_millis() as u64),
+            ttft_ms: None,
 
             error_kind: None,
         }))
@@ -20662,46 +20735,43 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             let _ = std::fs::write(&dump_path, &system_prompt_plain);
         }
 
-        // Phase 3: Memoria compaction is now a named async step, separate
-        // from the pure assembly step. `execute_turn` orchestrates both so
-        // the wire-building flow is readable and each phase is individually
-        // testable / replaceable.
-        astra_core::history_work::record_serialized_value(
-            astra_core::history_work::HistoryWorkSite::ServerCompactionFixedContextClone,
+        let fixed_tokens = crate::turn::wire_assembly::compaction_fixed_tokens(
             &final_system_messages,
+            &final_volatile_preamble,
+            &final_pipeline_tool_schemas,
         );
-        let mut compaction_fixed_context = final_system_messages.clone();
-        compaction_fixed_context.extend(final_volatile_preamble.iter().cloned());
-        let compact_result = self.compact_messages_for_request(
-                state,
-                &pipeline_messages,
-                &compaction_fixed_context,
-                context_tool_surface,
-                tier,
-                &llm_cfg,
-            ).await;
-        let compact_result = match compact_result {
+        let (compact_result, compaction_kind) = match self
+            .compact_messages_for_request(state, &pipeline_messages, fixed_tokens, tier, &llm_cfg)
+            .await
+        {
             Ok(result) => result,
             Err(error) => {
-            self.complete_request_preparation_phase(
-                state,
-                request_preparation_started,
-                0,
-                &mut request_preparation_recorded_attempts,
-                TurnPhaseOutcome::Failed,
-            );
-            return Err(error);
+                self.complete_request_preparation_phase(
+                    state,
+                    request_preparation_started,
+                    0,
+                    &mut request_preparation_recorded_attempts,
+                    TurnPhaseOutcome::Failed,
+                );
+                return Err(error);
             }
         };
+        let summary_preamble = compact_result.history_summary.as_ref().and_then(|context| {
+            crate::turn::wire_assembly::required_runtime_preamble_message(
+                &format!("## Compacted Conversation Summary\n{context}"),
+                crate::turn::wire_assembly::RuntimeAuthorityKind::CompactedConversationSummary,
+                astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
+            )
+        });
         // One Server HTTP turn may execute multiple LLM rounds. Keep repeated
         // snapshots stable within a round without conflating later compactions.
         let context_compactions = crate::turn::wire_assembly::observe_context_compaction(
             format!("server_wire:{}", state.current_round_index),
-            CompactionKind::WireAssembly,
+            compaction_kind,
             &pipeline_messages,
             &compact_result,
-            &compaction_fixed_context,
-            context_tool_surface,
+            fixed_tokens,
+            summary_preamble.as_ref(),
             Some(
                 crate::prompts::budget_for_model_with_metadata(
                     Some(&llm_cfg.model_name),
@@ -20772,15 +20842,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         // provider-visible history that will be stitched below.  The
         // canonical state may retain frames that Memoria omitted here.
         let mut compacted_messages = compact_result.messages;
-        final_volatile_preamble.extend(compact_result.history_summary.iter().filter_map(
-            |context| {
-                crate::turn::wire_assembly::required_runtime_preamble_message(
-                    &format!("## Compacted Conversation Summary\n{context}"),
-                    crate::turn::wire_assembly::RuntimeAuthorityKind::CompactedConversationSummary,
-                    astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
-                )
-            },
-        ));
+        final_volatile_preamble.extend(summary_preamble);
         let compaction_boundary_hit = compact_result.boundary.is_some();
         if let Some(context) = self.active_work_attempt_start_context(
             state,
@@ -21041,7 +21103,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .map_err(|message| astra_core::ClassifiedError::new(astra_core::ErrorKind::InvalidRequest, message))?;
         let context_output_limit = final_wire_budget_status
             .model_limit
-            .saturating_sub(final_wire_budget_status.known_input_tokens())
+            .saturating_sub(final_wire_budget_status.estimated_input_tokens)
             .saturating_sub(final_wire_budget_status.reserved_protocol_tokens);
         let mut output_cap_retry_limit = output_cap_retry_limit(
             max_output_tokens,
@@ -21845,10 +21907,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         ),
                         ..Default::default()
                     };
-                    let ttft_ms = Some(turn_started.elapsed().as_millis() as u64);
                     return Ok(HostTurnResult {
                         accum,
-                        ttft_ms,
+                        ttft_ms: None,
 
                         error_kind: Some(astra_core::ErrorKind::ContextWindow),
                     });
@@ -22092,37 +22153,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         })?;
                 let mut retry_assistant = provider_retry_assistant(&r);
                 self.attest_current_model_message(state, &mut retry_assistant);
-                llm_messages.push(retry_assistant.clone());
-                let mut retry_canonical_prefix = state.messages.clone();
-                retry_canonical_prefix.push(retry_assistant.clone());
-                let (projected, new_frame) = Self::project_required_runtime_authority(
-                    &llm_messages,
-                    &retry_canonical_prefix,
+                llm_messages = Self::project_provider_retry(
+                    state,
+                    llm_messages,
+                    Some(retry_assistant),
                     retry_content,
                     crate::turn::wire_assembly::RuntimeAuthorityKind::CanonicalWorkEstablishmentRetry,
-                    astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                    &llm_cfg.provider,
+                    crate::turn::agentic_loop::host::VolatileKind::CanonicalWorkEstablishmentRetry,
                     cache_cap,
                 )?;
-                if matches!(
-                    cache_cap.volatile_placement,
-                    astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail
-                ) {
-                    let frame = new_frame.ok_or_else(|| {
-                        astra_core::ClassifiedError::new(
-                            astra_core::ErrorKind::ContractViolation,
-                            "append-only Work retry did not produce a fresh canonical authority",
-                        )
-                    })?;
-                    state.append_provider_retry_transition(retry_assistant, frame)?;
-                } else {
-                    state.push_prompt_history_message(retry_assistant);
-                    state.push_volatile_payload_for_active_attempt(
-                        crate::turn::agentic_loop::host::VolatileKind::CanonicalWorkEstablishmentRetry,
-                        Value::String(retry_content.to_string()),
-                    );
-                }
-                llm_messages = projected;
                 attempt_in_round = attempt_in_round.checked_add(1).ok_or_else(|| {
                     astra_core::ClassifiedError::new(
                         astra_core::ErrorKind::ContractViolation,
@@ -22145,44 +22184,33 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
 
             if r.lifecycle_finish_reason() == Some("length")
                 && r.tool_calls.is_empty()
-                && provider_retry_has_replayable_response(&r)
                 && output_cap_continuations < MAX_OUTPUT_CAP_CONTINUATIONS
             {
-                output_cap_partial_text = r.full_text.clone();
-                output_cap_partial_reasoning = r.reasoning.clone();
-                let mut partial_assistant = provider_retry_assistant(&r);
-                self.attest_current_model_message(state, &mut partial_assistant);
-                llm_messages.push(partial_assistant.clone());
-                let mut continuation_canonical_prefix = state.messages.clone();
-                continuation_canonical_prefix.push(partial_assistant.clone());
-                let (projected, new_frame) = Self::project_required_runtime_authority(
-                    &llm_messages,
-                    &continuation_canonical_prefix,
-                    output_cap_continuation_prompt(),
+                let assistant = provider_retry_has_replayable_response(&r).then(|| {
+                    output_cap_partial_text = r.full_text.clone();
+                    output_cap_partial_reasoning = r.reasoning.clone();
+                    let mut reply = provider_retry_assistant(&r);
+                    self.attest_current_model_message(state, &mut reply);
+                    reply
+                });
+                let prompt = if assistant.is_some() {
+                    output_cap_continuation_prompt().to_owned()
+                } else {
+                    json!({
+                        "schema": "output_cap_continuation.v1",
+                        "has_partial_response": false,
+                        "instruction": "The output limit was reached before an answer or usable tool call. Continue concisely from the conversation and tool results."
+                    }).to_string()
+                };
+                llm_messages = Self::project_provider_retry(
+                    state,
+                    llm_messages,
+                    assistant,
+                    &prompt,
                     crate::turn::wire_assembly::RuntimeAuthorityKind::OutputCapContinuation,
-                    astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                    &llm_cfg.provider,
+                    crate::turn::agentic_loop::host::VolatileKind::OutputCapContinuation,
                     cache_cap,
                 )?;
-                if matches!(
-                    cache_cap.volatile_placement,
-                    astra_turn_core::cache_placement::VolatilePlacement::AppendOnlyUserTail
-                ) {
-                    let frame = new_frame.ok_or_else(|| {
-                        astra_core::ClassifiedError::new(
-                            astra_core::ErrorKind::ContractViolation,
-                            "append-only output continuation did not produce fresh canonical authority",
-                        )
-                    })?;
-                    state.append_provider_retry_transition(partial_assistant, frame)?;
-                } else {
-                    state.push_prompt_history_message(partial_assistant);
-                    state.push_volatile_payload_for_active_attempt(
-                        crate::turn::agentic_loop::host::VolatileKind::OutputCapContinuation,
-                        Value::String(output_cap_continuation_prompt().to_string()),
-                    );
-                }
-                llm_messages = projected;
                 output_cap_continuations = output_cap_continuations.saturating_add(1);
                 state.hooks.completion_settlement.output_cap_continuations =
                     output_cap_continuations;
@@ -22192,10 +22220,14 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         "durable host logical attempt space is exhausted",
                     )
                 })?;
-                astra_core::agent_warn!(
-                    "llm",
-                    "output cap reached; requesting one bounded continuation before settling"
-                );
+                self.emit_progress_event(json!({
+                    "type": "warning",
+                    "code": "provider_recovery",
+                    "model": state.current_model_identity(),
+                    "reason": "output_limit",
+                    "attempt": output_cap_continuations,
+                    "message": "The model reached its output limit. Continuing once with the available context.",
+                }));
                 continue;
             }
 
@@ -22528,7 +22560,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         }
         if !explicit_work_continuation
             && let Some(mut admitted_work) = self.admitted_work_turn_result(
-                state, turn_started, &result, Some(physical_attempt_usage),
+                state, &result, Some(physical_attempt_usage),
             )? {
             admitted_work.accum.qualified_usage = qualified_attempt_usage;
             return Ok(admitted_work);
@@ -22675,11 +22707,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         self.emit_progress_event(logical_request_usage_event(physical_attempt_usage, &result, qualified_attempt_usage));
 
         // ── 5. Build turn result ────────────────────────────────────────
-        let ttft_ms = Some(observed_ttft_ms(
+        let ttft_ms = observed_ttft_ms(
             first_stream_update_turn_ms,
             first_visible_text_turn_ms,
-            turn_started.elapsed().as_millis() as u64,
-        ));
+        );
         state.pending_provider_continuation=result.provider_continuation.clone();
         let mut accum = Self::result_to_accum_with_usage(&result, Some(physical_attempt_usage));
         accum.model_item_id = state.current_model_item_id.clone();
@@ -22918,7 +22949,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             "model": state.current_model_identity(),
             "error_kind": reason.as_str(),
             "attempt": 1,
-            "message": format!("{} did not produce a usable response. Attempting one recovery with the retained conversation and tool evidence.", state.current_model_identity().unwrap_or("The selected model")),
+            "message": match reason {
+                astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle =>
+                    "The model stream was interrupted before delivery. Retrying once with the conversation and tool results.",
+                _ => "The model returned no usable response. Retrying once with the conversation and tool results.",
+            },
         }));
     }
 
@@ -22955,15 +22990,13 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         &mut self,
         state: &mut crate::turn::agentic_loop::host::AgenticLoopState,
         pressure: f64,
-    ) -> Option<CompactionEvent> {
-        if state.messages.len() <= 10 {
-            return None;
-        }
+        kind: CompactionKind,
+    ) -> Result<Option<CompactionEvent>, &'static str> {
         if !state
             .begin_canonical_rewrite()
             .is_some_and(|permit| permit.is_valid())
         {
-            return None;
+            return Err("Context rewrite authority is unavailable.");
         }
         // Compaction is required to continue the current turn, not optional
         // auxiliary inference. Its client still uses normal admission.
@@ -22975,7 +23008,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 session_id = %self.session_id,
                 "pre-turn compaction skipped because no completed history prefix can be summarized"
             );
-            return None;
+            return Ok(None);
         }
         let config = match self.resolve_llm_config_for_state(state).await {
             Ok(config) => config,
@@ -22985,7 +23018,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     %error,
                     "pre-turn LLM compaction skipped because Offering revalidation failed"
                 );
-                return None;
+                return Err("The selected model is unavailable for context compaction.");
             }
         };
 
@@ -23025,7 +23058,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     "skipping pre-turn compaction because context pipeline failed: {}",
                     error
                 );
-                return None;
+                return Err("Could not prepare the context summary request.");
             }
         };
         let system_messages = pipeline.system_messages;
@@ -23037,8 +23070,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // select a different schema prefix and defeat inline reuse.
             state.sticky_tool_schemas.clone()
         };
-        let mut client =
-            self.pre_turn_summary_client(&config, state, summary_tools, cache_capability)?;
+        let mut client = self
+            .pre_turn_summary_client(&config, state, summary_tools, cache_capability)
+            .ok_or("Context summary inference is unavailable.")?;
         install_interrupted_summary_sink(client.as_mut(), &self.auxiliary_summary_usage);
         let accounted_client =
             AccountedSummaryClient::new(client.as_ref(), Arc::clone(&self.auxiliary_summary_usage));
@@ -23048,7 +23082,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             Ok(history) => history,
             Err(error) => {
                 tracing::warn!(%error, "skipping pre-turn compaction with incomplete tool history");
-                return None;
+                return Err("Tool history is incomplete and cannot be summarized.");
             }
         };
         let summary_text = astra_turn_core::cloud_summary::generate_inline_summary(
@@ -23067,7 +23101,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         .await;
         accounted_client.settle(state);
         if let Some(summary_text) = summary_text {
-            let event = apply_pre_turn_summary(state, pressure, summary_text, spill_count);
+            let event = apply_pre_turn_summary(state, pressure, kind, summary_text, spill_count);
             if event.is_none() {
                 tracing::warn!(
                     target: "astra::pre_turn_compaction",
@@ -23077,7 +23111,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     "pre-turn compaction rejected because it did not reduce estimated context tokens"
                 );
             }
-            event
+            Ok(event)
         } else {
             tracing::warn!(
                 target: "astra::pre_turn_compaction",
@@ -23085,7 +23119,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 session_id = %self.session_id,
                 "pre-turn LLM compaction produced no summary"
             );
-            None
+            Err("The model did not return a usable context summary.")
         }
     }
 
@@ -25723,6 +25757,70 @@ mod tests {
     }
 
     #[test]
+    fn text_only_responses_can_continue_an_image_conversation() {
+        use astra_core::model_wire::responses::CONTINUATION_KEY;
+
+        let mut execution = test_gateway_execution("https://model.example/v1", None);
+        execution.supports_image_input = false;
+        let mut host = test_host_builder("view-owner", "view-session")
+            .with_admitted_model_execution(Some(execution))
+            .build();
+        let mut cfg = summary_test_config(String::new());
+        cfg.inference_protocol = Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+        cfg.response_scope = Some("test-connection".into());
+        host.resolved_llm_config = Some(cfg.clone());
+
+        let image =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        let mut continuation = json!({"connection_id":"test-connection", "model":cfg.model_name, "items":[
+            {"type":"message", "id":"m", "role":"assistant", "content":[{"type":"output_text", "text":"I see a chart."}]}
+        ]});
+        crate::turn::llm::private_continuation::seal(
+            &mut continuation,
+            &host.encryptor,
+            "view-owner",
+            "view-session",
+        )
+        .unwrap();
+        let canonical = vec![
+            json!({"role":"user","content":[{"type":"text","text":"Inspect this"},image]}),
+            json!({"role":"assistant","content":"I see a chart.",CONTINUATION_KEY:continuation}),
+            json!({"role":"user","content":"Summarize the chart."}),
+        ];
+        let mut state = create_test_state();
+        state.messages = canonical.clone();
+        state.pipeline_session = Some(astra_turn_core::pipeline_session::PipelineSession::new(
+            astra_turn_core::pipeline_config::PipelineConfig::default(),
+        ));
+        host.run_turn_pipeline(
+            &mut state,
+            &[],
+            &cfg.provider,
+            &cfg.model_name,
+            "Summarize the chart.",
+        )
+        .expect("context planning can encode prior images alongside Responses continuation");
+        let projected = host
+            .provider_budget_view(&canonical, &cfg, &state)
+            .unwrap()
+            .unwrap();
+        let mut sent = Vec::new();
+        astra_core::model_wire::responses::visit_input_items(
+            &cfg.model_name,
+            &projected,
+            "test-connection",
+            |item| sent.push(item),
+        )
+        .unwrap();
+        let wire = serde_json::to_string(&sent).unwrap();
+        assert!(wire.contains("Inspect this"));
+        assert!(wire.contains("the selected model cannot see"));
+        assert!(wire.contains("Summarize the chart."));
+        assert!(!wire.contains("base64,"));
+        assert_eq!(state.messages, canonical);
+    }
+
+    #[test]
     fn final_wire_keeps_sealed_history_and_reuses_the_selected_responses_view() {
         use astra_core::model_wire::responses::{CONTINUATION_KEY, ReasoningHistory};
 
@@ -26263,12 +26361,11 @@ mod tests {
                 let assistant = json!({"role":"assistant", "content":"partial response"});
                 messages.push(assistant.clone());
                 let (mut wire, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-                    &messages,
+                    messages.to_vec(),
                     &messages,
                     "retry control",
                     kind,
                     astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                    "openai",
                     capability,
                 )
                 .unwrap();
@@ -26371,12 +26468,11 @@ mod tests {
         }
         messages.push(json!({"role":"assistant", "content":"partial"}));
         let (mut wire, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &messages,
+            messages.to_vec(),
             &messages,
             "continue",
             RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             append_only_test_cache_capability(),
         )
         .unwrap();
@@ -26438,12 +26534,11 @@ mod tests {
         }
         wire.push(json!({"role":"assistant", "content":"partial"}));
         let (wire, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &wire,
+            wire.to_vec(),
             &wire,
             "continue",
             RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             append_only_test_cache_capability(),
         )
         .unwrap();
@@ -26462,8 +26557,8 @@ mod tests {
             assert_eq!(output, 256);
             assert!(boundary.is_some());
             assert!(
-                crate::turn::cloud::compaction::serialized_message_chars(&candidate)
-                    < crate::turn::cloud::compaction::serialized_message_chars(&original)
+                crate::prompts::estimate_message_batch_tokens(&candidate)
+                    < crate::prompts::estimate_message_batch_tokens(&original)
             );
             assert_eq!(candidate.contains(&work), preserve_work);
             assert!(candidate.iter().any(|message| {
@@ -26489,12 +26584,11 @@ mod tests {
             json!({"role":"assistant", "content":"partial"}),
         ];
         let (projected, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &oversized,
+            oversized.to_vec(),
             &oversized,
             "continue",
             RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             append_only_test_cache_capability(),
         )
         .unwrap();
@@ -30588,9 +30682,9 @@ mod tests {
 
     #[test]
     fn ttft_prefers_the_first_stream_update_including_reasoning() {
-        assert_eq!(observed_ttft_ms(Some(240), Some(900), 1_600), 240);
-        assert_eq!(observed_ttft_ms(None, Some(900), 1_600), 900);
-        assert_eq!(observed_ttft_ms(None, None, 1_600), 1_600);
+        assert_eq!(observed_ttft_ms(Some(240), Some(900)), Some(240));
+        assert_eq!(observed_ttft_ms(None, Some(900)), Some(900));
+        assert_eq!(observed_ttft_ms(None, None), None);
     }
 
     #[test]
@@ -38154,12 +38248,11 @@ mod tests {
                 ),
             ] {
                 let (messages, frame) = ServerAgenticLoopHost::project_required_runtime_authority(
-                    &base,
+                    base.to_vec(),
                     &base,
                     content,
                     kind,
                     astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                    "openai",
                     capability,
                 )
                 .unwrap();
@@ -38318,12 +38411,11 @@ mod tests {
         }));
         let capability = append_only_test_cache_capability();
         let (messages, frame) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &messages,
+            messages.to_vec(),
             &[],
             output_cap_continuation_prompt(),
             crate::turn::wire_assembly::RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             capability,
         )
         .expect("valid continuation projection");
@@ -38367,12 +38459,11 @@ mod tests {
         ] {
             let messages = vec![json!({"role":"user", "content":"goal"}), assistant.clone()];
             let (wire, _) = ServerAgenticLoopHost::project_required_runtime_authority(
-                &messages,
+                messages.to_vec(),
                 &messages,
                 "retry control",
                 kind,
                 astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-                "openai",
                 append_only_test_cache_capability(),
             )
             .unwrap();
@@ -38413,12 +38504,11 @@ mod tests {
             reuse_scope: None,
         };
         let (wire, canonical_frame) = ServerAgenticLoopHost::project_required_runtime_authority(
-            &messages,
+            messages.to_vec(),
             &messages,
             output_cap_continuation_prompt(),
             crate::turn::wire_assembly::RuntimeAuthorityKind::OutputCapContinuation,
             astra_turn_types::RuntimeAuthorityLifetime::NextAssistantDecision,
-            "openai",
             capability,
         )
         .expect("valid non-append projection");
@@ -39047,7 +39137,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn explain_analyze_normalizes_dispatched_and_blocked_tool_failures() {
+    async fn explain_analyze_closes_undispatched_failures_at_admission() {
         let mut host = test_host_builder("u-explain-errors", "s-explain-errors").build();
         let workspace = tempfile::tempdir().unwrap();
         let mut executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
@@ -39100,15 +39190,17 @@ mod tests {
         host.on_turn_terminal(&mut state, &Ok(AgenticLoopOutcome::Completed))
             .await;
         let events = host.take_emitted_events();
-        for (kind, outcome, error_kind) in [
-            ("admission", "blocked", "policy_denied"),
-            ("tool_call", "failed", "tool_unavailable"),
-        ] {
+        assert!(
+            !events.iter().any(|event| event["kind"] == "tool_call"),
+            "neither a denied call nor a missing transport reached an executor"
+        );
+        for (outcome, error_kind) in [("blocked", "policy_denied"), ("failed", "tool_unavailable")]
+        {
             let terminal = events
                 .iter()
                 .find(|event| {
                     event["type"] == "explain_analyze"
-                        && event["kind"] == kind
+                        && event["kind"] == "admission"
                         && event["transition"] == "finished"
                         && event["outcome"] == outcome
                 })
@@ -39122,12 +39214,13 @@ mod tests {
 
     #[tokio::test]
     async fn explain_analyze_tracks_tool_calls_and_final_settlement_with_explicit_coverage() {
-        for (lane, interrupted) in [
-            (None, false),
-            (Some((256, false)), false),
-            (Some((1, false)), false),
-            (Some((256, true)), false),
-            (None, true),
+        for (lane, interrupted, path) in [
+            (None, false, "public.txt"),
+            (Some((256, false)), false, "public.txt"),
+            (Some((1, false)), false, "public.txt"),
+            (Some((256, true)), false, "public.txt"),
+            (None, true, "public.txt"),
+            (Some((256, false)), false, "missing.txt"),
         ] {
             let mut host = test_host_builder("u-explain-tools", "s-explain-tools").build();
             let (tx, mut live_events) =
@@ -39173,15 +39266,16 @@ mod tests {
                 .execute_with_metadata(
                     "read_file",
                     &json!({
-                        "path": "public.txt",
+                        "path": path,
                         "_tool_call_id": "call-1",
                         "_run_id": "run-explain-tools",
                     }),
                 )
                 .await;
-            assert!(
-                !tool_result.is_error,
-                "real runtime tool route: {tool_result:?}"
+            assert_eq!(
+                tool_result.is_error,
+                path == "missing.txt",
+                "{tool_result:?}"
             );
             let batch_finished = Instant::now();
             host.on_turn_phase(crate::turn::agentic_loop::host::TurnPhaseReceipt {
@@ -39240,7 +39334,14 @@ mod tests {
             assert_eq!(tool_start["parent_node_id"], batch_start["node_id"]);
             assert_eq!(admission_start["label"], "Waiting to dispatch read_file");
             assert_eq!(admission_finish["outcome"], "resolved");
-            assert_eq!(tool_finish["outcome"], "succeeded");
+            assert_eq!(
+                tool_finish["outcome"],
+                if tool_result.is_error {
+                    "failed"
+                } else {
+                    "succeeded"
+                }
+            );
             let mut graph = astra_turn_types::ExplainAnalyzeGraphV1::default();
             for event in &explain_facts {
                 graph.apply(astra_turn_types::decode_explain_analyze_wire(event).unwrap());
@@ -39315,7 +39416,6 @@ mod tests {
     #[test]
     fn explain_preparation_budget_uses_each_attempts_effective_output_cap() {
         let final_status = crate::turn::wire_assembly::WireBudgetStatus {
-            opaque_estimated_tokens: 0,
             opaque_reasoning_bytes: 0,
             transport_metadata_bytes: 0,
             estimated_input_tokens: 1_200,
@@ -40015,6 +40115,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_compaction_only_calls_the_model_for_a_potentially_smaller_history() {
+        use crate::turn::agentic_loop::{host::AgenticLoopOutcome, lifecycle::compact_session};
+        let mut host = test_host_builder("summary-owner", "summary-session")
+            .with_admitted_model_execution(Some(test_gateway_execution(
+                "http://127.0.0.1:1/unused",
+                Some(1_000),
+            )))
+            .build();
+        host.remember_resolved_llm_config(&compaction_reuse_config(false));
+        let mut state = create_test_state();
+        state.max_turn_input_tokens = 128_000;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for (prior_reply, should_summarize) in [
+            (None, false),
+            (Some("Checked the results."), false),
+            (None, true),
+        ] {
+            state.messages.clear();
+            if !should_summarize {
+                for i in 0..12 {
+                    state
+                        .messages
+                        .push(json!({"role":"user","content":format!("Constraint {i}")}));
+                }
+                if let Some(reply) = prior_reply {
+                    state.messages[1] = json!({"role":"assistant","content":reply});
+                }
+            } else {
+                state
+                    .messages
+                    .push(json!({"role":"user","content":"Continue work"}));
+                for i in 0..4 {
+                    let content = if i == 0 {
+                        "historical observation ".repeat(900)
+                    } else {
+                        format!("task result {i}")
+                    };
+                    append_compaction_tool_pair(
+                        &mut state.messages,
+                        &format!("read-{i}"),
+                        &content,
+                    );
+                }
+            }
+            let before = state.messages.clone();
+            state.initialize_canonical_rewrite_proof(
+                &before,
+                &astra_turn_types::canonical_conversation_root(&before),
+                0,
+            );
+            host.test_compaction_client = Some(Box::new(ContinuitySummaryClient {
+                requests: requests.clone(),
+            }));
+            let result = compact_session(&mut host, &mut state).await;
+            assert!(
+                matches!(result, Ok(AgenticLoopOutcome::Completed)),
+                "{result:?}"
+            );
+            if !should_summarize {
+                assert_eq!(state.messages, before);
+                assert!(requests.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(requests.lock().unwrap().len(), 1);
+                let event = state
+                    .step_recorder
+                    .events()
+                    .iter()
+                    .find(|event| {
+                        event.event_type
+                            == astra_pipeline::step_protocol::StepEventType::CompactionFired
+                    })
+                    .expect("manual summary must be observable");
+                assert_eq!(event.payload.as_ref().unwrap()["kind"], "manual");
+                assert!(state.messages.ends_with(&before[5..]));
+                assert!(state.messages.len() < before.len());
+                astra_turn_types::validate_canonical_tool_pairing(&state.messages).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn request_compaction_reuses_accepted_history_across_rounds_and_resume() {
         use astra_turn_core::cloud::history_summary::history_summary_text;
         for append_only in [false, true] {
@@ -40072,16 +40253,18 @@ mod tests {
                     if round == 0 {
                         first_tier = pipeline.tier;
                     }
-                    let mut fixed = pipeline.system_messages;
-                    fixed.extend(pipeline.volatile_preamble);
+                    let fixed_tokens = crate::turn::wire_assembly::compaction_fixed_tokens(
+                        &pipeline.system_messages,
+                        &pipeline.volatile_preamble,
+                        &pipeline.tool_schemas,
+                    );
                     let input_before = state.provider_input_tokens();
                     let calls_before = requests.lock().unwrap().len();
-                    let result = host
+                    let (result, kind) = host
                         .compact_messages_via_memoria(
                             &mut state,
                             &pipeline.messages,
-                            &fixed,
-                            &[],
+                            fixed_tokens,
                             pipeline.tier,
                             &config,
                         )
@@ -40093,11 +40276,11 @@ mod tests {
                     let observations: Vec<_> =
                         crate::turn::wire_assembly::observe_context_compaction(
                             format!("reuse:{generation}:{round}"),
-                            CompactionKind::WireAssembly,
+                            kind,
                             &pipeline.messages,
                             &result,
-                            &fixed,
-                            &[],
+                            fixed_tokens,
+                            None,
                             None,
                         )
                         .into_iter()
@@ -40113,6 +40296,8 @@ mod tests {
                         "append_only={append_only}, generation={generation}, round={round}"
                     );
                     if round == 0 {
+                        assert_eq!(observations.len(), 1);
+                        assert_eq!(observations[0].kind, CompactionKind::PreTurnSummary);
                         // Provider-attempt WAL admission must accept the same rewrite
                         // proof before a later terminal canonical commit.
                         let durable_base = state.provider_canonical_wal_base.as_ref().unwrap();
@@ -40229,12 +40414,11 @@ mod tests {
                 // Resume and the existing high-tier loop both reuse unchanged
                 // history. Generation 2 keeps generation 1's applied tier.
                 let source = state.messages.clone();
-                let result = host
+                let (result, _) = host
                     .compact_messages_via_memoria(
                         &mut state,
                         &source,
-                        &[],
-                        &[],
+                        0,
                         CompactionTier::AggressivePrune,
                         &config,
                     )
@@ -40270,8 +40454,7 @@ mod tests {
                 .compact_messages_via_memoria(
                     &mut other_state,
                     &other_source,
-                    &[],
-                    &[],
+                    0,
                     CompactionTier::AggressivePrune,
                     &config,
                 )
@@ -40312,17 +40495,21 @@ mod tests {
                         "continue",
                     )
                     .unwrap();
-                let mut fixed = pipeline.system_messages;
-                fixed.extend(pipeline.volatile_preamble);
+                let fixed_tokens = crate::turn::wire_assembly::compaction_fixed_tokens(
+                    &pipeline.system_messages,
+                    &pipeline.volatile_preamble,
+                    &pipeline.tool_schemas,
+                );
                 let ctx = crate::turn::wire_assembly::MemoriaContext {
                     session_id: "reuse-session",
                     model_name: &config.model_name,
                     context_window: config.context_window,
+                    max_completion_tokens: config.max_completion_tokens,
                     memoria_client: Some(&memory),
                     summary_client: Some(&summary),
                     tier: pipeline.tier,
                 };
-                let result = ctx.compact(&pipeline.messages, &fixed, &[]).await;
+                let result = ctx.compact(&pipeline.messages, fixed_tokens).await;
                 assert!(result.history_summary.is_some());
                 // The old call chain used this result only for the provider
                 // wire. Match the new-path fixture's pipeline, budgets and tail.
@@ -40442,17 +40629,17 @@ mod tests {
             let durable_base = state.provider_canonical_wal_base.clone().unwrap();
             state.last_request_message_count = Some(original.len());
             let config = compaction_reuse_config(true);
-            let result = host
+            let (result, kind) = host
                 .compact_messages_via_memoria(
                     &mut state,
                     &original,
-                    &[],
-                    &[],
+                    0,
                     CompactionTier::AggressivePrune,
                     &config,
                 )
                 .await;
 
+            assert_eq!(kind, CompactionKind::WireAssembly);
             // Request-local compaction must preserve the canonical history
             // that a later handoff or terminal Context commit will consume.
             let next = build_handoff_continuation(&durable_base, &state.messages, None)
@@ -40519,8 +40706,7 @@ mod tests {
             let mut call = Box::pin(host.compact_messages_via_memoria(
                 &mut state,
                 &original,
-                &[],
-                &[],
+                0,
                 CompactionTier::AggressivePrune,
                 &config,
             ));
@@ -40531,7 +40717,8 @@ mod tests {
                 }
                 drop(call);
             } else {
-                let result = call.await;
+                let (result, kind) = call.await;
+                assert_eq!(kind, CompactionKind::WireAssembly);
                 assert!(
                     result.boundary.is_none(),
                     "failed summary does not authorize discarding unique history"
@@ -40559,8 +40746,7 @@ mod tests {
             host.compact_messages_via_memoria(
                 &mut state,
                 &original,
-                &[],
-                &[],
+                0,
                 CompactionTier::AggressivePrune,
                 &config,
             )
@@ -40606,8 +40792,7 @@ mod tests {
             host.compact_messages_for_request(
                 &mut state,
                 &original,
-                &[],
-                &[],
+                0,
                 CompactionTier::AggressivePrune,
                 &config
             ),
@@ -40693,8 +40878,9 @@ mod tests {
                     requests: requests.clone(),
                 }));
                 let event = host
-                    .maybe_pre_turn_compact(&mut state, 0.95)
+                    .maybe_pre_turn_compact(&mut state, 0.95, CompactionKind::PreTurnSummary)
                     .await
+                    .unwrap()
                     .unwrap_or_else(|| panic!(
                         "pre-turn compaction not accepted: append_only={append_only}, generation={generation}, spill={spill}, summary_requests={}",
                         requests.lock().unwrap().len(),
@@ -40815,6 +41001,7 @@ mod tests {
         let event = apply_pre_turn_summary(
             &mut state,
             0.82,
+            CompactionKind::PreTurnSummary,
             "Preserve the structured facts and continue.".to_string(),
             spill_count,
         )
@@ -40888,7 +41075,14 @@ mod tests {
         let old_prefix = state.last_request_message_count.unwrap();
         let spill = pre_turn_summary_spill_count(&state.messages);
         assert!(spill > 0 && spill < old_prefix);
-        apply_pre_turn_summary(&mut state, 0.9, "summary".into(), spill).unwrap();
+        apply_pre_turn_summary(
+            &mut state,
+            0.9,
+            CompactionKind::PreTurnSummary,
+            "summary".into(),
+            spill,
+        )
+        .unwrap();
         let new_prefix = state.last_request_message_count.unwrap();
         assert!(new_prefix < old_prefix);
 
@@ -40941,8 +41135,14 @@ mod tests {
         );
 
         let spill_count = pre_turn_summary_spill_count(&state.messages);
-        let event = apply_pre_turn_summary(&mut state, 0.95, "summary".to_string(), spill_count)
-            .expect("completed work within a long user turn can be summarized");
+        let event = apply_pre_turn_summary(
+            &mut state,
+            0.95,
+            CompactionKind::PreTurnSummary,
+            "summary".to_string(),
+            spill_count,
+        )
+        .expect("completed work within a long user turn can be summarized");
         assert!(event.messages_removed > 0);
         assert_eq!(
             state.messages.first().unwrap()["content"],
@@ -40963,7 +41163,7 @@ mod tests {
         for index in 0..12 {
             state.messages.push(json!({
                 "role": if index % 2 == 0 { "user" } else { "assistant" },
-                "content": format!("short {index}"),
+                "content": format!("completed work {index} ").repeat(8),
             }));
         }
         let before = state.messages.clone();
@@ -40976,8 +41176,14 @@ mod tests {
         assert!(spill_count > 0);
 
         assert!(
-            apply_pre_turn_summary(&mut state, 0.9, "oversized ".repeat(2_000), spill_count,)
-                .is_none()
+            apply_pre_turn_summary(
+                &mut state,
+                0.9,
+                CompactionKind::PreTurnSummary,
+                "oversized ".repeat(2_000),
+                spill_count,
+            )
+            .is_none()
         );
         assert_eq!(state.messages, before);
         assert_eq!(state.compact_tier_applied, CompactionTier::Normal);
@@ -45053,7 +45259,6 @@ mod tests {
         let replacement = host
             .admitted_work_turn_result(
                 &mut state,
-                Instant::now(),
                 &LlmCallResult {
                     full_text: "must not complete before Work receipt".to_string(),
                     ..Default::default()
@@ -45955,6 +46160,7 @@ mod tests {
         > {
             *self.reads.lock().unwrap() += 1;
             Ok(vec![astra_services::ModelListItem {
+                supports_image_input: false,
                 supported_reasoning_efforts: None,
                 thinking_protocol: None,
                 offering_id: "offer-a".into(),
@@ -46311,7 +46517,7 @@ mod tests {
                 execution_phase::TurnExecutionPhase, lifecycle::TurnIterationPrep,
             };
             let phase = TurnExecutionPhase {
-                llm_wall_start: Instant::now(),
+                llm_elapsed_ms: None,
                 turn_result: HostTurnResult {
                     accum: astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum {
                         tool_calls: vec![call],
@@ -47372,7 +47578,7 @@ mod tests {
             ));
 
         let replacement = host
-            .admitted_work_turn_result(&mut state, Instant::now(), &provider_result, None)
+            .admitted_work_turn_result(&mut state, &provider_result, None)
             .expect("typed Work replacement")
             .expect("admitted Work result");
 
@@ -47436,7 +47642,7 @@ mod tests {
             ));
 
         let replacement = host
-            .admitted_work_turn_result(&mut state, Instant::now(), &provider_result, None)
+            .admitted_work_turn_result(&mut state, &provider_result, None)
             .expect("typed Work replacement")
             .expect("an empty provider batch still crosses the Work boundary");
         assert_eq!(replacement.accum.tool_calls.len(), 1);
@@ -55675,10 +55881,11 @@ mod tests {
             state
                 .messages
                 .push(json!({"role": "user", "content": format!("question {i}")}));
-            state
-                .messages
-                .push(json!({"role": "assistant", "content": format!("answer {i}")}));
+            state.messages.push(
+                json!({"role": "assistant", "content": format!("previous result {i} ").repeat(12)}),
+            );
         }
+        assert!(pre_turn_summary_spill_count(&state.messages) > 0);
         state.initialize_canonical_rewrite_proof(
             &state.messages.clone(),
             &astra_turn_types::canonical_conversation_root(&state.messages),
@@ -55689,9 +55896,10 @@ mod tests {
             &mut host,
             &mut state,
             0.95,
+            CompactionKind::PreTurnSummary,
         )
         .await;
-        assert!(event.is_none());
+        assert!(event.is_err());
         assert_eq!(
             state.compact_tier_applied,
             CompactionTier::Normal,
@@ -55738,9 +55946,9 @@ mod tests {
             }
             let original = state.messages.clone();
             let event = <ServerAgenticLoopHost as crate::turn::agentic_loop::host::AgenticLoopHost>::maybe_pre_turn_compact(
-                &mut host, &mut state, 0.95,
+                &mut host, &mut state, 0.95, CompactionKind::PreTurnSummary,
             ).await;
-            assert!(event.is_none());
+            assert!(event.is_err());
             assert_eq!(state.messages, original);
         }
         assert!(
@@ -56856,7 +57064,7 @@ mod tests {
                 ProgressEventType::LlmCallCompleted {
                     turn: 2,
                     ttft_ms: Some(17),
-                    duration_ms: 91,
+                    duration_ms: Some(91),
                 },
                 "llm_call_completed",
                 json!({"turn": 2, "ttft_ms": 17, "duration_ms": 91}),

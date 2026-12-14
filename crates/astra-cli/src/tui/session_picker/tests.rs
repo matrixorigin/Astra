@@ -14,11 +14,13 @@ fn entry(id: &str, cwd: &str, branch: &str, turns: u32, summary: &str) -> Sessio
         tokens_in: 1000,
         tokens_out: 500,
         cost_usd: Some(0.05),
+        name: None,
         summary: if summary.is_empty() {
             None
         } else {
             Some(summary.into())
         },
+        persistence_warning: None,
         status: "completed".into(),
         model: "sonnet-4.6".into(),
         updated_at: "2026-05-08T12:00:00Z".into(),

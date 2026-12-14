@@ -65,6 +65,7 @@ pub(crate) enum ViewResult {
     /// Continue the owner-scoped Work catalog without changing the current
     /// conversation or selecting a Work implicitly.
     WorkCatalogNextPage {
+        scope: std::sync::Arc<crate::tui::slash_dispatch::PanelReadScope>,
         cursor: astra_thin_client::WorkCatalogCursorV1,
     },
     InsertCommand(String),
@@ -280,6 +281,17 @@ pub(crate) trait BottomPaneView: Send {
     fn desired_height(&self, width: u16) -> u16;
     fn handle_key(&mut self, key: KeyEvent);
 
+    /// The command shown on the panel edge. Never include user arguments or
+    /// recover navigation intent from this presentation label.
+    fn command_path(&self) -> Option<&str> {
+        None
+    }
+
+    /// A title previously carried by a standalone widget's own border.
+    fn command_title(&self, _width: usize) -> Option<ratatui::text::Line<'static>> {
+        None
+    }
+
     fn handle_key_at(&mut self, key: KeyEvent, _now: std::time::Instant) {
         self.handle_key(key);
     }
@@ -360,6 +372,12 @@ pub(crate) trait BottomPaneView: Send {
         false
     }
 
+    /// Hand a selection to a child without throwing away this panel's
+    /// cursor, filter or current page.
+    fn take_detail_selection(&mut self) -> Option<ViewResult> {
+        None
+    }
+
     fn dismiss_after_child_accept(&self) -> bool {
         false
     }
@@ -376,7 +394,7 @@ pub(crate) trait BottomPaneView: Send {
     }
 
     /// Route bracketed paste to the focused view. Returning `true` means the
-    /// paste was consumed and must not mutate the composer behind the view.
+    /// view accepted it. Ignored pastes stay out of the underlying editor.
     fn handle_paste(&mut self, _text: &str) -> bool {
         false
     }

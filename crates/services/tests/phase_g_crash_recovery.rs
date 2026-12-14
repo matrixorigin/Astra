@@ -162,7 +162,7 @@ fn flush_interrupted_then_regular_flush_preserves_both() {
     let mut buf = TurnEventBuffer::begin_turn(Some("sess-mixed"), 1);
     buf.record_llm_round(LlmRoundRecord {
         ttft_ms: Some(42),
-        duration_ms: 100,
+        duration_ms: Some(100),
         prompt_tokens: 500,
         completion_tokens: 30,
         cache_read_tokens: 0,
@@ -183,7 +183,7 @@ fn flush_interrupted_then_regular_flush_preserves_both() {
     let mut buf2 = TurnEventBuffer::begin_turn(Some("sess-mixed"), 2);
     buf2.record_llm_round(LlmRoundRecord {
         ttft_ms: Some(20),
-        duration_ms: 50,
+        duration_ms: Some(50),
         prompt_tokens: 400,
         completion_tokens: 20,
         cache_read_tokens: 200,
@@ -287,7 +287,7 @@ fn append_after_flush_interrupted_still_produces_readable_journal() {
     let mut buf = TurnEventBuffer::begin_turn(Some("sess-postcrash"), 1);
     buf.record_llm_round(LlmRoundRecord {
         ttft_ms: Some(10),
-        duration_ms: 20,
+        duration_ms: Some(20),
         prompt_tokens: 100,
         completion_tokens: 5,
         cache_read_tokens: 0,

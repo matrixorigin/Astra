@@ -6,6 +6,18 @@ use super::tool_execution_binding::{
     runtime_execution_provider_id_for_executor,
 };
 
+/// A retained receipt carries the original outcome. It cannot establish
+/// a second execution, or resolve an unknown effect or a rejection.
+pub(super) fn mark_receipt_reused(result: &mut astra_tools::ToolResult) {
+    let fields = result.metadata.get_or_insert_default();
+    fields.remove("edge_execution_ms");
+    if !astra_tools::execution_outcome::outcome_is_unknown(Some(fields))
+        && !astra_tools::execution_outcome::execution_was_not_started(Some(fields))
+    {
+        fields.insert("disposition".into(), Value::String("reused".into()));
+    }
+}
+
 pub const TOOL_ERROR_KIND_APPROVAL_TIMEOUT: &str = "approval_timeout";
 pub const TOOL_ERROR_KIND_TOOL_TIMEOUT: &str = "tool_timeout";
 pub const TOOL_ERROR_KIND_WORKSPACE_PATH_MISMATCH: &str = "workspace_path_mismatch";

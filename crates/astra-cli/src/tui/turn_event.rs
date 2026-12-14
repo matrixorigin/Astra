@@ -35,6 +35,9 @@ pub(crate) enum TurnEvent {
         #[serde(default)]
         ts: Option<String>,
         text: String,
+        /// Display metadata only. The user text remains safe to recall.
+        #[serde(default)]
+        image_count: usize,
     },
 
     /// Thinking / reasoning content. Kept separate from
@@ -214,6 +217,7 @@ mod tests {
     #[test]
     fn user_event_roundtrip() {
         assert_roundtrip(&TurnEvent::User {
+            image_count: 0,
             ts: Some("2026-05-09T12:00:00Z".into()),
             text: "make a plan".into(),
         });
@@ -224,6 +228,7 @@ mod tests {
         // `ts` is optional — older logs may lack it. #[serde(default)]
         // means None fields are omitted in JSON and None on reload.
         assert_roundtrip(&TurnEvent::User {
+            image_count: 0,
             ts: None,
             text: "hi".into(),
         });
@@ -334,6 +339,7 @@ mod tests {
         // Lock it in so a future rename doesn't silently break
         // every existing transcript.
         let j = serde_json::to_string(&TurnEvent::User {
+            image_count: 0,
             ts: None,
             text: "x".into(),
         })

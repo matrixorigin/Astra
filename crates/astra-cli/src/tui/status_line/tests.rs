@@ -129,6 +129,54 @@ fn very_narrow_width_degrades_idle_hint_to_tiny_form() {
 }
 
 #[test]
+fn split_terminal_compacts_effort_before_losing_the_workspace() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let status = StatusLine::from_context(&StatusContext {
+        model: Some("gpt-6-luna(thinking:max)".into()),
+        permission_mode: PermissionMode::Bypass,
+        cwd: Some("~/github/astra".into()),
+        git_branch: Some("fix/tui-focus".into()),
+        ..ctx()
+    });
+    for width in [42, 54, 80, 136] {
+        let area = Rect::new(0, 0, width, 1);
+        let mut buf = Buffer::empty(area);
+        status.render(area, &mut buf);
+        let text = crate::tui::testing::render::buffer_to_string(&buf);
+        let model = if width >= 80 {
+            "gpt-6-luna(thinking:max)"
+        } else {
+            "gpt-6-luna(max)"
+        };
+        assert!(
+            text.contains(model) && text.contains("Bypass") && text.contains("⎇ fix"),
+            "{width} {text}"
+        );
+        if width >= 54 {
+            assert!(text.contains("astra"), "{width} {text}");
+        }
+    }
+}
+
+#[test]
+fn full_width_model_keeps_its_effort_and_permission_in_a_narrow_footer() {
+    use ratatui::{buffer::Buffer, layout::Rect};
+    let status = StatusLine::from_context(&StatusContext {
+        model: Some("开发工作区推理模型测试版本(thinking:max)".into()),
+        permission_mode: PermissionMode::Bypass,
+        ..ctx()
+    });
+    let area = Rect::new(0, 0, 29, 1);
+    let mut buf = Buffer::empty(area);
+    status.render(area, &mut buf);
+    let text = crate::tui::testing::render::buffer_to_string(&buf);
+    assert!(
+        text.contains("开") && text.contains("(max)") && text.contains("Bypass"),
+        "{text}"
+    );
+}
+
+#[test]
 fn very_long_model_is_truncated_before_it_crowds_the_footer() {
     let c = StatusContext {
         model: Some("claude-sonnet-4.6-super-long-preview-build".into()),

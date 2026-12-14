@@ -899,8 +899,35 @@ pub struct AuthReauthenticateRequest {
     pub purpose: ReauthenticationPurpose,
 }
 
+/// A bound Session action. Only the Server may supply history or a replacement.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactSessionRequest {
+    pub client_action_id: uuid::Uuid,
+    pub model_selection: Option<astra_turn_types::ModelSelection>,
+    pub requested_model_policy: Option<astra_turn_types::RequestedModelPolicy>,
+    pub attached_session_cursor: Option<astra_turn_types::SessionCursorV1>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactSessionStatus {
+    Applied,
+    Unchanged,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CompactSessionResponse {
+    pub run_id: String,
+    pub status: CompactSessionStatus,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub messages_removed: usize,
+    pub canonical_context_cursor: Option<astra_turn_types::SessionCursorV1>,
+}
+
 #[cfg(feature = "server")]
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ChatRequest {
     pub message: String,

@@ -43,8 +43,17 @@ pub(crate) enum TuiAppEvent {
     ContextSystemPromptTokens(u32),
     ContextWindowMeasured(Option<u64>),
     RequestTokenUsage(Option<astra_turn_types::RequestTokenUsage>),
+    RecoveredRequestContext {
+        window: Option<astra_turn_types::ContextWindowUsage>,
+        usage: Option<astra_turn_types::RequestTokenUsage>,
+    },
     ReportedRunUsage(astra_turn_core::token_accounting::TokenAccounting),
     Token {
+        model_item_id: Option<String>,
+        text: String,
+    },
+    /// Complete assistant text confirmed by the exact reattached run.
+    RecoveredAnswer {
         model_item_id: Option<String>,
         text: String,
     },
@@ -165,6 +174,11 @@ pub(crate) enum TuiAppEvent {
     ExplainAnalyze(astra_turn_types::ExplainAnalyzeEventV1),
     /// Terminal canonical Explain Analyze snapshot used to repair any lossy
     /// live projection before the turn is considered settled.
+    ExplainAnalyzeRecovery {
+        run_id: String,
+        events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
+        complete: bool,
+    },
     ExplainAnalyzeSnapshot {
         events: Vec<astra_turn_types::ExplainAnalyzeEventV1>,
         delivery_degraded: bool,

@@ -631,7 +631,7 @@ async fn caught_loop_panic_settles_host_usage_before_returning_error() {
         executed: false,
     };
     let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
-    let result = run_agentic_loop_with_host_panic_safe(&mut host, &mut state).await;
+    let result = run_owned_operation(&mut host, &mut state, false).await;
     assert!(result.is_err());
     assert!(host.executed);
     assert_eq!(state.unpartitioned_input_tokens, 17);
@@ -1795,6 +1795,7 @@ async fn run_admission_preserves_mixed_capabilities_and_resolved_executor() {
                 None,
                 Some(&bindings),
                 &constraints,
+                None,
             )
             .unwrap();
         let initial = (bindings, facts);
@@ -3831,7 +3832,7 @@ async fn attached_terminal_recovers_latest_context_without_provider_usage() {
         .unwrap()
         .unwrap();
     assert_eq!(accum.measured_request_input_tokens(), None);
-    let context = accum.last_request_context.unwrap();
+    let context = accum.run_terminal.unwrap().last_request_context.unwrap();
     let collector = TurnTraceCollector::new("turn-context", "session-context");
     collector.record_terminal_request_context(&context);
     collector.settle_token_budget(None, 10_000, false);
@@ -4225,6 +4226,7 @@ impl astra_services::ModelService for ActiveTestModelService {
     ) -> Result<Vec<astra_services::ModelListItem>, (StatusCode, Json<ErrorResponse>)> {
         *self.catalog_requests.lock().unwrap() += 1;
         Ok(vec![astra_services::ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: "model-test-model".to_string(),
@@ -5557,7 +5559,7 @@ fn run_status_as_str_matches_durable_status_constants() {
 }
 
 #[test]
-fn build_run_turn_complete_event_carries_authoritative_assistant_text() {
+fn build_run_turn_complete_event_preserves_text_and_feedback_after_retry() {
     let runtime_feedback: astra_turn_core::context_feedback::RuntimeFeedbackFrame =
         serde_json::from_value(json!({
             "schema_version": astra_turn_core::context_feedback::RuntimeFeedbackFrame::SCHEMA_VERSION,
@@ -5587,8 +5589,8 @@ fn build_run_turn_complete_event_carries_authoritative_assistant_text() {
         0,
         0,
         &[],
-        1,
-        &complete_tool_ledger_receipt("run-test", 0),
+        2,
+        &complete_tool_ledger_receipt("run-1", 0),
         astra_turn_core::chat_turn_sse_dispatch::TokenUsageCoverage {
             attempts: 7,
             provider_reported: 5,
@@ -5606,7 +5608,7 @@ fn build_run_turn_complete_event_carries_authoritative_assistant_text() {
     assert_eq!(event["tool_calls_count"], 0);
     assert_eq!(event["observation_tool_calls_count"], 0);
     assert_eq!(event["tools_used"], json!([]));
-    assert_eq!(event["llm_rounds"], 1);
+    assert_eq!(event["llm_rounds"], 2);
     assert_eq!(event["token_usage_coverage"]["status"], "partial");
     assert_eq!(event["token_usage_coverage"]["attempts"], 7);
     assert_eq!(event["token_usage_coverage"]["provider_reported"], 5);
@@ -5615,9 +5617,24 @@ fn build_run_turn_complete_event_carries_authoritative_assistant_text() {
     let receipt: astra_turn_core::tool_ledger_receipt::ToolLedgerReceipt =
         serde_json::from_value(event["tool_ledger_receipt"].clone())
             .expect("terminal summary must carry a typed tool receipt");
-    assert_eq!(receipt.run_id, "run-test");
+    assert_eq!(receipt.run_id, "run-1");
     assert_eq!(receipt.owner_generation, 1);
     assert!(receipt.is_complete());
+
+    // One logical iteration made two requests. The CLI must keep both
+    // the attempt count and the server's authoritative progress frame.
+    let mut accum = astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum::default();
+    astra_turn_core::chat_turn_sse_dispatch::dispatch_chat_turn_sse_event_block(
+        &format!("data: {event}\n\n"),
+        &mut accum,
+        &mut Vec::new(),
+    );
+    let summary = accum.server_execution_summary.expect("valid terminal");
+    assert_eq!(summary.llm_rounds, 2);
+    assert_eq!(
+        summary.runtime_feedback_for(Some("session-1"), Some("run-1"), Some("deepseek-v4-flash")),
+        Some(&runtime_feedback)
+    );
 }
 
 #[test]
@@ -9491,6 +9508,31 @@ fn subrun_persona_default_is_a_renewable_initial_slice() {
 
     assert_eq!(budget.initial_turns, 12);
     assert_eq!(budget.hard_turn_limit, None);
+}
+
+#[test]
+fn terminal_diagnostics_count_provider_requests_independently_of_loop_iterations() {
+    let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+    state.llm_rounds_completed = 1;
+    state.step_recorder.begin_turn(1);
+    let report = |state: &AgenticLoopState| {
+        build_runtime_turn_diagnostics_event("session", "server_runtime", state, STATUS_FAILED)
+            .metadata
+            .unwrap()["llm_rounds"]
+            .clone()
+    };
+    assert_eq!(report(&state), 0);
+    for attempt in 0..2 {
+        let purpose = astra_turn_types::InferencePurpose::PrimaryAgent;
+        state
+            .step_recorder
+            .begin_llm_round("model", purpose, "request", attempt);
+        state
+            .step_recorder
+            .end_llm_round("model", purpose, 1, 1, 0, 0, 1);
+    }
+    assert_eq!(report(&state), 2);
+    assert_eq!(state.llm_rounds_completed, 1);
 }
 
 #[test]
@@ -13752,6 +13794,198 @@ fn gated_chat_request(
     request
 }
 
+#[tokio::test]
+#[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+async fn retained_context_capacity_failure_replays_the_admitted_stream_terminal() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let user = format!("capacity-owner-{}", Uuid::new_v4());
+    let session = format!("capacity-session-{}", Uuid::new_v4());
+    crate::server::run::insert_active_run_session_fixture(&pool, &user, &session).await;
+    let key = astra_turn_types::SessionKeyV1::owner_session(
+        "server",
+        &user,
+        &session,
+        astra_turn_types::DEFAULT_CONVERSATION_BRANCH_ID,
+    );
+    let actor = astra_turn_types::ActorContextV1::owner_user(
+        &user,
+        "history-fixture",
+        astra_turn_types::ActorKindV1::Server,
+        astra_turn_types::SessionSurfaceV1::Server,
+        None,
+        astra_turn_types::AuthorityEpochsV1::default(),
+    );
+    let history = vec![json!({"role":"user","content":"This prior message consumes context."})];
+    let coordinator = astra_services::DatabaseSessionContextCoordinator::new(pool.clone());
+    let astra_services::AcquireWriterAndReserveTurnOutcome::Ready { reservation, .. } = coordinator
+        .acquire_writer_and_reserve_turn(
+            &key,
+            None,
+            &actor,
+            Duration::from_secs(60),
+            "history-writer",
+            "history-turn",
+            None,
+        )
+        .await
+        .expect("reserve fixture history")
+    else {
+        panic!("must obtain the initial history reservation");
+    };
+    let delta = astra_turn_types::CanonicalTurnDeltaV1 {
+        schema_version: astra_turn_types::CANONICAL_TURN_DELTA_SCHEMA_VERSION,
+        completed_turn: 1,
+        journal_event_seq: 1,
+        conversation_seq: 1,
+        compaction_generation: 0,
+        config_version_id: None,
+        mode: astra_turn_types::CanonicalDeltaModeV1::Append,
+        logical_segments: pack_canonical_turn_segments(history),
+    };
+    assert!(matches!(
+        coordinator
+            .commit_turn_and_release_writer(&reservation, delta, "history-commit")
+            .await
+            .unwrap(),
+        astra_turn_types::CoordinatorMutationV1::Applied { .. }
+    ));
+
+    let mut service = db_backed_test_service(&pool, "capacity-pod");
+    let llm = spawn_gated_terminal_test_llm().await;
+    let malformed_input = "Reject this workspace-backed input.";
+    let mut invalid = test_request(malformed_input);
+    invalid.session_id = Some(session.clone());
+    invalid.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
+        kind: astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox,
+        display_name: None,
+        root: None,
+        source: None,
+        authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
+    });
+    invalid.parts =
+        vec![json!({"type":"image_url","image_url":{"url":"data:image/png;base64,!!"}})];
+    let invalid_error = err(service.stream_chat(user.clone(), invalid).await);
+    assert_eq!(
+        invalid_error.1.0.error_code.as_deref(),
+        Some("invalid_image_part")
+    );
+    assert!(
+        service
+            .list_session_runs(user.clone(), session.clone(), 5)
+            .await
+            .unwrap()
+            .runs
+            .is_empty()
+    );
+    let first_input = "Recover this accepted input.";
+    let request = gated_chat_request(&llm, first_input, &session);
+    let mut limits = super::canonical_session_admission_limits();
+    let current_bytes = super::fresh_request_admission_bytes(&request).unwrap();
+    limits.per_owner.context_tokens =
+        super::root_admission_work(0, current_bytes, 0).context_tokens;
+    service.weighted_admission = astra_services::WeightedAdmissionController::new(limits).unwrap();
+
+    let attached = ok(service.stream_chat(user.clone(), request).await);
+    assert_eq!(attached.session_id, session);
+    let events = crate::server::run::handlers::transform_stream_run_events_for_client(
+        &attached.run_id,
+        attached.events,
+    );
+    let terminal = events
+        .iter()
+        .find(|event| event["type"] == "run_finished")
+        .expect("the stream must carry the rejected run's durable terminal");
+    assert_eq!(terminal["run_id"], attached.run_id);
+    assert_eq!(terminal["status"], "failed");
+    assert_eq!(
+        terminal["error_code"],
+        "weighted_session_admission_rejected"
+    );
+
+    let stored = service
+        .run_engine
+        .load_run(&user, &attached.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.session_id, session);
+    assert_eq!(stored.status, "failed");
+    assert_eq!(
+        llm.requests.load(Ordering::SeqCst),
+        0,
+        "capacity rejection precedes provider I/O"
+    );
+
+    let background_input = "Remember the accepted background input.";
+    let background_request = gated_chat_request(&llm, background_input, &session);
+    let mut background_limits = super::canonical_session_admission_limits();
+    background_limits.per_owner.context_tokens = super::root_admission_work(
+        0,
+        super::fresh_request_admission_bytes(&background_request).unwrap(),
+        0,
+    )
+    .context_tokens;
+    service.weighted_admission =
+        astra_services::WeightedAdmissionController::new(background_limits).unwrap();
+    let background = ok(service.create_run(user.clone(), background_request).await);
+    assert_eq!(background.session_id, session);
+    assert_eq!(background.status, "failed");
+    assert_ne!(background.run_id, attached.run_id);
+    service.weighted_admission = astra_services::WeightedAdmissionController::new(
+        super::canonical_session_admission_limits(),
+    )
+    .unwrap();
+    let follow_up_text = "Continue with the preserved input.";
+    let follow_up = ok(service
+        .stream_chat(
+            user.clone(),
+            gated_chat_request(&llm, follow_up_text, &session),
+        )
+        .await);
+    llm.release_blocked.notify_one();
+    let follow_up_id = follow_up.run_id.clone();
+    let follow_up_events =
+        tokio::time::timeout(Duration::from_secs(15), collect_chat_stream(follow_up))
+            .await
+            .expect("follow-up must reach its durable terminal");
+    let projected = crate::server::run::handlers::transform_stream_run_events_for_client(
+        &follow_up_id,
+        follow_up_events,
+    );
+    assert!(
+        projected
+            .iter()
+            .any(|event| event["type"] == "run_finished" && event["status"] == "completed"),
+        "{projected:?}"
+    );
+    let head = coordinator.load_head(&key).await.unwrap().unwrap();
+    let materialized = coordinator.materialize(&head).await.unwrap();
+    let recovered: Vec<_> = materialized
+        .messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| message["content"].clone())
+        .collect();
+    let expected = [
+        json!(first_input),
+        json!(background_input),
+        json!(follow_up_text),
+    ];
+    assert!(recovered.iter().all(|content| content != malformed_input));
+    assert!(
+        recovered
+            .iter()
+            .filter(|content| expected.contains(content))
+            .eq(expected.iter()),
+        "{recovered:?}"
+    );
+    cleanup_lifecycle_run_fixture(&pool, &user, &follow_up_id).await;
+    cleanup_lifecycle_run_fixture(&pool, &user, &background.run_id).await;
+    cleanup_lifecycle_run_fixture(&pool, &user, &attached.run_id).await;
+    cleanup_lifecycle_execution_binding(&pool, &key).await;
+    crate::server::run::cleanup_run_session_fixture(&pool, &user, &session).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
 async fn chat_action_admits_once_and_observes_the_canonical_result_after_disconnect() {
@@ -14660,6 +14894,70 @@ async fn seed_lifecycle_run_for_pause_resume_it(
     );
     svc.runs.write().await.insert(run_id.to_string(), run_state);
     heartbeat.expect("DB fixture heartbeat")
+}
+
+#[test]
+fn maximum_message_image_budget_fits_fresh_owner_admission() {
+    let mut request = test_request("inspect");
+    let n = astra_services::image_input::MAX_MESSAGE_IMAGE_BYTES.div_ceil(3) * 4;
+    let url = format!("data:image/png;base64,{}", "A".repeat(n));
+    request
+        .parts
+        .push(serde_json::json!({"type":"image_url","image_url":{"url":url}}));
+    let bytes = super::fresh_request_admission_bytes(&request).unwrap();
+    let limiter = astra_services::WeightedAdmissionController::new(
+        super::canonical_session_admission_limits(),
+    )
+    .unwrap();
+    let _permit = limiter
+        .try_admit(
+            "owner",
+            super::root_admission_work(0, bytes, super::encoded_image_bytes(&request.parts)),
+        )
+        .unwrap();
+}
+
+#[test]
+fn retained_image_payload_competes_for_memory_but_not_text_capacity() {
+    let payload = "A".repeat(4096);
+    let image = serde_json::json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{payload}")}});
+    let image_history = [serde_json::json!({"role":"user","content":[image]})];
+    let text_history = [serde_json::json!({"role":"user","content":payload})];
+    let history_bytes =
+        |messages: &[Value]| astra_turn_types::json_serialized_len(messages).unwrap();
+    let bytes = history_bytes(&image_history);
+    let first = super::root_admission_work(bytes, 64, 0);
+    assert!(first.resident_bytes >= bytes);
+    assert!(first.io_bytes >= bytes);
+    let as_image = super::retained_context_tokens(bytes, &image_history);
+    let as_text = super::retained_context_tokens(history_bytes(&text_history), &text_history);
+    assert!(as_image < 100);
+    assert!(as_text >= 1024);
+
+    let mut limits = super::canonical_session_admission_limits();
+    limits.per_owner.context_tokens = first.context_tokens + as_image;
+    let limiter = astra_services::WeightedAdmissionController::new(limits).unwrap();
+    let _opening = limiter.try_admit("owner", first).unwrap();
+    assert!(
+        limiter
+            .try_admit(
+                "owner",
+                astra_services::AdmissionWork {
+                    context_tokens: as_text,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+    );
+    let _history = limiter
+        .try_admit(
+            "owner",
+            astra_services::AdmissionWork {
+                context_tokens: as_image,
+                ..Default::default()
+            },
+        )
+        .unwrap();
 }
 
 fn test_request(message: &str) -> ChatRequestData {
@@ -22131,8 +22429,7 @@ fn finalize_run_events_separates_run_accounting_from_latest_request_context() {
         completion_tokens: 901,
         tool_calls_returned: 0,
         tool_call_names: Vec::new(),
-        start_offset_ms: 0,
-        duration_ms: 10,
+        duration_ms: Some(10),
         finish_reason: Some("stop".into()),
     });
 
@@ -22218,6 +22515,7 @@ fn restored_measured_input_wait_state(
             None,
             None,
             &constraints,
+            None,
         )
         .unwrap();
     facts.original = serde_json::from_value(wire).unwrap();
@@ -23715,14 +24013,30 @@ async fn preparation_failure_keeps_lease_until_terminal_commit_and_releases_sess
             source: None,
             authority: None,
         });
-        let failure = if streaming {
-            err(svc.stream_chat("user-1".into(), request).await)
+        // The opening is already durable. Both clients must learn which Run
+        // failed, so that they do not resubmit an accepted message.
+        let admitted_id = if streaming {
+            let stream = ok(svc.stream_chat("user-1".into(), request).await);
+            let events = crate::server::run::handlers::transform_stream_run_events_for_client(
+                &stream.run_id,
+                stream.events,
+            );
+            let terminal = events
+                .iter()
+                .find(|event| event["type"] == "run_finished")
+                .expect("replay the committed failure");
+            assert_eq!(terminal["run_id"], stream.run_id);
+            assert_eq!(terminal["status"], STATUS_FAILED);
+            assert_eq!(terminal["error_code"], "pre_spawn_failure");
+            stream.run_id
         } else {
-            err(svc.create_run("user-1".into(), request).await)
+            let record = ok(svc.create_run("user-1".into(), request).await);
+            assert_eq!(record.status, STATUS_FAILED);
+            record.run_id
         };
-        assert_eq!(failure.0, StatusCode::SERVICE_UNAVAILABLE);
         let runs = ok(svc.list_runs_cursor("user-1".into(), 10, None).await);
         assert_eq!(runs.runs.len(), 1);
+        assert_eq!(runs.runs[0].run_id, admitted_id);
         assert_eq!(runs.runs[0].status, STATUS_FAILED);
         let run = svc
             .run_engine
@@ -23949,11 +24263,11 @@ fn refused_activation_logs_stage_and_identity_without_claiming_expiry() {
 }
 
 #[tokio::test]
-async fn create_run_rejects_invalid_server_workspace_session_id() {
+async fn invalid_server_workspace_session_id_is_rejected_before_admission() {
     let svc = test_service();
-    let mut req = test_request("hi");
-    req.session_id = Some("../../".into());
-    req.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
+    let mut request = test_request("hi");
+    request.session_id = Some("../../".into());
+    request.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
         kind: astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox,
         display_name: None,
         root: None,
@@ -23961,34 +24275,20 @@ async fn create_run_rejects_invalid_server_workspace_session_id() {
         authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
     });
 
-    let err = err(svc.create_run("user-1".into(), req).await);
-
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        err.1.0.detail,
-        "Invalid session_id for server workspace provisioning"
-    );
-}
-
-#[tokio::test]
-async fn stream_chat_rejects_invalid_server_workspace_session_id() {
-    let svc = test_service();
-    let mut req = test_request("hi");
-    req.session_id = Some("../../".into());
-    req.workspace_binding = Some(astra_services::runs::WorkspaceBindingRequest {
-        kind: astra_services::runs::WorkspaceBindingRequestKind::ServerSandbox,
-        display_name: None,
-        root: None,
-        source: None,
-        authority: Some(astra_services::runs::WorkspaceAuthorityRequest::ReadWrite),
-    });
-
-    let err = err(svc.stream_chat("user-1".into(), req).await);
-
-    assert_eq!(err.0, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        err.1.0.detail,
-        "Invalid session_id for server workspace provisioning"
+    for error in [
+        err(svc.create_run("user-1".into(), request.clone()).await),
+        err(svc.stream_chat("user-1".into(), request).await),
+    ] {
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            error.1.0.detail,
+            "Invalid session_id for server workspace provisioning"
+        );
+    }
+    assert!(
+        ok(svc.list_runs_cursor("user-1".into(), 10, None).await)
+            .runs
+            .is_empty()
     );
 }
 
@@ -32330,6 +32630,7 @@ fn build_initial_state_shared_assembly_preserves_supplied_execution_facts() {
             None,
             None,
             &constraints,
+            None,
         )
         .unwrap();
     let messages = vec![
@@ -32603,6 +32904,7 @@ fn shared_child_assembly_preserves_restored_identity_budget_and_workspace_eviden
     );
     let mut facts = LoopExecutionFacts::initial(
         request.message.clone(),
+        serde_json::Value::String(request.message.clone()),
         request.message.clone(),
         None,
         profile,
@@ -33955,6 +34257,7 @@ fn execution_preparation_rejects_invalid_verification_configuration() {
         Some(dir.path()),
         Some(&bindings),
         &RequestConstraints::default(),
+        None,
     );
 
     let (status, Json(error)) = result.err().expect("invalid hooks must stop preparation");
@@ -34068,6 +34371,7 @@ fn execution_preparation_rejects_unbound_or_conflicting_completion_sources() {
             workspace,
             bindings,
             &RequestConstraints::default(),
+            None,
         );
         let (status, Json(error)) = result.err().unwrap_or_else(|| panic!("{name} accepted"));
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");

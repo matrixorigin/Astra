@@ -51,6 +51,7 @@ pub(super) enum PreSpawnFailureCode {
     RunAdmissionClosed,
     PreSpawnFailure,
     SessionContextNeedsRepair,
+    WeightedSessionAdmissionRejected,
 }
 
 impl PreSpawnFailureCode {
@@ -60,6 +61,7 @@ impl PreSpawnFailureCode {
             Self::RunAdmissionClosed => "run_admission_closed",
             Self::PreSpawnFailure => "pre_spawn_failure",
             Self::SessionContextNeedsRepair => "session_context_needs_repair",
+            Self::WeightedSessionAdmissionRejected => "weighted_session_admission_rejected",
         }
     }
 }
@@ -93,7 +95,13 @@ pub(super) fn pre_spawn_failure_terminal_events(
     terminal["data"]["error"] = json!(message);
     terminal["data"]["error_code"] = json!(error_code);
     terminal["data"]["error_kind"] = json!("server_error");
-    terminal["data"]["source"] = json!("pre_admission");
+    terminal["data"]["source"] = json!(match failure_code {
+        PreSpawnFailureCode::RunAdmissionTimeout | PreSpawnFailureCode::RunAdmissionClosed =>
+            "pre_admission",
+        PreSpawnFailureCode::PreSpawnFailure
+        | PreSpawnFailureCode::SessionContextNeedsRepair
+        | PreSpawnFailureCode::WeightedSessionAdmissionRejected => "run_preparation",
+    });
     [
         json!({
             "event_type": "run_error",
@@ -145,12 +153,11 @@ pub(super) fn classified_terminal_error_code(error: &astra_core::ClassifiedError
     error.kind.as_str().to_string()
 }
 
-/// Return the bounded, non-message fields that the trusted MOI model gateway
-/// explicitly declared safe for the external run_error contract.
+/// Return bounded provider response evidence and negotiated gateway facts.
 pub(super) fn classified_terminal_error_metadata(
     error: &astra_core::ClassifiedError,
 ) -> Map<String, Value> {
-    astra_services::models::ModelGatewayErrorMetadata::from_error(error)
+    astra_services::models::ModelErrorMetadata::from_error(error)
         .map_or_else(Map::new, |metadata| metadata.wire_fields())
 }
 

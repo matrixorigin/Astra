@@ -800,6 +800,8 @@ pub struct ModelRecord {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModelListItem {
+    /// Whether this Offering accepts native image content parts.
+    pub supports_image_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_reasoning_efforts: Option<Vec<String>>,
     pub thinking_protocol: Option<ThinkingProtocol>,
@@ -1118,11 +1120,11 @@ pub fn is_safe_moi_model_gateway_error_code(value: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// Bounded recovery facts already sanitized by the negotiated model gateway.
+/// Bounded provider response evidence and negotiated gateway recovery facts.
 /// Provider bodies and arbitrary classified-error details never enter this value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ModelGatewayErrorMetadata {
+pub struct ModelErrorMetadata {
     source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     retryable: Option<bool>,
@@ -1130,39 +1132,89 @@ pub struct ModelGatewayErrorMetadata {
     action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider_request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_failure_reason: Option<String>,
 }
 
-impl ModelGatewayErrorMetadata {
+impl ModelErrorMetadata {
+    const PROVIDER_RESPONSE_SOURCE: &'static str = "provider_response";
+
     pub fn from_error(error: &astra_core::ClassifiedError) -> Option<Self> {
         let details: serde_json::Value =
             serde_json::from_str(error.details_json.as_deref()?).ok()?;
+        if details["source"].as_str() != Some(MOI_MODEL_GATEWAY_ERROR_SOURCE)
+            && details["provider_response_observed"].as_bool() != Some(true)
+        {
+            return None;
+        }
         Self::from_details(details.as_object()?)
     }
 
     pub fn from_details(details: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
         use serde_json::Value;
-        if details.get("source").and_then(Value::as_str) != Some(MOI_MODEL_GATEWAY_ERROR_SOURCE) {
+        let source = details.get("source").and_then(Value::as_str);
+        let gateway = source == Some(MOI_MODEL_GATEWAY_ERROR_SOURCE);
+        let observed = details
+            .get("provider_response_observed")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if !gateway && !observed && source != Some(Self::PROVIDER_RESPONSE_SOURCE) {
             return None;
         }
+        let provider_value = |public_key: &str, internal_key: &str| {
+            details.get(public_key).or(if observed {
+                details.get(internal_key)
+            } else {
+                None
+            })
+        };
         Some(Self {
-            source: MOI_MODEL_GATEWAY_ERROR_SOURCE.into(),
-            retryable: details.get("retryable").and_then(Value::as_bool),
+            source: if gateway {
+                MOI_MODEL_GATEWAY_ERROR_SOURCE
+            } else {
+                Self::PROVIDER_RESPONSE_SOURCE
+            }
+            .into(),
+            retryable: details
+                .get("retryable")
+                .and_then(Value::as_bool)
+                .filter(|_| gateway),
             action: details
                 .get("action")
                 .and_then(Value::as_str)
-                .filter(|value| is_safe_moi_model_gateway_error_code(value))
+                .filter(|value| gateway && is_safe_moi_model_gateway_error_code(value))
                 .map(str::to_owned),
             http_status: details
                 .get("http_status")
                 .and_then(Value::as_u64)
-                .filter(|status| (400..=599).contains(status))
+                .filter(|status| gateway && (400..=599).contains(status))
                 .map(|status| status as u16),
+            provider_http_status: provider_value("provider_http_status", "http_status")
+                .and_then(Value::as_u64)
+                .filter(|status| (100..=599).contains(status))
+                .map(|status| status as u16),
+            provider_request_id: provider_value("provider_request_id", "request_id")
+                .and_then(Value::as_str)
+                .and_then(astra_core::validated_llm_provider_request_id),
+            stream_failure_reason: details
+                .get("stream_failure_reason")
+                .and_then(Value::as_str)
+                .and_then(astra_core::error_kind::validated_stream_failure_reason)
+                .map(str::to_owned),
         })
     }
 
     /// Stored receipts must validate rather than sanitize corrupt recovery facts.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.source != MOI_MODEL_GATEWAY_ERROR_SOURCE
+        if !matches!(
+            self.source.as_str(),
+            MOI_MODEL_GATEWAY_ERROR_SOURCE | Self::PROVIDER_RESPONSE_SOURCE
+        ) || (self.source != MOI_MODEL_GATEWAY_ERROR_SOURCE
+            && (self.retryable.is_some() || self.action.is_some() || self.http_status.is_some()))
             || self
                 .action
                 .as_deref()
@@ -1170,8 +1222,17 @@ impl ModelGatewayErrorMetadata {
             || self
                 .http_status
                 .is_some_and(|status| !(400..=599).contains(&status))
+            || self
+                .provider_http_status
+                .is_some_and(|status| !(100..=599).contains(&status))
+            || self.provider_request_id.as_deref().is_some_and(|id| {
+                astra_core::validated_llm_provider_request_id(id).as_deref() != Some(id)
+            })
+            || self.stream_failure_reason.as_deref().is_some_and(|reason| {
+                astra_core::error_kind::validated_stream_failure_reason(reason).is_none()
+            })
         {
-            return Err("invalid model gateway error metadata");
+            return Err("invalid model error metadata");
         }
         Ok(())
     }
@@ -1188,6 +1249,15 @@ impl ModelGatewayErrorMetadata {
         }
         if let Some(status) = self.http_status {
             fields.insert("http_status".into(), status.into());
+        }
+        if let Some(status) = self.provider_http_status {
+            fields.insert("provider_http_status".into(), status.into());
+        }
+        if let Some(request_id) = &self.provider_request_id {
+            fields.insert("provider_request_id".into(), request_id.clone().into());
+        }
+        if let Some(reason) = &self.stream_failure_reason {
+            fields.insert("stream_failure_reason".into(), reason.clone().into());
         }
         fields
     }
@@ -1242,6 +1312,8 @@ impl RuntimeModelReasoningControl {
 /// Offering; inference adapters never branch on it.
 #[derive(Clone, PartialEq)]
 pub struct AdmittedModelExecution {
+    /// Whether the admitted Offering accepts native image content parts.
+    pub supports_image_input: bool,
     /// Server-only provenance bound to this admitted Genesis execution.
     pub usage_attestation: Option<GenesisUsageAttestation>,
     /// Explicit device transport material. A device route must never fall
@@ -1413,6 +1485,7 @@ impl AdmittedModelExecution {
         let header_overrides = offering.model.execution_header_overrides()?;
         let scope_key = offering.model.response_scope_key.clone();
         let mut execution = Self {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             inference_protocol: offering.model.inference_protocol,
@@ -1462,6 +1535,7 @@ impl AdmittedModelExecution {
         context_window: u32,
     ) -> Self {
         Self {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             inference_protocol: None,
@@ -2847,6 +2921,7 @@ fn admitted_user_model_from_row(
     let cache_capability =
         personal_model_cache_capability(&provider, &base_url, inference_protocol);
     let mut execution = AdmittedModelExecution {
+        supports_image_input: false,
         usage_attestation: None,
         device_binding: None,
         responses_reasoning_history,
@@ -4164,6 +4239,7 @@ impl DatabaseModelService {
             });
 
         Ok(ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts,
             thinking_protocol: Some(protocol),
             offering_id: row.try_get("model_id").map_err(internal_error)?,
@@ -4346,6 +4422,7 @@ impl DatabaseModelService {
                     .as_ref()
                     .and_then(|_| cached_efforts(raw.as_deref(), &identity, protocol));
                 models.push(ModelListItem {
+                    supports_image_input: false,
                     supported_reasoning_efforts: efforts,
                     thinking_protocol: Some(protocol),
                     offering_id: record.model_id,
@@ -7516,6 +7593,9 @@ pub struct ModelResponse {
 // admission decisions, and their enum values retain their strict contracts.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ModelListItemResponse {
+    /// Optional additive catalog metadata; older servers omit it.
+    #[serde(default)]
+    pub supports_image_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supported_reasoning_efforts: Option<Vec<String>>,
     pub thinking_protocol: Option<ThinkingProtocol>,
@@ -7574,6 +7654,7 @@ impl From<ModelRecord> for ModelResponse {
 impl From<ModelListItem> for ModelListItemResponse {
     fn from(r: ModelListItem) -> Self {
         Self {
+            supports_image_input: r.supports_image_input,
             supported_reasoning_efforts: r.supported_reasoning_efforts,
             thinking_protocol: r.thinking_protocol,
             offering_id: r.offering_id,
@@ -7597,6 +7678,7 @@ impl From<ModelListItem> for ModelListItemResponse {
 impl From<ModelListItemResponse> for ModelListItem {
     fn from(item: ModelListItemResponse) -> Self {
         Self {
+            supports_image_input: item.supports_image_input,
             supported_reasoning_efforts: item.supported_reasoning_efforts,
             thinking_protocol: item.thinking_protocol,
             offering_id: item.offering_id,
@@ -9158,6 +9240,7 @@ mod tests {
 
     fn test_model_list_item(provider: &str, name: &str, offering_id: &str) -> ModelListItem {
         ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: offering_id.to_string(),
@@ -9204,6 +9287,7 @@ mod tests {
         .expect("unchanged catalog identity is admitted");
 
         let changed_name = AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             responses_reasoning_history: None,
@@ -9222,6 +9306,7 @@ mod tests {
         assert_eq!(error.0, StatusCode::CONFLICT);
 
         let changed_source = AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             responses_reasoning_history: None,
@@ -9664,6 +9749,7 @@ mod tests {
         .expect("admitted execution");
 
         let refreshed_material = AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             responses_reasoning_history: None,
@@ -9677,6 +9763,7 @@ mod tests {
         assert!(selected.has_same_execution_identity(&refreshed_material));
 
         let changed_upstream = AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             responses_reasoning_history: None,
@@ -9688,6 +9775,7 @@ mod tests {
         assert!(!selected.has_same_execution_identity(&changed_upstream));
 
         let changed_provider = AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             responses_reasoning_history: None,
@@ -9699,6 +9787,7 @@ mod tests {
         assert!(!selected.has_same_execution_identity(&changed_provider));
 
         let changed_source = AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             responses_reasoning_history: None,
@@ -10813,6 +10902,7 @@ mod tests {
         )
         .expect("explicit configured USD price");
         let item = ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: "m1".into(),
@@ -10847,6 +10937,7 @@ mod tests {
     #[test]
     fn model_list_item_with_none_optionals() {
         let item = ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: "m2".into(),
@@ -10882,6 +10973,7 @@ mod tests {
             availability: ModelAccessAvailability::Ready,
         };
         let offering = ModelListItemResponse::from(ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: "offer-1".into(),
@@ -11052,6 +11144,7 @@ mod tests {
         let offering = ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: "offer-1".into(),
             access_id: declared.id.clone(),
             access_kind: declared.kind,
@@ -11089,6 +11182,7 @@ mod tests {
         let offering = |id: &str, name: &str| ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: id.into(),
             access_id: declared.id.clone(),
             access_kind: declared.kind,
@@ -11138,6 +11232,7 @@ mod tests {
         let offering = |id: &str, provider: &str, name: &str| ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: id.into(),
             access_id: declared.id.clone(),
             access_kind: declared.kind,
@@ -11194,6 +11289,7 @@ mod tests {
         let byok_offering = ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: "byok-1".into(),
             access_id: cloud_byok.id.clone(),
             access_kind: cloud_byok.kind,
@@ -11242,6 +11338,7 @@ mod tests {
         let offering = |id: &str, name: &str| ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: id.into(),
             access_id: declared.id.clone(),
             access_kind: declared.kind,
@@ -11290,6 +11387,7 @@ mod tests {
         let offering = ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: "offer-alpha".into(),
             access_id: declared.id.clone(),
             access_kind: declared.kind,
@@ -11340,6 +11438,7 @@ mod tests {
         let offering = ModelListItemResponse {
             supported_reasoning_efforts: None,
             thinking_protocol: None,
+            supports_image_input: false,
             offering_id: "offer-alpha".into(),
             access_id: declared.id.clone(),
             access_kind: declared.kind,
@@ -11393,6 +11492,7 @@ mod tests {
             vec![ModelListItemResponse {
                 supported_reasoning_efforts: None,
                 thinking_protocol: None,
+                supports_image_input: false,
                 offering_id: "offer-1".into(),
                 access_id: "self-hosted".into(),
                 access_kind: ModelAccessKind::ThisDevice,
@@ -11645,6 +11745,7 @@ mod tests {
     #[test]
     fn model_list_item_response_json_uses_is_active_snake_case() {
         let item = ModelListItem {
+            supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
             offering_id: "m3".into(),

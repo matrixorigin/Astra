@@ -78,9 +78,9 @@ read paths:
 
 | Name | Description | When visible |
 |------|-------------|--------------|
-| **Context rail** | Request input occupancy encoded by line length and semantic colour, with one compact absolute readout. | Above the composer once usage is known |
-| **Composer** | Two-row-minimum editing surface with `› ` prefix and an aligned continuation guide. Emacs keybindings, expands for multi-line input without changing the submitted text. | Always (unless an overlay is active) |
-| **Status** | Model and the current permission mode on the left; a pending mode appears as `requested: …`. Short forms preserve the active mode, model effort and Git branch when space is limited. | When no popup/overlay is active |
+| **Context rail** | Request input occupancy and absolute budget. | Above the composer once usage is known |
+| **Composer** | A rounded frame surrounds the prompt and aligned continuation lines. On short terminals it yields space to input, approvals and live output. | While editing a message or command |
+| **Status** | Model, thinking effort and permission mode on the left. Workspace path and Git branch on the right. A requested change is labelled as pending until acknowledged. | Below the composer, including when idle. On narrow terminals the active permission mode takes priority. |
 | **Slash Popup** | Full list of TUI-native commands under the composer; featured commands sort first, and typing filters the list. | Composer text starts with `/` |
 | **Skill Popup** | Skill mention list, triggered by `$` | Composer text starts with `$` |
 | **Workspace / Overlay Panel** | A primary workspace (root/agent transcript or task board) replaces compact chat; forms and pickers remain bounded overlays. | When a view is pushed onto `view_stack` |
@@ -89,12 +89,20 @@ read paths:
 The indicator uses the existing turn start instant across model and tool
 activity; stopping does not reset it. Completed provider requests update
 the reported run input and output subtotals from runtime feedback. The
-footer continues to show per-request usage and context occupancy. On short terminals the
-composer and approval take priority, followed by the turn indicator and the
-latest live output. Optional task and agent details use remaining space. A Tip can share the
-empty composer’s input row. Tips rotate
+context rail shows request occupancy. On short terminals the composer and
+approval take priority, followed by the turn indicator and the latest live
+output. Optional task and agent details use remaining space.
+
+One Tip shares the empty input row when it fits. Tips rotate every 24 seconds
 using the existing draw tick and switch between idle and active-run shortcuts.
-They yield to typing, approval, queued messages, and small terminals.
+Typing, approval and queued messages take precedence. The idle composer has
+no permanent keyboard legend. A draft during an active turn can show the
+guide and queue keys. The slash menu shows usage for the selection. Tab fills
+a path, and Enter keeps a missing required argument editable. A parent followed by a space
+keeps its own Enter action until a child is chosen. One action hint inside
+the menu shows the current key and its result. The status line remains below
+the menu.
+
 Primary workspaces use the alternate screen while the normal screen keeps
 conversation scrollback. The composer is redrawn from its draft when the
 workspace closes. The alternate screen resizes from dimensions alone. After

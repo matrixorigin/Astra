@@ -92,6 +92,7 @@ impl RunnerModelCatalogBinding {
             is_active: self.online,
             context_window: self.definition.context_window.get() as i32,
             max_completion_tokens: Some(self.definition.max_output_tokens.get() as i32),
+            supports_image_input: false,
             architecture: None,
             thinking_capability: None,
             supported_reasoning_efforts: (!self.definition.supported_reasoning_efforts.is_empty())

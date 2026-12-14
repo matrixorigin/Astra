@@ -331,7 +331,7 @@ impl ErrorKind {
                 "Rate limit hit. Check the run's recovery status; reduce parallel requests if this persists."
             }
             Self::ServerError => {
-                "LLM provider returned a server error (5xx). Check the run's recovery status before retrying."
+                "The model provider reported a server error. Check the run's recovery status before retrying."
             }
             Self::Auth => {
                 "Authentication failed. \
@@ -1023,6 +1023,54 @@ pub fn validated_llm_provider_request_id(value: &str) -> Option<String> {
     valid.then(|| value.to_string())
 }
 
+/// Omit diagnostics that contain a known secret or are part of one. For
+/// correlation IDs and other strict boundaries, also reject shared fragments:
+/// IDs and credentials can use different prefixes for the same token.
+pub fn overlaps_provider_secret(text: &str, secrets: &[String], match_fragments: bool) -> bool {
+    if secrets
+        .iter()
+        .any(|secret| text.contains(secret.as_str()) || secret.contains(text))
+    {
+        return true;
+    }
+    if text.len() < 4 || secrets.iter().all(|secret| secret.len() < 4) {
+        return false;
+    }
+    let mut windows = std::collections::HashSet::new();
+    // The protocol-owned request-ID prefix is public, not credential material.
+    if match_fragments {
+        windows.extend(
+            text.as_bytes()
+                .windows(4)
+                .filter(|window| *window != b"req_"),
+        );
+    } else {
+        // In prose, only examine structurally valid ID tokens, so shared
+        // ordinary words do not hide useful logs. Collect all token windows
+        // before scanning secrets, bounding work even for ID-heavy inputs.
+        for token in text
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+            .filter(|token| validated_llm_provider_request_id(token).is_some())
+        {
+            windows.extend(
+                token
+                    .as_bytes()
+                    .windows(4)
+                    .filter(|window| *window != b"req_"),
+            );
+        }
+    }
+    if windows.is_empty() {
+        return false;
+    }
+    secrets.iter().any(|secret| {
+        secret
+            .as_bytes()
+            .windows(4)
+            .any(|window| windows.contains(window))
+    })
+}
+
 /// Read the bounded HTTP facts from a classified model error's details.
 #[must_use]
 pub fn llm_provider_response_evidence(
@@ -1062,6 +1110,8 @@ pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
             | "broken_pipe"
             | "unexpected_eof"
             | "provider_error_event"
+            | "provider_failed_event"
+            | "provider_incomplete_event"
     )
     .then_some(value)
 }

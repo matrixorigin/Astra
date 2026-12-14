@@ -37,7 +37,7 @@ pub(crate) use terminal::TerminalReceiptRunIdentity;
 pub use terminal::{
     CanonicalRunTerminalReceipt, CanonicalRunTerminalRequest, CanonicalTerminalClaim,
     CanonicalTerminalContext, CanonicalTerminalOutcome, CanonicalTerminalTranscript,
-    CommittedRunTerminalReceipt,
+    CommittedRunTerminalReceipt, ContextCompactionStats,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -1279,6 +1279,8 @@ pub enum RunStartIdempotencyKind {
     ProviderTask,
     WorkTurn,
     ChatAction,
+    /// An explicit, bound action which has no new user input or assistant turn.
+    ContextCompaction,
 }
 
 /// Selects who owns model choice for one internal run-start request.
@@ -1308,6 +1310,10 @@ pub struct RunStartIdempotency {
 }
 
 impl RunStartIdempotency {
+    pub fn is_context_compaction(&self) -> bool {
+        self.kind == RunStartIdempotencyKind::ContextCompaction
+    }
+
     const CHAT_ACTION_PREFIX: &str = "act_";
 
     /// Resolve an interactive action in the authenticated account and Session.
@@ -1586,6 +1592,12 @@ impl std::fmt::Debug for ChatRequestData {
 }
 
 impl ChatRequestData {
+    pub fn is_context_compaction(&self) -> bool {
+        self.run_start_idempotency
+            .as_ref()
+            .is_some_and(RunStartIdempotency::is_context_compaction)
+    }
+
     #[must_use]
     pub fn has_agent_binding_runtime(&self) -> bool {
         self.agent_binding.is_some() || !self.agent_bindings.is_empty()
@@ -2118,7 +2130,15 @@ pub struct DurableRunOpening {
 #[serde(deny_unknown_fields)]
 pub struct RunInputOpening {
     pub original_input: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_parts: Vec<serde_json::Value>,
     pub context_authority: Option<crate::session_context_coordinator::RunContextAuthority>,
+}
+
+impl RunInputOpening {
+    pub fn user_content(&self) -> serde_json::Value {
+        crate::image_input::user_content(&self.original_input, &self.image_parts)
+    }
 }
 
 fn is_run_opening_fact(event: &serde_json::Value) -> bool {
@@ -2190,10 +2210,19 @@ impl DurableRunOpening {
 
     /// Data only: creation normalizes this input before any authority is bound.
     pub fn bind_input(&mut self, original_input: String) -> Result<(), String> {
+        self.bind_input_with_images(original_input, Vec::new())
+    }
+
+    pub fn bind_input_with_images(
+        &mut self,
+        original_input: String,
+        image_parts: Vec<serde_json::Value>,
+    ) -> Result<(), String> {
         if self.input.is_some() {
             return Err("Run opening input has already been captured".into());
         }
         self.input = Some(RunInputOpening {
+            image_parts,
             original_input,
             context_authority: None,
         });
@@ -2333,7 +2362,7 @@ fn normalize_run_opening(record: &mut DurableRunRecord) -> Result<(), String> {
             .opening
             .loaded_mut()?
             .ok_or("Run input requires an immutable opening")?
-            .bind_input(input.original_input)?;
+            .bind_input_with_images(input.original_input, input.image_parts)?;
     }
     Ok(())
 }
@@ -14965,6 +14994,8 @@ impl DatabaseRunStateStore {
             .map_err(sqlx::Error::Protocol)?
             .and_then(DurableRunOpening::input)
             .filter(|input| input.context_authority.is_some())
+            // Encoded images already count toward recovery_bytes and its I/O and memory limits.
+            // The input budget measures textual context tokens.
             .map(|input| astra_turn_types::json_serialized_len(&input.original_input))
             .transpose()
             .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
@@ -28721,6 +28752,7 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     "cancellation_origin",
                     "context_not_saved",
                     "canonical_context_cursor",
+                    "context_compaction",
                     "outcome",
                     "finish_reason",
                     "error",
@@ -28732,6 +28764,9 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     "waiting_for",
                 ] {
                     insert_if_present(obj, &data, key);
+                }
+                if let Some(metadata) = crate::models::ModelErrorMetadata::from_details(&data) {
+                    obj.extend(metadata.wire_fields());
                 }
                 // C0 already persists the exact tool ledger with the terminal.
                 // Preserve that proof on replay without granting it to another
@@ -28792,7 +28827,7 @@ pub fn transform_run_event_for_client(event: serde_json::Value) -> serde_json::V
                     );
                 }
             }
-            if let Some(metadata) = crate::models::ModelGatewayErrorMetadata::from_details(&data) {
+            if let Some(metadata) = crate::models::ModelErrorMetadata::from_details(&data) {
                 out.extend(metadata.wire_fields());
             }
             for key in ["run_id", "error_kind", "reason", "blocked"] {
@@ -30965,6 +31000,7 @@ mod tests {
                 binding: crate::session_context_coordinator::RunContextBinding::Absent,
             }),
             original_input: input,
+            image_parts: Vec::new(),
         }
     }
 
@@ -31029,6 +31065,31 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn immutable_opening_recovers_image_only_and_mixed_input() {
+        let part =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        for text in ["", "describe"] {
+            let mut opening =
+                DurableRunOpening::new(vec![make_event("run_started", json!({}))]).unwrap();
+            opening
+                .bind_input_with_images(text.to_owned(), vec![part.clone()])
+                .unwrap();
+            let encoded = opening.encode().unwrap().context_json.unwrap();
+            let loaded: RunInputOpening = serde_json::from_str(&encoded).unwrap();
+            let expected = if text.is_empty() {
+                json!([part])
+            } else {
+                json!([{"type":"text","text":text},part])
+            };
+            assert_eq!(loaded.user_content(), expected);
+        }
+        let legacy: RunInputOpening =
+            serde_json::from_value(json!({"original_input":"old","context_authority":null}))
+                .unwrap();
+        assert_eq!(legacy.user_content(), json!("old"));
     }
 
     #[test]
@@ -39148,6 +39209,7 @@ mod tests {
         ));
         let opened = store.load_run(&user, &run_id).await.unwrap().unwrap();
         let receipt = CanonicalRunTerminalReceipt {
+            context_compaction: None,
             schema_version: 1,
             user_id: user.clone(),
             session_id: session.clone(),
@@ -39205,7 +39267,7 @@ mod tests {
         crate::storage::admit_session_execution_write(&mut tx, &session, &user)
             .await
             .unwrap();
-        let metadata = crate::models::ModelGatewayErrorMetadata::from_details(
+        let metadata = crate::models::ModelErrorMetadata::from_details(
             json!({"source":"moi_model_gateway", "retryable":false, "http_status":402})
                 .as_object()
                 .unwrap(),
@@ -41651,6 +41713,7 @@ mod tests {
         digest.update(b"astra.run-terminal-transcript.v1\0");
         digest.update(0_u64.to_be_bytes());
         let receipt = CanonicalRunTerminalReceipt {
+            context_compaction: None,
             schema_version: 1,
             user_id: run.user_id.clone(),
             session_id: run.session_id.clone(),
@@ -46662,6 +46725,7 @@ mod tests {
             requested_model_policy: None,
             resolved_model_selection: None,
             admitted_model_execution: Some(AdmittedModelExecution {
+                supports_image_input: false,
                 usage_attestation: None,
                 device_binding: None,
                 responses_reasoning_history: None,

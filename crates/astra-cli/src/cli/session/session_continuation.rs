@@ -640,51 +640,23 @@ pub(crate) fn extract_text_content(msg: &Value) -> Option<String> {
 /// - ignore assistant tool-call stubs that have no visible text,
 /// - concatenate multiple visible assistant chunks in the same turn.
 pub(crate) fn history_pairs_from_messages(msgs: &[Value]) -> Vec<(String, String)> {
-    let visible_msgs = astra_turn_core::prompt_facing::sanitize_user_visible_messages(
-        materialize_cli_continuation_messages(
-            astra_core::history_work::HistoryWorkSite::CliDisplayHistoryProjectionClone,
-            msgs,
-        ),
-    );
     let mut pairs = Vec::new();
-    let mut current_user = String::new();
-    let mut current_assistant = String::new();
-
-    for msg in &visible_msgs {
-        let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        let text = extract_text_content(msg).unwrap_or_default();
-        match role {
-            "user" => {
-                if !current_user.is_empty() || !current_assistant.is_empty() {
-                    pairs.push((
-                        std::mem::take(&mut current_user),
-                        std::mem::take(&mut current_assistant),
-                    ));
-                }
-                if !text.trim().is_empty() {
-                    current_user = text;
-                }
+    for msg in msgs
+        .iter()
+        .filter_map(astra_turn_core::prompt_facing::user_visible_message)
+    {
+        let text = msg["content"].as_str().unwrap_or_default();
+        // An image-only request starts a pair with an empty text field.
+        if msg["role"] == "user" {
+            pairs.push((text.to_owned(), String::new()));
+        } else if msg["role"] == "assistant"
+            && let Some((_, answer)) = pairs.last_mut()
+        {
+            if !answer.is_empty() {
+                answer.push_str("\n\n");
             }
-            "assistant" => {
-                if text.trim().is_empty() {
-                    continue;
-                }
-                if current_user.is_empty() {
-                    continue;
-                }
-                if current_assistant.is_empty() {
-                    current_assistant = text;
-                } else {
-                    current_assistant.push_str("\n\n");
-                    current_assistant.push_str(&text);
-                }
-            }
-            _ => {}
+            answer.push_str(text);
         }
-    }
-
-    if !current_user.is_empty() || !current_assistant.is_empty() {
-        pairs.push((current_user, current_assistant));
     }
 
     pairs
@@ -1525,6 +1497,27 @@ mod tests {
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["content"], "✓ Deployment finished successfully.");
+    }
+
+    #[test]
+    fn history_pairs_keep_image_turns_separate_without_recalling_a_placeholder() {
+        let image =
+            json!({"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}});
+        let messages = [
+            json!({"role":"user","content":[{"type":"text","text":"old task"},image]}),
+            json!({"role":"assistant","content":"old reply"}),
+            json!({"role":"user","content":[image]}),
+            json!({"role":"assistant","content":"image reply"}),
+            json!({"role":"user","content":[image]}),
+        ];
+        assert_eq!(
+            super::history_pairs_from_messages(&messages),
+            vec![
+                ("old task".into(), "old reply".into()),
+                (String::new(), "image reply".into()),
+                (String::new(), String::new()),
+            ]
+        );
     }
 
     #[test]

@@ -362,8 +362,9 @@ async fn broken_device_host_only_affects_device_selection() {
         .unwrap();
     let models = scope.models();
     let mut config = models.load().unwrap();
+    let device_model_name = "device-model";
     config.chatgpt_models.insert(
-        "device-model".into(),
+        device_model_name.into(),
         LocalChatgptModel {
             connection_ref: connection,
             authorization_revision: 1,
@@ -486,7 +487,7 @@ async fn broken_device_host_only_affects_device_selection() {
         "--permission-mode",
         "deny",
         "--model",
-        "runner-fixture",
+        device_model_name,
         "-m",
         "fixture",
     ]))

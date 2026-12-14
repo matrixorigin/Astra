@@ -23,7 +23,7 @@ pub struct CanonicalRunTerminalRequest<'a> {
     pub error_message: Option<&'a str>,
     pub error_code: Option<&'a str>,
     pub error_kind: Option<astra_core::ErrorKind>,
-    pub error_metadata: Option<&'a crate::models::ModelGatewayErrorMetadata>,
+    pub error_metadata: Option<&'a crate::models::ModelErrorMetadata>,
     pub interruption: Option<&'a InterruptionRecord>,
     pub cancellation_origin: Option<DurableCancellationOrigin>,
     pub prompt_tokens: u64,
@@ -79,6 +79,15 @@ pub struct CanonicalTerminalTranscript {
     pub assistant_source_event_id: Option<String>,
 }
 
+/// Comparable estimates over the admitted and installed conversation alone.
+/// The terminal Context disposition owns whether a replacement was committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCompactionStats {
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub messages_removed: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalRunTerminalReceipt {
@@ -96,9 +105,11 @@ pub struct CanonicalRunTerminalReceipt {
     pub error_code: Option<String>,
     /// Source-authored classification, independent of a domain error code.
     pub error_kind: Option<astra_core::ErrorKind>,
-    pub error_metadata: Option<crate::models::ModelGatewayErrorMetadata>,
+    pub error_metadata: Option<crate::models::ModelErrorMetadata>,
     pub interruption: Option<InterruptionRecord>,
     pub context: CanonicalTerminalContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_compaction: Option<ContextCompactionStats>,
     pub transcript: CanonicalTerminalTranscript,
     /// None means unavailable evidence. Never manufacture measured zeros.
     pub usage: Option<CanonicalTokenUsage>,
@@ -205,6 +216,11 @@ impl CanonicalRunTerminalReceipt {
             if let Some(kind) = self.error_kind {
                 data["error_kind"] = serde_json::json!(kind);
             }
+            if let Some(metadata) = &self.error_metadata {
+                data.as_object_mut()
+                    .expect("terminal data is an object")
+                    .extend(metadata.wire_fields());
+            }
             if let CanonicalTerminalOutcome::Cancelled { origin } = self.outcome {
                 data["cancelled"] = true.into();
                 data["cancellation_origin"] = origin.as_str().into();
@@ -236,6 +252,15 @@ impl CanonicalRunTerminalReceipt {
             }
             if let Some(rounds) = self.llm_rounds {
                 data["llm_rounds"] = rounds.into();
+            }
+            if let Some(stats) = self.context_compaction
+                && matches!(self.outcome, CanonicalTerminalOutcome::Completed)
+                && matches!(
+                    self.context,
+                    CanonicalTerminalContext::Advanced { .. } | CanonicalTerminalContext::Unchanged
+                )
+            {
+                data["context_compaction"] = serde_json::json!(stats);
             }
             if let Some(ledger) = &self.tool_ledger {
                 data["tool_call_count"] = ledger.attempted.into();
@@ -297,7 +322,7 @@ impl CanonicalRunTerminalReceipt {
         if let Some(metadata) = &self.error_metadata {
             metadata.validate()?;
             if !matches!(self.outcome, CanonicalTerminalOutcome::Failed) {
-                return Err("only failed outcomes carry model gateway recovery facts".into());
+                return Err("only failed outcomes carry model error evidence".into());
             }
         }
         if let Some(interruption) = &self.interruption
@@ -1266,7 +1291,7 @@ fn decode_terminal_answer(row: &sqlx::mysql::MySqlRow) -> Result<(String, Option
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::ModelGatewayErrorMetadata;
+    use crate::models::ModelErrorMetadata;
 
     fn failed_receipt() -> CommittedRunTerminalReceipt {
         let details = serde_json::json!({
@@ -1276,6 +1301,7 @@ mod tests {
         });
         CommittedRunTerminalReceipt {
             receipt: CanonicalRunTerminalReceipt {
+                context_compaction: None,
                 schema_version: 1,
                 user_id: "owner".into(),
                 session_id: "session".into(),
@@ -1287,9 +1313,7 @@ mod tests {
                 error_hash: CanonicalRunTerminalReceipt::error_hash(Some("Inference rejected")),
                 error_code: Some("insufficient_credit".into()),
                 error_kind: Some(astra_core::ErrorKind::Unknown),
-                error_metadata: ModelGatewayErrorMetadata::from_details(
-                    details.as_object().unwrap(),
-                ),
+                error_metadata: ModelErrorMetadata::from_details(details.as_object().unwrap()),
                 interruption: None,
                 context: CanonicalTerminalContext::Unowned,
                 transcript: CanonicalTerminalTranscript {
@@ -1385,6 +1409,78 @@ mod tests {
         assert_eq!(public[0]["action"], "open_billing_overview");
         assert_eq!(public[1]["type"], "run_finished");
         assert_eq!(public[1]["error_kind"], "unknown");
+    }
+
+    #[test]
+    fn provider_response_evidence_survives_terminal_replay_without_private_details() {
+        let error = astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::Unknown,
+            "The model provider reported an incomplete response.",
+        )
+        .with_details_json(
+            serde_json::json!({
+                "source":"responses", "provider_response_observed":true,
+                "http_status":200, "request_id":"req_0123456789abcdef",
+                "stream_failure_reason":"provider_incomplete_event",
+                "partial_reasoning":"private reasoning", "provider_body":"private body"
+            })
+            .to_string(),
+        );
+        let mut stored = failed_receipt();
+        stored.receipt.error_metadata = ModelErrorMetadata::from_error(&error);
+        stored.receipt.error_hash =
+            CanonicalRunTerminalReceipt::error_hash(Some(&error.to_string()));
+        let encoded = serde_json::to_string(&stored).unwrap();
+        assert!(!encoded.contains("private"));
+        let restored = CommittedRunTerminalReceipt::decode(&encoded, 2).unwrap();
+        let events = restored
+            .receipt
+            .completion_events(None, None, Some(&error.to_string()), Some(1), -1, 2)
+            .unwrap();
+        let public = transform_run_event_for_client(events[0].clone());
+        assert_eq!(public["provider_http_status"], 200);
+        assert_eq!(public["provider_request_id"], "req_0123456789abcdef");
+        assert_eq!(public["stream_failure_reason"], "provider_incomplete_event");
+        assert_eq!(public["error"], error.to_string());
+        let replay_after_error = restored
+            .receipt
+            .completion_events(None, None, Some(&error.to_string()), Some(1), 1, 2)
+            .unwrap();
+        let finished = transform_run_event_for_client(replay_after_error[0].clone());
+        assert_eq!(finished["type"], "run_finished");
+        assert_eq!(finished["provider_http_status"], 200);
+        assert_eq!(
+            finished["stream_failure_reason"],
+            "provider_incomplete_event"
+        );
+
+        for (field, value) in [
+            ("provider_http_status", serde_json::json!(600)),
+            ("provider_request_id", serde_json::json!("sk-private")),
+            (
+                "stream_failure_reason",
+                serde_json::json!("private upstream text"),
+            ),
+        ] {
+            let mut corrupt: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            corrupt["receipt"]["error_metadata"][field] = value;
+            assert!(CommittedRunTerminalReceipt::decode(&corrupt.to_string(), 2).is_err());
+        }
+        let unobserved = astra_core::ClassifiedError::new(astra_core::ErrorKind::Unknown, "failed")
+            .with_details_json(
+                serde_json::json!({"http_status":200, "request_id":"req_0123456789abcdef"})
+                    .to_string(),
+            );
+        assert!(ModelErrorMetadata::from_error(&unobserved).is_none());
+        let forged_source =
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::Unknown, "failed")
+                .with_details_json(
+                    serde_json::json!({
+                        "source":"provider_response", "provider_http_status":200
+                    })
+                    .to_string(),
+                );
+        assert!(ModelErrorMetadata::from_error(&forged_source).is_none());
     }
 
     #[test]

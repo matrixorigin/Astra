@@ -15,6 +15,7 @@ pub mod event_ingestion;
 pub mod events;
 pub mod execution_grant;
 pub mod external_artifacts;
+pub mod image_input;
 pub mod inference_execution;
 pub mod interaction_contract;
 pub mod introspection;

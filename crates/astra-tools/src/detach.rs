@@ -10,13 +10,13 @@ use tokio::sync::watch;
 /// writes process input. Clones share this caller's current waits only.
 #[derive(Clone)]
 pub struct ForegroundWaitControl {
-    release: watch::Sender<u64>,
+    release: watch::Sender<ForegroundWaitEpoch>,
     active: Arc<AtomicUsize>,
 }
 
 impl Default for ForegroundWaitControl {
     fn default() -> Self {
-        let (release, _) = watch::channel(0);
+        let (release, _) = watch::channel(ForegroundWaitEpoch::default());
         Self {
             release,
             active: Arc::new(AtomicUsize::new(0)),
@@ -25,8 +25,11 @@ impl Default for ForegroundWaitControl {
 }
 
 /// Release version sampled for one already-dispatched foreground invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ForegroundWaitEpoch(u64);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ForegroundWaitEpoch {
+    invocation: u64,
+    batch: u64,
+}
 
 impl ForegroundWaitControl {
     pub fn begin_wait(&self) -> ForegroundWait {
@@ -36,12 +39,22 @@ impl ForegroundWaitControl {
     /// Sample before publishing the invocation as started. This does not
     /// announce an active wait or change the command's execution authority.
     pub fn epoch(&self) -> ForegroundWaitEpoch {
-        ForegroundWaitEpoch(*self.release.borrow())
+        *self.release.borrow()
+    }
+
+    /// Queued work may predate command preparation. A user action, however,
+    /// must never release a later command in the same batch.
+    pub fn invocation_epoch(&self, batch: Option<ForegroundWaitEpoch>) -> ForegroundWaitEpoch {
+        let current = self.epoch();
+        ForegroundWaitEpoch {
+            invocation: current.invocation,
+            batch: batch.unwrap_or(current).batch,
+        }
     }
 
     pub fn begin_wait_from(&self, epoch: Option<ForegroundWaitEpoch>) -> ForegroundWait {
         let mut release = self.release.subscribe();
-        if epoch.is_some_and(|epoch| epoch.0 != *release.borrow()) {
+        if epoch.is_some_and(|epoch| epoch != *release.borrow()) {
             release.mark_changed();
         }
         self.active.fetch_add(1, Ordering::AcqRel);
@@ -67,12 +80,18 @@ impl ForegroundWaitControl {
     /// at an earlier epoch. Later invocations sample the new version.
     pub fn release_dispatched(&self) {
         self.release
-            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            .send_modify(|epoch| epoch.invocation = epoch.invocation.wrapping_add(1));
+    }
+
+    /// Independent work is blocked until this batch completes.
+    pub fn release_batch(&self) {
+        self.release
+            .send_modify(|epoch| epoch.batch = epoch.batch.wrapping_add(1));
     }
 }
 
 pub struct ForegroundWait {
-    release: watch::Receiver<u64>,
+    release: watch::Receiver<ForegroundWaitEpoch>,
     active: Arc<AtomicUsize>,
 }
 
@@ -211,7 +230,7 @@ mod tests {
             .await
             .unwrap();
 
-        let mut later = control.begin_wait_from(Some(control.epoch()));
+        let mut later = control.begin_wait_from(Some(control.invocation_epoch(Some(dispatched))));
         tokio::select! {
             biased;
             _ = later.released() => panic!("release leaked into a later dispatch"),

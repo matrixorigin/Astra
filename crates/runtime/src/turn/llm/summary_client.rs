@@ -625,6 +625,7 @@ mod tests {
 
     fn summary_execution(base_url: String) -> astra_services::AdmittedModelExecution {
         astra_services::AdmittedModelExecution {
+            supports_image_input: false,
             usage_attestation: None,
             device_binding: None,
             responses_reasoning_history: None,
