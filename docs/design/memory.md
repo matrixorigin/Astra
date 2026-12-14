@@ -129,7 +129,12 @@ HTTP routes and compaction. Each operation resolves its current owner and grant;
 read and write access are independent. Reflection requires both grants because
 its response can expose existing memory. A disabled or unavailable provider is
 reported through the existing tool error boundary; it never selects another
-account's credentials.
+account's credentials. Disabling sharing does not erase existing records.
+When access is off or denied, continue without memory and respect the current
+grant. A timeout or unavailable service does not establish an empty result or
+a successful write. Verify uncertain mutations before repeating them. Only
+a valid empty result confirms that no entries were returned. Malformed replies
+and failed reads must not supply evidence or echo backend content.
 
 Hosted and browser-login deployments use the application-scoped credential
 resolver owned by authentication. Missing binding or `none` disables access;

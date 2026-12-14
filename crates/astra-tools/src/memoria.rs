@@ -127,8 +127,7 @@ fn truncate_preview(row: &mut serde_json::Map<String, Value>, limit: usize) {
 /// A small, query-free entry point. Never treat a malformed page as an empty
 /// profile or pass the original backend payload through to the model.
 fn profile_index(body: &str) -> Value {
-    let invalid =
-        || json!({"error":"Invalid preference list. Try recall with memory_type=profile."});
+    let invalid = || invalid_read("profile");
     let Ok(mut page) = serde_json::from_str::<Value>(body) else {
         return invalid();
     };
@@ -578,12 +577,21 @@ pub fn memory_output_indicates_service_failure(output: &str) -> bool {
         }
         return object.get("code").and_then(Value::as_str) == Some("memory_service_failure");
     }
-    let Some(message) = error.as_str() else {
-        return false;
+    false
+}
+
+pub fn memory_unavailable(op: &str, message: &str) -> String {
+    let recovery = if memory_operation_requires_write(op) {
+        "The change is unconfirmed. Verify the result before repeating it."
+    } else {
+        "Continue with available evidence. Do not infer that no memories exist."
     };
-    message.starts_with("memoria request failed:")
-        || message.starts_with("read response:")
-        || message == "Memory service unavailable (circuit open)"
+    json!({"error":{"code":"memory_service_failure","operation":op,"message":message,"recovery":recovery}}).to_string()
+}
+
+fn invalid_read(op: &str) -> Value {
+    json!({"error":{"code":"memory_invalid_response","operation":op,
+        "message":"Memory returned an unusable response. Continue without relying on it."}})
 }
 
 /// Whether an output proves that the remote memory service answered.
@@ -634,22 +642,20 @@ fn format_memory_http_error(
     status: reqwest::StatusCode,
     body: &str,
 ) -> String {
-    const MAX_DETAIL_CHARS: usize = 512;
-    // Mutation errors can also contain stored content. Status and locally
-    // generated remediation suffice without exposing an upstream response body.
-    let detail = if memory_operation_requires_write(op) {
-        String::new()
-    } else {
-        body.trim()
-            .chars()
-            .take(MAX_DETAIL_CHARS)
-            .collect::<String>()
-    };
+    // Responses may contain stored content. Only expose known error categories.
     let memory_id = args
         .get("memory_id")
         .and_then(Value::as_str)
         .filter(|value| !value.trim().is_empty());
-    let (code, message, recovery) = if status == reqwest::StatusCode::NOT_FOUND {
+    let (code, message, recovery) = if status == reqwest::StatusCode::FORBIDDEN
+        && !memory_operation_requires_write(op)
+    {
+        (
+            memory_forbidden_code(body).unwrap_or("memory_read_denied"),
+            "Memory reading is disabled or not permitted.",
+            "Respect the current access settings. Continue without memory and do not retry this read.",
+        )
+    } else if status == reqwest::StatusCode::NOT_FOUND && memory_id.is_some() {
         (
             "memory_not_found",
             "The requested memory identity does not exist or is not visible to this caller.",
@@ -713,17 +719,17 @@ fn format_memory_http_error(
                 "Check the operation and its arguments against the returned HTTP status before retrying.",
             ),
         }
-    } else if status.is_client_error() {
+    } else if status.is_client_error() && !memory_status_counts_toward_circuit(status) {
         (
             "memory_request_rejected",
             "The memory service rejected this request without indicating a service outage.",
-            "Correct the request using the returned status/detail; retrying the same arguments will not help.",
+            "Check access and request arguments before retrying.",
         )
     } else {
         (
             "memory_service_failure",
             "The memory service could not complete the request.",
-            "Preserve the current turn state and retry only when useful; do not treat this as evidence that the memory content is absent.",
+            "Continue with available evidence. Do not assume a read was empty or a write succeeded.",
         )
     };
     json!({
@@ -733,7 +739,6 @@ fn format_memory_http_error(
             "operation": op,
             "http_status": status.as_u16(),
             "memory_id": memory_id,
-            "backend_detail": detail,
             "recovery": recovery,
         }
     })
@@ -1006,8 +1011,7 @@ impl MemoriaToolGateway {
         astra_memoria::memoria_runtime_state().reset_session(session_id);
     }
 
-    /// Post-process an explicit `recall` response so the LLM gets the same two
-    /// signals the prefetch path gives it:
+    /// Post-process an explicit `recall` response for the model.
     ///
     /// 1. **Freshness suffix** appended to each memory's `content`
     ///    (e.g. ` (this week)`, ` (stale — verify first)`) — derived
@@ -1019,8 +1023,7 @@ impl MemoriaToolGateway {
     ///
     /// Input `raw_text` is the HTTP body from Memoria's retrieve
     /// endpoint — expected to be a top-level array or a `{memories: [...]}` /
-    /// `{items: [...]}` / `{results: [...]}` envelope. Unsupported bodies (error envelopes, etc.)
-    /// pass through unchanged so the LLM still sees the original error.
+    /// `{items: [...]}` / `{results: [...]}` envelope. Unsupported bodies are never evidence.
     ///
     /// Pure so the wiring + the decoration logic stay testable in
     /// isolation. `returned_memory_ids` receives the unique IDs in the
@@ -1038,19 +1041,23 @@ impl MemoriaToolGateway {
         returned_memory_ids: &mut Vec<String>,
         args: &Value,
     ) -> String {
-        // An error envelope is not a recall payload, even if a faulty or
-        // proxying service attaches an `items`/`memories` field to it.  Keep
-        // the original error visible and never turn its incidental entries
-        // into selection or feedback evidence.
-        if memoria_output_is_error(raw_text) {
-            return raw_text.to_string();
-        }
         let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
-            return raw_text.to_string();
+            return invalid_read("recall").to_string();
         };
+        if !parsed["error"].is_null() {
+            return invalid_read("recall").to_string();
+        }
         let Some(arr) = astra_memoria::strict_recall_entries_mut(&mut parsed) else {
-            return raw_text.to_string();
+            return invalid_read("recall").to_string();
         };
+        if arr.iter().any(|item| {
+            !item["content"].is_string()
+                || !item["memory_id"]
+                    .as_str()
+                    .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok())
+        }) {
+            return invalid_read("recall").to_string();
+        }
         // Deduplicate only within this one backend response. Historical
         // surfaced state is intentionally not consulted: explicit recall is a
         // repeatable read, and an empty result must not conflate a cache/dedup
@@ -1061,13 +1068,7 @@ impl MemoriaToolGateway {
             return json!({"error":"Memory service returned a different type than requested. No results were selected."}).to_string();
         }
         let mut response_ids = std::collections::HashSet::new();
-        arr.retain(|item| {
-            let id = item
-                .get("memory_id")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            id.is_empty() || response_ids.insert(id.to_string())
-        });
+        arr.retain(|item| response_ids.insert(item["memory_id"].clone()));
         arr.truncate(recall_limit(args));
         let view = args
             .get("view")
@@ -1106,12 +1107,19 @@ impl MemoriaToolGateway {
         serde_json::to_string(&parsed).unwrap_or_else(|_| raw_text.to_string())
     }
 
-    pub fn decorate_expand_response(raw_text: &str, requested_level: Option<&str>) -> String {
+    fn decorate_expand_response(
+        raw_text: &str,
+        requested_id: &str,
+        requested_level: Option<&str>,
+    ) -> String {
         let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
-            return raw_text.to_string();
+            return invalid_read("expand").to_string();
         };
-        if !parsed.is_object() || memoria_output_is_error(raw_text) {
-            return raw_text.to_string();
+        if !parsed["error"].is_null()
+            || parsed["memory_id"] != requested_id
+            || !parsed["content"].is_string()
+        {
+            return invalid_read("expand").to_string();
         }
         if let Some(level) = requested_level {
             project_memory(&mut parsed, level);
@@ -1235,7 +1243,10 @@ impl MemoriaToolGateway {
         };
 
         if self.is_circuit_open() {
-            return json!({"error": "Memory service unavailable (circuit open)"}).to_string();
+            return memory_unavailable(
+                op,
+                "Memory is temporarily unavailable. Please wait before retrying.",
+            );
         }
 
         let tool_transport = if let Some(port) = self.memoria_port.as_ref() {
@@ -1356,92 +1367,85 @@ impl MemoriaToolGateway {
             }
         }
 
-        let mut raw_text = match astra_core::net::client_builder_for_target(&endpoint)
+        let Ok(client) = astra_core::net::client_builder_for_target(&endpoint)
             .timeout(timeout)
             .build()
-        {
-            Ok(client) => {
-                let req = match method {
-                    HttpMethod::Get => client.get(&endpoint),
-                    HttpMethod::Put => client.put(&endpoint),
-                    HttpMethod::Post => client.post(&endpoint),
-                };
-                let req = req.header("Authorization", &auth_header);
-                let direct_owner = if let Some(transport) = tool_transport.as_ref() {
-                    if let Some(payload) = payload.as_object_mut() {
-                        payload.remove("user_id");
-                    }
-                    Some(transport.owner_user_id.clone())
-                } else {
-                    project_direct_memoria_scope(
-                        self.cloud_base.as_deref(),
-                        self.cloud_token.as_deref(),
-                        args,
-                        &mut payload,
-                    )
-                };
-                let req = match direct_owner {
-                    Some(user_id) => req.header("X-User-Id", user_id),
-                    None => req,
-                };
-                let req = match method {
-                    HttpMethod::Get => req.query(&payload),
-                    _ => req.json(&payload),
-                };
-                match req.send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        match resp.text().await {
-                            Ok(text) => {
-                                if !status.is_success() {
-                                    if memory_status_counts_toward_circuit(status) {
-                                        self.record_service_failure();
-                                    } else {
-                                        // A deterministic 4xx proves the
-                                        // service is reachable. It must not
-                                        // inherit or amplify an earlier
-                                        // transient outage streak.
-                                        self.record_service_success();
-                                    }
-                                    format_memory_http_error(op, args, status, &text)
-                                } else if op == "profile" {
-                                    self.record_service_success();
-                                    profile_index(&text).to_string()
-                                } else if text.trim().is_empty() {
-                                    self.record_service_success();
-                                    Self::empty_success_response(op, args, status).to_string()
-                                } else {
-                                    self.record_service_success();
-                                    memory_write_receipt(op, args, status, &text)
-                                        .map(|receipt| receipt.to_string())
-                                        .unwrap_or(text)
-                                }
-                            }
-                            Err(e) => {
-                                self.record_service_failure();
-                                json!({"error": format!("read response: {e}")}).to_string()
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        self.record_service_failure();
-                        json!({"error": format!("memoria request failed: {e}")}).to_string()
-                    }
-                }
-            }
-            Err(e) => json!({"error": format!("build client: {e}")}).to_string(),
+        else {
+            return memory_unavailable(op, "Could not initialize the memory client.");
         };
+        let req = match method {
+            HttpMethod::Get => client.get(&endpoint),
+            HttpMethod::Put => client.put(&endpoint),
+            HttpMethod::Post => client.post(&endpoint),
+        };
+        let req = req.header("Authorization", &auth_header);
+        let direct_owner = if let Some(transport) = tool_transport.as_ref() {
+            if let Some(payload) = payload.as_object_mut() {
+                payload.remove("user_id");
+            }
+            Some(transport.owner_user_id.clone())
+        } else {
+            project_direct_memoria_scope(
+                self.cloud_base.as_deref(),
+                self.cloud_token.as_deref(),
+                args,
+                &mut payload,
+            )
+        };
+        let req = match direct_owner {
+            Some(user_id) => req.header("X-User-Id", user_id),
+            None => req,
+        };
+        let req = match method {
+            HttpMethod::Get => req.query(&payload),
+            _ => req.json(&payload),
+        };
+        let response = async {
+            let response = req.send().await?;
+            Ok::<_, reqwest::Error>((response.status(), response.text().await?))
+        }
+        .await;
+        let (status, text) = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.record_service_failure();
+                return memory_unavailable(
+                    op,
+                    if error.is_timeout() {
+                        "The memory request timed out."
+                    } else {
+                        "The memory service could not be reached."
+                    },
+                );
+            }
+        };
+        if memory_status_counts_toward_circuit(status) {
+            self.record_service_failure();
+        } else {
+            self.record_service_success();
+        }
+        if !status.is_success() {
+            return format_memory_http_error(op, args, status, &text);
+        }
+        if op == "profile" {
+            return profile_index(&text).to_string();
+        }
+        if text.trim().is_empty() {
+            return Self::empty_success_response(op, args, status).to_string();
+        }
+        let mut raw_text = memory_write_receipt(op, args, status, &text)
+            .map(|receipt| receipt.to_string())
+            .unwrap_or(text);
 
         // Validate the complete response before reconciliation can deduplicate
         // or bound it. Otherwise an out-of-scope row might be discarded first.
         let strict_recall =
             op == "recall" && args.get("scope").and_then(Value::as_str) == Some("session");
         let memory_type = args.get("memory_type").and_then(Value::as_str);
-        let recall_failed = strict_recall && memoria_output_is_error(&raw_text);
-        if strict_recall
-            && !recall_failed
-            && let Err(error) = validate_strict_recall_response(&raw_text, args)
-        {
+        if strict_recall && memoria_output_is_error(&raw_text) {
+            return invalid_read(op).to_string();
+        }
+        if strict_recall && let Err(error) = validate_strict_recall_response(&raw_text, args) {
             tracing::error!(
                 target: "astra::memory::scope",
                 session_id = args.get("session_id").and_then(serde_json::Value::as_str).unwrap_or(""),
@@ -1463,7 +1467,6 @@ impl MemoriaToolGateway {
         if strict_recall
             && memory_type.is_none_or(|kind| kind == "working")
             && (tool_transport.is_some() || self.cloud_token.is_none())
-            && !recall_failed
         {
             match self
                 .direct_session_working_list(args, timeout, tool_transport.as_ref())
@@ -1522,6 +1525,7 @@ impl MemoriaToolGateway {
         if op == "expand" {
             return Self::decorate_expand_response(
                 &raw_text,
+                args["memory_id"].as_str().unwrap_or_default(),
                 args.get("level").and_then(Value::as_str),
             );
         }
@@ -1721,7 +1725,7 @@ impl MemoriaToolGateway {
 
     fn empty_success_response(op: &str, args: &Value, status: reqwest::StatusCode) -> Value {
         match op {
-            "recall" => json!([]),
+            "recall" | "expand" => invalid_read(op),
             _ if status == reqwest::StatusCode::ACCEPTED && memory_operation_requires_write(op) => {
                 json!({"status":"accepted"})
             }
@@ -3329,7 +3333,7 @@ mod tests {
         assert!(!memory_output_indicates_service_failure(&missing));
         assert!(memory_output_indicates_service_failure(&outage));
         assert!(memory_output_indicates_service_failure(
-            &json!({"error": "memoria request failed: timeout"}).to_string()
+            &memory_unavailable("recall", "timeout")
         ));
         assert!(!memory_output_indicates_service_failure(
             &json!({"error": "validation failed"}).to_string()
@@ -3515,6 +3519,63 @@ mod tests {
         assert!(requests[0].body.is_empty());
     }
 
+    #[tokio::test]
+    async fn disabled_and_unavailable_profiles_do_not_look_empty_or_poison_later_reads() {
+        let server = MockServer::start().await;
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
+        for (status, body, code) in [
+            (
+                403,
+                r#"{"error_code":"memory_access_disabled","detail":"private"}"#,
+                "memory_access_disabled",
+            ),
+            (
+                403,
+                r#"{"error_code":"memory_consent_denied","detail":"private"}"#,
+                "memory_consent_denied",
+            ),
+            (503, "private", "memory_service_failure"),
+            (200, r#"{"items":[],"next_cursor":null}"#, ""),
+        ] {
+            let _mock = Mock::given(method("GET"))
+                .and(path("/memory/list"))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let out = gateway.call("profile", &json!({})).await;
+            assert!(!out.contains("private"));
+            let value: Value = serde_json::from_str(&out).unwrap();
+            if code.is_empty() {
+                assert_eq!(value["items"], json!([]));
+            } else {
+                assert_eq!(value["error"]["code"], code);
+                assert!(value.get("items").is_none());
+            }
+            assert_eq!(memory_output_indicates_service_failure(&out), status == 503);
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_memory_reads_back_off_without_leaking_transport_details() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
+        for _ in 0..3 {
+            let out = gateway
+                .call_with_timeout("profile", &json!({}), Duration::from_millis(200))
+                .await;
+            assert!(memory_output_indicates_service_failure(&out));
+            assert!(!out.contains(&server.uri()));
+        }
+        assert!(gateway.is_circuit_open());
+    }
+
     #[test]
     fn preference_index_distinguishes_empty_from_unusable_results() {
         assert_eq!(
@@ -3529,7 +3590,7 @@ mod tests {
             r#"{"items":[{"content":"private","memory_type":"profile"}],"next_cursor":null}"#,
         ] {
             let result = profile_index(body);
-            assert!(result["error"].is_string());
+            assert_eq!(result["error"]["code"], "memory_invalid_response");
             assert!(!result.to_string().contains("private"));
         }
     }
@@ -3657,13 +3718,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_success_response_recall_returns_empty_array() {
+    fn empty_success_response_is_not_evidence_of_no_memories() {
         let value = MemoriaToolGateway::empty_success_response(
             "recall",
             &json!({"query": "q"}),
             reqwest::StatusCode::OK,
         );
-        assert_eq!(value, json!([]));
+        assert_eq!(value["error"]["code"], "memory_invalid_response");
     }
 
     #[test]
@@ -4062,7 +4123,7 @@ mod tests {
             let receipt: Value = serde_json::from_str(&output).unwrap();
             assert_eq!(receipt["error"]["http_status"], status);
             assert_eq!(receipt["error"]["code"], code);
-            assert_eq!(receipt["error"]["backend_detail"], "");
+            assert!(receipt["error"].get("backend_detail").is_none());
             assert!(
                 receipt["error"]["recovery"]
                     .as_str()
@@ -4836,10 +4897,9 @@ mod memoria_http_client_tests {
         }
         let ambiguous = r#"{"items":[],"results":[{"memory_id":"m"}]}"#;
         let mut returned = Vec::new();
-        assert_eq!(
-            MemoriaToolGateway::decorate_recall_response(ambiguous, &mut returned),
-            ambiguous
-        );
+        assert!(memoria_output_is_error(
+            &MemoriaToolGateway::decorate_recall_response(ambiguous, &mut returned)
+        ));
         assert!(returned.is_empty());
     }
 
@@ -4862,9 +4922,12 @@ mod memoria_http_client_tests {
             assert_eq!(rows[0]["truncated"], true);
         }
         let preview =
-            MemoriaToolGateway::decorate_expand_response(&row.to_string(), Some("overview"));
+            MemoriaToolGateway::decorate_expand_response(&row.to_string(), "m1", Some("overview"));
         assert!(!preview.contains("end-of-record"));
-        let detail = MemoriaToolGateway::decorate_expand_response(&row.to_string(), Some("detail"));
+        let wrong = MemoriaToolGateway::decorate_expand_response(&row.to_string(), "other", None);
+        assert!(memoria_output_is_error(&wrong) && !wrong.contains("end-of-record"));
+        let detail =
+            MemoriaToolGateway::decorate_expand_response(&row.to_string(), "m1", Some("detail"));
         assert_eq!(
             serde_json::from_str::<Value>(&detail).unwrap()["content"],
             text
@@ -4881,35 +4944,19 @@ mod memoria_http_client_tests {
     }
 
     #[test]
-    fn decorate_recall_passes_through_non_array_bodies() {
-        use super::*;
-        let err = r#"{"error": "server down"}"#;
-        let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response(err, &mut newly);
-        assert_eq!(out, err);
-        assert!(newly.is_empty());
-    }
-
-    #[test]
-    fn decorate_recall_passes_through_error_envelope_with_incidental_items() {
-        use super::*;
-        let err = r#"{"error":{"code":"upstream_failure"},"items":[{"memory_id":"m-incidental","content":"not authoritative"}]}"#;
-        let mut returned = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response(err, &mut returned);
-        assert_eq!(out, err);
-        assert!(
-            returned.is_empty(),
-            "error entries must not become evidence"
-        );
-    }
-
-    #[test]
-    fn decorate_recall_passes_through_invalid_json() {
-        use super::*;
-        let bad = "not json at all";
-        let mut newly = Vec::new();
-        let out = MemoriaToolGateway::decorate_recall_response(bad, &mut newly);
-        assert_eq!(out, bad);
+    fn malformed_recall_never_supplies_evidence_or_echoes_the_response() {
+        for body in [
+            "private",
+            r#"{"error":"private","items":[{"memory_id":"untrusted"}]}"#,
+            r#"{"result":"private"}"#,
+            r#"[{"content":"private"}]"#,
+        ] {
+            let mut returned = Vec::new();
+            let out = MemoriaToolGateway::decorate_recall_response(body, &mut returned);
+            assert!(memoria_output_is_error(&out));
+            assert!(!out.contains("private"));
+            assert!(returned.is_empty());
+        }
     }
 
     #[test]
