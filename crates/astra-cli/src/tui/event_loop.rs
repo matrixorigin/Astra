@@ -11668,7 +11668,7 @@ pub(crate) async fn run_tui_session(
             }
             Some(event) = clipboard_image_rx.recv() => {
                 if let Some(cell) = crate::tui::multimodal::apply_clipboard_image_read(
-                    &state, &mut bottom_pane, event,
+                    &state, &mut bottom_pane, event, chat_widget.history(),
                 ) {
                     show_image_notice(&mut guard, &mut chat_widget, cell);
                     frame_requester.schedule_frame();
@@ -15592,7 +15592,7 @@ pub(crate) async fn run_tui_session(
                             && let Some(path) = crate::tui::multimodal::composer_image_path(&bottom_pane, &text)
                         {
                             if let Some(cell) = crate::tui::multimodal::start_image_paste(
-                                crate::tui::multimodal::ImagePasteSource::File(path),
+                                crate::tui::multimodal::ImagePasteSource::File { path, text },
                                 &state,
                                 &mut bottom_pane,
                                 api,

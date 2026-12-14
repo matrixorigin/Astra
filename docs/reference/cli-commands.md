@@ -11,9 +11,12 @@ a key event supports that shortcut as well.
 When the terminal delivers a bracketed paste, Astra also accepts a single
 absolute image path such as `/tmp/my screenshot.png` or a local file URI such
 as `file:///tmp/my%20screenshot.png`. The file must be readable on the machine
-running Astra. Quoted and shell-escaped paths work too. If the literal and
-unescaped paths both exist, Astra asks you to paste the exact path in single
-quotes or use a local file URI. A quoted filename can include a space followed
+running Astra. Quoted paths and common terminal escapes such as a backslash
+before a space work too. When both the literal and shell-decoded paths exist,
+Astra attaches neither file. If the path is ambiguous or the image cannot be
+loaded, the original paste stays in the draft as editable text. Remove that
+text before retrying with a single-quoted path or local file URI.
+A quoted filename can include a space followed
 by a hash symbol. A trailing comment outside the quotes keeps the paste as text.
 When the draft starts with a shell or slash command, the path is pasted as an
 argument. Paste any description separately.
