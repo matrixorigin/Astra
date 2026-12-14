@@ -860,6 +860,27 @@ impl InferenceHost {
         self.terminal_ready.notify_one();
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_chatgpt_for_test(&mut self, client: Arc<crate::chatgpt::Client>) {
+        self.chatgpt = Some(client);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn try_close_rotations(&self) -> bool {
+        self.chatgpt
+            .as_ref()
+            .is_none_or(|client| client.try_close_rotations())
+    }
+
+    /// Stop admitting refresh claims and drain the detached owners before
+    /// dropping the managed runtime on an explicit termination signal.
+    #[cfg(unix)]
+    pub(crate) async fn close_rotations(&self) {
+        if let Some(client) = &self.chatgpt {
+            client.close_rotations().await;
+        }
+    }
+
     pub async fn active_count(&self) -> usize {
         self.active.lock().unwrap().len()
     }

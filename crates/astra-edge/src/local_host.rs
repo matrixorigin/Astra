@@ -307,6 +307,9 @@ impl ManagedHost {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let mut state = owner.lifecycle.lock().await;
+                if state.closing {
+                    break;
+                }
                 if state.clients != 0 || state.idle_since.elapsed() < IDLE_TIMEOUT {
                     continue;
                 }
@@ -319,6 +322,12 @@ impl ManagedHost {
                     if drained.elapsed() < Duration::from_secs(5)
                         && !host.pending(1).await.unwrap_or_default().is_empty()
                     {
+                        continue;
+                    }
+                    // A credential waiter can leave before its one-use
+                    // exchange settles. Keep accepting local clients until
+                    // the last owner finishes, including storage retries.
+                    if !host.try_close_rotations() {
                         continue;
                     }
                 }
@@ -354,6 +363,22 @@ impl ManagedHost {
         if let Ok(bytes) = serde_json::to_vec(&status) {
             let _ = atomic_write(&self.installation.root.join("status.json"), &bytes);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn expire_idle_for_test(&self) {
+        self.lifecycle.lock().await.idle_since -= IDLE_TIMEOUT;
+    }
+
+    /// Stop admitting IPC clients before draining detached refreshes on
+    /// termination. No new terminal should attach to a stopped WS worker.
+    pub async fn shutdown(&self) {
+        self.lifecycle.lock().await.closing = true;
+        self.shutdown.cancel();
+        if let Some(host) = self.host.get() {
+            host.close_rotations().await;
+        }
+        self.report_status(HostStatus::Idle);
     }
 
     pub async fn shutdown_requested(&self) {
@@ -795,7 +820,7 @@ async fn write_frame<T: Serialize>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::inference_host::InferenceOwner;
     use astra_inference_adapter::transport::ProviderTransport;
@@ -841,6 +866,20 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    pub(crate) async fn managed_chatgpt_host(
+        directory: &std::path::Path,
+        client: Arc<crate::chatgpt::Client>,
+    ) -> Arc<ManagedHost> {
+        let installation = installation(directory);
+        let control = ManagedHost::bind(installation.clone()).unwrap();
+        let mut host = host(directory, &installation).await;
+        Arc::get_mut(&mut host)
+            .unwrap()
+            .set_chatgpt_for_test(client);
+        control.install(host).await.unwrap();
+        control
     }
 
     async fn attach(installation: &Installation) -> (UnixStream, Attachment) {

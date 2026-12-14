@@ -187,6 +187,9 @@ pub struct Client {
     http: reqwest::Client,
     endpoints: Endpoints,
     metadata: Mutex<Option<Metadata>>,
+    // Readers are detached rotation owners. The writer stops new claims
+    // atomically with observing that all previous outcomes have settled.
+    rotations_closed: tokio::sync::RwLock<bool>,
 }
 
 impl Client {
@@ -211,6 +214,7 @@ impl Client {
                 discovery: format!("{origin}/.well-known/openid-configuration"),
             },
             metadata: Mutex::new(None),
+            rotations_closed: tokio::sync::RwLock::new(false),
         })
     }
     pub fn new() -> Result<Arc<Self>, Error> {
@@ -227,6 +231,7 @@ impl Client {
             http,
             endpoints: Endpoints::default(),
             metadata: Mutex::new(None),
+            rotations_closed: tokio::sync::RwLock::new(false),
         }))
     }
 
@@ -602,6 +607,20 @@ impl Client {
         }).await.map_err(|_| Error::CredentialTimeout)?
     }
 
+    #[cfg(unix)]
+    pub(crate) fn try_close_rotations(&self) -> bool {
+        let Ok(mut closed) = self.rotations_closed.try_write() else {
+            return false;
+        };
+        *closed = true;
+        true
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn close_rotations(&self) {
+        *self.rotations_closed.write().await = true;
+    }
+
     async fn refresh_or_observe(
         self: &Arc<Self>,
         store: Store,
@@ -613,6 +632,10 @@ impl Client {
         // The same detached owner must outlive the waiter before the blocking
         // claim starts, and keep the result until local settlement ends.
         tokio::spawn(async move {
+            let closed = client.rotations_closed.read().await;
+            if *closed {
+                return Err(Error::Unavailable);
+            }
             let local = store.clone();
             let refresh = tokio::task::spawn_blocking(move || {
                 local.claim_refresh(
@@ -755,20 +778,36 @@ impl Client {
         }) {
             return Err((RefreshFailure::Rejected, Error::PlanDisabled));
         }
+        // Record expiry at receipt. Keep the replacement private while
+        // retrying only unavailable signing metadata within the exchange
+        // deadline. A malformed identity or signature is final.
+        let tokens = token.tokens().map_err(uncertain)?;
         if let Some(id_token) = &token.id_token {
-            let identity = self
-                .identity(
-                    id_token,
-                    &refresh.connection.registration.client_id,
-                    metadata,
-                )
-                .await
-                .map_err(uncertain)?;
+            let mut delays = [100, 200].into_iter();
+            let identity = loop {
+                match self
+                    .identity(
+                        id_token,
+                        &refresh.connection.registration.client_id,
+                        metadata,
+                    )
+                    .await
+                {
+                    Ok(identity) => break identity,
+                    Err(Error::Unavailable) => {
+                        let Some(delay) = delays.next() else {
+                            return Err(uncertain(Error::Unavailable));
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    Err(error) => return Err(uncertain(error)),
+                }
+            };
             if identity.sub != refresh.connection.registration.subject {
                 return Err(uncertain(Error::InvalidIdentity));
             }
         }
-        token.tokens().map_err(uncertain)
+        Ok(tokens)
     }
 
     async fn revoke_tokens(&self, client_id: &str, tokens: &Tokens) -> bool {
@@ -920,6 +959,7 @@ mod tests {
                 discovery: format!("{origin}/.well-known/openid-configuration"),
             },
             metadata: Mutex::new(None),
+            rotations_closed: tokio::sync::RwLock::new(false),
         })
     }
 
@@ -1588,7 +1628,13 @@ mod tests {
             })
             .await
             .unwrap();
+            #[cfg(unix)]
+            let mut shutdown = Box::pin(client.close_rotations());
+            #[cfg(unix)]
+            assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
             drop(lock);
+            #[cfg(unix)]
+            shutdown.await;
 
             let result = worker.await.unwrap();
             if rejected {
@@ -1677,6 +1723,107 @@ mod tests {
         assert_eq!(connection.credential_state, CredentialState::PlanDisabled);
         assert!(!connection.enabled);
         assert_eq!(connection.registration.client_id, "issued-client");
+    }
+
+    #[tokio::test]
+    async fn rotation_retries_unavailable_signing_keys_without_replaying_the_exchange() {
+        for unavailable in [false, true] {
+            let (_directory, _guard, store, id) = store();
+            let server = MockServer::start().await;
+            let client = client(&server, Duration::from_secs(2)).await;
+            let mut retired = jwks();
+            retired["keys"][0]["kid"] = json!("retired-key");
+            Mock::given(method("GET"))
+                .and(path("/jwks"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(retired))
+                .with_priority(1)
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            client.metadata().await.unwrap();
+            Mock::given(method("GET"))
+                .and(path("/jwks"))
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .up_to_n_times(if unavailable { 3 } else { 1 })
+                .expect(if unavailable { 3 } else { 1 })
+                .mount(&server)
+                .await;
+            let mut response = rotated();
+            response["id_token"] =
+                json!(id_token(&server.uri(), "synthetic-issued-client", "nonce"));
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let result = client.credentials(store.clone(), id).await;
+            if unavailable {
+                assert_eq!(result.unwrap_err(), Error::Unavailable);
+                assert!(matches!(
+                    store.list().unwrap()[0].credential_state,
+                    CredentialState::RefreshUnknown { .. }
+                ));
+                assert_eq!(
+                    client.credentials(store.clone(), id).await.unwrap_err(),
+                    Error::Credentials(chatgpt::Error::RefreshUnknown)
+                );
+            } else {
+                assert_eq!(result.unwrap().0.credential_state, CredentialState::Ready);
+                assert_eq!(
+                    store.token_snapshot(id).unwrap().1.refresh_token(),
+                    "synthetic-new-refresh"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_idle_waits_for_a_detached_refresh_owner() {
+        let (_directory, _guard, store, id) = store();
+        let server = MockServer::start().await;
+        let client = client(&server, Duration::from_secs(15)).await;
+        client.metadata().await.unwrap();
+        let (arrived, release) =
+            gate_refresh(&server, ResponseTemplate::new(200).set_body_json(rotated())).await;
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let control =
+            crate::local_host::tests::managed_chatgpt_host(directory.path(), client.clone()).await;
+        let worker = {
+            let client = client.clone();
+            let store = store.clone();
+            tokio::spawn(async move { client.credentials(store, id).await })
+        };
+        arrived.await.unwrap();
+        worker.abort();
+        let _ = worker.await;
+        // Cross the idle grace after the waiter is gone, with the exchange
+        // still gated at the provider. Advance only the idle timer's age.
+        tokio::time::pause();
+        control.expire_idle_for_test().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), control.shutdown_requested())
+                .await
+                .is_err()
+        );
+        tokio::time::resume();
+        release.send(()).unwrap();
+        client.credentials(store.clone(), id).await.unwrap();
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(8), control.shutdown_requested())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.token_snapshot(id).unwrap().1.refresh_token(),
+            "synthetic-new-refresh"
+        );
+        let connection = store.list().unwrap().remove(0);
+        assert_eq!(
+            client.refresh_or_observe(store, connection).await,
+            Err(Error::Unavailable)
+        );
     }
 
     #[tokio::test]

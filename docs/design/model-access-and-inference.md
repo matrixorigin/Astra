@@ -390,7 +390,11 @@ No platform or OpenAI token is passed through process arguments or environment.
 The last terminal detaches publication and new scheduling. Already-fenced
 requests drain within their original deadlines; retained terminals remain
 recoverable. With no clients and no active work the host exits after the
-existing idle grace. One terminal logging out cannot revoke another
+existing idle grace. Detached refresh owners count as active work through
+local settlement, even after their callers time out. Graceful termination
+stops admitting new clients and waits for these owners. Persistent storage
+failures can delay shutdown. Forced process exit can still lose an uncommitted
+result. One terminal logging out cannot revoke another
 independent, still-valid session. Reconnect chooses a current native attachment
 rather than keeping the launching terminal as permanent credential owner,
 including retries before the first successful Server authentication. The host
@@ -433,7 +437,11 @@ IPC, Server WS/DB, history and diagnostics do not carry renewable credentials.
 
 Cross-process refresh uses one durable intent and revision/token-version CAS.
 A possibly consumed refresh token is never automatically replayed after an
-ambiguous outcome. The refresh task owns the claim before taking the credential
+ambiguous outcome. If a replacement identity needs new signing keys, the
+device can retry unavailable metadata reads twice within the original exchange
+deadline. It withholds the replacement until identity verification succeeds.
+Invalid identities and exhausted lookups leave the outcome unconfirmed.
+The refresh task owns the claim before taking the credential
 lock and continues if its waiter closes. While the device process is alive,
 the owner retains the result through lock contention, local storage I/O
 failures and a full credential file. It retries only local settlement with

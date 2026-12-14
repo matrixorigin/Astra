@@ -143,7 +143,7 @@ pub(super) async fn run(args: Args) -> Result<(), &'static str> {
         };
         tokio::select! {
             _ = control.shutdown_requested() => return Ok(()),
-            _ = stop.cancelled() => return Ok(()),
+            _ = stop.cancelled() => break,
             result = connection => {
                 let _ = result;
                 control.report_status(HostStatus::ConnectionUnavailable);
@@ -151,9 +151,11 @@ pub(super) async fn run(args: Args) -> Result<(), &'static str> {
         }
         tokio::select! {
             _ = control.shutdown_requested() => return Ok(()),
-            _ = stop.cancelled() => return Ok(()),
+            _ = stop.cancelled() => break,
             _ = tokio::time::sleep(delay) => {},
         }
         delay = (delay * 2).min(Duration::from_secs(10));
     }
+    control.shutdown().await;
+    Ok(())
 }
