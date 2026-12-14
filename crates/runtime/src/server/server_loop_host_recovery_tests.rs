@@ -573,7 +573,10 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         content_type: "text/event-stream",
         chunks: events
             .into_iter()
-            .map(|event| format!("data: {event}\n\n").into_bytes())
+            .map(|event| match event.as_str() {
+                Some("[DONE]") => b"data: [DONE]\n\n".to_vec(),
+                _ => format!("data: {event}\n\n").into_bytes(),
+            })
             .collect(),
         release_before_chunk: None,
     };
@@ -583,6 +586,17 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]
     }});
     let cases = [
+        (
+            "premature-done",
+            vec![
+                json!({"type":"response.created","response":{"id":"resp-start","output":[]}}),
+                json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+                json!("[DONE]"),
+            ],
+            None,
+            false,
+            false,
+        ),
         ("first-frame", vec![temporary.clone()], Some(vec![complete.clone()]), false, true),
         (
             "echoed-request-schemas",
@@ -606,6 +620,13 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             Some(vec![complete.clone()]),
             false,
             true,
+        ),
+        (
+            "unclassified-rejection",
+            vec![json!({"type":"error","error":{"code":"private-code","type":"invalid_request_error","message":"private prose"}})],
+            None,
+            false,
+            false,
         ),
         (
             "conflicting-nested-status",
@@ -751,6 +772,22 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         assert_eq!(outcome.is_ok(), succeeds, "{name}: {outcome:?}");
         let requests = provider.requests.lock().await;
         assert_eq!(requests.len(), expected_attempts, "{name}");
+        if name == "unclassified-rejection" {
+            let error = outcome.as_ref().unwrap_err();
+            assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+            assert!(error.message.contains("invalid request"));
+            let failure = state.step_recorder.events().iter()
+                .find(|event| event.event_type == astra_pipeline::step_protocol::StepEventType::LlmRoundFailed)
+                .unwrap().payload.as_ref().unwrap();
+            assert_eq!(failure["upstream_type"], "invalid_request_error");
+            assert!(failure.get("upstream_code").is_none());
+            assert_eq!(failure["stream_failure_reason"], "provider_error_event");
+            let counts = &failure["request_composition"];
+            let input = requests[0].body["input"].as_array().unwrap();
+            assert_eq!(counts["conversation_items"].as_u64().unwrap() + counts["system_items"].as_u64().unwrap(), input.len() as u64);
+            assert!(!failure.to_string().contains("private"));
+            assert!(!failure.to_string().contains("answer from available evidence"));
+        }
         if expected_attempts == 2 {
             let input = &requests[1].body["input"];
             assert!(input.to_string().contains("answer from available evidence"));
@@ -773,6 +810,10 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         let mut statuses = ledger.dispatched_attempt_statuses();
         statuses.sort_by_key(|status| status.as_str());
         let mut expected_statuses = vec![astra_services::InferenceTerminalStatus::Failed; expected_attempts];
+        if name == "premature-done" {
+            assert_eq!(state.interruption.as_ref().unwrap().reason.as_deref(), Some("done_before_terminal"));
+            expected_statuses[0] = astra_services::InferenceTerminalStatus::DeliveryUnknown;
+        }
         if succeeds {
             *expected_statuses.last_mut().unwrap() = astra_services::InferenceTerminalStatus::Succeeded;
         }
@@ -785,9 +826,9 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn responses_without_public_output_get_one_bounded_request_with_no_fake_history() {
-    let stream = |event: Value| ProviderResponse::Stream {
+    let stream = |event: Option<&Value>| ProviderResponse::Stream {
         content_type: "text/event-stream",
-        chunks: vec![format!("data: {event}\n\n").into_bytes()],
+        chunks: event.into_iter().map(|item| format!("data: {item}\n\n").into_bytes()).collect(),
         release_before_chunk: None,
     };
     let interrupted = json!({"type":"response.created", "response":{"id":"resp-1","output":[]}});
@@ -801,15 +842,17 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
         "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]
     }});
     for (first, second) in [
-        (&interrupted, &complete),
-        (&capped, &complete),
-        (&capped, &capped),
-        (&interrupted, &interrupted),
+        (None, Some(&complete)),
+        (None, None),
+        (Some(&interrupted), Some(&complete)),
+        (Some(&capped), Some(&complete)),
+        (Some(&capped), Some(&capped)),
+        (Some(&interrupted), Some(&interrupted)),
     ] {
         let provider = ProviderGateway::start(vec![ProviderScript::new(
             "responses before delivery",
             |request| request.path == "/v1/responses",
-            vec![stream(first.clone()), stream(second.clone())],
+            vec![stream(first), stream(second)],
         )])
         .await;
         let mut execution = test_gateway_execution("unused", Some(2000));
@@ -821,7 +864,7 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
         execution.max_completion_tokens = Some(1024);
         execution.base_url = format!("{}/v1", provider.base_url);
         execution.completions_url_override = None;
-        if first == &capped && second == &complete {
+        if first == Some(&capped) && second == Some(&complete) {
             use astra_services::models::{
                 PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheReuseScopeData,
                 PromptCacheVolatileDeliveryData, PromptCacheVolatilePlacementData,
@@ -858,27 +901,35 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
                 .iter()
                 .all(|item| item["role"] != "assistant")
         );
+        if first.is_none() {
+            assert_eq!(ledger.attempt_count(), 2);
+            let statuses = ledger.dispatched_attempt_statuses();
+            assert_eq!(
+                statuses.iter().filter(|s| **s == astra_services::InferenceTerminalStatus::DeliveryUnknown).count(),
+                if second.is_none() { 2 } else { 1 }
+            );
+        }
         let events = host.take_emitted_events();
         let mut recoveries = events
             .iter()
             .filter(|event| event["code"] == "provider_recovery");
         let recovery = recoveries.next().expect("visible recovery");
         assert!(recoveries.next().is_none());
-        if first == &capped {
+        if first == Some(&capped) {
             assert!(input.to_string().contains("output_cap_continuation"));
             assert!(input.to_string().contains("has_partial_response"));
             assert_eq!(recovery["reason"], "output_limit");
-            if second == &complete {
+            if second == Some(&complete) {
                 assert_eq!(state.total_completion, 1027);
             }
         } else {
             assert_eq!(recovery["error_kind"], "stream_transport");
         }
-        if second == &complete {
+        if second == Some(&complete) {
             assert!(outcome.is_ok(), "{outcome:?}");
             assert!(state.interruption.is_none());
             assert_eq!(state.final_text, "done");
-        } else if second == &capped {
+        } else if second == Some(&capped) {
             let interruption = state.interruption.as_ref().unwrap();
             assert_eq!(interruption.reason.as_deref(), Some("output_limit"));
             assert!(
@@ -890,6 +941,8 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
             );
         } else {
             assert!(outcome.is_err());
+            assert_eq!(state.interruption.as_ref().unwrap().reason.as_deref(), Some("recovery_exhausted"));
+            crate::server::run::lifecycle::tests::assert_exhausted_stream_terminal(outcome, &state);
             assert!(
                 state
                     .interruption

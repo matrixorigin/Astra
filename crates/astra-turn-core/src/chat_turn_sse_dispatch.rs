@@ -688,6 +688,7 @@ pub struct DurableRunTerminal {
     /// Missing kinds remain `None` so consumers can fail closed instead of
     /// guessing that every failed run was a provider overload.
     pub error_kind: Option<astra_core::ErrorKind>,
+    pub recovery_block: Option<astra_core::error_kind::ProviderRecoveryBlock>,
     /// Validated user-facing partial outcome, never successful execution proof.
     pub interruption: Option<crate::interruption::InterruptionRecord>,
 }
@@ -767,6 +768,15 @@ pub fn durable_run_terminal_from_event(
             .and_then(Value::as_str)
             .map(ToString::to_string),
         error_kind,
+        recovery_block: if status == DurableRunTerminalStatus::Failed
+            && error_kind.is_some_and(astra_core::ErrorKind::allows_provider_recovery)
+        {
+            event
+                .as_object()
+                .and_then(astra_core::error_kind::ProviderRecoveryBlock::from_details)
+        } else {
+            None
+        },
         interruption,
     }))
 }
@@ -1202,6 +1212,7 @@ fn event_error_metadata(event: &Value) -> Option<Value> {
         "provider_http_status",
         "provider_request_id",
         "stream_failure_reason",
+        "recovery_block",
     ] {
         fields.remove(key);
     }
