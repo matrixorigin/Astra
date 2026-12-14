@@ -1196,11 +1196,41 @@ fn runtime_control_tool_call_admission(
     }
 }
 
-fn pre_turn_summary_spill_count(messages: &[Value]) -> usize {
-    use crate::turn::cloud::compaction::{conversation_summary_message, summary_spill_count};
+fn pre_turn_summary_spill_count(messages: &[Value], input_budget: u64) -> usize {
+    use crate::turn::cloud::compaction::{
+        conversation_summary_message, summary_spill_count, unobserved_tool_result,
+    };
     use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
 
-    let keep_recent = (messages.len() / 4).max(4);
+    // Count complete batches against the tail budget. A single parallel read
+    // can otherwise pull an entire window back across the preferred boundary.
+    // The shared retention mask still protects active work and dependencies.
+    let preferred = (messages.len() / 4).max(4);
+    // Zero means the model did not declare an input limit.
+    let mut remaining = if input_budget == 0 {
+        u64::MAX
+    } else {
+        input_budget / 4
+    };
+    let mut keep_recent = 0;
+    for (index, message) in messages.iter().rev().enumerate() {
+        let cost = crate::prompts::estimate_message_batch_tokens(std::slice::from_ref(message));
+        let Some(rest) = remaining.checked_sub(cost as u64) else {
+            break;
+        };
+        remaining = rest;
+        if astra_turn_types::tool_result_count(message) == 0 {
+            keep_recent = index + 1;
+            if keep_recent >= preferred {
+                break;
+            }
+        }
+    }
+    // Keep unobserved results out of the summary request itself. Pair
+    // adjustment expands this boundary to the start of the whole batch.
+    if let Some(index) = unobserved_tool_result(messages) {
+        keep_recent = keep_recent.max(messages.len() - index);
+    }
     summary_spill_count(messages, keep_recent, |count| {
         crate::prompts::estimate_message_batch_tokens(&[conversation_summary_message(
             count,
@@ -23085,7 +23115,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .ok_or("Context rewrite authority is unavailable.")?;
         // Compaction is required to continue the current turn, not optional
         // auxiliary inference. Its client still uses normal admission.
-        let spill_count = pre_turn_summary_spill_count(&state.messages);
+        let spill_count =
+            pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
         if spill_count == 0 {
             tracing::debug!(
                 target: "astra::pre_turn_compaction",
@@ -41041,6 +41072,11 @@ mod tests {
                         json!({"role":"assistant", "content":"Decision based on evidence"}),
                     ]);
                 }
+                if generation == 2 {
+                    state.messages.pop();
+                    state.messages.last_mut().unwrap()["content"] =
+                        json!("UNOBSERVED_RESULT ".repeat(8000));
+                }
                 host.attest_messages(&mut state, new_start, false);
                 let active_control = format!("ACTIVE_RUNTIME_AUTHORITY_SENTINEL_{generation}");
                 let authority =
@@ -41058,7 +41094,7 @@ mod tests {
                     &astra_turn_types::canonical_conversation_root(&before),
                     generation,
                 );
-                let spill = pre_turn_summary_spill_count(&before);
+                let spill = pre_turn_summary_spill_count(&before, state.max_turn_input_tokens);
                 assert!(spill > 0);
                 let suffix = before[spill..].to_vec();
                 host.test_compaction_client = Some(Box::new(ContinuitySummaryClient {
@@ -41108,6 +41144,7 @@ mod tests {
                     "generation {generation}"
                 );
                 assert!(!serialized.contains("HISTORY_STABLE_INSTRUCTION_MUST_NOT_BE_SUMMARIZED"));
+                assert!(!serialized.contains("UNOBSERVED_RESULT"));
                 assert!(!serialized.contains(&active_control));
                 if !append_only {
                     assert!(!serialized.contains("ACTIVE_RUNTIME_AUTHORITY_SENTINEL"));
@@ -41239,7 +41276,8 @@ mod tests {
         )
         .1;
 
-        let spill_count = pre_turn_summary_spill_count(&state.messages);
+        let spill_count =
+            pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
         let event = test_host_builder("owner", "session")
             .build()
             .apply_pre_turn_summary(
@@ -41319,7 +41357,7 @@ mod tests {
             0,
         );
         let old_prefix = state.last_request_message_count.unwrap();
-        let spill = pre_turn_summary_spill_count(&state.messages);
+        let spill = pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
         assert!(spill > 0 && spill < old_prefix);
         test_host_builder("owner", "session")
             .build()
@@ -41358,6 +41396,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn summary_tail_budgets_parallel_outputs_as_one_batch() {
+        let mut messages = vec![
+            json!({"role":"user","content":"inspect"}),
+            json!({"role":"assistant","content":"earlier evidence ".repeat(150)}),
+            json!({"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"},{"id":"c"}]}),
+        ];
+        for id in ["a", "b", "c"] {
+            messages.push(
+                json!({"role":"tool","tool_call_id":id,"content":"large output ".repeat(1200)}),
+            );
+        }
+        assert_eq!(pre_turn_summary_spill_count(&messages, 32_768), 2);
+        messages.push(json!({"role":"assistant","content":"done"}));
+        messages.push(json!({"role":"user","content":"continue"}));
+        assert_eq!(pre_turn_summary_spill_count(&messages, 0), 2);
+        assert_eq!(pre_turn_summary_spill_count(&messages, 32_768), 6);
+        assert_eq!(pre_turn_summary_spill_count(&messages, 200_000), 2);
+    }
+
     #[tokio::test]
     async fn pre_turn_summary_preserves_the_active_user_and_control() {
         let mut state = create_test_state();
@@ -41384,7 +41442,8 @@ mod tests {
             0,
         );
 
-        let spill_count = pre_turn_summary_spill_count(&state.messages);
+        let spill_count =
+            pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
         let event = test_host_builder("owner", "session")
             .build()
             .apply_pre_turn_summary(
@@ -41426,7 +41485,8 @@ mod tests {
             &astra_turn_types::canonical_conversation_root(&before),
             0,
         );
-        let spill_count = pre_turn_summary_spill_count(&state.messages);
+        let spill_count =
+            pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens);
         assert!(spill_count > 0);
 
         assert!(
@@ -56220,7 +56280,7 @@ mod tests {
                 json!({"role": "assistant", "content": format!("previous result {i} ").repeat(12)}),
             );
         }
-        assert!(pre_turn_summary_spill_count(&state.messages) > 0);
+        assert!(pre_turn_summary_spill_count(&state.messages, state.max_turn_input_tokens) > 0);
         state.initialize_canonical_rewrite_proof(
             &state.messages.clone(),
             &astra_turn_types::canonical_conversation_root(&state.messages),

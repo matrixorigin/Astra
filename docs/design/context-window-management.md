@@ -53,6 +53,12 @@ request; restored diagnostic history is not retry authority.
 - Compaction must preserve recoverability and attribution.
 - Large tool outputs should become artifacts or summaries, not raw prompt bloat.
 
+Server summaries prefer the newest quarter of messages (at least four when
+available), budgeting up to a quarter of usable input tokens for that tail.
+A completed parallel batch that exceeds this allowance can move into the
+summary together. Required user messages, active tool results, authority and
+their dependencies remain protected even when they exceed the allowance.
+
 ## Explicit session compaction
 
 The CLI command [`/compact`](../reference/slash-commands.md) asks the Server
@@ -153,7 +159,8 @@ specific evidence without loading the entire transcript. A literal search
 returns up to 2 KiB by default, starting at the match.
 For long transcripts, an initial sequential read that already contains tool
 results can stop before the next user request or an incomplete message.
-An initial page can stop at an earlier history link. Follow the link for older
+An initial page can stop at an earlier history link. The adjacent earliest
+link stays on the same page when it fits. Follow the link for older
 evidence or continue from the returned offset for subsequent bytes.
 If summary, storage or reader authority
 is unavailable, history remains intact and the existing context-window error

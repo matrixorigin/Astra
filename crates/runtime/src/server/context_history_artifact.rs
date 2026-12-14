@@ -163,9 +163,9 @@ fn history_window(
             + 64;
         let end = remaining.floor_char_boundary((max_bytes + lookahead).min(remaining.len()));
         let prefix = &remaining[..end];
-        for (start, link) in
-            astra_turn_core::cloud::history_summary::context_history_artifact_links(prefix)
-        {
+        let mut links =
+            astra_turn_core::cloud::history_summary::context_history_artifact_links(prefix);
+        while let Some((start, link)) = links.next() {
             if link == handle {
                 continue;
             }
@@ -183,7 +183,21 @@ fn history_window(
                 break;
             }
             if offset == 0 || start == 0 {
-                page_bytes = start + link.len();
+                // The transcript is JSON, so the footer newline is escaped.
+                // Keep both navigation choices together when the page allows.
+                let end = start + link.len();
+                page_bytes = match links.next() {
+                    Some((next, earliest))
+                        if next + earliest.len() <= page_bytes
+                            && prefix[end..next].strip_prefix(r"\n")
+                                == Some(
+                                    astra_turn_core::cloud_summary::EARLIEST_LINK.trim_start(),
+                                ) =>
+                    {
+                        next + earliest.len()
+                    }
+                    _ => end,
+                };
                 hint = "For evidence behind a previous summary, read its history link above. The next offset only advances in this transcript. ";
                 break;
             }
@@ -378,7 +392,15 @@ mod tests {
             "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{}",
             uuid::Uuid::new_v4()
         );
-        let summary = format!("Recoverable history: {older}");
+        let earliest = format!(
+            "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{CONTEXT_HISTORY_MANIFEST_ID_PREFIX}{}",
+            "a".repeat(64)
+        );
+        let recent = format!("Recoverable history: {older}");
+        let summary = format!(r"{recent}\nEarliest linked history: {earliest}");
+        let tight = history_window("current", &summary, &json!({}), 0, summary.len() - 1).unwrap();
+        assert!(tight.contains(&format!("offset={},", recent.len())));
+        assert!(!tight.contains("Earliest linked history"));
         let transcript = format!("{summary} 新しいログ");
         let split = format!("{}{older} tail", "x".repeat(8190));
         let before = history_window("current", &split, &json!({}), 0, 8192).unwrap();

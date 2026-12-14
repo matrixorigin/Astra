@@ -116,7 +116,9 @@ fn summary_keep_mask(messages: &[Value], spill_count: usize) -> Option<Vec<bool>
                 || authority.protected[index]
         })
         .collect();
-    retain_latest_tool_batch(semantic, &mut keep);
+    if let Some(index) = unobserved_tool_result(semantic) {
+        keep[index] = true;
+    }
     close_retained_dependencies(semantic, &mut keep);
     (authority_retention(semantic, Some(&keep), None, true)?.active == authority.active)
         .then_some(keep)
@@ -615,7 +617,7 @@ fn close_retained_dependencies(messages: &[Value], keep: &mut [bool]) {
 
 /// Keep an unobserved tool batch paired until the next model response.
 /// Individual result bodies remain eligible for normal bounded compaction.
-fn retain_latest_tool_batch(messages: &[Value], keep: &mut [bool]) {
+pub(crate) fn unobserved_tool_result(messages: &[Value]) -> Option<usize> {
     let latest_user = messages
         .iter()
         .rposition(astra_turn_types::is_human_user_message);
@@ -629,14 +631,13 @@ fn retain_latest_tool_batch(messages: &[Value], keep: &mut [bool]) {
                 .and_then(Value::as_array)
                 .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result")))
     });
-    if let Some(index) = latest_result
-        && latest_user.is_none_or(|user| index > user)
-        && !messages[index + 1..].iter().any(|message| {
-            message["role"] == "assistant" && !astra_turn_types::is_runtime_owned_message(message)
-        })
-    {
-        keep[index] = true;
-    }
+    latest_result.filter(|&index| {
+        latest_user.is_none_or(|user| index > user)
+            && !messages[index + 1..].iter().any(|message| {
+                message["role"] == "assistant"
+                    && !astra_turn_types::is_runtime_owned_message(message)
+            })
+    })
 }
 
 /// Identify the active frames and the messages they depend on without making
