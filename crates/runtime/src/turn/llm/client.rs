@@ -1014,7 +1014,7 @@ fn serialized_item_sha256(value: &Value) -> Result<String, astra_core::Classifie
 /// array delimiters, commas, and provider-specific configuration remain in
 /// `provider_envelope_bytes`, so the four zones always reconcile to the
 /// actual HTTP body length without counting any message or tool twice.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ProviderWireComposition {
     pub system_bytes: u64,
     pub conversation_bytes: u64,
@@ -2282,11 +2282,11 @@ fn llm_result_has_partial_signal(result: &LlmCallResult) -> bool {
         || result.effective_finish_reason.is_some()
 }
 
-fn llm_result_details_json(result: &LlmCallResult) -> Option<String> {
+fn llm_result_details(result: &LlmCallResult) -> Option<Value> {
     if !llm_result_has_partial_signal(result) {
         return None;
     }
-    serde_json::to_string(&json!({
+    Some(json!({
         "partial_full_text": result.full_text,
         "partial_reasoning": result.reasoning,
         "reasoning_signature": result.reasoning_signature,
@@ -2297,27 +2297,37 @@ fn llm_result_details_json(result: &LlmCallResult) -> Option<String> {
         "effective_finish_reason": result.effective_finish_reason,
         "model_used": result.model_used,
     }))
-    .ok()
 }
 
 pub(super) fn attach_llm_result_details(
     error: astra_core::ClassifiedError,
     result: &LlmCallResult,
 ) -> astra_core::ClassifiedError {
-    let Some(result_details) = llm_result_details_json(result)
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| value.as_object().cloned())
-    else {
+    attach_stream_result_details(error, result, None)
+}
+
+fn attach_stream_result_details(
+    error: astra_core::ClassifiedError,
+    result: &LlmCallResult,
+    composition: Option<&ProviderWireComposition>,
+) -> astra_core::ClassifiedError {
+    let partial = llm_result_details(result);
+    if partial.is_none() && composition.is_none() {
         return error;
-    };
+    }
     let mut details = error
         .details_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    details.extend(result_details);
-    error.with_details_json(Value::Object(details).to_string())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let (Some(fields), Some(Value::Object(partial))) = (details.as_object_mut(), partial) {
+        fields.extend(partial);
+    }
+    if let Some(composition) = composition {
+        details["request_composition"] = json!(composition);
+    }
+    error.with_details_json(details.to_string())
 }
 
 /// Build the user-facing error for a provider-work deadline that races with a
@@ -2335,11 +2345,10 @@ fn provider_deadline_from_transport(
     elapsed: Duration,
     partial: Option<&LlmCallResult>,
 ) -> astra_core::ClassifiedError {
-    let details_value = partial
-        .and_then(llm_result_details_json)
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .unwrap_or_else(|| json!({}));
-    let mut details = details_value.as_object().cloned().unwrap_or_default();
+    let mut details = match partial.and_then(llm_result_details) {
+        Some(Value::Object(fields)) => fields,
+        _ => Default::default(),
+    };
     details.insert(
         "deadline".to_string(),
         json!({
@@ -7055,7 +7064,11 @@ async fn call_prepared_llm_attempts(
             } else {
                 attach_provider_request_id(error, status, request_id)
             };
-            let error = attach_llm_result_details(error, &partial);
+            let error = attach_stream_result_details(
+                error,
+                &partial,
+                is_responses.then_some(&prepared_request.identity().composition),
+            );
             let settlement = if rejected {
                 finish_observed_provider_error_with_partial(
                     attempt_observer,
@@ -15088,6 +15101,15 @@ mod tests {
         assert_eq!(details["stream_before_output"], true);
         assert_eq!(details["provider_response_observed"], true);
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
+        assert_eq!(details["upstream_code"], "upstream_error");
+        assert!(details.get("upstream_type").is_none());
+        assert_eq!(details["request_composition"]["conversation_items"], 1);
+        assert!(
+            details["request_composition"]["conversation_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
         let logs = capture.0.lock().unwrap();
         let mut events = logs.iter().filter(|log| log.contains_key("upstream_code"));
         let log = events.next().unwrap();
@@ -18490,13 +18512,8 @@ mod tests {
             ..LlmCallResult::default()
         };
 
-        let details: Value = serde_json::from_str(
-            llm_result_details_json(&result)
-                .as_deref()
-                .expect("a provider response id is independently meaningful evidence"),
-        )
-        .expect("provider response evidence details");
-
+        let details = llm_result_details(&result)
+            .expect("a provider response id is independently meaningful evidence");
         assert_eq!(details["provider_response_id"], "response-only");
     }
 

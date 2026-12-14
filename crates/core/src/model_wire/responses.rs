@@ -259,6 +259,40 @@ pub fn provider_error(code: &str) -> Option<(&'static str, u16)> {
     }
 }
 
+/// Recognized provider error codes are returned as machine-owned literals so
+/// diagnostics never forward arbitrary strings from an untrusted stream.
+pub fn temporary_server_error_code(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "server_error" => "server_error",
+        "internal_server_error" => "internal_server_error",
+        "upstream_error" => "upstream_error",
+        "overloaded_error" => "overloaded_error",
+        "api_error" => "api_error",
+        _ => return None,
+    })
+}
+
+/// Bounded diagnostic vocabulary, independent of retry classification.
+/// Accept already normalized labels when projecting a stored failure.
+pub fn recognized_stream_diagnostic(value: &str) -> Option<&'static str> {
+    match value {
+        "invalid_request_error" => return Some("invalid_request_error"),
+        "invalid_value" => return Some("invalid_value"),
+        "unsupported_parameter" => return Some("unsupported_parameter"),
+        "model_not_found" => return Some("model_not_found"),
+        "content_filter" => return Some("content_filter"),
+        "provider_rate_limited" => return Some("provider_rate_limited"),
+        "provider_quota_exhausted" => return Some("provider_quota_exhausted"),
+        "auth" => return Some("auth"),
+        _ => {}
+    }
+    temporary_server_error_code(value)
+        .or_else(|| provider_error(value).map(|(code, _)| code))
+        .or_else(|| {
+            crate::error_kind::provider_access_code_kind(value).map(crate::ErrorKind::as_str)
+        })
+}
+
 /// Failure to assemble a Responses stream. `Provider` keeps the upstream
 /// terminal-event code untouched so each caller maps it to its own public
 /// vocabulary; `Codec` carries machine-owned literals only. Neither variant

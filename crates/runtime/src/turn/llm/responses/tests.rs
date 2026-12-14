@@ -530,7 +530,7 @@ async fn raw_reasoning_is_private_but_keeps_the_stream_alive() {
         assert_eq!(result.is_ok(), should_succeed);
         if done_first {
             assert!(
-                matches!(&result, Err(StreamCollectError::Provider { error, .. }) if error.details_json.as_ref().is_some_and(|raw| raw.contains("response_completion_missing")))
+                matches!(&result, Err(StreamCollectError::Provider { error, .. }) if error.details_json.as_ref().is_some_and(|raw| raw.contains("done_before_terminal")))
             );
         }
         if let Ok(result) = result {

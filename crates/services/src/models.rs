@@ -1138,9 +1138,12 @@ pub struct ModelErrorMetadata {
     provider_request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery_block: Option<astra_core::error_kind::ProviderRecoveryBlock>,
 }
 
 impl ModelErrorMetadata {
+    const RECOVERY_SOURCE: &'static str = "provider_recovery";
     const PROVIDER_RESPONSE_SOURCE: &'static str = "provider_response";
 
     pub fn from_error(error: &astra_core::ClassifiedError) -> Option<Self> {
@@ -1149,14 +1152,37 @@ impl ModelErrorMetadata {
         if details["source"].as_str() != Some(MOI_MODEL_GATEWAY_ERROR_SOURCE)
             && details["provider_response_observed"].as_bool() != Some(true)
         {
-            return None;
+            if !error.kind.allows_provider_recovery() {
+                return None;
+            }
+            return Self::recovery_only(details.as_object()?);
         }
         Self::from_details(details.as_object()?)
+    }
+
+    // A local deadline may precede any provider response. Preserve the
+    // decision without inventing HTTP evidence or forwarding raw details.
+    fn recovery_only(details: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        Some(Self {
+            source: Self::RECOVERY_SOURCE.into(),
+            recovery_block: Some(astra_core::error_kind::ProviderRecoveryBlock::from_details(
+                details,
+            )?),
+            retryable: None,
+            action: None,
+            http_status: None,
+            provider_http_status: None,
+            provider_request_id: None,
+            stream_failure_reason: None,
+        })
     }
 
     pub fn from_details(details: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
         use serde_json::Value;
         let source = details.get("source").and_then(Value::as_str);
+        if source == Some(Self::RECOVERY_SOURCE) {
+            return Self::recovery_only(details);
+        }
         let gateway = source == Some(MOI_MODEL_GATEWAY_ERROR_SOURCE);
         let observed = details
             .get("provider_response_observed")
@@ -1200,6 +1226,7 @@ impl ModelErrorMetadata {
             provider_request_id: provider_value("provider_request_id", "request_id")
                 .and_then(Value::as_str)
                 .and_then(astra_core::validated_llm_provider_request_id),
+            recovery_block: astra_core::error_kind::ProviderRecoveryBlock::from_details(details),
             stream_failure_reason: details
                 .get("stream_failure_reason")
                 .and_then(Value::as_str)
@@ -1212,9 +1239,16 @@ impl ModelErrorMetadata {
     pub fn validate(&self) -> Result<(), &'static str> {
         if !matches!(
             self.source.as_str(),
-            MOI_MODEL_GATEWAY_ERROR_SOURCE | Self::PROVIDER_RESPONSE_SOURCE
-        ) || (self.source != MOI_MODEL_GATEWAY_ERROR_SOURCE
-            && (self.retryable.is_some() || self.action.is_some() || self.http_status.is_some()))
+            MOI_MODEL_GATEWAY_ERROR_SOURCE | Self::PROVIDER_RESPONSE_SOURCE | Self::RECOVERY_SOURCE
+        ) || (self.source == Self::RECOVERY_SOURCE
+            && (self.recovery_block.is_none()
+                || self.provider_http_status.is_some()
+                || self.provider_request_id.is_some()
+                || self.stream_failure_reason.is_some()))
+            || (self.source != MOI_MODEL_GATEWAY_ERROR_SOURCE
+                && (self.retryable.is_some()
+                    || self.action.is_some()
+                    || self.http_status.is_some()))
             || self
                 .action
                 .as_deref()
@@ -1255,6 +1289,9 @@ impl ModelErrorMetadata {
         }
         if let Some(request_id) = &self.provider_request_id {
             fields.insert("provider_request_id".into(), request_id.clone().into());
+        }
+        if let Some(block) = self.recovery_block {
+            fields.insert("recovery_block".into(), serde_json::json!(block));
         }
         if let Some(reason) = &self.stream_failure_reason {
             fields.insert("stream_failure_reason".into(), reason.clone().into());
