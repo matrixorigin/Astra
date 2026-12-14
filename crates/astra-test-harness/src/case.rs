@@ -1080,56 +1080,80 @@ criteria:
     #[test]
     fn preference_cases_require_real_reads_and_reject_unwanted_writes() {
         use crate::criteria::evaluate_deterministic_with_session;
-        use crate::runner::RunOutcome;
+        use crate::execution_capture::tests::capture;
+        use crate::runner::{RunOutcome, StreamCapture};
         use crate::session_capture::{JournalEvent, SessionCapture};
+        use serde_json::{Value, json};
 
-        let passes = |name: &str, text: &str, actions: &[(&str, bool)]| {
+        let passes = |name: &str, text: &str, calls: &[(Value, bool, Value)]| {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("cases/{name}.yaml"));
             let case = Case::from_path(&path).unwrap();
-            let calls = actions
+            let mut capture = capture();
+            capture.run_tree.runs[0].total_tool_calls = calls.len() as u32;
+            let records = calls
                 .iter()
                 .enumerate()
-                .map(|(i, (action, ok))| {
-                    serde_json::json!({
+                .map(|(i, (args, ok, result))| {
+                    json!({
                         "tool_call_id": format!("call-{i}"), "name":"memory", "ok":ok,
-                        "args_full":{"action":action}
+                        "args_full":args.to_string(), "result_full":result.to_string(), "disposition":"executed", "round":0,
                     })
                 })
                 .collect::<Vec<_>>();
             let session = SessionCapture {
+                session_id: capture.session_id.clone(),
                 events: vec![JournalEvent {
-                    event_type: "turn".into(),
-                    raw: serde_json::json!({"tool_calls":calls}),
+                    event_type: "llm_round".into(),
+                    raw: json!({"turn":1, "round":0, "producer_scope":{"run_id":"root"}, "tool_calls":records}),
                 }],
                 ..Default::default()
             };
-            evaluate_deterministic_with_session(
-                &case.criteria,
-                &RunOutcome::new("fixture").with_text(text),
-                Some(&session),
-            )
-            .iter()
-            .all(|result| result.passed)
+            let mut outcome = RunOutcome::new("fixture").with_text(text);
+            outcome.session_id = Some("session".into());
+            outcome.run_id = Some("root".into());
+            let mut stream = StreamCapture::default();
+            stream.identity_verified = true;
+            stream.execution = Some(capture);
+            outcome.stream_capture = Some(stream);
+            evaluate_deterministic_with_session(&case.criteria, &outcome, Some(&session))
+                .iter()
+                .all(|result| result.passed)
         };
-        let lookup =
-            |actions: &[(&str, bool)]| passes("memory_preference_lookup", "未找到约定", actions);
-        assert!(!lookup(&[]));
-        assert!(!lookup(&[("recall", false)]));
-        for read in ["profile", "recall"] {
-            assert!(lookup(&[(read, true)]));
-            for write in ["remember", "update", "forget", "feedback", "reflect"] {
-                assert!(!lookup(&[(read, true), (write, true)]), "{read} + {write}");
-            }
-        }
-        let exception = |actions: &[(&str, bool)]| {
-            passes(
-                "memory_one_turn_exception",
-                "已完成\n\n状态：待处理",
-                actions,
+        let lookup = |calls: &[(Value, bool, Value)]| {
+            passes("memory_preference_lookup", "未找到约定", calls)
+        };
+        let recall = |query: &str, ok| (json!({"action":"recall","query":query}), ok, json!([]));
+        let targeted = || recall("Juniper-74 release notes", true);
+        let partial = || {
+            (
+                json!({"action":"profile"}),
+                true,
+                json!({
+                    "items":[{"memory_id":"p1","content":"Other project"}], "has_more":true
+                }),
             )
+        };
+        assert!(!lookup(&[]));
+        assert!(!lookup(&[partial()]));
+        assert!(!lookup(&[
+            partial(),
+            recall("Juniper-74", false),
+            recall("other", true)
+        ]));
+        assert!(lookup(&[targeted()]));
+        assert!(lookup(&[partial(), targeted()]));
+        let mut local = targeted();
+        local.0["scope"] = json!("session");
+        assert!(!lookup(&[local]));
+        let write = |action: &str| (json!({"action":action}), true, json!({}));
+        for action in ["remember", "update", "forget", "feedback", "reflect"] {
+            assert!(!lookup(&[targeted(), write(action)]), "{action}");
+        }
+        let exception = |calls: &[(Value, bool, Value)]| {
+            passes("memory_one_turn_exception", "已完成\n\n状态：待处理", calls)
         };
         assert!(exception(&[]));
-        assert!(!exception(&[("remember", true)]));
+        assert!(!exception(&[write("remember")]));
     }
 
     #[test]

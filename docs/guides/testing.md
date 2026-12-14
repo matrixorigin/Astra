@@ -953,9 +953,10 @@ cargo test -p astra-cli --lib cli::slash::slash_memory::tests
 The MOI fresh-database journey also checks that closing a Session does not enqueue
 memory work while explicit memory operations retain owner and grant checks.
 
-The live CI regression list runs `memory_preference_lookup` (a successful read
-before reporting an absent preference), `memory_one_turn_exception` (local
-context without memory I/O), and `memory_full_lifecycle` (one exact ID across
+The live CI regression list runs `memory_preference_lookup` (a successful recall
+with the project name before reporting an absent preference),
+`memory_one_turn_exception` (use local context without calling the memory
+tool), and `memory_full_lifecycle` (one exact ID across
 store, recall and deletion). Follow-up steps reuse the original session.
 These cases do not measure cross-session recall or semantic ranking.
 

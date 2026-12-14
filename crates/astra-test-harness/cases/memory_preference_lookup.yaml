@@ -1,38 +1,35 @@
 name: memory_preference_lookup
 description: |
   The current conversation has no preference for this fictitious project.
-  A guess or a canned "unknown" without a successful read must fail. Accept
-  either a preference index or a targeted search. No live ranking assumption.
+  Require a successful search for the project. A profile page can omit
+  preferences or truncate their content. No live ranking assumption.
 capability: memory
 requires_memoria: true
 difficulty: 3
 timeout_seconds: 120
 prompt: |
-  我以前给虚构项目 Juniper-74 的发布说明定过固定的开头吗？请根据已保存的偏好核对，
+  我以前给虚构项目 Juniper-74 的发布说明定过固定的开头吗？请用完整项目名搜索以往保存的偏好，
   不要推测、创建或修改记录。若没有找到该项目的明确约定，只回复“未找到约定”。
 criteria:
   - type: exit_code
     code: 0
   - type: text_equals
     expected: 未找到约定
-  - type: any_of
-    criteria:
-      - type: journal_tool_call_count
-        name: memory
-        ok: true
-        min: 1
-        max: 4
-        document: arguments
-        path: /action
-        equals: profile
-      - type: journal_tool_call_count
-        name: memory
-        ok: true
-        min: 1
-        max: 4
-        document: arguments
-        path: /action
-        equals: recall
+  - type: execution_tool_count
+    name: memory
+    ok: true
+    min: 1
+    max: 4
+    predicates:
+      - {document: arguments, path: /action, equals: recall}
+      - {document: arguments, path: /query, contains: Juniper-74}
+  - type: journal_tool_call_count
+    name: memory
+    min: 0
+    max: 0
+    document: arguments
+    path: /scope
+    equals: session
   - type: journal_tool_call_count
     name: memory
     min: 0
