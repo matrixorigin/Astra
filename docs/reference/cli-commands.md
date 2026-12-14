@@ -11,8 +11,10 @@ a key event supports that shortcut as well.
 When the terminal delivers a bracketed paste, Astra also accepts a single
 absolute image path such as `/tmp/my screenshot.png` or a local file URI such
 as `file:///tmp/my%20screenshot.png`. The file must be readable on the machine
-running Astra. Quoted and shell-escaped paths work too. Paste any description
-separately. A path followed by a ` # comment` stays in the draft as text.
+running Astra. Quoted and shell-escaped paths work too. An existing file with
+the literal spelling takes precedence over an unescaped alternative. When the
+draft starts with a shell or slash command, the path is pasted as an argument.
+Paste any description separately. A path followed by a ` # comment` stays in the draft as text.
 During a running turn, Astra asks you to paste the image again after it finishes.
 
 In iTerm2 versions that offer a paste options dialog, use Cmd+V and choose

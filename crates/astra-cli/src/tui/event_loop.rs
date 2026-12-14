@@ -14057,9 +14057,7 @@ pub(crate) async fn run_tui_session(
                                 }
                                                         }
                                                         TuiEvent::Paste(text) => {
-                                                            if !bottom_pane.has_active_view()
-                                                                && !bottom_pane.composer.is_history_search_active()
-                                                                && crate::tui::multimodal::pasted_image_path(&text).is_some()
+                                                            if crate::tui::multimodal::composer_image_path(&bottom_pane, &text).is_some()
                                                             {
                                                                 chat_widget.commit_system(history_cell::system::SystemCell::info(crate::tui::multimodal::BUSY_IMAGE_NOTICE));
                                                             } else {
@@ -15575,11 +15573,9 @@ pub(crate) async fn run_tui_session(
                                 }
                     }
                     TuiEvent::Paste(text) => {
-                        if !bottom_pane.has_active_view()
-                            && !bottom_pane.composer.is_history_search_active()
-                            && model_setup_tasks.is_empty()
+                        if model_setup_tasks.is_empty()
                             && login_tasks.is_empty()
-                            && let Some(path) = crate::tui::multimodal::pasted_image_path(&text)
+                            && let Some(path) = crate::tui::multimodal::composer_image_path(&bottom_pane, &text)
                         {
                             if let Some(cell) = crate::tui::multimodal::start_image_paste(
                                 crate::tui::multimodal::ImagePasteSource::File(path),

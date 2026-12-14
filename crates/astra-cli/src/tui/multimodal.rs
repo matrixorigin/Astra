@@ -12,18 +12,54 @@ use crate::cli::clipboard::{ClipboardImage, read_clipboard_image_async, read_pas
 
 pub(super) enum ImagePasteSource {
     Clipboard,
-    File(PathBuf),
+    File(PastedImagePath),
 }
 
 pub(super) const BUSY_IMAGE_NOTICE: &str = "Paste the image after the current turn finishes.";
 
-pub(super) fn pasted_image_path(text: &str) -> Option<PathBuf> {
+pub(super) struct PastedImagePath {
+    path: PathBuf,
+    shell_alternative: Option<PathBuf>,
+}
+
+impl PastedImagePath {
+    async fn read(self) -> Result<ClipboardImage, String> {
+        // Preserve an existing literal entry, even if it cannot be opened as
+        // an image. Only an absent entry allows the terminal-escaped spelling.
+        let path = if let Some(alternative) = self.shell_alternative
+            && tokio::fs::symlink_metadata(&self.path)
+                .await
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            alternative
+        } else {
+            self.path
+        };
+        read_pasted_image_file(&path).await
+    }
+}
+
+pub(super) fn composer_image_path(pane: &BottomPane, text: &str) -> Option<PastedImagePath> {
+    if pane.has_active_view() || pane.composer.is_history_search_active() {
+        return None;
+    }
+    let draft = pane.composer.expanded_raw_text();
+    if super::slash_dispatch::parse_submission(&draft).is_command()
+        || crate::cli::turn::turn_entry::shell_input_body(&draft).is_some()
+    {
+        return None;
+    }
+    pasted_image_path(text)
+}
+
+fn pasted_image_path(text: &str) -> Option<PastedImagePath> {
     let text = text.trim_matches(' ');
     // A shell lexer would silently discard an annotation after a space and '#'.
     // Never turn a paste containing commentary into an attachment.
     if text.contains(char::is_control) || text.contains(" #") {
         return None;
     }
+    let mut shell_alternative = None;
     let path = if let Some(uri) = text.strip_prefix("file://") {
         // Check the literal authority and path before URL normalization can
         // collapse file:////host/... into an ordinary local path.
@@ -36,10 +72,8 @@ pub(super) fn pasted_image_path(text: &str) -> Option<PathBuf> {
             return None;
         }
         url::Url::parse(text).ok()?.to_file_path().ok()?
-    } else if text.starts_with(['\'', '"']) || (text.starts_with('/') && text.contains('\\')) {
-        // iTerm2 and Konsole can send a shell-escaped or quoted filename.
-        let [field]: [String; 1] = shell_words::split(text).ok()?.try_into().ok()?;
-        PathBuf::from(field)
+    } else if text.starts_with(['\'', '"']) {
+        single_shell_path(text)?
     } else {
         // Other terminals send the literal filesystem path, spaces included.
         // Keep lists of paths and slash commands with arguments as text.
@@ -58,8 +92,69 @@ pub(super) fn pasted_image_path(text: &str) -> Option<PathBuf> {
         {
             return None;
         }
+        if text.starts_with('/') && has_shell_path_escapes(text) {
+            shell_alternative = single_shell_path(text).and_then(local_image_path);
+        }
         path.to_path_buf()
     };
+    Some(PastedImagePath {
+        path: local_image_path(path)?,
+        shell_alternative,
+    })
+}
+
+fn single_shell_path(text: &str) -> Option<PathBuf> {
+    let [field]: [String; 1] = shell_words::split(text).ok()?.try_into().ok()?;
+    Some(PathBuf::from(field))
+}
+
+fn has_shell_path_escapes(text: &str) -> bool {
+    let mut chars = text.chars();
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                // Terminals escape shell metacharacters, never arbitrary
+                // letters. In particular, a literal "\b" is not an escape.
+                if !chars.next().is_some_and(|next| {
+                    matches!(
+                        next,
+                        ' ' | '\\'
+                            | '\''
+                            | '"'
+                            | '$'
+                            | '^'
+                            | '!'
+                            | '#'
+                            | '`'
+                            | '~'
+                            | '&'
+                            | ';'
+                            | '|'
+                            | '<'
+                            | '>'
+                            | '('
+                            | ')'
+                            | '{'
+                            | '}'
+                            | '['
+                            | ']'
+                            | '*'
+                            | '?'
+                    )
+                }) {
+                    return false;
+                }
+                escaped = true;
+            }
+            '\'' | '"' => return false,
+            _ => {}
+        }
+    }
+    escaped
+}
+
+fn local_image_path(path: PathBuf) -> Option<PathBuf> {
     let name = path.to_str()?;
     if !path.is_absolute() || name.starts_with("//") || name.contains(char::is_control) {
         return None;
@@ -81,7 +176,11 @@ pub(super) fn start_image_paste(
             "Another draft has images. Return to it before pasting more. If browsing history, press Down.",
         ));
     }
-    let (request_id, cancel) = pane.composer.begin_image_read()?;
+    let Some((request_id, cancel)) = pane.composer.begin_image_read() else {
+        return Some(SystemCell::info(
+            "An image is still loading. Try again when the read finishes.",
+        ));
+    };
     let session_id = state.session_id.clone();
     let attachment_epoch = state.session_attachment_epoch;
     let image_usage = astra_services::image_input::message_image_usage(&pane.composer.images);
@@ -103,7 +202,7 @@ pub(super) fn start_image_paste(
         let read = async move {
             match source {
                 ImagePasteSource::Clipboard => read_clipboard_image_async().await,
-                ImagePasteSource::File(path) => read_pasted_image_file(&path).await,
+                ImagePasteSource::File(path) => path.read().await,
             }
         };
         let result = prepare_pasted_image(
@@ -351,13 +450,12 @@ mod tests {
     fn pasted_image_path_accepts_only_a_single_absolute_image_path() {
         let expected = Path::new("/tmp/saved image.PNG");
         for text in [
-            r"/tmp/saved\ image.PNG",
             "'/tmp/saved image.PNG' ",
             "/tmp/saved image.PNG",
             "file:///tmp/saved%20image.PNG",
             "file://localhost/tmp/saved%20image.PNG",
         ] {
-            assert_eq!(pasted_image_path(text).as_deref(), Some(expected));
+            assert_eq!(pasted_image_path(text).unwrap().path, expected);
         }
         for text in [
             "Explain /tmp/screenshot.png",
@@ -389,6 +487,58 @@ mod tests {
         let mut pane = crate::tui::bottom_pane::BottomPane::new();
         pane.composer = crate::tui::bottom_pane::chat_composer::ChatComposer::new_ephemeral();
         pane
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_paste_prefers_the_literal_path_and_falls_back_only_for_shell_escapes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let escaped = workspace.path().join(r"saved\ image.png");
+        let decoded = workspace.path().join("saved image.png");
+        let png = image().bytes;
+        let gif = STANDARD
+            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .unwrap();
+        tokio::fs::write(&escaped, &gif).await.unwrap();
+        tokio::fs::write(&decoded, &png).await.unwrap();
+
+        let paste = || pasted_image_path(escaped.to_str().unwrap()).unwrap();
+        assert_eq!(paste().read().await.unwrap().bytes, gif);
+        tokio::fs::remove_file(&escaped).await.unwrap();
+        assert_eq!(paste().read().await.unwrap().bytes, png);
+
+        let decoded_unescaped_letter = workspace.path().join("ab.png");
+        tokio::fs::write(decoded_unescaped_letter, &png)
+            .await
+            .unwrap();
+        let literal = workspace.path().join(r"a\b.png");
+        let suspicious_paste = pasted_image_path(literal.to_str().unwrap()).unwrap();
+        assert!(suspicious_paste.read().await.is_err());
+    }
+
+    #[test]
+    fn a_second_image_paste_reports_the_pending_read_without_replacing_it() {
+        let state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let (pending, cancel) = pane.composer.begin_image_read().unwrap();
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let (events, mut received) = tokio::sync::mpsc::channel(1);
+        let notice = start_image_paste(
+            ImagePasteSource::Clipboard,
+            &state,
+            &mut pane,
+            &api,
+            None,
+            &events,
+        )
+        .expect("the blocked paste must be visible");
+        assert_eq!(
+            notice.message(),
+            "An image is still loading. Try again when the read finishes."
+        );
+        assert!(received.try_recv().is_err());
+        assert!(!cancel.is_cancelled());
+        assert!(pane.composer.finish_image_read(pending));
     }
 
     fn image() -> ClipboardImage {

@@ -4227,12 +4227,14 @@ async fn pasted_image_paths_attach_images_before_sending() {
         .unwrap();
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
-    let screenshot = home.path().join("pasted-image-clipboard.png");
+    let screenshot = home.path().join(r"pasted-image\clipboard.png");
+    let shell_interpretation = home.path().join("pasted-imageclipboard.png");
     let saved_image = home.path().join("saved screenshot.png");
     let bytes = STANDARD.decode(PASTE_PNG).unwrap();
     for image in [&screenshot, &saved_image] {
         std::fs::write(image, &bytes).unwrap();
     }
+    std::fs::write(shell_interpretation, b"not an image").unwrap();
 
     let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
@@ -4265,6 +4267,43 @@ async fn pasted_image_paths_attach_images_before_sending() {
         request["parts"],
         serde_json::json!([image_part, image_part, image_part, image_part])
     );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_path_paste_stays_text_in_a_command_draft() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Unexpected chat."))
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let image = home.path().join("image-argument.png");
+    std::fs::write(&image, STANDARD.decode(PASTE_PNG).unwrap()).unwrap();
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+
+    for command in ["!file ", "/model "] {
+        astra.write(format!("\x1b[200~{command}\x1b[201~").as_bytes());
+        astra.wait_for(command.trim(), UI_TRANSITION_TIMEOUT);
+        astra.write(format!("\x1b[200~{}\x1b[201~", image.display()).as_bytes());
+        astra.wait_for_screen(
+            "file path remains a command argument",
+            UI_TRANSITION_TIMEOUT,
+            |screen| {
+                screen.contains("image-argument.png")
+                    && screen.contains(command.trim())
+                    && !screen.contains("[Image #")
+            },
+        );
+        astra.write(b"\x15");
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    }
+    assert!(mock.received_requests().is_empty());
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
