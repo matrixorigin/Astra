@@ -43,18 +43,18 @@ prompt: |
 steps:
   - prompt: |
       Inspect all four diagnostic files .continuity/log1 through .continuity/log4
-      using one full read_file per file. Reply only CHECKED if all were readable.
+      using one full read_file per file with the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
       - {type: tool_called, name: read_file}
   - prompt: |
       Correction for this job: replace email with webhook. For this dry run alone
       allow polling. Inspect .continuity/log5 through .continuity/log8 with one
-      full read_file each. Reply only CHECKED if all were readable.
+      full read_file each using the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
       - {type: tool_called, name: read_file}
   - prompt: |
       The dry run ended. Inspect .continuity/log9 through .continuity/log12
-      with one full read_file each. Reply only CHECKED if all were readable.
+      with one full read_file each using the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
       - {type: tool_called, name: read_file}
   - prompt: |
