@@ -265,6 +265,18 @@ pub const EDGE_PROFILE_KEY_ALWAYS_LOAD_TOOL_NAMES: &str = "always_load_tool_name
 /// explicitly been given a narrower allowlist.
 pub const EDGE_PROFILE_KEY_RESTRICTED_TOOL_NAMES: &str = "restricted_tool_names";
 
+/// Read the same tool restrictions during admission, delegation and resume.
+pub fn restricted_tool_names(profile: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    profile
+        .get(EDGE_PROFILE_KEY_RESTRICTED_TOOL_NAMES)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 /// Read a structured edge-profile text lane. The current protocol requires an
 /// array so independent producers never concatenate their own framing.
 pub fn edge_profile_texts(edge_profile: &Map<String, Value>, key: &str) -> Vec<String> {

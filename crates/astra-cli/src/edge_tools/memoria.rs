@@ -79,7 +79,10 @@ impl ToolExecutor {
                     crossterm::style::Stylize::yellow("⚠"),
                 );
             }
-            return json!({"error": "Memory service unavailable (circuit open)"}).to_string();
+            return astra_tools::memoria::memory_unavailable(
+                op,
+                "Memory is temporarily unavailable. Please wait before retrying.",
+            );
         }
 
         // Delegate to the shared MemoriaPort (single source of truth for

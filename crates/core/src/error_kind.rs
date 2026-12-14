@@ -930,6 +930,34 @@ pub fn llm_provider_response_evidence(
     (status, request_id)
 }
 
+/// Why a failed inference stopped instead of scheduling another model call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderRecoveryBlock {
+    NoTurnsRemaining,
+    RecoveryExhausted,
+    MissingStreamEvidence,
+    DoneBeforeTerminal,
+    OutputOrUncertainDelivery,
+    InvalidPartialEvidence,
+    MissingRecoveryEvidence,
+}
+
+impl ProviderRecoveryBlock {
+    pub fn from_details(details: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        Self::deserialize(details.get("recovery_block")?).ok()
+    }
+}
+
+impl ErrorKind {
+    pub fn allows_provider_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::ProviderDeadline | Self::StreamTransport | Self::StreamIdle | Self::ServerError
+        )
+    }
+}
+
 /// Content-free transport observations emitted by the provider stream owner.
 #[must_use]
 pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
@@ -942,6 +970,7 @@ pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
             | "invalid_sse"
             | "stream_size_limit"
             | "eof_before_terminal"
+            | "done_before_terminal"
             | "timeout"
             | "connect_error"
             | "request_build"

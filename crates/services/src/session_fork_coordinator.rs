@@ -1068,12 +1068,14 @@ pub fn authorize_manifest_provider(
     }
 }
 
-pub(crate) fn legacy_moi_session_namespace(user_id: &str) -> bool {
+fn legacy_moi_session_namespace(user_id: &str) -> bool {
     user_id.starts_with("external_authorized:moi:")
 }
 
-fn provider_session_namespace(user_id: &str) -> bool {
-    user_id.starts_with("provider_authorized:") || legacy_moi_session_namespace(user_id)
+pub(crate) fn provider_session_namespace(user_id: &str) -> bool {
+    user_id.starts_with("provider_authorized:")
+        || user_id.starts_with(crate::auth::RUNNER_TERMINAL_OWNER_PREFIX)
+        || legacy_moi_session_namespace(user_id)
 }
 
 fn verified_memory_owner(

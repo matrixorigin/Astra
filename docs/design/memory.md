@@ -5,6 +5,16 @@
 
 Memory owns durable knowledge across and within sessions. Context injection uses memory, but memory lifecycle, provenance, confidence, and deletion belong here.
 
+## CLI memory preference
+
+The user-level `[memory]` setting `enabled` defaults to true and never grants
+access. The CLI applies the current user preference even to resumed sessions
+and ignores project overrides. When off, the CLI restricts the memory tool for
+the turn, including delegated work, and compaction uses no Memoria port.
+This adds no retrieval or background job. It does not revoke other clients'
+access, cancel ongoing work, erase history or disable explicit `/memory`
+management. Account permissions still apply.
+
 ## Memory classes
 
 | Class | Meaning |
@@ -66,8 +76,24 @@ a confirmed memory write.
 
 Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
-background extraction queue or discovery scan. Ordinary model preparation does
-not implicitly recall long-term memories. Context compaction can still read
+background extraction queue or discovery scan.
+
+On the first turn of a fresh interactive chat, the runtime can read one
+account-level profile page before the first model request. This uses the same
+session binding, current read grant and tool availability as explicit profile
+lookup. It adds a permission lookup and at most one Memoria list request.
+The 250 ms deadline includes permission resolution. Failure, denial or timeout
+leaves the hint absent. Absence says nothing about saved preferences.
+There is no retry on later model rounds, continuation turns or recovery.
+Headless runs, delegated agents, Work, manual compaction and providers that
+suppress optional context skip this read.
+
+The context binder budgets the excerpts as historical evidence outside the
+stable prefix. They can be incomplete, stale or about a different project.
+Current instructions win. The model can search for a specific topic or expand
+an ID when details matter. The client stores no copy of the profile page.
+
+Context compaction can still read
 session-scoped working memories under the current read grant. When bounded
 retrieval reaches its limit or a record does not fit the memory budget, a
 volatile context notice tells the model that working memories may be missing
@@ -86,6 +112,38 @@ automatic extractor. Recreating the Astra database does not clear external
 Memoria storage. Deployments must start with clean Memoria data for affected
 owners; otherwise old snapshots may be retrieved as ordinary working memories.
 
+If a preference or earlier decision could change the answer and the conversation
+does not already supply it, the model can recall it before deciding. Save
+durable guidance with its applicable project or task scope. Current instructions
+take precedence.
+A one-turn exception does not imply a permanent preference. Recall with
+`memory_type` restricts retrieval before ranking. A session recall restricted
+to a non-working type skips working-memory reconciliation. Both the terminal
+and the CLI support this filter, for example `/memory search --type profile review`
+or `astra memory search --type profile review`.
+
+When preferences matter but there is no specific search term, the model can
+request `profile`. One authorized list read returns up to five profile IDs and
+96-character excerpts. `has_more` flags a partial index. Use typed recall for
+a particular topic and expand by ID for details. Passing a query to `profile`
+returns guidance to use `recall` before any backend read. This account-level browse
+does not change the latest ranked recall selection or request aggregate stats. No client cache survives a change of account.
+
+Each recall returns the top matches (10 by default, at most 100). The default
+overview includes up to 280 characters of each note. Compact uses 96. Longer
+notes carry `truncated: true`. Use `expand` with the returned ID for the
+current record or request `view: full` explicitly. Previews are excerpts,
+not generated summaries. They are derived on read, so a correction cannot
+leave a separate summary behind. No per-user directory or memory content is
+inserted into the stable prompt prefix. Tool results enter the conversation
+only when requested.
+
+Remember stores tags and importance in Memoria's `extra_metadata`. These
+annotations do not set confidence or affect ranking. Update corrects content
+only. Provide the complete corrected `content` and a `reason`. Prefer the
+exact ID. An invalid supplied ID cannot fall back to a query. Blank corrections
+and unsupported metadata changes fail before a snapshot or write.
+
 Recall keeps its latest selection for referential follow-ups. A later tool's
 success does not establish usefulness, so it does not generate feedback. Explicit
 feedback remains available. The selection is bounded process-local state; after
@@ -101,7 +159,12 @@ HTTP routes and compaction. Each operation resolves its current owner and grant;
 read and write access are independent. Reflection requires both grants because
 its response can expose existing memory. A disabled or unavailable provider is
 reported through the existing tool error boundary; it never selects another
-account's credentials.
+account's credentials. Disabling sharing does not erase existing records.
+When access is off or denied, continue without memory and respect the current
+grant. A timeout or unavailable service does not establish an empty result or
+a successful write. Verify uncertain mutations before repeating them. Only
+a valid empty result confirms that no entries were returned. Malformed replies
+and failed reads must not supply evidence or echo backend content.
 
 Hosted and browser-login deployments use the application-scoped credential
 resolver owned by authentication. Missing binding or `none` disables access;

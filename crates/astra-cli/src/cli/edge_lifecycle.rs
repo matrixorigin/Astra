@@ -323,7 +323,7 @@ impl From<RegistrationFailure> for TurnRegistrationError {
 }
 
 fn interactive_http_registry_enabled() -> Result<bool, RegistrationFailure> {
-    if !edge_cloud_registry_enabled() {
+    if super::runner_terminal_auth::active().is_some() || !edge_cloud_registry_enabled() {
         return Ok(false);
     }
     // The native WebSocket owns both registration and renewal when selected.

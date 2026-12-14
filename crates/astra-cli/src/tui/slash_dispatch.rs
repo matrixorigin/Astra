@@ -326,7 +326,7 @@ pub(crate) enum MemoryReadRequest {
     Health,
     List(crate::cli::cli_config::cli_args::MemoryListArgs),
     Show(String),
-    Search { query: String, top_k: usize },
+    Search(crate::cli::cli_config::cli_args::MemorySearchArgs),
 }
 
 /// View results retain the identity of the originating presentation, never
@@ -1473,17 +1473,12 @@ fn resume_session_id(args: &str) -> Result<Option<&str>, String> {
 /// Interpret typed view intent; root admission still owns execution authority.
 /// Apply display/composer actions without borrowing an executing session.
 pub(crate) fn memory_detail_view(
-    memory_id: &str,
-    content: &str,
+    memory: &serde_json::Value,
     parent: Option<&str>,
 ) -> crate::tui::bottom_pane::info_view::InfoView {
     let view = crate::tui::bottom_pane::info_view::InfoView::from_plain(
         "Memory detail",
-        vec![
-            format!("id: {memory_id}"),
-            String::new(),
-            content.to_string(),
-        ],
+        crate::cli::slash::slash_memory::memory_detail_lines(memory),
     )
     .with_command("/memory show");
     match parent {
@@ -1496,8 +1491,7 @@ pub(crate) fn handle_display_view_result(result: ViewResult, bottom_pane: &mut B
     match result {
         ViewResult::Memory(memory) => {
             bottom_pane.push_view(Box::new(memory_detail_view(
-                &memory.memory_id,
-                &memory.content,
+                &memory.memory,
                 Some(&memory.reopen),
             )));
         }
@@ -3022,7 +3016,7 @@ fn config_command_route(args: &str) -> Result<ConfigCommandRoute, &'static str> 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MemoryCommandRoute {
     List(crate::cli::cli_config::cli_args::MemoryListArgs),
-    Search(String),
+    Search(crate::cli::cli_config::cli_args::MemorySearchArgs),
     Show(String),
     Forget {
         memory_id: String,
@@ -3176,10 +3170,31 @@ fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
 
     let (sub, rest) = split_sub(trimmed);
     match sub {
-        "list" | "ls" | "show" | "forget" => {
+        "search" if rest.is_empty() => Ok(MemoryCommandRoute::Unsupported),
+        "list" | "ls" | "show" | "forget" | "search" => {
             use crate::cli::cli_config::cli_args::{Cli, Command, MemorySubcommand};
             use clap::Parser;
-            let words = shell_words::split(rest).map_err(|error| error.to_string())?;
+            // A free-text search can contain apostrophes and shell punctuation.
+            let words = if sub == "search" {
+                let (flag, tail) = split_sub(rest);
+                let mut words = Vec::new();
+                let query = if flag == "--type" {
+                    let (kind, query) = split_sub(tail);
+                    words.extend([flag.to_owned(), kind.to_owned()]);
+                    query
+                } else if flag == "--" {
+                    tail
+                } else {
+                    rest
+                };
+                words.push("--".to_owned());
+                if !query.is_empty() {
+                    words.push(query.to_owned());
+                }
+                words
+            } else {
+                shell_words::split(rest).map_err(|error| error.to_string())?
+            };
             let cli = Cli::try_parse_from(
                 ["astra", "memory", if sub == "ls" { "list" } else { sub }]
                     .into_iter()
@@ -3189,6 +3204,7 @@ fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
             match cli.command {
                 Some(Command::Memory(args)) => match args.command {
                     Some(MemorySubcommand::List(args)) => Ok(MemoryCommandRoute::List(args)),
+                    Some(MemorySubcommand::Search(args)) => Ok(MemoryCommandRoute::Search(args)),
                     Some(MemorySubcommand::Show(args)) => {
                         Ok(MemoryCommandRoute::Show(args.memory_id))
                     }
@@ -3201,7 +3217,6 @@ fn memory_command_route(args: &str) -> Result<MemoryCommandRoute, String> {
                 _ => unreachable!("parsed a memory list command"),
             }
         }
-        "search" if !rest.is_empty() => Ok(MemoryCommandRoute::Search(rest.to_string())),
         "stats" | "count" | "health" if rest.is_empty() => Ok(MemoryCommandRoute::Health),
         _ => Ok(MemoryCommandRoute::Unsupported),
     }
@@ -3438,6 +3453,7 @@ fn compact_request(
         .and_then(|model| model.offering_id())
         .or_else(|| state.pinned_model_offering());
     astra_server_types::CompactSessionRequest {
+        memory_disabled: !state.runtime_config.memory.enabled,
         client_action_id: uuid::Uuid::new_v4(),
         model_selection: offering.map(|id| astra_turn_types::ModelSelection {
             offering_id: id.to_owned(),
@@ -4348,7 +4364,7 @@ pub(super) fn dispatch_panel(
             };
             match route {
                 MemoryCommandRoute::Unsupported => {
-                    ctx.show_error("Use /memory to browse saved memories or /memory search <query> to find one.".into());
+                    ctx.show_error("Use /memory to browse saved memories or /memory search [--type profile] <query> to find one.".into());
                     SlashResult::Handled
                 }
                 MemoryCommandRoute::Forget { .. } => return None,
@@ -4373,7 +4389,7 @@ pub(super) fn dispatch_panel(
                 MemoryCommandRoute::Search(query) => {
                     ctx.account_read(|read| SlashBackgroundRead::Memory {
                         read,
-                        request: MemoryReadRequest::Search { query, top_k: 20 },
+                        request: MemoryReadRequest::Search(query),
                     })
                 }
             }
@@ -5431,7 +5447,9 @@ mod routing_tests {
                 offering_id: "pinned".into(),
             },
         });
+        state.runtime_config.memory.enabled = false;
         let mut request = super::compact_request(&state, None);
+        assert!(request.memory_disabled);
         super::resolve_compact_model(&api, "token", &mut request)
             .await
             .unwrap();
@@ -5552,8 +5570,18 @@ mod routing_tests {
         assert!(memory_command_route("list --limit 0").is_err());
         assert_eq!(
             memory_command_route("search auth preferences"),
-            Ok(MemoryCommandRoute::Search("auth preferences".into()))
+            Ok(MemoryCommandRoute::Search(
+                crate::cli::cli_config::cli_args::MemorySearchArgs {
+                    memory_type: None,
+                    query: vec!["auth preferences".into()],
+                }
+            ))
         );
+        assert!(
+            matches!(memory_command_route("search --type profile code style"),
+            Ok(MemoryCommandRoute::Search(args)) if args.memory_type.as_deref() == Some("profile") && args.query.join(" ") == "code style")
+        );
+        assert!(memory_command_route("search --type bad query").is_err());
         assert_eq!(
             memory_command_route("show mem_123"),
             Ok(MemoryCommandRoute::Show("mem_123".into()))
@@ -6246,8 +6274,7 @@ mod view_result_tests {
 
         handle_view_result(
             ViewResult::Memory(crate::tui::bottom_pane::view::MemorySelection {
-                memory_id: "mem-1".into(),
-                content: "remembered fact".into(),
+                memory: serde_json::json!({"memory_id":"mem-1","content":"remembered fact"}),
                 reopen: "/memory".into(),
             }),
             &mut state,

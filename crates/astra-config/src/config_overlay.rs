@@ -101,26 +101,7 @@ impl RuntimeConfigLayer {
         Self::from_toml_value(toml::from_str(source)?)
     }
 
-    /// Parse a TOML layer that may not set `sections`. They are dropped before
-    /// typed validation, so a malformed disallowed section cannot reject the
-    /// rest of the layer. Returns the sections the source actually carried.
-    pub fn from_toml_without_sections(
-        source: &str,
-        sections: &[&'static str],
-    ) -> Result<(Self, Vec<&'static str>), OverlayError> {
-        let mut value: toml::Value = toml::from_str(source)?;
-        let removed = match value.as_table_mut() {
-            Some(table) => sections
-                .iter()
-                .copied()
-                .filter(|section| table.remove(*section).is_some())
-                .collect(),
-            None => Vec::new(),
-        };
-        Ok((Self::from_toml_value(value)?, removed))
-    }
-
-    fn from_toml_value(mut value: toml::Value) -> Result<Self, OverlayError> {
+    pub(crate) fn from_toml_value(mut value: toml::Value) -> Result<Self, OverlayError> {
         let config: RuntimeConfig = value.clone().try_into()?;
         // TOML supports non-finite floats, JSON does not. Preserve the existing
         // trace normalization before conversion instead of turning them into null.
@@ -268,7 +249,13 @@ pub fn build_settings_catalog(config: &RuntimeConfig) -> Vec<SettingItem> {
             kind: SettingKind::Bool,
             value: Value::from(config.compression.preserve_tool_calls),
         },
-        // ── Memory retrieval ──
+        // ── Memory ──
+        SettingItem {
+            id: "memory.enabled".to_string(),
+            label: "Use memory in conversations (user only)".to_string(),
+            kind: SettingKind::Bool,
+            value: Value::from(config.memory.enabled),
+        },
         SettingItem {
             id: "memory.retrieval_top_k".to_string(),
             label: "Memory retrieval top-k".to_string(),
@@ -502,6 +489,7 @@ pub fn apply_edit(
         "compression.preserve_tool_calls" => {
             config.compression.preserve_tool_calls = as_bool(&new_value, id)?;
         }
+        "memory.enabled" => config.memory.enabled = as_bool(&new_value, id)?,
         "memory.retrieval_top_k" => {
             let n = as_u32(&new_value, id)?;
             ensure_range(n as f64, 1.0, 50.0, id)?;

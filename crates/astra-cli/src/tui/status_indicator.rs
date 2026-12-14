@@ -587,7 +587,7 @@ fn label_for_tool(name: &str) -> String {
         "str_replace" => "Editing".into(),
         "grep" | "glob" => "Searching".into(),
         "list_dir" => "Listing".into(),
-        "memory" => "Recalling".into(),
+        "memory" => "Memory".into(),
         "tool_search" => "Loading tool".into(),
         _ => {
             let safe = crate::tui::render::line_utils::sanitize_terminal_text(name);
@@ -944,7 +944,7 @@ mod tests {
             ("grep", "Searching"),
             ("glob", "Searching"),
             ("list_dir", "Listing"),
-            ("memory", "Recalling"),
+            ("memory", "Memory"),
             ("tool_search", "Loading tool"),
             // Unknown plugin tool — fall back to Running.
             ("astra_custom_xyz", "Running astra_custom_xyz"),

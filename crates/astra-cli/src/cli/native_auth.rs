@@ -213,7 +213,7 @@ pub(crate) fn bind_process(
     legacy_profile: Option<&str>,
     login: bool,
 ) -> Result<Option<Arc<Binding>>, String> {
-    if legacy_profile.is_some() {
+    if legacy_profile.is_some() || super::runner_terminal_auth::active().is_some() {
         return Ok(None);
     }
     let store = NativeStore::new()?;

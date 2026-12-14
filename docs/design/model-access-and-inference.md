@@ -69,6 +69,27 @@ recovery projection. Structured non-stream failures use the same bounded
 status/cause/request-ID diagnostics as streaming failures, never the raw
 provider body.
 
+A direct Responses HTTP 200 stream can end before a response ID or any output
+arrives. If the decoder confirms EOF before delivery, the turn can use its
+existing single recovery round with the retained conversation and tool results.
+The interrupted physical attempt retains its unknown delivery status. An early
+`[DONE]` marker is reported as `done_before_terminal` and does not qualify as
+clean EOF. When a transport, idle, deadline or server failure stops the run,
+the interruption reason and the failed terminal's `recovery_block` report why recovery stopped.
+The original error kind stays authoritative on both live and replayed terminals.
+A deadline before response headers carries no provider response evidence.
+The CLI explains the recovery decision for all four failures. Without a complete
+run ledger it labels tool counts as observations and request counts as lower
+bounds. Partial tool arguments never grant execution authority.
+
+Failed Responses stream steps reuse the serialized request's byte and item
+counts. They record recognized, filtered upstream error labels when available.
+Raw error prose, unknown labels, request contents and credentials stay out of
+these diagnostics. A diagnostic label never authorizes another attempt.
+When finalizing a turn after tool calls, an assistant item already in the
+current turn is not appended again, even if later tool-only items followed it.
+Different model item IDs can carry identical text.
+
 Responses stream rejections settle the physical attempt without replaying it.
 For direct Responses streams, a typed temporary server failure in an `error`
 event can use the existing single logical recovery round when the decoder
