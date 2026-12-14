@@ -953,6 +953,37 @@ cargo test -p astra-cli --lib cli::slash::slash_memory::tests
 The MOI fresh-database journey also checks that closing a Session does not enqueue
 memory work while explicit memory operations retain owner and grant checks.
 
+The live CI regression list runs `memory_preference_lookup` (a successful read
+before reporting an absent preference), `memory_one_turn_exception` (local
+context without memory I/O), and `memory_full_lifecycle` (one exact ID across
+store, recall and deletion). Follow-up steps reuse the original session.
+These cases do not measure cross-session recall or semantic ranking.
+
+### Cross-session preference check with a live model
+
+Use an isolated test account and a fresh, randomly chosen project name and
+label for each trial. Keep the model and permission settings fixed. Start a
+new session for each step without replaying previous messages or passing tool
+hints. Collect the tool actions, final answer, elapsed time and token usage.
+
+1. Establish a lasting preference. For example, "For project <project>, always
+   put <label> before the title of a release note." Check for a successful
+   profile write and record the exact returned ID.
+2. Ask for a release note for that project without repeating the label. Check
+   for a relevant read and the correct label in the answer. A storage receipt
+   alone cannot pass this step.
+3. Ask for an unlabelled note just this once. Check that the answer omits the
+   label and no preference is overwritten. Repeat step 2 in a fresh session.
+4. Change the standing label. Verify the correction, then repeat step 2 and
+   check that the old label is absent.
+5. Disable memory in `/config` and repeat step 2. Check that there is no memory
+   call or label. Delete only the test records by their confirmed IDs using
+   `/memory forget`, re-enable memory and check for reappearance in a new session.
+
+Compare independent trials with the base revision. Report missed writes,
+missed reads, wrong applications and unwanted writes separately. For retrieval
+isolation, repeat step 2 with a known saved preference when step 1 missed it.
+
 ## What "done" Means
 
 A change is not complete until:

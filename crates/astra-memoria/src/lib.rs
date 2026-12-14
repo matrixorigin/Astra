@@ -563,7 +563,7 @@ pub fn exact_purge_outcome(
 
 /// Validate a receipt returned by any transport, including non-HTTP ports.
 pub fn validate_memory_id(id: &str) -> Result<(), String> {
-    if id.trim().is_empty() || id.trim() != id {
+    if matches!(id, "" | "." | "..") || id.trim() != id {
         return Err("memory backend did not return a valid memory_id receipt".into());
     }
     Ok(())
@@ -1137,6 +1137,8 @@ mod tests {
             json!({"memory_id": ""}),
             json!({"memory_id": " "}),
             json!({"memory_id": " id"}),
+            json!({"memory_id": "."}),
+            json!({"memory_id": ".."}),
         ] {
             assert!(confirmed_memory_id(&response).is_err(), "{response}");
         }

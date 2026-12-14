@@ -96,8 +96,10 @@ automatic extractor. Recreating the Astra database does not clear external
 Memoria storage. Deployments must start with clean Memoria data for affected
 owners; otherwise old snapshots may be retrieved as ordinary working memories.
 
-A model can recall established preferences before a decision, save durable
-facts and correct existing entries by ID. Current instructions take precedence.
+If a preference or earlier decision could change the answer and the conversation
+does not already supply it, the model can recall it before deciding. Save
+durable guidance with its applicable project or task scope. Current instructions
+take precedence.
 A one-turn exception does not imply a permanent preference. Recall with
 `memory_type` restricts retrieval before ranking. A session recall restricted
 to a non-working type skips working-memory reconciliation. Both the terminal
@@ -107,7 +109,8 @@ or `astra memory search --type profile review`.
 When preferences matter but there is no specific search term, the model can
 request `profile`. One authorized list read returns up to five profile IDs and
 96-character excerpts. `has_more` flags a partial index. Use typed recall for
-a particular topic and expand by ID for details. This account-level browse
+a particular topic and expand by ID for details. Passing a query to `profile`
+returns guidance to use `recall` before any backend read. This account-level browse
 does not change the latest ranked recall selection, request aggregate stats,
 or run at session startup. No client cache survives a change of account.
 
@@ -122,7 +125,9 @@ only when requested.
 
 Remember stores tags and importance in Memoria's `extra_metadata`. These
 annotations do not set confidence or affect ranking. Update corrects content
-only. Unsupported metadata changes fail before any remote operation.
+only. Provide the complete corrected `content` and a `reason`. Prefer the
+exact ID. An invalid supplied ID cannot fall back to a query. Blank corrections
+and unsupported metadata changes fail before a snapshot or write.
 
 Recall keeps its latest selection for referential follow-ups. A later tool's
 success does not establish usefulness, so it does not generate feedback. Explicit

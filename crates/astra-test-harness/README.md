@@ -302,8 +302,8 @@ Allowlist changes take effect only after they reach the trusted base branch.
 
 The authoritative selection is [ci-regression.txt](ci-regression.txt). The
 selector stages those original files unchanged into one suite; it does not copy
-prompts into the workflow or implement another grader. The 19 roots cover
-distinct delivery, tool, observability, context and delegation boundaries; child
+prompts into the workflow or implement another grader. The 22 roots cover
+distinct delivery, tool, observability, context, memory and delegation boundaries; child
 communication and inherited-model checks bind to the selected model rather than
 requiring an obsolete hard-coded provider version.
 
@@ -327,6 +327,9 @@ requiring an obsolete hard-coded provider version.
 | `flash_child_question_parent_answer` | Correlated child question, parent answer and actual result adoption |
 | `agent_workspace_evidence_chain` | Child reaches the inherited workspace, parent uses its evidence |
 | `work_two_step_execution_journey` | Durable Work establishment, execution and settlement |
+| `memory_preference_lookup` | Successful profile or recall, truthful missing preference, no memory writes |
+| `memory_one_turn_exception` | Apply a temporary exception and restore the conversation preference without memory calls |
+| `memory_full_lifecycle` | Save a working memory, recall it in session and forget the exact saved ID |
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
 
 All parents and the judge use `kimi-k3.1-pro`. Configure its endpoint,
@@ -346,8 +349,8 @@ they are never silently substituted or omitted. No Jev configuration is required
 Run once, serially, with an aggregate **55-minute execution budget** plus at most
 two minutes for cancellation/settlement. This is a budget, not a measured
 performance claim: build, service startup, registration and artifact publication
-are separate and may make the entire workflow longer. Nineteen roots include
-follow-up turns; these are not counted as additional roots. Per-case timings, results, error classes, usage
+are separate and may make the entire workflow longer. Follow-up turns within
+the 22 cases do not count as additional roots. Per-case timings, results, error classes, usage
 coverage and partial-timeout summaries use the same safe live progress as the
 manual workflow. There is no retry-until-green policy. This sample does not
 replace full-suite, long-task, capacity or deterministic protocol coverage.

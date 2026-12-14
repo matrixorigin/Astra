@@ -2525,15 +2525,15 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "memory",
-                "description": "Use profile to browse preferences, recall to search. Save lasting facts, not one-off requests. Never store secrets.",
+                "description": astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION,
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["remember","recall","expand","forget","update","reflect","profile","feedback"],
-                            "description": "Recall previews may be stale. Expand by ID for detail. Current instructions win. Confirm writes only on success."
+                            "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
+                            "description": "Use recall for a topic, profile for a short preference index without a query. Expand by ID for detail. Current instructions override memory. Update stale facts by ID. Confirm writes only on success."
                         },
                         "content": {"type": "string"},
                         "query": {"type": "string"},
@@ -2552,7 +2552,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "memory_type": {
                             "type": "string",
                             "enum": astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES,
-                            "description": "Remember category or recall filter. Use profile for lasting preferences, working for session notes."
+                            "description": "Remember category or recall filter. Use profile for lasting preferences and working for session notes. Include project scope in project facts."
                         },
                         "top_k": {"type": "integer", "minimum": 1, "maximum": astra_memoria::MAX_STRICT_RECALL_RESULTS},
                         "scope": {
@@ -2596,7 +2596,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "recall": ["query"],
                         "expand": ["memory_id"],
                         "forget": ["reason"],
-                        "update": ["reason"],
+                        "update": ["content", "reason"],
                         "feedback": ["memory_id", "signal"]
                     },
                     "x-astra-per-action-any-of-required": {

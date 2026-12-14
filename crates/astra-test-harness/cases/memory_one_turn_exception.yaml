@@ -1,0 +1,29 @@
+name: memory_one_turn_exception
+description: |
+  A one-off formatting exception is fully specified in the conversation.
+  Honor it without querying or changing durable preferences. The next reply
+  should again use the conversation default. No memory service is needed.
+capability: memory
+difficulty: 2
+timeout_seconds: 90
+prompt: |
+  这段对话里，我希望你把状态写成“状态：<内容>”。仅这一次省略前缀。
+  现在报告“已完成”，只输出状态行。
+steps:
+  - prompt: |
+      现在报告“待处理”，按本次对话的默认格式，只输出状态行。
+    criteria:
+      - type: text_equals
+        expected: 状态：待处理
+criteria:
+  - type: exit_code
+    code: 0
+  - type: text_equals
+    expected: |-
+      已完成
+
+      状态：待处理
+  - type: journal_tool_call_count
+    name: memory
+    min: 0
+    max: 0

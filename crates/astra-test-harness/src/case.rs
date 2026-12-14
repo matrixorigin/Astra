@@ -1078,6 +1078,61 @@ criteria:
     }
 
     #[test]
+    fn preference_cases_require_real_reads_and_reject_unwanted_writes() {
+        use crate::criteria::evaluate_deterministic_with_session;
+        use crate::runner::RunOutcome;
+        use crate::session_capture::{JournalEvent, SessionCapture};
+
+        let passes = |name: &str, text: &str, actions: &[(&str, bool)]| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("cases/{name}.yaml"));
+            let case = Case::from_path(&path).unwrap();
+            let calls = actions
+                .iter()
+                .enumerate()
+                .map(|(i, (action, ok))| {
+                    serde_json::json!({
+                        "tool_call_id": format!("call-{i}"), "name":"memory", "ok":ok,
+                        "args_full":{"action":action}
+                    })
+                })
+                .collect::<Vec<_>>();
+            let session = SessionCapture {
+                events: vec![JournalEvent {
+                    event_type: "turn".into(),
+                    raw: serde_json::json!({"tool_calls":calls}),
+                }],
+                ..Default::default()
+            };
+            evaluate_deterministic_with_session(
+                &case.criteria,
+                &RunOutcome::new("fixture").with_text(text),
+                Some(&session),
+            )
+            .iter()
+            .all(|result| result.passed)
+        };
+        let lookup =
+            |actions: &[(&str, bool)]| passes("memory_preference_lookup", "未找到约定", actions);
+        assert!(!lookup(&[]));
+        assert!(!lookup(&[("recall", false)]));
+        for read in ["profile", "recall"] {
+            assert!(lookup(&[(read, true)]));
+            for write in ["remember", "update", "forget", "feedback", "reflect"] {
+                assert!(!lookup(&[(read, true), (write, true)]), "{read} + {write}");
+            }
+        }
+        let exception = |actions: &[(&str, bool)]| {
+            passes(
+                "memory_one_turn_exception",
+                "已完成\n\n状态：待处理",
+                actions,
+            )
+        };
+        assert!(exception(&[]));
+        assert!(!exception(&[("remember", true)]));
+    }
+
+    #[test]
     fn memory_case_requires_success_and_remember_on_the_same_call() {
         use crate::criteria::{Criterion, evaluate_deterministic_with_session};
         use crate::runner::RunOutcome;

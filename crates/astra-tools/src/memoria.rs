@@ -84,6 +84,25 @@ fn recall_limit(args: &Value) -> usize {
         .clamp(1, astra_memoria::MAX_STRICT_RECALL_RESULTS as u64) as usize
 }
 
+fn memory_id_segment(id: &str) -> percent_encoding::PercentEncode<'_> {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+    const SEGMENT: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    utf8_percent_encode(id, SEGMENT)
+}
+
+fn usable_note(row: &Value) -> bool {
+    row["memory_id"]
+        .as_str()
+        .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok())
+        && row["content"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+}
+
 /// Derive previews from the current content only. Backend source and arbitrary
 /// metadata may contain another copy of the entire record.
 fn project_memory(item: &mut Value, view: &str) {
@@ -144,22 +163,13 @@ fn profile_index(body: &str) -> Value {
     };
     let has_more = more || rows.len() > PROFILE_INDEX_LIMIT;
     rows.truncate(PROFILE_INDEX_LIMIT);
-    for row in rows.iter_mut() {
-        let Some(row) = row.as_object_mut() else {
-            return invalid();
-        };
-        if row.get("memory_type").and_then(Value::as_str) != Some("profile")
-            || !row
-                .get("content")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-            || !row
-                .get("memory_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok())
-        {
+    for item in rows.iter_mut() {
+        if item["memory_type"] != "profile" || !usable_note(item) {
             return invalid();
         }
+        let Some(row) = item.as_object_mut() else {
+            return invalid();
+        };
         row.retain(|key, _| matches!(key.as_str(), "memory_id" | "content"));
         truncate_preview(row, MEMORY_COMPACT_VIEW_MAX_CHARS);
     }
@@ -673,7 +683,6 @@ fn format_memory_http_error(
         && matches!(status.as_u16(), 413 | 422)
         && args
             .get("content")
-            .or_else(|| args.get("new_content"))
             .and_then(Value::as_str)
             .is_some_and(|s| s.len() > 32 * 1024)
     {
@@ -1047,12 +1056,7 @@ impl MemoriaToolGateway {
         let Some(arr) = astra_memoria::strict_recall_entries_mut(&mut parsed) else {
             return invalid_read("recall").to_string();
         };
-        if arr.iter().any(|item| {
-            !item["content"].is_string()
-                || !item["memory_id"]
-                    .as_str()
-                    .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok())
-        }) {
+        if !arr.iter().all(usable_note) {
             return invalid_read("recall").to_string();
         }
         // Deduplicate only within this one backend response. Historical
@@ -1064,44 +1068,49 @@ impl MemoriaToolGateway {
         {
             return json!({"error":"Memory service returned a different type than requested. No results were selected."}).to_string();
         }
+        let limit = recall_limit(args);
         let mut response_ids = std::collections::HashSet::new();
-        arr.retain(|item| response_ids.insert(item["memory_id"].clone()));
-        arr.truncate(recall_limit(args));
+        arr.retain(|item| {
+            response_ids.len() < limit && response_ids.insert(item["memory_id"].clone())
+        });
         let view = args
             .get("view")
             .and_then(Value::as_str)
             .unwrap_or("overview");
         for item in arr.iter_mut() {
             project_memory(item, view);
-            let id = item
-                .get("memory_id")
-                .and_then(Value::as_str)
-                .map(String::from);
+            if let Some(id) = item["memory_id"].as_str() {
+                returned_memory_ids.push(id.to_owned());
+            }
             let days = item
                 .get("observed_at")
                 .or_else(|| item.get("updated_at"))
                 .and_then(Value::as_str)
                 .and_then(astra_turn_types::rfc3339_days_ago);
-            let trust_tier = item
-                .get("trust_tier")
-                .and_then(Value::as_str)
-                .map(String::from);
             if let Some(days) = days {
-                let suffix = astra_turn_types::freshness_suffix_for(days, trust_tier.as_deref());
+                let suffix =
+                    astra_turn_types::freshness_suffix_for(days, item["trust_tier"].as_str());
                 if !suffix.is_empty()
-                    && let Some(content) = item.get_mut("content")
-                    && let Some(c) = content.as_str()
+                    && let Value::String(content) = &mut item["content"]
                 {
-                    *content = Value::String(format!("{c}{suffix}"));
+                    content.push_str(&suffix);
                 }
             }
-            if let Some(id) = id
-                && !id.is_empty()
-            {
-                returned_memory_ids.push(id);
-            }
         }
-        serde_json::to_string(&parsed).unwrap_or_else(|_| raw_text.to_string())
+        // Some backends include debug data or duplicate the full notes outside
+        // the result collection. Keep the session reconciliation notice intact.
+        if view != "full"
+            && let Some(envelope) = parsed.as_object_mut()
+        {
+            envelope.retain(|key, value| match key.as_str() {
+                "memories" | "items" | "results" | "astra_memory_reconciliation" => true,
+                "memory_scope" => args["scope"] == "session",
+                "total" => value.is_u64(),
+                "has_more" => value.is_boolean(),
+                _ => false,
+            });
+        }
+        parsed.to_string()
     }
 
     fn decorate_expand_response(
@@ -1114,7 +1123,7 @@ impl MemoriaToolGateway {
         };
         if !parsed["error"].is_null()
             || parsed["memory_id"] != requested_id
-            || !parsed["content"].is_string()
+            || !usable_note(&parsed)
         {
             return invalid_read("expand").to_string();
         }
@@ -1635,7 +1644,10 @@ impl MemoriaToolGateway {
         if direct_endpoint.is_empty() {
             return Some((String::new(), payload, method));
         }
-        let endpoint = if direct_endpoint == "/v1/memories" {
+        let endpoint = if op == "expand" {
+            let id = direct_endpoint.strip_prefix("/v1/memories/")?;
+            format!("{cloud_base}/memory/expand/{id}")
+        } else if direct_endpoint == "/v1/memories" {
             match method {
                 HttpMethod::Get => format!("{cloud_base}/memory/list"),
                 _ => format!("{cloud_base}/memory/store"),
@@ -1655,14 +1667,11 @@ impl MemoriaToolGateway {
             .and_then(|tail| tail.strip_suffix("/correct"))
         {
             format!("{cloud_base}/memory/correct/{memory_id}")
-        } else if let Some(memory_id) = direct_endpoint
-            .strip_prefix("/v1/memories/")
-            .and_then(|tail| tail.strip_suffix("/feedback"))
-        {
-            format!("{cloud_base}/memory/feedback/{memory_id}")
         } else {
-            let memory_id = direct_endpoint.strip_prefix("/v1/memories/")?;
-            format!("{cloud_base}/memory/expand/{memory_id}")
+            let memory_id = direct_endpoint
+                .strip_prefix("/v1/memories/")?
+                .strip_suffix("/feedback")?;
+            format!("{cloud_base}/memory/feedback/{memory_id}")
         };
         Some((endpoint, payload, method))
     }
@@ -1971,8 +1980,8 @@ impl MemoriaToolGateway {
             // stores flat content. For now we fetch the full row; the
             // dispatcher downgrades according to `level`.
             "expand" => match args.get("memory_id").and_then(Value::as_str) {
-                Some(mid) if !mid.is_empty() => (
-                    format!("{base}/v1/memories/{mid}"),
+                Some(mid) if astra_memoria::validate_memory_id(mid).is_ok() => (
+                    format!("{base}/v1/memories/{}", memory_id_segment(mid)),
                     json!({}),
                     HttpMethod::Get,
                 ),
@@ -2029,54 +2038,24 @@ impl MemoriaToolGateway {
                     )
                 }
             }
-            // ── update → v1 correct (`PUT /v1/memories/:id/correct`) ─────
-            //
-            // `reason` is REQUIRED at the runtime boundary so corrections
-            // carry their motivation for the audit trail.
             "update" => {
-                let new_content = args
-                    .get("content")
-                    .or_else(|| args.get("new_content"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let reason = args
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let Some(reason) = reason else {
-                    return (
-                        String::new(),
-                        json!({"error":
-                            "memory(action=update) requires a non-empty `reason` (audit trail)"}),
-                        HttpMethod::Post,
-                    );
+                let (content, reason) = match correction_fields(args) {
+                    Ok(fields) => fields,
+                    Err(error) => return (String::new(), error, HttpMethod::Post),
                 };
-                if let Some(mid) = args
-                    .get("memory_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let mut pl = json!({"new_content": new_content, "reason": reason});
-                    inject_identity(&mut pl);
+                let mut payload = json!({"new_content": content, "reason": reason});
+                inject_identity(&mut payload);
+                if let Some(id) = args["memory_id"].as_str() {
                     (
-                        format!("{base}/v1/memories/{mid}/correct"),
-                        pl,
+                        format!("{base}/v1/memories/{}/correct", memory_id_segment(id)),
+                        payload,
                         HttpMethod::Put,
                     )
-                } else if let Some(query) = args
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let mut pl =
-                        json!({"query": query, "new_content": new_content, "reason": reason});
-                    inject_identity(&mut pl);
-                    (format!("{base}/v1/memories/correct"), pl, HttpMethod::Post)
                 } else {
+                    payload["query"] = args["query"].clone();
                     (
-                        String::new(),
-                        json!({"error": "memory(action=update) requires `memory_id` or `query`"}),
+                        format!("{base}/v1/memories/correct"),
+                        payload,
                         HttpMethod::Post,
                     )
                 }
@@ -2085,7 +2064,7 @@ impl MemoriaToolGateway {
             "feedback" => {
                 let mid = args.get("memory_id").and_then(Value::as_str).unwrap_or("");
                 let signal = args.get("signal").and_then(Value::as_str).unwrap_or("");
-                if mid.is_empty() || signal.is_empty() {
+                if astra_memoria::validate_memory_id(mid).is_err() || signal.is_empty() {
                     return (
                         String::new(),
                         json!({"error":
@@ -2098,7 +2077,7 @@ impl MemoriaToolGateway {
                     pl["context"] = json!(ctx);
                 }
                 (
-                    format!("{base}/v1/memories/{mid}/feedback"),
+                    format!("{base}/v1/memories/{}/feedback", memory_id_segment(mid)),
                     pl,
                     HttpMethod::Post,
                 )
@@ -2163,6 +2142,16 @@ impl MemoriaToolGateway {
             return Some(json!({"error":"Use nonempty text tags without sensitive information."}));
         }
         match op {
+            "profile"
+                if args.get("query").is_some()
+                    || args
+                        .get("memory_type")
+                        .is_some_and(|kind| kind != "profile") =>
+            {
+                Some(
+                    json!({"error":"Profile browses a short preference index. Use recall with a query and optional memory_type to search."}),
+                )
+            }
             "profile" if args.get("scope").is_some_and(|scope| scope != "all") => Some(
                 json!({"error":"Profile spans sessions. Use recall with memory_type=profile and scope=session for this session only."}),
             ),
@@ -2213,43 +2202,48 @@ impl MemoriaToolGateway {
                 }
                 None
             }
-            "update" => {
-                let reason = args
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if reason.is_none() {
-                    return Some(json!({"error":
-                        "memory(action=update) requires a non-empty `reason` (audit trail)"}));
-                }
-                let has_id = args
-                    .get("memory_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty());
-                let has_query = args
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty());
-                if !has_id && !has_query {
-                    return Some(
-                        json!({"error": "memory(action=update) requires `memory_id` or `query`"}),
-                    );
-                }
-                if let Some(content) = args
-                    .get("content")
-                    .or_else(|| args.get("new_content"))
-                    .and_then(Value::as_str)
-                    && contains_sensitive_memory_content(content)
-                {
-                    return Some(json!({"error":
-                        "memory(action=update) refused sensitive-looking content; do not store secrets, credentials, or tokens"}));
-                }
-                None
-            }
+            "update" => correction_fields(args).err(),
             _ => None,
         }
     }
+}
+
+/// A correction replaces the entire note. Never send an empty replacement or
+/// silently fall back to a semantic match when a supplied ID is invalid.
+fn correction_fields(args: &Value) -> Result<(&str, &str), Value> {
+    let Some(reason) = args["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            json!({"error":"memory(action=update) requires a non-empty reason for the correction"}),
+        );
+    };
+    let Some(content) = args["content"].as_str().filter(|s| !s.trim().is_empty()) else {
+        return Err(
+            json!({"error":"Provide the complete corrected note in content. Use forget for deletion."}),
+        );
+    };
+    if contains_sensitive_memory_content(content) {
+        return Err(
+            json!({"error":"memory(action=update) refused sensitive-looking content; do not store secrets, credentials, or tokens"}),
+        );
+    }
+    let valid_target = match args.get("memory_id") {
+        Some(id) => id
+            .as_str()
+            .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok()),
+        None => args["query"]
+            .as_str()
+            .is_some_and(|query| !query.trim().is_empty()),
+    };
+    if !valid_target {
+        return Err(
+            json!({"error":"memory(action=update) requires an exact memory_id or a non-empty query"}),
+        );
+    }
+    Ok((content, reason))
 }
 
 /// Build a one-shot Memoria HTTP client + auth header.
@@ -2642,7 +2636,7 @@ mod tests {
                     "update",
                     "PUT",
                     "/memory/correct/test-record",
-                    json!({"memory_id":"test-record", "new_content":"mysql://tester:synthetic@host.local/db", "reason":"correction"}),
+                    json!({"memory_id":"test-record", "content":"mysql://tester:synthetic@host.local/db", "reason":"correction"}),
                 )
             } else {
                 (
@@ -3479,7 +3473,7 @@ mod tests {
         // correct — `reason` is REQUIRED at the runtime boundary (P8).
         let correct_args = json!({
             "memory_id": "m1",
-            "new_content": "fixed",
+            "content": "fixed",
             "reason": "refined after user clarification",
             "session_id": "user-42",
             "user_id": "user-42"
@@ -3643,6 +3637,30 @@ mod tests {
         assert_eq!(endpoint, "https://cloud.example/memory/retrieve");
         assert!(matches!(method, HttpMethod::Post));
         assert_eq!(payload["query"], "smoke tests");
+    }
+
+    #[test]
+    fn opaque_memory_ids_round_trip_as_one_path_segment() {
+        let args = json!({"memory_id":"a/b ?#%文","content":"updated","reason":"correction","signal":"useful"});
+        let encoded = "a%2Fb%20%3F%23%25%E6%96%87";
+        for (op, suffix, route) in [
+            ("expand", "", "expand"),
+            ("update", "/correct", "correct"),
+            ("feedback", "/feedback", "feedback"),
+        ] {
+            let (direct, _, _) = MemoriaToolGateway::build_direct_request("http://mem", op, &args);
+            assert_eq!(direct, format!("http://mem/v1/memories/{encoded}{suffix}"));
+            let (proxy, _, _) =
+                MemoriaToolGateway::build_cloud_proxy_request("http://proxy", op, &args).unwrap();
+            assert_eq!(proxy, format!("http://proxy/memory/{route}/{encoded}"));
+        }
+        let (proxy, _, _) = MemoriaToolGateway::build_cloud_proxy_request(
+            "http://proxy",
+            "expand",
+            &json!({"memory_id":"retrieve"}),
+        )
+        .unwrap();
+        assert_eq!(proxy, "http://proxy/memory/expand/retrieve");
     }
 
     #[test]
@@ -4038,40 +4056,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_destructive_call_does_not_create_pre_snapshot() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
+    async fn invalid_memory_requests_never_reach_the_backend_or_create_snapshots() {
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/memory/snapshots"))
-            .respond_with(ResponseTemplate::new(201))
-            .expect(0)
-            .mount(&server)
-            .await;
-
         let client = MemoriaToolGateway::new(Some(server.uri()), Some("token".to_string()));
-        let out = client
-            .call_with_timeout(
-                "forget",
-                &json!({"memory_id": "id1"}),
-                Duration::from_millis(50),
-            )
-            .await;
-
-        assert!(
-            out.contains("requires a non-empty `reason`"),
-            "invalid destructive call must fail validation before side effects: {out}"
-        );
-        server.verify().await;
-        let requests = server
-            .received_requests()
-            .await
-            .expect("request recording enabled");
-        assert!(
-            requests.is_empty(),
-            "validation failure must not send any HTTP request, got {requests:?}"
-        );
+        for (op, args, field) in [
+            ("forget", json!({"memory_id":"m1"}), "reason"),
+            ("profile", json!({"query":"style"}), "recall"),
+            ("profile", json!({"memory_type":"working"}), "recall"),
+            (
+                "update",
+                json!({"memory_id":"m1","content":"fixed"}),
+                "reason",
+            ),
+            (
+                "update",
+                json!({"memory_id":"m1","content":"fixed","reason":" "}),
+                "reason",
+            ),
+            (
+                "update",
+                json!({"memory_id":"m1","reason":"fix"}),
+                "content",
+            ),
+            (
+                "update",
+                json!({"query":"style","content":" ","reason":"fix"}),
+                "content",
+            ),
+            (
+                "update",
+                json!({"query":"style","memory_id":" ","content":"fixed","reason":"fix"}),
+                "memory_id",
+            ),
+        ] {
+            let out = client.call(op, &args).await;
+            assert!(
+                memoria_output_is_error(&out) && out.contains(field),
+                "{out}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4360,26 +4384,21 @@ mod tests {
     }
 
     #[test]
-    fn update_without_reason_rejected_loudly() {
-        let args = json!({"memory_id": "m1", "new_content": "fixed"});
-        let (ep, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "update", &args);
-        assert!(ep.is_empty());
-        assert!(pl["error"].as_str().unwrap().contains("reason"));
-    }
-
-    #[test]
-    fn update_with_empty_reason_rejected() {
-        let args = json!({"memory_id": "m1", "new_content": "fixed", "reason": ""});
-        let (ep, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "update", &args);
-        assert!(ep.is_empty());
-        assert!(pl["error"].as_str().unwrap().contains("reason"));
-    }
-
-    #[test]
     fn update_with_valid_reason_builds_correct_endpoint() {
+        let (endpoint, payload, method) = MemoriaToolGateway::build_direct_request(
+            "http://mem",
+            "update",
+            &json!({"query":"style","content":"updated","reason":"correction"}),
+        );
+        assert_eq!(endpoint, "http://mem/v1/memories/correct");
+        assert!(matches!(method, HttpMethod::Post));
+        assert_eq!(
+            payload,
+            json!({"query":"style","new_content":"updated","reason":"correction"})
+        );
         let args = json!({
             "memory_id": "m1",
-            "new_content": "fixed",
+            "content": "fixed",
             "reason": "user said the tool name changed last week"
         });
         let (ep, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "update", &args);
@@ -4895,12 +4914,15 @@ mod memoria_http_client_tests {
             let raw = serde_json::json!({
                 key: [{"memory_id": "m-envelope", "content": "same fact"}],
                 "total": 1,
+                "debug": {"raw_content":"unbounded duplicate"},
             })
             .to_string();
             let mut returned = Vec::new();
             let out = MemoriaToolGateway::decorate_recall_response(&raw, &mut returned);
             let parsed: Value = serde_json::from_str(&out).unwrap();
             assert_eq!(parsed[key].as_array().map(Vec::len), Some(1));
+            assert_eq!(parsed["total"], 1);
+            assert!(!out.contains("unbounded duplicate"));
             assert_eq!(returned, vec!["m-envelope"]);
         }
         let ambiguous = r#"{"items":[],"results":[{"memory_id":"m"}]}"#;
@@ -4934,6 +4956,12 @@ mod memoria_http_client_tests {
         assert!(!preview.contains("end-of-record"));
         let wrong = MemoriaToolGateway::decorate_expand_response(&row.to_string(), "other", None);
         assert!(memoria_output_is_error(&wrong) && !wrong.contains("end-of-record"));
+        let blank = MemoriaToolGateway::decorate_expand_response(
+            r#"{"memory_id":"m1","content":" "}"#,
+            "m1",
+            None,
+        );
+        assert!(memoria_output_is_error(&blank));
         let detail =
             MemoriaToolGateway::decorate_expand_response(&row.to_string(), "m1", Some("detail"));
         assert_eq!(
@@ -4958,6 +4986,7 @@ mod memoria_http_client_tests {
             r#"{"error":"private","items":[{"memory_id":"untrusted"}]}"#,
             r#"{"result":"private"}"#,
             r#"[{"content":"private"}]"#,
+            r#"[{"memory_id":"m1","content":"  "}]"#,
         ] {
             let mut returned = Vec::new();
             let out = MemoriaToolGateway::decorate_recall_response(body, &mut returned);
