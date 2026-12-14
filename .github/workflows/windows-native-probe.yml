@@ -85,6 +85,13 @@ jobs:
           cargo test --locked -p astra-cli cli::auth_flow::uc::tests --no-default-features --features release-vendored-openssl --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Run foreground Windows Edge invocation test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked -p astra-cli -p astra-edge --bin astra-edge --no-default-features --features astra-cli/release-vendored-openssl --target x86_64-pc-windows-msvc windows_foreground_edge_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run binary startup probes
         shell: pwsh
         run: |
@@ -100,6 +107,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          python3 scripts/ci/test_windows_binary_dependencies.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python3 scripts/ci/check_windows_binary_dependencies.py "target/x86_64-pc-windows-msvc/debug/astra.exe" "target/x86_64-pc-windows-msvc/debug/astra-edge.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

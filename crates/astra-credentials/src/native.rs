@@ -5,9 +5,9 @@ use fs2::FileExt;
 mod diagnostics;
 #[cfg(all(test, unix))]
 mod publication_tests;
-use diagnostics::{RotationDiagnostic, response_request_id, transport_cause};
 #[cfg(windows)]
-mod windows;
+use crate::windows;
+use diagnostics::{RotationDiagnostic, response_request_id, transport_cause};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -473,15 +473,12 @@ impl NativeStore {
         }
         #[cfg(windows)]
         {
-            windows::validate_directory_path(&self.root)?;
-            match fs::create_dir(&self.root) {
-                Ok(()) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
-                Err(_) => return Err("cannot create MOI auth directory".into()),
-            }
-            windows::prepare_directory(&self.root)?;
+            windows::prepare_directory(&self.root)
         }
-        self.check_dir()
+        #[cfg(not(windows))]
+        {
+            self.check_dir()
+        }
     }
 
     fn read(&self) -> Result<State, String> {
@@ -614,7 +611,7 @@ fn private_create(path: &Path) -> Result<File, String> {
     }
     #[cfg(windows)]
     {
-        windows::create_private_file(path)
+        windows::create_private_file(path).map_err(|error| error.to_string())
     }
     #[cfg(all(not(unix), not(windows)))]
     {
@@ -652,7 +649,7 @@ fn private_open(path: &Path, create: bool) -> Result<File, String> {
     }
     #[cfg(windows)]
     {
-        windows::open_private_file(path, create)
+        windows::open_private_file(path, create).map_err(|error| error.to_string())
     }
     #[cfg(all(not(unix), not(windows)))]
     {

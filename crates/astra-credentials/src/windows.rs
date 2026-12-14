@@ -4,7 +4,11 @@ use std::{
     ffi::c_void,
     fs::{File, OpenOptions},
     io,
-    os::windows::ffi::OsStrExt,
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawHandle, FromRawHandle},
+    },
     path::{Component, Path},
     ptr,
 };
@@ -46,6 +50,13 @@ struct AccessAllowedAce {
     sid_start: u32,
 }
 
+#[repr(C)]
+struct SecurityAttributes {
+    length: u32,
+    descriptor: SecurityDescriptor,
+    inherit_handle: i32,
+}
+
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
@@ -74,6 +85,7 @@ unsafe extern "system" {
         control: *mut u16,
         revision: *mut u32,
     ) -> i32;
+    #[cfg(test)]
     fn SetNamedSecurityInfoW(
         name: *const u16,
         object_type: i32,
@@ -82,6 +94,16 @@ unsafe extern "system" {
         group: Sid,
         dacl: Acl,
         sacl: Acl,
+    ) -> u32;
+    fn GetSecurityInfo(
+        handle: Handle,
+        object_type: i32,
+        security_info: u32,
+        owner: *mut Sid,
+        group: *mut Sid,
+        dacl: *mut Acl,
+        sacl: *mut Acl,
+        descriptor: *mut SecurityDescriptor,
     ) -> u32;
     fn GetNamedSecurityInfoW(
         name: *const u16,
@@ -103,14 +125,30 @@ unsafe extern "system" {
     fn CloseHandle(handle: Handle) -> i32;
     fn LocalFree(memory: *mut c_void) -> *mut c_void;
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    fn CreateFileW(
+        path: *const u16,
+        access: u32,
+        share: u32,
+        attributes: *const SecurityAttributes,
+        disposition: u32,
+        flags: u32,
+        template: Handle,
+    ) -> Handle;
+    fn CreateDirectoryW(path: *const u16, attributes: *const SecurityAttributes) -> i32;
     fn GetFileAttributesW(path: *const u16) -> u32;
 }
 
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const FILE_SHARE_ALL: u32 = 0x0007;
+const CREATE_NEW: u32 = 1;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const TOKEN_QUERY: u32 = 0x0008;
 const TOKEN_USER: i32 = 1;
 const SDDL_REVISION_1: u32 = 1;
 const SE_FILE_OBJECT: i32 = 1;
 const DACL_SECURITY_INFORMATION: u32 = 0x0004;
+#[cfg(test)]
 const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 const SE_DACL_PROTECTED: u16 = 0x1000;
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
@@ -338,12 +376,7 @@ fn validate_directory_acl(path: &Path) -> Result<(), String> {
     validate_dacl_entries(dacl, true)
 }
 
-fn validate_file_acl(path: &Path) -> Result<(), String> {
-    let (_descriptor, dacl) = read_dacl(path)?;
-    validate_dacl_entries(dacl, false)
-}
-
-pub(super) fn validate_directory_path(path: &Path) -> Result<(), String> {
+fn validate_directory_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute()
         || path.parent().is_none()
         || path
@@ -369,18 +402,28 @@ pub(super) fn validate_directory(path: &Path) -> Result<(), String> {
 
 pub(super) fn prepare_directory(path: &Path) -> Result<(), String> {
     validate_directory_path(path)?;
-    let attributes = attributes(path)?;
-    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
-        return Err("MOI auth directory must be a real directory, not a reparse point".into());
-    }
     let sid = current_user_sid()?;
     let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)");
-    set_acl_from_sddl(path, &sddl)?;
-    validate_directory_acl(path)
+    let descriptor = security_descriptor(&sddl)?;
+    let attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: descriptor.0,
+        inherit_handle: 0,
+    };
+    let name = wide(path);
+    // SAFETY: the path, security descriptor and attributes outlive the call.
+    // CreateDirectoryW applies the ACL when creating the directory and leaves
+    // existing filesystem objects untouched.
+    if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } == 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(format!("cannot create MOI auth directory: {error}"));
+        }
+    }
+    validate_directory(path)
 }
 
-fn set_acl_from_sddl(path: &Path, sddl: &str) -> Result<(), String> {
+fn security_descriptor(sddl: &str) -> Result<LocalMemory, String> {
     let sddl: Vec<u16> = std::ffi::OsStr::new(sddl)
         .encode_wide()
         .chain(Some(0))
@@ -398,7 +441,12 @@ fn set_acl_from_sddl(path: &Path, sddl: &str) -> Result<(), String> {
     {
         return Err(last_error("cannot create MOI credential ACL"));
     }
-    let descriptor = LocalMemory(descriptor);
+    Ok(LocalMemory(descriptor))
+}
+
+#[cfg(test)]
+fn set_acl_from_sddl(path: &Path, sddl: &str) -> Result<(), String> {
+    let descriptor = security_descriptor(sddl)?;
     let dacl = descriptor_dacl(descriptor.0)?;
     let name = wide(path);
     // SAFETY: name, descriptor and DACL remain alive throughout this call.
@@ -422,42 +470,83 @@ fn set_acl_from_sddl(path: &Path, sddl: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_private_file(path: &Path, file: &File) -> Result<(), String> {
-    let attributes = attributes(path)?;
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & FILE_ATTRIBUTE_DIRECTORY != 0
-    {
-        return Err("MOI credential files must not be reparse points or directories".into());
-    }
-    if !file
+fn validate_private_file(file: &File) -> Result<(), String> {
+    let metadata = file
         .metadata()
-        .map_err(|_| "cannot inspect MOI credential file")?
-        .is_file()
-    {
-        return Err("MOI credential path is not a regular file".into());
+        .map_err(|_| "cannot inspect MOI credential file")?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err("credential file must be a regular file and not a reparse point".into());
     }
-    validate_file_acl(path)?;
-    Ok(())
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: file owns a live handle and descriptor receives a LocalAlloc value.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "cannot read credential file ACL: {}",
+            io::Error::from_raw_os_error(status as i32)
+        ));
+    }
+    let descriptor = LocalMemory(descriptor);
+    validate_dacl_entries(descriptor_dacl(descriptor.0)?, false)
 }
 
-pub(super) fn create_private_file(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|_| "cannot securely create MOI credential file")?;
-    validate_private_file(path, &file)?;
+pub(super) fn create_private_file(path: &Path) -> io::Result<File> {
+    let sid = current_user_sid().map_err(io::Error::other)?;
+    let descriptor = security_descriptor(&format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)"))
+        .map_err(io::Error::other)?;
+    let attributes = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: descriptor.0,
+        inherit_handle: 0,
+    };
+    let name = wide(path);
+    // SAFETY: path, descriptor and attributes outlive the call. CREATE_NEW
+    // leaves existing file objects untouched.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_ALL,
+            &attributes,
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == (-1_isize) as Handle {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateFileW returned an owned, valid handle.
+    let file = unsafe { File::from_raw_handle(handle) };
+    validate_private_file(&file).map_err(io::Error::other)?;
     Ok(file)
 }
 
-pub(super) fn open_private_file(path: &Path, create: bool) -> Result<File, String> {
+pub(super) fn open_private_file(path: &Path, create: bool) -> io::Result<File> {
+    if create {
+        match create_private_file(path) {
+            Ok(file) => return Ok(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(create)
-        .create(create)
-        .truncate(false)
-        .open(path)
-        .map_err(|_| "cannot securely open MOI credential file")?;
-    validate_private_file(path, &file)?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    validate_private_file(&file).map_err(io::Error::other)?;
     Ok(file)
 }
 
@@ -484,10 +573,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_profile_store_protects_credentials_under_a_shared_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = current_user_sid().unwrap();
+        let shared_acl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FR;;;WD)");
+        set_acl_from_sddl(root.path(), &shared_acl).unwrap();
+        assert!(validate_directory(root.path()).is_err());
+
+        let path = root.path().join("credentials.json");
+        let store = crate::CredentialStore::with_path(path.clone());
+        store
+            .mutate(|data| data.current_profile = Some("fixture".into()))
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().current_profile.as_deref(),
+            Some("fixture")
+        );
+        store
+            .mutate(|data| data.current_profile = Some("updated".into()))
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().current_profile.as_deref(),
+            Some("updated")
+        );
+        assert!(validate_directory(root.path()).is_err());
+
+        let unsafe_acl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FR;;;WD)");
+        set_acl_from_sddl(&path, &unsafe_acl).unwrap();
+        assert!(store.load().is_err());
+        assert!(
+            store
+                .mutate(|_| panic!("must not mutate an insecure store"))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn windows_extra_aces_are_rejected_for_directory_and_file() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("auth");
-        std::fs::create_dir(&root).unwrap();
+        prepare_directory(&root).unwrap();
         prepare_directory(&root).unwrap();
         let file = root.join("auth.json");
         {
@@ -497,6 +622,7 @@ mod tests {
         let sid = current_user_sid().unwrap();
         let sddl = format!("D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
         set_acl_from_sddl(&root, &sddl).unwrap();
+        assert!(prepare_directory(&root).is_err());
         assert!(validate_directory(&root).is_err());
 
         let file_sddl = format!("D:P(A;;FA;;;{sid})(A;;FA;;;SY)(A;;FA;;;BA)");

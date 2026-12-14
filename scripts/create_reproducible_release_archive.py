@@ -42,11 +42,8 @@ def regular_member(source_dir: Path, name: str) -> Path:
     return path
 
 
-def write_archive(source_dir: Path, output: Path, epoch: int, exe_suffix: str = "") -> None:
-    members = []
-    for name, mode in MEMBERS:
-        archived_name = name + exe_suffix if name != "LICENSE" else name
-        members.append((archived_name, mode, regular_member(source_dir, archived_name)))
+def write_archive(source_dir: Path, output: Path, epoch: int) -> None:
+    members = [(name, mode, regular_member(source_dir, name)) for name, mode in MEMBERS]
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:
@@ -89,7 +86,6 @@ def main() -> None:
     parser.add_argument("source_dir", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("source_date_epoch", type=parse_epoch)
-    parser.add_argument("--exe-suffix", choices=("", ".exe"), default="")
     arguments = parser.parse_args()
 
     if not arguments.source_dir.is_dir():
@@ -100,7 +96,6 @@ def main() -> None:
         arguments.source_dir.resolve(),
         arguments.output.resolve(),
         arguments.source_date_epoch,
-        exe_suffix=arguments.exe_suffix,
     )
 
 
