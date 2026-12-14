@@ -236,6 +236,15 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             None,
         ),
         (
+            "oversized",
+            ResponseTemplate::new(200).set_body_bytes(vec![
+                b' ';
+                astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES
+                    + 1
+            ]),
+            Some("byte capture limit"),
+        ),
+        (
             "wrong type",
             ResponseTemplate::new(200)
                 .set_body_json(json!([{"memory_id":"m","memory_type":"working"}])),

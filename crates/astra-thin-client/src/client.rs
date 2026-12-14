@@ -1263,9 +1263,25 @@ impl ThinClient {
         if let Some(cursor) = cursor {
             url.query_pairs_mut().append_pair("cursor", cursor);
         }
-        let mut response = self
-            .http
-            .get(url)
+        self.memory_rows(token, self.http.get(url)).await
+    }
+
+    pub async fn search_memories(
+        &self,
+        token: &str,
+        body: &Value,
+    ) -> Result<Vec<Value>, ThinClientError> {
+        let url = self.url(paths::MEMORY_SEARCH)?;
+        self.memory_rows(token, self.http.post(url).json(body))
+            .await
+    }
+
+    async fn memory_rows<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, ThinClientError> {
+        let mut response = request
             .headers(self.auth_headers_for(Some(token)).await?)
             .timeout(authed_text_request_timeout())
             .send()
@@ -1283,21 +1299,6 @@ impl ThinClient {
         )
         .await?;
         Ok(serde_json::from_slice(&body)?)
-    }
-
-    pub async fn post_memory_search_json(
-        &self,
-        token: &str,
-        body: &Value,
-    ) -> Result<Response, ThinClientError> {
-        let url = self.url(paths::MEMORY_SEARCH)?;
-        Ok(self
-            .http
-            .post(url)
-            .headers(self.auth_headers_for(Some(token)).await?)
-            .json(body)
-            .send()
-            .await?)
     }
 
     pub async fn post_memory_purge_json(

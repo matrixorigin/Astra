@@ -202,12 +202,15 @@ pub(crate) async fn load_memory_search(
     if let Some(kind) = memory_type {
         request["memory_types"] = serde_json::json!([kind]);
     }
-    let body = api
-        .post_bearer_path_json_text(token, astra_thin_client::paths::MEMORY_SEARCH, &request)
+    let items = api
+        .search_memories(token, &request)
         .await
-        .map_err(|e| format!("Memory search failed: {}", map_thin_err(e)))?;
-    let items: Vec<serde_json::Value> =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid memory search response: {e}"))?;
+        .map_err(|e| match e {
+            astra_thin_client::ThinClientError::Json(error) => {
+                format!("Invalid memory search response: {error}")
+            }
+            other => format!("Memory search failed: {}", map_thin_err(other)),
+        })?;
     if let Some(kind) = memory_type
         && items.iter().any(|item| item["memory_type"] != kind)
     {
