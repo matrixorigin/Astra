@@ -826,6 +826,7 @@ dependencies = [
  "ipnet",
  "libc",
  "nix 0.31.3",
+ "percent-encoding",
  "regex",
  "reqwest 0.12.28",
  "scraper",

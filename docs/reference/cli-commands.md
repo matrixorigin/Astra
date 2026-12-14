@@ -145,7 +145,7 @@ smaller `--limit`; if `--limit 1` still fails, one record exceeds the limit.
 Listing uses the authenticated Astra Server's `/memory/list` endpoint. Upgrade
 the Server when installing the CLI version with this endpoint.
 
-`astra memory search <query>` finds relevant memories and prints full IDs. A successful
+`astra memory search [--type <type>] <query>` finds relevant memories and prints full IDs. A successful
 search may have zero matches. A failed search exits with a nonzero status. Use
 `astra memory show <id>` to inspect a record and
 `astra memory forget <id> --reason <text>` to permanently delete that exact

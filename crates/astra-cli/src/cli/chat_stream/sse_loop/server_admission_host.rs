@@ -927,6 +927,9 @@ impl CliServerAdmissionHost<'_> {
         let persistent_restricted_tools = state.restricted_tools.clone();
         let mut interaction_scoped_restrictions =
             interaction_scoped_tool_restrictions(interaction_mode);
+        if !self.runtime_config.memory.enabled {
+            interaction_scoped_restrictions.insert("memory".to_owned());
+        }
         // The stdio approval transport does not implement ask_user. Keep that
         // capability tied to its own native request channel.
         if self.ask_user_request_tx.is_none() {

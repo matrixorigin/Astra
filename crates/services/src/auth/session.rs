@@ -1372,12 +1372,9 @@ impl SessionService for DatabaseSessionService {
     {
         let pool = self.get_pool().await.map_err(internal_error)?;
         let record = self
-            .fetch_session_for_user_with_admission_facts(
-                &pool,
-                &session_id,
-                &user_id,
-                crate::session_fork_coordinator::legacy_moi_session_namespace(&user_id),
-            )
+            // Every provider turn needs scope evidence. Legacy MOI policy is
+            // applied when interpreting the evidence, not when selecting it.
+            .fetch_session_for_user_with_admission_facts(&pool, &session_id, &user_id, true)
             .await?;
         match record {
             Some((session, facts)) => Ok((session, Some(facts))),
@@ -1949,6 +1946,7 @@ mod tests {
                 provider_scope_id: scope.to_string(),
                 request_authorization_id: "request-1".to_string(),
                 edge_agent_id: None,
+                runner_terminal: None,
             },
         )
     }

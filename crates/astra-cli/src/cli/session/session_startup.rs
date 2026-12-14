@@ -38,7 +38,18 @@ pub(crate) fn prepare_session_runtime_config(
     state: &SessionState,
     saved: Option<astra_config::RuntimeConfig>,
 ) -> Result<(astra_config::RuntimeConfig, String), String> {
-    let mut config = saved.unwrap_or_else(astra_config::RuntimeConfig::load);
+    let defaults = astra_config::RuntimeConfig::load();
+    prepare_session_config_from_defaults(state, saved, &defaults)
+}
+
+pub(crate) fn prepare_session_config_from_defaults(
+    state: &SessionState,
+    saved: Option<astra_config::RuntimeConfig>,
+    defaults: &astra_config::RuntimeConfig,
+) -> Result<(astra_config::RuntimeConfig, String), String> {
+    // A session snapshot cannot override the current user's memory preference.
+    let mut config = saved.unwrap_or_else(|| defaults.clone());
+    config.memory.enabled = defaults.memory.enabled;
     if let Some(format) = state.explain_report_format_override {
         config.explain.report_format = Some(format);
     }

@@ -34,6 +34,9 @@ use tokio_util::sync::CancellationToken;
 /// External native runtimes are a selected capacity, not an implicit cost of
 /// every ordinary Server-model turn. Read before probing PATH or publishing Edge.
 pub(crate) fn native_collaborators_requested() -> Result<bool, String> {
+    if crate::cli::runner_terminal_auth::active().is_some() {
+        return Ok(false);
+    }
     match std::env::var("ASTRA_NATIVE_COLLABORATORS") {
         Err(std::env::VarError::NotPresent) => Ok(false),
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {

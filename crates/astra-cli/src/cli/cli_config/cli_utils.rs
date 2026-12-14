@@ -79,6 +79,9 @@ fn capture_legacy_auth_binding(
     account: Option<&str>,
     expected: Option<&Profile>,
 ) -> Result<Option<std::sync::Arc<LegacyAuthBinding>>, astra_credentials::CredentialError> {
+    if crate::cli::runner_terminal_auth::active().is_some() {
+        return Ok(None);
+    }
     let Some(account) = account.filter(|account| !account.trim().is_empty()) else {
         return Ok(None);
     };
@@ -295,6 +298,9 @@ where
 }
 
 pub(crate) fn profile_name(cli_profile: Option<&str>, data: &CredentialsFile) -> String {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return binding.profile_name();
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return binding.profile_name();
     }
@@ -697,6 +703,14 @@ pub(crate) fn configure_cli_profile_identity(
     cli_profile: Option<&str>,
     admission: CliProfileIdentityAdmission,
 ) -> Result<(), String> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return install_cli_profile_identity(
+            binding.profile_name(),
+            Some(astra_services::auth::runner_terminal_owner_id(
+                &binding.access_token,
+            )),
+        );
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return install_cli_profile_identity(binding.profile_name(), Some(binding.account_id()?));
     }
@@ -1049,6 +1063,11 @@ pub(crate) async fn preflight_remote_resume_session(
     cli_profile: Option<&str>,
     session_id: &str,
 ) -> SessionResumePreflight {
+    if crate::cli::runner_terminal_auth::active()
+        .is_some_and(|binding| !binding.matches_endpoint(api))
+    {
+        return SessionResumePreflight::NoAuth;
+    }
     let token = match crate::cli::session::session_runtime::current_access_token(cli_profile) {
         Some(token) => token,
         None if crate::cli::native_auth::active().is_some() => String::new(),

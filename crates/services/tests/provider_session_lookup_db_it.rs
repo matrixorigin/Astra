@@ -28,8 +28,11 @@ async fn provider_session_creation_is_idempotent_across_service_instances() {
         .with_scope_encryptor(scope_key.clone());
     let second = DatabaseSessionService::new(settings)
         .with_pool(pool.clone())
-        .with_scope_encryptor(scope_key);
-    let user_id = format!("creation-{}", Uuid::new_v4().simple());
+        .with_scope_encryptor(scope_key.clone());
+    let user_id = astra_services::auth::runner_terminal_owner_id(&format!(
+        "moi-runner-terminal-v1.{}",
+        Uuid::new_v4().simple()
+    ));
     let principal = AuthPrincipal {
         user: AuthUserRecord {
             user_id: user_id.clone(),
@@ -46,6 +49,7 @@ async fn provider_session_creation_is_idempotent_across_service_instances() {
                 provider_scope_id: "scope-a".to_string(),
                 request_authorization_id: "request".to_string(),
                 edge_agent_id: None,
+                runner_terminal: None,
             },
         ),
     };
@@ -66,6 +70,26 @@ async fn provider_session_creation_is_idempotent_across_service_instances() {
     assert_ne!(a.created, b.created, "exactly one call creates the session");
     assert_eq!(a.admission_facts.active_plan_id, None);
     assert_eq!(b.admission_facts.active_plan_id, None);
+    let (_, facts) = first
+        .get_session_for_provider_request_with_admission_facts(
+            a.session.session_id.clone(),
+            user_id.clone(),
+        )
+        .await
+        .unwrap();
+    let mut facts = facts.expect("provider lookup must return chat admission facts");
+    facts
+        .take_chat_scope_authorization(
+            &user_id,
+            &a.session.session_id,
+            Some(&astra_services::runs::ProviderRunOwner {
+                provider_id: "provider-a".into(),
+                provider_scope_id: "scope-a".into(),
+            }),
+            &scope_key,
+        )
+        .expect("scope must be available without another session lookup")
+        .expect("matching provider scope");
     let proof_key = "__astra_provider_scope_proof_v1";
     let proof = a
         .session
