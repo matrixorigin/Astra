@@ -77,6 +77,12 @@ pub(crate) async fn resolve_manifest_request(
 ) -> Result<String, String> {
     let handle = args["artifact"].as_str().ok_or("missing history handle")?;
     let root = manifest_history_root(handle).ok_or("invalid history handle")?;
+    if astra_turn_core::cloud::history_summary::context_history_artifact_handles(handle).next()
+        != Some(handle)
+        || root.bytes().any(|byte| byte.is_ascii_uppercase())
+    {
+        return Err("Malformed history link. Copy the complete artifact URI exactly from the summary or previous page.".into());
+    }
     let (offset, max_bytes) = artifact_window_arguments(args)?;
     let pool = pool.ok_or("Session history is unavailable")?;
     let key = crate::server::session::session_handlers::server_session_key(user_id, session_id);
@@ -86,6 +92,29 @@ pub(crate) async fn resolve_manifest_request(
         .map_err(|_| "Previous context is unavailable for this Session")?;
     let (_, transcript) = project_public_history(&history.messages)?;
     history_window(handle, &transcript, args, offset, max_bytes)
+}
+
+/// Inspect at most the first page of the serialized message array. Once a
+/// tool result is available, leave subsequent user turns for the next read.
+fn first_turn_end(prefix: &str) -> Option<usize> {
+    let mut rest = prefix.strip_prefix('[')?;
+    let mut has_result = false;
+    loop {
+        let mut messages = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        // Keep the comma for the next page, even if that message is
+        // too large to identify its role within the current budget.
+        let boundary = prefix.len() - rest.len() - 1;
+        let message = match messages.next()? {
+            Ok(message) => message,
+            Err(error) if has_result && error.is_eof() => return Some(boundary),
+            Err(_) => return None,
+        };
+        if has_result && astra_turn_types::is_human_user_message(&message) {
+            return Some(boundary);
+        }
+        has_result |= astra_turn_types::tool_result_count(&message) > 0;
+        rest = rest[messages.byte_offset()..].strip_prefix(',')?;
+    }
 }
 
 fn history_window(
@@ -125,6 +154,10 @@ fn history_window(
         let remaining = transcript
             .get(offset..)
             .ok_or("Invalid UTF-8 history offset")?;
+        if offset == 0 && remaining.len() > max_bytes {
+            let page = &remaining[..remaining.floor_char_boundary(max_bytes)];
+            page_bytes = first_turn_end(page).unwrap_or(max_bytes);
+        }
         let lookahead = CONTEXT_HISTORY_ARTIFACT_URI_PREFIX.len()
             + CONTEXT_HISTORY_MANIFEST_ID_PREFIX.len()
             + 64;
@@ -136,10 +169,10 @@ fn history_window(
             if link == handle {
                 continue;
             }
-            if start >= max_bytes {
+            if start >= page_bytes {
                 break;
             }
-            if start + link.len() > max_bytes {
+            if start + link.len() > page_bytes {
                 if start == 0 {
                     return Err(format!(
                         "Increase max_bytes to at least {} to read this history link",
@@ -160,8 +193,13 @@ fn history_window(
     let continuation = if next == total {
         "End of transcript.".into()
     } else {
+        let search_hint = if args.get("question").is_some() && args.get("find").is_none() {
+            "History pages ignore question. Use find with exact text to skip unrelated pages. "
+        } else {
+            ""
+        };
         format!(
-            "{hint}Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
+            "{hint}{search_hint}Continue with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
         )
     };
     Ok(format!(
@@ -245,6 +283,94 @@ mod tests {
     use super::*;
     use crate::server::explain_analyze_artifact::tests::MemoryStore;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn incomplete_manifest_link_reports_a_copy_error_before_storage_access() {
+        let link = |root: String| {
+            format!(
+                "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{CONTEXT_HISTORY_MANIFEST_ID_PREFIX}{root}"
+            )
+        };
+        for invalid in [link("a".repeat(62)), link("A".repeat(64))] {
+            let err =
+                resolve_manifest_request(None, "user", "session", &json!({"artifact": invalid}))
+                    .await
+                    .unwrap_err();
+            assert!(err.contains("Copy the complete artifact URI"));
+        }
+        assert_eq!(
+            resolve_manifest_request(
+                None,
+                "user",
+                "session",
+                &json!({"artifact": link("a".repeat(64))})
+            )
+            .await
+            .unwrap_err(),
+            "Session history is unavailable"
+        );
+    }
+
+    #[test]
+    fn initial_history_read_keeps_the_receipt_without_loading_the_next_turn() {
+        let transcript = json!([
+            {"role":"user","content":"perform action"},
+            {"role":"assistant","tool_calls":[{"id":"a"},{"id":"b"}]},
+            {"role":"tool","tool_call_id":"a","content":"中文 },{ receipt A"},
+            {"role":"tool","tool_call_id":"b","content":"receipt B"},
+            {"role":"assistant","content":"done"},
+            {"role":"user","content":"inspect logs"},
+            {"role":"tool","content":"large log".repeat(920)}
+        ])
+        .to_string();
+        for transcript in [
+            &transcript,
+            &transcript
+                .replace("large log", "")
+                .replace("inspect logs", &"inspect logs".repeat(800)),
+        ] {
+            let first = history_window(
+                "current",
+                transcript,
+                &json!({"question":"where is the receipt?"}),
+                0,
+                8192,
+            )
+            .unwrap();
+            assert!(first.contains("Use find with exact text"));
+            let page = first
+                .split_once("\n\n")
+                .unwrap()
+                .1
+                .rsplit_once("\n\n")
+                .unwrap()
+                .0;
+            assert!(
+                page.contains("receipt A") && page.contains("receipt B") && page.contains("done")
+            );
+            assert!(!page.contains("inspect logs"));
+            assert!(first.contains(&format!("offset={},", page.len())));
+            let next =
+                history_window("current", transcript, &json!({}), page.len(), 65536).unwrap();
+            let tail = next
+                .split_once("\n\n")
+                .unwrap()
+                .1
+                .rsplit_once("\n\n")
+                .unwrap()
+                .0;
+            assert_eq!(format!("{page}{tail}"), *transcript);
+        }
+        let hit = history_window(
+            "current",
+            &transcript,
+            &json!({"find":"inspect logs"}),
+            0,
+            128,
+        )
+        .unwrap();
+        assert!(hit.contains("inspect logs"));
+    }
 
     #[test]
     fn earlier_link_and_forward_page_do_not_replay_the_same_history() {

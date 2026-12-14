@@ -151,6 +151,8 @@ History reads return at most 16 KiB of transcript per page, even when callers
 request more. Follow the returned UTF-8 byte offset or use `find` to locate
 specific evidence without loading the entire transcript. A literal search
 returns up to 2 KiB by default, starting at the match.
+For long transcripts, an initial sequential read that already contains tool
+results can stop before the next user request or an incomplete message.
 An initial page can stop at an earlier history link. Follow the link for older
 evidence or continue from the returned offset for subsequent bytes.
 If summary, storage or reader authority
