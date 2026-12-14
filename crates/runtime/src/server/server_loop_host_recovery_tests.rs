@@ -573,7 +573,10 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         content_type: "text/event-stream",
         chunks: events
             .into_iter()
-            .map(|event| format!("data: {event}\n\n").into_bytes())
+            .map(|event| match event.as_str() {
+                Some("[DONE]") => b"data: [DONE]\n\n".to_vec(),
+                _ => format!("data: {event}\n\n").into_bytes(),
+            })
             .collect(),
         release_before_chunk: None,
     };
@@ -583,6 +586,17 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]
     }});
     let cases = [
+        (
+            "premature-done",
+            vec![
+                json!({"type":"response.created","response":{"id":"resp-start","output":[]}}),
+                json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+                json!("[DONE]"),
+            ],
+            None,
+            false,
+            false,
+        ),
         ("first-frame", vec![temporary.clone()], Some(vec![complete.clone()]), false, true),
         (
             "echoed-request-schemas",
@@ -773,6 +787,10 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         let mut statuses = ledger.dispatched_attempt_statuses();
         statuses.sort_by_key(|status| status.as_str());
         let mut expected_statuses = vec![astra_services::InferenceTerminalStatus::Failed; expected_attempts];
+        if name == "premature-done" {
+            assert_eq!(state.interruption.as_ref().unwrap().reason.as_deref(), Some("done_before_terminal"));
+            expected_statuses[0] = astra_services::InferenceTerminalStatus::DeliveryUnknown;
+        }
         if succeeds {
             *expected_statuses.last_mut().unwrap() = astra_services::InferenceTerminalStatus::Succeeded;
         }

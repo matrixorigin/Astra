@@ -2636,6 +2636,9 @@ fn schedule_safe_provider_recovery(
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .filter(serde_json::Value::is_object)
         .ok_or("missing_stream_evidence")?;
+    if details["stream_failure_reason"] == "done_before_terminal" {
+        return Err("done_before_terminal");
+    }
     if !partial_allows_provider_recovery(&details) {
         return Err("output_or_uncertain_delivery");
     }
