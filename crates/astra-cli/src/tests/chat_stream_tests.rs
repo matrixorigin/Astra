@@ -54,6 +54,19 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
                     assert_eq!(body["session_id"], "terminal-session");
                     assert_eq!(body["message"], "hello");
                     assert_eq!(body["model_selection"]["offering_id"], "offer-test-model");
+                    assert_eq!(
+                        body["parts"],
+                        json!([{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}])
+                    );
+                    assert_eq!(
+                        astra_turn_core::thinking_config::ThinkingConfig::from_payload_value(
+                            &body["context"]["thinking"]
+                        )
+                        .unwrap(),
+                        astra_turn_core::thinking_config::ThinkingConfig::Adaptive {
+                            effort: astra_turn_core::thinking_config::ThinkingEffort::High
+                        }
+                    );
                     assert_eq!(body["allow_tools"], json!([]));
                     assert_eq!(body["allow_skills"], json!([]));
                     for key in [
@@ -61,7 +74,6 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
                         "executor_binding",
                         "workspace_binding",
                         "agent_id",
-                        "context",
                     ] {
                         assert!(body.get(key).is_none(), "unexpected {key}");
                     }
@@ -158,6 +170,9 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
         &mut permission,
     );
     params.attached_session_cursor = Some((&mut cursor, &owner));
+    params.parts =
+        vec![json!({"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}})];
+    params.model = Some("test-model(thinking:high)");
     let result = stream_chat_sse(params).await.unwrap();
     assert_eq!(result.full_text, "received");
 }

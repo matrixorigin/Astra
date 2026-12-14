@@ -281,6 +281,7 @@ pub(crate) struct ImageSubmission {
 pub(crate) struct SessionState {
     pub session_id: Option<String>,
     pub(crate) pending_initial_session_ref: Option<String>,
+    pub(crate) pending_fresh_session_ref: Option<String>,
     /// Project-scoped recoverable session detected at startup.
     /// Becomes a true resume only through the explicit `/resume` control path.
     pub pending_recovery: Option<String>,
@@ -554,6 +555,7 @@ impl Default for SessionState {
         Self {
             session_id: None,
             pending_initial_session_ref: None,
+            pending_fresh_session_ref: None,
             pending_recovery: None,
             run_id: None,
             session_name: None,
@@ -758,6 +760,7 @@ impl SessionState {
     }
 
     fn advance_session_attachment(&mut self) {
+        self.clear_pending_session_creation();
         self.native_delivery_refresh.clear();
         if let Some(handle) = self.native_delivery.as_ref() {
             // The handle remains stored so the next attachment can await
@@ -773,6 +776,11 @@ impl SessionState {
         // Invalidate before publishing any new identity. Never pair an old
         // session id with a newly advanced attachment epoch.
         self.perm_manager.clear_active_session_id();
+    }
+
+    fn clear_pending_session_creation(&mut self) {
+        self.pending_initial_session_ref = None;
+        self.pending_fresh_session_ref = None;
     }
 
     fn clear_resume_recovery_state(&mut self) {
@@ -816,6 +824,7 @@ impl SessionState {
         if self.session_id.is_some() {
             self.advance_session_attachment();
         } else {
+            self.clear_pending_session_creation();
             self.active_conversation = None;
             self.server_resume_attachment = None;
         }
@@ -852,7 +861,6 @@ impl SessionState {
     /// Call `prepare_for_session_rebind().await` before using this at a
     /// session boundary to clear the asynchronously shared background-task view.
     pub fn reset_for_new_session(&mut self) {
-        self.pending_initial_session_ref = None;
         self.image_submission = None;
         self.advance_session_attachment();
         self.session_name = None;

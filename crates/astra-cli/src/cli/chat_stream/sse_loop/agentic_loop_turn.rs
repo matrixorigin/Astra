@@ -37,6 +37,7 @@ use astra_runtime::{
     turn::prepare_turn_explain_text::restricted_tools_explain_text,
     turn::tool_health::ToolHealthTracker,
 };
+use astra_turn_core::thinking_config::{ThinkingConfig, resolve_model_thinking_request};
 use astra_turn_core::tool::schema::tool_schema_name;
 use astra_turn_core::tool_registry_report::ToolSelectionReport;
 use crossterm::style::Stylize;
@@ -591,12 +592,20 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
     Ok(Value::Object(request))
 }
 
+fn requested_thinking(model: Option<&str>) -> ThinkingConfig {
+    astra_core::model_override::normalize_model_override(model)
+        .map(|selector| resolve_model_thinking_request(selector).1)
+        .unwrap_or(ThinkingConfig::ModelDefault)
+}
+
 /// A browser terminal bearer admits model calls without dispatching tools to
 /// the Runner's separately authenticated Edge service.
 fn runner_terminal_admission_payload(
     offering_id: Option<&str>,
     session_id: Option<&str>,
     message: &str,
+    parts: &[Value],
+    model: Option<&str>,
     explain: bool,
     execution_time_budget: Option<astra_services::runs::ExecutionTimeBudget>,
 ) -> Result<Value, &'static str> {
@@ -605,7 +614,9 @@ fn runner_terminal_admission_payload(
         .ok_or("Select a model with /model before sending a Runner terminal message")?;
     let mut request = json!({
         "message": message,
+        "parts": parts,
         "model_selection": {"offering_id": offering_id},
+        "context": {"thinking": requested_thinking(model).to_payload_value()},
         "explain": explain,
         "allow_tools": [],
         "allow_skills": [],
@@ -721,14 +732,7 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         }
         _ => requested_model_policy,
     };
-    let requested_model = astra_core::model_override::normalize_model_override(ctx.model);
-    let thinking_config = match requested_model {
-        Some(m) => {
-            let (_, cfg) = astra_turn_core::thinking_config::resolve_model_thinking_request(m);
-            cfg
-        }
-        None => astra_turn_core::thinking_config::ThinkingConfig::ModelDefault,
-    };
+    let thinking_config = requested_thinking(ctx.model);
     crate::cli::history_work::record_json_history(
         astra_core::history_work::HistoryWorkSite::CliPromptPayloadClone,
         &prompt_messages,
@@ -1565,6 +1569,8 @@ async fn chat_turn_post_payload_after_prepare(
             prepare.offering_id,
             current_session_id,
             server_message,
+            prepare.parts,
+            prepare.model,
             server_explain,
             budget(),
         )
@@ -2236,7 +2242,34 @@ mod tests {
 
     #[test]
     fn runner_terminal_requires_a_model_selection() {
-        assert!(super::runner_terminal_admission_payload(None, None, "hi", false, None).is_err());
+        assert!(
+            super::runner_terminal_admission_payload(None, None, "hi", &[], None, false, None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn runner_terminal_preserves_default_and_disabled_thinking_for_the_same_offering() {
+        for (model, expected) in [
+            ("model-a", super::ThinkingConfig::ModelDefault),
+            ("model-a(thinking:off)", super::ThinkingConfig::Off),
+        ] {
+            let request = super::runner_terminal_admission_payload(
+                Some("offer-a"),
+                None,
+                "hi",
+                &[],
+                Some(model),
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(request["model_selection"]["offering_id"], "offer-a");
+            assert_eq!(
+                super::ThinkingConfig::from_payload_value(&request["context"]["thinking"]).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

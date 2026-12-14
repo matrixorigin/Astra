@@ -213,13 +213,16 @@ The CLI skips Edge registration and workspace preparation for these turns.
 Astra revalidates the credential through MOI for model discovery, session
 creation, resume and chat. Each turn gets a new role-bound grant. The Server
 uses only the model gateway and keeps tool and skill selection empty, even
-when MOI returns additional workspace capabilities.
+when MOI returns additional workspace capabilities. Image input and the
+selected thinking mode follow the same model admission contract as other
+CLI turns.
 
 The CLI and Server derive the same session owner from the terminal credential.
 This lets a terminal resume its own conversations across requests with different
 authorization IDs. MOI must allow the session lookup, resumable list and resume
 routes, as well as the bounded session and run cancellation and settlement
-routes. The initial interactive session reuses its creation reference on retry.
+routes. Initial interactive session creation and `/clear` each reuse their
+creation reference when retried on the same session attachment.
 A new credential starts a separate session history. `astra doctor`
 checks the bound terminal through one page of the model catalog.
 
