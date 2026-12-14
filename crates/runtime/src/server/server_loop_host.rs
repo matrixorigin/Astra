@@ -17685,12 +17685,24 @@ impl ServerAgenticLoopHost {
                 self.admitted_context_history(),
                 count,
             )
-            && let linked =
-                astra_turn_core::cloud_summary::link_summary_source(summary, &source.handle)
-            && crate::prompts::estimate_str_tokens(&linked)
-                <= crate::prompts::CompactConfig::default().summary_token_budget
-            && let Some(candidate) = prepare(&linked)
         {
+            use astra_turn_core::cloud_summary::{
+                EARLIEST_LINK, earliest_summary_source, link_summary_source,
+            };
+            let linked = link_summary_source(summary, &source.handle);
+            let fit = |text: &str| {
+                (crate::prompts::estimate_str_tokens(text)
+                    <= crate::prompts::CompactConfig::default().summary_token_budget)
+                    .then(|| prepare(text))
+                    .flatten()
+            };
+            let candidate = earliest_summary_source(&state.messages[..count])
+                .filter(|handle| *handle != source.handle)
+                .and_then(|handle| fit(&format!("{linked}{EARLIEST_LINK}{handle}")))
+                .or_else(|| fit(&linked));
+            let Some(candidate) = candidate else {
+                return prepare(summary);
+            };
             let Some((id, history)) = source.snapshot else {
                 return Some(candidate);
             };
@@ -41003,6 +41015,7 @@ mod tests {
                 json!({"role":"tool","tool_call_id":"submit","content":format!("Job submitted once, receipt {receipt}")}),
                 json!({"role":"assistant","content":"Submission confirmed"}),
             ]);
+            let mut first_source = None;
             for generation in 0..3 {
                 state.current_session_id = Some("summary-session".into());
                 state.current_run_id = Some(format!("run-{generation}"));
@@ -41060,17 +41073,15 @@ mod tests {
                         requests.lock().unwrap().len(),
                     ));
                 assert!(event.tokens_freed > 0);
-                assert_eq!(
-                    context_history_artifact_handles(
-                        state
-                            .messages
-                            .iter()
-                            .find_map(history_summary_text)
-                            .unwrap()
-                    )
-                    .count(),
-                    1
-                );
+                let summary = state
+                    .messages
+                    .iter()
+                    .find_map(history_summary_text)
+                    .unwrap();
+                let links = context_history_artifact_handles(summary).collect::<Vec<_>>();
+                assert_eq!(links.len(), if generation == 0 { 1 } else { 2 });
+                let earliest = first_source.get_or_insert_with(|| links[0].to_owned());
+                assert_eq!(links.last().copied(), Some(earliest.as_str()));
                 assert_eq!(event.tokens_before - event.tokens_after, event.tokens_freed);
                 assert!(state.messages.ends_with(&suffix));
                 assert!(
@@ -41156,6 +41167,17 @@ mod tests {
             let resumed = serde_json::to_string(&state.messages).unwrap();
             assert!(!resumed.contains(&reason) && !resumed.contains(&receipt));
             assert!(resumed.contains("require push notifications. Allow polling only for this dry run. Pending: verify delivery."));
+            let earliest =
+                astra_turn_core::cloud_summary::earliest_summary_source(&state.messages).unwrap();
+            assert_eq!(Some(earliest), first_source.as_deref());
+            let direct = executor
+                .execute_with_metadata("introspect", &json!({"artifact":earliest}))
+                .await;
+            assert!(
+                !direct.is_error
+                    && direct.output.contains(&receipt)
+                    && direct.output.contains(&reason)
+            );
             let mut link = context_history_artifact_handles(&resumed)
                 .next()
                 .unwrap()

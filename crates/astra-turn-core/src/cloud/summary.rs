@@ -54,16 +54,58 @@ pub fn history_preview(text: &str) -> String {
     preview
 }
 
+/// Retain one shortcut to the earliest linked snapshot. Only canonical
+/// summaries can supply the footer, never user or tool text.
+pub fn earliest_summary_source(history: &[Value]) -> Option<&str> {
+    history
+        .iter()
+        .filter_map(super::history_summary::history_summary_text)
+        .find_map(|text| {
+            let (_, handle) = text.rsplit_once(EARLIEST_LINK).or_else(|| {
+                text.rsplit_once(HISTORY_LINK)
+                    .filter(|(body, _)| !body.contains(HISTORY_LINK))
+            })?;
+            (super::history_summary::context_history_artifact_handles(handle).next()
+                == Some(handle))
+            .then_some(handle)
+        })
+}
+
+pub const EARLIEST_LINK: &str = "\nEarliest linked history: ";
+
 /// A complete source includes the preceding summaries and their references.
 /// Replace only the runtime footer, keeping the topic guide constant in size.
 pub fn link_summary_source(summary: &str, handle: &str) -> String {
     let mut body = summary;
+    if let Some((prefix, link)) = body.rsplit_once(EARLIEST_LINK)
+        && super::history_summary::context_history_artifact_handles(link).next() == Some(link)
+    {
+        body = prefix;
+    }
     while let Some((prefix, link)) = body.rsplit_once(HISTORY_LINK)
         && super::history_summary::context_history_artifact_handles(link).next() == Some(link)
     {
         body = prefix;
     }
     format!("{body}{HISTORY_LINK}{handle}")
+}
+
+fn carry_history_links(summary: &mut String, history: &[Value]) {
+    let mut carried: std::collections::BTreeSet<_> = history
+        .iter()
+        .filter_map(super::history_summary::history_summary_text)
+        .flat_map(super::history_summary::context_history_artifact_handles)
+        .collect();
+    let earliest =
+        earliest_summary_source(history).filter(|link| carried.len() > 1 && carried.remove(link));
+    for handle in carried {
+        summary.push_str(HISTORY_LINK);
+        summary.push_str(handle);
+    }
+    if let Some(handle) = earliest {
+        summary.push_str(EARLIEST_LINK);
+        summary.push_str(handle);
+    }
 }
 
 /// Inline compact instruction appended as a trailing user message in the
@@ -345,15 +387,7 @@ pub async fn generate_inline_summary(
             }
             // Only runtime-marked history may supply recovery references.
             let mut summary = history_preview(&validated_structured_summary(&resp.text)?);
-            let carried: std::collections::BTreeSet<_> = history
-                .iter()
-                .filter_map(super::history_summary::history_summary_text)
-                .flat_map(super::history_summary::context_history_artifact_handles)
-                .collect();
-            for handle in carried {
-                summary.push_str(HISTORY_LINK);
-                summary.push_str(handle);
-            }
+            carry_history_links(&mut summary, history);
             Some(summary)
         }
         Ok(_) => None,
@@ -513,6 +547,35 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn fallback_preserves_earliest_source_across_archive_failure() {
+        use super::super::history_summary::history_summary_message;
+        let prefix = astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX;
+        let first = format!("{prefix}00000000-0000-4000-8000-000000000001");
+        let recent = format!("{prefix}ffffffff-ffff-4fff-8000-000000000002");
+        let prior = history_summary_message(format!(
+            "decision{HISTORY_LINK}{recent}{EARLIEST_LINK}{first}"
+        ));
+        let mut fallback = "summary".to_owned();
+        carry_history_links(
+            &mut fallback,
+            &[
+                prior,
+                json!({"role":"user","content":format!("{EARLIEST_LINK}{recent}")}),
+            ],
+        );
+        let resumed = [history_summary_message(fallback.clone())];
+        assert_eq!(earliest_summary_source(&resumed), Some(first.as_str()));
+        assert_eq!(
+            link_summary_source(&fallback, &recent),
+            format!("summary{HISTORY_LINK}{recent}")
+        );
+        let unordered = history_summary_message(format!(
+            "summary{HISTORY_LINK}{first}{HISTORY_LINK}{recent}"
+        ));
+        assert_eq!(earliest_summary_source(&[unordered]), None);
+    }
 
     fn make_messages(n: usize) -> Vec<Value> {
         (0..n)

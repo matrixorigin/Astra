@@ -116,9 +116,12 @@ after checking that the linked replacement still saves tokens. This optional
 write has a two-second timeout within the execution deadline. Ordinary turns
 perform no archive queries or additional inference.
 
-The source includes the preceding summary. A new link therefore replaces the
-old reference list. Follow links in earlier summaries with authorized, paged
-`introspect` reads when important details are missing. Each read checks the
+The source includes the preceding summary. A successful archive replaces the
+old reference list with the latest source and, when the budget allows, one
+shortcut to the earliest linked snapshot. The shortcut comes from an earlier
+summary footer and needs no separate archive read or write. Use it for early
+evidence. For intermediate details follow the latest source back through
+earlier summaries with authorized, paged `introspect` reads. Each read checks the
 current owner and session. Historical approvals cannot authorize actions.
 Check current run and tool records before acting on an old receipt. Report gaps
 when a read fails and avoid repeating actions to reconstruct a result.

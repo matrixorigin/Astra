@@ -619,7 +619,7 @@ pub(crate) fn project_artifact_recovery_guidance(
     };
     let replacement = (has_artifact || active_guidance).then(|| {
         let search = if has_history && !matches!(route, ArtifactRecoveryRoute::Unavailable) {
-            " For context-history only, prefer find with a distinctive literal from the original request or tool arguments. Follow earlier history links for older evidence. Stop once verified; avoid rereading pages."
+            " For context-history only, prefer find with a distinctive literal from the original request or tool arguments. For early events, try the Earliest linked history handle when present. For intermediate events, follow the latest snapshot back. Stop once verified; avoid rereading pages."
         } else {
             ""
         };
@@ -2432,6 +2432,10 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(guidance.len(), 1);
             let text = guidance[0]["content"].as_str().unwrap();
+            assert_eq!(
+                text.contains("Earliest linked history"),
+                !matches!(route, ArtifactRecoveryRoute::Unavailable)
+            );
             assert!(text.contains(expected));
             assert_eq!(
                 text.contains("prefer find"),
