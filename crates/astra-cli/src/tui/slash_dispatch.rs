@@ -3453,6 +3453,7 @@ fn compact_request(
         .and_then(|model| model.offering_id())
         .or_else(|| state.pinned_model_offering());
     astra_server_types::CompactSessionRequest {
+        memory_disabled: !state.runtime_config.memory.enabled,
         client_action_id: uuid::Uuid::new_v4(),
         model_selection: offering.map(|id| astra_turn_types::ModelSelection {
             offering_id: id.to_owned(),
@@ -5446,7 +5447,9 @@ mod routing_tests {
                 offering_id: "pinned".into(),
             },
         });
+        state.runtime_config.memory.enabled = false;
         let mut request = super::compact_request(&state, None);
+        assert!(request.memory_disabled);
         super::resolve_compact_model(&api, "token", &mut request)
             .await
             .unwrap();

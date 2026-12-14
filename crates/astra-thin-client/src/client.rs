@@ -4427,6 +4427,7 @@ mod tests {
         let srv = MockServer::start().await;
         let action_id = "64109440-c254-41e6-851a-d9594681505b";
         let request = CompactSessionRequest {
+            memory_disabled: false,
             client_action_id: action_id.parse().unwrap(),
             model_selection: Some(astra_turn_types::ModelSelection {
                 offering_id: "small".into(),

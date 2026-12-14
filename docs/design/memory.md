@@ -5,6 +5,16 @@
 
 Memory owns durable knowledge across and within sessions. Context injection uses memory, but memory lifecycle, provenance, confidence, and deletion belong here.
 
+## CLI memory preference
+
+The user-level `[memory]` setting `enabled` defaults to true and never grants
+access. The CLI applies the current user preference even to resumed sessions
+and ignores project overrides. When off, the CLI restricts the memory tool for
+the turn, including delegated work, and compaction uses no Memoria port.
+This adds no retrieval or background job. It does not revoke other clients'
+access, cancel ongoing work, erase history or disable explicit `/memory`
+management. Account permissions still apply.
+
 ## Memory classes
 
 | Class | Meaning |

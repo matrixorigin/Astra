@@ -16800,6 +16800,7 @@ mod tests {
                 session_id: "session-1".into(),
                 attachment_epoch: epoch,
                 request: astra_server_types::CompactSessionRequest {
+                    memory_disabled: false,
                     client_action_id: uuid::Uuid::new_v4(),
                     model_selection: Some(astra_turn_types::ModelSelection {
                         offering_id: "selected".into(),
@@ -16871,6 +16872,7 @@ mod tests {
             &owner,
             "session-1",
             astra_server_types::CompactSessionRequest {
+                memory_disabled: false,
                 client_action_id: uuid::Uuid::new_v4(),
                 model_selection: Some(astra_turn_types::ModelSelection {
                     offering_id: "selected".into(),

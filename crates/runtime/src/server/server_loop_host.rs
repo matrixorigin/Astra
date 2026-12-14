@@ -4383,6 +4383,10 @@ impl RuntimeExecutionHandoff {
 const PRIVATE_CONTEXT_RECOVERY_MESSAGE: &str = "Model context could not be recovered. Try a new turn; if it still fails, start a new session or choose another model.";
 
 impl ServerAgenticLoopHost {
+    pub(super) fn memoria_port(&self) -> Option<Arc<dyn astra_memoria::MemoriaPort>> {
+        self.memoria_client.clone()
+    }
+
     pub(crate) fn set_private_reasoning_origins(&mut self, mut origins: HashSet<String>) {
         origins.insert(self.session_id.clone());
         self.private_reasoning_origins = Some(origins);
@@ -6330,17 +6334,10 @@ impl ServerAgenticLoopHostBuilder {
         let schema_workspace = binding_snapshot.workspace.clone();
         let schema_executor = binding_snapshot.executor.clone();
         let schema_runtime = binding_snapshot.runtime.clone();
-        let edge_profile_restricted_tool_names: HashSet<String> = self
-            .edge_profile
-            .get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RESTRICTED_TOOL_NAMES)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .collect();
+        let edge_profile_restricted_tool_names: HashSet<String> =
+            astra_turn_core::chat_turn_edge_profile::restricted_tool_names(&self.edge_profile)
+                .map(str::to_owned)
+                .collect();
         let edge_profile_deferred_tool_names: HashSet<String> = self
             .edge_profile
             .get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_DEFERRED_TOOL_NAMES)
@@ -6778,7 +6775,9 @@ impl ServerAgenticLoopHostBuilder {
             agent_live_mirror: None,
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
-            memoria_client: self.memoria_client,
+            memoria_client: self
+                .memoria_client
+                .filter(|_| !edge_profile_restricted_tool_names.contains("memory")),
             #[cfg(test)]
             test_judgment_clients: self.test_judgment_clients,
             #[cfg(test)]
@@ -35872,7 +35871,9 @@ mod tests {
             .with_edge_tools(sample_edge_tools_full())
             .with_execution_binding_snapshot(edge_runtime_snapshot())
             .with_edge_profile(profile)
+            .with_memoria_client(Some(Arc::new(CompactionMemoryFixture::default())))
             .build();
+        assert!(host.memoria_port().is_none());
 
         let names = schema_names(&host.tool_schemas);
         assert!(names.contains("bash"));

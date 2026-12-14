@@ -808,6 +808,36 @@ fn finish_save(view: &mut ConfigEditView, scope: char) -> (ConfigEditDisposition
 }
 
 #[test]
+fn memory_switch_requires_user_save_and_can_be_reenabled() {
+    let mut view = make_view();
+    view.select_by_id("memory.enabled");
+    toggle_selected(&mut view);
+    view.handle_key(key(KeyCode::Esc));
+    view.handle_key(ch('2'));
+    assert!(!view.is_complete());
+    view.handle_key(ch('1'));
+    let Some(ViewResult::ConfigEdit {
+        disposition: ConfigEditDisposition::SaveUser,
+        toml_body,
+    }) = view.completion().and_then(|c| c.result)
+    else {
+        panic!("expected user save")
+    };
+    let config: astra_config::RuntimeConfig = toml::from_str(&toml_body).unwrap();
+    assert!(!config.memory.enabled);
+    let mut view = ConfigEditView::new(config);
+    view.select_by_id("memory.enabled");
+    toggle_selected(&mut view);
+    let (_, body) = finish_save(&mut view, '1');
+    assert!(
+        toml::from_str::<RuntimeConfig>(&body)
+            .unwrap()
+            .memory
+            .enabled
+    );
+}
+
+#[test]
 fn compression_edits_survive_default_save_and_reload() {
     use astra_config::runtime_config::CompressionStrategy;
     // Exercise the real file loader without inheriting a project or mutating

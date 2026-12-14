@@ -1468,6 +1468,17 @@ async fn run_admission_preserves_execution_restrictions_for_reconstruction() {
             .unwrap()
             .expect("typed restriction reader");
         assert_eq!(decoded.execution_deadline_unix_ms(), Some(601_000));
+        // Tool exclusions are part of the original handoff profile, not a
+        // second list persisted alongside the durable admission record.
+        let profile =
+            serde_json::Map::from_iter([("restricted_tool_names".into(), json!(["memory"]))]);
+        let restored =
+            RequestConstraints::from_durable_run(&durable, &profile, Default::default()).unwrap();
+        assert!(restored.memory_disabled);
+        let child =
+            spawn_child_request_constraints(&restored, &test_spawn_run_config(vec!["*"], false))
+                .unwrap();
+        assert!(child.memory_disabled);
         assert_eq!(
             serde_json::to_value(&decoded).unwrap()["execution_work_deadline_unix_ms"],
             571_000
@@ -10501,6 +10512,24 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
     assert_eq!(
         delegated_edge_tool_schema_names(&restricted),
         vec!["read_file"]
+    );
+}
+
+#[test]
+fn client_memory_opt_out_survives_delegation() {
+    let mut request = test_request("delegate");
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        serde_json::json!({"restricted_tool_names": ["memory"]}),
+    )]));
+    let parent = AgenticRunLifecycleService::try_request_constraints(&request).unwrap();
+    let config = test_spawn_run_config(vec!["*"], false);
+    let child = spawn_child_request_constraints(&parent, &config).unwrap();
+    assert!(child.memory_disabled);
+    assert!(
+        spawn_child_request_constraints(&child, &config)
+            .unwrap()
+            .memory_disabled
     );
 }
 

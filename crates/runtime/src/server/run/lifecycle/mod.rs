@@ -5160,6 +5160,7 @@ impl LoopExecutionFacts {
         }
         let request_constraints = RequestConstraints::from_durable_run(
             run,
+            &payload.edge_profile,
             payload.original_facts.delegated_model_requirements.clone(),
         )
         .map_err(invalid)?;
@@ -7625,6 +7626,11 @@ impl AgenticRunLifecycleService {
                 "allow_skill_sources",
             )?,
         );
+        constraints.memory_disabled = request
+            .context
+            .as_ref()
+            .and_then(|context| context.get("edge_profile")?.as_object())
+            .is_some_and(RequestConstraints::memory_restricted);
         constraints.delegated_model_requirements = delegated_model_requirements;
         Ok(constraints)
     }
@@ -12632,7 +12638,9 @@ impl AgenticRunLifecycleService {
             self.edge_registry_service.as_ref(),
             cancel_token,
             execution_lease_lost.clone(),
-            self.memoria_client.as_ref(),
+            self.memoria_client
+                .as_ref()
+                .filter(|_| !request_constraints.memory_disabled),
             interaction_sink,
             #[cfg(any(test, feature = "e2e-hooks"))]
             self.provider_observations.as_ref(),
@@ -13099,9 +13107,7 @@ impl AgenticRunLifecycleService {
         .with_runtime_process_authorization(process_authorization)
         .with_runtime_edge_dispatch_authorization(edge_dispatch_authorization)
         .with_admitted_execution_deadline(execution_deadline);
-        if let Some(memoria_port) = self.memoria_client.as_ref().and_then(|service| {
-            crate::turn::cloud::memoria_compact::bind_session_memory(service, user_id, session_id)
-        }) {
+        if let Some(memoria_port) = host.memoria_port() {
             executor = executor.with_memoria_port(memoria_port);
         }
         executor = wire_reflect_service_into_executor(executor, &self.reflect_service)
@@ -21329,6 +21335,7 @@ fn spawn_child_request_constraints(
         parent.allowed_skill_sources.clone(),
     );
     config.delegated_model_requirements.validate()?;
+    constraints.memory_disabled = parent.memory_disabled;
     constraints.delegated_model_requirements = config.delegated_model_requirements.clone();
     Ok(constraints)
 }
@@ -25897,6 +25904,9 @@ impl SubRunExecutor for ServerSubRunExecutor {
         // lives in a different process-local run map.
         // Build edge profile from agent's system prompt and metadata.
         let mut edge_profile = Map::new();
+        if config.request_constraints.memory_disabled {
+            edge_profile.insert(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RESTRICTED_TOOL_NAMES.into(), serde_json::json!(["memory"]));
+        }
         if let Some(prompt) = &config.agent_profile.system_prompt {
             edge_profile.insert(
                 "system_prompt_override".to_string(),
@@ -26255,11 +26265,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
             {
                 executor = executor.with_explain_root(engine.clone(), admission.root_run_id.clone());
             }
-            if let Some(memoria_port) = self
-                .memoria_client
-                .as_ref()
-                .and_then(|service| crate::turn::cloud::memoria_compact::bind_session_memory(service, &config.user_id, &config.session_id))
-            {
+            if let Some(memoria_port) = host.memoria_port() {
                 executor = executor.with_memoria_port(memoria_port);
             }
             executor = wire_reflect_service_into_executor(executor, &self.reflect_service)

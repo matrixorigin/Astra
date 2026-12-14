@@ -261,6 +261,11 @@ token usage, and failure reasons appear as gaps in the record.
 | `/skill` | Browse available skills and insert one into your draft. |
 | `/mcp` | Explore connected MCP servers, tools, prompts, and resources. |
 
+To turn conversational memory off or back on, open `/config`, filter for
+`memory.enabled`, toggle **Use memory in conversations**, and save to **User**.
+The change applies from the next turn. Turning it off keeps existing records
+and chat history. You can still manage entries explicitly with `/memory`.
+
 `/memory` lists saved memories. Other TUI actions are `/memory search [--type <type>] <query>`,
 `/memory show <full-id>`, `/memory forget <full-id> [--reason <text>]`,
 and `/memory health`. `/memory stats` shows the same

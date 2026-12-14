@@ -9,7 +9,9 @@
 use crate::cli::session::{session_startup, session_state::SessionState};
 use crate::tui::bottom_pane::view::ConfigEditDisposition;
 use astra_config::config_versions::{ConfigVersionStore, LocalFileStore, PutMetadata, VersionId};
-use astra_config::runtime_config::{RuntimeConfig, USER_ONLY_SECTIONS, user_runtime_config_path};
+use astra_config::runtime_config::{
+    RuntimeConfig, strip_user_only_settings, user_runtime_config_path,
+};
 use std::path::PathBuf;
 
 /// Result of resolving a config-editor completion.
@@ -107,10 +109,8 @@ pub(crate) fn apply_saved_defaults(
         .transpose()
         .map_err(|error| format!("invalid saved configuration: {error}"))?;
     let has_snapshot = saved.is_some();
-    let (config, version) = session_startup::prepare_session_runtime_config(
-        state,
-        Some(saved.unwrap_or_else(|| (*save.defaults).clone())),
-    )?;
+    let (config, version) =
+        session_startup::prepare_session_config_from_defaults(state, saved, &save.defaults)?;
     if version != save.new_version_id
         && let Some(store) = LocalFileStore::at_default_root()
     {
@@ -127,6 +127,7 @@ pub(crate) fn apply_saved_defaults(
             )
             .map_err(|error| format!("store effective configuration: {error}"))?;
     }
+    let memory_changed = state.runtime_config.memory.enabled != config.memory.enabled;
     let previous = state.config_version_id.clone();
     session_startup::apply_session_runtime_config(state, config, version.clone());
     let mut warning = None;
@@ -148,8 +149,18 @@ pub(crate) fn apply_saved_defaults(
         }
     }
     let mut notes = Vec::new();
+    if memory_changed {
+        notes.push(if state.runtime_config.memory.enabled {
+            "Memory is enabled for the next turn, subject to account permissions.".to_owned()
+        } else {
+            "Memory is off for the next turn. /memory still manages saved entries.".to_owned()
+        });
+    }
     if has_snapshot {
-        notes.push("This session retains its saved configuration. New conversations use the updated defaults.".to_owned());
+        notes.push(
+            "This session retains its saved configuration except for the user memory switch."
+                .to_owned(),
+        );
     }
     if let Some(warning) = warning {
         notes.push(format!("Warning: {warning}"));
@@ -182,11 +193,7 @@ fn save_and_report(
     let pretty = if scope == "project" {
         let mut value: toml::Value = toml::from_str(&complete)
             .map_err(|e| format!("Could not prepare project configuration: {e}"))?;
-        if let Some(table) = value.as_table_mut() {
-            for section in USER_ONLY_SECTIONS {
-                table.remove(*section);
-            }
-        }
+        strip_user_only_settings(&mut value);
         toml::to_string_pretty(&value)
             .map_err(|e| format!("Could not serialize project configuration: {e}"))?
     } else {
@@ -307,6 +314,11 @@ mod tests {
             finalize(ConfigEditDisposition::SaveProject, &body).unwrap();
             let project = std::fs::read_to_string(".astra/config/runtime.toml").unwrap();
             assert!(!project.contains("web_fetch"));
+            assert!(
+                toml::from_str::<toml::Value>(&project).unwrap()["memory"]
+                    .get("enabled")
+                    .is_none()
+            );
             assert!(!project.contains("private-token"));
             assert_eq!(
                 toml::from_str::<astra_config::RuntimeConfig>(&project)
@@ -485,9 +497,11 @@ mod tests {
         assert_eq!(state.context_budget.memory_budget_chars, 1234 * 4);
         let default_version = state.config_version_id.clone();
         defaults.tui.show_tips = Some(false);
+        defaults.memory.enabled = false;
         let body = toml::to_string_pretty(&defaults).unwrap();
         let mut snapshot = defaults.clone();
         snapshot.tui.show_tips = Some(true);
+        snapshot.memory.enabled = true;
         snapshot.memory.retrieval_top_k = 5;
         snapshot.memory.max_memory_tokens = 4321;
         let mut workspace = WorkspaceMetadata::new(sid, "model");
@@ -499,6 +513,8 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.show_tips, Some(false));
         assert!(outcome.message.contains("retains its saved configuration"));
+        assert!(outcome.message.contains("Memory is off"));
+        snapshot.memory.enabled = false;
         snapshot.explain.report_format = Some(ExplainReportFormat::Text);
         let expected = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(

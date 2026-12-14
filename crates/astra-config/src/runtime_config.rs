@@ -76,14 +76,28 @@ pub struct RuntimeConfig {
     pub tui: TuiConfig,
 
     /// Local `web_fetch` network policy. User-level only: the project layer
-    /// cannot set it (see [`USER_ONLY_SECTIONS`]).
+    /// cannot set it (see [`strip_user_only_settings`]).
     #[serde(default)]
     pub web_fetch: WebFetchConfig,
 }
 
-/// Sections a project `.astra/config/runtime.toml` must not set. They relax a
-/// safety boundary, and a project file arrives with untrusted repositories.
-pub const USER_ONLY_SECTIONS: &[&str] = &["web_fetch"];
+/// Apply the same user-only policy before validating or saving project config.
+pub fn strip_user_only_settings(value: &mut toml::Value) -> Vec<&'static str> {
+    let mut removed = Vec::new();
+    if let Some(table) = value.as_table_mut() {
+        if table.remove("web_fetch").is_some() {
+            removed.push("web_fetch");
+        }
+        if table
+            .get_mut("memory")
+            .and_then(toml::Value::as_table_mut)
+            .is_some_and(|memory| memory.remove("enabled").is_some())
+        {
+            removed.push("memory.enabled");
+        }
+    }
+    removed
+}
 
 /// How Edge/CLI `web_fetch` treats answers from a fake-IP DNS (Clash/mihomo,
 /// Surge, sing-box). Server transports never read this.
@@ -594,6 +608,10 @@ impl CompressionStrategy {
 /// Configuration for memory retrieval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryConfig {
+    /// Allow conversational memory use within the user's existing grants.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
     /// Maximum number of memories to retrieve.
     #[serde(default = "default_retrieval_top_k")]
     pub retrieval_top_k: u32,
@@ -642,6 +660,7 @@ fn default_max_memory_tokens() -> u32 {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             retrieval_top_k: default_retrieval_top_k(),
             min_relevance_score: default_min_relevance_score(),
             session_weight: default_session_weight(),
@@ -1290,16 +1309,15 @@ pub fn user_runtime_config_path() -> Option<PathBuf> {
 
 /// Parse a project `runtime.toml` without the sections only the user may set.
 fn project_layer_from_toml(content: &str) -> Result<RuntimeConfigLayer, OverlayError> {
-    let (layer, ignored) =
-        RuntimeConfigLayer::from_toml_without_sections(content, USER_ONLY_SECTIONS)?;
-    for section in ignored {
+    let mut value = toml::from_str(content)?;
+    for section in strip_user_only_settings(&mut value) {
         tracing::warn!(
             section,
             "ignoring user-only section in project runtime.toml; \
              set it in the user-level runtime.toml instead"
         );
     }
-    Ok(layer)
+    RuntimeConfigLayer::from_toml_value(value)
 }
 
 impl RuntimeConfig {
@@ -2220,6 +2238,22 @@ mod tests {
         "#;
         let result: Result<RuntimeConfig, _> = toml::from_str(toml);
         assert!(result.is_err(), "unknown trust_mode should fail to parse");
+    }
+
+    #[test]
+    fn project_cannot_override_user_memory_preference() {
+        for enabled in ["true", "false", "'invalid'"] {
+            let layer = project_layer_from_toml(&format!(
+                "[memory]\nenabled = {enabled}\nretrieval_top_k = 7"
+            ))
+            .unwrap();
+            let mut config = RuntimeConfig::default();
+            assert!(config.memory.enabled);
+            config.memory.enabled = false;
+            let merged = layer.apply_to(&config).unwrap();
+            assert!(!merged.memory.enabled);
+            assert_eq!(merged.memory.retrieval_top_k, 7);
+        }
     }
 
     #[test]

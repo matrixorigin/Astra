@@ -391,6 +391,16 @@ impl BottomPaneView for ConfigEditView {
             match prompt.handle_key(key) {
                 SavePromptOutcome::Pending => {}
                 choice @ (SavePromptOutcome::SaveToUser | SavePromptOutcome::SaveToProject) => {
+                    if matches!(choice, SavePromptOutcome::SaveToProject)
+                        && self
+                            .changes
+                            .iter()
+                            .any(|change| change.id == "memory.enabled")
+                    {
+                        prompt.error =
+                            Some("Memory is a user setting. Choose Save to user.".into());
+                        return;
+                    }
                     // An empty TOML document would silently save built-in
                     // defaults. Keep the draft open if serialization fails.
                     match toml::to_string(&self.working) {
@@ -698,6 +708,9 @@ fn setting_help(item: &SettingItem) -> &str {
             "Keep this many recent turns intact. Editing selects custom compression."
         }
         "compression.preserve_tool_calls" => "Keep tool calls when summarizing older turns.",
+        "memory.enabled" => {
+            "Allow the model and compaction to use memory from the next turn. /memory stays available."
+        }
         "memory.retrieval_top_k" => "Limit how many memories a search returns.",
         "trace.profile" => "A preset can change trace levels, categories and destinations.",
         "trace.min_level" => "Record events at this severity or higher.",
