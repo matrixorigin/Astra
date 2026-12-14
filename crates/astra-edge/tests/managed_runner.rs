@@ -53,9 +53,12 @@ impl Runner {
     }
 
     fn launch(&self) -> (Child, File) {
+        self.launch_with(self.command())
+    }
+
+    fn launch_with(&self, mut command: Command) -> (Child, File) {
         let pty = openpty(None, None).unwrap();
         let slave = File::from(pty.slave);
-        let mut command = self.command();
         command
             .args([
                 "--edge-id",
@@ -122,6 +125,55 @@ fn printed_management_command<'a>(output: &'a str, action: &str) -> &'a str {
         .find(|line| line.contains(&selector))
         .unwrap()
         .trim_start()
+}
+
+#[test]
+fn list_does_not_initialize_or_chmod_the_state_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_astra-edge"))
+        .env_clear()
+        .env("HOME", root.path())
+        .env("ASTRA_LOCAL_STATE_ROOT", &state)
+        .arg("list")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        state.metadata().unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    assert!(!state.join("edge-runners").exists());
+}
+
+#[test]
+fn management_output_omits_url_credentials_and_keeps_exact_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let private = "wss://example:fixture-value@example.test/edge/ws";
+    seed_stopped_runner(&state, "a", EDGE_ID, private);
+    seed_stopped_runner(&state, "b", EDGE_ID, "wss://other.test/edge/ws");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_astra-edge"))
+            .env_clear()
+            .env("HOME", root.path())
+            .env("ASTRA_LOCAL_STATE_ROOT", &state)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(!text.contains("fixture-value"));
+        assert!(text.contains("example.test/edge/ws"));
+        (output.status.code(), text)
+    };
+    assert_eq!(run(&["list"]).0, Some(0));
+    assert_eq!(run(&["stop", "--edge-id", EDGE_ID]).0, Some(2));
+    let (code, status) = run(&["status", "--edge-id", EDGE_ID, "--server-url", private]);
+    assert_eq!(code, Some(0));
+    assert!(!status.contains("other.test"));
 }
 
 #[test]
@@ -271,7 +323,15 @@ async fn terminal_close_reconnect_and_stop_preserve_invocation_custody() {
         let stale = journals.join(format!("{:x}.json", legacy_key.finalize()));
         std::fs::write(&stale, b"unreadable old journal format").unwrap();
 
-        let (mut parent, terminal) = runner.launch();
+        // A relative PATH entry cannot locate the same program after cd.
+        std::os::unix::fs::symlink(
+            env!("CARGO_BIN_EXE_astra-edge"),
+            runner.root.path().join("astra-edge"),
+        )
+        .unwrap();
+        let mut command = runner.command();
+        command.env("PATH", ".:/usr/bin:/bin");
+        let (mut parent, terminal) = runner.launch_with(command);
         let mut first = accept(&listener).await;
         assert!(
             parent.try_wait().unwrap().is_none(),
@@ -290,6 +350,15 @@ async fn terminal_close_reconnect_and_stop_preserve_invocation_custody() {
         assert!(!printed.contains("synthetic-pty-credential"));
         assert!(printed.contains("Edge ID"));
         assert!(printed.contains("Server URL"));
+        let list = runner.manage("list");
+        assert!(list.status.success());
+        assert!(
+            String::from_utf8_lossy(&list.stdout)
+                .lines()
+                .any(|row| row.contains(EDGE_ID)
+                    && row.contains(&runner.server)
+                    && row.contains("connected"))
+        );
         let run_printed = |action: &str| {
             let command = printed_management_command(&printed, action);
             assert!(!command.contains("--server-url"), "{command}");

@@ -1192,7 +1192,10 @@ async fn runtime(args: Args) {
         "astra-edge v{} — remote tool execution agent",
         env!("CARGO_PKG_VERSION")
     );
-    eprintln!("  server:    {}", config.server_url);
+    eprintln!(
+        "  server:    {}",
+        managed_background::display_server_url(&config.server_url)
+    );
     eprintln!("  edge-id:   {}", config.edge_id);
     eprintln!("  workspace: {}", config.workspace_dir.display());
     eprintln!();

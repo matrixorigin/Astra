@@ -79,13 +79,16 @@ command in the foreground. Containers, sandbox processes, and non-interactive
 starts stay in the foreground.
 
 Run `astra-edge list` to see locally managed Runners, including stopped
-records. The list shows each Edge ID, server URL, state, and workspace.
+records. The list shows each Edge ID, server URL, state, and workspace
+without creating a registry or changing directory permissions.
 
 The connection summary shows the Edge ID and server URL, followed by copyable
 `status`, `logs`, and `stop` commands. These commands use the Edge ID to select
 local records. If the same ID is present on multiple servers, `status` shows
 all matches and the printed `logs` and `stop` commands include the server URL
-to select the intended Runner. The hints use the matching MOI launcher
+to select the intended Runner. If a URL contains credentials, Astra hides
+them and asks for the original URL when an exact selector is required.
+The hints use the matching MOI launcher
 when available and include the state directory when the command needs it.
 
 Running the connect command again leaves the background runner in place
