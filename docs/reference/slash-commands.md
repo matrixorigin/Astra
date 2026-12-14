@@ -268,6 +268,13 @@ can use up to five saved preference excerpts in its first model request.
 Turning it off keeps existing records
 and chat history. You can still manage entries explicitly with `/memory`.
 
+Use `/memory organize` in an existing chat to ask the current model to
+save durable preferences and project decisions or correct matching notes.
+It starts a regular model turn and may write memories. During a running
+turn it queues behind the current task. It requires memory enabled in
+`/config` and is unavailable in Plan mode. It takes no arguments.
+Check the results with `/memory` or `/memory search <project>`.
+
 Interactive tool completions show confirmed saves, corrections and removals.
 A pending or unconfirmed change can be checked with `/memory` before trying
 again. A search count means the tool found matches. It does not establish

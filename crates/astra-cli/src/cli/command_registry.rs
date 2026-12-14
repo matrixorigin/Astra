@@ -409,6 +409,10 @@ const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("search", "Find by topic or phrase"),
     ("search --type", "Search one type, such as profile"),
     ("show", "Read a memory by ID"),
+    (
+        "organize",
+        "Ask the model to save and update durable lessons from this chat",
+    ),
     ("forget", "Delete a memory by ID"),
     ("health", "Counts and health"),
 ];
@@ -682,7 +686,7 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Tools and durable work ────────────────────────────────────────────
     CommandMeta::new(
         "/memory",
-        "Find, read or delete saved memories",
+        "Find, organize or delete saved memories",
         CommandGroup::Tools,
     )
     .with_subcommands(MEMORY_SUBCOMMANDS)
@@ -1450,6 +1454,7 @@ mod tests {
                 "search",
                 "search --type",
                 "show",
+                "organize",
                 "forget",
                 "health"
             ]

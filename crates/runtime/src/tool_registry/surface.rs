@@ -476,7 +476,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "cursor",
                 "view",
             ][..],
-            "Recall by project/topic. scope is recall-only. Browse profile (cursor=next_cursor), expand by memory_id. Save lasting preferences as profile, project decisions with project in content, session notes as working. Avoid duplicates. Select full memory to update by ID or forget. Current instructions and verified facts win. Never store secrets.",
+            "Recall by project/topic. scope is recall-only. Browse profile (cursor=next_cursor), expand by memory_id. Save lasting preferences as profile, project decisions with project in content, session notes as working. Avoid duplicates. Select full memory to merge corrections by ID or forget. Current instructions and verified facts win. Never store secrets.",
         ),
         "read_file" => (&["path", "start_line", "end_line", "outline"][..], "Read."),
         "list_dir" => (&["path", "depth"][..], "List."),

@@ -4354,6 +4354,8 @@ pub(super) fn dispatch_panel(
                 }
             }
         }
+        // Run as a regular turn after the current one settles.
+        "/memory" if args == "organize" => return None,
         "/memory" => {
             let route = match memory_command_route(args) {
                 Ok(route) => route,
@@ -4782,6 +4784,25 @@ fn parse_slash(text: &str) -> (&str, &str) {
     split_sub(text)
 }
 
+pub(super) fn is_memory_organization(text: &str) -> bool {
+    resolved_slash(text) == ("/memory", "organize")
+}
+
+pub(super) fn memory_organization_guidance(
+    state: &SessionState,
+) -> Result<&'static str, &'static str> {
+    if !state.runtime_config.memory.enabled {
+        return Err("Memory is off. Enable memory in /config before organizing.");
+    }
+    if state.session_id.as_deref().is_none_or(str::is_empty) {
+        return Err("Start or resume a conversation before organizing its memories.");
+    }
+    if state.plan_mode_active() {
+        return Err("Leave Plan mode before organizing memories.");
+    }
+    Ok(astra_prompts::memory_types::ORGANIZE_MEMORY)
+}
+
 /// Active controls accept the same unique root prefixes as idle dispatch.
 /// Keep literal, ambiguous and conversational text out of the control path.
 pub(super) fn resolved_slash(text: &str) -> (&str, &str) {
@@ -5109,8 +5130,9 @@ mod routing_tests {
         MemoryCommandRoute, SkillCommandRoute, WorkCommandRoute, background_tasks_command_route,
         config_command_route, context_breakdown_for_panel, context_dump_argument,
         explain_command_for_command, explain_mode_for_command, help_command_route,
-        history_command_route, is_compact_command, is_model_picker_request,
-        keyboard_shortcut_pairs, memory_command_route, skill_command_route, work_command_route,
+        history_command_route, is_compact_command, is_memory_organization, is_model_picker_request,
+        keyboard_shortcut_pairs, memory_command_route, memory_organization_guidance,
+        skill_command_route, work_command_route,
     };
     use crate::cli::command_registry;
     use crate::cli::session::session_state::{ExplainMode, SessionState};
@@ -5545,6 +5567,36 @@ mod routing_tests {
         ] {
             assert_eq!(super::active_model_override(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn memory_organization_requires_an_enabled_bound_chat_outside_plan_mode() {
+        assert!(is_memory_organization(" /memory  organize "));
+        for other in [
+            "//memory organize",
+            "/memory organize extra",
+            "/memory",
+            "/memory search organize",
+        ] {
+            assert!(!is_memory_organization(other));
+        }
+        let mut state = SessionState::default();
+        state.runtime_config.memory.enabled = true;
+        assert!(memory_organization_guidance(&state).is_err());
+        state.set_session_id("chat");
+        assert_eq!(
+            memory_organization_guidance(&state),
+            Ok(astra_prompts::memory_types::ORGANIZE_MEMORY)
+        );
+        state.runtime_config.memory.enabled = false;
+        assert!(
+            memory_organization_guidance(&state)
+                .unwrap_err()
+                .contains("/config")
+        );
+        state.runtime_config.memory.enabled = true;
+        crate::cli::slash::slash_plan::ensure_local_plan_mode(&mut state, "plan");
+        assert!(memory_organization_guidance(&state).is_err());
     }
 
     #[test]
@@ -7649,6 +7701,7 @@ mod session_hub_tests {
         ));
         for command in [
             "/memory forget stored-id",
+            "/memory organize",
             "/work start goal",
             "/resume session-2",
             "/session history",

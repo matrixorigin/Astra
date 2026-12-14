@@ -78,6 +78,17 @@ Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
 background extraction queue or discovery scan.
 
+The interactive client expands an explicit `/memory organize` request into
+one ordinary chat turn on the bound session. It uses the current model,
+context, grants and tool routes. The model is asked to compare durable
+lessons with compact topic matches, expand before correcting an exact
+record, preserve unrelated details and skip duplicates. It should leave
+uncertain, temporary, previously forgotten or private material alone.
+These are instructions to the model. They do not grant permissions or
+guarantee that it will find every match. A failed or incomplete lookup
+is grounds to skip the affected change. No separate summary is stored.
+The client does not scan old chats or send the transcript a second time.
+
 On the first turn of a fresh interactive chat, the runtime can read one
 account-level profile page before the first model request. This uses the same
 session binding, current read grant and tool availability as explicit profile

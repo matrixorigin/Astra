@@ -4337,6 +4337,49 @@ async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
+    let _journey = pty_journey_lock().lock().await;
+    let mock =
+        astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(axum::Router::new())
+            .await
+            .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory organize");
+    astra.wait_for("Start or resume a conversation", UI_TRANSITION_TIMEOUT);
+    assert!(mock.received_requests().is_empty());
+
+    let wait_for_requests = |astra: &mut PtyAstra, count: usize| {
+        let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+        while mock.received_requests().len() < count {
+            assert!(Instant::now() < deadline, "{}", astra.screen_diagnostic());
+            astra.receive(Duration::from_millis(50));
+        }
+    };
+    astra.paste_and_submit("We use short release notes for Juniper.");
+    wait_for_requests(&mut astra, 1);
+    astra.paste_and_submit("/memory organize");
+    astra.wait_for("Command queued · after current work", UI_TRANSITION_TIMEOUT);
+    assert_eq!(mock.received_requests().len(), 1);
+    mock.release_held_response();
+    wait_for_requests(&mut astra, 2);
+    let requests = mock.received_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["message"],
+        astra_prompts::memory_types::ORGANIZE_MEMORY
+    );
+    mock.release_held_response();
+    astra.wait_for_screen("organization completed", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.matches("total ·").count() >= 2
+    });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compact_distinguishes_idle_command_feedback_from_a_running_turn() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
