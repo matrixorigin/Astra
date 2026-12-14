@@ -269,8 +269,9 @@ Turning it off keeps existing records
 and chat history. You can still manage entries explicitly with `/memory`.
 
 Use `/memory organize` in an existing chat to ask the current model to
-save durable preferences and project decisions or correct matching notes.
-It starts a regular model turn and may write memories. During a running
+save explicitly stated lasting preferences and project decisions or correct matching notes.
+It starts a regular turn and may write memories. Searching, reading and
+correcting records can take several model requests. During a running
 turn it queues behind the current task. It requires memory enabled in
 `/config` and is unavailable in Plan mode. It takes no arguments.
 Check the results with `/memory` or `/memory search <project>`.

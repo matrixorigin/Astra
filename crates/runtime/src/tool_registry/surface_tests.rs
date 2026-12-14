@@ -1097,6 +1097,11 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     let description = find(&resident, "memory")["function"]["description"]
         .as_str()
         .unwrap();
+    let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
+    let selected =
+        astra_tools::tool_search::tool_selection_contract(find(&full, "memory")).unwrap();
+    assert_eq!(selected["description"], cue);
+    assert_eq!(description.matches(cue).count(), 1);
     for guidance in [
         "profile",
         "expand",

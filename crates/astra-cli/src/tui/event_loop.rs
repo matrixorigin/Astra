@@ -12159,7 +12159,7 @@ pub(crate) async fn run_tui_session(
                                 }
 
                                 let organization = (continuation.is_none() && slash_dispatch::is_memory_organization(&text))
-                                    .then(|| slash_dispatch::memory_organization_guidance(&state));
+                                    .then(|| slash_dispatch::check_memory_organization(&state));
                                 let flush_submission_immediately = continuation.is_some()
                                     || should_flush_submission_immediately(&text);
                                 // Persist the semantic submission, not merely the
@@ -12234,7 +12234,7 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 }
 
-                                let mut inline_chat_submit = organization.and_then(Result::ok).map(str::to_owned);
+                                let mut inline_chat_submit = organization.and_then(Result::ok).map(|()| astra_prompts::memory_types::organize_memory_prompt());
                                 if let Some(plan_goal) = continuation.is_none().then(|| slash_plan_goal(&text)).flatten() {
                                     let before = capture_plan_mode_ui_snapshot(&state);
                                     crate::cli::slash::slash_plan::ensure_local_plan_mode(

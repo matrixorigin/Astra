@@ -78,16 +78,28 @@ Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
 background extraction queue or discovery scan.
 
+When the deferred catalog includes `memory` and has room after listing
+the tools, its session-stable footer carries the same short reminder as
+the selected and pinned tool. It asks for explicit lasting preferences and
+decisions, excluding one-off instructions and inferred traits. It starts no
+retrieval or write. A model can decide to use the tool while working.
+If the catalog is full, the reminder yields to tool names.
+
 The interactive client expands an explicit `/memory organize` request into
 one ordinary chat turn on the bound session. It uses the current model,
-context, grants and tool routes. The model is asked to compare durable
-lessons with compact topic matches, expand before correcting an exact
-record, preserve unrelated details and skip duplicates. It should leave
+context, grants and tool routes. The model is asked to reuse fresh results,
+otherwise recall compact matches by topic with `top_k=3`, expand truncated
+targets before correcting by ID, preserve unrelated details and skip
+duplicates. It should leave
 uncertain, temporary, previously forgotten or private material alone.
 These are instructions to the model. They do not grant permissions or
 guarantee that it will find every match. A failed or incomplete lookup
 is grounds to skip the affected change. No separate summary is stored.
-The client does not scan old chats or send the transcript a second time.
+The client does not scan old chats. One turn can involve several model
+requests, each with context and tool results. Selection, recall, expansion
+and writes can each add a round trip. A correction also attempts a safety
+snapshot and rechecks write access on the bound transport. The search size
+is guidance, not an overall cost limit.
 
 On the first turn of a fresh interactive chat, the runtime can read one
 account-level profile page before the first model request. This uses the same

@@ -4369,7 +4369,7 @@ async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
     assert_eq!(requests.len(), 2);
     assert_eq!(
         requests[1]["message"],
-        astra_prompts::memory_types::ORGANIZE_MEMORY
+        astra_prompts::memory_types::organize_memory_prompt()
     );
     mock.release_held_response();
     astra.wait_for_screen("organization completed", UI_TRANSITION_TIMEOUT, |screen| {

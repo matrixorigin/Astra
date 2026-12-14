@@ -476,7 +476,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "cursor",
                 "view",
             ][..],
-            "Recall by project/topic. scope is recall-only. Browse profile (cursor=next_cursor), expand by memory_id. Save lasting preferences as profile, project decisions with project in content, session notes as working. Avoid duplicates. Select full memory to merge corrections by ID or forget. Current instructions and verified facts win. Never store secrets.",
+            "scope is recall-only. Browse profile (cursor=next_cursor), expand by memory_id. Use profile for preferences, semantic for scoped decisions, working for session notes. Select full memory to update or forget. Current instructions and verified facts win.",
         ),
         "read_file" => (&["path", "start_line", "end_line", "outline"][..], "Read."),
         "list_dir" => (&["path", "depth"][..], "List."),
@@ -529,7 +529,14 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         _ => return schema,
     };
 
-    let description = description.to_owned();
+    let description = if name == "memory" {
+        format!(
+            "{} {description}",
+            astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION
+        )
+    } else {
+        description.to_owned()
+    };
     let Some(parameters) = function
         .get_mut("parameters")
         .and_then(Value::as_object_mut)
@@ -663,7 +670,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
     let description = if interactive_shell {
         format!("{description} stdin=true enables task_input; task_output observes running tasks.")
     } else {
-        description.to_string()
+        description
     };
     function.insert(
         "description".to_string(),

@@ -24363,6 +24363,15 @@ mod tests {
                 index == 0
             );
             assert_eq!(messages.contains("More preferences available"), index == 0);
+            let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
+            // This must be visible before tool selection, even with no saved
+            // profile or when the optional opening read fails.
+            assert_eq!(
+                messages.matches(cue).count(),
+                usize::from(index != 2),
+                "request {index}"
+            );
+            assert!(!requests[index].body["tools"].to_string().contains(cue));
             assert_eq!(
                 messages.contains("Astra reviews: check the rollout plan."),
                 index == 0
