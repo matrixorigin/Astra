@@ -74,9 +74,11 @@ arrives. If the decoder confirms EOF before delivery, the turn can use its
 existing single recovery round with the retained conversation and tool results.
 The interrupted physical attempt retains its unknown delivery status. An early
 `[DONE]` marker is reported as `done_before_terminal` and does not qualify as
-clean EOF. An interrupted stream that stops the run records the recovery
-decision in the interruption reason. Partial tool arguments never grant
-execution authority.
+clean EOF. When a transport, idle, deadline or server failure stops the run,
+the interruption reason and the failed terminal's `recovery_block` report why recovery stopped.
+The original error kind stays authoritative on both live and replayed terminals.
+A deadline before response headers carries no provider response evidence.
+Partial tool arguments never grant execution authority.
 
 Responses stream rejections settle the physical attempt without replaying it.
 For direct Responses streams, a typed temporary server failure in an `error`

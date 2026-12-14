@@ -919,6 +919,7 @@ async fn responses_without_public_output_get_one_bounded_request_with_no_fake_hi
         } else {
             assert!(outcome.is_err());
             assert_eq!(state.interruption.as_ref().unwrap().reason.as_deref(), Some("recovery_exhausted"));
+            crate::server::run::lifecycle::tests::assert_exhausted_stream_terminal(outcome, &state);
             assert!(
                 state
                     .interruption

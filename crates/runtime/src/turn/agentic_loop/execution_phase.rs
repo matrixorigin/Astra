@@ -2614,33 +2614,28 @@ fn partial_allows_provider_recovery(details: &serde_json::Value) -> bool {
 fn schedule_safe_provider_recovery(
     state: &mut AgenticLoopState,
     error: &astra_core::ClassifiedError,
-) -> Result<(), &'static str> {
+) -> Result<(), astra_core::error_kind::ProviderRecoveryBlock> {
+    use astra_core::error_kind::ProviderRecoveryBlock::*;
+    if !error.kind.allows_provider_recovery() {
+        return Err(MissingRecoveryEvidence);
+    }
     if state.remaining_turns == 0 {
-        return Err("no_turns_remaining");
+        return Err(NoTurnsRemaining);
     }
     if state.provider_adaptation.safe_recovery_attempted {
-        return Err("recovery_exhausted");
-    }
-    if !matches!(
-        error.kind,
-        astra_core::ErrorKind::ProviderDeadline
-            | astra_core::ErrorKind::StreamTransport
-            | astra_core::ErrorKind::StreamIdle
-            | astra_core::ErrorKind::ServerError
-    ) {
-        return Err("ineligible_error");
+        return Err(RecoveryExhausted);
     }
     let details = error
         .details_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .filter(serde_json::Value::is_object)
-        .ok_or("missing_stream_evidence")?;
+        .ok_or(MissingStreamEvidence)?;
     if details["stream_failure_reason"] == "done_before_terminal" {
-        return Err("done_before_terminal");
+        return Err(DoneBeforeTerminal);
     }
     if !partial_allows_provider_recovery(&details) {
-        return Err("output_or_uncertain_delivery");
+        return Err(OutputOrUncertainDelivery);
     }
     let observed_provisional_reasoning = details["partial_reasoning"]
         .as_str()
@@ -2689,12 +2684,12 @@ fn schedule_safe_provider_recovery(
                 && details["partial_reasoning"].is_string()
                 && details["tool_calls"].is_array())
         {
-            return Err("invalid_partial_evidence");
+            return Err(InvalidPartialEvidence);
         }
         clean_eof || (has_partial && (observed_provisional_reasoning || acknowledged))
     };
     if !recovery_evidence {
-        return Err("missing_recovery_evidence");
+        return Err(MissingRecoveryEvidence);
     }
 
     state.provider_adaptation.safe_recovery_attempted = true;
@@ -3975,15 +3970,9 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
     let retain_text_only_for_tool_admission = turn_result
         .as_ref()
         .is_ok_and(|result| result.accum.has_tool_calls || !result.accum.tool_calls.is_empty());
-    let provider_recovery_pending = turn_result.as_ref().is_err_and(|error| {
-        matches!(
-            error.kind,
-            astra_core::ErrorKind::ProviderDeadline
-                | astra_core::ErrorKind::StreamTransport
-                | astra_core::ErrorKind::StreamIdle
-                | astra_core::ErrorKind::ServerError
-        )
-    });
+    let provider_recovery_pending = turn_result
+        .as_ref()
+        .is_err_and(|error| error.kind.allows_provider_recovery());
     // Capture the current-round typed candidate. It remains live until every
     // terminal guard accepts the prose or an authoritative Work/user-intent
     // fact revokes it; merely receiving non-empty prose is not consumption.
@@ -4202,13 +4191,17 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 record_direct_llm_error_state(state, &error);
                 return Err(error);
             }
-            let recovery_block = match schedule_safe_provider_recovery(state, &error) {
-                Err(reason) => reason,
-                Ok(()) => {
-                    host.on_provider_recovery(state, error.kind);
-                    state.step_recorder.end_turn(false);
-                    return Ok(TurnExecutionControl::ContinueLoop);
+            let recovery_block = if provider_recovery_pending {
+                match schedule_safe_provider_recovery(state, &error) {
+                    Err(reason) => Some(reason),
+                    Ok(()) => {
+                        host.on_provider_recovery(state, error.kind);
+                        state.step_recorder.end_turn(false);
+                        return Ok(TurnExecutionControl::ContinueLoop);
+                    }
                 }
+            } else {
+                None
             };
             // The client reserves inference-ledger settlement inside the run
             // work slice. Its deadline may therefore leave a whole second of
@@ -4245,25 +4238,29 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 state.step_recorder.end_turn(false);
                 return Ok(TurnExecutionControl::Return(AgenticLoopOutcome::Completed));
             }
-            if let Some(details) = error
+            let mut details = error
                 .details_json
                 .as_deref()
                 .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                && let Some(text) = details
-                    .get("partial_full_text")
-                    .and_then(serde_json::Value::as_str)
-            {
+                .filter(serde_json::Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            if let Some(text) = details["partial_full_text"].as_str() {
                 preserve_failed_provider_text(state, text, state.current_model_item_id.clone());
             }
             record_direct_llm_error_state(state, &error);
-            if error.kind == astra_core::ErrorKind::StreamTransport
-                && let Some(record) = state.interruption.as_mut()
-                && record.reason.is_none()
-            {
-                record.reason = Some(recovery_block.into());
+            if let Some(block) = recovery_block {
+                details["recovery_block"] = serde_json::json!(block);
+                if let Some(record) = state.interruption.as_mut()
+                    && record.reason.is_none()
+                    && astra_turn_core::interruption::interruption_from_error_kind(error.kind)
+                        .is_some_and(|(kind, _)| record.kind == kind)
+                {
+                    record.reason = details["recovery_block"].as_str().map(str::to_owned);
+                }
                 tracing::warn!(target: "astra::provider_recovery",
-                    round = state.current_round_index, reason = recovery_block,
-                    "stream interrupted without automatic recovery");
+                    round = state.current_round_index, reason = ?block,
+                    "provider failure without automatic recovery");
+                return Err(error.with_details_json(details.to_string()));
             }
             return Err(error);
         }
@@ -13839,24 +13836,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unrecoverable_server_error_clears_text_only_authority() {
-        for (stream_before_output, already_attempted) in [(false, false), (true, true)] {
+    async fn blocked_recovery_preserves_the_decision_and_clears_text_only_authority() {
+        use astra_core::ErrorKind;
+        for (kind, already_attempted, reason) in [
+            (
+                ErrorKind::ServerError,
+                false,
+                "output_or_uncertain_delivery",
+            ),
+            (ErrorKind::ServerError, true, "recovery_exhausted"),
+            (ErrorKind::StreamIdle, true, "recovery_exhausted"),
+            (ErrorKind::ProviderDeadline, true, "recovery_exhausted"),
+            (ErrorKind::StreamTransport, true, "recovery_exhausted"),
+        ] {
             let mut state = make_state();
             state.remaining_turns = 3;
             state.hooks.completion_settlement.text_only = true;
             state.provider_adaptation.safe_recovery_attempted = already_attempted;
             let mut host = DirectErrorHost::new(
-                astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::ServerError,
-                    "provider failure",
-                )
-                .with_details_json(
+                astra_core::ClassifiedError::new(kind, "provider failure").with_details_json(
                     serde_json::json!({
                         "source": "responses",
                         "code": "server_error",
                         "provider_response_observed": true,
                         "stream_failure_reason": "provider_error_event",
-                        "stream_before_output": stream_before_output
+                        "stream_before_output": already_attempted
                     })
                     .to_string(),
                 ),
@@ -13864,7 +13868,16 @@ mod tests {
 
             let result = execute_turn_and_ingest_phase(&mut host, &mut state, 0, prep(true)).await;
 
-            assert!(result.is_err());
+            let Err(error) = result else {
+                panic!("expected failed turn")
+            };
+            assert_eq!(error.kind, kind);
+            assert_eq!(
+                state.interruption.as_ref().unwrap().reason.as_deref(),
+                Some(reason)
+            );
+            let metadata = astra_services::models::ModelErrorMetadata::from_error(&error).unwrap();
+            assert_eq!(metadata.wire_fields()["recovery_block"], reason);
             assert!(!state.hooks.completion_settlement.text_only);
             assert!(!state.provider_adaptation.safe_recovery_pending);
         }
@@ -13956,7 +13969,7 @@ mod tests {
             state.remaining_turns = 0;
             assert_eq!(
                 schedule_safe_provider_recovery(&mut state, &error),
-                Err("no_turns_remaining")
+                Err(astra_core::error_kind::ProviderRecoveryBlock::NoTurnsRemaining)
             );
             state.remaining_turns = 3;
             assert_eq!(
@@ -13968,7 +13981,7 @@ mod tests {
             if expected {
                 assert_eq!(
                     schedule_safe_provider_recovery(&mut state, &error),
-                    Err("recovery_exhausted")
+                    Err(astra_core::error_kind::ProviderRecoveryBlock::RecoveryExhausted)
                 );
             }
         }

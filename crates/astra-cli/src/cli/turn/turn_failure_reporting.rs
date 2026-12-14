@@ -263,10 +263,23 @@ fn stopped_model_stream(failure: &crate::TurnFailure) -> Option<String> {
         message.push_str("\nCheck prior tool results before repeating any actions.");
     }
     message.push('\n');
-    message.push_str(terminal.interruption.as_ref().map_or(
-        "Ask Astra to continue in this session. If it keeps happening, try another model.",
-        |interruption| interruption.user_message.as_str(),
-    ));
+    use astra_core::error_kind::ProviderRecoveryBlock;
+    message.push_str(match terminal.recovery_block {
+        Some(ProviderRecoveryBlock::RecoveryExhausted) => {
+            "Astra already tried to recover once. Continue in this session or try another model."
+        }
+        Some(ProviderRecoveryBlock::NoTurnsRemaining) => {
+            "No turns remained for automatic recovery. Continue in this session."
+        }
+        Some(ProviderRecoveryBlock::OutputOrUncertainDelivery) => {
+            "Astra could not rule out partial output. Review it before continuing in this session."
+        }
+        Some(ProviderRecoveryBlock::DoneBeforeTerminal) => {
+            "The provider ended the stream before confirming completion. Continue in this session."
+        }
+        Some(_) => "Astra could not confirm that retrying was safe. Continue in this session.",
+        None => "Ask Astra to continue in this session. If it keeps happening, try another model.",
+    });
     message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
     message.push_str(&failure.error);
     Some(message)
@@ -501,23 +514,18 @@ mod tests {
 
     #[test]
     fn stopped_stream_preserves_diagnostics_and_uses_only_confirmed_tool_counts() {
-        use astra_turn_core::chat_turn_sse_dispatch::{
-            DurableRunTerminal, DurableRunTerminalStatus,
-        };
+        use astra_turn_core::chat_turn_sse_dispatch::durable_run_terminal_from_event;
+        let event = astra_services::runs::transform_run_event_for_client(serde_json::json!({
+            "event_type":"run_finished",
+            "data":{"run_id":"run-1","status":"failed","owner_generation":1,"error_kind":"stream_transport",
+                "source":"provider_response","stream_failure_reason":"eof_before_terminal",
+                "recovery_block":"recovery_exhausted"}
+        }));
         let mut failure = crate::TurnFailure {
             error: "[stream_transport] model stream ended (request_id=req_test)".into(),
             partial: crate::PartialTurnData {
                 run_id: Some("run-1".into()),
-                observed_run_terminal: Some(DurableRunTerminal {
-                    run_id: "run-1".into(),
-                    status: DurableRunTerminalStatus::Failed,
-                    error_kind: Some(astra_core::ErrorKind::StreamTransport),
-                    error: None,
-                    owner_generation: None,
-                    last_request_context: None,
-                    canonical_context_cursor: None,
-                    interruption: None,
-                }),
+                observed_run_terminal: durable_run_terminal_from_event(&event).unwrap(),
                 tool_calls_count: 68,
                 tool_outcomes: Some(session_journal::ToolOutcomeSummary {
                     requested: 68,
@@ -532,7 +540,7 @@ mod tests {
         let message = super::stopped_model_stream(&failure).unwrap();
         assert!(message.contains("run stopped"));
         assert!(message.contains("64 succeeded · 4 failed · 0 unconfirmed"));
-        assert!(message.contains("continue in this session"));
+        assert!(message.contains("already tried to recover once"));
         assert!(message.ends_with(&failure.error));
         let tools = failure.partial.tool_outcomes.as_mut().unwrap();
         tools.started_unknown = 1;
