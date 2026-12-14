@@ -1546,6 +1546,36 @@ steps:
     }
 
     #[test]
+    fn compaction_pilot_requires_three_summary_rewrites() {
+        use crate::criteria::{Criterion, evaluate_deterministic_with_session};
+        use crate::runner::RunOutcome;
+        use crate::session_capture::{JournalEvent, SessionCapture};
+
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/compaction/session_evidence.yaml");
+        let case = Case::from_path(&path).unwrap();
+        let check = case.criteria.iter().find(|c| matches!(c, Criterion::SessionEventCount { event_type, .. } if event_type == "CompactionFired")).unwrap();
+        let mut session = SessionCapture::default();
+        for (kind, expected) in [
+            ("pressure_warning", false),
+            ("pre_turn_summary", false),
+            ("pre_turn_summary", false),
+            ("pre_turn_summary", true),
+        ] {
+            session.events.push(JournalEvent {
+                event_type: "CompactionFired".into(),
+                raw: serde_json::json!({"payload":{"kind":kind}}),
+            });
+            let results = evaluate_deterministic_with_session(
+                std::slice::from_ref(check),
+                &RunOutcome::new("fixture"),
+                Some(&session),
+            );
+            assert_eq!(results[0].passed, expected);
+        }
+    }
+
+    #[test]
     fn ordinary_tool_cases_do_not_claim_compaction() {
         fn claims_compaction(criterion: &crate::criteria::Criterion) -> bool {
             match criterion {

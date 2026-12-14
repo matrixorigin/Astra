@@ -105,6 +105,32 @@ existing durable context-history artifact owner replace history; request-time
 and final-wire fallback preserve unique evidence when those owners cannot make
 a useful replacement.
 
+### Recovery after a semantic summary
+
+Manual, pre-turn and request-time summaries use the same session history reader.
+The model supplies the topic guide, including decision rationale, corrections,
+temporary exceptions, confirmed actions and pending work. The runtime supplies
+the link. It reuses the admitted immutable manifest when it covers the removed
+prefix. Otherwise, with a current reader, it can save one bounded public snapshot
+after checking that the linked replacement still saves tokens. This optional
+write has a two-second timeout within the execution deadline. Ordinary turns
+perform no archive queries or additional inference.
+
+The source includes the preceding summary. A new link therefore replaces the
+old reference list. Follow links in earlier summaries with authorized, paged
+`introspect` reads when important details are missing. Each read checks the
+current owner and session. Historical approvals cannot authorize actions.
+Check current run and tool records before acting on an old receipt. Report gaps
+when a read fails and avoid repeating actions to reconstruct a result.
+
+If the reader, storage or link budget is unavailable, a useful summary can
+still carry the previous references. Details omitted from that summary may
+be unrecoverable. Memoria is independent of this path. The stable system
+prefix is unchanged. The summary and recovery guidance use the existing
+history and volatile context placements.
+
+### Artifact fallback under pressure
+
 The pre-turn owner uses the session-scoped database history artifact and its
 admitted introspection reader. Server-local per-tool microcompaction files are
 not a canonical cross-instance recovery contract. Automatic artifact storage requires

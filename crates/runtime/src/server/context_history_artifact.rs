@@ -11,6 +11,50 @@ use serde_json::Value;
 
 pub(crate) const SOURCE_HISTORY_BYTES: u64 = astra_turn_types::MAX_CONTEXT_HISTORY_BYTES as u64;
 
+/// A manifest is sufficient only while it still covers the removed prefix.
+/// Otherwise capture the public conversation, including the live tail that
+/// earlier duplicate references can point into.
+pub(crate) struct HistorySource {
+    pub handle: String,
+    pub snapshot: Option<(String, ContextHistoryArtifactV1)>,
+}
+
+pub(crate) fn prepare_source(
+    state: &crate::turn::agentic_loop::host::AgenticLoopState,
+    permit: &crate::turn::canonical_commit::CanonicalRewritePermit,
+    head: Option<&astra_turn_types::SessionContextHeadV1>,
+    count: usize,
+) -> Option<HistorySource> {
+    let session = state.current_session_id.as_deref()?;
+    let proof = state.canonical_rewrite_proof()?;
+    if let Some(head) = head
+        && let Some(len) = proof.unchanged_durable_prefix(permit)
+        && count <= len
+        && head.key.session_id == session
+        && head.latest_manifest_root == proof.base_manifest_root()
+        && head.total_canonical_bytes <= SOURCE_HISTORY_BYTES
+        && let Ok((_, transcript)) = project_public_history(state.messages.get(..len)?)
+        && transcript.len() <= astra_turn_types::MAX_CONTEXT_HISTORY_BYTES
+    {
+        return Some(HistorySource {
+            handle: format!(
+                "{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{CONTEXT_HISTORY_MANIFEST_ID_PREFIX}{}",
+                head.latest_manifest_root
+            ),
+            snapshot: None,
+        });
+    }
+    let (size, transcript) = project_public_history(&state.messages).ok()?;
+    let history =
+        ContextHistoryArtifactV1::new(session, state.current_run_id.as_deref()?, size, transcript)
+            .ok()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    Some(HistorySource {
+        handle: format!("{CONTEXT_HISTORY_ARTIFACT_URI_PREFIX}{id}"),
+        snapshot: Some((id, history)),
+    })
+}
+
 pub(crate) fn manifest_history_root(handle: &str) -> Option<&str> {
     handle
         .strip_prefix(CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)?

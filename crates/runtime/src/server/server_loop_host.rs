@@ -1209,50 +1209,6 @@ fn pre_turn_summary_spill_count(messages: &[Value]) -> usize {
     })
 }
 
-fn apply_pre_turn_summary(
-    state: &mut AgenticLoopState,
-    pressure: f64,
-    kind: CompactionKind,
-    summary_text: String,
-    spill_count: usize,
-) -> Option<CompactionEvent> {
-    let max_tokens = state.max_turn_input_tokens;
-    let rewrite_permit = state
-        .begin_canonical_rewrite()
-        .filter(|permit| permit.is_valid())?;
-    let (candidate, sent_prefix) = crate::turn::cloud::compaction::prepare_conversation_summary(
-        &state.messages,
-        spill_count,
-        crate::turn::cloud::compaction::conversation_summary_message(spill_count, &summary_text),
-        state.pinned_tool_schema_tokens as usize,
-        max_tokens,
-        crate::prompts::measured_prompt_tokens_from_manifest(
-            state.last_llm_context_manifest_trace.as_ref(),
-        ),
-        state.last_request_message_count,
-    )?;
-    let tokens_freed = candidate.tokens_freed();
-    let tokens_before = candidate.tokens_before;
-    let messages_removed = candidate.messages_removed;
-    state.last_request_message_count = sent_prefix;
-    state.messages = candidate.messages;
-    state.prompt_measurement_current = false;
-    state.finish_canonical_rewrite(Some(rewrite_permit));
-    state.compact_tier_applied = CompactionTier::CompactHistory;
-    state.context_compression_triggered = true;
-
-    Some(CompactionEvent::new(
-        kind,
-        pressure,
-        tokens_freed,
-        tokens_before,
-        max_tokens,
-        messages_removed,
-        state.messages.len(),
-        vec!["llm_summary".to_string()],
-    ))
-}
-
 fn insert_event_fields(event: &mut Map<String, Value>, fields: &Map<String, Value>) {
     for (key, value) in fields {
         event.entry(key.clone()).or_insert_with(|| value.clone());
@@ -17639,6 +17595,177 @@ impl ServerAgenticLoopHost {
         .unwrap_or_default()
     }
 
+    fn history_reader_available(
+        &self,
+        state: &AgenticLoopState,
+        tools: &[Value],
+        config: &ResolvedTurnLlmConfig,
+    ) -> bool {
+        let Some(executor) = state.runtime_tool_executor.as_deref() else {
+            return false;
+        };
+        if executor.context_history_artifact_store().is_none() {
+            return false;
+        }
+        let admission = self.admission_for_current_binding(
+            "introspect",
+            &astra_runtime_env::ToolRegistry::builtins(),
+        );
+        admission.visible
+            && matches!(
+                admission.selected_route(),
+                ToolExecutionRouteKind::ServerControlPlane
+            )
+            && self.artifact_recovery_route(tools, state, config)
+                != crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable
+    }
+
+    async fn write_context_history(
+        &self,
+        state: &AgenticLoopState,
+        artifact_id: &str,
+        history: astra_turn_types::ContextHistoryArtifactV1,
+    ) -> Result<(), String> {
+        if history.session_id != self.session_id
+            || state.current_session_id.as_deref() != Some(self.session_id.as_str())
+        {
+            return Err("context history session ownership changed".into());
+        }
+        let store = state
+            .runtime_tool_executor
+            .as_deref()
+            .and_then(|executor| executor.context_history_artifact_store())
+            .ok_or("context history artifact writer is unavailable")?;
+        let persist = crate::server::context_history_artifact::persist(
+            store,
+            &self.user_id,
+            artifact_id,
+            history,
+        );
+        if let Some(budget) = self.execution_time_budget {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(budget.monotonic_deadline())) => Err("context history persistence reached the admitted execution deadline".into()),
+                result = persist => result,
+            }
+        } else {
+            persist.await
+        }
+    }
+
+    // Check the exact replacement (including its link) before any write.
+    // On archive failure retain the previous references and the original budget.
+    async fn prepare_summary<T>(
+        &self,
+        state: &AgenticLoopState,
+        permit: &crate::turn::canonical_commit::CanonicalRewritePermit,
+        archive_count: Option<usize>,
+        summary: &str,
+        prepare: impl Fn(&str) -> Option<T>,
+    ) -> Option<T> {
+        let cancelled = || {
+            request_llm_cancel(&state.cancellation).is_triggered()
+                || llm_cancel_for_state(state).is_triggered()
+                || state
+                    .cancellation
+                    .execution_lease_lost
+                    .as_ref()
+                    .is_some_and(|lost| lost.load(std::sync::atomic::Ordering::Acquire))
+        };
+        if cancelled() {
+            return None;
+        }
+        if let Some(count) = archive_count
+            && let Some(source) = super::context_history_artifact::prepare_source(
+                state,
+                permit,
+                self.admitted_context_history(),
+                count,
+            )
+            && let linked =
+                astra_turn_core::cloud_summary::link_summary_source(summary, &source.handle)
+            && crate::prompts::estimate_str_tokens(&linked)
+                <= crate::prompts::CompactConfig::default().summary_token_budget
+            && let Some(candidate) = prepare(&linked)
+        {
+            let Some((id, history)) = source.snapshot else {
+                return Some(candidate);
+            };
+            let written = tokio::select! {
+                biased;
+                _ = crate::turn::llm::client::wait_llm_cancel(request_llm_cancel(&state.cancellation)) => return None,
+                result = tokio::time::timeout(Duration::from_secs(2), self.write_context_history(state, &id, history)) => result,
+            };
+            if cancelled() {
+                return None;
+            }
+            if matches!(written, Ok(Ok(()))) {
+                return Some(candidate);
+            }
+            tracing::warn!("summary history archive unavailable");
+        }
+        prepare(summary)
+    }
+
+    async fn apply_pre_turn_summary(
+        &self,
+        state: &mut AgenticLoopState,
+        pressure: f64,
+        kind: CompactionKind,
+        summary_text: &str,
+        can_recover: bool,
+        spill_count: usize,
+    ) -> Option<CompactionEvent> {
+        let max_tokens = state.max_turn_input_tokens;
+        let rewrite_permit = state
+            .begin_canonical_rewrite()
+            .filter(|permit| permit.is_valid())?;
+        let (candidate, sent_prefix) = self
+            .prepare_summary(
+                state,
+                &rewrite_permit,
+                can_recover.then_some(spill_count),
+                summary_text,
+                |text| {
+                    crate::turn::cloud::compaction::prepare_conversation_summary(
+                        &state.messages,
+                        spill_count,
+                        crate::turn::cloud::compaction::conversation_summary_message(
+                            spill_count,
+                            text,
+                        ),
+                        state.pinned_tool_schema_tokens as usize,
+                        max_tokens,
+                        crate::prompts::measured_prompt_tokens_from_manifest(
+                            state.last_llm_context_manifest_trace.as_ref(),
+                        ),
+                        state.last_request_message_count,
+                    )
+                },
+            )
+            .await?;
+        let tokens_freed = candidate.tokens_freed();
+        let tokens_before = candidate.tokens_before;
+        let messages_removed = candidate.messages_removed;
+        state.last_request_message_count = sent_prefix;
+        state.messages = candidate.messages;
+        state.prompt_measurement_current = false;
+        state.finish_canonical_rewrite(Some(rewrite_permit));
+        state.compact_tier_applied = CompactionTier::CompactHistory;
+        state.context_compression_triggered = true;
+
+        Some(CompactionEvent::new(
+            kind,
+            pressure,
+            tokens_freed,
+            tokens_before,
+            max_tokens,
+            messages_removed,
+            state.messages.len(),
+            vec!["llm_summary".to_string()],
+        ))
+    }
+
     fn artifact_recovery_route(
         &self,
         wire_tools: &[Value],
@@ -18006,6 +18133,7 @@ impl ServerAgenticLoopHost {
         &self,
         state: &mut AgenticLoopState,
         messages: &[Value],
+        tools: &[Value],
         fixed_tokens: usize,
         tier: CompactionTier,
         llm_cfg: &ResolvedTurnLlmConfig,
@@ -18046,14 +18174,38 @@ impl ServerAgenticLoopHost {
         }
         // Admission owns canonical rewrite authority. Without a valid permit,
         // retain the request-local result and the existing WAL predecessor.
-        if let Some(candidate) = crate::turn::cloud::compaction::prepare_request_summary(
-            &state.messages,
-            messages,
-            &result,
-        ) && let Some(rewrite_permit) = state
-            .begin_canonical_rewrite()
-            .filter(|permit| permit.is_valid())
+        if let Some(summary) = result.history_summary.as_deref()
+            && let Some(rewrite_permit) = state
+                .begin_canonical_rewrite()
+                .filter(|permit| permit.is_valid())
         {
+            // Only the replaced prefix needs an archive. A pending suffix
+            // retained verbatim can still use the committed manifest.
+            let count = self
+                .history_reader_available(state, tools, llm_cfg)
+                .then(|| {
+                    let retained = state
+                        .messages
+                        .iter()
+                        .rev()
+                        .zip(result.messages.iter().rev())
+                        .take_while(|(old, new)| old == new)
+                        .count();
+                    state.messages.len() - retained
+                });
+            let Some(candidate) = self
+                .prepare_summary(state, &rewrite_permit, count, summary, |text| {
+                    crate::turn::cloud::compaction::prepare_request_summary(
+                        &state.messages,
+                        messages,
+                        &result,
+                        text,
+                    )
+                })
+                .await
+            else {
+                return (result, CompactionKind::WireAssembly);
+            };
             // Install only after all summary I/O and validation finish. Dropping
             // the future cannot install a partially generated representation.
             // The canonical WAL/terminal commit already persists this rewrite;
@@ -18082,6 +18234,7 @@ impl ServerAgenticLoopHost {
         &self,
         state: &mut AgenticLoopState,
         messages: &[Value],
+        tools: &[Value],
         fixed_tokens: usize,
         tier: CompactionTier,
         llm_cfg: &ResolvedTurnLlmConfig,
@@ -18089,7 +18242,7 @@ impl ServerAgenticLoopHost {
         let cancellation = state.cancellation.clone();
         tokio::select! {
             biased;
-            result = self.compact_messages_via_memoria(state, messages, fixed_tokens, tier, llm_cfg) => Ok(result),
+            result = self.compact_messages_via_memoria(state, messages, tools, fixed_tokens, tier, llm_cfg) => Ok(result),
             _ = crate::turn::llm::client::wait_llm_cancel(request_llm_cancel(&cancellation)) => {
                 Err(astra_core::ClassifiedError::new(
                     astra_core::ErrorKind::Cancelled,
@@ -18956,25 +19109,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         self.attest_messages(state, start, true);
     }
     fn context_history_artifacts_available(&self, state: &AgenticLoopState) -> bool {
-        let Some(executor) = state.runtime_tool_executor.as_deref() else {
-            return false;
-        };
-        if executor.context_history_artifact_store().is_none() {
-            return false;
-        }
-        let admission = self.admission_for_current_binding(
-            "introspect",
-            &astra_runtime_env::ToolRegistry::builtins(),
-        );
-        admission.visible
-            && matches!(
-                admission.selected_route(),
-                ToolExecutionRouteKind::ServerControlPlane
-            )
-            && self.resolved_llm_config.as_ref().is_some_and(|config| {
-                self.artifact_recovery_route(&self.last_turn_tool_schemas, state, config)
-                    != crate::turn::wire_assembly::ArtifactRecoveryRoute::Unavailable
-            })
+        self.resolved_llm_config.as_ref().is_some_and(|config| {
+            self.history_reader_available(state, &self.last_turn_tool_schemas, config)
+        })
     }
 
     fn admitted_context_history(&self) -> Option<&astra_turn_types::SessionContextHeadV1> {
@@ -18991,31 +19128,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         artifact_id: &str,
         history: astra_turn_types::ContextHistoryArtifactV1,
     ) -> Result<(), String> {
-        if history.session_id != self.session_id
-            || state.current_session_id.as_deref() != Some(self.session_id.as_str())
-        {
-            return Err("context history session ownership changed".into());
-        }
-        let store = state
-            .runtime_tool_executor
-            .as_deref()
-            .and_then(|executor| executor.context_history_artifact_store())
-            .ok_or("context history artifact writer is unavailable")?;
-        let persist = crate::server::context_history_artifact::persist(
-            store,
-            &self.user_id,
-            artifact_id,
-            history,
-        );
-        if let Some(budget) = self.execution_time_budget {
-            tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(budget.monotonic_deadline())) => Err("context history persistence reached the admitted execution deadline".into()),
-                result = persist => result,
-            }
-        } else {
-            persist.await
-        }
+        self.write_context_history(state, artifact_id, history)
+            .await
     }
 
     fn release_execution_capacity_for_wait(&mut self) {
@@ -20701,7 +20815,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             &final_pipeline_tool_schemas,
         );
         let (compact_result, compaction_kind) = match self
-            .compact_messages_for_request(state, &pipeline_messages, fixed_tokens, tier, &llm_cfg)
+            .compact_messages_for_request(state, &pipeline_messages, &final_pipeline_tool_schemas, fixed_tokens, tier, &llm_cfg)
             .await
         {
             Ok(result) => result,
@@ -22932,12 +23046,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         pressure: f64,
         kind: CompactionKind,
     ) -> Result<Option<CompactionEvent>, &'static str> {
-        if !state
+        state
             .begin_canonical_rewrite()
-            .is_some_and(|permit| permit.is_valid())
-        {
-            return Err("Context rewrite authority is unavailable.");
-        }
+            .filter(|permit| permit.is_valid())
+            .ok_or("Context rewrite authority is unavailable.")?;
         // Compaction is required to continue the current turn, not optional
         // auxiliary inference. Its client still uses normal admission.
         let spill_count = pre_turn_summary_spill_count(&state.messages);
@@ -23010,6 +23122,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // select a different schema prefix and defeat inline reuse.
             state.sticky_tool_schemas.clone()
         };
+        let can_recover = self.history_reader_available(state, &summary_tools, &config);
         let mut client = self
             .pre_turn_summary_client(&config, state, summary_tools, cache_capability)
             .ok_or("Context summary inference is unavailable.")?;
@@ -23041,7 +23154,16 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         .await;
         accounted_client.settle(state);
         if let Some(summary_text) = summary_text {
-            let event = apply_pre_turn_summary(state, pressure, kind, summary_text, spill_count);
+            let event = self
+                .apply_pre_turn_summary(
+                    state,
+                    pressure,
+                    kind,
+                    &summary_text,
+                    can_recover,
+                    spill_count,
+                )
+                .await;
             if event.is_none() {
                 tracing::warn!(
                     target: "astra::pre_turn_compaction",
@@ -39904,6 +40026,7 @@ mod tests {
 
     #[derive(Default)]
     struct CompactionMemoryFixture {
+        unavailable: bool,
         sessions: std::sync::Mutex<Vec<String>>,
     }
 
@@ -39924,6 +40047,11 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(session_id.unwrap().into());
+            if self.unavailable {
+                return Err(astra_memoria::MemoriaOperationError::Failed(
+                    "offline".into(),
+                ));
+            }
             Ok(Vec::new())
         }
     }
@@ -40130,6 +40258,7 @@ mod tests {
                         .compact_messages_via_memoria(
                             &mut state,
                             &pipeline.messages,
+                            &pipeline.tool_schemas,
                             fixed_tokens,
                             pipeline.tier,
                             &config,
@@ -40284,6 +40413,7 @@ mod tests {
                     .compact_messages_via_memoria(
                         &mut state,
                         &source,
+                        &[],
                         0,
                         CompactionTier::AggressivePrune,
                         &config,
@@ -40320,6 +40450,7 @@ mod tests {
                 .compact_messages_via_memoria(
                     &mut other_state,
                     &other_source,
+                    &[],
                     0,
                     CompactionTier::AggressivePrune,
                     &config,
@@ -40499,6 +40630,7 @@ mod tests {
                 .compact_messages_via_memoria(
                     &mut state,
                     &original,
+                    &[],
                     0,
                     CompactionTier::AggressivePrune,
                     &config,
@@ -40525,7 +40657,10 @@ mod tests {
             );
             assert!(
                 crate::turn::cloud::compaction::prepare_request_summary(
-                    &original, &original, &result,
+                    &original,
+                    &original,
+                    &result,
+                    result.history_summary.as_deref().unwrap(),
                 )
                 .is_some(),
                 "the fixture must offer a useful candidate that lacks rewrite authority",
@@ -40572,6 +40707,7 @@ mod tests {
             let mut call = Box::pin(host.compact_messages_via_memoria(
                 &mut state,
                 &original,
+                &[],
                 0,
                 CompactionTier::AggressivePrune,
                 &config,
@@ -40612,6 +40748,7 @@ mod tests {
             host.compact_messages_via_memoria(
                 &mut state,
                 &original,
+                &[],
                 0,
                 CompactionTier::AggressivePrune,
                 &config,
@@ -40658,6 +40795,7 @@ mod tests {
             host.compact_messages_for_request(
                 &mut state,
                 &original,
+                &[],
                 0,
                 CompactionTier::AggressivePrune,
                 &config
@@ -40673,11 +40811,96 @@ mod tests {
         assert!(!parent.is_cancelled());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn request_compaction_keeps_only_readable_links_when_services_fail() {
+        use crate::server::explain_analyze_artifact::tests::MemoryStore;
+        use astra_turn_core::cloud::history_summary::{
+            context_history_artifact_handles, history_summary_text,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = compaction_reuse_config(false);
+        for (blocked, denied) in [(false, false), (true, false), (false, true)] {
+            let memory = Arc::new(CompactionMemoryFixture {
+                unavailable: true,
+                ..Default::default()
+            });
+            let mut host = test_host_builder("owner", "session")
+                .with_memoria_client(Some(memory.clone()))
+                .build();
+            host.test_compaction_client = Some(Box::new(ContinuitySummaryClient {
+                requests: Default::default(),
+            }));
+            let store = Arc::new(MemoryStore {
+                block_persistence: blocked,
+                ..Default::default()
+            });
+            let mut state = create_test_state();
+            state.runtime_tool_executor = Some(Arc::new(
+                crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                    directory.path().to_path_buf(),
+                    "owner".into(),
+                    "session".into(),
+                    None,
+                    None,
+                )
+                .with_test_session_artifact_store(store.clone()),
+            ));
+            state.current_session_id = Some("session".into());
+            state.current_run_id = Some("run".into());
+            state.max_turn_input_tokens = 28_000;
+            if denied {
+                state.restricted_tools.insert("introspect".into());
+            }
+            let prior = format!(
+                "{}{}",
+                astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX,
+                uuid::Uuid::new_v4()
+            );
+            let source = compaction_reuse_history(&format!("{CONTINUITY_FACT} {prior}"), 0);
+            state.messages.clone_from(&source);
+            state.initialize_canonical_rewrite_proof(
+                &source,
+                &astra_turn_types::canonical_conversation_root(&source),
+                0,
+            );
+            let tools = [
+                json!({"type":"function","function":{"name":"introspect","parameters":{"type":"object"}}}),
+            ];
+            let (_, kind) = host
+                .compact_messages_via_memoria(
+                    &mut state,
+                    &source,
+                    &tools,
+                    0,
+                    CompactionTier::AggressivePrune,
+                    &config,
+                )
+                .await;
+            assert_eq!(kind, CompactionKind::PreTurnSummary);
+            assert_eq!(memory.sessions.lock().unwrap().len(), 1);
+            let summary = state
+                .messages
+                .iter()
+                .find_map(history_summary_text)
+                .unwrap();
+            let links: Vec<_> = context_history_artifact_handles(summary).collect();
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0] == prior, blocked || denied);
+            assert_eq!(
+                store.artifacts.lock().unwrap().len(),
+                usize::from(!blocked && !denied)
+            );
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
     async fn pre_turn_summary_continuity_survives_three_generations_and_resume() {
+        use crate::server::context_history_artifact::resolve_request;
         use crate::turn::agentic_loop::host::AgenticLoopHost;
         use astra_turn_core::cache_placement::{CacheCapability, VolatilePlacement};
+        use astra_turn_core::cloud::history_summary::context_history_artifact_handles;
         use astra_turn_core::cloud::history_summary::{
             HISTORY_SUMMARY_FIELD, history_summary_text,
         };
@@ -40710,7 +40933,41 @@ mod tests {
                 json!({"role":"assistant", "content":"Acknowledged"}),
             ];
 
+            let store =
+                Arc::new(crate::server::explain_analyze_artifact::tests::MemoryStore::default());
+            let directory = tempfile::tempdir().unwrap();
+            let executor = Arc::new(
+                crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                    directory.path().to_path_buf(),
+                    "summary-owner".into(),
+                    "summary-session".into(),
+                    None,
+                    None,
+                )
+                .with_test_session_artifact_store(store.clone()),
+            );
+            let receipt = uuid::Uuid::new_v4().to_string();
+            let reason = format!("Rejected polling due to quota {}", uuid::Uuid::new_v4());
+            state.messages.extend([
+                json!({"role":"assistant","content":reason, "tool_calls":[{"id":"submit","type":"function","function":{"name":"submit_job","arguments":"{}"}}]}),
+                json!({"role":"tool","tool_call_id":"submit","content":format!("Job submitted once, receipt {receipt}")}),
+                json!({"role":"assistant","content":"Submission confirmed"}),
+            ]);
             for generation in 0..3 {
+                state.current_session_id = Some("summary-session".into());
+                state.current_run_id = Some(format!("run-{generation}"));
+                state.runtime_tool_executor = Some(executor.clone());
+                state.sticky_tool_schemas = vec![
+                    json!({"type":"function","function":{"name":"introspect","parameters":{"type":"object"}}}),
+                ];
+                let new_start = if generation == 0 {
+                    0
+                } else {
+                    state.messages.len()
+                };
+                if generation == 1 {
+                    state.messages.push(json!({"role":"user","content":"Correction: require push notifications. Allow polling only for this dry run. Pending: verify delivery."}));
+                }
                 state.compact_tier_applied = CompactionTier::Normal;
                 for round in 0..6 {
                     let id = format!("summary-{generation}-{round}");
@@ -40721,6 +40978,7 @@ mod tests {
                         json!({"role":"assistant", "content":"Decision based on evidence"}),
                     ]);
                 }
+                host.attest_messages(&mut state, new_start, false);
                 let active_control = format!("ACTIVE_RUNTIME_AUTHORITY_SENTINEL_{generation}");
                 let authority =
                     crate::turn::wire_assembly::required_append_only_runtime_authority_message(
@@ -40744,7 +41002,7 @@ mod tests {
                     requests: requests.clone(),
                 }));
                 let event = host
-                    .maybe_pre_turn_compact(&mut state, 0.95, CompactionKind::PreTurnSummary)
+                    .maybe_pre_turn_compact(&mut state, 0.95, if generation == 1 { CompactionKind::Manual } else { CompactionKind::PreTurnSummary })
                     .await
                     .unwrap()
                     .unwrap_or_else(|| panic!(
@@ -40752,6 +41010,17 @@ mod tests {
                         requests.lock().unwrap().len(),
                     ));
                 assert!(event.tokens_freed > 0);
+                assert_eq!(
+                    context_history_artifact_handles(
+                        state
+                            .messages
+                            .iter()
+                            .find_map(history_summary_text)
+                            .unwrap()
+                    )
+                    .count(),
+                    1
+                );
                 assert_eq!(event.tokens_before - event.tokens_after, event.tokens_freed);
                 assert!(state.messages.ends_with(&suffix));
                 assert!(
@@ -40833,12 +41102,47 @@ mod tests {
                 state.max_turn_input_tokens = 100_000;
                 state.messages = restored;
             }
+            state.messages.push(json!({"role":"user","content":"Why was the first proposal rejected? What remains to do? Was the job submitted?"}));
+            let resumed = serde_json::to_string(&state.messages).unwrap();
+            assert!(!resumed.contains(&reason) && !resumed.contains(&receipt));
+            assert!(resumed.contains("require push notifications. Allow polling only for this dry run. Pending: verify delivery."));
+            let mut link = context_history_artifact_handles(&resumed)
+                .next()
+                .unwrap()
+                .to_owned();
+            for depth in 0..3 {
+                let args = json!({"artifact":link,"offset":0,"max_bytes":65536});
+                assert!(
+                    resolve_request(Some(store.as_ref()), "summary-owner", "foreign", &args)
+                        .await
+                        .is_err()
+                );
+                let result = executor.execute_with_metadata("introspect", &args).await;
+                assert!(!result.is_error, "{}", result.output);
+                let page = result.output;
+                if depth == 2 {
+                    assert!(page.contains(&reason) && page.contains(&receipt));
+                    assert_eq!(page.matches("submit_job").count(), 1);
+                } else {
+                    assert!(!page.contains(&receipt));
+                    link = context_history_artifact_handles(&page)
+                        .find(|h| *h != link)
+                        .unwrap()
+                        .to_owned();
+                }
+            }
+            assert_eq!(store.artifacts.lock().unwrap().len(), 3);
+            store.artifacts.lock().unwrap().clear();
+            let missing = executor
+                .execute_with_metadata("introspect", &json!({"artifact":link}))
+                .await;
+            assert!(missing.is_error && !missing.output.contains(&receipt));
             assert_eq!(requests.lock().unwrap().len(), 3);
         }
     }
 
-    #[test]
-    fn pre_turn_summary_event_matches_the_applied_state_mutation() {
+    #[tokio::test]
+    async fn pre_turn_summary_event_matches_the_applied_state_mutation() {
         let mut state = create_test_state();
         state.max_turn_input_tokens = 20_000;
         state.pinned_tool_schema_tokens = 17;
@@ -40864,14 +41168,18 @@ mod tests {
         .1;
 
         let spill_count = pre_turn_summary_spill_count(&state.messages);
-        let event = apply_pre_turn_summary(
-            &mut state,
-            0.82,
-            CompactionKind::PreTurnSummary,
-            "Preserve the structured facts and continue.".to_string(),
-            spill_count,
-        )
-        .expect("summary must reduce the spilled prefix");
+        let event = test_host_builder("owner", "session")
+            .build()
+            .apply_pre_turn_summary(
+                &mut state,
+                0.82,
+                CompactionKind::PreTurnSummary,
+                "Preserve the structured facts and continue.",
+                false,
+                spill_count,
+            )
+            .await
+            .expect("summary must reduce the spilled prefix");
         let tokens_after = crate::turn::agentic_loop::lifecycle::estimate_context_pressure(
             &state.messages,
             state.pinned_tool_schema_tokens as usize,
@@ -40904,8 +41212,8 @@ mod tests {
         assert!(!packs.is_empty());
     }
 
-    #[test]
-    fn pre_turn_summary_rebases_sent_prefix_before_microcompaction() {
+    #[tokio::test]
+    async fn pre_turn_summary_rebases_sent_prefix_before_microcompaction() {
         let mut state = create_test_state();
         state.max_turn_input_tokens = 20_000;
         for index in 0..4 {
@@ -40941,14 +41249,18 @@ mod tests {
         let old_prefix = state.last_request_message_count.unwrap();
         let spill = pre_turn_summary_spill_count(&state.messages);
         assert!(spill > 0 && spill < old_prefix);
-        apply_pre_turn_summary(
-            &mut state,
-            0.9,
-            CompactionKind::PreTurnSummary,
-            "summary".into(),
-            spill,
-        )
-        .unwrap();
+        test_host_builder("owner", "session")
+            .build()
+            .apply_pre_turn_summary(
+                &mut state,
+                0.9,
+                CompactionKind::PreTurnSummary,
+                "summary",
+                false,
+                spill,
+            )
+            .await
+            .unwrap();
         let new_prefix = state.last_request_message_count.unwrap();
         assert!(new_prefix < old_prefix);
 
@@ -40974,8 +41286,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn pre_turn_summary_preserves_the_active_user_and_control() {
+    #[tokio::test]
+    async fn pre_turn_summary_preserves_the_active_user_and_control() {
         let mut state = create_test_state();
         state.max_turn_input_tokens = 20_000;
         state.messages = vec![json!({"role": "user", "content": "long active work"})];
@@ -41001,14 +41313,18 @@ mod tests {
         );
 
         let spill_count = pre_turn_summary_spill_count(&state.messages);
-        let event = apply_pre_turn_summary(
-            &mut state,
-            0.95,
-            CompactionKind::PreTurnSummary,
-            "summary".to_string(),
-            spill_count,
-        )
-        .expect("completed work within a long user turn can be summarized");
+        let event = test_host_builder("owner", "session")
+            .build()
+            .apply_pre_turn_summary(
+                &mut state,
+                0.95,
+                CompactionKind::PreTurnSummary,
+                "summary",
+                false,
+                spill_count,
+            )
+            .await
+            .expect("completed work within a long user turn can be summarized");
         assert!(event.messages_removed > 0);
         assert_eq!(
             state.messages.first().unwrap()["content"],
@@ -41017,8 +41333,8 @@ mod tests {
         assert_eq!(state.messages.last(), Some(&active_control));
     }
 
-    #[test]
-    fn pre_turn_summary_rejects_a_summary_that_does_not_reduce_tokens() {
+    #[tokio::test]
+    async fn pre_turn_summary_rejects_a_summary_that_does_not_reduce_tokens() {
         let mut state = create_test_state();
         state.max_turn_input_tokens = 20_000;
         state.messages.push(
@@ -41042,14 +41358,18 @@ mod tests {
         assert!(spill_count > 0);
 
         assert!(
-            apply_pre_turn_summary(
-                &mut state,
-                0.9,
-                CompactionKind::PreTurnSummary,
-                "oversized ".repeat(2_000),
-                spill_count,
-            )
-            .is_none()
+            test_host_builder("owner", "session")
+                .build()
+                .apply_pre_turn_summary(
+                    &mut state,
+                    0.9,
+                    CompactionKind::PreTurnSummary,
+                    &"oversized ".repeat(2_000),
+                    false,
+                    spill_count,
+                )
+                .await
+                .is_none()
         );
         assert_eq!(state.messages, before);
         assert_eq!(state.compact_tier_applied, CompactionTier::Normal);

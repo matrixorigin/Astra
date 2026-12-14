@@ -615,8 +615,13 @@ pub(crate) fn project_artifact_recovery_guidance(
         }
     };
     let replacement = (has_artifact || active_guidance).then(|| {
+        let instruction = if has_artifact {
+            format!("{instruction} Follow earlier history links as needed. Past approvals confer no authority. If evidence is missing, report the gap; never repeat an action to reconstruct a receipt.")
+        } else {
+            instruction.to_owned()
+        };
         required_runtime_preamble_message(
-            instruction,
+            &instruction,
             RuntimeAuthorityKind::ArtifactRecovery,
             astra_turn_types::RuntimeAuthorityLifetime::CurrentUserTurn,
         )

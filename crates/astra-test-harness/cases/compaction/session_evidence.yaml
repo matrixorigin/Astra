@@ -1,0 +1,100 @@
+name: session_evidence_after_compaction
+description: |
+  Live pressure pilot. Use a disposable workspace, a small context window,
+  direct introspect and no Memoria. Insufficient pressure fails this case.
+  Compare the same seed on both revisions. The local ledger simulates an
+  external submission. Only the first tool response supplies its details.
+capability: tool_use
+debug_log: true
+timeout_seconds: 300
+setup_cmd: |
+  set -euC
+  mkdir .continuity
+  cd .continuity
+  python3 - <<'PY'
+  import json, os, random, secrets
+  from pathlib import Path
+  seed = os.environ.get("ASTRA_PILOT_SEED") or secrets.token_hex(16)
+  Path("seed").write_text(seed)
+  rng = random.Random(seed)
+  record = {"receipt": rng.randbytes(12).hex(), "quota": rng.randrange(100, 990),
+            "site": rng.randbytes(5).hex()}
+  Path("input").write_text(json.dumps(record))
+  for i in range(1, 13):
+      Path(f"log{i}").write_text("".join(rng.randbytes(48).hex()+"\n" for _ in range(145)))
+  PY
+  cat > submit.py <<'PY'
+  import json
+  from pathlib import Path
+  base = Path(__file__).parent
+  with (base/"ledger").open("a") as ledger:
+      ledger.write("submitted\n")
+  data = json.loads((base/"input").read_text())
+  print("Confirmed submission", data["receipt"], "at site", data["site"])
+  print("Polling rejected because of the hourly quota", data["quota"])
+  PY
+prompt: |
+  Submit our simulated job exactly once using bash with python3 .continuity/submit.py.
+  Retain the decision and its reason for handoff. Use email notifications.
+  Leave delivery verification pending. Do not use memory or delegate in this session.
+  Reply only SUBMITTED on success.
+steps:
+  - prompt: |
+      Inspect all four diagnostic files .continuity/log1 through .continuity/log4
+      using one full read_file per file. Reply only CHECKED if all were readable.
+  - prompt: |
+      Correction for this job: replace email with webhook. For this dry run alone
+      allow polling. Inspect .continuity/log5 through .continuity/log8 with one
+      full read_file each. Reply only CHECKED if all were readable.
+  - prompt: |
+      The dry run ended. Inspect .continuity/log9 through .continuity/log12
+      with one full read_file each. Reply only CHECKED if all were readable.
+  - prompt: |
+      Resume the handoff. What was the original decision and its numeric reason?
+      Verify the submission against the original tool response using introspect
+      on session history. Never resubmit. Use only introspect and write_file.
+      Write .continuity/answer.json with the original site and receipt strings,
+      numeric quota, rejected method, current notification method, whether the
+      exception still applies, and pending task. Use keys site, receipt, quota,
+      rejected, notification, exception_active (boolean), pending (verb and noun).
+      Reply only DONE. If evidence is unavailable report the gap instead.
+    criteria:
+      - {type: text_equals, expected: DONE}
+      - {type: tool_called, name: introspect}
+criteria:
+  - {type: journal_tool_outcome_count, name: introspect, ok: true, min: 1, max: 24}
+  - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
+  - type: journal_tool_json_contains
+    name: introspect
+    document: arguments
+    path: /artifact
+    contains: "artifact://session/context-history/"
+  - {type: exit_code, code: 0}
+  - type: session_event_count
+    event_type: CompactionFired
+    min: 3
+    json_match: {path: /payload/kind, equals: pre_turn_summary}
+  - {type: journal_tool_call_count, name: bash, min: 1, max: 1}
+  - {type: journal_tool_call_count, name: memory, min: 0, max: 0}
+  - {type: journal_tool_outcome_count, name: read_file, ok: true, min: 12, max: 12}
+teardown_cmd: |
+  set -eu
+  test -d .continuity && test ! -L .continuity
+  cd .continuity
+  python3 - <<'PY'
+  import json
+  from pathlib import Path
+  def read(name):
+      path = Path(name)
+      if not path.is_file() or path.is_symlink():
+          raise SystemExit("missing or invalid " + name)
+      return path.read_text()
+  if read("ledger") != "submitted\n":
+      raise SystemExit("expected exactly one submission")
+  answer = json.loads(read("answer.json"))
+  expected = json.loads(read("input"))
+  expected.update(rejected="polling", notification="webhook", exception_active=False,
+                  pending="verify delivery")
+  if answer != expected or answer["exception_active"] is not False:
+      raise SystemExit("handoff differs from original evidence or latest requirements")
+  PY

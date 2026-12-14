@@ -1261,3 +1261,29 @@ child's normal Completed fence. PendingReply owns stable parent mailbox identity
 recipient spellings and an additional root Sent transcript mirror are not proof
 requirements. Correlated Sent observations, when present, must remain consistent.
 A queued answer alone cannot prove delivery or successful model consumption.
+
+### Session evidence after compaction
+
+Run the [pressure pilot](cases/compaction/session_evidence.yaml) on a dedicated
+small-window Server with session artifacts, direct `introspect` and memory off.
+Use a fresh CLI workspace and the same seed, model, cache policy and context
+window on both revisions. Each follow-up starts another CLI process bound to
+the same session. Python 3.9+ is required for the local simulated submission.
+
+```sh
+run_dir=$(mktemp -d)
+mkdir "$run_dir/work"
+ASTRA_PILOT_SEED=continuity-01 target/debug/astra-test \
+  --suite crates/astra-test-harness/cases/compaction \
+  --astra-bin "$PWD/target/debug/astra" --working-dir "$run_dir/work" \
+  --force-model "$MODEL" --parallel 1 --runs 1 --report-file "$run_dir/report.json"
+```
+
+Compare correct handoffs, successful history reads, submission counts, elapsed
+time, provider attempts, input tokens and cache reads. Check ordinary-turn SQL
+separately in the Server trace. Missing counters are unknown. Fewer than three
+summary replacements fails the pressure requirement even with a correct answer.
+The pilot uses real model choices, so check the read arguments and summary for
+evidence of actual recovery. The deterministic runtime test
+`pre_turn_summary_continuity_survives_three_generations_and_resume` deliberately
+omits the receipt and rationale and follows the links through `introspect`.

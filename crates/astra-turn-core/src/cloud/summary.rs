@@ -37,6 +37,35 @@ fn record_summary_prompt_clone(messages: &[Value]) {
     }
 }
 
+const HISTORY_LINK: &str = "\nRecoverable history: ";
+
+/// Only the runtime may introduce an actionable URI in a new summary.
+pub fn history_preview(text: &str) -> String {
+    let mut preview = String::new();
+    let mut remaining = text;
+    for link in super::history_summary::context_history_artifact_handles(text) {
+        if let Some((body, suffix)) = remaining.split_once(link) {
+            preview.push_str(body);
+            preview.push_str("[history reference omitted]");
+            remaining = suffix;
+        }
+    }
+    preview.push_str(remaining);
+    preview
+}
+
+/// A complete source includes the preceding summaries and their references.
+/// Replace only the runtime footer, keeping the topic guide constant in size.
+pub fn link_summary_source(summary: &str, handle: &str) -> String {
+    let mut body = summary;
+    while let Some((prefix, link)) = body.rsplit_once(HISTORY_LINK)
+        && super::history_summary::context_history_artifact_handles(link).next() == Some(link)
+    {
+        body = prefix;
+    }
+    format!("{body}{HISTORY_LINK}{handle}")
+}
+
 /// Inline compact instruction appended as a trailing user message in the
 /// cache-friendly summary path. Kept short and stable so the main loop's
 /// system prompt + historical messages form the cached prefix and only this
@@ -46,6 +75,9 @@ fn record_summary_prompt_clone(messages: &[Value]) {
 pub const INLINE_COMPACT_INSTRUCTION: &str = "\
 Write a concise handoff for the model continuing this task. Preserve the user's \
 goals and constraints, decisions and reasons, files changed, and tool outcomes. \
+Identify corrections and what they supersede. Scope temporary exceptions to \
+their task. Keep receipt IDs for confirmed actions and separate pending work. \
+Do not copy history handles; the runtime supplies them. \
 Tie verified findings to their evidence and revision or scope when known. \
 Separate open questions, blockers and the next useful step. Carry forward \
 earlier and recent outcomes, including delegated task IDs and gaps. Distinguish \
@@ -311,21 +343,16 @@ pub async fn generate_inline_summary(
             if resp.finish_reason.as_deref() == Some("length") {
                 return None;
             }
-            let mut summary = validated_structured_summary(&resp.text)?;
+            // Only runtime-marked history may supply recovery references.
+            let mut summary = history_preview(&validated_structured_summary(&resp.text)?);
             let carried: std::collections::BTreeSet<_> = history
                 .iter()
                 .filter_map(super::history_summary::history_summary_text)
                 .flat_map(super::history_summary::context_history_artifact_handles)
                 .collect();
-            let present: std::collections::BTreeSet<_> =
-                super::history_summary::context_history_artifact_handles(&summary)
-                    .map(str::to_owned)
-                    .collect();
             for handle in carried {
-                if !present.contains(handle) {
-                    summary.push_str("\nRecoverable history: ");
-                    summary.push_str(handle);
-                }
+                summary.push_str(HISTORY_LINK);
+                summary.push_str(handle);
             }
             Some(summary)
         }
@@ -533,7 +560,12 @@ mod tests {
             assert!(wire.contains("CONFIRMED_RESOURCE"));
             assert!(wire.contains("data:image/png;base64,AA=="));
         }
-        let client = MockSummaryClient::success(valid_summary());
+        let invented = format!(
+            "{}{}",
+            astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX,
+            uuid::Uuid::new_v4()
+        );
+        let client = MockSummaryClient::success(&format!("{}\n{invented}", valid_summary()));
         let reference = format!(
             "{}{}",
             astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX,

@@ -369,7 +369,16 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
     }
 
     let mut summary = String::new();
+    // The new source already contains earlier summaries. Bound the preview
+    // across generations so repeated spills cannot nest the entire transcript.
+    const PRIOR_SUMMARY_BYTES: usize = 4096;
     for previous in historical_summaries {
+        let remaining = PRIOR_SUMMARY_BYTES.saturating_sub(summary.len());
+        if previous.len() > remaining {
+            summary.push_str(&previous[..previous.floor_char_boundary(remaining)]);
+            summary.push_str("… [earlier summary continues in source]\n\n");
+            break;
+        }
         summary.push_str(previous);
         summary.push_str("\n\n");
     }
@@ -431,7 +440,7 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         summary.push_str("(no structured content extracted from spilled messages)");
     }
 
-    summary
+    astra_turn_core::cloud_summary::history_preview(&summary)
 }
 
 // ---------------------------------------------------------------------------
@@ -1204,13 +1213,12 @@ pub(crate) fn prepare_request_summary(
     canonical: &[Value],
     source: &[Value],
     result: &CompactResult,
+    summary: &str,
 ) -> Option<Vec<Value>> {
     use astra_turn_core::cloud::history_summary::history_summary_text;
 
     result.boundary.as_ref()?;
-    let summary = astra_turn_core::cloud::compact_prompt::validated_structured_summary(
-        result.history_summary.as_deref()?,
-    )?;
+    let summary = astra_turn_core::cloud::compact_prompt::validated_structured_summary(summary)?;
     let is_frame = |message: &&Value| {
         astra_turn_types::runtime_message_delivery(message)
             == Some(astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext)
@@ -1522,6 +1530,15 @@ mod tests {
             history_summary: None,
         };
         result.history_summary = Some(summary.into());
+        let prepare_request_summary =
+            |canonical: &[Value], source: &[Value], result: &CompactResult| {
+                self::prepare_request_summary(
+                    canonical,
+                    source,
+                    result,
+                    result.history_summary.as_deref()?,
+                )
+            };
         let accepted = prepare_request_summary(&canonical, &source, &result).unwrap();
         assert!(accepted.ends_with(&canonical[2..]));
 
