@@ -5154,54 +5154,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_soft_criterion_failure_does_not_fail_case() {
-        let exec = FakeExecutor::new();
-        exec.seed("mt", "m", outcome_ok("m", "turn0", &["Read"]));
-        // Step outcome: 0 tokens, so TokensBetween will fail.
-        exec.seed("mt__step0", "m", outcome_ok("m", "turn1", &["Write"]));
+    async fn step_warnings_and_quality_scores_reach_text_and_eval_without_failing_case() {
+        for (score, expected) in [(0.0, 70.0), (1.0, 100.0)] {
+            let exec = FakeExecutor::new();
+            exec.seed("mt", "m", outcome_ok("m", "turn0", &[]));
+            exec.seed("mt__step0", "m", outcome_ok("m", "turn1", &[]));
 
-        let judger = FixedJudger { score: 1.0 };
-        let loader = NoopSessionLoader;
-        let cfg = RunnerConfig::new(PathBuf::from("astra")).with_fallback_models(vec!["m".into()]);
-        let runner = SuiteRunner {
-            executor: &exec,
-            judger: &judger,
-            session_loader: &loader,
-            digest_collector: None,
-            runner_cfg: cfg,
-            no_judger: true,
-            session_mode: SessionCaptureMode::Never,
-            suite_cfg: SuiteConfig::default(),
-            dashboard_tx: None,
-            run_id: String::new(),
-            cancel_flag: None,
-        };
-        let mut case = case_with("mt", vec![]);
-        case.steps = vec![crate::case::CaseStep {
-            prompt: "follow up".into(),
-            // Soft criterion that will fail (0 tokens not in 100..500).
-            criteria: vec![Criterion::TokensBetween { min: 100, max: 500 }],
-            timeout_seconds: None,
-        }];
-        let report = runner.run_all(&[case]).await;
-        assert_eq!(report.total(), 1);
-        // Step's Soft criterion fails, but the case should still PASS
-        // because only Hard step criteria cause case failure.
-        assert!(
-            report.runs[0].is_passed(),
-            "step soft criterion failure must NOT fail the case"
-        );
-        // The step itself should be marked as passed (only Hard matters).
-        assert!(
-            report.runs[0].steps[0].passed,
-            "step should be passed since only Soft criterion failed"
-        );
-        assert!(report.runs[0].has_warnings);
-        // Verify the soft criterion actually failed.
-        assert!(
-            !report.runs[0].steps[0].criteria[0].passed,
-            "soft criterion should report as failed"
-        );
+            let judger = FixedJudger { score };
+            let loader = NoopSessionLoader;
+            let cfg =
+                RunnerConfig::new(PathBuf::from("astra")).with_fallback_models(vec!["m".into()]);
+            let runner = SuiteRunner {
+                executor: &exec,
+                judger: &judger,
+                session_loader: &loader,
+                digest_collector: None,
+                runner_cfg: cfg,
+                no_judger: false,
+                session_mode: SessionCaptureMode::Never,
+                suite_cfg: SuiteConfig::default(),
+                dashboard_tx: None,
+                run_id: String::new(),
+                cancel_flag: None,
+            };
+            let mut case = case_with("mt", vec![]);
+            case.steps = vec![crate::case::CaseStep {
+                prompt: "follow up".into(),
+                // Soft criterion that will fail (0 tokens not in 100..500).
+                criteria: vec![
+                    Criterion::TokensBetween { min: 100, max: 500 },
+                    Criterion::Judger {
+                        question: "Does the response explain the correction?".into(),
+                        threshold: 0.8,
+                        model: None,
+                    },
+                ],
+                timeout_seconds: None,
+            }];
+            let report = runner.run_all(&[case]).await;
+            let run = &report.runs[0];
+            assert!(run.is_passed() && run.steps[0].passed && run.has_warnings);
+            assert_eq!(run.steps[0].criteria[1].score, Some(score));
+            assert_eq!(
+                crate::eval::evaluate(&report).model_scores[0].dimensions[0].score,
+                expected
+            );
+            for verbose in [false, true] {
+                let text = crate::report::render(&report, crate::report::Format::Text, verbose);
+                let (_, step) = text.split_once("step[0]").unwrap();
+                assert!(step.contains("[WARN] terminal_reported_tokens="), "{text}");
+                let marker = if score == 0.0 { "WARN" } else { " ok " };
+                assert!(
+                    step.contains(&format!("[{marker}] judger={score:.2}")),
+                    "{text}"
+                );
+            }
+        }
     }
 
     const SEMANTIC_SESSION_ID: &str = "550e8400-e29b-41d4-a716-446655440000";

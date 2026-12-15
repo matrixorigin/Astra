@@ -192,10 +192,6 @@ impl ExecutionToolCall<'_> {
         self.raw_result
     }
 
-    pub(crate) fn execution_disposition(&self) -> Option<ToolCallDisposition> {
-        serde_json::from_value(self.runtime_metadata["disposition"].clone()).ok()
-    }
-
     /// Public diagnostics contain only recognized machine tags, never result prose.
     pub(crate) fn safe_outcome(&self) -> Value {
         let result = agent_control_result_value(self.raw_result());

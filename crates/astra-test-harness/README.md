@@ -641,8 +641,8 @@ focus without duplicating the whole scripted journey.
 | `journal_tool_call_count { name, min, max, root_only? }` | complete durable calls for `name` are within the range; `root_only: true` excludes child runs and fails on unattributed matching calls | journal |
 | `journal_tool_success_ratio { min, min_calls, allowed_failures? }` | raw and expected-negative-adjusted typed tool success meet the minimum | journal |
 | `journal_tool_json { name, document, path, equals, where_match? }`| arguments, result, or bounded runtime metadata has the exact JSON-pointer value; optional `{ document, path, equals }` predicate constrains the same call | journal     |
-| `journal_tool_json_contains { name, document, path, contains, ok? }` | arguments, result, failure error, or bounded runtime metadata has a string at the JSON pointer containing the semantic marker; optional `ok` filters the same call by outcome | journal |
-| `journal_tool_argument_set { name, path, values }` | All calls must succeed and the set of string arguments at the JSON pointer must equal `values`. Order and repetitions are immaterial. | journal |
+| `journal_tool_json_contains { name, document, path, contains, ok? }` | arguments, result, failure error, or bounded runtime metadata has a string at the JSON pointer containing the semantic marker; optional `ok` requires an executed call with that outcome | journal |
+| `journal_tool_argument_set { name, path, values }` | All calls must have an explicit `executed` disposition and succeed. The set of string arguments at the JSON pointer must equal `values`. Order and repetitions are immaterial. | journal |
 | `journal_tool_sequence { tools }` | durable tool calls contain the ordered lifecycle subsequence | journal |
 | `journal_tool_precedence { predecessor, successor }` | every durable successor call happens after its predecessor | journal |
 | `journal_artifact_consumed { producer, consumer }` | consumer used the exact session artifact advertised by a prior producer result | journal |
@@ -1316,7 +1316,9 @@ The journal must show successful reads of all twelve diagnostic paths and no
 other files, successful session history access, one submission and one write.
 The ledger and JSON fixture check the original receipt, site, quota and latest
 requirements. A step-level LLM judge scores the explanation of the correction
-and the expired exception. It cannot override incorrect recorded facts.
+and the expired exception. It cannot override incorrect recorded facts. The text report shows each step’s
+checks and warnings. Capability scoring includes quality grades from both the
+root and follow-up steps.
 More than four calls per diagnostic step or five during handoff produce efficiency
 warnings. `journal_distinct_artifact_reads` warns about repeated (artifact, offset,
 find) positions. Missing offset means zero. Changing the question or page size

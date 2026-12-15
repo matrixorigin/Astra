@@ -139,6 +139,12 @@ pub struct AttemptRecord {
 }
 
 impl CaseRunReport {
+    pub(crate) fn all_criteria(&self) -> impl Iterator<Item = &CriterionResult> {
+        self.criteria
+            .iter()
+            .chain(self.steps.iter().flat_map(|step| &step.criteria))
+    }
+
     pub fn is_passed(&self) -> bool {
         self.status.is_passed()
     }
@@ -595,6 +601,39 @@ impl RootUsageCoverageTotals {
     }
 }
 
+fn render_criteria(
+    s: &mut String,
+    criteria: &[CriterionResult],
+    status: CaseRunStatus,
+    verbose: bool,
+    indent: &str,
+) {
+    for c in criteria {
+        let m = match (status, c.passed, c.severity) {
+            (CaseRunStatus::Unavailable | CaseRunStatus::Cancelled, _, _) => " N/A",
+            (_, true, _) => " ok ",
+            (_, false, crate::criteria::CriterionSeverity::Hard) => "FAIL",
+            (_, false, crate::criteria::CriterionSeverity::Soft)
+            | (_, false, crate::criteria::CriterionSeverity::Quality) => "WARN",
+        };
+        s.push_str(&format!("{indent}[{m}] {}\n", c.detail));
+        // FAIL or --verbose: dump the untruncated diagnostic if
+        // the criterion carries one (judger quorum votes, etc.).
+        // Indented block so it's visually nested under the fail.
+        if (status.is_unavailable() || !c.passed || verbose)
+            && let Some(full) = c.full_detail.as_deref()
+            && full != c.detail
+        {
+            for line in full.lines() {
+                s.push_str(indent);
+                s.push_str("    ");
+                s.push_str(line);
+                s.push('\n');
+            }
+        }
+    }
+}
+
 fn render_text(report: &SuiteReport, verbose: bool) -> String {
     let mut s = String::new();
     s.push_str("=== astra-test suite report ===\n");
@@ -730,29 +769,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
         for error in &run.cleanup_errors {
             s.push_str(&format!("    cleanup: {error}\n"));
         }
-        for c in &run.criteria {
-            let m = match (run.status, c.passed, c.severity) {
-                (CaseRunStatus::Unavailable | CaseRunStatus::Cancelled, _, _) => " N/A",
-                (_, true, _) => " ok ",
-                (_, false, crate::criteria::CriterionSeverity::Hard) => "FAIL",
-                (_, false, crate::criteria::CriterionSeverity::Soft)
-                | (_, false, crate::criteria::CriterionSeverity::Quality) => "WARN",
-            };
-            s.push_str(&format!("    [{m}] {}\n", c.detail));
-            // FAIL or --verbose: dump the untruncated diagnostic if
-            // the criterion carries one (judger quorum votes, etc.).
-            // Indented block so it's visually nested under the fail.
-            if (run.is_unavailable() || !c.passed || verbose)
-                && let Some(full) = c.full_detail.as_deref()
-                && full != c.detail
-            {
-                for line in full.lines() {
-                    s.push_str("        ");
-                    s.push_str(line);
-                    s.push('\n');
-                }
-            }
-        }
+        render_criteria(&mut s, &run.criteria, run.status, verbose, "    ");
         if verbose || !run.is_passed() {
             if !run.outcome.text.is_empty() {
                 s.push_str(&format!("    text: {}\n", truncate(&run.outcome.text, 500)));
@@ -774,6 +791,7 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 step.outcome.completion_tokens,
                 step.outcome.tool_calls_count,
             ));
+            render_criteria(&mut s, &step.criteria, run.status, verbose, "      ");
             if verbose || !run.is_passed() {
                 let text_preview = truncate(&step.outcome.text, 200);
                 if !text_preview.is_empty() {

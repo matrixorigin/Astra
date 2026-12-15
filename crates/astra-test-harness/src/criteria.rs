@@ -3916,8 +3916,7 @@ fn evaluate_one_with_primary_cache(
             };
             let calls = session.journal_tool_calls();
             let passed = calls.iter().filter(|call| call.name == *name).any(|call| {
-                if ok.is_some_and(|expected| call.ok != Some(expected) || call.outcome_is_unknown())
-                {
+                if ok.is_some_and(|expected| call.executed_outcome() != Some(expected)) {
                     return false;
                 }
                 let value = journal_tool_document(call, *document);
@@ -4709,7 +4708,7 @@ fn evaluate_one_with_primary_cache(
                     .and_then(|args| args.pointer(path))
                     .and_then(serde_json::Value::as_str)
                 {
-                    Some(value) if call.ok == Some(true) && !call.outcome_is_unknown() => {
+                    Some(value) if call.executed_outcome() == Some(true) => {
                         seen.insert(value);
                     }
                     _ => invalid += 1,
@@ -4762,7 +4761,7 @@ fn evaluate_one_with_primary_cache(
                     incomplete += 1;
                     continue;
                 };
-                if call.ok != Some(true) || call.outcome_is_unknown() {
+                if call.executed_outcome() != Some(true) {
                     incomplete += 1;
                     continue;
                 }
@@ -11399,20 +11398,45 @@ all_consumers: true
                 .iter()
                 .all(|r| r.passed || r.severity != CriterionSeverity::Hard)
         };
+        let executed = |id: &str, name: &str, args: serde_json::Value| {
+            json!({
+                "tool_call_id": id, "name": name, "args_full": args,
+                "ok": true, "disposition": "executed"
+            })
+        };
         let mut calls = (1..=12)
             .rev()
             .map(|i| {
-                json!({
-                    "tool_call_id": format!("read-{i}"), "name":"read_file","ok":true,
-                    "args_full":{"path":format!(".continuity/log{i}")}
-                })
+                executed(
+                    &format!("read-{i}"),
+                    "read_file",
+                    json!({"path":format!(".continuity/log{i}")}),
+                )
             })
             .collect::<Vec<_>>();
-        let history = "artifact://session/context-history/abc";
-        calls.push(json!({"tool_call_id":"history","name":"introspect","ok":true,"args_full":{"artifact":history}}));
+        let history = json!({"artifact":"artifact://session/context-history/abc"});
+        calls.push(executed("history", "introspect", history.clone()));
         assert!(evaluate(&calls).iter().all(|r| r.passed));
-        calls.push(json!({"tool_call_id":"again","name":"read_file","ok":true,"args_full":{"path":".continuity/log1"}}));
-        calls.push(json!({"tool_call_id":"page","name":"introspect","ok":true,"args_full":{"artifact":history}}));
+        for disposition in [
+            "suppressed",
+            "deferred",
+            "unknown",
+            "rejected",
+            "reused",
+            "invalid",
+        ] {
+            for index in [0, 12] {
+                let mut altered = calls.clone();
+                altered[index]["disposition"] = json!(disposition);
+                assert!(!hard_pass(&evaluate(&altered)), "{index} {disposition}");
+            }
+        }
+        calls.push(executed(
+            "again",
+            "read_file",
+            json!({"path":".continuity/log1"}),
+        ));
+        calls.push(executed("page", "introspect", history));
         let replayed = evaluate(&calls);
         assert!(hard_pass(&replayed));
         assert!(
@@ -11425,7 +11449,7 @@ all_consumers: true
             (13, "args_full", json!({"path":".continuity/input"})),
             (13, "args_full", json!({})),
             (13, "ok", json!(false)),
-            (13, "disposition", json!("unknown")),
+            (13, "disposition", json!(null)),
         ] {
             let mut altered = calls.clone();
             altered[index][field] = value;
@@ -11448,7 +11472,7 @@ all_consumers: true
                 .enumerate()
                 .map(|(i, args)| {
                     serde_json::json!({
-                        "tool_call_id": format!("read-{i}"), "name":"introspect", "ok":true,
+                        "tool_call_id": format!("read-{i}"), "name":"introspect", "ok":true,"disposition":"executed",
                         "args_full":args.to_string(), "result_full":"bounded page"
                     })
                 })
