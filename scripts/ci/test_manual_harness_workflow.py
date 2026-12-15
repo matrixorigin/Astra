@@ -123,6 +123,13 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                     self.assertEqual(json.loads(path.read_text()), expected)
+                    limits = root / "harness/compaction.yaml"
+                    self.assertEqual(limits.exists(), profile == "regression")
+                    if limits.exists():
+                        self.assertEqual(json.loads(limits.read_text()), [{
+                            "name": kimi["name"], "provider": kimi["provider"],
+                            "context_window": 32768, "max_completion_tokens": 8192,
+                        }])
 
     def test_kimi_reuses_provider_credentials_when_no_explicit_entry_exists(self):
         kimi = {"name": "kimi-k3.1-pro", "api_key": "explicit-sentinel"}
@@ -399,14 +406,18 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
             supervisor.mkdir()
             shutil.copyfile(WORKFLOW.parents[2] / "scripts/harness/process_supervisor.py", supervisor / "process_supervisor.py")
             filter_value = "hello* $(touch unexpected)"
-            result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root,
-                                    env={**os.environ, "HARNESS_MODEL": model, "PATH": str(root) + os.pathsep + os.environ["PATH"],
-                                         "RUNNER_TEMP": str(root), "GITHUB_WORKSPACE": str(root),
-                                         "ASTRA_BUILD_SOURCE_GIT_SHA": sha,
-                                         "CASE_FILTER": filter_value, "CASE_RUNS": "1", "CASE_PROFILE": profile},
-                                    capture_output=True, text=True, timeout=10)
-            self.assertEqual(result.returncode, 1, result.stderr)  # no terminal is never a pass
-            args = json.loads((root / "argv.json").read_text())
+            def invoke(block):
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", block], cwd=root,
+                    env={**os.environ, "HARNESS_MODEL": model, "PATH": str(root) + os.pathsep + os.environ["PATH"],
+                         "RUNNER_TEMP": str(root), "GITHUB_WORKSPACE": str(root),
+                         "ASTRA_BUILD_SOURCE_GIT_SHA": sha,
+                         "CASE_FILTER": filter_value, "CASE_RUNS": "1", "CASE_PROFILE": profile},
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)  # no terminal is never a pass
+                return json.loads((root / "argv.json").read_text())
+
+            args = invoke(script)
             self.assertNotIn("--no-judger", args)
             self.assertEqual(args[args.index("--judger-model") + 1], model)
             self.assertEqual(args[args.index("--force-model") + 1], model)
@@ -418,6 +429,22 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                 self.assertEqual(sorted(p.name for p in suite.iterdir()), sorted(Path(p).name for p in selected))
                 for path in selected:
                     self.assertEqual((suite / Path(path).name).read_bytes(), (harness / "cases" / path).read_bytes())
+                section = workflow.split("- name: Harness regression - 32K session continuity\n", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn("inputs.profile == 'regression' && steps.seed.outcome == 'success'", section)
+                self.assertGreater(workflow.index(section), workflow.index("Harness regression - Edge WS shell contract"))
+                cli = binaries / "astra"
+                cli.write_text('#!/bin/sh\nprintf "%s\n" "$@" > admin-args\n')
+                cli.chmod(0o700)
+                block = "\n".join(line[10:] for line in section.split("run: |\n", 1)[1].splitlines())
+                pressure = invoke(block)
+                self.assertEqual((root / "admin-args").read_text().splitlines(), [
+                    "admin", "model", "load", str(root / "harness/compaction.yaml"), "--update-existing"])
+                self.assertEqual(pressure[pressure.index("--force-model") + 1], model)
+                self.assertEqual(pressure[pressure.index("--working-dir") + 1], str(root / "harness/compaction/work"))
+                cases = root / pressure[pressure.index("--suite") + 1]
+                case = pressure[pressure.index("--filter") + 1]
+                self.assertIn(f"name: {case}\n", (cases / "session_evidence.yaml").read_text())
+                self.assertTrue((root / "harness/compaction/summary.json").exists())
             self.assertFalse((root / "unexpected").exists())
             workspace = root / "harness/workspace"
             self.assertEqual(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip(), sha)

@@ -300,7 +300,7 @@ is disposable. Keep this lane optional in branch protection: offline required
 checks retain existing coverage. Superseded runs are cancelled by PR number.
 Allowlist changes take effect only after they reach the trusted base branch.
 
-The authoritative selection is [ci-regression.txt](ci-regression.txt). The
+The standard-window selection is [ci-regression.txt](ci-regression.txt). The
 selector stages those original files unchanged into one suite; it does not copy
 prompts into the workflow or implement another grader. The 22 roots cover
 distinct delivery, tool, observability, context, memory and delegation boundaries; child
@@ -341,12 +341,24 @@ The same CI harness job also runs the standalone Edge WS shell contract against
 a synthetic provider and an actual `astra-edge` process. It verifies the exact
 model-facing shell schema and executes a normal command; it is reported
 separately from the live-model case counts.
+
+After the standard suite and Edge check, the regression job runs
+[`session_evidence_after_compaction`](cases/compaction/session_evidence.yaml)
+once in a fresh workspace. It updates only the disposable model registration
+through the admin CLI (32,768 context tokens and 8,192 output tokens). The
+provider and credentials stay in place. Using a separate step keeps the
+standard cases at their configured window. At least three pre-turn summaries,
+bounded distinct reads and an exact handoff are required. The step has seven
+minutes plus one minute for cancellation and publishes its own sanitized
+summary and progress under `compaction/`. Full manual runs keep their original
+model configuration.
+
 An explicit `deepseek-v4.1-flash` entry in `HARNESS_ADDITIONAL_MODELS_JSON`
 replaces its default configuration unchanged; other additional models remain
 self-contained. Missing/unavailable models fail preflight;
 they are never silently substituted or omitted. No Jev configuration is required.
 
-Run once, serially, with an aggregate **55-minute execution budget** plus at most
+The standard suite runs once, serially, with a **55-minute execution budget** plus at most
 two minutes for cancellation/settlement. This is a budget, not a measured
 performance claim: build, service startup, registration and artifact publication
 are separate and may make the entire workflow longer. Follow-up turns within
@@ -1266,7 +1278,7 @@ A queued answer alone cannot prove delivery or successful model consumption.
 
 ### Session evidence after compaction
 
-Run the [pressure pilot](cases/compaction/session_evidence.yaml) on a dedicated
+To reproduce locally, run the [pressure pilot](cases/compaction/session_evidence.yaml) on a dedicated
 small-window Server with session artifacts, direct `introspect` and memory off.
 Use a fresh CLI workspace and the same seed, model, cache policy and context
 window on both revisions. Each follow-up starts another CLI process bound to
