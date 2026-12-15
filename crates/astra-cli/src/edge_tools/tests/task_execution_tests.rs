@@ -1677,13 +1677,21 @@ async fn a_removed_capture_path_does_not_hide_either_live_stream() {
         } else {
             (handle.stdout_path, handle.stderr_path)
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !std::fs::read_to_string(&working).is_ok_and(|s| s.contains("READY:")) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
+        // The writer flushes the capture file before publishing its live view.
+        // Seeing READY on disk alone can race the task_output snapshot.
+        let mut activity = executor.background_tasks.output_activity(&id).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            activity.wait_for(|bytes| *bytes >= b"READY:".len() as u64),
+        )
         .await
-        .unwrap();
+        .expect("timed out waiting for live output")
+        .expect("capture closed before publishing the prompt");
+        assert!(
+            std::fs::read_to_string(&working)
+                .unwrap()
+                .contains("READY:")
+        );
         std::fs::remove_file(broken).unwrap();
         let output = call(&executor, "task_output", json!({"task_id":id})).await;
         assert!(
