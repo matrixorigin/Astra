@@ -8,8 +8,8 @@ mod catalog_transport;
 use astra_core::{ErrorResponse, error_response, error_response_coded, internal_error};
 use axum::{
     Json,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    extract::{OriginalUri, Path, Query, State},
+    http::{HeaderMap, Method, StatusCode},
 };
 use catalog_transport::CatalogVersion;
 
@@ -215,11 +215,20 @@ pub async fn create_model_handler(
 
 pub async fn list_models_handler(
     State(state): State<AppState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Query(query): Query<ModelCatalogQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
     let version = CatalogVersion::from_headers(&headers)?;
-    let catalog = effective_model_catalog(&state, &headers, &query, false).await?;
+    let request = crate::server::external_request_descriptor(
+        &method,
+        &uri,
+        &headers,
+        "/models",
+        &axum::body::Bytes::new(),
+    );
+    let catalog = effective_model_catalog(&state, &headers, &query, false, request).await?;
     Ok(version.models(ModelListPageResponse {
         items: catalog
             .offerings
@@ -249,9 +258,13 @@ async fn effective_model_catalog(
     headers: &HeaderMap,
     query: &ModelCatalogQuery,
     active_only: bool,
+    request: astra_services::ProviderRequestDescriptor,
 ) -> Result<EffectiveModelCatalog, (StatusCode, Json<ErrorResponse>)> {
     let cursor = query.cursor()?;
-    let principal = state.auth_service.current_principal(headers).await?;
+    let principal = state
+        .auth_service
+        .current_principal_for_request(headers, request)
+        .await?;
     if principal.is_provider_authorized_request() {
         let catalog = read_authorized_model_catalog(
             state.model_service.as_ref(),
@@ -341,6 +354,7 @@ async fn effective_model_catalog(
         });
         let declared = astra_services::models::server_model_access_declarations_for_models(
             catalog.allows_deployment,
+            catalog.device_inventory_unavailable,
             &catalog.items,
         );
         let catalog_revision = model_catalog_revision(&catalog.items);
@@ -461,6 +475,8 @@ fn paginate_model_items(
 
 pub async fn get_model_access_handler(
     State(state): State<AppState>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Query(query): Query<ModelCatalogQuery>,
 ) -> Result<axum::response::Response, (StatusCode, Json<ErrorResponse>)> {
@@ -475,7 +491,14 @@ pub async fn get_model_access_handler(
     let is_first_page = query.after_provider.is_none()
         && query.after_name.is_none()
         && query.after_offering_id.is_none();
-    let catalog = effective_model_catalog(&state, &headers, &query, true).await?;
+    let request = crate::server::external_request_descriptor(
+        &method,
+        &uri,
+        &headers,
+        "/model-access",
+        &axum::body::Bytes::new(),
+    );
+    let catalog = effective_model_catalog(&state, &headers, &query, true, request).await?;
     let offerings = catalog
         .offerings
         .into_iter()
@@ -535,6 +558,31 @@ pub async fn admit_child_models_handler(
         )
         .await?,
     ))
+}
+
+/// Resolve a single device Offering without enumerating other personal sources.
+pub async fn get_device_offering_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(offering_id): Path<String>,
+) -> Result<Json<ModelListItemResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let principal = state.auth_service.current_principal(&headers).await?;
+    if principal.is_provider_authorized_request()
+        || !astra_services::runner_model_bindings::is_runner_offering_id(&offering_id)
+    {
+        return Err(error_response(
+            StatusCode::NOT_FOUND,
+            "Device Offering not found",
+        ));
+    }
+    let admitted = state
+        .model_service
+        .admit_model_offering(principal.user.user_id, offering_id)
+        .await?;
+    let binding = admitted
+        .device_binding
+        .ok_or_else(|| internal_error("device Offering binding missing"))?;
+    Ok(Json(binding.into_catalog_item().into()))
 }
 
 pub async fn get_model_handler(

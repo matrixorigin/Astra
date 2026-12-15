@@ -79,7 +79,10 @@ impl ToolExecutor {
                     crossterm::style::Stylize::yellow("⚠"),
                 );
             }
-            return json!({"error": "Memory service unavailable (circuit open)"}).to_string();
+            return astra_tools::memoria::memory_unavailable(
+                op,
+                "Memory is temporarily unavailable. Please wait before retrying.",
+            );
         }
 
         // Delegate to the shared MemoriaPort (single source of truth for
@@ -165,7 +168,7 @@ mod circuit_contract_tests {
         let value: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(
             value,
-            json!({"status": "completed", "memory_id": "corrected-memory-id"})
+            json!({"status": "completed", "memory_id": "corrected-memory-id", "replaces_memory_id":"real-memory-id"})
         );
         assert!(!executor.memoria_circuit.is_degraded());
     }

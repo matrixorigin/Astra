@@ -457,10 +457,10 @@ pub static TOOL_CATALOG: &[ToolMeta] = &[
         schema_tokens: 25,
     },
     // Memory is normally discovered on demand; an explicit runtime pin may
-    // make the compact remember/recall surface resident.
+    // make the compact memory surface resident.
     ToolMeta {
         name: "memory",
-        description: "Remember, recall and manage useful facts, preferences and context when appropriate.",
+        description: astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION,
         triggers: &[
             "memory", "remember", "recall", "forget", "store", "retrieve", "记忆", "记住", "回忆",
             "存储",

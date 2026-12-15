@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "astra-build-info"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "serde",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "astra-cli"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-build-info",
  "astra-config",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "astra-config"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-turn-types",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "astra-core"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "async-trait",
  "axum",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "astra-credentials"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "axum",
  "base64",
@@ -307,32 +307,40 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
 [[package]]
 name = "astra-edge"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-build-info",
  "astra-core",
  "astra-credentials",
+ "astra-inference-adapter",
  "astra-logging",
  "astra-runtime-env",
  "astra-server-types",
  "astra-services",
+ "astra-thin-client",
  "astra-tools",
  "astra-turn-core",
  "astra-turn-types",
  "base64",
+ "bytes",
  "clap",
  "fastrand",
  "fs2",
  "futures-util",
  "hostname",
+ "jsonwebtoken",
+ "libc",
  "md-5 0.10.6",
  "nix 0.31.3",
+ "rand 0.8.6",
  "reqwest 0.12.28",
+ "rsa 0.9.10",
  "rustls",
  "serde",
  "serde_json",
@@ -349,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "astra-harness"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-turn-core",
  "serde",
@@ -358,8 +366,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "astra-inference-adapter"
+version = "0.2.18"
+dependencies = [
+ "astra-core",
+ "async-stream",
+ "axum",
+ "bytes",
+ "futures-util",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "astra-logging"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -372,7 +397,7 @@ dependencies = [
 
 [[package]]
 name = "astra-mcp"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-text-utils",
@@ -398,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "astra-memoria"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-turn-types",
  "async-trait",
@@ -410,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "astra-messaging"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-text-utils",
  "astra-turn-types",
@@ -427,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "astra-pipeline"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-services",
@@ -450,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "astra-plan"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-services",
@@ -470,11 +495,11 @@ dependencies = [
 
 [[package]]
 name = "astra-prompts"
-version = "0.2.17"
+version = "0.2.18"
 
 [[package]]
 name = "astra-runtime"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-build-info",
  "astra-config",
@@ -555,7 +580,7 @@ dependencies = [
 
 [[package]]
 name = "astra-runtime-env"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-turn-types",
@@ -571,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "astra-sandbox"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-skills",
  "libc",
@@ -592,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "astra-server-types"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-services",
@@ -613,10 +638,11 @@ dependencies = [
 
 [[package]]
 name = "astra-services"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-config",
  "astra-core",
+ "astra-credentials",
  "astra-logging",
  "astra-runtime-env",
  "astra-sync-protocol",
@@ -664,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "astra-skills"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-runtime-env",
@@ -688,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "astra-sync-protocol"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "hmac 0.12.1",
@@ -699,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "astra-test-harness"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "anyhow",
  "astra-build-info",
@@ -708,6 +734,7 @@ dependencies = [
  "astra-credentials",
  "astra-harness",
  "astra-pipeline",
+ "astra-prompts",
  "astra-server-types",
  "astra-services",
  "astra-thin-client",
@@ -738,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "astra-text-utils"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "regex",
  "regex-automata",
@@ -750,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "astra-thin-client"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-runtime-env",
@@ -778,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "astra-tools"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-config",
  "astra-core",
@@ -800,6 +827,7 @@ dependencies = [
  "ipnet",
  "libc",
  "nix 0.31.3",
+ "percent-encoding",
  "regex",
  "reqwest 0.12.28",
  "scraper",
@@ -831,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "astra-turn-core"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-messaging",
@@ -875,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "astra-turn-types"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "astra-core",
  "astra-prompts",

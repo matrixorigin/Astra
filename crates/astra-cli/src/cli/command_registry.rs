@@ -164,6 +164,15 @@ impl CommandMeta {
             ("/work", Some("retry")) => Some("<request-id>"),
             ("/memory", Some("list")) => Some("[--type <type>] [--limit <n>] [--cursor <cursor>]"),
             ("/memory", Some("search")) => Some("<query>"),
+            ("/memory", Some("list --type" | "search --type")) => {
+                Some("[choose a type with Enter]")
+            }
+            ("/memory", Some(suffix))
+                if suffix.starts_with("search --type ")
+                    && suffix.split_whitespace().count() == 3 =>
+            {
+                Some("<query>")
+            }
             ("/inspect", None) => Some("[state | capability | context | harness]"),
             ("/memory", Some("show")) => Some("<id>"),
             ("/memory", Some("forget")) => Some("<id> [--reason <text>]"),
@@ -396,11 +405,16 @@ const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
 // entered without knowing the underlying CLI spelling.
 const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("list", "Browse saved memories"),
-    ("list --type", "Filter by memory type"),
+    ("list --type", "Choose a type with Enter"),
     ("list --limit", "Page size (1–500)"),
     ("list --cursor", "Continue from a cursor"),
     ("search", "Find by topic or phrase"),
+    ("search --type", "Choose a type, then enter a topic"),
     ("show", "Read a memory by ID"),
+    (
+        "organize",
+        "Ask the model to save and update durable lessons from this chat",
+    ),
     ("forget", "Delete a memory by ID"),
     ("health", "Counts and health"),
 ];
@@ -674,14 +688,14 @@ pub static COMMANDS: &[CommandMeta] = &[
     // ── Tools and durable work ────────────────────────────────────────────
     CommandMeta::new(
         "/memory",
-        "Find, read or delete saved memories",
+        "Find, organize or delete saved memories",
         CommandGroup::Tools,
     )
     .with_subcommands(MEMORY_SUBCOMMANDS)
     .with_tui_subcommands(TUI_MEMORY_SUBCOMMANDS)
     .with_arg_hint("[action]")
     .with_usage_examples(&[
-        "memory search test setup",
+        "memory search --type profile test setup",
         "memory list --type working --limit 10",
         "memory show mem_123",
         "memory forget mem_123 --reason 'Outdated'",
@@ -1056,7 +1070,6 @@ mod tests {
                 "/memory forget <id> [--reason <text>]",
                 "/memory list --cursor <cursor>",
                 "/memory list --limit <n>",
-                "/memory list --type <type> [--limit <n>] [--cursor <cursor>]",
                 "/memory search <query>",
                 "/memory show <id>",
                 "/rename <name>",
@@ -1439,7 +1452,9 @@ mod tests {
                 "list --limit",
                 "list --cursor",
                 "search",
+                "search --type",
                 "show",
+                "organize",
                 "forget",
                 "health"
             ]

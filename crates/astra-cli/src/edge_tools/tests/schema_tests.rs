@@ -258,7 +258,7 @@ fn agent_other_actions_have_conditional_required() {
 }
 
 #[test]
-fn memory_schema_requires_content_query_new_content_signal() {
+fn memory_schema_requires_action_specific_fields() {
     let schemas = all_tool_schemas();
     let mem = tool_schema(&schemas, "memory");
     assert_eq!(
@@ -279,7 +279,7 @@ fn memory_schema_requires_content_query_new_content_signal() {
     );
     assert_eq!(
         conditional_required_for(mem, "update"),
-        vec!["reason".to_string()]
+        ["memory_id", "content", "reason"]
     );
     assert_eq!(
         conditional_required_for(mem, "feedback"),

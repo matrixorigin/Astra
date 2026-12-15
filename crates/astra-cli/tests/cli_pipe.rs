@@ -106,6 +106,7 @@ async fn memory_list_shows_records_and_can_continue() {
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    const FIRST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const CURSOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let server = MockServer::start().await;
     let home = tempfile::tempdir().unwrap();
@@ -113,14 +114,14 @@ async fn memory_list_shows_records_and_can_continue() {
         (
             None,
             serde_json::json!([
-                {"memory_id":"working-1","memory_type":"working","content":"first note"},
-                {"memory_id":"working-2","memory_type":"working","content":"second note"}
+                {"memory_id":FIRST,"memory_type":"working","content":"first note"},
+                {"memory_id":CURSOR,"memory_type":"working","content":"second note"}
             ]),
             Some(CURSOR),
         ),
         (
             Some(CURSOR),
-            serde_json::json!([{"memory_id":"older-memory","memory_type":"working","content":"older user memory"}]),
+            serde_json::json!([{"memory_id":"99999999999999999999999999999999","memory_type":"working","content":"older user memory"}]),
             None,
         ),
     ] {
@@ -157,13 +158,17 @@ async fn memory_list_shows_records_and_can_continue() {
             .await
             .expect("memory list timed out")
             .unwrap();
-        assert!(output.status.success());
         let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
         if cursor.is_none() {
             assert!(text.contains("[working] first note"), "{text}");
-            assert!(text.contains("working-1"), "{text}");
-            assert!(text.contains("working-2"), "{text}");
-            assert!(text.contains(CURSOR), "{text}");
+            assert!(text.contains(FIRST), "{text}");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("second note") && line.ends_with(CURSOR)),
+                "{text}"
+            );
+            assert!(text.contains(&format!("--cursor {CURSOR}")), "{text}");
         } else {
             assert!(text.contains("older user memory"), "{text}");
             assert!(!text.contains("More memories"), "{text}");
@@ -559,6 +564,96 @@ async fn doctor_checks_the_refreshed_native_credential_once() {
             .refresh_token,
         "synthetic-rotated"
     );
+    server.verify().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn runner_terminal_uses_bound_credential_for_doctor_and_session_show() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let startup = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+    serde_json::to_writer(
+        startup.as_file(),
+        &serde_json::json!({
+            "type": "moi_runner_astra_v1", "api_url": server.uri(),
+            "access_token": "moi-runner-terminal-v1.synthetic"
+        }),
+    )
+    .unwrap();
+    for (status, expected) in [
+        (200, "Runner terminal authenticated"),
+        (401, "Start a new terminal"),
+        (503, "HTTP 503"),
+    ] {
+        server.reset().await;
+        mock_doctor_health(&server, 1).await;
+        Mock::given(method("GET"))
+            .and(path("/model-access"))
+            .and(header(
+                "authorization",
+                "Bearer moi-runner-terminal-v1.synthetic",
+            ))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "accesses": [], "offerings": [], "limit": 50, "total": 0,
+                    "catalog_revision": "rev", "observed_at": "2026-01-01T00:00:00Z"
+                })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let output = isolated_cli(root.path())
+            .env("OPENSHELL_TERMINAL_STARTUP_FILE", startup.path())
+            .env("ASTRA_ACCESS_TOKEN", "unrelated")
+            .arg("doctor")
+            .output()
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(expected),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !stdout.contains("ASTRA_ACCESS_TOKEN") && !stdout.contains("synthetic"),
+            "{stdout}"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/sessions/terminal-session"))
+        .and(header(
+            "authorization",
+            "Bearer moi-runner-terminal-v1.synthetic",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "session_id": "terminal-session"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let output = isolated_cli(root.path())
+        .env("OPENSHELL_TERMINAL_STARTUP_FILE", startup.path())
+        .env("ASTRA_ACCESS_TOKEN", "unrelated")
+        .args(["session", "show", "terminal-session"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["session_id"], "terminal-session");
     server.verify().await;
 }
 

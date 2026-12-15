@@ -43,6 +43,7 @@ pub(crate) enum ViewResult {
         confirmed: bool,
     },
     Memory(MemorySelection),
+    MemoryActions,
     /// Select a durable Work from the owner catalog for read-only observation.
     /// This carries canonical ids rather than a rendered row label so a
     /// filtered picker cannot attach the wrong Work.
@@ -116,8 +117,7 @@ pub(crate) enum ProjectInstructionsAction {
 /// string or mutate memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemorySelection {
-    pub memory_id: String,
-    pub content: String,
+    pub memory: serde_json::Value,
     pub reopen: String,
 }
 
@@ -285,6 +285,10 @@ pub(crate) trait BottomPaneView: Send {
     /// recover navigation intent from this presentation label.
     fn command_path(&self) -> Option<&str> {
         None
+    }
+
+    fn references_memory(&self, _id: &str) -> bool {
+        false
     }
 
     /// A title previously carried by a standalone widget's own border.

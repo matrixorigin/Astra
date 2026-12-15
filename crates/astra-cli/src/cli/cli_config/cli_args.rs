@@ -549,7 +549,7 @@ pub(crate) const DEFAULT_MEMORY_LIST_LIMIT: u32 = 20;
 
 #[derive(Args, Debug)]
 #[command(
-    after_help = "Examples:\n  astra memory list\n  astra memory list --type profile\n  astra memory search 用户偏好\n  astra memory show <memory_id>\n  astra memory forget <memory_id>"
+    after_help = "Examples:\n  astra memory list\n  astra memory list --type profile\n  astra memory search --type profile 用户偏好\n  astra memory show <memory_id>\n  astra memory forget <memory_id>"
 )]
 pub(crate) struct MemoryArgs {
     #[command(subcommand)]
@@ -570,9 +570,8 @@ pub(crate) enum MemorySubcommand {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemoryListArgs {
-    /// Filter to a single memory_type (profile / semantic / procedural /
-    /// episodic / working). When omitted, all types are listed.
-    #[arg(long = "type")]
+    /// Filter by type. Omit to browse all saved memories.
+    #[arg(long = "type", value_parser = clap::builder::PossibleValuesParser::new(astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES.iter().copied()))]
     pub memory_type: Option<String>,
     /// Maximum number of entries to print.
     #[arg(long, default_value_t = DEFAULT_MEMORY_LIST_LIMIT, value_parser = clap::value_parser!(u32).range(1..=500))]
@@ -592,8 +591,11 @@ impl Default for MemoryListArgs {
     }
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemorySearchArgs {
+    /// Limit results to one memory type. Place this before the query.
+    #[arg(long = "type", value_parser = clap::builder::PossibleValuesParser::new(astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES.iter().copied()))]
+    pub memory_type: Option<String>,
     /// Search query
     #[arg(required = true, num_args = 1.., trailing_var_arg = true)]
     pub query: Vec<String>,
@@ -605,13 +607,16 @@ pub(crate) struct MemoryShowArgs {
     pub memory_id: String,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemoryForgetArgs {
     /// Memory id to delete.
     pub memory_id: String,
     /// Reason to record in the audit trail.
     #[arg(long)]
     pub reason: Option<String>,
+    /// Require read access and verify the record belongs to this session before deleting.
+    #[arg(long)]
+    pub if_session_id: Option<String>,
 }
 
 #[derive(Args, Debug)]

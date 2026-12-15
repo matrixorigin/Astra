@@ -85,7 +85,7 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
         &PATTERNS
     };
     patterns.get_or_init(|| {
-        vec![
+        let mut rules = vec![
             pat_stream!(
                 r"AKIA[0-9A-Z]{16}",
                 r"AKIA[0-9A-Z]+",
@@ -180,7 +180,18 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
                 "SECRET_ASSIGNMENT",
                 Some("secret")
             ),
-        ]
+        ];
+        // Live output already protects Bearer values of any length. For
+        // complete text an explicit header disambiguates short values.
+        if !streaming {
+            rules.push(pat_min!(
+                r"(?i)\bauthorization[ \t]*:[ \t]*(?P<secret>Bearer[ \t]+[A-Za-z0-9._\-/+=]{{{},}})",
+                1,
+                "BEARER_TOKEN",
+                Some("secret")
+            ));
+        }
+        rules
     })
 }
 
@@ -2063,6 +2074,22 @@ mod tests {
         ] {
             assert_eq!(redact_credentials_for_display(url).0, url);
         }
+    }
+
+    #[test]
+    fn bearer_header_keeps_the_field_name_and_redacts_short_values() {
+        for size in [12, 32, 40, 64] {
+            let value = "x".repeat(size);
+            let header = format!("Authorization: Bearer {value}");
+            let (safe, count) = redact_credentials_for_display(&header);
+            assert_eq!(count, 1);
+            assert_eq!(safe, "Authorization: [REDACTED:BEARER_TOKEN]");
+        }
+        assert_eq!(redact_credentials_for_display("Bearer short").1, 0);
+        assert_eq!(
+            redact_credentials_for_display(&format!("Bearer {}", "x".repeat(40))).1,
+            1
+        );
     }
 
     #[test]

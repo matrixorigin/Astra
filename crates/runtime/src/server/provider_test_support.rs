@@ -675,6 +675,26 @@ impl ProviderObservationsFixture {
         );
     }
 
+    pub fn dispatched_attempt_statuses(&self) -> Vec<astra_services::InferenceTerminalStatus> {
+        let calls = self.calls.lock().unwrap();
+        assert!(!calls.is_empty(), "no provider attempts observed");
+        calls
+            .values()
+            .flat_map(|call| &call.attempts)
+            .map(|attempt| {
+                assert!(
+                    attempt.dispatch_started,
+                    "provider attempt was not dispatched"
+                );
+                attempt
+                    .terminal
+                    .as_ref()
+                    .expect("provider attempt has no terminal fact")
+                    .status
+            })
+            .collect()
+    }
+
     pub fn attempt_count(&self) -> usize {
         self.calls
             .lock()
@@ -1149,7 +1169,8 @@ mod tests {
         assert_eq!(requests.len(), 2);
         let messages = serde_json::to_string(&requests[1].body["messages"]).unwrap();
         assert!(messages.contains("A saved note about this review."));
-        assert!(messages.contains("Other saved working memories may be missing"));
+        assert!(messages.contains("working memories may be missing"));
+        assert!(messages.contains("use the memory tool to recall"));
         assert!(messages.contains("Summarize the review evidence."));
     }
 

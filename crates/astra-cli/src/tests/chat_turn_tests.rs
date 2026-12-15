@@ -131,6 +131,56 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
         invoke(args).await.unwrap();
     }
 
+    Mock::given(method("GET"))
+        .and(path("/memory/list"))
+        .and(query_param("memory_type", "working"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items":[{"memory_id":"unknown","content":"missing type"}],"next_cursor":null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(
+        invoke(&["list", "--type", "working", "--limit", "1"])
+            .await
+            .unwrap_err()
+            .contains("unexpected type")
+    );
+
+    let cursor = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (page, reason) in [
+        (
+            json!({"items":[{"memory_id":cursor,"content":"same page"}],"next_cursor":cursor}),
+            "inconsistent page",
+        ),
+        (
+            json!({"items":[{"memory_id":"other","content":"note"}],"next_cursor":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}),
+            "inconsistent page",
+        ),
+        (
+            json!({"items":[{"memory_id":"m"}],"next_cursor":null}),
+            "without content",
+        ),
+        (
+            json!({"items":[],"next_cursor":null,"skipped":true}),
+            "not confirmed",
+        ),
+    ] {
+        let _page = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        assert!(
+            invoke(&["list", "--limit", "2", "--cursor", cursor])
+                .await
+                .unwrap_err()
+                .contains(reason)
+        );
+    }
+
     for (id, body) in [
         (
             "known",
@@ -168,6 +218,12 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
 
     for (id, response) in [
         (
+            "partial",
+            ResponseTemplate::new(206).set_body_json(
+                json!({"status":"completed","deleted_count":1,"unresolved_count":0}),
+            ),
+        ),
+        (
             "accepted",
             ResponseTemplate::new(202).set_body_json(
                 json!({"status":"completed","deleted_count":1,"unresolved_count":0}),
@@ -198,11 +254,13 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
             .mount(&server)
             .await;
     }
-    assert!(
-        invoke(&["forget", "accepted", "--reason", "synthetic test"])
-            .await
-            .is_err()
-    );
+    for id in ["accepted", "partial"] {
+        assert!(
+            invoke(&["forget", id, "--reason", "synthetic test"])
+                .await
+                .is_err()
+        );
+    }
     invoke(&["forget", "known", "--reason", "synthetic test"])
         .await
         .unwrap();
@@ -236,6 +294,36 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             None,
         ),
         (
+            "oversized",
+            ResponseTemplate::new(200).set_body_bytes(vec![
+                b' ';
+                astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES
+                    + 1
+            ]),
+            Some("byte capture limit"),
+        ),
+        (
+            "retired",
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "memory_id":"m","memory_type":"profile","content":"stale","is_active":false
+            }])),
+            Some("inactive or unconfirmed"),
+        ),
+        (
+            "conflict",
+            ResponseTemplate::new(200).set_body_json(json!([
+                {"memory_id":"m","memory_type":"profile","content":"old"},
+                {"memory_id":"m","memory_type":"profile","content":"new"}
+            ])),
+            Some("conflicting versions"),
+        ),
+        (
+            "wrong type",
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"memory_id":"m","memory_type":"working"}])),
+            Some("unexpected type"),
+        ),
+        (
             "rejected",
             ResponseTemplate::new(403),
             Some("Memory search failed"),
@@ -249,7 +337,7 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
         Mock::given(method("POST"))
             .and(path("/memory/search"))
             .and(wiremock::matchers::body_partial_json(
-                json!({"query":query}),
+                json!({"query":query,"memory_types":["profile"]}),
             ))
             .respond_with(response)
             .expect(1)
@@ -259,6 +347,7 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             &api,
             "fixture-token",
             Some(MemorySubcommand::Search(MemorySearchArgs {
+                memory_type: Some("profile".into()),
                 query: vec![query.into()],
             })),
         )
@@ -273,6 +362,7 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             &api,
             "fixture-token",
             Some(MemorySubcommand::Search(MemorySearchArgs {
+                memory_type: Some("profile".into()),
                 query: vec![String::new()]
             }))
         )

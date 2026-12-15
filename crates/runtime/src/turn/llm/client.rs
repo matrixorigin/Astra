@@ -31,19 +31,22 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+#[path = "device.rs"]
+mod device;
 #[path = "responses.rs"]
 mod responses;
+pub(crate) use device::RunDeviceInference;
 
 const INCOMPLETE_TOOL_CONTINUATION_MESSAGE: &str = "Some previous tool results could not be verified. Inspect the recorded calls and their effects before retrying, then start a new turn.";
 
 #[cfg(test)]
 use crate::prompts;
+use astra_core::sse_blocks::{SseJsonError, SseJsonEvent as ParsedSseEvent, validated_sse_event};
 use astra_turn_core::cache_placement::{CacheCapability, VolatilePlacement};
 use astra_turn_core::rate_limit_cooldown::{
     RateLimitAction, is_overload_status, is_rate_limit_status, parse_retry_after_ms,
 };
 use astra_turn_core::sse_blocks::{SseBlankLineUtf8Buf, SseFrameError};
-use astra_turn_core::sse_data_lines::validated_sse_event;
 use astra_turn_core::thinking_config::ThinkingConfig;
 use astra_turn_core::tool::schema::tool_schema_name;
 use astra_turn_core::tool_call_shape::tool_call_name;
@@ -58,22 +61,15 @@ pub(crate) fn redact_provider_secrets(s: &str) -> String {
     redact_known_secret_patterns(s)
 }
 
-/// Log only bounded provider diagnostics, never the request or the whole body.
-fn log_provider_http_error(
-    span: &tracing::Span,
+/// Project provider-controlled diagnostics through the same credential boundary
+/// used by all HTTP error paths.
+fn provider_diagnostic_projector(
     route: &LlmExecutionRoute<'_>,
     bearer: Option<&str>,
-    status: u16,
-    body: &str,
-    html_response: bool,
-) {
-    const BODY_LIMIT: usize = 64 * 1024;
+    match_fragments: bool,
+) -> impl Fn(&str, usize) -> Option<String> + use<> {
     const FIELD_LIMIT: usize = 8 * 1024;
     const SECRET_LIMIT: usize = 32;
-    if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
-        return;
-    }
-
     // Bound work before projecting the response. If we cannot safely cover
     // the configured credentials, keep the status but omit untrusted fields.
     fn add_secret(secrets: &mut Vec<String>, secret: &str) -> bool {
@@ -100,13 +96,35 @@ fn log_provider_http_error(
             safe = false;
             break;
         }
+        // Basic can be echoed as either the encoded token or its decoded
+        // components. Omit untrusted fields if we cannot cover both forms.
+        let (scheme, token) = value
+            .trim()
+            .split_once(char::is_whitespace)
+            .unwrap_or((value.trim(), ""));
+        if scheme.eq_ignore_ascii_case("Basic") {
+            use base64::Engine;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(token.trim())
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            safe = decoded
+                .as_deref()
+                .and_then(|s| s.split_once(':'))
+                .is_some_and(|(user, password)| {
+                    add_secret(&mut secrets, token.trim())
+                        && add_secret(&mut secrets, user)
+                        && add_secret(&mut secrets, password)
+                });
+            continue;
+        }
         for (index, part) in value
             .split(|ch: char| ch.is_ascii_whitespace() || matches!(ch, ',' | ';'))
             .filter(|part| !part.is_empty())
             .enumerate()
         {
             if index == 0
-                && ["Bearer", "Basic", "Token", "Digest"]
+                && ["Bearer", "Token", "Digest"]
                     .iter()
                     .any(|scheme| part.eq_ignore_ascii_case(scheme))
             {
@@ -152,16 +170,17 @@ fn log_provider_http_error(
         }
         _ => safe = false,
     }
-    let project = |text: &str, limit: usize| -> Option<String> {
+    move |text: &str, limit: usize| -> Option<String> {
         let text = text.trim();
-        if !safe || text.is_empty() || secrets.iter().any(|secret| text.contains(secret.as_str())) {
+        if !safe || text.is_empty() || text.len() > FIELD_LIMIT {
             return None;
         }
-        if text.len() > FIELD_LIMIT {
+        if astra_core::error_kind::overlaps_provider_secret(text, &secrets, match_fragments) {
             return None;
         }
         // Omit a field containing a known credential before any pattern can
         // obscure part of it; then apply the existing best-effort redactors.
+        let original = text;
         let (text, _) =
             astra_text_utils::credential_redaction::redact_credentials_for_display_bounded(
                 text,
@@ -180,12 +199,32 @@ fn log_provider_http_error(
             text.truncate(end);
             text.push('…');
         }
-        if secrets.iter().any(|secret| text.contains(secret.as_str())) {
+        if text != original
+            && astra_core::error_kind::overlaps_provider_secret(&text, &secrets, match_fragments)
+        {
             return None;
         }
         Some(text)
-    };
+    }
+}
 
+/// Log only bounded provider diagnostics, never the request or the whole body.
+fn log_provider_http_error(
+    span: &tracing::Span,
+    route: &LlmExecutionRoute<'_>,
+    bearer: Option<&str>,
+    status: u16,
+    body: &str,
+    html_response: bool,
+) {
+    const BODY_LIMIT: usize = 64 * 1024;
+    if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
+        return;
+    }
+
+    // Preserve useful HTTP diagnostics while withholding known credentials
+    // and overlapping provider IDs even when embedded in prose.
+    let project = provider_diagnostic_projector(route, bearer, false);
     let oversized = body.len() > BODY_LIMIT;
     let trimmed = if oversized {
         ""
@@ -298,11 +337,44 @@ fn append_envelope_cause(
     }
 }
 
+/// Accept a provider correlation ID only if it is structurally valid and does
+/// not expose any configured route credential or subscription bearer.
+fn safe_provider_request_id(
+    value: &str,
+    route: &LlmExecutionRoute<'_>,
+    bearer: Option<&str>,
+) -> Option<String> {
+    let id = astra_core::validated_llm_provider_request_id(value)?;
+    let projected = provider_diagnostic_projector(route, bearer, true)(&id, 128)?;
+    (projected == id).then_some(id)
+}
+
+/// Withhold an untrusted response ID before it reaches attempt facts or
+/// error details if it overlaps a route credential. Response IDs need not
+/// have the narrower header request-ID syntax.
+fn filter_provider_response_id(
+    result: &mut LlmCallResult,
+    route: &LlmExecutionRoute<'_>,
+    bearer: Option<&str>,
+) {
+    if let Some(id) = result.response_id.as_deref() {
+        let projected = provider_diagnostic_projector(route, bearer, true)(id, id.len());
+        if projected.as_deref() != Some(id) {
+            result.response_id = None;
+        }
+    }
+}
+
 /// Extract validated correlation IDs from the provider's response headers.
-fn llm_provider_request_id(response: &reqwest::Response, provider: &str) -> Option<String> {
+fn llm_provider_request_id(
+    response: &reqwest::Response,
+    provider: &str,
+    route: &LlmExecutionRoute<'_>,
+    bearer: Option<&str>,
+) -> Option<String> {
     let native = || {
         crate::turn::bedrock::transport::bedrock_response_id(response)
-            .and_then(astra_core::validated_llm_provider_request_id)
+            .and_then(|id| safe_provider_request_id(id, route, bearer))
     };
     let generic = || {
         ["x-request-id", "request-id"].into_iter().find_map(|name| {
@@ -310,7 +382,7 @@ fn llm_provider_request_id(response: &reqwest::Response, provider: &str) -> Opti
                 .headers()
                 .get(name)
                 .and_then(|value| value.to_str().ok())
-                .and_then(astra_core::validated_llm_provider_request_id)
+                .and_then(|id| safe_provider_request_id(id, route, bearer))
         })
     };
     if provider_uses_bedrock_converse(provider) {
@@ -352,6 +424,14 @@ fn attach_provider_response_details(
         details["request_id"] = Value::String(request_id.to_owned());
     }
     error.with_details_json(details.to_string())
+}
+
+/// Only the direct Responses classifier normalizes a temporary failure to
+/// server_error. Use the same candidate for EOF confirmation and scheduling.
+pub(crate) fn is_temporary_responses_error(details: &Value) -> bool {
+    details["source"] == "responses"
+        && details["code"] == "server_error"
+        && details["stream_failure_reason"] == "provider_error_event"
 }
 
 fn attach_provider_stream_event(
@@ -452,11 +532,12 @@ fn attach_stream_diagnostics(
 fn moi_model_gateway_error(
     status: u16,
     response_body: &str,
-    header_overrides: Option<&HashMap<String, String>>,
+    route: &LlmExecutionRoute<'_>,
+    bearer: Option<&str>,
     response_contract_version: Option<&str>,
     header_request_id: Option<&str>,
 ) -> Option<ProviderHttpRejection> {
-    if !uses_moi_model_gateway_error_contract(header_overrides)
+    if !uses_moi_model_gateway_error_contract(route.header_overrides)
         || response_contract_version
             != Some(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_V1)
     {
@@ -472,17 +553,21 @@ fn moi_model_gateway_error(
         .get("retryable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let project = provider_diagnostic_projector(route, bearer, true);
+    let safe_token = |value: &str| project(value, 64).filter(|projected| projected == value);
+    let safe_code = safe_token(code);
     let action = error
         .get("action")
         .and_then(Value::as_str)
-        .filter(|action| astra_services::models::is_safe_moi_model_gateway_error_code(action));
+        .filter(|action| astra_services::models::is_safe_moi_model_gateway_error_code(action))
+        .and_then(safe_token);
     // The negotiated envelope may carry the upstream (TaaS) request id for
     // provider-caused rejections. It is provider-supplied, so it only crosses
     // after the same bounded validation as direct-provider envelope ids.
     let request_id = error
         .get("request_id")
         .and_then(Value::as_str)
-        .and_then(astra_core::validated_llm_provider_request_id)
+        .and_then(|id| safe_provider_request_id(id, route, bearer))
         .or_else(|| header_request_id.map(str::to_owned));
     // Envelope protocol tokens (context_length_exceeded,
     // request_body_too_large, …) classify authoritatively; gateway-owned
@@ -498,17 +583,22 @@ fn moi_model_gateway_error(
     let mut details = json!({
         "source": astra_services::models::MOI_MODEL_GATEWAY_ERROR_SOURCE,
         "http_status": status,
-        "error_code": code,
         "retryable": retryable,
     });
+    if let Some(code) = &safe_code {
+        details["error_code"] = Value::String(code.clone());
+    }
     if let Some(action) = action {
-        details["action"] = Value::String(action.to_string());
+        details["action"] = Value::String(action);
     }
     if let Some(request_id) = &request_id {
         details["request_id"] = Value::String(request_id.clone());
     }
     let message = append_envelope_cause(
-        format!("MOI model gateway rejected inference: {code}"),
+        safe_code.map_or_else(
+            || "MOI model gateway rejected inference".to_string(),
+            |code| format!("MOI model gateway rejected inference: {code}"),
+        ),
         None,
         request_id.as_deref(),
     );
@@ -575,12 +665,7 @@ fn payment_required_error(
 ) -> astra_core::ClassifiedError {
     let code = error
         .and_then(|error| error.error_field("code"))
-        .filter(|code| {
-            matches!(
-                *code,
-                "insufficient_credit" | "monthly_spend_limit_exceeded"
-            )
-        });
+        .and_then(astra_core::error_kind::provider_payment_code);
     let message = match code {
         Some(code) => format!("LLM payment required (402): {code}"),
         None => "LLM payment required (402)".to_owned(),
@@ -929,7 +1014,7 @@ fn serialized_item_sha256(value: &Value) -> Result<String, astra_core::Classifie
 /// array delimiters, commas, and provider-specific configuration remain in
 /// `provider_envelope_bytes`, so the four zones always reconcile to the
 /// actual HTTP body length without counting any message or tool twice.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct ProviderWireComposition {
     pub system_bytes: u64,
     pub conversation_bytes: u64,
@@ -1454,6 +1539,7 @@ pub(crate) enum LlmStreamUpdate {
     Text(String),
     Reasoning(String),
     ToolCall { index: usize, tool_call: Value },
+    DevicePreviewInterrupted,
 }
 
 /// Exact transport-owned identity of one observed physical provider request.
@@ -1539,6 +1625,8 @@ pub(crate) type LlmStreamCallback<'a> = dyn FnMut(LlmStreamUpdate) + Send + 'a;
 /// non-secret routing facts.
 pub(crate) struct LlmExecutionRoute<'a> {
     pub usage_attestation: Option<&'a astra_services::models::GenesisUsageAttestation>,
+    pub device_binding:
+        Option<&'a astra_services::runner_model_bindings::ResolvedRunnerModelBinding>,
     pub inference_protocol: Option<LlmProviderProtocol>,
     pub response_scope: Option<&'a str>,
     pub subscription: Option<&'a astra_services::chatgpt::ExecutionCredential>,
@@ -1564,6 +1652,7 @@ impl<'a> LlmExecutionRoute<'a> {
     pub(crate) fn from_admitted(execution: &'a astra_services::AdmittedModelExecution) -> Self {
         Self {
             usage_attestation: execution.usage_attestation.as_ref(),
+            device_binding: execution.device_binding.as_ref(),
             inference_protocol: execution.inference_protocol,
             response_scope: execution.response_scope.as_deref(),
             subscription: execution.subscription.as_ref(),
@@ -1592,6 +1681,7 @@ impl<'a> LlmExecutionRoute<'a> {
 #[derive(Clone)]
 pub(crate) struct OwnedLlmExecutionRoute {
     pub usage_attestation: Option<astra_services::models::GenesisUsageAttestation>,
+    pub device_binding: Option<astra_services::runner_model_bindings::ResolvedRunnerModelBinding>,
     pub inference_protocol: Option<LlmProviderProtocol>,
     pub response_scope: Option<String>,
     pub subscription: Option<astra_services::chatgpt::ExecutionCredential>,
@@ -1618,6 +1708,7 @@ impl OwnedLlmExecutionRoute {
     pub fn borrowed(&self) -> LlmExecutionRoute<'_> {
         LlmExecutionRoute {
             usage_attestation: self.usage_attestation.as_ref(),
+            device_binding: self.device_binding.as_ref(),
             inference_protocol: self.inference_protocol,
             response_scope: self.response_scope.as_deref(),
             subscription: self.subscription.as_ref(),
@@ -1714,6 +1805,11 @@ pub(crate) enum ProviderAttemptAdmission {
 /// by the caller so one invocation can contain multiple physical attempts.
 #[async_trait]
 pub(crate) trait ProviderAttemptObserver: Send + Sync {
+    fn device_transport(&self) -> Option<&RunDeviceInference> {
+        None
+    }
+
+    fn note_remote_request_id(&self, _index: u32, _request_id: &str) {}
     async fn begin_attempt(
         &self,
         wire: &ProviderWireRequestIdentity,
@@ -2049,7 +2145,10 @@ pub(crate) fn classify_provider_send_error(
         astra_core::ErrorKind::StreamTransport
     };
     (
-        astra_core::ClassifiedError::new(kind, format!("{context}: {error}")),
+        astra_core::ClassifiedError::new(
+            kind,
+            format!("{context}: {}", llm_transport_error_reason(error)),
+        ),
         retry_safe,
     )
 }
@@ -2183,11 +2282,11 @@ fn llm_result_has_partial_signal(result: &LlmCallResult) -> bool {
         || result.effective_finish_reason.is_some()
 }
 
-fn llm_result_details_json(result: &LlmCallResult) -> Option<String> {
+fn llm_result_details(result: &LlmCallResult) -> Option<Value> {
     if !llm_result_has_partial_signal(result) {
         return None;
     }
-    serde_json::to_string(&json!({
+    Some(json!({
         "partial_full_text": result.full_text,
         "partial_reasoning": result.reasoning,
         "reasoning_signature": result.reasoning_signature,
@@ -2198,27 +2297,37 @@ fn llm_result_details_json(result: &LlmCallResult) -> Option<String> {
         "effective_finish_reason": result.effective_finish_reason,
         "model_used": result.model_used,
     }))
-    .ok()
 }
 
 pub(super) fn attach_llm_result_details(
     error: astra_core::ClassifiedError,
     result: &LlmCallResult,
 ) -> astra_core::ClassifiedError {
-    let Some(result_details) = llm_result_details_json(result)
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|value| value.as_object().cloned())
-    else {
+    attach_stream_result_details(error, result, None)
+}
+
+fn attach_stream_result_details(
+    error: astra_core::ClassifiedError,
+    result: &LlmCallResult,
+    composition: Option<&ProviderWireComposition>,
+) -> astra_core::ClassifiedError {
+    let partial = llm_result_details(result);
+    if partial.is_none() && composition.is_none() {
         return error;
-    };
+    }
     let mut details = error
         .details_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    details.extend(result_details);
-    error.with_details_json(Value::Object(details).to_string())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    if let (Some(fields), Some(Value::Object(partial))) = (details.as_object_mut(), partial) {
+        fields.extend(partial);
+    }
+    if let Some(composition) = composition {
+        details["request_composition"] = json!(composition);
+    }
+    error.with_details_json(details.to_string())
 }
 
 /// Build the user-facing error for a provider-work deadline that races with a
@@ -2236,11 +2345,10 @@ fn provider_deadline_from_transport(
     elapsed: Duration,
     partial: Option<&LlmCallResult>,
 ) -> astra_core::ClassifiedError {
-    let details_value = partial
-        .and_then(llm_result_details_json)
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .unwrap_or_else(|| json!({}));
-    let mut details = details_value.as_object().cloned().unwrap_or_default();
+    let mut details = match partial.and_then(llm_result_details) {
+        Some(Value::Object(fields)) => fields,
+        _ => Default::default(),
+    };
     details.insert(
         "deadline".to_string(),
         json!({
@@ -6100,11 +6208,13 @@ impl LlmAttemptSpan {
         &mut self,
         response: &reqwest::Response,
         provider: &str,
+        route: &LlmExecutionRoute<'_>,
+        bearer: Option<&str>,
     ) -> Option<String> {
         self.span
             .record("http.response.status_code", response.status().as_u16());
         self.phase = "response_body";
-        let request_id = llm_provider_request_id(response, provider);
+        let request_id = llm_provider_request_id(response, provider, route, bearer);
         if let Some(request_id) = request_id.as_deref() {
             self.span.record("provider.request.id", request_id);
         }
@@ -6228,6 +6338,23 @@ async fn call_prepared_llm_attempts(
     attempt_observer: Option<&dyn ProviderAttemptObserver>,
     total_budget: Option<std::time::Duration>,
 ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
+    if prepared.route.device_binding.is_some() {
+        let observer = attempt_observer.ok_or_else(|| {
+            responses::error(
+                astra_core::ErrorKind::ContractViolation,
+                "device_inference_owner_missing",
+            )
+        })?;
+        let transport = observer.device_transport().ok_or_else(|| {
+            responses::error(
+                astra_core::ErrorKind::ContractViolation,
+                "device_inference_owner_missing",
+            )
+        })?;
+        return transport
+            .execute(prepared, cancel, stream_callback, observer, total_budget)
+            .await;
+    }
     let PreparedStreamingCall {
         purpose,
         route,
@@ -6460,7 +6587,6 @@ async fn call_prepared_llm_attempts(
 
         tracing::debug!(
             target: "astra_runtime::llm_client",
-            url = %url,
             attempt,
             purpose = purpose.as_str(),
             provider,
@@ -6537,7 +6663,6 @@ async fn call_prepared_llm_attempts(
             Ok(Ok(r)) => {
                 tracing::debug!(
                     target: "astra_runtime::llm_client",
-                    url = %url,
                     status = r.status().as_u16(),
                     "LLM request connected"
                 );
@@ -6547,8 +6672,7 @@ async fn call_prepared_llm_attempts(
                 llm_attempt.transport_error(&e);
                 tracing::warn!(
                     target: "astra_runtime::llm_client",
-                    url = %url,
-                    error = %e,
+                    error = llm_transport_error_reason(&e),
                     "LLM send failed"
                 );
                 let (mut error, retry_safe) =
@@ -6589,7 +6713,12 @@ async fn call_prepared_llm_attempts(
             }
         };
 
-        let provider_request_id = llm_attempt.received_response(&response, provider);
+        let provider_request_id = llm_attempt.received_response(
+            &response,
+            provider,
+            &route,
+            lease.as_ref().map(|lease| lease.bearer()),
+        );
         let request_id = provider_request_id.as_deref();
         let status = response.status().as_u16();
         let with_response_evidence =
@@ -6607,8 +6736,15 @@ async fn call_prepared_llm_attempts(
                     BedrockStreamError, collect_bedrock_stream_for_wire,
                 };
 
+                // Bedrock's native header is its response ID. Do not replace
+                // it with a different generic request ID when it was absent
+                // or withheld by credential filtering.
+                let native_response_id =
+                    crate::turn::bedrock::transport::bedrock_response_id(&response)
+                        .and_then(|native| request_id.filter(|safe| *safe == native.trim()));
                 match collect_bedrock_stream_for_wire(
                     response,
+                    native_response_id,
                     model_name,
                     started,
                     stream_budget,
@@ -6760,6 +6896,7 @@ async fn call_prepared_llm_attempts(
             } else if is_responses {
                 responses::collect(
                     response,
+                    request_id,
                     &route,
                     &authorized_tool_names,
                     cancel,
@@ -6802,8 +6939,13 @@ async fn call_prepared_llm_attempts(
                     .await
                 }
             };
-            let (error, partial, rejected) = match stream_result {
+            let (error, mut partial, rejected) = match stream_result {
                 Ok(mut result) => {
+                    filter_provider_response_id(
+                        &mut result,
+                        &route,
+                        lease.as_ref().map(|l| l.bearer()),
+                    );
                     result.judgment_provenance = judgment_provenance;
                     reconcile_missing_output_cap_finish_reason(&mut result, wire_output_limit);
                     note_observed_provider_usage_presence(
@@ -6906,6 +7048,7 @@ async fn call_prepared_llm_attempts(
                     (error, partial, false)
                 }
             };
+            filter_provider_response_id(&mut partial, &route, lease.as_ref().map(|l| l.bearer()));
             if rejected {
                 llm_attempt.reason = crate::server::run_trace::attempt_reason().filter(|reason| {
                     matches!(
@@ -6921,7 +7064,11 @@ async fn call_prepared_llm_attempts(
             } else {
                 attach_provider_request_id(error, status, request_id)
             };
-            let error = attach_llm_result_details(error, &partial);
+            let error = attach_stream_result_details(
+                error,
+                &partial,
+                is_responses.then_some(&prepared_request.identity().composition),
+            );
             let settlement = if rejected {
                 finish_observed_provider_error_with_partial(
                     attempt_observer,
@@ -6993,7 +7140,7 @@ async fn call_prepared_llm_attempts(
                         llm_attempt.transport_error(&error);
                         if started.elapsed() >= total_budget {
                             return provider_deadline_from_transport(
-                                "reading the provider error response body", &error.to_string(),
+                                "reading the provider error response body", llm_transport_error_reason(&error),
                                 started.elapsed(), None,
                             );
                         }
@@ -7003,7 +7150,7 @@ async fn call_prepared_llm_attempts(
                             astra_core::ErrorKind::StreamTransport
                         };
                         astra_core::ClassifiedError::new(
-                            kind, format!("LLM error response body could not be read: {error}"),
+                            kind, format!("LLM error response body could not be read: {}", llm_transport_error_reason(&error)),
                         )
                     }
                 }),
@@ -7047,7 +7194,11 @@ async fn call_prepared_llm_attempts(
             None
         };
         let body_facts = structured_body.as_ref();
-        let body_request_id = body_facts.and_then(|error| error.request_id());
+        let body_request_id = body_facts
+            .and_then(|error| error.request_id())
+            .and_then(|id| {
+                safe_provider_request_id(&id, &route, lease.as_ref().map(|lease| lease.bearer()))
+            });
         let envelope_code = body_facts.and_then(|error| error.code());
         let response_request_id = body_request_id.as_deref().or(request_id);
 
@@ -7171,7 +7322,8 @@ async fn call_prepared_llm_attempts(
             moi_model_gateway_error(
                 status,
                 &text,
-                header_overrides,
+                &route,
+                lease.as_ref().map(|lease| lease.bearer()),
                 model_gateway_error_contract.as_deref(),
                 request_id,
             )
@@ -7196,11 +7348,18 @@ async fn call_prepared_llm_attempts(
             return Err(error);
         }
 
-        // Suppress raw 4xx bodies. Retain existing transient backend diagnostics.
-        let base_error = if is_responses || (400..500).contains(&status) {
+        // Gateway failures expose only HTTP facts. Ordinary non-Responses
+        // backends retain bounded diagnostics after credential projection.
+        let base_error = if is_responses || !ordinary_provider || (400..500).contains(&status) {
             format!("LLM request rejected: {status}")
+        } else if let Some(detail) =
+            provider_diagnostic_projector(&route, lease.as_ref().map(|lease| lease.bearer()), true)(
+                &text, 500,
+            )
+        {
+            format!("LLM error {status}: {detail}")
         } else {
-            format!("LLM error {status}: {text}")
+            format!("LLM request rejected: {status}")
         };
         let message = append_envelope_cause(
             provider_http_rejection_message(status, body_facts, base_error),
@@ -8738,6 +8897,14 @@ async fn call_llm_nonstream_attempts(
     attempt_observer: Option<&dyn ProviderAttemptObserver>,
     tool_choice: RuntimeToolChoice,
 ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
+    if call.route.device_binding.is_some()
+        && call.route.inference_protocol != Some(LlmProviderProtocol::OpenAiResponses)
+    {
+        return Err(responses::error(
+            astra_core::ErrorKind::InvalidRequest,
+            "device_nonstream_unsupported",
+        ));
+    }
     if call
         .route
         .inference_protocol
@@ -8782,6 +8949,7 @@ async fn call_llm_nonstream_attempts(
     };
     let LlmExecutionRoute {
         usage_attestation,
+        device_binding: _,
         inference_protocol: _,
         subscription: _,
         response_scope: _,
@@ -8985,7 +9153,6 @@ async fn call_llm_nonstream_attempts(
     let total_budget_owns_deadline = request_timeout.is_none_or(|value| remaining <= value);
     tracing::debug!(
         target: "astra_runtime::llm_client",
-        url = %url,
         purpose = purpose.as_str(),
         provider,
         model_name,
@@ -9014,10 +9181,9 @@ async fn call_llm_nonstream_attempts(
             let elapsed = started.elapsed();
             tracing::warn!(
                 target: "astra_runtime::llm_client",
-                url = %url,
                 elapsed_ms = elapsed.as_millis() as u64,
                 configured_timeout_s = effective_timeout.as_secs(),
-                error = %e,
+                error = llm_transport_error_reason(&e),
                 "LLM non-stream request send failed"
             );
             let retry_safe = e.is_connect();
@@ -9035,7 +9201,7 @@ async fn call_llm_nonstream_attempts(
             let error = if kind == astra_core::ErrorKind::ProviderDeadline {
                 provider_deadline_from_transport(
                     "sending the non-stream provider request",
-                    &e.to_string(),
+                    llm_transport_error_reason(&e),
                     elapsed,
                     None,
                 )
@@ -9059,7 +9225,7 @@ async fn call_llm_nonstream_attempts(
         }
     };
     let status = resp.status();
-    let request_id = llm_attempt.received_response(&resp, provider);
+    let request_id = llm_attempt.received_response(&resp, provider, &route, None);
     if !status.is_success() {
         let status = status.as_u16();
         let html_response = provider_error_response_is_html(resp.headers());
@@ -9082,14 +9248,17 @@ async fn call_llm_nonstream_attempts(
                 let error = if kind == astra_core::ErrorKind::ProviderDeadline {
                     provider_deadline_from_transport(
                         "reading the non-stream provider error response body",
-                        &body_error.to_string(),
+                        llm_transport_error_reason(&body_error),
                         started.elapsed(),
                         None,
                     )
                 } else {
                     astra_core::ClassifiedError::new(
                         kind,
-                        format!("LLM non-stream error response body failed: {body_error}"),
+                        format!(
+                            "LLM non-stream error response body failed: {}",
+                            llm_transport_error_reason(&body_error)
+                        ),
                     )
                 };
                 let error =
@@ -9120,7 +9289,8 @@ async fn call_llm_nonstream_attempts(
         let error = if let Some(rejection) = moi_model_gateway_error(
             status,
             &text,
-            header_overrides,
+            &route,
+            None,
             response_contract_version.as_deref(),
             request_id.as_deref(),
         ) {
@@ -9133,7 +9303,8 @@ async fn call_llm_nonstream_attempts(
                 .flatten();
             let body_request_id = structured_body
                 .as_ref()
-                .and_then(|error| error.request_id());
+                .and_then(|error| error.request_id())
+                .and_then(|id| safe_provider_request_id(&id, &route, None));
             let response_request_id = body_request_id.as_deref().or(request_id.as_deref());
             let error = if let Some(error) = provider_access_error(status, structured_body.as_ref())
             {
@@ -9152,10 +9323,12 @@ async fn call_llm_nonstream_attempts(
                     "LLM provider authentication failed".to_owned()
                 } else if structured_body.is_some() {
                     format!("LLM request rejected: {status}")
-                } else {
-                    let detail = redact_provider_secrets(&text);
-                    let detail = astra_text_utils::str_preview::truncate_str(&detail, 500);
+                } else if let Some(detail) =
+                    provider_diagnostic_projector(&route, None, true)(&text, 500)
+                {
                     format!("LLM non-stream request error {status}: {detail}")
+                } else {
+                    format!("LLM request rejected: {status}")
                 };
                 let message =
                     provider_http_rejection_message(status, structured_body.as_ref(), message);
@@ -9176,7 +9349,12 @@ async fn call_llm_nonstream_attempts(
     let transport_response_id = provider_uses_bedrock_converse(provider)
         .then(|| crate::turn::bedrock::transport::bedrock_response_id(&resp))
         .flatten()
-        .map(str::to_owned);
+        .and_then(|native| {
+            request_id
+                .as_ref()
+                .filter(|safe| safe.as_str() == native.trim())
+                .cloned()
+        });
     let response = resp
         .bytes()
         .await
@@ -9192,12 +9370,12 @@ async fn call_llm_nonstream_attempts(
             if kind == astra_core::ErrorKind::ProviderDeadline {
                 provider_deadline_from_transport(
                     "reading the non-stream provider response",
-                    &error.to_string(),
+                    llm_transport_error_reason(&error),
                     started.elapsed(),
                     None,
                 )
             } else {
-                astra_core::ClassifiedError::new(kind, error.to_string())
+                astra_core::ClassifiedError::new(kind, llm_transport_error_reason(&error))
             }
         })
         .and_then(|bytes| {
@@ -9276,6 +9454,7 @@ async fn call_llm_nonstream_attempts(
     if result.response_id.is_none() {
         result.response_id = transport_response_id;
     }
+    filter_provider_response_id(&mut result, &route, None);
     note_observed_provider_usage_presence(
         attempt_observer,
         observed_attempt,
@@ -9304,9 +9483,10 @@ fn nonstream_send_error_message(
         "failed"
     };
     format!(
-        "LLM non-stream request {action} after {}ms (configured timeout {}s): {error}",
+        "LLM non-stream request {action} after {}ms (configured timeout {}s): {}",
         elapsed.as_millis(),
-        effective_timeout.as_secs()
+        effective_timeout.as_secs(),
+        llm_transport_error_reason(error)
     )
 }
 
@@ -9636,14 +9816,7 @@ pub(crate) fn parse_nonstream_response_for_provider(
     }
 }
 
-/// One semantically meaningful item from a provider SSE stream.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ParsedSseEvent {
-    Data(Value),
-    Done,
-}
-
-fn note_invalid_sse(error: &astra_turn_core::sse::data_lines::SseJsonError, at_eof: bool) {
+fn note_invalid_sse(error: &SseJsonError, at_eof: bool) {
     use serde_json::error::Category;
     let reason = match (at_eof, error.source.classify()) {
         (false, Category::Eof) => "invalid_sse_frame_json_eof",
@@ -9688,33 +9861,25 @@ pub(crate) fn parse_openai_sse_json_stream(
                         return;
                     }
                 };
-                let d = match validated_sse_event(&block) {
-                    Ok(event) => event,
+                match validated_sse_event(&block) {
+                    Ok(Some(event)) => {
+                        let done = matches!(event, ParsedSseEvent::Done);
+                        yield Ok(event);
+                        if done { return; }
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         note_invalid_sse(&error, false);
                         yield Err(error.to_string());
                         return;
                     }
-                };
-                for v in d.events {
-                    yield Ok(ParsedSseEvent::Data(v));
-                }
-                if d.stream_finished {
-                    yield Ok(ParsedSseEvent::Done);
-                    return;
                 }
             }
         }
         match sse_in.finish() {
             Ok(Some(block)) => match validated_sse_event(&block) {
-                Ok(event) => {
-                    for value in event.events {
-                        yield Ok(ParsedSseEvent::Data(value));
-                    }
-                    if event.stream_finished {
-                        yield Ok(ParsedSseEvent::Done);
-                    }
-                }
+                Ok(Some(event)) => yield Ok(event),
+                Ok(None) => {},
                 Err(error) => {
                     note_invalid_sse(&error, true);
                     yield Err(error.to_string());
@@ -9995,6 +10160,7 @@ mod tests {
                 }
                 let route = OwnedLlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -10079,6 +10245,7 @@ mod tests {
             for invalid in [json!(-0.1), json!("NaN"), Value::Null] {
                 let route = OwnedLlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -10180,6 +10347,7 @@ mod tests {
             cache_capability: None,
             route: LlmExecutionRoute {
                 usage_attestation: None,
+                device_binding: None,
                 inference_protocol: None,
                 response_scope: None,
                 subscription: None,
@@ -10264,6 +10432,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -10443,6 +10612,7 @@ mod tests {
         headers.insert("x-workspace-id".to_string(), "workspace-secret".to_string());
         let route = LlmExecutionRoute {
             usage_attestation: None,
+            device_binding: None,
             inference_protocol: None,
             response_scope: None,
             subscription: None,
@@ -10695,6 +10865,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -10745,6 +10916,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -10816,6 +10988,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -10919,6 +11092,7 @@ mod tests {
                     cache_capability: None,
                     route: LlmExecutionRoute {
                         usage_attestation: None,
+                        device_binding: None,
                         inference_protocol: None,
                         response_scope: None,
                         subscription: None,
@@ -11116,6 +11290,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11250,6 +11425,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11323,6 +11499,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11393,6 +11570,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11470,6 +11648,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11613,6 +11792,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11661,6 +11841,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11715,6 +11896,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11786,6 +11968,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11882,6 +12065,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -11959,6 +12143,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -13231,6 +13416,7 @@ mod tests {
             cache_capability: None,
             route: LlmExecutionRoute {
                 usage_attestation: None,
+                device_binding: None,
                 inference_protocol: None,
                 response_scope: None,
                 subscription: None,
@@ -14878,6 +15064,440 @@ mod tests {
                 assert!(!diagnostic.contains("private marker"));
                 assert!(!diagnostic.contains("sk-private-credential"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_stream_error_preserves_pre_delivery_evidence_and_redacts_logs() {
+        use tracing::instrument::WithSubscriber;
+        let app = Router::new().route(
+            "/responses",
+            post(|| async {
+                let event = json!({"type":"error","error":{
+                    "code":"upstream_error","type":"opaqueSessionValueQ9","message":"private output"
+                }});
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .header("x-request-id", "req_0123456789abcdef")
+                    .body(Body::from(format!("data: {event}\n\n")))
+                    .unwrap()
+            }),
+        );
+        let base = spawn_local_http_server(app).await;
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let mut call = trace_fixture_call(&messages, &base, "openai");
+        call.route.inference_protocol = Some(LlmProviderProtocol::OpenAiResponses);
+        call.route.response_scope = Some("scope");
+        call.thinking = &ThinkingConfig::ModelDefault;
+        let capture = ProviderLogCapture::default();
+        let error = call_trace_fixture(call, true, None)
+            .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
+            .await
+            .unwrap_err();
+        // The opaque type is deliberately logged as unavailable and makes
+        // the otherwise transient code ineligible for safe recovery.
+        assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stream_before_output"], true);
+        assert_eq!(details["provider_response_observed"], true);
+        assert_eq!(details["stream_failure_reason"], "provider_error_event");
+        assert_eq!(details["upstream_code"], "upstream_error");
+        assert!(details.get("upstream_type").is_none());
+        assert_eq!(details["request_composition"]["conversation_items"], 1);
+        assert!(
+            details["request_composition"]["conversation_bytes"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+        let logs = capture.0.lock().unwrap();
+        let mut events = logs.iter().filter(|log| log.contains_key("upstream_code"));
+        let log = events.next().unwrap();
+        assert!(events.next().is_none(), "no transport replay");
+        assert_eq!(log["provider_request_id"], "req_0123456789abcdef");
+        assert_eq!(log["upstream_code"], "upstream_error");
+        assert_eq!(log["upstream_type"], "<unavailable>");
+        let diagnostic = format!("{error:?}{logs:?}");
+        assert!(!diagnostic.contains("private"));
+        assert!(!diagnostic.contains("opaqueSessionValueQ9"));
+    }
+
+    #[tokio::test]
+    async fn responses_request_id_matching_route_secret_is_withheld_everywhere() {
+        use tracing::instrument::WithSubscriber;
+        let app = Router::new().route(
+            "/responses",
+            post(|| async {
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .header("x-request-id", "req_0123456789abcdef")
+                    .body(Body::from(
+                        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\n\n",
+                    ))
+                    .unwrap()
+            }),
+        );
+        let base = spawn_local_http_server(app).await;
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let mut call = trace_fixture_call(&messages, &base, "openai");
+        call.route.inference_protocol = Some(LlmProviderProtocol::OpenAiResponses);
+        call.route.response_scope = Some("scope");
+        call.route.api_key = "req_0123456789abcdef";
+        call.thinking = &ThinkingConfig::ModelDefault;
+        let logs = ProviderLogCapture::default();
+        let spans = LlmTraceCapture::default();
+        let error = call_trace_fixture(call, true, None)
+            .with_subscriber(
+                tracing_subscriber::registry()
+                    .with(logs.clone())
+                    .with(spans.clone()),
+            )
+            .await
+            .unwrap_err();
+        let logs = logs.0.lock().unwrap();
+        let spans = spans.0.lock().unwrap();
+        assert!(!spans.is_empty());
+        let log = logs
+            .iter()
+            .find(|log| log.contains_key("upstream_code"))
+            .unwrap();
+        assert_eq!(log["provider_request_id"], "");
+        assert!(!format!("{error:?}{logs:?}{spans:?}").contains("req_0123456789abcdef"));
+    }
+
+    #[test]
+    fn provider_request_id_filters_route_headers_bearer_and_gateway_envelopes() {
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let headers = HashMap::from([
+            (
+                "x-fixture-credential".to_string(),
+                "req_0123456789abcdef".to_string(),
+            ),
+            (
+                astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER.to_string(),
+                astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_V1.to_string(),
+            ),
+        ]);
+        let mut call = trace_fixture_call(&messages, "https://example.invalid", "openai");
+        call.route.header_overrides = Some(&headers);
+        assert!(safe_provider_request_id("req_0123456789abcdef", &call.route, None).is_none());
+        assert!(
+            safe_provider_request_id(
+                "req_aaaaaaaaaaaaaaaa",
+                &call.route,
+                Some("req_aaaaaaaaaaaaaaaa")
+            )
+            .is_none()
+        );
+        assert_eq!(
+            safe_provider_request_id("req_aaaaaaaaaaaaaaaa", &call.route, None).as_deref(),
+            Some("req_aaaaaaaaaaaaaaaa")
+        );
+        let envelope = json!({"error":{
+            "code":"provider_authentication_failed", "request_id":"req_0123456789abcdef"
+        }});
+        let rejection = moi_model_gateway_error(
+            401,
+            &envelope.to_string(),
+            &call.route,
+            None,
+            Some(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_V1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rejection.classified.kind, astra_core::ErrorKind::Auth);
+        assert!(!format!("{:?}", rejection.classified).contains("req_0123456789abcdef"));
+        let echoed = json!({"error":{
+            "code":"req_0123456789abcdef", "action":"req_0123456789abcdef"
+        }});
+        let rejection = moi_model_gateway_error(
+            500,
+            &echoed.to_string(),
+            &call.route,
+            None,
+            Some(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_V1),
+            None,
+        )
+        .unwrap();
+        assert!(!format!("{:?}", rejection.classified).contains("req_0123456789abcdef"));
+
+        let basic = HashMap::from([(
+            "Authorization".to_string(),
+            format!(
+                "bAsIc {}",
+                base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    "fixture:req_0123456789abcdef"
+                )
+            ),
+        )]);
+        call.route.header_overrides = Some(&basic);
+        assert!(safe_provider_request_id("req_0123456789abcdef", &call.route, None).is_none());
+
+        assert_eq!(
+            safe_provider_request_id("req_aaaaaaaaaaaaaaaa", &call.route, None).as_deref(),
+            Some("req_aaaaaaaaaaaaaaaa")
+        );
+        assert!(
+            provider_diagnostic_projector(&call.route, None, false)(
+                "upstream request req_0123456789abcdef failed",
+                512
+            )
+            .is_none()
+        );
+        let malformed =
+            HashMap::from([("Authorization".to_string(), "Basic invalid!".to_string())]);
+        call.route.header_overrides = Some(&malformed);
+        assert!(safe_provider_request_id("req_aaaaaaaaaaaaaaaa", &call.route, None).is_none());
+
+        let longer_headers = HashMap::from([(
+            "x-fixture-credential".to_string(),
+            "prefix-req_0123456789abcdef-suffix".to_string(),
+        )]);
+        call.route.header_overrides = Some(&longer_headers);
+        assert!(safe_provider_request_id("req_0123456789abcdef", &call.route, None).is_none());
+        let shared_suffix_headers = HashMap::from([(
+            "x-fixture-credential".to_string(),
+            "sk-0123456789abcdef".to_string(),
+        )]);
+        call.route.header_overrides = Some(&shared_suffix_headers);
+        assert!(safe_provider_request_id("req_0123456789abcdef", &call.route, None).is_none());
+        let project_log = provider_diagnostic_projector(&call.route, None, false);
+        assert!(project_log("upstream request req_0123456789abcdef failed", 512).is_none());
+        assert_eq!(
+            project_log("ordinary provider error", 512).as_deref(),
+            Some("ordinary provider error")
+        );
+        call.route.header_overrides = None;
+        call.route.base_url =
+            "https://example.invalid/v1?credential=prefix-req_0123456789abcdef-suffix";
+        assert!(safe_provider_request_id("req_0123456789abcdef", &call.route, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn provider_error_body_request_id_matching_route_secret_is_withheld() {
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|| async {
+                Response::builder()
+                    .status(401)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"error":{"code":"invalid_api_key","request_id":"req_0123456789abcdef"}}"#,
+                    ))
+                    .unwrap()
+            }),
+        );
+        let base = spawn_local_http_server(app).await;
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let headers = HashMap::from([(
+            "x-fixture-credential".to_string(),
+            "req_0123456789abcdef".to_string(),
+        )]);
+        for streaming in [true, false] {
+            let mut call = trace_fixture_call(&messages, &base, "openai");
+            call.route.header_overrides = Some(&headers);
+            let error = call_trace_fixture(call, streaming, None).await.unwrap_err();
+            assert_eq!(error.kind, astra_core::ErrorKind::Auth);
+            assert!(!format!("{error:?}").contains("req_0123456789abcdef"));
+        }
+    }
+
+    #[tokio::test]
+    async fn non_responses_http_errors_do_not_echo_route_secrets() {
+        let _retry_guard = set_test_retry_backoff_ms(0);
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let headers = HashMap::from([(
+            "x-fixture-credential".to_string(),
+            "req_0123456789abcdef".to_string(),
+        )]);
+        for body in [
+            r#"{"error":{"code":"server_error","request_id":"req_0123456789abcdef"}}"#,
+            "backend said req_0123456789abcdef",
+        ] {
+            let app = Router::new().fallback(post(move || async move {
+                Response::builder()
+                    .status(500)
+                    .body(Body::from(body))
+                    .unwrap()
+            }));
+            let base = spawn_local_http_server(app).await;
+            for streaming in [true, false] {
+                let mut call = trace_fixture_call(&messages, &base, "openai");
+                call.route.header_overrides = Some(&headers);
+                let error = call_trace_fixture(call, streaming, None).await.unwrap_err();
+                assert_eq!(error.kind, astra_core::ErrorKind::ServerError);
+                assert!(!format!("{error:?}").contains("req_0123456789abcdef"));
+            }
+        }
+        let gateway_headers = HashMap::from([(
+            astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER.to_string(),
+            astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_V1.to_string(),
+        )]);
+        let app = Router::new().fallback(post(|| async {
+            Response::builder()
+                .status(500)
+                .body(Body::from("private gateway detail"))
+                .unwrap()
+        }));
+        let base = spawn_local_http_server(app).await;
+        for streaming in [true, false] {
+            let mut call = trace_fixture_call(&messages, &base, "openai");
+            call.route.header_overrides = Some(&gateway_headers);
+            let error = call_trace_fixture(call, streaming, None).await.unwrap_err();
+            assert!(!format!("{error:?}").contains("private gateway detail"));
+        }
+    }
+
+    #[tokio::test]
+    async fn bedrock_transport_request_id_cannot_expose_route_secret() {
+        use crate::turn::bedrock::transport::tests::spawn_bedrock_stream;
+        const ID: &str = "00000000-1111-4222-8333-444444444444";
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let headers = HashMap::from([("x-fixture-credential".to_string(), ID.to_string())]);
+        let base = spawn_bedrock_stream(None, ID).await;
+        let mut call = trace_fixture_call(&messages, &base, "bedrock");
+        call.route.header_overrides = Some(&headers);
+        let error = call_trace_fixture(call, true, None).await.unwrap_err();
+        assert!(!format!("{error:?}").contains(ID));
+
+        let base =
+            spawn_bedrock_stream(Some(br#"{"usage":{"inputTokens":1,"outputTokens":1}}"#), ID)
+                .await;
+        let mut call = trace_fixture_call(&messages, &base, "bedrock");
+        call.route.header_overrides = Some(&headers);
+        let result = call_trace_fixture(call, true, None).await.unwrap();
+        assert!(
+            result.response_id.is_none(),
+            "generic request ID must not replace the withheld Bedrock response ID"
+        );
+
+        let app = Router::new().fallback(post(|| async {
+            Response::builder()
+                .status(200)
+                .header("x-amzn-requestid", ID)
+                .header("x-request-id", "req_0123456789abcdef")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"output":{"message":{"role":"assistant","content":[{"text":"ok"}]}},"stopReason":"end_turn"}"#))
+                .unwrap()
+        }));
+        let base = spawn_local_http_server(app).await;
+        let mut call = trace_fixture_call(&messages, &base, "bedrock");
+        call.route.header_overrides = Some(&headers);
+        let result = call_trace_fixture(call, false, None).await.unwrap();
+        assert!(result.response_id.is_none());
+        assert!(!format!("{result:?}").contains(ID));
+    }
+
+    #[tokio::test]
+    async fn provider_send_failure_does_not_disclose_url_query() {
+        use tracing::instrument::WithSubscriber;
+        let _backoff = set_test_retry_backoff_ms(0);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let private_value = "fixtureQ7r4p2t9";
+        let url = format!("http://{address}/chat/completions?access={private_value}");
+        let messages = [json!({"role":"user","content":"fixture"})];
+        for streaming in [true, false] {
+            let capture = ProviderLogCapture::default();
+            let subscriber = tracing_subscriber::registry().with(capture.clone());
+            let mut call = trace_fixture_call(&messages, &url, "openai");
+            call.route.completions_url_override = Some(&url);
+            let error = call_trace_fixture(call, streaming, None)
+                .with_subscriber(subscriber)
+                .await
+                .unwrap_err();
+            assert!(!format!("{error:?}").contains(private_value));
+            assert!(!format!("{:?}", capture.0.lock().unwrap()).contains(private_value));
+        }
+    }
+
+    #[test]
+    fn response_id_requires_independence_from_route_credentials() {
+        let messages = [json!({"role":"user","content":"fixture"})];
+        let mut call = trace_fixture_call(&messages, "https://example.invalid", "openai");
+        call.route.api_key = "fixture-7a42";
+        for (id, expected) in [("resp_7a42", None), ("resp_7a43", Some("resp_7a43"))] {
+            let mut result = LlmCallResult {
+                response_id: Some(id.into()),
+                ..Default::default()
+            };
+            filter_provider_response_id(&mut result, &call.route, None);
+            assert_eq!(result.response_id.as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_body_identity_cannot_expose_route_credentials() {
+        #[derive(Default)]
+        struct Terminals(Mutex<Vec<astra_services::InferenceInvocationTerminal>>);
+        #[async_trait]
+        impl ProviderAttemptObserver for Terminals {
+            async fn begin_attempt(
+                &self,
+                _: &ProviderWireRequestIdentity,
+                _: Option<u32>,
+            ) -> Result<ProviderAttemptAdmission, astra_core::ClassifiedError> {
+                Ok(ProviderAttemptAdmission::Admitted(0))
+            }
+            async fn finish_attempt(
+                &self,
+                _: u32,
+                terminal: &astra_services::InferenceInvocationTerminal,
+            ) -> Result<(), astra_core::ClassifiedError> {
+                self.0.lock().unwrap().push(terminal.clone());
+                Ok(())
+            }
+        }
+        const ID: &str = "resp_0123456789abcdef";
+        let headers = HashMap::from([(
+            "x-fixture-credential".to_string(),
+            "sk-0123456789abcdef".to_string(),
+        )]);
+        let messages = [json!({"role":"user","content":"fixture"})];
+        for succeeds in [false, true] {
+            let created = json!({"type":"response.created","response":{"id":ID,"output":[]}});
+            let terminal = if succeeds {
+                json!({"type":"response.completed","response":{"id":ID,"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}})
+            } else {
+                json!({"type":"error","error":{"code":"server_error"}})
+            };
+            let body = format!("data: {created}\n\ndata: {terminal}\n\n");
+            let app = Router::new().route(
+                "/responses",
+                post(move || {
+                    let body = body.clone();
+                    async move {
+                        Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(body))
+                            .unwrap()
+                    }
+                }),
+            );
+            let base = spawn_local_http_server(app).await;
+            let mut call = trace_fixture_call(&messages, &base, "openai");
+            call.route.inference_protocol = Some(LlmProviderProtocol::OpenAiResponses);
+            call.route.response_scope = Some("scope");
+            call.route.header_overrides = Some(&headers);
+            call.thinking = &ThinkingConfig::ModelDefault;
+            let observer = Terminals::default();
+            let outcome = call_trace_fixture(call, true, Some(&observer)).await;
+            if succeeds {
+                assert!(outcome.unwrap().response_id.is_none());
+            } else {
+                let error = outcome.unwrap_err();
+                assert_eq!(error.kind, astra_core::ErrorKind::ServerError, "{error:?}");
+                assert!(!format!("{error:?}").contains(ID));
+            }
+            let terminals = observer.0.lock().unwrap();
+            assert_eq!(terminals.len(), 1);
+            assert!(terminals[0].provider_response_id.is_none());
+            assert!(!format!("{:?}", terminals[0]).contains(ID));
         }
     }
 
@@ -17172,7 +17792,9 @@ mod tests {
             .iter()
             .filter_map(|update| match update {
                 LlmStreamUpdate::Text(text) | LlmStreamUpdate::Reasoning(text) => Some(text),
-                LlmStreamUpdate::ToolCall { .. } => None,
+                LlmStreamUpdate::ToolCall { .. } | LlmStreamUpdate::DevicePreviewInterrupted => {
+                    None
+                }
             })
             .cloned()
             .collect::<String>();
@@ -17720,6 +18342,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -17785,6 +18408,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -17888,13 +18512,8 @@ mod tests {
             ..LlmCallResult::default()
         };
 
-        let details: Value = serde_json::from_str(
-            llm_result_details_json(&result)
-                .as_deref()
-                .expect("a provider response id is independently meaningful evidence"),
-        )
-        .expect("provider response evidence details");
-
+        let details = llm_result_details(&result)
+            .expect("a provider response id is independently meaningful evidence");
         assert_eq!(details["provider_response_id"], "response-only");
     }
 
@@ -18139,6 +18758,7 @@ mod tests {
             cache_capability: None,
             route: LlmExecutionRoute {
                 usage_attestation: None,
+                device_binding: None,
                 inference_protocol: None,
                 response_scope: None,
                 subscription: None,
@@ -18740,6 +19360,7 @@ mod tests {
                     cache_capability: Some(cache_capability),
                     route: LlmExecutionRoute {
                         usage_attestation: None,
+                        device_binding: None,
                         inference_protocol: None,
                         response_scope: None,
                         subscription: None,
@@ -20683,6 +21304,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -20751,6 +21373,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -20807,6 +21430,7 @@ mod tests {
                     cache_capability: None,
                     route: LlmExecutionRoute {
                         usage_attestation: None,
+                        device_binding: None,
                         inference_protocol: None,
                         response_scope: None,
                         subscription: None,
@@ -20856,6 +21480,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -20902,6 +21527,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -20953,6 +21579,7 @@ mod tests {
                     cache_capability: None,
                     route: LlmExecutionRoute {
                         usage_attestation: None,
+                        device_binding: None,
                         inference_protocol: None,
                         response_scope: None,
                         subscription: None,
@@ -21032,6 +21659,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -21068,6 +21696,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -21125,6 +21754,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -21196,6 +21826,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -21249,6 +21880,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -21306,6 +21938,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -21357,6 +21990,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -21418,6 +22052,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -21463,6 +22098,7 @@ mod tests {
             cache_capability: None,
             route: LlmExecutionRoute {
                 usage_attestation: None,
+                device_binding: None,
                 inference_protocol: None,
                 response_scope: None,
                 subscription: None,
@@ -22739,6 +23375,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -22864,6 +23501,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -22913,6 +23551,7 @@ mod tests {
                 cache_capability: None,
                 route: LlmExecutionRoute {
                     usage_attestation: None,
+                    device_binding: None,
                     inference_protocol: None,
                     response_scope: None,
                     subscription: None,
@@ -23069,6 +23708,7 @@ mod tests {
                     cache_capability: None,
                     route: LlmExecutionRoute {
                         usage_attestation: None,
+                        device_binding: None,
                         inference_protocol: None,
                         response_scope: None,
                         subscription: None,

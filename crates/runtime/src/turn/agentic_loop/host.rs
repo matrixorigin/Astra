@@ -166,6 +166,22 @@ pub struct ToolCallAdmission {
     pub(crate) completion_action_applied: bool,
 }
 
+impl ToolCallAdmission {
+    /// Only these singleton batches are synthesized by the host. Settlement
+    /// can use a provider carrier and must retain its provider replay proof.
+    pub(crate) fn is_host_generated(&self) -> bool {
+        use astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::*;
+        let [call] = self.admitted.as_slice() else {
+            return false;
+        };
+        self.rejected.is_empty()
+            && matches!(
+                call.runtime_control_kind(),
+                Some(WorkEstablishment | WorkScheduler)
+            )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnIntentJudgeOutcome {
     /// The caller explicitly selected the request's deterministic baseline
@@ -1599,6 +1615,8 @@ pub(crate) fn introspect_estimated_input_tokens(state: &AgenticLoopState) -> u64
 ///   `skill` / `discover_skills` tool schemas.
 #[derive(Clone, Debug, Default)]
 pub struct RequestConstraints {
+    /// A client opt-out also applies to delegated work in this turn.
+    pub memory_disabled: bool,
     /// Authenticated human model requirements, not child-prompt text. This
     /// must be explicitly assessed before delegation can treat it as empty.
     pub delegated_model_requirements: astra_turn_types::DelegationIntentRequirements,
@@ -1621,10 +1639,16 @@ pub struct RequestConstraints {
 }
 
 impl RequestConstraints {
+    pub(crate) fn memory_restricted(profile: &serde_json::Map<String, Value>) -> bool {
+        astra_turn_core::chat_turn_edge_profile::restricted_tool_names(profile)
+            .any(|name| name == "memory")
+    }
+
     /// Recover the original selection ceiling from the existing protected
     /// run-start record. This does not authorize any tool or skill today.
     pub(crate) fn from_durable_run(
         run: &astra_services::runs::DurableRunRecord,
+        edge_profile: &serde_json::Map<String, Value>,
         delegated_model_requirements: astra_turn_types::DelegationIntentRequirements,
     ) -> Result<Self, &'static str> {
         let astra_services::runs::DurableExecutionRestrictions::V1 {
@@ -1638,6 +1662,7 @@ impl RequestConstraints {
             .map_err(|_| "original execution restrictions are malformed")?
             .ok_or("original execution restrictions are missing")?;
         Ok(Self {
+            memory_disabled: Self::memory_restricted(edge_profile),
             delegated_model_requirements,
             allowed_tools: allow_tools.map(|values| values.into_iter().collect()),
             enabled_tools: enabled_tools.map(|values| values.into_iter().collect()),
@@ -1661,6 +1686,7 @@ impl RequestConstraints {
                 _ => {}
             }
         }
+        self.memory_disabled |= original.memory_disabled;
         intersect(&mut self.allowed_tools, original.allowed_tools);
         intersect(&mut self.enabled_tools, original.enabled_tools);
         intersect(&mut self.allowed_skills, original.allowed_skills);
@@ -1683,6 +1709,7 @@ impl RequestConstraints {
         allowed_skill_sources: Option<HashSet<crate::skills::manifest::SkillSourceKind>>,
     ) -> Self {
         Self {
+            memory_disabled: false,
             delegated_model_requirements: Default::default(),
             allowed_tools,
             enabled_tools,

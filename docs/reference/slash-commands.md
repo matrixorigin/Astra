@@ -264,8 +264,35 @@ token usage, and failure reasons appear as gaps in the record.
 | `/skill` | Browse available skills and insert one into your draft. |
 | `/mcp` | Explore connected MCP servers, tools, prompts, and resources. |
 
-`/memory` lists saved memories. Other TUI actions are `/memory search <query>`,
-`/memory show <full-id>`, `/memory forget <full-id> [--reason <text>]`,
+To turn conversational memory off or back on, open `/config`, filter for
+`memory.enabled`, toggle **Use memory in conversations**, and save to **User**.
+The change applies from the next turn. When enabled, a new interactive chat
+can use up to five saved preference excerpts in its first model request.
+Turning it off keeps existing records
+and chat history. You can still manage entries explicitly with `/memory`.
+
+Use `/memory organize` in an existing chat to ask the current model to
+save explicitly stated lasting preferences and project decisions or correct matching notes.
+It starts a regular turn and may write memories. Searching, reading and
+correcting records can take several model requests. During a running
+turn it queues behind the current task. It requires memory enabled in
+`/config` and is unavailable in Plan mode. It takes no arguments.
+Check the results with `/memory` or `/memory search <project>`.
+
+Interactive tool completions show confirmed saves, corrections and removals.
+A pending or unconfirmed change can be checked with `/memory` before trying
+again. A search count means the tool found matches. It does not establish
+which memories influenced the answer. The completion line omits note contents.
+
+Open `/memory` and press **Tab** to search all memories, organize this chat
+or browse by type. If the list or search has no results, the actions open
+automatically. Choose an action with **Enter**, review the command and
+press **Enter** again to run it. Typing in the list filters the current page.
+Open a memory with **Enter**. Press **Delete** to prepare its deletion command.
+Review the ID and press **Enter** to submit, or **Esc** to cancel.
+
+Other TUI actions are `/memory search [--type <type>] <query>`,
+`/memory show <full-id>`, `/memory forget <full-id> [--reason <text>] [--if-session-id <session>]`,
 and `/memory health`. `/memory stats` shows the same
 per-type inventory as `/memory health`; counts include inactive and
 superseded records. `/memory list` and `/memory ls` are aliases for the list.

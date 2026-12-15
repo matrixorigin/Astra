@@ -37,6 +37,77 @@ fn record_summary_prompt_clone(messages: &[Value]) {
     }
 }
 
+const HISTORY_LINK: &str = "\nRecoverable history: ";
+
+/// Only the runtime may introduce an actionable URI in a new summary.
+pub fn history_preview(text: &str) -> String {
+    let mut preview = String::new();
+    let mut remaining = text;
+    for link in super::history_summary::context_history_artifact_handles(text) {
+        if let Some((body, suffix)) = remaining.split_once(link) {
+            preview.push_str(body);
+            preview.push_str("[history reference omitted]");
+            remaining = suffix;
+        }
+    }
+    preview.push_str(remaining);
+    preview
+}
+
+/// Retain one shortcut to the earliest linked snapshot. Only canonical
+/// summaries can supply the footer, never user or tool text.
+pub fn earliest_summary_source(history: &[Value]) -> Option<&str> {
+    history
+        .iter()
+        .filter_map(super::history_summary::history_summary_text)
+        .find_map(|text| {
+            let (_, handle) = text.rsplit_once(EARLIEST_LINK).or_else(|| {
+                text.rsplit_once(HISTORY_LINK)
+                    .filter(|(body, _)| !body.contains(HISTORY_LINK))
+            })?;
+            (super::history_summary::context_history_artifact_handles(handle).next()
+                == Some(handle))
+            .then_some(handle)
+        })
+}
+
+pub const EARLIEST_LINK: &str = "\nEarliest linked history: ";
+
+/// A complete source includes the preceding summaries and their references.
+/// Replace only the runtime footer, keeping the topic guide constant in size.
+pub fn link_summary_source(summary: &str, handle: &str) -> String {
+    let mut body = summary;
+    if let Some((prefix, link)) = body.rsplit_once(EARLIEST_LINK)
+        && super::history_summary::context_history_artifact_handles(link).next() == Some(link)
+    {
+        body = prefix;
+    }
+    while let Some((prefix, link)) = body.rsplit_once(HISTORY_LINK)
+        && super::history_summary::context_history_artifact_handles(link).next() == Some(link)
+    {
+        body = prefix;
+    }
+    format!("{body}{HISTORY_LINK}{handle}")
+}
+
+fn carry_history_links(summary: &mut String, history: &[Value]) {
+    let mut carried: std::collections::BTreeSet<_> = history
+        .iter()
+        .filter_map(super::history_summary::history_summary_text)
+        .flat_map(super::history_summary::context_history_artifact_handles)
+        .collect();
+    let earliest =
+        earliest_summary_source(history).filter(|link| carried.len() > 1 && carried.remove(link));
+    for handle in carried {
+        summary.push_str(HISTORY_LINK);
+        summary.push_str(handle);
+    }
+    if let Some(handle) = earliest {
+        summary.push_str(EARLIEST_LINK);
+        summary.push_str(handle);
+    }
+}
+
 /// Inline compact instruction appended as a trailing user message in the
 /// cache-friendly summary path. Kept short and stable so the main loop's
 /// system prompt + historical messages form the cached prefix and only this
@@ -46,6 +117,9 @@ fn record_summary_prompt_clone(messages: &[Value]) {
 pub const INLINE_COMPACT_INSTRUCTION: &str = "\
 Write a concise handoff for the model continuing this task. Preserve the user's \
 goals and constraints, decisions and reasons, files changed, and tool outcomes. \
+Identify corrections and what they supersede. Scope temporary exceptions to \
+their task. Keep receipt IDs for confirmed actions and separate pending work. \
+Do not copy history handles; the runtime supplies them. \
 Tie verified findings to their evidence and revision or scope when known. \
 Separate open questions, blockers and the next useful step. Carry forward \
 earlier and recent outcomes, including delegated task IDs and gaps. Distinguish \
@@ -311,22 +385,9 @@ pub async fn generate_inline_summary(
             if resp.finish_reason.as_deref() == Some("length") {
                 return None;
             }
-            let mut summary = validated_structured_summary(&resp.text)?;
-            let carried: std::collections::BTreeSet<_> = history
-                .iter()
-                .filter_map(super::history_summary::history_summary_text)
-                .flat_map(super::history_summary::context_history_artifact_handles)
-                .collect();
-            let present: std::collections::BTreeSet<_> =
-                super::history_summary::context_history_artifact_handles(&summary)
-                    .map(str::to_owned)
-                    .collect();
-            for handle in carried {
-                if !present.contains(handle) {
-                    summary.push_str("\nRecoverable history: ");
-                    summary.push_str(handle);
-                }
-            }
+            // Only runtime-marked history may supply recovery references.
+            let mut summary = history_preview(&validated_structured_summary(&resp.text)?);
+            carry_history_links(&mut summary, history);
             Some(summary)
         }
         Ok(_) => None,
@@ -487,6 +548,35 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::Ordering;
 
+    #[test]
+    fn fallback_preserves_earliest_source_across_archive_failure() {
+        use super::super::history_summary::history_summary_message;
+        let prefix = astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX;
+        let first = format!("{prefix}00000000-0000-4000-8000-000000000001");
+        let recent = format!("{prefix}ffffffff-ffff-4fff-8000-000000000002");
+        let prior = history_summary_message(format!(
+            "decision{HISTORY_LINK}{recent}{EARLIEST_LINK}{first}"
+        ));
+        let mut fallback = "summary".to_owned();
+        carry_history_links(
+            &mut fallback,
+            &[
+                prior,
+                json!({"role":"user","content":format!("{EARLIEST_LINK}{recent}")}),
+            ],
+        );
+        let resumed = [history_summary_message(fallback.clone())];
+        assert_eq!(earliest_summary_source(&resumed), Some(first.as_str()));
+        assert_eq!(
+            link_summary_source(&fallback, &recent),
+            format!("summary{HISTORY_LINK}{recent}")
+        );
+        let unordered = history_summary_message(format!(
+            "summary{HISTORY_LINK}{first}{HISTORY_LINK}{recent}"
+        ));
+        assert_eq!(earliest_summary_source(&[unordered]), None);
+    }
+
     fn make_messages(n: usize) -> Vec<Value> {
         (0..n)
             .flat_map(|i| {
@@ -533,7 +623,12 @@ mod tests {
             assert!(wire.contains("CONFIRMED_RESOURCE"));
             assert!(wire.contains("data:image/png;base64,AA=="));
         }
-        let client = MockSummaryClient::success(valid_summary());
+        let invented = format!(
+            "{}{}",
+            astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX,
+            uuid::Uuid::new_v4()
+        );
+        let client = MockSummaryClient::success(&format!("{}\n{invented}", valid_summary()));
         let reference = format!(
             "{}{}",
             astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX,

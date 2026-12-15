@@ -256,7 +256,7 @@ jobs:
           -p astra-tools -p astra-pipeline -p astra-turn-types
           -p astra-skills -p astra-sandbox -p astra-server-types
           -p astra-messaging -p astra-text-utils
-          -p astra-config -p astra-edge
+          -p astra-config -p astra-edge -p astra-inference-adapter
           -p astra-credentials -p astra-mcp -p astra-memoria
           -p astra-harness -p astra-test-harness
           -p astra-logging -p astra-sync-protocol
@@ -351,7 +351,7 @@ jobs:
           # One writer per OS populates the shared dependency cache on pushes.
           save-cache: ${{ github.event_name == 'push' && matrix.segment == 'default-reader' }}
           install-nextest: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: matrix.segment == 'reflow'
         with:
           node-version-file: .nvmrc
@@ -628,7 +628,7 @@ jobs:
       - name: Wait for dependencies
         if: env.RUN_TESTS == 'true'
         run: make dev-deps-wait
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: env.RUN_TESTS == 'true' && matrix.lane == 'integration'
         with:
           node-version-file: .nvmrc

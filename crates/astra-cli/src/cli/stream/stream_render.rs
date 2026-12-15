@@ -1086,6 +1086,7 @@ impl RenderPolicy {
 pub(crate) struct EdgeSseContext<'a> {
     pub api: &'a astra_thin_client::ThinClient,
     pub token: &'a str,
+    /// Empty for a model-only stream with no Edge callback target.
     pub executor_id: &'a str,
     pub executor: std::sync::Arc<crate::edge_tools::ToolExecutor>,
     pub render_policy: RenderPolicy,
@@ -3060,7 +3061,7 @@ impl CliSseObserver<'_> {
         let description = self.render().format_tool_description_with_output(
             &state.name,
             &state.args,
-            Some(&output),
+            Some((&status, &output)),
         );
         let output_summary = self
             .render()
@@ -3092,13 +3093,15 @@ impl CliSseObserver<'_> {
                 "terminal_event_type": "tool_call_rejected",
             })
         });
+        let visible_output =
+            (state.name != "memory").then(|| tool_output_event_text(&state.name, &output));
         self.emit_stream_event(chat_stream::StreamEvent::ToolCompleted {
             name: state.name,
             description,
             status,
             duration_ms,
             output_summary,
-            output: Some(tool_output_event_text("server_tool", &output)),
+            output: visible_output,
             tool_use_id: id,
             parent_tool_use_id: state.parent_tool_use_id,
             server_terminal,
@@ -3857,6 +3860,9 @@ impl CliSseEdgeHost<'_> {
     }
 
     fn register_tool_result_identity(&mut self, request: &ToolBatchRequest) -> Result<(), String> {
+        if self.executor_id.is_empty() {
+            return Err("This model-only stream has no Edge executor".into());
+        }
         if self.auth_failure || self.callback_failure.is_some() {
             return Err("Edge callback admission is closed".into());
         }
@@ -3982,7 +3988,11 @@ impl CliSseEdgeHost<'_> {
                 .format_output_summary(&req.tool, output, status)
                 .map(|summary| summary.text)
                 .unwrap_or_default();
-            let description = self.render().format_tool_description(&req.tool, &req.args);
+            let description = self.render().format_tool_description_with_output(
+                &req.tool,
+                &req.args,
+                Some((status, output)),
+            );
             if req.tool == "agent"
                 && let Some(action) = agent_control_action(&req.args)
             {
@@ -4008,7 +4018,8 @@ impl CliSseEdgeHost<'_> {
                     } else {
                         Some(output_summary)
                     },
-                    output: Some(tool_output_event_text(&req.tool, output)),
+                    output: (req.tool != "memory")
+                        .then(|| tool_output_event_text(&req.tool, output)),
                     tool_use_id: req.request_id.clone(),
                     parent_tool_use_id: None,
                     server_terminal: None,
@@ -7655,6 +7666,79 @@ fn tool_output_has_platform_warning_banner(output: &str) -> bool {
     })
 }
 
+/// Describe only what the normalized tool receipt proves. Never echo a note,
+/// query or backend error into terminal history.
+pub(crate) fn memory_completion(args: &Value, status: &str, output: &str) -> String {
+    let Ok(mut receipt) = serde_json::from_str::<Value>(output) else {
+        return "Memory result unconfirmed".into();
+    };
+    if !receipt["error"].is_null() || receipt["success"] == false {
+        return match receipt["error"]["code"].as_str() {
+            Some("memory_service_failure") => "Memory service unavailable",
+            Some("memory_content_blocked") => "Sensitive memory blocked",
+            Some("memory_access_disabled" | "memory_self_hosted_access_disabled") => {
+                "Memory access disabled"
+            }
+            Some("memory_read_denied" | "memory_consent_denied" | "memory_write_scope_missing") => {
+                "Memory access denied"
+            }
+            _ => "Memory result unconfirmed",
+        }
+        .into();
+    }
+    if !crate::cli::tool_result_status::tool_result_status_is_canonical_success(status) {
+        return "Memory".into();
+    }
+    let action = args["action"].as_str().unwrap_or_default();
+    let outcome = receipt["status"].as_str();
+    match (action, outcome) {
+        ("remember" | "update" | "forget", Some("pending" | "accepted" | "queued")) => {
+            "Memory change pending · /memory".into()
+        }
+        ("remember" | "update", Some("completed"))
+            if astra_memoria::confirmed_memory_id(&receipt).is_ok() =>
+        {
+            if action == "remember" {
+                "Saved memory · /memory".into()
+            } else {
+                "Updated memory · /memory".into()
+            }
+        }
+        ("forget", Some("completed"))
+            if receipt["warning"].is_null()
+                && receipt
+                    .get("purged")
+                    .or_else(|| receipt.get("deleted_count"))
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0) =>
+        {
+            "Removed memory · /memory".into()
+        }
+        ("forget", Some("not_found")) => "Memory not found".into(),
+        ("forget", Some("partial")) => "Some memories remain · /memory".into(),
+        ("recall" | "profile", None) => {
+            if !receipt["astra_memory_reconciliation"].is_null() {
+                return "Memory search incomplete".into();
+            }
+            let Some(rows) = astra_memoria::strict_recall_entries_mut(&mut receipt) else {
+                return "Memory result unconfirmed".into();
+            };
+            match rows.len() {
+                0 => "No matching memories".into(),
+                1 => "Found 1 memory".into(),
+                n => format!("Found {n} memories"),
+            }
+        }
+        ("expand", _)
+            if receipt["memory_id"].is_string() && receipt["memory_id"] == args["memory_id"] =>
+        {
+            "Read memory".into()
+        }
+        ("remember" | "update" | "forget", _) => "Memory change unconfirmed · /memory".into(),
+        _ => "Memory".into(),
+    }
+}
+
 /// Tool completion icon: optional empty→warn (see below), platform banners, slow runs; else ok.
 ///
 /// **Empty stdout:** warn only for `read_file` / `bash` / `shell` — those should
@@ -8001,8 +8085,13 @@ impl StreamRenderState {
         &self,
         tool: &str,
         args: &Value,
-        output: Option<&str>,
+        completion: Option<(&str, &str)>,
     ) -> String {
+        if tool == "memory"
+            && let Some((status, output)) = completion
+        {
+            return memory_completion(args, status, output);
+        }
         // Dynamic budget based on terminal width.
         // Layout: "  ✓ {description} {duration}" — prefix ~6 chars, duration ~6 chars.
         let term_w = self.term_width;
@@ -8015,8 +8104,8 @@ impl StreamRenderState {
         // cross-cuts args + output so it lives here, not in the pure
         // previewer.
         if tool == "read_file" {
-            let auto_expanded = output
-                .map(|o| o.starts_with("[Auto-expanded to full file"))
+            let auto_expanded = completion
+                .map(|(_, o)| o.starts_with("[Auto-expanded to full file"))
                 .unwrap_or(false);
             if auto_expanded {
                 let path = args.get("path").and_then(Value::as_str).unwrap_or("");
@@ -8074,7 +8163,8 @@ impl StreamRenderState {
         };
         if self.tool_ui_on_stderr() {
             self.stop_tool_stderr_running();
-            let description = self.format_tool_description_with_output(tool, args, Some(output));
+            let description =
+                self.format_tool_description_with_output(tool, args, Some((status, output)));
             let styled_desc = style_tool_description(tool, &description);
             let dur_display = format!("{}", duration_suffix.dim());
             let mut out_lines = usize::from(Self::write_tool_stderr_line(format!(
@@ -8096,7 +8186,8 @@ impl StreamRenderState {
             return;
         }
         self.stop_tool_stdout_anim();
-        let description = self.format_tool_description_with_output(tool, args, Some(output));
+        let description =
+            self.format_tool_description_with_output(tool, args, Some((status, output)));
         let styled_desc = style_tool_description(tool, &description);
         let dur_display = format!("{}", duration_suffix.dim());
         let mut g = astra_core::sync_poison::recover_mutex_lock(&self.tool_ui);
@@ -8130,7 +8221,8 @@ impl StreamRenderState {
     ) {
         let output_summary = self.format_output_summary(tool, output, status);
         let duration_suffix = format_duration_suffix(duration_ms);
-        let description = self.format_tool_description_with_output(tool, args, Some(output));
+        let description =
+            self.format_tool_description_with_output(tool, args, Some((status, output)));
         let styled_desc = style_tool_description(tool, &description);
         let dur_display = format!("{}", duration_suffix.dim());
 
@@ -8189,6 +8281,9 @@ impl StreamRenderState {
         output: &str,
         status: &str,
     ) -> Option<ToolOutputSummary> {
+        if tool == "memory" {
+            return None;
+        }
         let structural = |text: String| ToolOutputSummary {
             kind: ToolOutputSummaryKind::Structural,
             text,
@@ -14115,7 +14210,9 @@ mod tests {
                             tx.send((query.clone(), release)).expect("arrival observer");
                             let _ = held.await;
                             active.fetch_sub(1, SeqCst);
-                            axum::Json(serde_json::json!({"memories": [{"content": query}]}))
+                            axum::Json(serde_json::json!({
+                                "memories": [{"memory_id": format!("mem-{query}"), "content": query}]
+                            }))
                         }
                     },
                 ),
@@ -20927,6 +21024,90 @@ mod tests {
     }
 
     // ── Skill/MCP format_tool_description tests ──
+
+    #[test]
+    fn memory_completion_reports_receipts_without_private_text() {
+        let render = StreamRenderState::new();
+        for (action, status, output, expected) in [
+            (
+                "recall",
+                "failed",
+                r#"{"error":{"code":"memory_service_failure","message":"private"}}"#,
+                "Memory service unavailable",
+            ),
+            (
+                "recall",
+                "failed",
+                r#"{"error":{"code":"memory_consent_denied"}}"#,
+                "Memory access denied",
+            ),
+            (
+                "recall",
+                "completed",
+                r#"{"items":[]}"#,
+                "No matching memories",
+            ),
+            (
+                "remember",
+                "completed",
+                r#"{"status":"completed","memory_id":"p1"}"#,
+                "Saved memory · /memory",
+            ),
+            (
+                "update",
+                "completed",
+                r#"{"status":"completed","memory_id":"p2"}"#,
+                "Updated memory · /memory",
+            ),
+            (
+                "remember",
+                "completed",
+                r#"{"status":"queued","memory_id":"p1"}"#,
+                "Memory change pending · /memory",
+            ),
+            (
+                "remember",
+                "completed",
+                r#"{"status":"completed"}"#,
+                "Memory change unconfirmed · /memory",
+            ),
+            (
+                "forget",
+                "completed",
+                r#"{"status":"partial","purged":1}"#,
+                "Some memories remain · /memory",
+            ),
+            (
+                "recall",
+                "completed",
+                r#"{"items":[{"memory_id":"p1","content":"private"}]}"#,
+                "Found 1 memory",
+            ),
+            (
+                "recall",
+                "completed",
+                r#"{"items":[],"astra_memory_reconciliation":{"message":"private"}}"#,
+                "Memory search incomplete",
+            ),
+            (
+                "update",
+                "failed",
+                r#"{"status":"completed","memory_id":"p1"}"#,
+                "Memory",
+            ),
+        ] {
+            let args = serde_json::json!({"action":action,"content":"private"});
+            assert_eq!(
+                render.format_tool_description_with_output("memory", &args, Some((status, output))),
+                expected
+            );
+            assert!(
+                render
+                    .format_output_summary("memory", output, status)
+                    .is_none()
+            );
+        }
+    }
 
     #[test]
     fn format_tool_description_skill_and_mcp() {

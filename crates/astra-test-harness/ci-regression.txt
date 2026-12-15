@@ -19,3 +19,7 @@ subagent_model_selection/flash_child_question_parent_answer.yaml
 agent_workspace_evidence_chain.yaml
 work_two_step_execution_journey.yaml
 subagent_model_selection/flash_model_name_is_output.yaml
+memory_preference_lookup.yaml
+memory_one_turn_exception.yaml
+memory_full_lifecycle.yaml
+memory_organize.yaml

@@ -40,6 +40,7 @@ impl ModelService for CatalogSpy {
             items: self.items.lock().unwrap().clone(),
             default_offering_id: None,
             allows_deployment: false,
+            device_inventory_unavailable: false,
         })
     }
     async fn model_catalog_revision(&self, _: String, _: bool) -> HttpResult<String> {
@@ -142,6 +143,7 @@ fn principal(edge: bool) -> AuthPrincipal {
                 provider_scope_id: "restricted-scope".into(),
                 request_authorization_id: "authorization".into(),
                 edge_agent_id: Some("edge".into()),
+                runner_terminal: None,
             })
         } else {
             AuthPrincipalOrigin::Internal

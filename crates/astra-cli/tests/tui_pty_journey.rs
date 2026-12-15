@@ -50,7 +50,24 @@ struct PtyAstra {
 }
 
 impl PtyAstra {
+    fn seed_standalone_profile(home: &std::path::Path) {
+        // The gateway supplies the bearer, but interactive startup also needs
+        // an explicit account identity for this standalone profile.
+        astra_credentials::CredentialStore::with_path(home.join(".astra/credentials.json"))
+            .mutate(|credentials| {
+                credentials
+                    .profiles
+                    .entry("pty-journey".into())
+                    .or_insert_with(|| astra_credentials::Profile {
+                        account_id: Some("pty-owner".into()),
+                        ..Default::default()
+                    });
+            })
+            .expect("seed standalone PTY profile");
+    }
+
     fn spawn(home: &std::path::Path, api_url: &str) -> Self {
+        Self::seed_standalone_profile(home);
         Self::spawn_with_config(home, api_url, "mock-model", "pty-journey-token", &[])
     }
 
@@ -3195,6 +3212,15 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/memory/list"))
+        .and(query_param_is_missing("memory_type"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items":[{"memory_id":"first","memory_type":"profile","content":"initial preference"}],"next_cursor":null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     // Returning from details keeps the page and does not refetch it.
     for (cursor, items, next) in [
         (
@@ -3226,17 +3252,26 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     Mock::given(method("POST"))
         .and(path("/memory/purge"))
         .and(body_json(
-            serde_json::json!({"memory_ids":[CURSOR], "reason":"outdated"}),
+            serde_json::json!({"memory_ids":["older"], "reason":"outdated"}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "status":"completed", "deleted_count":1, "unresolved_count":0
+            "status":"completed", "deleted_count":1, "unresolved_count":0, "warning":"private backend detail"
         })))
         .expect(1)
         .mount(&server)
         .await;
     let mut astra = PtyAstra::spawn(home.path(), &server.uri());
     astra.wait_for("Message Astra", Duration::from_secs(15));
-    astra.paste_and_submit("/memory list --type working --limit 2");
+    astra.paste_and_submit("/memory");
+    astra.wait_for("initial preference", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Tab actions", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\t");
+    astra.wait_for("Actions and types", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Workflows and conventions", UI_TRANSITION_TIMEOUT);
+    astra.write(b"working");
+    astra.write(b"\r");
+    astra.wait_for("/memory list --type working", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("--limit 2");
     astra.wait_for("Next page", UI_TRANSITION_TIMEOUT);
     astra.write(b"\r");
     astra.wait_for("Memory detail", UI_TRANSITION_TIMEOUT);
@@ -3260,10 +3295,113 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
             .iter()
             .all(|request| request.url.path() != "/memory/search")
     );
+    astra.write(b"\r");
+    astra.wait_for("Memory detail", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[3~");
+    astra.wait_for("/memory forget older", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("--reason outdated");
+    astra.wait_for("Forgot memory", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("purge warning", UI_TRANSITION_TIMEOUT);
+    assert!(!astra.current_screen().contains("private backend detail"));
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_empty_pages_keep_actions_and_distinguish_service_failure() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let _journey = pty_journey_lock().lock().await;
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let server = MockServer::start().await;
+    let mut astra = PtyAstra::spawn(home.path(), &server.uri());
+    astra.wait_for("Message Astra", Duration::from_secs(15));
+    {
+        let _empty = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"items":[],"next_cursor":null})),
+            )
+            .expect(2)
+            .mount_as_scoped(&server)
+            .await;
+        astra.paste_and_submit("/memory");
+        astra.wait_for("No saved memories yet", UI_TRANSITION_TIMEOUT);
+        astra.wait_for("Organize this chat", UI_TRANSITION_TIMEOUT);
+        astra.write(b"working");
+        astra.write(b"\r");
+        astra.wait_for("/memory list --type working", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\r");
+        astra.wait_for("No memories of this type", UI_TRANSITION_TIMEOUT);
+        astra.wait_for("All memories", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\x1b");
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    }
+    Mock::given(method("POST"))
+        .and(path("/memory/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    for (row, reason) in [
+        (
+            serde_json::json!({"memory_id":"other","memory_type":"procedural","content":"unexpected long-term note"}),
+            "unexpected type",
+        ),
+        (
+            serde_json::json!({"memory_id":"blank","memory_type":"working","content":"  "}),
+            "without content",
+        ),
+    ] {
+        let _page = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(wiremock::matchers::query_param("memory_type", "working"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items":[row], "next_cursor":null
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        astra.paste_and_submit("/memory list --type working");
+        astra.wait_for(reason, UI_TRANSITION_TIMEOUT);
+        let screen = astra.current_screen();
+        assert!(!screen.contains("unexpected long-term note"));
+        assert!(!screen.contains("Memory — 1 result"));
+    }
+    {
+        let cursor = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let newer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let _backwards = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(wiremock::matchers::query_param("cursor", cursor))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items":[{"memory_id":newer,"content":"repeated note"}], "next_cursor":newer
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        astra.paste_and_submit(&format!("/memory list --cursor {cursor}"));
+        astra.wait_for("inconsistent page", UI_TRANSITION_TIMEOUT);
+        let screen = astra.current_screen();
+        assert!(!screen.contains("Next page") && !screen.contains("repeated note"));
+    }
+    astra.paste_and_submit("/memory search missing");
+    astra.wait_for("No matching memories", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("All memories", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b");
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
-    astra.paste_and_submit(&format!("/memory forget {CURSOR} --reason outdated"));
-    astra.wait_for("Forgot memory", UI_TRANSITION_TIMEOUT);
+    Mock::given(method("GET"))
+        .and(path("/memory/list"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    astra.paste_and_submit("/memory");
+    astra.wait_for("Service temporarily unavailable", UI_TRANSITION_TIMEOUT);
+    assert!(!astra.current_screen().contains("No saved memories yet"));
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
@@ -3292,9 +3430,9 @@ async fn memory_commands_show_exact_details_and_report_unconfirmed_deletion() {
         .and(path("/memory/expand/record-1"))
         .and(header("authorization", "Bearer pty-journey-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "memory_id":"record-1", "content":"A durable user preference"
+            "memory_id":"record-1", "session_id":"different", "content":"A durable user preference"
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -3315,11 +3453,23 @@ async fn memory_commands_show_exact_details_and_report_unconfirmed_deletion() {
     astra.wait_for("Total records: 5", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b");
     astra.wait_for_absent("Memory Health", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory forget record-1 --if-session-id expected");
+    astra.wait_for("Nothing was deleted", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("/memory show record-1");
     astra.wait_for("A durable user preference", UI_TRANSITION_TIMEOUT);
-    astra.write(b"\x1b");
-    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
-    astra.paste_and_submit("/memory forget record-1 --reason outdated");
+    astra.write(b"\x1b[3~");
+    astra.wait_for_screen("review deletion draft", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("/memory forget record-1") && !screen.contains("Memory detail")
+    });
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.url.path() != "/memory/purge")
+    );
+    astra.paste_and_submit("--reason outdated");
     astra.wait_for("not confirmed", UI_TRANSITION_TIMEOUT);
     assert!(!astra.current_screen().contains("Forgot memory record-1"));
     astra.paste_and_submit("/exit");
@@ -4259,6 +4409,7 @@ fn spawn_with_clipboard(
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
 
+    PtyAstra::seed_standalone_profile(home);
     let bin = home.join("clipboard-bin");
     std::fs::create_dir(&bin).unwrap();
     let clipboard = bin.join(command);
@@ -4702,6 +4853,49 @@ async fn copy_over_ssh_sends_one_terminal_request_without_claiming_delivery() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
+    let _journey = pty_journey_lock().lock().await;
+    let mock =
+        astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_response(axum::Router::new())
+            .await
+            .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory organize");
+    astra.wait_for("Start or resume a conversation", UI_TRANSITION_TIMEOUT);
+    assert!(mock.received_requests().is_empty());
+
+    let wait_for_requests = |astra: &mut PtyAstra, count: usize| {
+        let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+        while mock.received_requests().len() < count {
+            assert!(Instant::now() < deadline, "{}", astra.screen_diagnostic());
+            astra.receive(Duration::from_millis(50));
+        }
+    };
+    astra.paste_and_submit("We use short release notes for Juniper.");
+    wait_for_requests(&mut astra, 1);
+    astra.paste_and_submit("/memory organize");
+    astra.wait_for("Command queued · after current work", UI_TRANSITION_TIMEOUT);
+    assert_eq!(mock.received_requests().len(), 1);
+    mock.release_held_response();
+    wait_for_requests(&mut astra, 2);
+    let requests = mock.received_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["message"],
+        astra_prompts::memory_types::organize_memory_prompt()
+    );
+    mock.release_held_response();
+    astra.wait_for_screen("organization completed", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.matches("total ·").count() >= 2
+    });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compact_distinguishes_idle_command_feedback_from_a_running_turn() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4808,6 +5002,45 @@ async fn exit_during_unbound_turn_reconciles_the_exact_run() {
     mock.release_held_response();
     assert!(astra.wait_for_exit(Duration::from_secs(15)).success());
     assert_eq!(mock.cancellation_requests(), ["mock-run-1"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_arrows_edit_a_multiline_draft_before_history_recall() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Received."))
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Saved history entry");
+    astra.wait_for("Received.", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+
+    astra.write(b"\x1b[200~alpha ending\nbeta end\x1b[201~");
+    astra.wait_for("beta end", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[D\x1b[A\x1b[A\x1b[200~!\x1b[201~");
+    astra.write(b"\x1b[B\x1b[B\x1b[D\x1b[200~?\x1b[201~");
+    astra.write(b"\r");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().len() < 2 {
+        assert!(Instant::now() < deadline, "the edited draft was not sent");
+        astra.receive(Duration::from_millis(50));
+    }
+    assert_eq!(
+        mock.received_requests()[1]["message"],
+        "alpha e!nding\nbeta en?d"
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[A");
+    astra.wait_for("│› alpha e!nding", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[B");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

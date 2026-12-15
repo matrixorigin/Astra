@@ -129,7 +129,9 @@ pub(super) async fn resolve_or_create_chat_session(
                 )])
             });
 
-            if provider_authorized && user.user_id.starts_with("provider_authorized:") {
+            if provider_authorized
+                && !provider_principal.is_some_and(AuthPrincipal::is_edge_registration)
+            {
                 let principal = provider_principal.ok_or_else(|| {
                     error_response_coded(
                         StatusCode::FORBIDDEN,
@@ -363,6 +365,10 @@ pub(super) async fn compact_session_handler(
     )?;
     let mut data = chat_request_into_data(ChatRequest {
         session_id: Some(session_id),
+        context: request.memory_disabled.then(|| serde_json::Map::from_iter([(
+            "edge_profile".into(),
+            serde_json::json!({astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RESTRICTED_TOOL_NAMES: ["memory"]}),
+        )])),
         attached_session_cursor: request.attached_session_cursor,
         model_selection: request.model_selection,
         requested_model_policy: request.requested_model_policy,
@@ -1220,13 +1226,17 @@ pub(crate) mod chat_stream_lifecycle_tests {
         let (status, _) = post_compact(
             &app,
             "s",
-            &serde_json::json!({"client_action_id":id,"model_selection":{"offering_id":"small"}}),
+            &serde_json::json!({"client_action_id":id,"memory_disabled":true,"model_selection":{"offering_id":"small"}}),
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let requests = lifecycle.recorded_requests().await;
         assert_eq!(requests.len(), 1);
         assert!(requests[0].is_context_compaction());
+        assert_eq!(
+            requests[0].context.as_ref().unwrap()["edge_profile"]["restricted_tool_names"],
+            serde_json::json!(["memory"])
+        );
         assert_eq!(requests[0].session_id.as_deref(), Some("s"));
         assert!(requests[0].message.is_empty() && requests[0].parts.is_empty());
     }

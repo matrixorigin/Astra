@@ -52,6 +52,9 @@ const COMPACT_REQUEST_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, serde::Deserialize)]
 pub struct MemoryListPage {
+    /// Preserve completion indicators until the caller validates the page.
+    #[serde(flatten)]
+    pub metadata: Value,
     pub items: Vec<Value>,
     /// A final page explicitly returns null; an absent cursor is not proof of completion.
     #[serde(deserialize_with = "serde::Deserialize::deserialize")]
@@ -1263,13 +1266,42 @@ impl ThinClient {
         if let Some(cursor) = cursor {
             url.query_pairs_mut().append_pair("cursor", cursor);
         }
-        let mut response = self
-            .http
-            .get(url)
+        self.memory_rows(token, self.http.get(url)).await
+    }
+
+    pub async fn search_memories(
+        &self,
+        token: &str,
+        body: &Value,
+    ) -> Result<Vec<Value>, ThinClientError> {
+        let url = self.url(paths::MEMORY_SEARCH)?;
+        self.memory_rows(token, self.http.post(url).json(body))
+            .await
+    }
+
+    pub async fn get_memory_detail(&self, token: &str, id: &str) -> Result<Value, ThinClientError> {
+        let path = paths::memory_expand(id)
+            .ok_or_else(|| ThinClientError::InvalidInput("Invalid memory ID".into()))?;
+        self.memory_rows(token, self.http.get(self.url(&path)?))
+            .await
+    }
+
+    async fn memory_rows<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, ThinClientError> {
+        let mut response = request
             .headers(self.auth_headers_for(Some(token)).await?)
             .timeout(authed_text_request_timeout())
             .send()
             .await?;
+        if response.status().is_success() && response.status() != reqwest::StatusCode::OK {
+            return Err(ThinClientError::Api {
+                status: response.status(),
+                body: "Memory read did not complete.".into(),
+            });
+        }
         if !response.status().is_success() {
             return Err(Self::bounded_api_error(
                 response,
@@ -1283,21 +1315,6 @@ impl ThinClient {
         )
         .await?;
         Ok(serde_json::from_slice(&body)?)
-    }
-
-    pub async fn post_memory_search_json(
-        &self,
-        token: &str,
-        body: &Value,
-    ) -> Result<Response, ThinClientError> {
-        let url = self.url(paths::MEMORY_SEARCH)?;
-        Ok(self
-            .http
-            .post(url)
-            .headers(self.auth_headers_for(Some(token)).await?)
-            .json(body)
-            .send()
-            .await?)
     }
 
     pub async fn post_memory_purge_json(
@@ -4426,6 +4443,7 @@ mod tests {
         let srv = MockServer::start().await;
         let action_id = "64109440-c254-41e6-851a-d9594681505b";
         let request = CompactSessionRequest {
+            memory_disabled: false,
             client_action_id: action_id.parse().unwrap(),
             model_selection: Some(astra_turn_types::ModelSelection {
                 offering_id: "small".into(),

@@ -374,7 +374,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         item: usize,
         pending: u32,
     ) -> HeadlessPipelineStage<ValidatedExecution> {
-        let slot = self.resolve_slot(item);
+        let mut slot = self.resolve_slot(item);
         if self.ctx.pre_resolved_ids.contains(slot.id.as_str()) {
             return HeadlessPipelineStage::ShortCircuit;
         }
@@ -402,6 +402,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         self.consecutive_empty_name = 0;
 
+        if slot.name == "introspect" && !has_exact_edge_result {
+            crate::server::context_history_artifact::expand_history_ref(
+                &mut slot.args,
+                self.ctx.messages,
+            );
+        }
         let call_sig = tool_dedup_signature(&slot.name, &slot.args);
         let health_identity =
             astra_turn_core::tool_result_semantics::tool_health_identity(&slot.name, &slot.args);

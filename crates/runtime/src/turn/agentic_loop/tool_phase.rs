@@ -1667,6 +1667,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         )
         .map_err(|error| format!("tool admission contract violation: {error}"))?;
 
+        let host_generated = admission.is_host_generated();
         let mut admitted_tool_calls = admission.admitted;
         let mut admitted_logical_calls = admitted_tool_calls
             .iter()
@@ -1995,7 +1996,11 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 );
             }
         }
-        host.attest_model_messages(state, transcript_append_start);
+        if host_generated {
+            host.attest_runtime_messages(state, transcript_append_start);
+        } else {
+            host.attest_model_messages(state, transcript_append_start);
+        }
         state.record_appended_prompt_history_from(transcript_append_start);
         // Freeze schema-addressed selection evidence before post-tool policy or
         // any compaction/checkpoint can rewrite the just-appended pair.  The

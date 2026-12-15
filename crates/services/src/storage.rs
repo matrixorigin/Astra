@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-11-v136";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-11-v140";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -1254,7 +1254,7 @@ pub(crate) async fn admit_dependent_run_creation<T: TransactionConnection>(
     session_id: &str,
     user_id: &str,
 ) -> Result<RunSessionAdmission, sqlx::Error> {
-    let include_scope = crate::session_fork_coordinator::legacy_moi_session_namespace(user_id);
+    let include_scope = crate::session_fork_coordinator::provider_session_namespace(user_id);
     let row = lock_session_write_row(tx, session_id, user_id, include_scope)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
@@ -1289,7 +1289,7 @@ where
           WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE -1 END \
          ELSE NULL END AS SIGNED) AS full_llm_capture_override, ",
     );
-    let include_scope = crate::session_fork_coordinator::legacy_moi_session_namespace(user_id);
+    let include_scope = crate::session_fork_coordinator::provider_session_namespace(user_id);
     if include_scope {
         crate::session_fork_coordinator::push_provider_session_scope(
             &mut query, user_id, session_id,
@@ -3915,6 +3915,31 @@ async fn ensure_core_schema_while_leased(
             started_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             terminal_at DATETIME(6) NULL,
             context_expired_at DATETIME(6) NULL,
+            runner_id VARCHAR(64) NULL,
+            runner_journal_id VARCHAR(64) NULL,
+            runner_grant_json TEXT NULL,
+            runner_grant_expires_at DATETIME(6) NULL,
+            runner_deadline_at DATETIME(6) NULL,
+            runner_capacity_retired_at DATETIME(6) NULL,
+            runner_capacity_retired_by_boot VARCHAR(64) NULL,
+            runner_cancel_requested_at DATETIME(6) NULL,
+            runner_response_artifact_id VARCHAR(64) NULL,
+            runner_response_hash CHAR(64) NULL,
+            runner_response_bytes BIGINT NULL,
+            runner_terminal_hash CHAR(64) NULL,
+            runner_terminal_conflict BOOLEAN NOT NULL DEFAULT FALSE,
+            runner_dispatch_claim_token VARCHAR(64) NULL,
+            runner_dispatch_claim_expires_at DATETIME(6) NULL,
+            runner_admission_rejection TEXT NULL,
+            runner_local_fence_at DATETIME(6) NULL,
+            runner_provider_started_at DATETIME(6) NULL,
+            runner_execution_observed_at DATETIME(6) NULL,
+            runner_execution_edge_id VARCHAR(128) NULL,
+            runner_no_start_evidence VARCHAR(32) NULL,
+            runner_recovery_owner VARCHAR(64) GENERATED ALWAYS AS (
+                IF(runner_id IS NOT NULL AND status = 'started' AND runner_terminal_hash IS NULL
+                   AND runner_capacity_retired_at IS NULL, runner_id, NULL)
+            ) STORED,
             PRIMARY KEY (user_id, attempt_id),
             CONSTRAINT chk_inference_provider_attempts_status
                 CHECK (status IN ('started', 'succeeded', 'failed', 'cancelled', 'delivery_unknown')),
@@ -3925,6 +3950,8 @@ async fn ensure_core_schema_while_leased(
                     AND provider_wire_bytes > 0),
             UNIQUE KEY uq_inference_provider_attempt (user_id, invocation_id, attempt_index),
             INDEX idx_inference_attempts_owner_session_started (user_id, session_id, started_at, attempt_id),
+            INDEX idx_inference_runner_recovery (runner_id, status, runner_grant_expires_at, user_id, attempt_id),
+            INDEX idx_inference_runner_recovery_page (runner_recovery_owner),
             INDEX idx_inference_attempts_owner_run_started (user_id, run_id, started_at, attempt_id)
         )",
     )
@@ -4102,13 +4129,43 @@ async fn ensure_core_schema_while_leased(
             registration_claim_expires_at DATETIME(6) NULL,
             registration_state TINYINT NOT NULL DEFAULT 1,
             registration_previous_edge_id VARCHAR(128) NULL,
+            inference_journal_id VARCHAR(64) NULL,
+            inference_boot_nonce VARCHAR(64) NULL,
+            inference_edge_id VARCHAR(128) NULL,
+            inference_pool_id VARCHAR(128) NULL,
+            inference_publication_revision BIGINT NOT NULL DEFAULT 0,
             registered_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             last_heartbeat_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             PRIMARY KEY (user_id, registry_id),
             UNIQUE KEY uq_edge_registry_user_agent (user_id, edge_agent_id),
+            INDEX idx_inference_pool_runner (inference_pool_id, edge_agent_id, user_id),
             INDEX idx_edge_registry_agent_workspace (edge_agent_id, workspace_id),
             INDEX idx_edge_registry_user_workspace_agent (user_id, workspace_id, edge_agent_id)
         )",
+    )
+    .execute(&pool)
+    .await?;
+
+    core_schema_create!(
+        pool,
+        "runner_model_binding_publications",
+        "CREATE TABLE IF NOT EXISTS runner_model_binding_publications (
+            user_id VARCHAR(128) NOT NULL,
+            runner_id VARCHAR(64) NOT NULL,
+            journal_id VARCHAR(64) NOT NULL,
+            publication_revision BIGINT NOT NULL,
+            operation_id VARCHAR(64) NOT NULL,
+            operation_hash CHAR(64) NOT NULL,
+            binding_id VARCHAR(64) NOT NULL,
+            offering_id VARCHAR(64) NOT NULL,
+            binding_revision BIGINT NOT NULL,
+            profile_revision BIGINT NOT NULL,
+            enabled BOOLEAN NOT NULL,
+            definition_json TEXT NULL,
+            PRIMARY KEY (user_id, runner_id, journal_id, binding_id),
+            UNIQUE KEY uq_runner_binding_operation (user_id, runner_id, journal_id, operation_id),
+            INDEX idx_runner_binding_offering (user_id, offering_id)
+        )"
     )
     .execute(&pool)
     .await?;
@@ -5788,6 +5845,33 @@ pub async fn cleanup_expired_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires ASTRA_TEST_DB_IT=1 and an isolated MatrixOne catalog"]
+    async fn runner_terminal_run_admission_loads_scope_under_the_session_lock() {
+        assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
+        let settings = MatrixOneSettings::from_env();
+        ensure_core_schema(&settings, "mysql").await.unwrap();
+        let pool = connect_matrixone(&settings).await.unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let owner = crate::auth::runner_terminal_owner_id("moi-runner-terminal-v1.synthetic");
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("INSERT INTO agent_sessions (session_id, user_id, title, status, event_count, created_at, updated_at, last_active_at, `metadata`) VALUES (?, ?, 'test', 'active', 0, NOW(), NOW(), NOW(), '{}')")
+            .bind(&session).bind(&owner).execute(&mut *tx).await.unwrap();
+        for admission in [
+            admit_independent_run_creation(&mut tx, &session, &owner, "test-run")
+                .await
+                .unwrap(),
+            admit_dependent_run_creation(&mut tx, &session, &owner)
+                .await
+                .unwrap(),
+        ] {
+            assert!(
+                matches!(admission, RunSessionAdmission::Active(_, Some(scope)) if scope.belongs_to(&owner, &session))
+            );
+        }
+        tx.rollback().await.unwrap();
+    }
 
     #[test]
     fn refresh_cleanup_distinguishes_more_work_from_stalled_or_invalid_results() {

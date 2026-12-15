@@ -112,7 +112,6 @@ use astra_turn_core::file_edit_journal::FileEditJournal;
 
 mod tool_handlers;
 
-pub(super) const DEFAULT_MEMORY_PRODUCER_ID: &str = "server-run";
 pub(crate) const PRE_DISPATCH_REJECTION_FIELD: &str = "astra_pre_dispatch_rejection";
 const PROVIDER_SCHEMA_VALIDATION_REJECTION: &str = "provider_schema_validation";
 
@@ -141,13 +140,6 @@ impl WorkRuntimeBinding {
             branch_id,
         }
     }
-}
-
-pub(super) fn memory_producer_id(run_id: Option<&str>) -> &str {
-    run_id
-        .map(str::trim)
-        .filter(|run_id| !run_id.is_empty())
-        .unwrap_or(DEFAULT_MEMORY_PRODUCER_ID)
 }
 
 #[cfg(test)]
@@ -1319,10 +1311,64 @@ impl RuntimeToolExecutor {
     }
 
     /// Bind explicit memory tools to the same composition-owned authority as
-    /// prompt recall and background extraction.
+    /// prompt recall and compaction.
     pub fn with_memoria_port(mut self, memoria_port: Arc<dyn astra_memoria::MemoriaPort>) -> Self {
         self.memoria_client = self.memoria_client.with_memoria_port(memoria_port);
         self
+    }
+
+    /// Use the same scoped, validated profile page as the model tool. The
+    /// deadline includes grant resolution. A miss never becomes negative evidence.
+    pub(super) async fn opening_profile(
+        &self,
+    ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
+        use astra_turn_core::context_sources::MemoryEntry;
+        let budget = std::time::Duration::from_millis(250);
+        let args = json!({"session_id":self.session_id, "user_id":self.user_id});
+        let read = self
+            .memoria_client
+            .call_with_timeout("profile", &args, budget);
+        let Ok(output) = tokio::time::timeout(budget, read).await else {
+            tracing::debug!("skipped opening profile after memory deadline");
+            return Vec::new();
+        };
+        let Ok(page) = serde_json::from_str::<Value>(&output) else {
+            return Vec::new();
+        };
+        let Some(items) = page["items"].as_array() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let id = item["memory_id"].as_str()?;
+                let content = item["content"].as_str()?;
+                if id.len() > 128
+                    || id.contains(['[', ']'])
+                    || id.chars().any(char::is_control)
+                    || astra_tools::memoria::contains_sensitive_memory_content(id)
+                {
+                    return None;
+                }
+                // Keep an excerpt on one line so saved text cannot create
+                // additional evidence headers in the rendered context.
+                let excerpt = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                if astra_tools::memoria::contains_sensitive_memory_content(&excerpt) {
+                    return None;
+                }
+                // The cursor is the last visible ID. Keep navigation attached
+                // to that entry so filtering or budgeting it also drops the hint.
+                let mut preview = format!("Saved preference excerpt: {excerpt}");
+                if page["next_cursor"].as_str() == Some(id) {
+                    preview.push_str("\nMore preferences available. Use this ID as the profile cursor or recall a specific topic.");
+                }
+                Some(
+                    MemoryEntry::new(preview)
+                        .with_memory_identity(id, "profile")
+                        .with_source("memoria.profile"),
+                )
+            })
+            .collect()
     }
 
     pub fn with_model_catalog_reader(

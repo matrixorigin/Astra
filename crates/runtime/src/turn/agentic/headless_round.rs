@@ -727,6 +727,7 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             budget,
             record_index.map(|index| &tool_call_records[index]),
             required_advisory,
+            current_session_id.map(String::as_str).zip(current_run_id),
         ) {
             let delivery_failed = record_index.is_some_and(|index| !tool_call_records[index].ok);
             if let Some(index) = result_index {
@@ -894,9 +895,18 @@ fn bound_canonical_tool_result(
     budget: u64,
     record: Option<&ToolCallRecord>,
     required_advisory: Option<&str>,
+    scope: Option<(&str, &str)>,
 ) -> bool {
     if astra_turn_types::json_serialized_fits(message, budget).unwrap_or(false) {
         return false;
+    }
+    // A complete inline result can still be replaced by the aggregate byte
+    // budget. The artifact is recoverable, but its rows are no longer visible.
+    if record.is_some_and(|record| record.name == "memory")
+        && let Some((session, run)) = scope
+        && let Some(id) = message["tool_call_id"].as_str()
+    {
+        crate::server::tool_local_execution::discard_memory_selection(session, run, id);
     }
     use astra_turn_core::tool::result::advisory::TOOL_RESULT_ADVISORIES_FIELD;
     use astra_turn_core::tool_result_storage::{
@@ -1055,7 +1065,8 @@ mod tests {
             &mut message,
             8192,
             Some(&record),
-            None
+            None,
+            None,
         ));
         assert!(astra_turn_types::json_serialized_fits(&message, 8192).unwrap());
         let content = message["content"].as_str().unwrap();
@@ -1070,7 +1081,8 @@ mod tests {
             &mut message,
             8192,
             Some(&record),
-            None
+            None,
+            None,
         ));
     }
 
@@ -1095,7 +1107,8 @@ mod tests {
             &mut message,
             8192,
             Some(&record),
-            Some(&fact)
+            Some(&fact),
+            None,
         ));
         astra_turn_core::tool::result::advisory::project_advisories(&mut message);
         let content = message["content"].as_str().unwrap();
@@ -1107,6 +1120,45 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_budget_retires_only_the_replaced_memory_selection() {
+        use crate::server::tool_local_execution::memory_producer_id;
+        let session = uuid::Uuid::new_v4().to_string();
+        let state = astra_memoria::memoria_runtime_state();
+        state.record_recall_for_producer(
+            &session,
+            None,
+            &memory_producer_id("run", "current"),
+            1,
+            vec!["m".into()],
+        );
+        let record = ToolCallRecord {
+            name: "memory".into(),
+            ok: true,
+            ..Default::default()
+        };
+        // Fits the gateway character limit but exceeds the final byte budget.
+        let body = json!([{"memory_id":"m","content":"记".repeat(3000)}]).to_string();
+        for (id, budget, replaced, selectable) in [
+            ("current", 16384, false, true),
+            ("older", 8192, true, true),
+            ("current", 8192, true, false),
+        ] {
+            let mut message = json!({"role":"tool","tool_call_id":id,"content":body});
+            assert_eq!(
+                bound_canonical_tool_result(
+                    &mut message,
+                    budget,
+                    Some(&record),
+                    None,
+                    Some((&session, "run"))
+                ),
+                replaced
+            );
+            assert_eq!(state.latest_recall(&session).is_some(), selectable);
+        }
+    }
+
+    #[test]
     fn aggregate_budget_keeps_results_that_fit_together() {
         let mut remaining = 30_416;
         let mut first = json!({"role":"tool", "tool_call_id":"one", "content":"x".repeat(23_000)});
@@ -1114,7 +1166,9 @@ mod tests {
         let second_reservation = canonical_result_reservation(&second);
         for (message, later) in [(&mut first, second_reservation), (&mut second, 0)] {
             let budget = available_canonical_result_budget(remaining, later);
-            assert!(!bound_canonical_tool_result(message, budget, None, None));
+            assert!(!bound_canonical_tool_result(
+                message, budget, None, None, None
+            ));
             remaining -= astra_turn_types::json_serialized_len(message).unwrap()
                 + astra_core::runtime_limits::CANONICAL_TOOL_RESULT_PROVENANCE_BYTES;
         }
@@ -1283,7 +1337,8 @@ mod tests {
             &mut message,
             8192,
             None,
-            Some(&fact)
+            Some(&fact),
+            None,
         ));
         assert!(astra_turn_types::json_serialized_fits(&message, 8192).unwrap());
         astra_turn_core::tool::result::advisory::project_advisories(&mut message);
@@ -1476,6 +1531,7 @@ mod tests {
                     cache_capability: None,
                     route: LlmExecutionRoute {
                         usage_attestation: None,
+                        device_binding: None,
                         inference_protocol: Some(LlmProviderProtocol::OpenAiResponses),
                         response_scope: Some(&scope),
                         subscription: None,

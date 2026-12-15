@@ -73,6 +73,7 @@ pub fn write_preflight_result(
         "models": models,
         "unavailable_model": unavailable,
         "failure": match result {
+            Err(PreflightError::AuthFailed {..}) => Some(serde_json::json!({"stage":"authentication"})),
             Err(PreflightError::ExecutionProbeFailed {
                 model, stage, exit_code, error_kind, error_code, final_state, interruption_kind, ..
             }) => Some(serde_json::json!({
@@ -452,6 +453,7 @@ pub async fn run_preflight(
     astra_bin: &Path,
     models: &[String],
     requested_profile: Option<&str>,
+    auto_profile: Option<&str>,
     require_memoria: bool,
 ) -> Result<Option<String>, PreflightError> {
     // The server and local dependency scripts both load `.env`; do the same
@@ -488,7 +490,7 @@ pub async fn run_preflight(
         astra_bin,
         models,
         Some(&effective_profile),
-        requested_profile.unwrap_or("harness-auto"),
+        auto_profile,
         require_memoria,
         expected_build.as_deref(),
         astra_build_info::current(),
@@ -500,7 +502,7 @@ async fn run_preflight_with_build(
     astra_bin: &Path,
     models: &[String],
     requested_profile: Option<&str>,
-    auto_profile: &str,
+    auto_profile: Option<&str>,
     require_memoria: bool,
     expected_build: Option<&str>,
     harness: astra_build_info::BuildInfo,
@@ -914,7 +916,7 @@ async fn check_model(
     model: &str,
     profile: Option<&str>,
     probe_workspace: &Path,
-    auto_profile: &str,
+    auto_profile: Option<&str>,
     expected_build: Option<&str>,
     require_memoria: bool,
 ) -> Result<Option<String>, PreflightError> {
@@ -948,6 +950,11 @@ async fn check_model(
     }
 
     if !output.status.success() && stderr_indicates_cli_auth_failure(&stderr) {
+        let Some(auto_profile) = auto_profile else {
+            return Err(PreflightError::AuthFailed {
+                detail: "model probe authentication failed; account fallback is disabled".into(),
+            });
+        };
         // Try auto-login in an isolated profile and retry. The CLI owns its
         // credential store; the harness must never parse tokens and write that
         // file through a second implementation.
@@ -1130,6 +1137,7 @@ mod tests {
                 &std::path::Path::new(&directory).join("astra"),
                 &["test-model".into()],
                 requested.as_deref(),
+                Some(requested.as_deref().unwrap_or("harness-auto")),
                 false,
             )
             .await
@@ -1303,7 +1311,7 @@ esac
                 &bin,
                 &["test-model".into()],
                 Some("local"),
-                "local",
+                Some("local"),
                 false,
                 Some(SHA),
                 astra_build_info::BuildInfo {
@@ -1381,12 +1389,27 @@ session) printf '%s' '{{"session_id":"{SESSION}","status":"cancelled","execution
 esac
 "#, calls=calls.display(), registered=registered.display(),
         )).unwrap();
+        let pinned = super::check_model(
+            &bin,
+            "test-model",
+            Some("isolated"),
+            dir.path(),
+            None,
+            Some(SHA),
+            false,
+        )
+        .await;
+        assert!(matches!(pinned, Err(PreflightError::AuthFailed { .. })));
+        let log = std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.starts_with("--profile isolated chat "));
+        std::fs::write(&calls, "").unwrap();
         let profile = super::check_model(
             &bin,
             "test-model",
             Some("user-current"),
             dir.path(),
-            "harness-auto",
+            Some("harness-auto"),
             Some(SHA),
             false,
         )
@@ -1429,7 +1452,7 @@ esac
             "test-model",
             Some("user-current"),
             dir.path(),
-            "harness-auto",
+            Some("harness-auto"),
             Some(SHA),
             false,
         )
@@ -1502,7 +1525,7 @@ esac
                     "user-current"
                 }),
                 dir.path(),
-                "harness-auto",
+                Some("harness-auto"),
                 Some(SHA),
                 missing_memoria,
             )
@@ -1581,7 +1604,7 @@ esac
                 &bin,
                 &["test-model".into()],
                 None,
-                "harness-auto",
+                Some("harness-auto"),
                 false,
                 Some(" AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"),
                 harness,
@@ -1924,7 +1947,7 @@ esac
             "gpt-4",
             None,
             probe_workspace.path(),
-            "harness-auto",
+            Some("harness-auto"),
             None,
             false,
         )
@@ -2101,7 +2124,7 @@ exec sleep 5
             "deepseek",
             Some("isolated-harness"),
             dir.path(),
-            "isolated-harness",
+            Some("isolated-harness"),
             None,
             false,
         )
@@ -2450,7 +2473,7 @@ exec sleep 5
                 "fixture-model",
                 None,
                 workspace.path(),
-                "harness-auto",
+                Some("harness-auto"),
                 None,
                 false,
             )

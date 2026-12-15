@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use astra_harness::{CAPABILITY_CASES, ModelValidation};
 
 use crate::case::Case;
-use crate::criteria::Criterion;
+use crate::criteria::{Criterion, CriterionSeverity, criterion_severity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityCoverage {
@@ -49,7 +49,13 @@ fn is_deterministic_product_oracle(criterion: &Criterion) -> bool {
         Criterion::AllOf { criteria } => criteria.iter().any(is_deterministic_product_oracle),
 
         Criterion::SessionEventCount { optional: true, .. }
-        | Criterion::JournalToolCalled { optional: true, .. } => false,
+        | Criterion::JournalToolCalled { optional: true, .. }
+        | Criterion::PipelineAvgCacheHitRatio { optional: true, .. } => false,
+
+        // An alert ceiling can pass without a single pipeline observation.
+        Criterion::PipelineAlertCount { .. } => false,
+        // Zero calls skip the rate check when the configured floor is zero.
+        Criterion::CacheRateAbove { min_calls, .. } => *min_calls > 0,
 
         Criterion::ToolCalled { .. }
         | Criterion::InterruptionKind { .. }
@@ -77,6 +83,8 @@ fn is_deterministic_product_oracle(criterion: &Criterion) -> bool {
         | Criterion::JournalToolOutcomeCount { .. }
         | Criterion::JournalToolJson { .. }
         | Criterion::JournalToolJsonContains { .. }
+        | Criterion::JournalToolArgumentSet { .. }
+        | Criterion::JournalDistinctArtifactReads { .. }
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
         | Criterion::JournalToolValueFlowBound { .. }
@@ -86,14 +94,14 @@ fn is_deterministic_product_oracle(criterion: &Criterion) -> bool {
         | Criterion::JournalWorkItemExecutionFromStart { .. }
         | Criterion::JournalWorkReplacementLifecycle { .. }
         | Criterion::JournalWorkGraphPatch { .. }
-        | Criterion::CacheRateAbove { .. }
         | Criterion::PromptCacheTokens { .. }
         | Criterion::ProviderPromptCacheReadRatio { .. }
         | Criterion::ProviderPromptCacheReadNonregressionRatio { .. }
         | Criterion::ProviderStablePrefixCacheCoverage { .. }
         | Criterion::PromptCacheReuseScope { .. }
-        | Criterion::PipelineAlertCount { .. }
-        | Criterion::PipelineAvgCacheHitRatio { .. } => true,
+        | Criterion::PipelineAvgCacheHitRatio {
+            optional: false, ..
+        } => true,
     }
 }
 
@@ -101,6 +109,8 @@ fn case_has_deterministic_product_oracle(case: &Case) -> bool {
     case.criteria
         .iter()
         .chain(case.steps.iter().flat_map(|step| step.criteria.iter()))
+        // Only top-level checks use severity. Composites evaluate child verdicts directly.
+        .filter(|c| criterion_severity(c) == CriterionSeverity::Hard)
         .any(is_deterministic_product_oracle)
 }
 
@@ -233,6 +243,18 @@ mod tests {
         weak.criteria = vec![
             Criterion::ExitCode { code: 0 },
             Criterion::ToolsCountBetween { min: 0, max: 3 },
+            Criterion::JournalDistinctArtifactReads {
+                consumer: "introspect".into(),
+            },
+            Criterion::CacheRateAbove {
+                threshold: 0.5,
+                min_calls: 2,
+            },
+            Criterion::PipelineAlertCount {
+                rule: "loop".into(),
+                max: 0,
+                optional: false,
+            },
             Criterion::Judger {
                 question: "Does it look right?".into(),
                 threshold: 0.9,
@@ -246,6 +268,73 @@ mod tests {
                 .iter()
                 .any(|error| error.contains("no deterministic product oracle"))
         );
+    }
+
+    #[test]
+    fn cache_evidence_must_be_mandatory_on_every_passing_path() {
+        let mut probe = case("cache");
+        let cache = Criterion::PromptCacheTokens {
+            min_read: 10_000,
+            min_creation: 0,
+            max_creation: None,
+        };
+        probe.criteria = vec![cache.clone()];
+        assert!(!case_has_deterministic_product_oracle(&probe));
+
+        let required = Criterion::AllOf {
+            criteria: vec![cache, Criterion::ToolsCountBetween { min: 0, max: 0 }],
+        };
+        probe.criteria = vec![required.clone()];
+        assert!(case_has_deterministic_product_oracle(&probe));
+        probe.criteria = vec![Criterion::AnyOf {
+            criteria: vec![required.clone(), Criterion::ExitCode { code: 0 }],
+        }];
+        assert!(!case_has_deterministic_product_oracle(&probe));
+        probe.criteria = vec![Criterion::AnyOf {
+            criteria: vec![
+                required,
+                Criterion::JournalDistinctArtifactReads {
+                    consumer: "introspect".into(),
+                },
+            ],
+        }];
+        assert!(case_has_deterministic_product_oracle(&probe));
+        probe.criteria = vec![Criterion::AllOf {
+            criteria: vec![Criterion::PipelineAlertCount {
+                rule: "loop".into(),
+                max: 0,
+                optional: true,
+            }],
+        }];
+        assert!(!case_has_deterministic_product_oracle(&probe));
+    }
+
+    #[test]
+    fn hard_composites_need_observations_even_when_checks_can_skip_or_find_no_alerts() {
+        let mut probe = case("observation");
+        let cache = |min_calls| Criterion::CacheRateAbove {
+            threshold: 0.8,
+            min_calls,
+        };
+        let alerts = Criterion::PipelineAlertCount {
+            rule: "loop".into(),
+            max: 0,
+            optional: false,
+        };
+        for criteria in [
+            vec![cache(0)],
+            vec![alerts.clone()],
+            vec![Criterion::AnyOf {
+                criteria: vec![cache(1), alerts.clone()],
+            }],
+        ] {
+            probe.criteria = vec![Criterion::AllOf { criteria }];
+            assert!(!case_has_deterministic_product_oracle(&probe));
+        }
+        probe.criteria = vec![Criterion::AllOf {
+            criteria: vec![cache(1), alerts],
+        }];
+        assert!(case_has_deterministic_product_oracle(&probe));
     }
 
     #[test]

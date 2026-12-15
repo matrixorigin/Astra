@@ -1375,7 +1375,7 @@ enum MemoryReadEffect {
     },
     Show(Result<serde_json::Value, String>),
     Search {
-        query: String,
+        args: crate::cli::cli_config::cli_args::MemorySearchArgs,
         result: Result<Vec<serde_json::Value>, String>,
     },
 }
@@ -1415,6 +1415,18 @@ impl SlashBackgroundReadCompletion {
                 | SlashBackgroundReadEffect::Compact { .. }
         ) {
             return None;
+        }
+        match &self.effect {
+            SlashBackgroundReadEffect::Memory { scope, .. } => {
+                reads
+                    .memory_panel
+                    .take_if(|current| Arc::ptr_eq(current, scope))?;
+            }
+            // A read started during deletion may also have seen the old row.
+            SlashBackgroundReadEffect::MemoryForget { owner, .. } => {
+                reads.memory_panel.take_if(|read| read.owner == **owner);
+            }
+            _ => {}
         }
         if let SlashBackgroundReadEffect::WorkContinue(Ok(surface)) = &self.effect {
             settled_work_continue_requests.insert(surface.request_id.clone());
@@ -1472,25 +1484,17 @@ async fn ensure_work_start_session(
     if let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) {
         return Ok(session_id);
     }
-    let body = serde_json::json!({
-        "title": "Work",
-        "metadata": {"created_by": "tui_work_start"}
-    });
-    let raw = api
-        .post_sessions_json(token, &body)
+    let request = astra_thin_client::SessionCreateRequest {
+        title: Some("Work".into()),
+        metadata: Some(serde_json::Map::from_iter([(
+            "created_by".into(),
+            serde_json::json!("tui_work_start"),
+        )])),
+        ..Default::default()
+    };
+    crate::cli::slash::slash_state::create_server_session(api, token, request)
         .await
-        .map_err(|error| format!("Could not create a durable Session: {error}"))?;
-    serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("session_id")
-                .or_else(|| value.get("id"))
-                .and_then(serde_json::Value::as_str)
-                .filter(|value| !value.trim().is_empty())
-                .map(str::to_owned)
-        })
-        .ok_or_else(|| "Session service returned no session identity".to_string())
+        .map_err(|error| format!("Could not create a durable Session: {error}"))
 }
 
 fn dispatch_work_start(
@@ -1859,35 +1863,6 @@ fn load_session_picker() -> crate::tui::session_picker::SessionDiscovery {
     )
 }
 
-async fn load_memory_search(
-    api: &astra_thin_client::ThinClient,
-    token: &str,
-    query: &str,
-    top_k: usize,
-) -> Result<Vec<serde_json::Value>, String> {
-    let payload = serde_json::json!({
-        "query": query,
-        "top_k": top_k,
-    });
-    let response = api
-        .post_memory_search_json(token, &payload)
-        .await
-        .map_err(|error| format!("Memory unreachable: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(format!(
-            "Memory search failed: {}",
-            crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
-        ));
-    }
-    let body = response
-        .text()
-        .await
-        .map_err(|error| format!("Memory search response failed: {error}"))?;
-    serde_json::from_str(&body).map_err(|_| "Failed to parse memory results.".to_string())
-}
-
 fn dispatch_work_continue(
     action: slash_dispatch::SlashBackgroundRead,
     generation: u64,
@@ -1959,6 +1934,8 @@ struct SlashBackgroundReads {
     in_flight: usize,
     tasks: tokio::task::JoinSet<()>,
     status_attachment: Option<u64>,
+    // Each panel request captures a fresh scope, even within one attachment.
+    memory_panel: Option<Arc<slash_dispatch::PanelReadScope>>,
     /// Compaction is a durable Session write. Keep it outside the cancellable
     /// read generation and fence submissions carrying the same attachment
     /// until its receipt has been observed.
@@ -1972,6 +1949,7 @@ impl SlashBackgroundReads {
         self.generation = self.generation.wrapping_add(1);
         self.in_flight = 0;
         self.status_attachment = None;
+        self.memory_panel = None;
         self.settings_loading = false;
     }
 
@@ -2045,6 +2023,13 @@ impl SlashBackgroundReads {
                 return;
             }
         }
+        match &action {
+            slash_dispatch::SlashBackgroundRead::Memory { read, .. } => {
+                self.memory_panel = Some(Arc::clone(&read.scope));
+            }
+            slash_dispatch::SlashBackgroundRead::MemoryForget { .. } => self.memory_panel = None,
+            _ => {}
+        }
         self.in_flight += 1;
         while durable_action_tasks.try_join_next().is_some() {}
         if matches!(
@@ -2086,19 +2071,18 @@ impl SlashBackgroundReads {
             api,
             auth,
             owner,
-            memory_id,
-            reason,
+            args,
         } = action
         {
             let generation = self.generation;
             durable_action_tasks.spawn(async move {
-                let result = forget_memory_action(&api, &auth, &memory_id, reason.as_deref()).await;
+                let result = forget_memory_action(&api, &auth, &args).await;
                 let _ = effect_tx
                     .send(SlashBackgroundReadCompletion {
                         generation,
                         effect: SlashBackgroundReadEffect::MemoryForget {
                             owner,
-                            memory_id,
+                            memory_id: args.memory_id,
                             result,
                         },
                     })
@@ -2114,8 +2098,7 @@ impl SlashBackgroundReads {
 async fn forget_memory_action(
     api: &astra_thin_client::ThinClient,
     auth: &crate::cli::session::session_runtime::AdmittedAuth,
-    memory_id: &str,
-    reason: Option<&str>,
+    args: &crate::cli::cli_config::cli_args::MemoryForgetArgs,
 ) -> Result<String, String> {
     let token = tokio::time::timeout(Duration::from_secs(10), auth.access_token(api, None))
         .await
@@ -2123,7 +2106,7 @@ async fn forget_memory_action(
         .ok_or("The selected Server account is no longer available.")?;
     tokio::time::timeout(
         Duration::from_secs(30),
-        crate::cli::slash::slash_memory::forget_memory(api, &token, memory_id, reason),
+        crate::cli::slash::slash_memory::forget_memory(api, &token, args),
     )
     .await
     .map_err(|_| {
@@ -2528,12 +2511,13 @@ fn dispatch_slash_background_read(
                         Ok(token) => slash_memory::load_memory_detail(&read.api, &token, &id).await,
                         Err(error) => Err(error),
                     }),
-                    MemoryReadRequest::Search { query, top_k } => {
+                    MemoryReadRequest::Search(args) => {
+                        let query = args.query.join(" ");
                         let result = match read.token().await {
-                            Ok(token) => load_memory_search(&read.api, &token, &query, top_k).await,
+                            Ok(token) => slash_memory::load_memory_search(&read.api, &token, &query, args.memory_type.as_deref(), 20).await,
                             Err(error) => Err(error),
                         };
-                        MemoryReadEffect::Search { query, result }
+                        MemoryReadEffect::Search { args, result }
                     }
                 };
                 SlashBackgroundReadEffect::Memory { scope: read.scope, result }
@@ -2605,64 +2589,41 @@ fn apply_memory_read_effect(
                 "Memory health failed: {error}"
             )));
         }
-        MemoryReadEffect::List { args, result } => match result {
-            Ok(page) => show_memory_browser(
-                page.items,
-                None,
-                Some((args, page.next_cursor)),
-                bottom_pane,
-                chat_widget,
-            ),
-            Err(error) => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
-            }
-        },
-        MemoryReadEffect::Show(result) => match result {
-            Ok(memory) => {
-                let Some(id) = crate::cli::slash::slash_memory::memory_result_id(&memory) else {
-                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
-                        "Memory details are missing an ID.",
-                    ));
-                    return;
-                };
-                let Some(content) = memory.get("content").and_then(serde_json::Value::as_str)
-                else {
-                    chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
-                        "Memory details are missing content.",
-                    ));
-                    return;
-                };
-                show_read_panel(
-                    Box::new(slash_dispatch::memory_detail_view(id, content, None)),
-                    "/memory show",
-                    bottom_pane,
-                    chat_widget,
-                );
-            }
-            Err(error) => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
-            }
-        },
-        MemoryReadEffect::Search { query, result } => match result {
-            Err(error) => {
-                chat_widget
-                    .commit_concurrent_system(history_cell::system::SystemCell::error(error));
-            }
-            Ok(memories) if memories.is_empty() => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
-                    "No memories found.",
-                ));
-            }
-            Ok(memories) => {
-                show_memory_browser(memories, Some(&query), None, bottom_pane, chat_widget)
-            }
-        },
+        MemoryReadEffect::List {
+            args,
+            result: Ok(page),
+        } => show_memory_browser(
+            page.items,
+            None,
+            Some((args, page.next_cursor)),
+            bottom_pane,
+            chat_widget,
+        ),
+        MemoryReadEffect::Search {
+            args,
+            result: Ok(memories),
+        } => show_memory_browser(memories, Some(&args), None, bottom_pane, chat_widget),
+        MemoryReadEffect::Show(Ok(memory)) => show_read_panel(
+            Box::new(slash_dispatch::memory_detail_view(&memory, None)),
+            "/memory show",
+            bottom_pane,
+            chat_widget,
+        ),
+        MemoryReadEffect::List {
+            result: Err(error), ..
+        }
+        | MemoryReadEffect::Search {
+            result: Err(error), ..
+        }
+        | MemoryReadEffect::Show(Err(error)) => {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error));
+        }
     }
 }
 
 fn show_memory_browser(
     memories: Vec<serde_json::Value>,
-    query: Option<&str>,
+    search: Option<&crate::cli::cli_config::cli_args::MemorySearchArgs>,
     page: Option<(
         crate::cli::cli_config::cli_args::MemoryListArgs,
         Option<String>,
@@ -2678,31 +2639,29 @@ fn show_memory_browser(
     let reopen = page
         .as_ref()
         .map(|(args, _)| memory_list_command(args, args.cursor.as_deref()))
-        .or_else(|| query.map(|q| format!("/memory search {q}")))
+        .or_else(|| search.map(memory_search_command))
         .unwrap_or_else(|| "/memory".into());
-    for memory in &memories {
-        let content = memory
-            .get("content")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("?");
-        let Some(id) = crate::cli::slash::slash_memory::memory_result_id(memory) else {
+    for memory in memories {
+        if crate::cli::slash::slash_memory::memory_result_id(&memory).is_none() {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
                 "Memory service returned a record without an ID",
             ));
             return;
-        };
+        }
+        let (name, metadata) = crate::cli::slash::slash_memory::memory_preview(&memory);
         items.push(SelectionItem {
-            name: crate::cli::slash::slash_memory::format_memory_entry_line(memory),
-            description: Some(format!("id:{}", id.chars().take(8).collect::<String>())),
+            name,
+            description: Some(metadata),
             is_current: false,
         });
         results.push(ViewResult::Memory(MemorySelection {
-            memory_id: id.to_string(),
-            content: content.to_string(),
+            memory,
             reopen: reopen.clone(),
         }));
     }
     let visible = items.len();
+    let filter = page.as_ref().and_then(|(args, _)| args.memory_type.clone());
+    let continued = page.as_ref().is_some_and(|(args, _)| args.cursor.is_some());
     if let Some((args, Some(cursor))) = page {
         items.push(SelectionItem {
             name: "Next page".to_string(),
@@ -2715,34 +2674,60 @@ fn show_memory_browser(
         )));
     }
     if items.is_empty() {
-        let message = if query.is_some() {
-            "No matching memories. Try a shorter query or /memory list."
+        let title = if search.is_some() {
+            "No matching memories · Try another search"
+        } else if continued {
+            "End of saved memories"
+        } else if filter.is_some() {
+            "No memories of this type · Choose another type"
         } else {
-            "No memories on this page. Use /memory list to start from the first page."
+            "No saved memories yet · Ask Astra to remember a preference"
         };
-        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
+        show_read_panel(
+            Box::new(slash_dispatch::memory_picker(title, None)),
+            "/memory",
+            bottom_pane,
+            chat_widget,
+        );
         return;
     }
     let mut header = format!(
         "Memory — {visible} result{}",
         if visible == 1 { "" } else { "s" }
     );
-    if let Some(query) = query {
-        header.push_str(&format!(" for: {query}"));
+    if let Some(args) = search {
+        if let Some(kind) = &args.memory_type {
+            header.push_str(&format!(" · {kind}"));
+        }
+        header.push_str(&format!(" for {}", args.query.join(" ")));
+    } else if let Some(kind) = filter {
+        header.push_str(&format!(" · {kind}"));
     }
     show_read_panel(
         Box::new(
             ListSelectionView::new(items, Some(header))
+                .with_stacked_descriptions()
                 .with_command("/memory")
                 .with_results(results)
-                .with_footer_hint(
-                    "↑↓ select · Enter open or prepare next · Esc close · Type to filter",
-                ),
+                .with_tab_result(ViewResult::MemoryActions)
+                .with_footer_hint("Tab actions & types · Enter open · Type to filter · Esc close"),
         ),
         "/memory",
         bottom_pane,
         chat_widget,
     );
+}
+
+fn memory_search_command(args: &crate::cli::cli_config::cli_args::MemorySearchArgs) -> String {
+    let mut command = String::from("/memory search");
+    if let Some(kind) = &args.memory_type {
+        command.push_str(&format!(" --type {}", shell_words::quote(kind)));
+    } else {
+        command.push_str(" --");
+    }
+    command.push(' ');
+    command.push_str(&args.query.join(" "));
+    command
 }
 
 fn memory_list_command(
@@ -3200,7 +3185,10 @@ fn apply_slash_background_read_effect(
                 )
             } else {
                 match result {
-                    Ok(message) => history_cell::system::SystemCell::response(message),
+                    Ok(message) => {
+                        bottom_pane.dismiss_memory_views(&memory_id);
+                        history_cell::system::SystemCell::response(message)
+                    }
                     Err(error) => history_cell::system::SystemCell::error(format!(
                         "Memory {memory_id}: {error}"
                     )),
@@ -4385,6 +4373,7 @@ fn admit_idle_followup(
 fn submission_starts_conversation(text: &str) -> bool {
     let trimmed = text.trim_start();
     slash_plan_goal(trimmed).is_some()
+        || slash_dispatch::is_memory_organization(trimmed)
         || (!trimmed.is_empty()
             && !slash_dispatch::parse_submission(trimmed).is_command()
             && !trimmed.starts_with('!'))
@@ -9838,6 +9827,9 @@ fn submission_projection(text: &str) -> SubmissionProjection<'_> {
         slash_dispatch::SubmissionInput::Command(text) => match slash_plan_goal(text) {
             Some("") => SubmissionProjection::Conversation(text.trim()),
             Some(goal) => SubmissionProjection::Conversation(goal),
+            None if slash_dispatch::is_memory_organization(text) => {
+                SubmissionProjection::Conversation(text.trim())
+            }
             None => SubmissionProjection::LocalAction(text),
         },
         slash_dispatch::SubmissionInput::Conversation(text)
@@ -10572,6 +10564,8 @@ pub(crate) async fn run_tui_session(
     }
     let (model_catalog_tx, mut model_catalog_rx) = tokio::sync::mpsc::channel(2);
     let mut model_catalog_tasks = tokio::task::JoinSet::new();
+    #[cfg(unix)]
+    let mut device_model_runner: Option<crate::cli::device_models::DeviceRunner> = None;
     let mut model_setup_tasks = tokio::task::JoinSet::<(
         crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot,
         u64,
@@ -10942,7 +10936,8 @@ pub(crate) async fn run_tui_session(
                 if let crate::cli::model_connections::ConnectProgress::Waiting(url) = progress {
                     bottom_pane.push_view(Box::new(super::bottom_pane::info_view::InfoView::from_plain(
                         "Continue with ChatGPT", vec!["Authorize in your browser. Esc cancels while waiting.".into(),
-                        "Your credentials are encrypted on the selected Astra deployment.".into(), url])));
+                        if crate::cli::native_auth::active().is_some() { "OpenAI credentials stay in private files on this computer. Server still receives chat content and results.".into() }
+                        else { "Your credentials are encrypted on the selected Astra deployment.".into() }, url])));
                     model_setup_view_open = true;
                 }
                 frame_requester.schedule_frame();
@@ -10952,6 +10947,39 @@ pub(crate) async fn run_tui_session(
                 match completed {
                     Ok((owner, epoch, result)) if owner.is_current() && epoch == state.session_attachment_epoch => {
                         match result {
+                            #[cfg(unix)]
+                            Ok(super::model_setup::Outcome::DeviceSaved { offering_id, catalog, runner }) => {
+                                device_model_runner = Some(runner);
+                                match catalog {
+                                    Ok(catalog) => {
+                                        bottom_pane.cache_model_catalog(catalog);
+                                        slash_dispatch::apply_model_picker_result(&bottom_pane::view::ViewResult::Model { name: offering_id }, &mut state, &mut bottom_pane, &mut chat_widget);
+                                        chat_widget.commit_system(history_cell::system::SystemCell::response("Using your ChatGPT plan on this device. Keep Astra open; platform login and workspace permissions still apply."));
+                                    },
+                                    Err(error) => chat_widget.commit_system(history_cell::system::SystemCell::error(error)),
+                                }
+                            }
+                            Ok(super::model_setup::Outcome::DeviceConnections { connections, models, has_workspace }) => {
+                                let mut choices = Vec::new();
+                                for connection in connections {
+                                    let id = connection.connection_ref.to_string();
+                                    if has_workspace && connection.enabled && connection.credential_state == astra_credentials::chatgpt::CredentialState::Ready {
+                                        choices.push((format!("Choose models · {}", connection.label), Some("No new ChatGPT sign-in needed".into()), super::model_setup::Action::Models(id.clone())));
+                                    }
+                                    if has_workspace { choices.push((format!("Reauthorize · {}", connection.label), None, super::model_setup::Action::Connect(Some(id.clone())))); }
+                                    choices.push((format!("Disconnect · {}", connection.label), Some("Clears this computer's ChatGPT credential; keeps MOI login and history".into()), super::model_setup::Action::Disconnect(id)));
+                                }
+                                for (name, model) in models {
+                                    if has_workspace { choices.push((format!("Use {name}"), Some(format!("{model} · this device")), super::model_setup::Action::Activate(name.clone()))); }
+                                    choices.push((format!("Remove {name}"), None, super::model_setup::Action::ConfirmRemove { model_id: name.clone(), name }));
+                                }
+                                if has_workspace { choices.push(("Connect another ChatGPT account on this device".into(), None, super::model_setup::Action::Connect(None))); }
+                                if choices.is_empty() {
+                                    chat_widget.commit_system(history_cell::system::SystemCell::info(super::model_setup::WORKSPACE_REQUIRED));
+                                } else {
+                                    super::model_setup::choices(&mut bottom_pane, "My device ChatGPT", choices);
+                                }
+                            }
                             Ok(super::model_setup::Outcome::Sources(chatgpt)) => {
                                 if chatgpt["available"] != true {
                                     chat_widget.commit_system(history_cell::system::SystemCell::info(
@@ -11050,6 +11078,15 @@ pub(crate) async fn run_tui_session(
                                 bottom_pane.clear_model_catalog();
                                 chat_widget.commit_system(history_cell::system::SystemCell::response("ChatGPT disconnected. Your conversation is retained. Use /model to select a model or reconnect."));
                             }
+                            Ok(super::model_setup::Outcome::DeviceDisconnected { revocation_confirmed }) => {
+                                bottom_pane.clear_model_catalog();
+                                let message = if revocation_confirmed {
+                                    "Device ChatGPT disconnected and OpenAI revocation confirmed. Conversation history is retained. Use /model to select a model."
+                                } else {
+                                    "Device ChatGPT disconnected locally. OpenAI revocation is unconfirmed; check this account's connected apps. Conversation history is retained."
+                                };
+                                chat_widget.commit_system(history_cell::system::SystemCell::response(message));
+                            }
                             Err(error) => chat_widget.commit_system(history_cell::system::SystemCell::error(error)),
                         }
                     }
@@ -11100,6 +11137,7 @@ pub(crate) async fn run_tui_session(
                     }
                     Ok(LoginEffect::Discovered { method, .. }) => {
                         if !bottom_pane.can_park_editors_for(None, state.session_attachment_epoch) {
+                            bottom_pane.model_setup_after_login = None;
                             let error = auth_flow::DRAFTS_BLOCK_AUTH_CHANGE;
                             chat_widget.commit_system(history_cell::system::SystemCell::error(format!("Login failed: {error}")));
                             recover_followups_after_rejected_authentication(
@@ -11114,6 +11152,7 @@ pub(crate) async fn run_tui_session(
                         let mut retirement = match auth_flow::prepare_browser_session_retirement(&mut state) {
                             Ok(retirement) => retirement,
                             Err(error) => {
+                                bottom_pane.model_setup_after_login = None;
                                 chat_widget.commit_system(history_cell::system::SystemCell::warning(error));
                                 pending_deferred_slash_flush = false;
                                 authentication_followup_handoff(&mut queued_followup_submissions, &mut bottom_pane, &mut chat_widget, &mut followup_replay_armed, None);
@@ -11174,6 +11213,7 @@ pub(crate) async fn run_tui_session(
                             &mut login_tasks, profile, context, authentication, &mut state,
                         ));
                         if let Err(error) = preparation {
+                            bottom_pane.model_setup_after_login = None;
                             chat_widget.commit_system(history_cell::system::SystemCell::error(error));
                             pending_deferred_slash_flush = false;
                             authentication_followup_handoff(&mut queued_followup_submissions, &mut bottom_pane, &mut chat_widget, &mut followup_replay_armed, None);
@@ -11196,11 +11236,14 @@ pub(crate) async fn run_tui_session(
                                 skill_registry = Arc::clone(&state.unified_skill_registry);
                                 mcp_manager = Arc::clone(&state.mcp_manager);
                                 refresh_skill_popup(&skill_registry, &mut bottom_pane);
+                                #[cfg(unix)]
+                                if prepared.owner_changed { crate::cli::device_models::DeviceRunner::release(&mut device_model_runner).await; }
                                 crate::cli::edge_lifecycle::prepare_login_rebind(&mut edge_heartbeat_task, prepared.owner_changed).await;
                                 spawn_password_registration(&mut login_tasks, api.clone(), context, prepared, profile.map(str::to_owned));
                                 chat_widget.commit_system(history_cell::system::SystemCell::info("Completing sign-in; registering local execution…"));
                             }
                             Err(error) => {
+                                bottom_pane.model_setup_after_login = None;
                                 chat_widget.commit_system(history_cell::system::SystemCell::error(error));
                                 pending_deferred_slash_flush = false;
                                 authentication_followup_handoff(&mut queued_followup_submissions, &mut bottom_pane, &mut chat_widget, &mut followup_replay_armed, None);
@@ -11227,6 +11270,7 @@ pub(crate) async fn run_tui_session(
                         }
                         spawn_post_auth_sync(&mut model_catalog_tasks, model_catalog_tx.clone(), api.clone(), prepared.token.clone(), profile.map(str::to_owned), &state);
                         model_catalog_loading = true;
+                        super::model_setup::finish_login(&mut bottom_pane, authenticated);
                         match result {
                             Ok(()) => {
                                 crate::cli::edge_lifecycle::complete_login_rebind(api, &prepared.token, profile, &mut edge_heartbeat_task).await;
@@ -11245,6 +11289,8 @@ pub(crate) async fn run_tui_session(
                     }
                     Ok(LoginEffect::Completed { uc, identity }) => {
                         login_retired_owner = None;
+                        #[cfg(unix)]
+                        crate::cli::device_models::DeviceRunner::release(&mut device_model_runner).await;
                         loop_try!(apply_browser_session_identity(&identity, &mut state, &mut chat_widget));
                         if identity.owner_changed {
                             rebind_workbench_observers(None, &task_board, &server_agent_observer, &plan_task_observer, &mut board_user_pin);
@@ -11287,6 +11333,7 @@ pub(crate) async fn run_tui_session(
                                 }
                                 spawn_post_auth_sync(&mut model_catalog_tasks, model_catalog_tx.clone(), api.clone(), token.clone(), profile.map(str::to_owned), &state);
                                 model_catalog_loading = true;
+                                super::model_setup::finish_login(&mut bottom_pane, registration.is_ok());
                                 match registration {
                                     Ok(()) => {
                                         crate::cli::edge_lifecycle::complete_login_rebind(api, &token, profile, &mut edge_heartbeat_task).await;
@@ -11295,14 +11342,20 @@ pub(crate) async fn run_tui_session(
                                     Err(error) => chat_widget.commit_system(history_cell::system::SystemCell::error(error)),
                                 }
                             }
-                            Err(error) => chat_widget.commit_system(history_cell::system::SystemCell::error(error)),
+                            Err(error) => {
+                                bottom_pane.model_setup_after_login = None;
+                                chat_widget.commit_system(history_cell::system::SystemCell::error(error));
+                            }
                         }
                     }
                     Err(error) => {
+                        bottom_pane.model_setup_after_login = None;
                         // Cancellation before publication retains the old identity.
                         // Reattach its retired service only while the original
                         // credential binding is current, without an identity read.
                         if loop_try!(retire_obsolete_browser_attachment(&mut state, login_retired_owner.as_ref())) {
+                            #[cfg(unix)]
+                            crate::cli::device_models::DeviceRunner::release(&mut device_model_runner).await;
                             crate::cli::edge_lifecycle::stop_heartbeat(&mut edge_heartbeat_task).await;
                             authenticated_api = if crate::cli::native_auth::active().is_some() {
                                 loop_try!(crate::cli::native_auth::bind_after_login(api))
@@ -11375,22 +11428,22 @@ pub(crate) async fn run_tui_session(
                 frame_requester.schedule_frame();
             }
             Some(completion) = slash_background_read_rx.recv() => {
-                let Some(effect) = completion.accept(
+                if let Some(effect) = completion.accept(
                     &mut background_reads,
                     &mut pending_work_retries,
                     &mut settled_work_continue_requests,
-                ) else {
-                    continue;
-                };
-                background_reads.finish_compact_write(&effect);
-                apply_slash_background_read_effect(
-                    true,
-                    state.session_attachment_epoch,
-                    effect,
-                    Some(&mut state),
-                    &mut bottom_pane,
-                    &mut chat_widget,
-                );
+                ) {
+                    background_reads.finish_compact_write(&effect);
+                    apply_slash_background_read_effect(
+                        true,
+                        state.session_attachment_epoch,
+                        effect,
+                        Some(&mut state),
+                        &mut bottom_pane,
+                        &mut chat_widget,
+                    );
+                }
+                // A superseded read can still be the last one holding a follow-up.
                 resume_queued_followups_after_modal(
                     &mut queued_followup_submissions,
                     &mut bottom_pane,
@@ -12168,6 +12221,8 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 }
 
+                                let organization = (continuation.is_none() && slash_dispatch::is_memory_organization(&text))
+                                    .then(|| slash_dispatch::check_memory_organization(&state));
                                 let flush_submission_immediately = continuation.is_some()
                                     || should_flush_submission_immediately(&text);
                                 // Persist the semantic submission, not merely the
@@ -12175,7 +12230,10 @@ pub(crate) async fn run_tui_session(
                                 // durable workbench transcript, while only actual
                                 // conversational input becomes a User turn.
                                 if !runtime_notification_submission {
-                                    if continuation.is_some() {
+                                    if let Some(Err(message)) = organization {
+                                        chat_widget.commit_system(history_cell::system::SystemCell::action(text.clone()));
+                                        chat_widget.commit_system(history_cell::system::SystemCell::error(message));
+                                    } else if continuation.is_some() {
                                         chat_widget.handle_event(chat_widget::AppEvent::user(text.clone(), 0));
                                     } else {
                                         commit_submission_projection(&mut chat_widget, &text, image_draft.as_ref().map_or(0, |draft| draft.images.len()));
@@ -12239,7 +12297,7 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 }
 
-                                let mut inline_chat_submit = None;
+                                let mut inline_chat_submit = organization.and_then(Result::ok).map(|()| astra_prompts::memory_types::organize_memory_prompt());
                                 if let Some(plan_goal) = continuation.is_none().then(|| slash_plan_goal(&text)).flatten() {
                                     let before = capture_plan_mode_ui_snapshot(&state);
                                     crate::cli::slash::slash_plan::ensure_local_plan_mode(
@@ -12283,7 +12341,11 @@ pub(crate) async fn run_tui_session(
                                         client_id: &tui_client_id,
                                         pending_work_retries: &mut pending_work_retries,
                                     };
-                                    let result = slash_dispatch::dispatch(&text, &mut dctx).await;
+                                    let result = if matches!(organization, Some(Err(_))) {
+                                        slash_dispatch::SlashResult::Handled
+                                    } else {
+                                        slash_dispatch::dispatch(&text, &mut dctx).await
+                                    };
                                     bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
                                     let slash_finished_synchronously =
                                         slash_result_releases_followups(&result);
@@ -12549,20 +12611,20 @@ pub(crate) async fn run_tui_session(
                                     frame_requester.schedule_frame();
                                 } else {
                                     let parsed = slash_dispatch::parse_submission(&text);
-                                    let plan_submission = inline_chat_submit.is_some();
-                                    let plan_command = plan_submission.then(|| text.clone());
+                                    let command_submission = inline_chat_submit.is_some();
+                                    let original_command = command_submission.then(|| text.clone());
                                     let literal_submission = continuation.is_some()
-                                        || plan_submission
+                                        || command_submission
                                         || parsed.is_literal();
-                                    let submit_text = if let Some(goal) = inline_chat_submit {
-                                        goal
+                                    let submit_text = if let Some(guidance) = inline_chat_submit {
+                                        guidance
                                     } else if continuation.is_some() {
                                         text
                                     } else {
                                         parsed.text().to_owned()
                                     };
                                     if !runtime_notification_submission
-                                        && !plan_submission
+                                        && !command_submission
                                         && crate::cli::plan::plan_lifecycle::looks_like_pending_local_plan_entry(
                                             &state,
                                         )
@@ -12805,7 +12867,7 @@ pub(crate) async fn run_tui_session(
                                                     );
                                                     let _ = crate::cli::ui_adapter::ReplUiAdapter::restore_input(
                                                         &mut tui_ui,
-                                                        plan_command.as_deref().unwrap_or(&submit_text),
+                                                        original_command.as_deref().unwrap_or(&submit_text),
                                                         state.session_id.as_deref(),
                                                     );
                                                 }
@@ -12825,8 +12887,8 @@ pub(crate) async fn run_tui_session(
                                                 .await
                                             } else {
                                                 crate::cli::turn::turn_entry::handle_chat_input_with_ui(
-                                                    if let Some(original) = plan_command {
-                                                        crate::cli::turn::turn_entry::ChatInput::PlanGuidance { wire: submit_text, original }
+                                                    if let Some(original) = original_command {
+                                                        crate::cli::turn::turn_entry::ChatInput::CommandGuidance { wire: submit_text, original }
                                                     } else if literal_submission {
                                                         crate::cli::turn::turn_entry::ChatInput::Conversation(submit_text)
                                                     } else {
@@ -13961,7 +14023,7 @@ pub(crate) async fn run_tui_session(
                                                                                     Err(error) => chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error)),
                                                                                 }
                                                                             }
-                                                                            ViewResult::Memory(_) | ViewResult::InsertCommand(_) => {
+                                                                            ViewResult::Memory(_) | ViewResult::MemoryActions | ViewResult::InsertCommand(_) => {
                                                                                 slash_dispatch::handle_display_view_result(result, &mut bottom_pane);
                                                                             }
                                                                             _ => {
@@ -15117,6 +15179,10 @@ pub(crate) async fn run_tui_session(
                                 let mut followup_session_rebound = false;
                                 if result.is_none() && !bottom_pane.has_active_view() {
                                     model_picker_scope = None;
+                                    if login_tasks.is_empty() {
+                                        // The user dismissed the sign-in prompt or password form.
+                                        bottom_pane.model_setup_after_login = None;
+                                    }
                                 }
                                 if let Some(result) = result {
                                     if let bottom_pane::view::ViewResult::WorkspaceTrust(choice) = &result {
@@ -15188,6 +15254,7 @@ pub(crate) async fn run_tui_session(
                                     };
                                     if let Some((username, password, email)) = password_form {
                                         if email.is_some() && !bottom_pane.can_park_editors_for(None, state.session_attachment_epoch) {
+                                            bottom_pane.model_setup_after_login = None;
                                             chat_widget.commit_system(history_cell::system::SystemCell::error(crate::cli::auth_flow::DRAFTS_BLOCK_AUTH_CHANGE));
                                             frame_requester.schedule_frame();
                                             continue;
@@ -15261,12 +15328,15 @@ pub(crate) async fn run_tui_session(
                                                 ("Keep model".into(), None, Action::Sources),
                                                 ("Remove personal model".into(), None, Action::Remove(model_id)),
                                             ]),
-                                            Action::Subscription { connection_id, model } => super::model_setup::model_form(&mut bottom_pane, "chatgpt".into(), Some(connection_id), Some(model)),
+                                            Action::Subscription { connection_id, model } => {
+                                                if crate::cli::native_auth::active().is_some() { super::model_setup::device_model_form(&mut bottom_pane, connection_id, model); }
+                                                else { super::model_setup::model_form(&mut bottom_pane, "chatgpt".into(), Some(connection_id), Some(model)); }
+                                            },
                                             action => {
                                                 model_setup_phase.reset();
                                                 model_setup_cancel = tokio_util::sync::CancellationToken::new();
                                                 let owner = match &action {
-                                                    Action::Create { owner, .. } => owner.clone(),
+                                                    Action::Create { owner, .. } | Action::DeviceCreate { owner, .. } => owner.clone(),
                                                     _ => crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot(),
                                                 };
                                                 let epoch = state.session_attachment_epoch;
@@ -16754,7 +16824,13 @@ mod tests {
             );
         }
         assert!(!super::compact_write_blocks_input(true, "!pwd", false));
-        for command in ["/plan", "/pla", "/pla follow up", "//compact"] {
+        for command in [
+            "/plan",
+            "/pla",
+            "/pla follow up",
+            "/memory organize",
+            "//compact",
+        ] {
             assert!(
                 super::compact_write_blocks_input(true, command, false),
                 "{command}"
@@ -16828,6 +16904,7 @@ mod tests {
                 session_id: "session-1".into(),
                 attachment_epoch: epoch,
                 request: astra_server_types::CompactSessionRequest {
+                    memory_disabled: false,
                     client_action_id: uuid::Uuid::new_v4(),
                     model_selection: Some(astra_turn_types::ModelSelection {
                         offering_id: "selected".into(),
@@ -16899,6 +16976,7 @@ mod tests {
             &owner,
             "session-1",
             astra_server_types::CompactSessionRequest {
+                memory_disabled: false,
                 client_action_id: uuid::Uuid::new_v4(),
                 model_selection: Some(astra_turn_types::ModelSelection {
                     offering_id: "selected".into(),
@@ -21822,12 +21900,13 @@ mod tests {
     }
 
     #[test]
-    fn explicit_plan_followups_keep_the_command_for_replay_and_a_visible_user_turn() {
+    fn explicit_command_followups_keep_the_command_for_replay_and_a_visible_user_turn() {
         let mut pane = explicit_followup_pane();
         for (command, visible) in [
             ("/plan", "/plan"),
             ("/pla", "/pla"),
             ("/pla check", "check"),
+            ("/memory organize", "/memory organize"),
         ] {
             let action = explicit_followup_action(&mut pane, command);
             assert!(queue_explicit_active_followup(&action, &mut pane));
@@ -21838,7 +21917,7 @@ mod tests {
         }
         assert_eq!(
             interactive_texts(pane.take_queued_next_turn_submissions()),
-            vec!["/plan", "/pla", "/pla check"]
+            vec!["/plan", "/pla", "/pla check", "/memory organize"]
         );
     }
 
@@ -32514,14 +32593,24 @@ mod tests {
     #[serial_test::serial]
     #[test]
     fn background_memory_search_projects_a_typed_payload_into_the_browser() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
         let mut bottom_pane = BottomPane::new();
         let mut widget = chat_widget::ChatWidget::new("session-memory");
-        let payload = vec![serde_json::json!({
-            "memory_id": "mem-123456789",
-            "content": "The user prefers concise review summaries.",
-            "memory_type": "preference",
-            "score": 0.94,
-        })];
+        let payload = vec![
+            serde_json::json!({
+                "memory_id": "mem-123456789",
+                "content": "[@task/pending] Review summaries.",
+                "memory_type": "profile",
+                "extra_metadata": {"tags":["review"],"importance":0.9},
+                "score": 0.94,
+            }),
+            serde_json::json!({
+                "memory_id":"mem-other",
+                "content":"[@task/done] Review summaries.",
+                "memory_type":"profile",
+            }),
+        ];
 
         apply_slash_background_read_effect(
             true,
@@ -32532,7 +32621,10 @@ mod tests {
                     attachment_epoch: 0,
                 }),
                 result: MemoryReadEffect::Search {
-                    query: "review preferences".into(),
+                    args: crate::cli::cli_config::cli_args::MemorySearchArgs {
+                        memory_type: Some("profile".into()),
+                        query: vec!["review preferences".into()],
+                    },
                     result: Ok(payload),
                 },
             },
@@ -32543,12 +32635,157 @@ mod tests {
 
         assert!(bottom_pane.has_active_view());
         let rendered = render_bottom_pane_text(&bottom_pane, 100, 12);
-        assert!(rendered.contains("review preferences"), "{rendered}");
-        assert!(rendered.contains("mem-123"), "{rendered}");
+        assert!(
+            rendered.contains("profile for review preferences"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("profile  ·  review"), "{rendered}");
+        assert!(!rendered.contains("mem-123"), "{rendered}");
+        assert!(
+            rendered.contains("task/pending") && rendered.contains("task/done"),
+            "{rendered}"
+        );
+        for c in "pending".chars() {
+            bottom_pane.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let filtered = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(
+            filtered.contains("task/pending") && !filtered.contains("task/done"),
+            "{filtered}"
+        );
+        let BottomPaneAction::ViewCompleted {
+            result: Some(bottom_pane::view::ViewResult::Memory(selected)),
+            ..
+        } = bottom_pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected a memory selection");
+        };
+        assert_eq!(
+            selected.reopen,
+            "/memory search --type profile review preferences"
+        );
+        slash_dispatch::handle_display_view_result(
+            bottom_pane::view::ViewResult::Memory(selected),
+            &mut bottom_pane,
+        );
+        let detail = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(
+            detail.contains("tags: review")
+                && detail.contains("importance: 0.9")
+                && detail.contains("mem-123456789"),
+            "{detail}"
+        );
         assert!(
             widget.history().is_empty(),
             "opening a panel should not add chat messages"
         );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn memory_forget_supersedes_late_reads_without_losing_the_next_page() {
+        use crate::cli::session::session_runtime::AdmittedAuth;
+        use slash_dispatch::{
+            MemoryReadRequest, PanelReadAuth, PanelReadScope, SlashBackgroundRead,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items":[{"memory_id":"old","content":"before deletion"}], "next_cursor":null
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status":"completed","deleted_count":1,"unresolved_count":0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let auth = || AdmittedAuth::new("selected-owner", None);
+        let list = || SlashBackgroundRead::Memory {
+            read: Box::new(PanelReadAuth {
+                scope: Arc::new(PanelReadScope {
+                    owner: owner.clone(),
+                    attachment_epoch: 0,
+                }),
+                api: api.clone(),
+                auth: auth(),
+            }),
+            request: MemoryReadRequest::List(Default::default()),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (progress, _) = tokio::sync::mpsc::channel(1);
+        let mut actions = tokio::task::JoinSet::new();
+        let mut reads = SlashBackgroundReads::default();
+        let mut chat = chat_widget::ChatWidget::new("session");
+        let mut dispatch = |reads: &mut SlashBackgroundReads, action| {
+            reads.dispatch(
+                action,
+                tx.clone(),
+                progress.clone(),
+                &mut actions,
+                &mut chat,
+            )
+        };
+
+        // Hold replies in the test to force arrival order without timers.
+        let mut receive = async || {
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        dispatch(&mut reads, list());
+        let old = receive().await;
+        dispatch(
+            &mut reads,
+            SlashBackgroundRead::MemoryForget {
+                api: api.clone(),
+                auth: Box::new(auth()),
+                owner: Box::new(owner.clone()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "old".into(),
+                    reason: None,
+                    if_session_id: None,
+                },
+            },
+        );
+        let deletion = receive().await;
+        let accept = |completion: SlashBackgroundReadCompletion,
+                      reads: &mut SlashBackgroundReads| {
+            completion.accept(reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+        };
+        assert!(matches!(
+            accept(deletion, &mut reads),
+            Some(SlashBackgroundReadEffect::MemoryForget { result: Ok(_), .. })
+        ));
+        assert!(accept(old, &mut reads).is_none());
+        assert_eq!(reads.in_flight, 0);
+
+        // Two reads can have identical accounts and attachments. A stale
+        // completion must leave the newer request eligible to open a panel.
+        dispatch(&mut reads, list());
+        let superseded = receive().await;
+        dispatch(&mut reads, list());
+        assert!(accept(superseded, &mut reads).is_none());
+        assert!(matches!(
+            accept(receive().await, &mut reads),
+            Some(SlashBackgroundReadEffect::Memory {
+                result: MemoryReadEffect::List { result: Ok(_), .. },
+                ..
+            })
+        ));
+        assert_eq!(reads.in_flight, 0);
     }
 
     #[serial_test::serial]
@@ -32579,8 +32816,11 @@ mod tests {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth: Box::new(AdmittedAuth::new("selected-owner", None)),
                 owner: Box::new(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()),
-                memory_id: "record-1".into(),
-                reason: Some("outdated".into()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "record-1".into(),
+                    reason: Some("outdated".into()),
+                    if_session_id: None,
+                },
             },
             effect_tx,
             progress_tx,
@@ -32607,6 +32847,28 @@ mod tests {
         let shown = rendered_transcript_overlay(&next_widget, 100);
         assert!(shown.contains("Forgot memory record-1"), "{shown}");
         actions.join_next().await.unwrap().unwrap();
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn memory_forget_retires_visible_detail_and_covered_list_only_for_deleted_record() {
+        let mut pane = BottomPane::new();
+        let mut chat = chat_widget::ChatWidget::new("session");
+        let row = serde_json::json!({"memory_id":"old","content":"before deletion"});
+        show_memory_browser(vec![row.clone()], None, None, &mut pane, &mut chat);
+        pane.push_view(Box::new(slash_dispatch::memory_detail_view(
+            &row,
+            Some("/memory"),
+        )));
+        let receipt = |id: &str| SlashBackgroundReadEffect::MemoryForget {
+            owner: Box::new(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()),
+            memory_id: id.into(),
+            result: Ok(format!("Forgot memory {id}")),
+        };
+        apply_slash_background_read_effect(true, 0, receipt("other"), None, &mut pane, &mut chat);
+        assert!(pane.has_active_view());
+        apply_slash_background_read_effect(true, 0, receipt("old"), None, &mut pane, &mut chat);
+        assert!(!pane.has_active_view());
     }
 
     #[serial_test::serial]
@@ -32639,8 +32901,11 @@ mod tests {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth: Box::new(AdmittedAuth::new("account-a", None)),
                 owner: Box::new(owner.clone()),
-                memory_id: "private-record".into(),
-                reason: Some("outdated".into()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "private-record".into(),
+                    reason: Some("outdated".into()),
+                    if_session_id: None,
+                },
             },
             effect_tx,
             progress_tx,
@@ -32705,6 +32970,7 @@ mod tests {
             MemoryReadEffect::List {
                 args: args.clone(),
                 result: Ok(astra_thin_client::MemoryListPage {
+                    metadata: serde_json::json!({}),
                     items: vec![
                         serde_json::json!({"memory_id":"working", "memory_type":"working", "content":"current user memory"}),
                     ],
@@ -32740,6 +33006,7 @@ mod tests {
                     ..args
                 },
                 result: Ok(astra_thin_client::MemoryListPage {
+                    metadata: serde_json::json!({}),
                     items: vec![
                         serde_json::json!({"memory_id":"older", "memory_type":"working", "content":"older user memory"}),
                     ],

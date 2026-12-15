@@ -5,6 +5,16 @@
 
 Memory owns durable knowledge across and within sessions. Context injection uses memory, but memory lifecycle, provenance, confidence, and deletion belong here.
 
+## CLI memory preference
+
+The user-level `[memory]` setting `enabled` defaults to true and never grants
+access. The CLI applies the current user preference even to resumed sessions
+and ignores project overrides. When off, the CLI restricts the memory tool for
+the turn, including delegated work, and compaction uses no Memoria port.
+This adds no retrieval or background job. It does not revoke other clients'
+access, cancel ongoing work, erase history or disable explicit `/memory`
+management. Account permissions still apply.
+
 ## Memory classes
 
 | Class | Meaning |
@@ -34,12 +44,22 @@ If persistence was requested but cannot be performed under those constraints,
 the assistant must distinguish acknowledgment from an actual stored memory.
 A completed correction must return a valid identifier for the corrected memory.
 HTTP 202 and queued write receipts report pending work, even when they carry a
-memory ID. A completed store receipt confirms persistence. Proving later-session
-recall requires a separate read.
+memory ID. A completed store receipt confirms persistence. Operation-specific
+statuses must match the requested action. Conflicting success and failure
+signals leave execution unknown. Verify the change before retrying.
+A skipped deletion cannot confirm removal, even with a matching count. The
+proxy and CLI retain a generic warning when Memoria reports one. Filtered
+lists and searches reject the entire page if any result lacks the requested
+type, so unrelated records cannot become deletion targets in the picker.
+Proving later-session recall requires a separate read.
 
 For a forbidden write, the tool reports a recognized sensitivity-filter or
 access denial using a stable category. Unknown backend reasons remain unknown.
-Mutation tool receipts omit free-form backend text.
+Mutation receipts omit free-form backend text and do not distinguish creation
+from deduplication. A write receipt alone cannot prove session ownership.
+Both `astra memory forget` and `/memory forget` accept `--if-session-id <session>`.
+This option requires an authorized read and an exact ID and session match
+before sending a purge. The read and purge are separate requests.
 
 ## Loading policy
 
@@ -66,8 +86,47 @@ a confirmed memory write.
 
 Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
-background extraction queue or discovery scan. Ordinary model preparation does
-not implicitly recall long-term memories. Context compaction can still read
+background extraction queue or discovery scan.
+
+When the deferred catalog includes `memory` and has room after listing
+the tools, its session-stable footer carries the same short reminder as
+the selected and pinned tool. It asks for explicit lasting preferences and
+decisions, excluding one-off instructions and inferred traits. It starts no
+retrieval or write. A model can decide to use the tool while working.
+If the catalog is full, the reminder yields to tool names.
+
+The interactive client expands an explicit `/memory organize` request into
+one ordinary chat turn on the bound session. It uses the current model,
+context, grants and tool routes. The model should reuse confirmed writes and
+stop when there is no missing fact or correction. Wording and classification
+alone do not justify a rewrite. Recall by topic only as needed, expand
+truncated targets before correcting by ID and preserve unrelated details.
+Report the outcome in the conversation language. Leave uncertain, temporary,
+previously forgotten or private material alone.
+These are instructions to the model. They do not grant permissions or
+guarantee that it will find every match. A failed or incomplete lookup
+is grounds to skip the affected change. No separate summary is stored.
+The client does not scan old chats. One turn can involve several model
+requests, each with context and tool results. Selection, recall, expansion
+and writes can each add a round trip. A correction also attempts a safety
+snapshot and rechecks write access on the bound transport. The command imposes no additional round limit.
+
+On the first turn of a fresh interactive chat, the runtime can read one
+account-level profile page before the first model request. This uses the same
+session binding, current read grant and tool availability as explicit profile
+lookup. It adds a permission lookup and at most one Memoria list request.
+The 250 ms deadline includes permission resolution. Failure, denial or timeout
+leaves the hint absent. Absence says nothing about saved preferences.
+There is no retry on later model rounds, continuation turns or recovery.
+Headless runs, delegated agents, Work, manual compaction and providers that
+suppress optional context skip this read.
+
+The context binder budgets the excerpts as historical evidence outside the
+stable prefix. They can be incomplete, stale or about a different project.
+Current instructions win. The model can search for a specific topic or expand
+an ID when details matter. The client stores no copy of the profile page.
+
+Context compaction can still read
 session-scoped working memories under the current read grant. When bounded
 retrieval reaches its limit or a record does not fit the memory budget, a
 volatile context notice tells the model that working memories may be missing
@@ -86,13 +145,102 @@ automatic extractor. Recreating the Astra database does not clear external
 Memoria storage. Deployments must start with clean Memoria data for affected
 owners; otherwise old snapshots may be retrieved as ordinary working memories.
 
-Recall keeps its latest selection for referential follow-ups. A later tool's
+If a preference or earlier decision could change the answer and the conversation
+does not already supply it, the model can recall it before deciding. Save
+durable guidance with its applicable project or task scope. Current instructions
+take precedence.
+A one-turn exception does not imply a permanent preference. Recall with
+`memory_type` restricts retrieval before ranking. A session recall restricted
+to a non-working type skips working-memory reconciliation. Both the terminal
+and the CLI support this filter, for example `/memory search --type profile review`
+or `astra memory search --type profile review`.
+
+In the terminal, open `/memory` and press Tab to search, organize the chat
+or choose a type. Empty lists and searches open those actions directly.
+A failed request shows its error. Enter fills the composer for review.
+The list shows content first with type, date and tags below. Type to filter
+this page. Open a row to see its full ID and press Delete to prepare a
+deletion for review.
+
+Start a durable note with its topic and scope so the preview is useful.
+Preserve why a decision was made. The `scope` filter applies to recall.
+A `remember` call with `scope` is rejected before writing. Use
+`memory_type=working` for session notes. When a user revises existing guidance,
+correct the relevant record by ID and use the returned ID for later actions.
+Corrections change content only. Supplying `memory_type` on update fails
+before snapshots or writes. A completed ID correction that returns a different
+`memory_id` identifies the old ID as `replaces_memory_id`. Reads require HTTP 200 and a confirmed
+response. Before displaying or deduplicating notes, Astra rejects missing IDs,
+blank content, inactive rows and conflicting content or types for the same ID.
+Different ranking scores alone do not constitute a conflict. A missing or inactive note is
+reported as unavailable. Previously delivered excerpts remain historical
+evidence in that conversation.
+
+When preferences matter but there is no specific search term, the model can
+request `profile`. One authorized list read returns up to five profile IDs and
+96-character excerpts. A partial page includes `has_more` and `next_cursor`.
+Use `profile` with that cursor only when another page is needed. Each page
+checks the current read grant. For profile, CLI lists and paged compaction
+reads, a continuation cursor must be a 32-digit hexadecimal ID matching
+the final record. Memoria returns IDs in descending order, so each new cursor
+must be strictly smaller than the previous one. An inconsistent page cannot
+offer another page or a deletion action.
+The opening hint mentions continuation only on that entry. Neither path
+follows a cursor automatically. For a known topic use typed recall with the
+project and topic in the query, then expand the relevant IDs. Project names
+guide relevance within the account and do not enforce repository isolation. Passing a query to `profile`
+returns guidance to use `recall` before any backend read. This account-level browse
+does not change the latest ranked recall selection or request aggregate stats. No client cache survives a change of account.
+
+Each recall returns the top matches (10 by default, at most 100). The default
+overview includes up to 280 characters of each note. Compact uses 96. Longer
+notes carry `truncated: true`. Use `expand` with the returned ID for the
+current record or request `view: full` explicitly. Previews are excerpts,
+not generated summaries. They are derived on read, so a correction cannot
+leave a separate summary behind. No per-user directory or memory content is
+inserted into the stable prompt prefix. Tool results enter the conversation
+only when requested.
+
+Remember stores tags and importance in Memoria's `extra_metadata`. These
+annotations do not set confidence or affect ranking. Update corrects content
+only. The model must supply one exact `memory_id`, the complete corrected
+`content` and a `reason`. Recall first if the ID is unknown. Mixed targets,
+scope filters, blank corrections and metadata changes fail before a snapshot
+or write. The HTTP API keeps query correction separate from correction by ID.
+Only the ID route can attest which previous ID was replaced. It uses the
+same route ID for the operation, selection invalidation and write-only receipt.
+
+A forget call takes exactly one of `memory_id`, `memory_ids` or `selection_id`.
+A selection covers the entire recall result. If more than 64 distinct IDs
+match or the result exceeds the inline tool budget, the notes remain
+available but no bulk selection is issued. The Server retires a call’s selection
+if redaction, hooks or the final batch byte budget change or omit its result.
+A late failure cannot retire a newer call’s selection. A stale selection error
+asks for a fresh recall and never supplies another selection ID. Use a narrower
+query or compact view to verify the intended records before deleting.
+Explicit IDs must match exactly, including whitespace.
+After the safety snapshot, the tool rechecks the selection and its IDs in the
+same critical section that retires affected selections. Corrections and deletes
+via the tool or HTTP proxy retire matching selections across the owner's
+sessions in this process at dispatch. Query mutations, rollbacks, branch changes,
+saves and reflection retire all of the owner's selections. Memoria can replace
+a similar note without reporting its previous ID, including during automatic
+reflection. Creating a safety snapshot preserves selections.
+Reads overlapping a write for the same owner still return content
+but cannot publish a deletion selection. New reads can publish one after the
+last overlapping write finishes or is cancelled. A lost, malformed or
+incomplete write receipt leaves the outcome unknown, even when the service
+returned HTTP success. Verify before retrying.
+Use the new ID or recall again before a destructive follow-up. A later tool's
 success does not establish usefulness, so it does not generate feedback. Explicit
 feedback remains available. The selection is bounded process-local state; after
 eviction, restart or routing to another Server, recall again before using it.
 
 Model-saved memories can be inspected or deleted by their exact IDs through the
-memory browser, or found through an explicit recall.
+memory browser, or found through an explicit recall. Only the latest memory
+panel request can open a view. Deletion invalidates outstanding panel reads,
+so a late response cannot redisplay a deleted record. Confirmation also closes
+open lists and details containing that record, including a covered parent list.
 
 ## Credential authority and admission
 
@@ -101,7 +249,12 @@ HTTP routes and compaction. Each operation resolves its current owner and grant;
 read and write access are independent. Reflection requires both grants because
 its response can expose existing memory. A disabled or unavailable provider is
 reported through the existing tool error boundary; it never selects another
-account's credentials.
+account's credentials. Disabling sharing does not erase existing records.
+When access is off or denied, continue without memory and respect the current
+grant. A timeout or unavailable service does not establish an empty result or
+a successful write. Verify uncertain mutations before repeating them. Only
+a valid empty result confirms that no entries were returned. Malformed replies
+and failed reads must not supply evidence or echo backend content.
 
 Hosted and browser-login deployments use the application-scoped credential
 resolver owned by authentication. Missing binding or `none` disables access;
@@ -145,8 +298,8 @@ Memory is not training data by default. Learning artifacts require consent, reda
 A memory retention request alone does not establish a durable Work task. A turn
 that prohibits tools must not create Work through automatic admission. Ordinary
 conversation-only acknowledgment needs no lookup or storage caveat. The compact
-resident memory surface supports remember/recall; select the full memory contract
-and use its invocation carrier for operations such as forget or update.
+resident memory surface supports remember, recall, profile and expand. Select
+the full memory contract and use its invocation carrier for forget or update.
 
 ## MOI request identity bridge
 
@@ -166,8 +319,13 @@ workspace or grant fails closed before UC/Memoria access.
 MOI decides `memory.read` and `memory.write` independently through current
 workspace IAM. The grant is `none`, `read_only`, `write_only` or `read_write`;
 write permission alone never enables reads, and read permission alone never
-enables memory writes or maintenance. Reflection also requires both grants because candidate responses can contain
-existing memory content. The canonical port resolves this compound requirement;
+enables memory writes or maintenance. The model's memory tool requests
+`mode=candidates` for `reflect` so the model can decide whether to save anything.
+The tool accepts a completed reflection only when Memoria returns a candidate
+array and reports no new scenes. An empty array is a valid result. A failed,
+skipped or missing response is a tool error. The HTTP reflection endpoint
+also supports backend synthesis. Both paths
+require both grants because candidates can contain existing memory content. The canonical port resolves this compound requirement;
 MOI checks both grants against one fresh workspace/identity resolution. Generic
 ports must return matching backend/owner identities for their read/write checks.
 
@@ -179,8 +337,9 @@ purge counts, newly created snapshot/feedback identifiers and bounded status
 categories. Backend warning text is replaced by a local purge warning, and
 mutation HTTP errors retain their structured status/remediation without the
 upstream body. Pending/partial statuses remain distinguishable from completed
-writes. Empty success responses retain their existing operation semantics;
-`remember` still requires an exact nonempty memory ID. This projection is shared
+writes. HTTP 206 cannot confirm a mutation, even with a success body.
+Completed stores and corrections require an exact, unambiguous memory ID
+and cannot return an inactive record. This projection is shared
 by direct and Server-proxy tools for every grant; it adds no read request or
 authorization lookup. Reading a resulting record requires a separate authorized
 read operation. Reflection remains the compound read/write operation above.
@@ -270,9 +429,10 @@ provider actions retain their 30-second deadline and 8 MiB response limit.
 
 Exact memory deletion reports `not_found`, `partial` or `completed` from the
 confirmed removal count and the number of distinct requested identities.
-Only full confirmation clears those identities from the local recall selection.
-A pending receipt leaves the selection available. An empty or inconsistent
-terminal receipt cannot confirm an exact deletion.
+When the proxy echoes the requested IDs, they must match the request as a
+set without duplicates. A conflicting identity or count cannot confirm a
+deletion. Dispatch retires the affected selection even if the receipt is
+pending or lost. Recall again before retrying.
 
 MOI built-in read-only grants use product-neutral remediation, while scoped
 Memoria logins retain their Connected apps instructions. Authority failures expose
@@ -283,3 +443,11 @@ The callback's explicit identity denial is HTTP 403 with error code
 Service-authentication failures, unclassified 403 responses, dependency failures
 and malformed payloads remain authority errors. A denied account must not be
 reported as a backend outage, nor may an outage be converted into consent denial.
+
+For project-specific writes, supply the stable project name in both
+`remember.project` and the content. Astra maps it to the Memoria subject
+`project:<name>` to separate near-duplicate writes. The name is case-sensitive.
+Unscoped writes remain unscoped. This hint neither filters recall nor grants
+access. Existing notes are not repartitioned. When memory is disabled, the
+model should use available conversation context and user fallbacks without
+looking for alternate storage.

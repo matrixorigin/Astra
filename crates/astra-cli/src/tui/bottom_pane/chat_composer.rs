@@ -85,6 +85,8 @@ pub(crate) struct ChatComposer {
     /// The outer layout can yield the decorative frame to live content on
     /// short terminals without changing the editing model.
     frame_allowed: bool,
+    /// Width available to text after the frame and prompt are drawn.
+    rendered_text_width: Cell<u16>,
     /// Pasted blobs hidden behind short `[Pasted #N · M lines]`
     /// placeholders inside the textarea. On submit, placeholders are
     /// expanded back to the original text. Keeps the composer visually
@@ -136,6 +138,8 @@ impl ChatComposer {
             history_search: None,
             draft: None,
             frame_allowed: true,
+            // Before the first render, only explicit newlines split rows.
+            rendered_text_width: Cell::new(u16::MAX),
             pasted_blobs: Vec::new(),
             paste_counter: 0,
             last_submit_at: None,
@@ -1078,6 +1082,28 @@ impl ChatComposer {
             }
             return ComposerAction::Consumed;
         }
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Up | KeyCode::Down) {
+            let flushed = self.textarea.flush_pending_paste_at(now);
+            let width = self.rendered_text_width.get();
+            if self.textarea.desired_height(width) > 1 {
+                let down = key.code == KeyCode::Down;
+                let before = self.textarea.cursor_byte();
+                self.textarea.move_vertical(down, width);
+                if flushed || self.textarea.cursor_byte() != before {
+                    self.history_search = None;
+                    return ComposerAction::Edited;
+                }
+                // Only an unchanged history entry can continue browsing at
+                // the end of visual movement. A draft stays put at either edge.
+                let boundary = if down { self.textarea.text().len() } else { 0 };
+                if before != boundary
+                    || self.browsed_history_index().is_none()
+                    || !self.matches_recalled_entry(self.textarea.text())
+                {
+                    return ComposerAction::Consumed;
+                }
+            }
+        }
         if key.modifiers.is_empty()
             && let Some(search) = &mut self.history_search
             && let Some(index) = search.match_index
@@ -1381,6 +1407,7 @@ impl ChatComposer {
             content_area.height.max(1),
         );
 
+        self.rendered_text_width.set(text_area.width.max(1));
         if self.textarea.is_empty() {
             const TIP_LABEL: &str = " · Tip  ";
             let style = Style::default().fg(theme.dim).bg(panel_bg);
@@ -1460,7 +1487,11 @@ impl ChatComposer {
         search.painted.set(painted);
         if painted.contains(&true) && area.height > rows as u16 {
             let hint = Line::styled(
-                "  History · ↑↓ select · Tab insert",
+                if self.textarea.desired_height(self.rendered_text_width.get()) > 1 {
+                    "  History · Tab insert"
+                } else {
+                    "  History · ↑↓ select · Tab insert"
+                },
                 Style::default().fg(theme.dim),
             );
             buf.set_line(area.x, area.y + rows as u16, &hint, area.width);
@@ -1850,6 +1881,27 @@ mod paste_tests {
             "encoded form must be single-line for file storage, got {encoded:?}"
         );
         assert_eq!(decode_entry(&encoded), entry);
+    }
+
+    #[test]
+    fn arrows_follow_the_painted_wrap_width() {
+        let mut composer = ChatComposer::build(vec!["history".into()], None);
+        composer.set_frame_allowed(false);
+        composer.set_text("abcdefghijklmno");
+        let area = Rect::new(0, 0, 7 + composer.prefix_display_width(), 4);
+        composer.render(area, &mut Buffer::empty(area), false, None);
+        for (key, byte) in [
+            (KeyCode::Up, 8),
+            (KeyCode::Up, 1),
+            (KeyCode::Up, 1),
+            (KeyCode::Down, 8),
+            (KeyCode::Down, 15),
+            (KeyCode::Down, 15),
+        ] {
+            composer.handle_key_at(KeyEvent::new(key, KeyModifiers::NONE), Instant::now());
+            assert_eq!(composer.cursor_byte(), byte);
+            assert_eq!(composer.text(), "abcdefghijklmno");
+        }
     }
 
     #[serial_test::serial]

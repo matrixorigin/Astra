@@ -1468,6 +1468,17 @@ async fn run_admission_preserves_execution_restrictions_for_reconstruction() {
             .unwrap()
             .expect("typed restriction reader");
         assert_eq!(decoded.execution_deadline_unix_ms(), Some(601_000));
+        // Tool exclusions are part of the original handoff profile, not a
+        // second list persisted alongside the durable admission record.
+        let profile =
+            serde_json::Map::from_iter([("restricted_tool_names".into(), json!(["memory"]))]);
+        let restored =
+            RequestConstraints::from_durable_run(&durable, &profile, Default::default()).unwrap();
+        assert!(restored.memory_disabled);
+        let child =
+            spawn_child_request_constraints(&restored, &test_spawn_run_config(vec!["*"], false))
+                .unwrap();
+        assert!(child.memory_disabled);
         assert_eq!(
             serde_json::to_value(&decoded).unwrap()["execution_work_deadline_unix_ms"],
             571_000
@@ -2749,21 +2760,47 @@ async fn exercise_primary_continuation_entry(
                     astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX,
                     astra_turn_types::CONTEXT_HISTORY_MANIFEST_ID_PREFIX,
                 );
-                let reference = format!("Exact transcript: {handle}");
-                assert!(primary[1]["messages"].to_string().contains(&reference));
-                const PAGE_BYTES: usize = 65_536;
-                for offset in (0..transcript.len()).step_by(PAGE_BYTES) {
-                    let args = json!({"artifact":handle,"offset":offset,"max_bytes":PAGE_BYTES});
+                let reference = primary[1]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|message| message["content"].as_str())
+                    .find_map(|text| text.split_once("Exact transcript: "))
+                    .and_then(|(_, tail)| tail.split_whitespace().next())
+                    .expect("provider receives a history reference");
+                assert!(reference.starts_with("artifact://session/context-history/ref-"));
+                assert!(!primary[1]["messages"].to_string().contains(&handle));
+                let coordinator =
+                    astra_services::DatabaseSessionContextCoordinator::new(pool.clone());
+                let key =
+                    crate::server::session::session_handlers::server_session_key(owner, session);
+                let head = coordinator.load_head(&key).await.unwrap().unwrap();
+                let restored = coordinator.materialize(&head).await.unwrap();
+                let mut lookup = json!({"artifact": reference});
+                crate::server::context_history_artifact::expand_history_ref(
+                    &mut lookup,
+                    &restored.messages,
+                );
+                assert_eq!(lookup["artifact"], handle);
+                let mut recovered = String::new();
+                while recovered.len() < transcript.len() {
+                    let offset = recovered.len();
+                    let args =
+                        json!({"artifact":lookup["artifact"],"offset":offset,"max_bytes":65_536});
                     let output = resolve_manifest_request(Some(pool), owner, session, &args)
                         .await
                         .unwrap();
-                    let end = (offset + PAGE_BYTES).min(transcript.len());
-                    assert_eq!(
-                        output.split("\n\n").nth(1),
-                        Some(&transcript[offset..end]),
-                        "manifest must return the original public transcript at offset {offset}",
-                    );
+                    let (_, body) = output.split_once("\n\n").unwrap();
+                    let (page, continuation) = body.rsplit_once("\n\n").unwrap();
+                    assert!(!page.is_empty() && page.len() <= 16 * 1024);
+                    recovered.push_str(page);
+                    if recovered.len() < transcript.len() {
+                        assert!(continuation.contains(&format!("offset={},", recovered.len())));
+                    } else {
+                        assert_eq!(continuation, "End of transcript.");
+                    }
                 }
+                assert_eq!(&recovered, transcript);
                 let args = json!({"artifact":handle});
                 for (reader, target) in [("foreign-owner", session), (owner, "foreign-session")] {
                     assert!(
@@ -9124,6 +9161,7 @@ async fn server_dynamic_child_controls_are_private_but_parent_cancellation_propa
                     provider_scope_id: "restricted".into(),
                     request_authorization_id: "authorization".into(),
                     edge_agent_id: Some("edge".into()),
+                    runner_terminal: None,
                 },
             ),
         },
@@ -10501,6 +10539,87 @@ fn delegated_edge_schema_restore_prefers_explicit_scope_then_enabled_capabilitie
     assert_eq!(
         delegated_edge_tool_schema_names(&restricted),
         vec!["read_file"]
+    );
+}
+
+#[test]
+fn opening_profile_requires_a_fresh_interactive_session_and_user_consent() {
+    let eligible = |request: &ChatRequestData, turn, prior, work| {
+        let constraints = AgenticRunLifecycleService::try_request_constraints(request).unwrap();
+        AgenticRunLifecycleService::should_load_opening_profile(
+            request,
+            &constraints,
+            turn,
+            prior,
+            work,
+        )
+    };
+    let mut request = test_request("Hello");
+    request.interactive_client = true;
+    request.interaction_mode = None;
+    assert!(eligible(&request, Some(1), false, false));
+    assert!(!eligible(&request, None, false, false));
+    assert!(!eligible(&request, Some(2), false, false));
+    assert!(!eligible(&request, Some(1), true, false));
+    assert!(!eligible(&request, Some(1), false, true));
+    for mode in [
+        RequestedTurnInteractionMode::Headless,
+        RequestedTurnInteractionMode::NonInteractive,
+        RequestedTurnInteractionMode::Deny,
+    ] {
+        request.interaction_mode = Some(mode);
+        assert!(!eligible(&request, Some(1), false, false));
+    }
+    request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
+    assert!(eligible(&request, Some(1), false, false));
+    request.run_start_idempotency = Some(
+        RunStartIdempotency::new(
+            RunStartIdempotencyKind::ContextCompaction,
+            "compact",
+            "a".repeat(64),
+        )
+        .unwrap(),
+    );
+    assert!(!eligible(&request, Some(1), false, false));
+    request.run_start_idempotency = None;
+    request.context = Some(serde_json::Map::from_iter([(
+        "is_plan_subtask".into(),
+        json!(true),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+
+    use astra_turn_core::chat_turn_edge_profile::{
+        EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN, RUNTIME_RECONCILIATION_USER_ENVELOPE,
+    };
+    request.message = RUNTIME_RECONCILIATION_USER_ENVELOPE.into();
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        json!({(EDGE_PROFILE_KEY_RUNTIME_RECONCILIATION_TURN):true}),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+    request.message = "Hello".into();
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        serde_json::json!({"restricted_tool_names": ["memory"]}),
+    )]));
+    assert!(!eligible(&request, Some(1), false, false));
+}
+
+#[test]
+fn client_memory_opt_out_survives_delegation() {
+    let mut request = test_request("delegate");
+    request.context = Some(serde_json::Map::from_iter([(
+        "edge_profile".into(),
+        serde_json::json!({"restricted_tool_names": ["memory"]}),
+    )]));
+    let parent = AgenticRunLifecycleService::try_request_constraints(&request).unwrap();
+    let config = test_spawn_run_config(vec!["*"], false);
+    let child = spawn_child_request_constraints(&parent, &config).unwrap();
+    assert!(child.memory_disabled);
+    assert!(
+        spawn_child_request_constraints(&child, &config)
+            .unwrap()
+            .memory_disabled
     );
 }
 
@@ -41086,6 +41205,36 @@ async fn first_workspace_provisioning_race_selects_one_executor_without_loser_cl
         .execute(pool.get())
         .await
         .unwrap();
+}
+
+pub(crate) fn assert_exhausted_stream_terminal(
+    outcome: Result<AgenticLoopOutcome, astra_core::ClassifiedError>,
+    state: &AgenticLoopState,
+) {
+    let (events, status, _) =
+        AgenticRunLifecycleService::finalize_run_events(outcome, vec![], state);
+    assert_eq!(status, RunStatus::Failed);
+    let mut finished = events
+        .into_iter()
+        .find(|event| event["event_type"] == "run_finished")
+        .unwrap();
+    // Supply the envelope fields normally stamped by the durable run owner.
+    finished["data"]["run_id"] = json!("run-1");
+    finished["data"]["owner_generation"] = json!(1);
+    finished["data"]["status"] = json!("failed");
+    let wire = astra_services::runs::transform_run_event_for_client(finished);
+    let terminal = astra_turn_core::chat_turn_sse_dispatch::durable_run_terminal_from_event(&wire)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        terminal.error_kind,
+        Some(astra_core::ErrorKind::StreamTransport)
+    );
+    assert_eq!(
+        terminal.recovery_block,
+        Some(astra_core::error_kind::ProviderRecoveryBlock::RecoveryExhausted)
+    );
+    assert!(terminal.interruption.is_none());
 }
 
 // Exercise the real finalizer with the admitted host/loop fixture's outcome.

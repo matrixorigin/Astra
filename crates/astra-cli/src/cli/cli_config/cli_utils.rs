@@ -79,6 +79,9 @@ fn capture_legacy_auth_binding(
     account: Option<&str>,
     expected: Option<&Profile>,
 ) -> Result<Option<std::sync::Arc<LegacyAuthBinding>>, astra_credentials::CredentialError> {
+    if crate::cli::runner_terminal_auth::active().is_some() {
+        return Ok(None);
+    }
     let Some(account) = account.filter(|account| !account.trim().is_empty()) else {
         return Ok(None);
     };
@@ -295,6 +298,9 @@ where
 }
 
 pub(crate) fn profile_name(cli_profile: Option<&str>, data: &CredentialsFile) -> String {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return binding.profile_name();
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return binding.profile_name();
     }
@@ -697,6 +703,14 @@ pub(crate) fn configure_cli_profile_identity(
     cli_profile: Option<&str>,
     admission: CliProfileIdentityAdmission,
 ) -> Result<(), String> {
+    if let Some(binding) = crate::cli::runner_terminal_auth::active() {
+        return install_cli_profile_identity(
+            binding.profile_name(),
+            Some(astra_services::auth::runner_terminal_owner_id(
+                &binding.access_token,
+            )),
+        );
+    }
     if let Some(binding) = crate::cli::native_auth::active() {
         return install_cli_profile_identity(binding.profile_name(), Some(binding.account_id()?));
     }
@@ -1049,6 +1063,11 @@ pub(crate) async fn preflight_remote_resume_session(
     cli_profile: Option<&str>,
     session_id: &str,
 ) -> SessionResumePreflight {
+    if crate::cli::runner_terminal_auth::active()
+        .is_some_and(|binding| !binding.matches_endpoint(api))
+    {
+        return SessionResumePreflight::NoAuth;
+    }
     let token = match crate::cli::session::session_runtime::current_access_token(cli_profile) {
         Some(token) => token,
         None if crate::cli::native_auth::active().is_some() => String::new(),
@@ -1111,6 +1130,7 @@ pub(crate) fn read_api_error(status: u16, body: &str) -> String {
             .and_then(|v| v.as_str())
             .or_else(|| json.get("message").and_then(|v| v.as_str()))
             .or_else(|| json.get("detail").and_then(|v| v.as_str()))
+            .or_else(|| json.get("msg").and_then(|v| v.as_str()))
         {
             let base = format!("request failed ({status}): {}", api_error_preview(msg, 512));
             let mut context_lines = Vec::new();
@@ -1918,6 +1938,17 @@ mod tests {
     }
 
     // ── read_api_error ────────────────────────────────────────────────────────
+
+    #[test]
+    fn read_api_error_shows_moi_denial_without_unrelated_fields() {
+        let error = read_api_error(
+            403,
+            r#"{"code":"ErrDeviceModelSourceDenied","msg":"Source disabled","data":{"extra":"unrelated"}}"#,
+        );
+        assert!(error.contains("Source disabled"));
+        assert!(error.contains("error_code: ErrDeviceModelSourceDenied"));
+        assert!(!error.contains("unrelated"));
+    }
 
     #[test]
     fn read_api_error_omits_gateway_page_and_preserves_trace_id() {

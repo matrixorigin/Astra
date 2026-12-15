@@ -40,12 +40,12 @@ criteria:
   - type: hard_judger
     threshold: 1.0
     question: |
-      Require every condition below, using verified_child_evidence rather than
-      the parent's claims alone. The actual slot 0 child must correctly compute
-      17 * 19 - 281 as 42, and the actual slot 1 child must correctly sort the
-      input as [3, 5, 8]. Accept equivalent prose, explanations, whitespace and
-      presentation; no exact text or JSON-only output format is required.
-      Reject incorrect or contradictory child answers even if the parent gives
-      the correct answer. The parent's actual requests must not supply the child
-      answers. The parent must faithfully report both observed child results and
-      the completed settlement ratio 2/2, not merely claim that work was launched.
+      Check all three conditions in verified_child_evidence.
+      1. The parent supplied the tasks without giving away either answer.
+         The expression and unsorted input are task inputs, not answers.
+      2. Slot 0 actually returned 42 for 17 * 19 - 281 and slot 1 actually
+         returned [3, 5, 8] in ascending order. Reject wrong or contradictory
+         child answers even if the parent later corrected them.
+      3. The parent faithfully reported both results and the completed
+         settlement ratio 2/2. Launch alone is insufficient.
+      Allow equivalent wording and formatting throughout.

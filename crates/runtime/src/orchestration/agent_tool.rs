@@ -913,8 +913,12 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
             "The question is queued asynchronously. Continue independent work, or call agent action wait for bounded observation when the answer is needed. A send does not suspend or prevent completion; transport acceptance does not prove observation, and a response still in transit may not reach a finished run."
         );
     } else if message_type == "answer" {
-        result["instruction"] = json!(format!(
-            "The answer is queued, not applied or completed. {CHILD_OUTCOME_GUIDANCE}"
+        result["request_id"] = json!(request_id);
+        result["instruction"] = json!(concat!(
+            "Answer queued for this request_id. Do not resend it. ",
+            "Delivery and completion are unconfirmed. ",
+            astra_tools::agent_parent_scope_guidance!(),
+            " If blocked, use agent(action='wait') for new messages or results. Report only observed results."
         ));
     }
     AgentToolOutcome {

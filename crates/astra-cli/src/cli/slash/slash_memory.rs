@@ -1,30 +1,27 @@
 use crate::cli::{cli_config::cli_utils::map_thin_err, session::session_runtime};
 use astra_runtime::prompts;
-use crossterm::style::Stylize;
 
 fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, String> {
     let receipt: serde_json::Value = serde_json::from_str(body)
         .map_err(|error| format!("Purge returned an invalid receipt: {error}"))?;
-    let status = receipt
-        .get("status")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
-    let deleted = receipt
-        .get("deleted_count")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let unresolved = receipt
-        .get("unresolved_count")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
-    if status == "completed" && deleted == 1 && unresolved == 0 {
-        return Ok(format!("Forgot memory {memory_id}"));
+    // The proxy must confirm the exact ID count and return a settled receipt.
+    let confirmed = receipt["status"] == "completed"
+        && receipt["deleted_count"] == 1
+        && receipt["unresolved_count"] == 0
+        && astra_memoria::exact_purge_outcome(&receipt, &[memory_id]).is_ok();
+    let mut notice = if confirmed {
+        format!("Forgot memory {memory_id}")
+    } else {
+        let message = receipt["message"]
+            .as_str()
+            .unwrap_or("the backend did not confirm this deletion");
+        format!("Memory was not confirmed deleted: {message}")
+    };
+    if let Some(warning) = astra_tools::memoria::purge_warning(&receipt) {
+        notice.push(' ');
+        notice.push_str(warning);
     }
-    let message = receipt
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("the backend did not confirm this deletion");
-    Err(format!("Memory was not confirmed deleted: {message}"))
+    if confirmed { Ok(notice) } else { Err(notice) }
 }
 
 /// Execute typed, one-shot commands without rebuilding shell-like arguments.
@@ -52,16 +49,19 @@ pub(crate) async fn execute_memory_command(
             print_memory_detail_value(&memory);
         }
         MemorySubcommand::Forget(args) => {
-            eprintln!(
-                "{}",
-                forget_memory(api, token, &args.memory_id, args.reason.as_deref()).await?
-            );
+            eprintln!("{}", forget_memory(api, token, &args).await?);
         }
         MemorySubcommand::Search(args) => {
             let top_k = astra_config::runtime_config::RuntimeConfig::load()
                 .memory
                 .retrieval_top_k;
-            search_memories(api, token, &args.query.join(" "), top_k).await?;
+            let query = args.query.join(" ");
+            let items =
+                load_memory_search(api, token, &query, args.memory_type.as_deref(), top_k).await?;
+            eprintln!(
+                "{}",
+                format_visible_memories(&items, &format!("No results for {query:?}"))?
+            );
         }
     }
     Ok(())
@@ -72,12 +72,14 @@ pub(crate) async fn load_memory_detail(
     token: &str,
     memory_id: &str,
 ) -> Result<serde_json::Value, String> {
-    let path = astra_thin_client::paths::memory_expand(memory_id).ok_or("Invalid memory ID")?;
-    let body = api
-        .get_authed_path_text(token, &path)
+    let memory = api
+        .get_memory_detail(token, memory_id)
         .await
         .map_err(|e| format!("Memory show failed: {}", map_thin_err(e)))?;
-    let memory = parse_memory_detail(&body)?;
+    if memory.is_null() || memory["is_active"] == false {
+        return Err("Memory not found.".into());
+    }
+    astra_memoria::validate_memory_rows(std::slice::from_ref(&memory))?;
     if memory_result_id(&memory) != Some(memory_id) {
         return Err("Memory details do not match the requested ID.".into());
     }
@@ -104,10 +106,18 @@ pub(crate) async fn load_memory_health(
 pub(crate) async fn forget_memory(
     api: &astra_thin_client::ThinClient,
     token: &str,
-    memory_id: &str,
-    reason: Option<&str>,
+    args: &crate::cli::cli_config::cli_args::MemoryForgetArgs,
 ) -> Result<String, String> {
-    let reason = reason
+    if let Some(session) = &args.if_session_id {
+        let record = load_memory_detail(api, token, &args.memory_id).await?;
+        if session.trim().is_empty() || record["session_id"].as_str() != Some(session) {
+            return Err("Memory session does not match. Nothing was deleted.".into());
+        }
+    }
+    let memory_id = &args.memory_id;
+    let reason = args
+        .reason
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("user requested memory deletion");
@@ -127,8 +137,8 @@ pub(crate) async fn forget_memory(
             crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
         ));
     }
-    if status == reqwest::StatusCode::ACCEPTED {
-        return Err("Memory deletion was not confirmed: purge request accepted.".into());
+    if status != reqwest::StatusCode::OK {
+        return Err(format!("Memory deletion was not confirmed: {status}."));
     }
     confirmed_memory_purge_notice(&body, memory_id)
 }
@@ -138,31 +148,43 @@ pub(crate) async fn load_memory_list(
     token: &str,
     args: &crate::cli::cli_config::cli_args::MemoryListArgs,
 ) -> Result<astra_thin_client::MemoryListPage, String> {
-    api.get_memory_list(
-        token,
-        args.limit,
-        args.memory_type.as_deref(),
-        args.cursor.as_deref(),
-    )
-    .await
-    .map_err(|error| match error {
-        astra_thin_client::ThinClientError::ResponseTooLarge { .. } => {
-            astra_server_types::MEMORY_LIST_TOO_LARGE.to_string()
-        }
-        error => format!("Memory list failed: {}", map_thin_err(error)),
-    })
+    let page = api
+        .get_memory_list(
+            token,
+            args.limit,
+            args.memory_type.as_deref(),
+            args.cursor.as_deref(),
+        )
+        .await
+        .map_err(|error| match error {
+            astra_thin_client::ThinClientError::ResponseTooLarge { .. } => {
+                astra_server_types::MEMORY_LIST_TOO_LARGE.to_string()
+            }
+            error => format!("Memory list failed: {}", map_thin_err(error)),
+        })?;
+    if !astra_memoria::usable_read(&page.metadata) {
+        return Err("Memory list was not confirmed. Refresh before continuing.".into());
+    }
+    if page.items.len() > args.limit as usize
+        || page.next_cursor.as_deref().is_some_and(|next| {
+            !astra_memoria::valid_next_cursor(
+                next,
+                args.cursor.as_deref(),
+                page.items.last().and_then(memory_result_id),
+            )
+        })
+    {
+        return Err("Memory list returned an inconsistent page. Run /memory to refresh.".into());
+    }
+    validate_memory_rows(&page.items, args.memory_type.as_deref())?;
+    Ok(page)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Memory display helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
-pub(crate) fn memory_result_id(m: &serde_json::Value) -> Option<&str> {
-    m.get("id")
-        .or_else(|| m.get("memory_id"))
-        .and_then(|v| v.as_str())
-        .filter(|id| !id.trim().is_empty())
-}
+pub(crate) use astra_memoria::memory_result_id;
 
 /// Build a short one-line display string for a raw memory JSON object.
 pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
@@ -182,31 +204,46 @@ pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
     }
 }
 
-async fn search_memories(
+pub(crate) async fn load_memory_search(
     api: &astra_thin_client::ThinClient,
     token: &str,
     query: &str,
+    memory_type: Option<&str>,
     top_k: u32,
-) -> Result<(), String> {
+) -> Result<Vec<serde_json::Value>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Err("Memory search requires a non-empty query.".into());
     }
-    let body = api
-        .post_bearer_path_json_text(
-            token,
-            astra_thin_client::paths::MEMORY_SEARCH,
-            &serde_json::json!({"query":query,"top_k":top_k}),
-        )
+    let mut request = serde_json::json!({"query":query,"top_k":top_k});
+    if let Some(kind) = memory_type {
+        request["memory_types"] = serde_json::json!([kind]);
+    }
+    let items = api
+        .search_memories(token, &request)
         .await
-        .map_err(|e| format!("Memory search failed: {}", map_thin_err(e)))?;
-    let items: Vec<serde_json::Value> =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid memory search response: {e}"))?;
-    eprintln!(
-        "{}",
-        format_visible_memories(&items, &format!("No results for {query:?}"))?
-    );
-    Ok(())
+        .map_err(|e| match e {
+            astra_thin_client::ThinClientError::Json(error) => {
+                format!("Invalid memory search response: {error}")
+            }
+            other => format!("Memory search failed: {}", map_thin_err(other)),
+        })?;
+    validate_memory_rows(&items, memory_type)?;
+    Ok(items)
+}
+
+fn validate_memory_rows(
+    items: &[serde_json::Value],
+    memory_type: Option<&str>,
+) -> Result<(), String> {
+    if let Some(kind) = memory_type
+        && items.iter().any(|item| item["memory_type"] != kind)
+    {
+        return Err(format!(
+            "Memory service returned an unexpected type. Expected {kind} memories."
+        ));
+    }
+    astra_memoria::validate_memory_rows(items).map_err(str::to_owned)
 }
 
 fn format_visible_memories(
@@ -228,49 +265,81 @@ fn format_visible_memories(
     Ok(lines.join("\n"))
 }
 
-fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
-    let memory: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("Invalid memory details: {e}"))?;
-    if memory.is_null() {
-        return Err("Memory not found.".into());
-    }
-    if memory_result_id(&memory).is_none() {
-        return Err("Memory details are missing an ID.".into());
-    }
-    if !memory
-        .get("content")
-        .is_some_and(|content| content.is_string())
-    {
-        return Err("Memory details are missing content.".into());
-    }
-    Ok(memory)
-}
-
 fn print_memory_detail_value(m: &serde_json::Value) {
-    let id = memory_result_id(m).unwrap_or("?");
-    let mtype = m.get("memory_type").and_then(|v| v.as_str()).unwrap_or("?");
-    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("?");
-    let created = m.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
-    let tags: Vec<&str> = m
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
-        .unwrap_or_default();
-
-    eprintln!("\n  Memory  {}", id.magenta());
-    eprintln!("  {}", "─".repeat(50).dim());
-    eprintln!("  {:<12}  {mtype}", "type".dim());
-    if !created.is_empty() {
-        eprintln!("  {:<12}  {created}", "created".dim());
+    eprintln!("\n  Memory");
+    for (label, value) in memory_metadata(m) {
+        eprintln!("  {label}: {value}");
     }
-    if !tags.is_empty() {
-        eprintln!("  {:<12}  {}", "tags".dim(), tags.join(", "));
-    }
-    eprintln!("  {}", "─".repeat(50).dim());
-    for line in content.lines() {
+    eprintln!();
+    for line in memory_body(m) {
         eprintln!("  {line}");
     }
     eprintln!();
+}
+
+pub(crate) fn memory_metadata(m: &serde_json::Value) -> Vec<(&'static str, String)> {
+    let mut lines = vec![("id", memory_result_id(m).unwrap_or("?").to_owned())];
+    for (label, field) in [("type", "memory_type"), ("created", "created_at")] {
+        if let Some(value) = m[field].as_str().filter(|s| !s.is_empty()) {
+            lines.push((label, value.replace(char::is_control, "")));
+        }
+    }
+    let metadata = &m["extra_metadata"];
+    if let Some(importance) = metadata["importance"].as_f64() {
+        lines.push(("importance", importance.to_string()));
+    }
+    if let Some(tags) = metadata["tags"].as_array() {
+        let tags = tags
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !tags.is_empty() {
+            lines.push(("tags", tags.replace(char::is_control, "")));
+        }
+    }
+    lines
+}
+
+pub(crate) fn memory_body(m: &serde_json::Value) -> impl Iterator<Item = String> + '_ {
+    m["content"]
+        .as_str()
+        .unwrap_or("?")
+        .lines()
+        .map(|line| line.replace(char::is_control, " "))
+}
+
+pub(crate) fn memory_preview(m: &serde_json::Value) -> (String, String) {
+    let content = m["content"].as_str().unwrap_or("?");
+    let entry = prompts::memory_proto::MemoryEntry::parse(content);
+    let text = entry.as_ref().map_or(content, |entry| entry.compact_view());
+    let title = text
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("—")
+        .chars()
+        .take(240)
+        .collect::<String>()
+        .replace(char::is_control, " ");
+    let mut info = vec![];
+    if let Some(entry) = entry {
+        info.push(format!("{}/{}", entry.ns, entry.status).replace(char::is_control, ""));
+    }
+    for (key, value) in memory_metadata(m) {
+        match key {
+            "type" => info.push(value),
+            "created" => info.push(
+                value
+                    .split_once('T')
+                    .map_or(value.as_str(), |(date, _)| date)
+                    .to_owned(),
+            ),
+            "tags" => info.push(value),
+            _ => {}
+        }
+    }
+    (title, info.join("  ·  "))
 }
 
 /// Render the backend's per-type inventory without inventing a health status.
@@ -407,7 +476,14 @@ mod tests {
             memory_result_id(&serde_json::json!({"memory_id": "mem-2"})),
             Some("mem-2")
         );
-        assert_eq!(memory_result_id(&serde_json::json!({"id": ""})), None);
+        for record in [
+            serde_json::json!({"id": ""}),
+            serde_json::json!({"memory_id": " a "}),
+            serde_json::json!({"memory_id": "a", "id": "b"}),
+            serde_json::json!({"memory_id": "a\nb"}),
+        ] {
+            assert_eq!(memory_result_id(&record), None);
+        }
     }
 
     #[test]
@@ -426,7 +502,58 @@ mod tests {
             )
             .is_err()
         );
-        assert!(confirmed_memory_purge_notice(r#"{"memory_id":"generic"}"#, "mem-1").is_err());
+        for invalid in [
+            r#"{"memory_id":"generic"}"#,
+            r#"{"status":"completed","deleted_count":1,"unresolved_count":0,"requested_memory_ids":["other"]}"#,
+            r#"{"status":"completed","deleted_count":1,"unresolved_count":0,"skipped":true}"#,
+            r#"{"status":"completed","deleted_count":1,"unresolved_count":0,"requested_count":2}"#,
+        ] {
+            assert!(confirmed_memory_purge_notice(invalid, "mem-1").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_forget_never_purges_unverified_or_deduplicated_records() {
+        use crate::cli::cli_config::cli_args::{MemoryForgetArgs, MemorySubcommand};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"status":"completed","deleted_count":1,"unresolved_count":0}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (status, session, active, ok) in [
+            (403, "case", true, false),
+            (202, "case", true, false),
+            (200, "other", true, false),
+            (200, "case", false, false),
+            (200, "case", true, true),
+        ] {
+            let _read = Mock::given(method("GET"))
+                .and(path("/memory/expand/record"))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "memory_id":"record","session_id":session,"content":"fixture","is_active":active
+                    })),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let args = MemoryForgetArgs {
+                memory_id: "record".into(),
+                reason: None,
+                if_session_id: Some("case".into()),
+            };
+            let result =
+                super::execute_memory_command(&api, "token", Some(MemorySubcommand::Forget(args)))
+                    .await;
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+        }
     }
 
     #[tokio::test]
@@ -465,9 +592,17 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = super::forget_memory(&api, "owner-token", "record-1", Some("outdated"))
-            .await
-            .unwrap_err();
+        let error = super::forget_memory(
+            &api,
+            "owner-token",
+            &crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                memory_id: "record-1".into(),
+                reason: Some("outdated".into()),
+                if_session_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("not confirmed"), "{error}");
     }
 }
