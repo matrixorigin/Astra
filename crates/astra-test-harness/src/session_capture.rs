@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
+use astra_services::session_journal::ToolCallDisposition;
 use serde::{Deserialize, Serialize};
 
 const MAX_STRUCTURED_TOOL_RESULT_BYTES: usize = 8 * 1024 * 1024;
@@ -64,6 +65,21 @@ pub struct JournalToolCall {
 }
 
 impl JournalToolCall {
+    pub(crate) fn execution_disposition(&self) -> Option<ToolCallDisposition> {
+        serde_json::from_value(self.runtime_metadata["disposition"].clone()).ok()
+    }
+
+    /// A synthetic acknowledgement can be ok even when no tool ran.
+    pub(crate) fn executed_outcome(&self) -> Option<bool> {
+        if self.execution_disposition() == Some(ToolCallDisposition::Executed)
+            && !self.outcome_is_unknown()
+        {
+            self.ok
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn outcome_is_unknown(&self) -> bool {
         self.runtime_metadata
             .get("outcome_unknown")
@@ -596,7 +612,6 @@ impl SessionCapture {
     pub(crate) fn execution_tool_calls(
         &self,
     ) -> Result<Vec<(JournalToolCall, &str, &str)>, &'static str> {
-        use astra_services::session_journal::ToolCallDisposition;
         if self.skipped_lines != 0 || self.dropped_lines != 0 || self.has_integrity_errors() {
             return Err("execution trace is incomplete or conflicting");
         }
@@ -681,10 +696,9 @@ impl SessionCapture {
                 let &(arguments, result) = documents
                     .get(&key)
                     .ok_or("complete tool documents unavailable")?;
-                let disposition = serde_json::from_value::<ToolCallDisposition>(
-                    call.runtime_metadata["disposition"].clone(),
-                )
-                .map_err(|_| "explicit tool disposition unavailable")?;
+                let disposition = call
+                    .execution_disposition()
+                    .ok_or("explicit tool disposition unavailable")?;
                 if matches!(
                     disposition,
                     ToolCallDisposition::Reused

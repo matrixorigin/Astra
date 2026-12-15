@@ -89,7 +89,7 @@ pub(crate) enum ChildProofReason {
     OfferingMismatch,
     ThinkingMismatch,
     MutationMismatch,
-    QuestionUnanswered,
+    QuestionExchangeMismatch,
     LogicalRoundsMismatch,
     ChildResultConflict,
     ExpectedResultMismatch,
@@ -190,10 +190,6 @@ impl std::ops::Deref for ExecutionToolCall<'_> {
 impl ExecutionToolCall<'_> {
     pub(crate) fn raw_result(&self) -> &str {
         self.raw_result
-    }
-
-    pub(crate) fn execution_disposition(&self) -> Option<ToolCallDisposition> {
-        serde_json::from_value(self.runtime_metadata["disposition"].clone()).ok()
     }
 
     /// Public diagnostics contain only recognized machine tags, never result prose.
@@ -1126,7 +1122,7 @@ impl SessionExecutionCapture {
                 match self.proves_correlated_answer_delivery(root, child, trace) {
                     Ok(false) => {
                         return Err(ChildProofFailure::contradicted(
-                            ChildProofReason::QuestionUnanswered,
+                            ChildProofReason::QuestionExchangeMismatch,
                         ));
                     }
                     Err(reason) => {
