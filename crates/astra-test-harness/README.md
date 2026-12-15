@@ -732,8 +732,9 @@ criterion parses `args_full`/`result_full` and applies an RFC 6901 pointer, so
 truncated previews and assistant self-reports cannot satisfy it.
 
 The runner automatically loads journal evidence for checks that require it.
-When only steps need journals, their scoped captures remain available to
-progress reporting. Additional capture can be enabled with either of the following.
+When only follow-up checks or judges need journals, the report retains those
+steps’ evidence. Text and CI progress show it under the corresponding step.
+Case-wide execution totals require a case-wide capture. To request one, use
 
 - `debug_log: true` on the case, or
 - `--capture-session` on the CLI (forces capture for every case).

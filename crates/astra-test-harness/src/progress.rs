@@ -370,42 +370,6 @@ fn criteria(
         .collect()
 }
 
-fn step_journal(
-    report: &CaseRunReport,
-    outcome: &RunOutcome,
-) -> Option<crate::session_capture::SessionCapture> {
-    let session_id = outcome
-        .session_id
-        .as_deref()
-        .filter(|id| !id.trim().is_empty())?;
-    let run_id = outcome
-        .run_id
-        .as_deref()
-        .filter(|id| !id.trim().is_empty())?;
-    report
-        .session
-        .iter()
-        .chain(&report.session_captures)
-        .filter(|capture| capture.session_id == session_id)
-        .find_map(|capture| {
-            // Run identity is immutable and unique. The report already owns
-            // its captured time window; reuse the canonical causal scoper
-            // without inventing an invocation start time at projection time.
-            let scoped = capture.scoped_to_invocation(
-                &[run_id.to_string()],
-                chrono::DateTime::<chrono::Utc>::MIN_UTC,
-            );
-            scoped
-                .events
-                .iter()
-                .any(|event| {
-                    crate::session_capture::event_invocation_binding(&event.raw)
-                        .is_some_and(|(run, _)| run == run_id)
-                })
-                .then_some(scoped)
-        })
-}
-
 fn row(report: &CaseRunReport) -> io::Result<Value> {
     let o = &report.outcome;
     let failure = serde_json::to_value(&report.failure_class)?;
@@ -418,7 +382,7 @@ fn row(report: &CaseRunReport) -> io::Result<Value> {
         .steps
         .iter()
         .map(|s| {
-            let session = step_journal(report, &s.outcome);
+            let session = report.step_journal(&s.outcome);
             Ok(json!({
                 "step_index":s.step_index, "passed":s.passed, "duration_ms":s.duration_ms,
                 "execution_diagnostic":execution_diagnostic(&s.outcome, session.as_ref()),

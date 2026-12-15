@@ -67,6 +67,15 @@ fn semantic_child_evidence(
     Ok(Some(SemanticJudgerEvidence(evidence)))
 }
 
+pub(crate) fn needs_action_evidence(outcome: &RunOutcome) -> bool {
+    outcome.observed_tool_calls() > 0
+        || !outcome.tools_used.is_empty()
+        || outcome
+            .stream_capture
+            .as_ref()
+            .is_some_and(|stream| stream.execution.is_some())
+}
+
 /// Build one complete evidence bundle for the physical invocations being judged.
 /// The caller's case/step window is narrowed to each run before reading tools.
 /// No preview, reconstructed receipt or parent claim can replace missing facts.
@@ -92,15 +101,7 @@ pub(crate) fn semantic_judger_evidence(
     };
     let mut scopes = Vec::new();
     for outcome in invocations {
-        if outcome.tool_calls_count == 0
-            && outcome.total_tool_calls == 0
-            && outcome.tools_used.is_empty()
-            && outcome
-                .stream_capture
-                .as_ref()
-                .and_then(|stream| stream.execution.as_ref())
-                .is_none()
-        {
+        if !needs_action_evidence(outcome) {
             continue;
         }
         let stream = outcome

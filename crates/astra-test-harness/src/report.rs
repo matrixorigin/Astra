@@ -137,6 +137,35 @@ pub struct AttemptRecord {
 }
 
 impl CaseRunReport {
+    pub(crate) fn step_journal(&self, outcome: &RunOutcome) -> Option<SessionCapture> {
+        let session_id = outcome
+            .session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())?;
+        let run_id = outcome.run_id.as_ref().filter(|id| !id.trim().is_empty())?;
+        self.session
+            .iter()
+            .chain(&self.session_captures)
+            .filter(|capture| capture.session_id == session_id)
+            .find_map(|capture| {
+                // Run identity is immutable and unique. The report already owns
+                // its captured time window; reuse the canonical causal scoper
+                // without inventing an invocation start time at projection time.
+                let scoped = capture.scoped_to_invocation(
+                    std::slice::from_ref(run_id),
+                    chrono::DateTime::<chrono::Utc>::MIN_UTC,
+                );
+                scoped
+                    .events
+                    .iter()
+                    .any(|event| {
+                        crate::session_capture::event_invocation_binding(&event.raw)
+                            .is_some_and(|(run, _)| run == run_id)
+                    })
+                    .then_some(scoped)
+            })
+    }
+
     /// Root checks have no step index. Preserve the recorded index for follow-ups.
     pub(crate) fn criteria_with_step(
         &self,
@@ -787,7 +816,8 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 ));
             }
         }
-        // Step-level results for multi-turn cases.
+        // A step journal cannot certify execution totals for the whole case.
+        let mut has_step_journal = false;
         for step in &run.steps {
             s.push_str(&format!(
                 "    step[{}]: dur={}ms tokens={}in/{}out tools={}\n",
@@ -797,6 +827,19 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                 step.outcome.completion_tokens,
                 step.outcome.tool_calls_count,
             ));
+            if run.session.is_none()
+                && let Some(journal) = run.step_journal(&step.outcome)
+            {
+                has_step_journal = true;
+                let trace = crate::pipeline_analysis::analyze_execution_trace(&journal);
+                s.push_str(&format!(
+                    "      journal: scope=step events={} tools={} executed={} failed={}\n",
+                    journal.events.len(),
+                    trace.total_tool_calls,
+                    trace.executed_tool_calls,
+                    trace.failed_tool_calls
+                ));
+            }
             render_criteria(&mut s, &step.criteria, run.status, verbose, "      ");
             if verbose || !run.is_passed() {
                 let text_preview = truncate(&step.outcome.text, 200);
@@ -898,6 +941,8 @@ fn render_text(report: &SuiteReport, verbose: bool) -> String {
                             "    capture: {}\n",
                             capture.journal_path.display()
                         ));
+                    } else if has_step_journal {
+                        s.push_str("    capture: partial (step journals only)\n");
                     } else {
                         s.push_str("    capture: unavailable\n");
                     }

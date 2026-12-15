@@ -762,11 +762,12 @@ impl<'a> SuiteRunner<'a> {
                 };
                 let step_started_at = chrono::Utc::now();
                 let step_outcome = self.executor.execute(&step_case, model).await;
-                let needs_journal = requires_session_capture(&step.criteria);
+                let judge_step = !self.no_judger
+                    && !step_outcome.is_pre_execution_failure()
+                    && crate::criteria::requires_judger_evidence(&step.criteria);
                 let step_session = if step_outcome.session_id == outcome.session_id
-                    && (needs_journal
-                        || (step_outcome.tool_calls_count > 0
-                            && crate::criteria::requires_judger_evidence(&step.criteria)))
+                    && (requires_session_capture(&step.criteria)
+                        || (judge_step && crate::judger::needs_action_evidence(&step_outcome)))
                     && let Some(run_id) = step_outcome.run_id.as_ref()
                 {
                     let subsystem =
@@ -790,16 +791,15 @@ impl<'a> SuiteRunner<'a> {
                     step_session.as_ref(),
                 );
                 let step_adoption = crate::criteria::semantic_child_adoption(&step.criteria);
-                let step_evidence =
-                    crate::criteria::requires_judger_evidence(&step.criteria).then(|| {
-                        crate::judger::semantic_judger_evidence(
-                            &step.prompt,
-                            &step_outcome,
-                            &[&step_outcome],
-                            step_adoption,
-                            step_session.as_ref(),
-                        )
-                    });
+                let step_evidence = judge_step.then(|| {
+                    crate::judger::semantic_judger_evidence(
+                        &step.prompt,
+                        &step_outcome,
+                        &[&step_outcome],
+                        step_adoption,
+                        step_session.as_ref(),
+                    )
+                });
                 if !step_outcome.is_pre_execution_failure() && !self.no_judger {
                     for (criterion_index, criterion) in step.criteria.iter().enumerate() {
                         if matches!(
@@ -894,7 +894,7 @@ impl<'a> SuiteRunner<'a> {
 
                 // Keep the already scoped evidence for progress when no complete
                 // session is requested. Never reload a journal just for reporting.
-                if needs_journal && let Some(capture) = step_session {
+                if let Some(capture) = step_session {
                     step_captures.push(capture);
                 }
                 step_results.push(StepResult {
@@ -2006,22 +2006,54 @@ mod tests {
     #[tokio::test]
     async fn public_runner_progress_is_incremental_before_suite_publication() {
         let exec = FakeExecutor::new();
-        exec.seed("passing", "m", outcome_ok("m", "answer", &[]));
+        let reuse = Case::from_path(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cases/multi_turn_read_reuse.yaml"),
+        )
+        .unwrap();
+        exec.seed(&reuse.name, "m", outcome_ok("m", "initial", &["read_file"]));
+        exec.seed(
+            "multi_turn_read_reuse__step0",
+            "m",
+            outcome_ok("m", "reads-done", &["read_file"]),
+        );
         exec.seed("failing", "m", outcome_ok("m", "answer", &[]));
-        let judger = FixedJudger { score: 1.0 };
+        let judger = FixedJudger { score: 0.0 };
         let mut step = outcome_ok("m", "answer", &["read_file"]);
         step.run_id = Some("step-only".into());
+        let mut judged = step.clone();
+        judged.run_id = Some("judged".into());
+        let mut stream = crate::runner::StreamCapture::default();
+        stream.session_id = judged.session_id.clone();
+        stream.root_run_id = judged.run_id.clone();
+        stream.identity_verified = true;
+        stream.owner = Some(bound_semantic_capture().owner);
+        judged.stream_capture = Some(stream);
+        exec.seed("multi_turn_read_reuse__step1", "m", judged);
         let loader = FixedSessionLoader {
             capture: SessionCapture {
                 session_id: step.session_id.clone().unwrap(),
-                events: vec![crate::session_capture::JournalEvent {
-                    event_type: "turn".into(),
-                    raw: serde_json::json!({
-                        "ts":"2099-01-01T00:00:00Z", "metadata":{"run_id":"step-only"},
-                        "tool_calls":[{"name":"read_file","tool_call_id":"r","ok":true,
-                            "disposition":"executed","args_full":{"path":"private-sentinel"}}]
-                    }),
-                }],
+                events: vec![
+                    crate::session_capture::JournalEvent {
+                        event_type: "turn".into(),
+                        raw: serde_json::json!({
+                            "ts":"2099-01-01T00:00:00Z", "metadata":{"run_id":"step-only"},
+                            "tool_calls":[{"name":"read_file","tool_call_id":"r","ok":true,
+                                "disposition":"executed","args_full":{"path":"private-sentinel"}}]
+                        }),
+                    },
+                    crate::session_capture::JournalEvent {
+                        event_type: "turn".into(),
+                        raw: serde_json::json!({"ts":"2099-01-01T00:00:00Z","metadata":{"run_id":"judged"},"turn":3}),
+                    },
+                    crate::session_capture::JournalEvent {
+                        event_type: "llm_round".into(),
+                        raw: serde_json::json!({
+                            "ts":"2099-01-01T00:00:00Z","metadata":{"run_id":"judged"},"turn":3,"round":1,
+                            "tool_calls":[{"name":"read_file","tool_call_id":"again","ok":true,
+                                "disposition":"executed","args_full":"{}","result_full":"private-sentinel"}]
+                        }),
+                    },
+                ],
                 ..Default::default()
             },
         };
@@ -2052,25 +2084,50 @@ mod tests {
             session_loader: &loader,
             digest_collector: None,
             runner_cfg: RunnerConfig::new("astra").with_fallback_models(vec!["m".into()]),
-            no_judger: true,
+            no_judger: false,
             session_mode: SessionCaptureMode::OnDebugLog,
             suite_cfg: SuiteConfig::default(),
             dashboard_tx: Some(tx.clone()),
             run_id: "cli".into(),
             cancel_flag: Some(cancel.clone()),
         };
-        let report = runner
-            .run_all(&[case_with("passing", vec![]), failing])
-            .await;
+        let report = runner.run_all(&[reuse, failing]).await;
         tokio::task::yield_now().await;
         let prefix = std::fs::read_to_string(&path).unwrap();
         assert_eq!(prefix.matches("case_completed").count(), 2);
         assert!(!prefix.contains("private-sentinel"));
-        let failed = prefix
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .find(|event| event["row"]["case"] == "failing")
-            .unwrap();
+        let event_for = |name: &str| {
+            prefix
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|event| event["row"]["case"] == name)
+                .unwrap()
+        };
+        let judged = event_for("multi_turn_read_reuse");
+        let steps = &judged["row"]["steps"];
+        assert_eq!(steps[1]["criteria"][1]["score"], 0.0, "{judged}");
+        assert!(steps[0]["execution_diagnostic"]["journal"].is_null());
+        assert_eq!(
+            steps[1]["execution_diagnostic"]["journal"]["event_counts"]["llm_round"],
+            1
+        );
+        let text = crate::report::render(&report, crate::report::Format::Text, false);
+        assert!(
+            text.contains("journal: scope=step events=2 tools=1 executed=1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("capture: partial (step journals only)"),
+            "{text}"
+        );
+        assert!(
+            report
+                .runs
+                .iter()
+                .all(|r| r.execution.is_none() && r.session.is_none())
+        );
+        assert!(!text.contains("capture: unavailable"), "{text}");
+        let failed = event_for("failing");
         let check = &failed["row"]["steps"][0]["criteria"][0];
         assert_eq!(check["passed"], false);
         assert_eq!(
