@@ -1335,8 +1335,10 @@ up to 512 characters of each check’s detail, split between the beginning and e
 when truncated. The full report is unchanged.
 
 More than four calls per diagnostic step or five during handoff produce efficiency
-warnings. `journal_distinct_artifact_reads` warns about repeated (artifact, offset,
-find) positions. Missing offset means zero. Changing the question or page size
+warnings. `journal_distinct_artifact_reads` warns about failed consumer calls and
+repeated (artifact, offset, find) positions. A failed probe followed by a successful
+history read can pass. A failed read followed only by a successful overview still
+fails the handoff check. Missing offset means zero. Changing the question or page size
 does not move the cursor. Inspect read arguments and summaries for evidence of
 actual recovery. The deterministic runtime test
 `pre_turn_summary_continuity_survives_three_generations_and_resume` deliberately

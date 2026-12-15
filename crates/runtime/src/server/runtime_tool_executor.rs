@@ -9532,19 +9532,18 @@ pub(crate) mod tests {
         let compress = exec
             .execute_with_metadata("compress_context", &json!({}))
             .await;
-        assert!(compress.is_error, "{compress:?}");
-        assert!(
-            compress
-                .output
-                .contains("No observability session available"),
-            "{compress:?}"
+        assert!(!compress.is_error, "{compress:?}");
+        let receipt: Value = serde_json::from_str(&compress.output).expect("compaction receipt");
+        assert_eq!(
+            receipt,
+            json!({"status": "requested", "when": "before_next_model_call"})
         );
         assert!(
             compress
                 .metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.contains_key("runtime_environment")),
-            "ToolEngine session-state errors should still receive execution metadata"
+            "The compaction request should carry execution metadata"
         );
 
         let rollback = exec

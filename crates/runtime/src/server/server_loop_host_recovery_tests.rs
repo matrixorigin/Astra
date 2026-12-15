@@ -622,7 +622,7 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             true,
         ),
         (
-            "unclassified-rejection",
+            "opaque-provider-rejection",
             vec![json!({"type":"error","error":{"code":"private-code","type":"invalid_request_error","message":"private prose"}})],
             None,
             false,
@@ -772,9 +772,10 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         assert_eq!(outcome.is_ok(), succeeds, "{name}: {outcome:?}");
         let requests = provider.requests.lock().await;
         assert_eq!(requests.len(), expected_attempts, "{name}");
-        if name == "unclassified-rejection" {
+        if name == "opaque-provider-rejection" {
             let error = outcome.as_ref().unwrap_err();
-            assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+            assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
+            assert!(!error.kind.allows_provider_recovery());
             assert!(error.message.contains("invalid request"));
             let failure = state.step_recorder.events().iter()
                 .find(|event| event.event_type == astra_pipeline::step_protocol::StepEventType::LlmRoundFailed)
