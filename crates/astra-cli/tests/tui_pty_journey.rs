@@ -4314,11 +4314,15 @@ async fn blocked_image_paste_reports_while_clipboard_read_is_pending() {
         false,
     );
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~Check: \x1b[201~");
     astra.write(b"\x16");
     astra.wait_for("Reading image", UI_TRANSITION_TIMEOUT);
-    for (index, input) in [b"\x1b[200~/tmp/photo.png\x1b[201~".as_slice(), b"\x16"]
-        .into_iter()
-        .enumerate()
+    for (index, input) in [
+        b"\x1b[200~/tmp/a.png compare b.png\x1b[201~".as_slice(),
+        b"\x16",
+    ]
+    .into_iter()
+    .enumerate()
     {
         astra.write(input);
         astra.wait_for_screen("immediate busy notice", UI_TRANSITION_TIMEOUT, |screen| {
@@ -4326,10 +4330,40 @@ async fn blocked_image_paste_reports_while_clipboard_read_is_pending() {
                 && screen.matches("An image is still loading").count() > index
         });
     }
+    astra.wait_for("Check: /tmp/a.png compare b.png", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b");
     astra.wait_for_screen("read cancelled", UI_TRANSITION_TIMEOUT, |screen| {
         !screen.contains("Reading image")
     });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_path_paste_keeps_text_while_an_image_draft_is_parked() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let image = home.path().join("parked.png");
+    std::fs::write(&image, STANDARD.decode(PASTE_PNG).unwrap()).unwrap();
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("earlier");
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(format!("\x1b[200~{}\x1b[201~", image.display()).as_bytes());
+    astra.wait_for("[Image #1", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[A");
+    astra.write(b"\x1b[200~ /tmp/a.png compare b.png\x1b[201~");
+    astra.wait_for("Another draft has images", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("earlier /tmp/a.png compare b.png", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[B");
+    astra.write(b"\x18");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }
@@ -4527,7 +4561,7 @@ async fn image_paste_preserves_annotations_and_rejects_busy_attachments() {
     astra.wait_for("keep this text", UI_TRANSITION_TIMEOUT);
     astra.write(b"\r");
     astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
-    astra.write(format!("\x1b[200~{}\x1b[201~", file.display()).as_bytes());
+    astra.write(b"\x1b[200~/tmp/while-running.png\x1b[201~");
     astra.wait_for(
         "Paste the image after the current turn finishes.",
         UI_TRANSITION_TIMEOUT,
@@ -4537,6 +4571,9 @@ async fn image_paste_preserves_annotations_and_rejects_busy_attachments() {
     let requests = mock.received_requests();
     assert_eq!(requests[0]["message"], format!("Inspect: {annotated}"));
     assert!(requests[0]["parts"].as_array().is_none_or(Vec::is_empty));
+    astra.wait_for("/tmp/while-running.png", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x15");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
 }

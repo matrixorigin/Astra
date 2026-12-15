@@ -20,7 +20,10 @@ A quoted filename can include a space followed
 by a hash symbol. A trailing comment outside the quotes keeps the paste as text.
 When the draft starts with a shell or slash command, the path is pasted as an
 argument. Paste any description separately.
-During a running turn, Astra asks you to paste the image again after it finishes.
+If a turn or another image read is in progress, or another draft holds images,
+Astra keeps the pasted path as text and explains when to retry. Remove the path
+before pasting again. If loading fails while you edit, the original text
+returns at the paste position, before anything you typed there afterward.
 
 In iTerm2 versions that offer a paste options dialog, use Cmd+V and choose
 **Save to Temp File and Paste Path** for a clipboard screenshot, or **Paste Path**

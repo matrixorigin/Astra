@@ -14074,9 +14074,8 @@ pub(crate) async fn run_tui_session(
                                                             if crate::tui::multimodal::composer_image_path(&bottom_pane, &text).is_some()
                                                             {
                                                                 show_busy_image_notice(&mut guard, &mut chat_widget);
-                                                            } else {
-                                                                bottom_pane.handle_session_paste(&text, chat_widget.history());
                                                             }
+                                                            bottom_pane.handle_session_paste(&text, chat_widget.history());
                                                             frame_requester.schedule_frame();
                                                             {
                                     let w = guard.terminal.size().map(|s| s.width).unwrap_or(80);
@@ -15592,13 +15591,14 @@ pub(crate) async fn run_tui_session(
                             && let Some(path) = crate::tui::multimodal::composer_image_path(&bottom_pane, &text)
                         {
                             if let Some(cell) = crate::tui::multimodal::start_image_paste(
-                                crate::tui::multimodal::ImagePasteSource::File { path, text },
+                                crate::tui::multimodal::ImagePasteSource::File { path, text: &text },
                                 &state,
                                 &mut bottom_pane,
                                 api,
                                 profile,
                                 &clipboard_image_tx,
                             ) {
+                                bottom_pane.handle_session_paste(&text, chat_widget.history());
                                 show_image_notice(&mut guard, &mut chat_widget, cell);
                             }
                             frame_requester.schedule_frame();

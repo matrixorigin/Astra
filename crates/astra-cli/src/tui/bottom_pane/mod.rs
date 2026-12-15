@@ -867,6 +867,17 @@ impl BottomPane {
         self.refresh_history_suggestions(history);
     }
 
+    pub(super) fn restore_image_paste(
+        &mut self,
+        text: &str,
+        position: usize,
+        history: &[Arc<dyn crate::tui::history_cell::HistoryCell>],
+    ) {
+        self.composer.insert_paste(text, Some(position));
+        self.sync_popups();
+        self.refresh_history_suggestions(history);
+    }
+
     /// Project an intent that was accepted by the active run's control plane.
     #[cfg(test)]
     pub fn accept_user_intent(

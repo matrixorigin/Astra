@@ -257,14 +257,15 @@ impl ChatComposer {
         }
         let id = uuid::Uuid::now_v7();
         let cancel = tokio_util::sync::CancellationToken::new();
+        self.textarea.mark_paste_position();
         self.pending_image_read = Some((id, cancel.clone().drop_guard()));
         Some((id, cancel))
     }
 
-    pub(crate) fn finish_image_read(&mut self, id: uuid::Uuid) -> bool {
+    pub(crate) fn finish_image_read(&mut self, id: uuid::Uuid) -> Option<usize> {
         self.pending_image_read
-            .take_if(|(pending, _)| *pending == id)
-            .is_some()
+            .take_if(|(pending, _)| *pending == id)?;
+        self.textarea.take_paste_position()
     }
 
     pub(crate) fn image_read_pending(&self) -> bool {
@@ -366,6 +367,10 @@ impl ChatComposer {
             self.refresh_history_search();
             return false;
         }
+        self.insert_paste(text, None)
+    }
+
+    pub(super) fn insert_paste(&mut self, text: &str, position: Option<usize>) -> bool {
         // Count line breaks: \r\n counts as one break, lone \r or \n also one.
         let mut line_breaks = 0usize;
         self.history_search = None;
@@ -385,16 +390,22 @@ impl ChatComposer {
         let line_count = if text.is_empty() { 0 } else { line_breaks + 1 };
         let char_count = text.chars().count();
         let is_small = char_count <= PASTE_INLINE_MAX_CHARS && line_count <= PASTE_INLINE_MAX_LINES;
-        if is_small {
-            self.textarea.insert_str(text);
-            return false;
+        let placeholder;
+        let visible = if is_small {
+            text
+        } else {
+            self.paste_counter += 1;
+            placeholder = format!("[Pasted #{} · {} lines]", self.paste_counter, line_count);
+            self.pasted_blobs
+                .push((placeholder.clone(), text.to_string()));
+            &placeholder
+        };
+        if let Some(position) = position {
+            self.textarea.insert_at(position, visible);
+        } else {
+            self.textarea.insert_str(visible);
         }
-        self.paste_counter += 1;
-        let placeholder = format!("[Pasted #{} · {} lines]", self.paste_counter, line_count);
-        self.pasted_blobs
-            .push((placeholder.clone(), text.to_string()));
-        self.textarea.insert_str(&placeholder);
-        true
+        !is_small
     }
 
     /// Replace every placeholder in `text` with its stored blob.

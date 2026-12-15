@@ -10,9 +10,12 @@ use super::bottom_pane::chat_composer::ComposerDraft;
 use super::history_cell::system::SystemCell;
 use crate::cli::clipboard::{ClipboardImage, read_clipboard_image_async, read_pasted_image_file};
 
-pub(super) enum ImagePasteSource {
+pub(super) enum ImagePasteSource<'a> {
     Clipboard,
-    File { path: PastedImagePath, text: String },
+    File {
+        path: PastedImagePath,
+        text: &'a str,
+    },
 }
 
 pub(super) fn report_busy_image_paste(widget: &mut super::chat_widget::ChatWidget) {
@@ -200,7 +203,7 @@ fn local_image_path(path: PathBuf) -> Option<PathBuf> {
 }
 
 pub(super) fn start_image_paste(
-    source: ImagePasteSource,
+    source: ImagePasteSource<'_>,
     state: &crate::SessionState,
     pane: &mut BottomPane,
     api: &astra_thin_client::ThinClient,
@@ -234,11 +237,11 @@ pub(super) fn start_image_paste(
     let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
     let api = api.clone();
     let events = events.clone();
+    let (path, pasted_text) = match source {
+        ImagePasteSource::Clipboard => (None, None),
+        ImagePasteSource::File { path, text } => (Some(path), Some(text.to_owned())),
+    };
     tokio::spawn(cancel.run_until_cancelled_owned(async move {
-        let (path, pasted_text) = match source {
-            ImagePasteSource::Clipboard => (None, None),
-            ImagePasteSource::File { path, text } => (Some(path), Some(text)),
-        };
         let read = async move {
             match path {
                 None => read_clipboard_image_async().await,
@@ -390,9 +393,7 @@ pub(crate) fn apply_clipboard_image_read(
     event: ClipboardImageReadEvent,
     history: &[std::sync::Arc<dyn super::history_cell::HistoryCell>],
 ) -> Option<crate::tui::history_cell::system::SystemCell> {
-    if !pane.composer.finish_image_read(event.request_id) {
-        return None;
-    }
+    let position = pane.composer.finish_image_read(event.request_id)?;
     if event.session_id != state.session_id
         || event.attachment_epoch != state.session_attachment_epoch
         || event.model_name.as_deref()
@@ -412,7 +413,7 @@ pub(crate) fn apply_clipboard_image_read(
             // Only the still-current composer can own this paste. Go straight
             // through text handling so a failed path cannot start another read.
             if let Some(text) = event.pasted_text {
-                pane.handle_session_paste(&text, history);
+                pane.restore_image_paste(&text, position, history);
                 return Some(SystemCell::error(format!(
                     "{error} Kept the paste as editable text."
                 )));
@@ -633,7 +634,7 @@ mod tests {
         );
         assert!(received.try_recv().is_err());
         assert!(!cancel.is_cancelled());
-        assert!(pane.composer.finish_image_read(pending));
+        assert!(pane.composer.finish_image_read(pending).is_some());
     }
 
     fn image() -> ClipboardImage {
@@ -1086,6 +1087,40 @@ mod tests {
         let _ = apply_clipboard_image_read(&state, &mut pane, second, &[]);
         assert!(pane.composer.images.is_empty());
         assert!(!pane.composer.image_read_pending());
+    }
+
+    #[test]
+    fn failed_file_paste_precedes_later_text_and_preserves_the_cursor() {
+        let mut pane = test_pane();
+        pane.composer.set_text("A");
+        let event = ClipboardImageReadEvent {
+            pasted_text: Some("/tmp/a.png".into()),
+            result: Err("Invalid image".into()),
+            ..read_event(&mut pane)
+        };
+        pane.handle_paste("B");
+        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event, &[]);
+        pane.handle_paste("C");
+        assert_eq!(pane.composer.text(), "A/tmp/a.pngBC");
+    }
+
+    #[test]
+    fn failed_file_paste_keeps_its_place_during_edits() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut pane = test_pane();
+        pane.composer.set_text("原文");
+        let event = ClipboardImageReadEvent {
+            pasted_text: Some("/tmp/a.png compare b.png".into()),
+            result: Err("Invalid image".into()),
+            ..read_event(&mut pane)
+        };
+        pane.handle_paste("后续");
+        pane.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        pane.handle_paste("前缀:");
+        pane.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event, &[]);
+        assert_eq!(pane.composer.text(), "前缀原文/tmp/a.png compare b.png后续");
+        assert_eq!(pane.composer.cursor_byte(), "前缀".len());
     }
 
     #[test]
