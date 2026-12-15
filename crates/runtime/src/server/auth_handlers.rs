@@ -924,7 +924,7 @@ fn normalize_exact_memory_purge_receipt(
         "not_found" => "none_requested_confirmed",
         _ => "aggregate_count_only",
     };
-    Ok(serde_json::json!({
+    let mut receipt = serde_json::json!({
         "status": status,
         "requested_count": requested_count,
         "deleted_count": deleted_count,
@@ -933,7 +933,11 @@ fn normalize_exact_memory_purge_receipt(
         "identity_resolution": identity_resolution,
         "receipt_source": "memoria_purge",
         "message": message,
-    }))
+    });
+    if let Some(warning) = astra_tools::memoria::purge_warning(&response) {
+        receipt["warning"] = warning.into();
+    }
+    Ok(receipt)
 }
 
 fn parse_memoria_forward_status(error: &str) -> Option<StatusCode> {
@@ -1744,7 +1748,21 @@ mod tests {
         assert_eq!(noop["identity_resolution"], "none_requested_confirmed");
 
         assert!(normalize_exact_memory_purge_receipt(json!({}), &ids).is_err());
-        assert!(normalize_exact_memory_purge_receipt(json!({"purged": 2}), &ids).is_err());
+        for invalid in [
+            json!({"purged": 2}),
+            json!({"purged":1,"skipped":true}),
+            json!({"purged":1,"skipped":"yes"}),
+        ] {
+            assert!(normalize_exact_memory_purge_receipt(invalid, &ids).is_err());
+        }
+        let receipt = normalize_exact_memory_purge_receipt(
+            json!({"purged":1,"skipped":false,"warning":"private backend detail"}),
+            &ids,
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], "completed");
+        assert!(receipt["warning"].is_string());
+        assert!(!receipt.to_string().contains("private backend detail"));
     }
 
     #[test]

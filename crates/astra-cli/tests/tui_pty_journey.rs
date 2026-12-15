@@ -3255,7 +3255,7 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
             serde_json::json!({"memory_ids":["older"], "reason":"outdated"}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "status":"completed", "deleted_count":1, "unresolved_count":0
+            "status":"completed", "deleted_count":1, "unresolved_count":0, "warning":"private backend detail"
         })))
         .expect(1)
         .mount(&server)
@@ -3301,6 +3301,8 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     astra.wait_for("/memory forget older", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("--reason outdated");
     astra.wait_for("Forgot memory", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("purge warning", UI_TRANSITION_TIMEOUT);
+    assert!(!astra.current_screen().contains("private backend detail"));
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
@@ -3345,6 +3347,21 @@ async fn memory_empty_pages_keep_actions_and_distinguish_service_failure() {
         .expect(1)
         .mount(&server)
         .await;
+    {
+        let _mixed = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(wiremock::matchers::query_param("memory_type", "working"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items":[{"memory_id":"other","memory_type":"procedural","content":"unexpected long-term note"}],
+                "next_cursor":null
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        astra.paste_and_submit("/memory list --type working");
+        astra.wait_for("unexpected type", UI_TRANSITION_TIMEOUT);
+        assert!(!astra.current_screen().contains("unexpected long-term note"));
+    }
     astra.paste_and_submit("/memory search missing");
     astra.wait_for("No matching memories", UI_TRANSITION_TIMEOUT);
     astra.wait_for("All memories", UI_TRANSITION_TIMEOUT);

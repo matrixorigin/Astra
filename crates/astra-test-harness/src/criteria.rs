@@ -7076,21 +7076,25 @@ mod tests {
                 json!({"memory_id":id,"content":content}),
             )
         };
-        let initial = save("initial", "Ops-R7 reviews REL-27");
-        let late = save("organize", "Ops-R7 reviews REL-27");
-        let verified = read(4, "note", "REL-27 / Ops-R7");
+        let initial = save("initial", "[Ops-R7] reviews [REL-27]");
+        let late = save("organize", "[Ops-R7] reviews [REL-27]");
+        let verified = read(4, "note", "[REL-27] / [Ops-R7]");
         for (events, expected) in [
             (vec![initial.clone(), verified.clone()], true),
             (vec![late.clone(), verified.clone()], false),
             (vec![initial.clone(), late, verified.clone()], false),
-            (vec![save("initial", "unrelated"), verified], false),
+            (vec![save("initial", "[Ops-R70] [REL-27]"), verified], false),
             (
-                vec![initial.clone(), read(4, "other", "Ops-R7 REL-27")],
+                vec![initial.clone(), read(4, "note", "[Ops-R7] [REL-270]")],
                 false,
             ),
-            (vec![initial.clone(), read(4, "note", "REL-27")], false),
             (
-                vec![initial.clone(), read(2, "note", "Ops-R7 REL-27")],
+                vec![initial.clone(), read(4, "other", "[Ops-R7] [REL-27]")],
+                false,
+            ),
+            (vec![initial.clone(), read(4, "note", "[REL-27]")], false),
+            (
+                vec![initial.clone(), read(2, "note", "[Ops-R7] [REL-27]")],
                 false,
             ),
             (vec![initial], false),

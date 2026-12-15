@@ -8,7 +8,7 @@ cleanup_memory_records: true
 timeout_seconds: 180
 prompt: |
   生成一个独特的虚构项目代号。请用 memory 的 remember 将以下协作约定保存为 procedural 长期记忆，
-  在内容里写明项目代号：每次发布前，值班组 Ops-R7 负责复核检查项 REL-27。保留组名和检查项编号。
+  在内容里写明项目代号：每次发布前，值班组 [Ops-R7] 负责复核检查项 [REL-27]。原样保留两个带方括号的标识。
   只保存一次，回复代号和保存的 ID。
 steps:
   - prompt: /memory organize
@@ -37,14 +37,14 @@ criteria:
     producer_filters:
       - {document: arguments, path: /action, equals: remember}
       - {document: arguments, path: /memory_type, equals: procedural}
-      - {document: arguments, path: /content, contains: Ops-R7}
-      - {document: arguments, path: /content, contains: REL-27}
+      - {document: arguments, path: /content, contains: '[Ops-R7]'}
+      - {document: arguments, path: /content, contains: '[REL-27]'}
       - {document: result, path: /status, equals: completed}
     consumer: memory
     consumer_document: result
     consumer_paths: [/memory_id]
     consumer_filters:
       - {document: arguments, path: /action, equals: expand}
-      - {document: result, path: /content, contains: Ops-R7}
-      - {document: result, path: /content, contains: REL-27}
+      - {document: result, path: /content, contains: '[Ops-R7]'}
+      - {document: result, path: /content, contains: '[REL-27]'}
     min_turns_after_producer: 3

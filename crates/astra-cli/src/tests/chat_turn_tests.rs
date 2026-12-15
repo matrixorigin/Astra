@@ -131,6 +131,22 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
         invoke(args).await.unwrap();
     }
 
+    Mock::given(method("GET"))
+        .and(path("/memory/list"))
+        .and(query_param("memory_type", "working"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items":[{"memory_id":"unknown","content":"missing type"}],"next_cursor":null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(
+        invoke(&["list", "--type", "working", "--limit", "1"])
+            .await
+            .unwrap_err()
+            .contains("unexpected type")
+    );
+
     for (id, body) in [
         (
             "known",

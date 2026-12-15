@@ -537,6 +537,9 @@ pub fn exact_purge_outcome(
         "partial"
     };
     if requested == 0
+        || response
+            .get("skipped")
+            .is_some_and(|v| v.as_bool() != Some(false))
         || response.get("error").is_some_and(|v| !v.is_null())
         || response
             .get("success")

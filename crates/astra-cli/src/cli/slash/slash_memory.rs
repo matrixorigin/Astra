@@ -4,26 +4,24 @@ use astra_runtime::prompts;
 fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, String> {
     let receipt: serde_json::Value = serde_json::from_str(body)
         .map_err(|error| format!("Purge returned an invalid receipt: {error}"))?;
-    let status = receipt
-        .get("status")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
-    let deleted = receipt
-        .get("deleted_count")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let unresolved = receipt
-        .get("unresolved_count")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(1);
-    if status == "completed" && deleted == 1 && unresolved == 0 {
-        return Ok(format!("Forgot memory {memory_id}"));
+    // The proxy must confirm the exact ID count and return a settled receipt.
+    let confirmed = receipt["status"] == "completed"
+        && receipt["deleted_count"] == 1
+        && receipt["unresolved_count"] == 0
+        && astra_memoria::exact_purge_outcome(&receipt, 1).is_ok();
+    let mut notice = if confirmed {
+        format!("Forgot memory {memory_id}")
+    } else {
+        let message = receipt["message"]
+            .as_str()
+            .unwrap_or("the backend did not confirm this deletion");
+        format!("Memory was not confirmed deleted: {message}")
+    };
+    if let Some(warning) = astra_tools::memoria::purge_warning(&receipt) {
+        notice.push(' ');
+        notice.push_str(warning);
     }
-    let message = receipt
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("the backend did not confirm this deletion");
-    Err(format!("Memory was not confirmed deleted: {message}"))
+    if confirmed { Ok(notice) } else { Err(notice) }
 }
 
 /// Execute typed, one-shot commands without rebuilding shell-like arguments.
@@ -148,19 +146,22 @@ pub(crate) async fn load_memory_list(
     token: &str,
     args: &crate::cli::cli_config::cli_args::MemoryListArgs,
 ) -> Result<astra_thin_client::MemoryListPage, String> {
-    api.get_memory_list(
-        token,
-        args.limit,
-        args.memory_type.as_deref(),
-        args.cursor.as_deref(),
-    )
-    .await
-    .map_err(|error| match error {
-        astra_thin_client::ThinClientError::ResponseTooLarge { .. } => {
-            astra_server_types::MEMORY_LIST_TOO_LARGE.to_string()
-        }
-        error => format!("Memory list failed: {}", map_thin_err(error)),
-    })
+    let page = api
+        .get_memory_list(
+            token,
+            args.limit,
+            args.memory_type.as_deref(),
+            args.cursor.as_deref(),
+        )
+        .await
+        .map_err(|error| match error {
+            astra_thin_client::ThinClientError::ResponseTooLarge { .. } => {
+                astra_server_types::MEMORY_LIST_TOO_LARGE.to_string()
+            }
+            error => format!("Memory list failed: {}", map_thin_err(error)),
+        })?;
+    validate_memory_types(&page.items, args.memory_type.as_deref())?;
+    Ok(page)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -219,12 +220,22 @@ pub(crate) async fn load_memory_search(
             }
             other => format!("Memory search failed: {}", map_thin_err(other)),
         })?;
+    validate_memory_types(&items, memory_type)?;
+    Ok(items)
+}
+
+fn validate_memory_types(
+    items: &[serde_json::Value],
+    memory_type: Option<&str>,
+) -> Result<(), String> {
     if let Some(kind) = memory_type
         && items.iter().any(|item| item["memory_type"] != kind)
     {
-        return Err("Memory search returned an unexpected type.".into());
+        return Err(format!(
+            "Memory service returned an unexpected type. Expected {kind} memories."
+        ));
     }
-    Ok(items)
+    Ok(())
 }
 
 fn format_visible_memories(
@@ -501,7 +512,13 @@ mod tests {
             )
             .is_err()
         );
-        assert!(confirmed_memory_purge_notice(r#"{"memory_id":"generic"}"#, "mem-1").is_err());
+        for invalid in [
+            r#"{"memory_id":"generic"}"#,
+            r#"{"status":"completed","deleted_count":1,"unresolved_count":0,"skipped":true}"#,
+            r#"{"status":"completed","deleted_count":1,"unresolved_count":0,"requested_count":2}"#,
+        ] {
+            assert!(confirmed_memory_purge_notice(invalid, "mem-1").is_err());
+        }
     }
 
     #[tokio::test]

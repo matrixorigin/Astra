@@ -47,6 +47,10 @@ HTTP 202 and queued write receipts report pending work, even when they carry a
 memory ID. A completed store receipt confirms persistence. Operation-specific
 statuses must match the requested action. Conflicting success and failure
 signals leave execution unknown. Verify the change before retrying.
+A skipped deletion cannot confirm removal, even with a matching count. The
+proxy and CLI retain a generic warning when Memoria reports one. Filtered
+lists and searches reject the entire page if any result lacks the requested
+type, so unrelated records cannot become deletion targets in the picker.
 Proving later-session recall requires a separate read.
 
 For a forbidden write, the tool reports a recognized sensitivity-filter or

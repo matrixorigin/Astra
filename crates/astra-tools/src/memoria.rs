@@ -479,6 +479,12 @@ pub fn memory_management_receipt(
     Ok(json!({"status": memory_receipt_status(response, http_status, None)?}))
 }
 
+/// Never relay backend diagnostics, even when the caller can read memories.
+pub fn purge_warning(response: &Value) -> Option<&'static str> {
+    (!response["warning"].is_null())
+        .then_some("The memory service reported a purge warning. Check the result before retrying.")
+}
+
 /// A mutation can return a deduplicated record or metadata inherited from an
 /// older record. Write authority permits its receipt, not that stored content.
 /// Project every ordinary write the same way, without an additional read grant.
@@ -544,13 +550,8 @@ pub fn memory_write_receipt(
                 }
             }
         }
-        if response
-            .get("warning")
-            .is_some_and(|warning| !warning.is_null())
-        {
-            receipt["warning"] = json!(
-                "The memory service reported a purge warning; verify the returned counts before assuming all requested memories were removed."
-            );
+        if let Some(warning) = purge_warning(&response) {
+            receipt["warning"] = json!(warning);
         }
     }
     let receipt_keys: &[&str] = match operation {
@@ -2593,7 +2594,7 @@ mod tests {
                     "/v1/memories/purge",
                     json!({"memory_id":"mem-before","reason":"user request"}),
                     json!({"purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","content":"PRIVATE-EXISTING-FACT","warning":"PRIVATE-EXISTING-FACT"}),
-                    json!({"status":"completed","purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","warning":"The memory service reported a purge warning; verify the returned counts before assuming all requested memories were removed."}),
+                    json!({"status":"completed","purged":1,"requested_count":1,"unresolved_count":0,"snapshot_name":"pre_purge_fixture","warning":"The memory service reported a purge warning. Check the result before retrying."}),
                 ),
                 (
                     "feedback",
