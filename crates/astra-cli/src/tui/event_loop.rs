@@ -2049,19 +2049,18 @@ impl SlashBackgroundReads {
             api,
             auth,
             owner,
-            memory_id,
-            reason,
+            args,
         } = action
         {
             let generation = self.generation;
             durable_action_tasks.spawn(async move {
-                let result = forget_memory_action(&api, &auth, &memory_id, reason.as_deref()).await;
+                let result = forget_memory_action(&api, &auth, &args).await;
                 let _ = effect_tx
                     .send(SlashBackgroundReadCompletion {
                         generation,
                         effect: SlashBackgroundReadEffect::MemoryForget {
                             owner,
-                            memory_id,
+                            memory_id: args.memory_id,
                             result,
                         },
                     })
@@ -2077,8 +2076,7 @@ impl SlashBackgroundReads {
 async fn forget_memory_action(
     api: &astra_thin_client::ThinClient,
     auth: &crate::cli::session::session_runtime::AdmittedAuth,
-    memory_id: &str,
-    reason: Option<&str>,
+    args: &crate::cli::cli_config::cli_args::MemoryForgetArgs,
 ) -> Result<String, String> {
     let token = tokio::time::timeout(Duration::from_secs(10), auth.access_token(api, None))
         .await
@@ -2086,7 +2084,7 @@ async fn forget_memory_action(
         .ok_or("The selected Server account is no longer available.")?;
     tokio::time::timeout(
         Duration::from_secs(30),
-        crate::cli::slash::slash_memory::forget_memory(api, &token, memory_id, reason),
+        crate::cli::slash::slash_memory::forget_memory(api, &token, args),
     )
     .await
     .map_err(|_| {
@@ -2682,8 +2680,6 @@ fn show_memory_browser(
         header.push_str(&format!(" for {}", args.query.join(" ")));
     } else if let Some(kind) = filter {
         header.push_str(&format!(" · {kind}"));
-    } else {
-        header.push_str(" · /memory list --type to choose a category");
     }
     show_read_panel(
         Box::new(
@@ -2691,9 +2687,8 @@ fn show_memory_browser(
                 .with_stacked_descriptions()
                 .with_command("/memory")
                 .with_results(results)
-                .with_footer_hint(
-                    "↑↓ select · Enter open or prepare next · Esc close · Type to filter",
-                ),
+                .with_tab_result(ViewResult::MemoryActions)
+                .with_footer_hint("Tab actions & types · Enter open · Type to filter · Esc close"),
         ),
         "/memory",
         bottom_pane,
@@ -14028,7 +14023,7 @@ pub(crate) async fn run_tui_session(
                                                                                     Err(error) => chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error)),
                                                                                 }
                                                                             }
-                                                                            ViewResult::Memory(_) | ViewResult::InsertCommand(_) => {
+                                                                            ViewResult::Memory(_) | ViewResult::MemoryActions | ViewResult::InsertCommand(_) => {
                                                                                 slash_dispatch::handle_display_view_result(result, &mut bottom_pane);
                                                                             }
                                                                             _ => {
@@ -32692,8 +32687,11 @@ mod tests {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth: Box::new(AdmittedAuth::new("selected-owner", None)),
                 owner: Box::new(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()),
-                memory_id: "record-1".into(),
-                reason: Some("outdated".into()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "record-1".into(),
+                    reason: Some("outdated".into()),
+                    if_session_id: None,
+                },
             },
             effect_tx,
             progress_tx,
@@ -32752,8 +32750,11 @@ mod tests {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth: Box::new(AdmittedAuth::new("account-a", None)),
                 owner: Box::new(owner.clone()),
-                memory_id: "private-record".into(),
-                reason: Some("outdated".into()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "private-record".into(),
+                    reason: Some("outdated".into()),
+                    if_session_id: None,
+                },
             },
             effect_tx,
             progress_tx,

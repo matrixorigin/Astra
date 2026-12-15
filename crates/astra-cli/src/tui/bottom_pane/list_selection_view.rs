@@ -37,6 +37,7 @@ pub(crate) struct ListSelectionView {
     /// the original row index rather than its display text.
     results: Vec<ViewResult>,
     accepted_result: Option<ViewResult>,
+    tab_result: Option<ViewResult>,
 }
 
 impl ListSelectionView {
@@ -67,6 +68,7 @@ impl ListSelectionView {
             completed: false,
             results: Vec::new(),
             accepted_result: None,
+            tab_result: None,
         }
     }
 
@@ -80,6 +82,11 @@ impl ListSelectionView {
             "each selectable row must carry a typed outcome"
         );
         self.results = results;
+        self
+    }
+
+    pub fn with_tab_result(mut self, result: ViewResult) -> Self {
+        self.tab_result = Some(result);
         self
     }
 
@@ -351,6 +358,10 @@ impl BottomPaneView for ListSelectionView {
             KeyCode::PageUp => self.selected = self.selected.saturating_sub(self.page_rows.get()),
             KeyCode::PageDown => {
                 self.selected = (self.selected + self.page_rows.get()).min(len.saturating_sub(1))
+            }
+            KeyCode::Tab if key.modifiers.is_empty() && self.tab_result.is_some() => {
+                self.accepted_result = self.tab_result.take();
+                self.completed = true;
             }
             KeyCode::Enter if key.modifiers.is_empty() => self.accept(),
             KeyCode::Esc => self.completed = true,

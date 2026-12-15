@@ -40,6 +40,8 @@ pub(crate) struct InfoView {
     scroll: Cell<usize>,
     completed: bool,
     reopen: Option<String>,
+    delete_draft: Option<String>,
+    prepare_delete: bool,
     primary_workspace: bool,
     data_rows: bool,
     // Immutable source lines need reflow only when the terminal width changes.
@@ -61,11 +63,19 @@ impl InfoView {
             scroll: Cell::new(0),
             completed: false,
             reopen: None,
+            delete_draft: None,
+            prepare_delete: false,
             primary_workspace: false,
             data_rows: false,
             layout: RefCell::default(),
             visible_rows: Cell::new(MAX_VISIBLE),
         }
+    }
+
+    /// Delete only prepares a draft. Submission stays with the composer.
+    pub fn with_delete_draft(mut self, command: String) -> Self {
+        self.delete_draft = Some(command);
+        self
     }
 
     pub fn with_reopen(mut self, parent: &str) -> Self {
@@ -500,6 +510,9 @@ impl BottomPaneView for InfoView {
         } else {
             "Esc close"
         };
+        if self.delete_draft.is_some() {
+            return Some(format!("{back} · Del prepare deletion · ↑↓ scroll"));
+        }
         let rows = self.layout.borrow().rows.len().max(self.lines.len());
         if rows > 1 {
             Some(format!("{back} · ↑↓ scroll · PgUp/PgDn page"))
@@ -527,6 +540,14 @@ impl BottomPaneView for InfoView {
             KeyCode::PageDown => (scroll + page).min(last),
             KeyCode::Home => 0,
             KeyCode::End => last,
+            KeyCode::Delete if key.modifiers.is_empty() => {
+                if self.delete_draft.is_some() {
+                    self.prepare_delete = true;
+                    self.reopen = None;
+                    self.completed = true;
+                }
+                return;
+            }
             KeyCode::Enter | KeyCode::Esc => {
                 self.completed = true;
                 return;
@@ -556,7 +577,12 @@ impl BottomPaneView for InfoView {
     fn completion(&self) -> Option<ViewCompletion> {
         if self.completed {
             Some(ViewCompletion {
-                result: None,
+                result: self
+                    .delete_draft
+                    .as_ref()
+                    .filter(|_| self.prepare_delete)
+                    .cloned()
+                    .map(super::view::ViewResult::InsertCommand),
                 reopen: self.reopen.clone(),
             })
         } else {

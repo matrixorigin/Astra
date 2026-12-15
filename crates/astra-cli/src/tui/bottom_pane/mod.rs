@@ -3589,7 +3589,10 @@ impl BottomPane {
                 // A detail already has a live parent. Esc reveals it without
                 // reloading. A committed Work action leaves both panels.
                 outcome.reopen = None;
-                if matches!(outcome.result, Some(view::ViewResult::WorkAction { .. })) {
+                if matches!(
+                    outcome.result,
+                    Some(view::ViewResult::WorkAction { .. } | view::ViewResult::InsertCommand(_))
+                ) {
                     self.pop_active_view_at(now);
                 }
             }

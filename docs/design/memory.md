@@ -51,8 +51,9 @@ For a forbidden write, the tool reports a recognized sensitivity-filter or
 access denial using a stable category. Unknown backend reasons remain unknown.
 Mutation receipts omit free-form backend text and do not distinguish creation
 from deduplication. A write receipt alone cannot prove session ownership.
-`astra memory forget <id> --if-session-id <session>` performs an authorized
-read and requires an exact ID and session match before sending a purge.
+Both `astra memory forget` and `/memory forget` accept `--if-session-id <session>`.
+This option requires an authorized read and an exact ID and session match
+before sending a purge. The read and purge are separate requests.
 
 ## Loading policy
 
@@ -148,9 +149,10 @@ to a non-working type skips working-memory reconciliation. Both the terminal
 and the CLI support this filter, for example `/memory search --type profile review`
 or `astra memory search --type profile review`.
 
-In the terminal, submit `/memory list --type` or `/memory search --type` to
-choose a type and fill the command. The list shows content first with type,
-date and tags below. Filter locally by typing and open a row for the full ID.
+In the terminal, open `/memory` and press Tab to search, organize the chat
+or choose a type. Enter fills the composer for review. The list shows content
+first with type, date and tags below. Type to filter this page. Open a row
+to see its full ID and press Delete to prepare a deletion for review.
 
 Start a durable note with its topic and scope so the preview is useful.
 Preserve why a decision was made. The `scope` filter applies to recall.
@@ -194,11 +196,12 @@ A forget call takes exactly one of `memory_id`, `memory_ids` or `selection_id`.
 After the safety snapshot, the tool rechecks the selection and its IDs in the
 same critical section that retires affected selections. Corrections and deletes
 via the tool or HTTP proxy retire matching selections across the owner's
-sessions in this process, both at dispatch and when the request ends, including
-on cancellation. This also invalidates in-flight recalls. Query mutations
-retire all of the owner's selections. A lost, malformed or incomplete write receipt leaves the
-outcome unknown, even when the service returned HTTP success. Verify before
-retrying.
+sessions in this process at dispatch. Query mutations retire all of the owner's
+selections. Reads overlapping a write for the same owner still return content
+but cannot publish a deletion selection. New reads can publish one after the
+last overlapping write finishes or is cancelled. A lost, malformed or
+incomplete write receipt leaves the outcome unknown, even when the service
+returned HTTP success. Verify before retrying.
 Use the new ID or recall again before a destructive follow-up. A later tool's
 success does not establish usefulness, so it does not generate feedback. Explicit
 feedback remains available. The selection is bounded process-local state; after

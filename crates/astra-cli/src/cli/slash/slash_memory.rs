@@ -51,16 +51,7 @@ pub(crate) async fn execute_memory_command(
             print_memory_detail_value(&memory);
         }
         MemorySubcommand::Forget(args) => {
-            if let Some(session) = &args.if_session_id {
-                let record = load_memory_detail(api, token, &args.memory_id).await?;
-                if session.trim().is_empty() || record["session_id"].as_str() != Some(session) {
-                    return Err("Memory session does not match. Nothing was deleted.".into());
-                }
-            }
-            eprintln!(
-                "{}",
-                forget_memory(api, token, &args.memory_id, args.reason.as_deref()).await?
-            );
+            eprintln!("{}", forget_memory(api, token, &args).await?);
         }
         MemorySubcommand::Search(args) => {
             let top_k = astra_config::runtime_config::RuntimeConfig::load()
@@ -115,10 +106,18 @@ pub(crate) async fn load_memory_health(
 pub(crate) async fn forget_memory(
     api: &astra_thin_client::ThinClient,
     token: &str,
-    memory_id: &str,
-    reason: Option<&str>,
+    args: &crate::cli::cli_config::cli_args::MemoryForgetArgs,
 ) -> Result<String, String> {
-    let reason = reason
+    if let Some(session) = &args.if_session_id {
+        let record = load_memory_detail(api, token, &args.memory_id).await?;
+        if session.trim().is_empty() || record["session_id"].as_str() != Some(session) {
+            return Err("Memory session does not match. Nothing was deleted.".into());
+        }
+    }
+    let memory_id = &args.memory_id;
+    let reason = args
+        .reason
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("user requested memory deletion");
@@ -169,10 +168,13 @@ pub(crate) async fn load_memory_list(
 // ──────────────────────────────────────────────────────────────────────────────
 
 pub(crate) fn memory_result_id(m: &serde_json::Value) -> Option<&str> {
-    m.get("id")
-        .or_else(|| m.get("memory_id"))
-        .and_then(|v| v.as_str())
-        .filter(|id| !id.trim().is_empty())
+    let id = match (m.get("memory_id"), m.get("id")) {
+        (Some(primary), Some(alias)) if primary != alias => return None,
+        (Some(value), _) | (_, Some(value)) => value.as_str()?,
+        _ => return None,
+    };
+    astra_memoria::validate_memory_id(id).ok()?;
+    (!id.contains(char::is_control)).then_some(id)
 }
 
 /// Build a short one-line display string for a raw memory JSON object.
@@ -473,7 +475,14 @@ mod tests {
             memory_result_id(&serde_json::json!({"memory_id": "mem-2"})),
             Some("mem-2")
         );
-        assert_eq!(memory_result_id(&serde_json::json!({"id": ""})), None);
+        for record in [
+            serde_json::json!({"id": ""}),
+            serde_json::json!({"memory_id": " a "}),
+            serde_json::json!({"memory_id": "a", "id": "b"}),
+            serde_json::json!({"memory_id": "a\nb"}),
+        ] {
+            assert_eq!(memory_result_id(&record), None);
+        }
     }
 
     #[test]
@@ -573,9 +582,17 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let error = super::forget_memory(&api, "owner-token", "record-1", Some("outdated"))
-            .await
-            .unwrap_err();
+        let error = super::forget_memory(
+            &api,
+            "owner-token",
+            &crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                memory_id: "record-1".into(),
+                reason: Some("outdated".into()),
+                if_session_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
         assert!(error.contains("not confirmed"), "{error}");
     }
 }

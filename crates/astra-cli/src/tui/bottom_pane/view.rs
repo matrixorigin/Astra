@@ -43,6 +43,7 @@ pub(crate) enum ViewResult {
         confirmed: bool,
     },
     Memory(MemorySelection),
+    MemoryActions,
     /// Select a durable Work from the owner catalog for read-only observation.
     /// This carries canonical ids rather than a rendered row label so a
     /// filtered picker cannot attach the wrong Work.

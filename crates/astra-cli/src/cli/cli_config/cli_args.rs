@@ -607,7 +607,7 @@ pub(crate) struct MemoryShowArgs {
     pub memory_id: String,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemoryForgetArgs {
     /// Memory id to delete.
     pub memory_id: String,

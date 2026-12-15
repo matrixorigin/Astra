@@ -3212,6 +3212,15 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     let home = tempfile::tempdir().unwrap();
     seed_trusted_workspace(home.path());
     let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/memory/list"))
+        .and(query_param_is_missing("memory_type"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items":[{"memory_id":"first","memory_type":"profile","content":"initial preference"}],"next_cursor":null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     // Returning from details keeps the page and does not refetch it.
     for (cursor, items, next) in [
         (
@@ -3243,7 +3252,7 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
     Mock::given(method("POST"))
         .and(path("/memory/purge"))
         .and(body_json(
-            serde_json::json!({"memory_ids":[CURSOR], "reason":"outdated"}),
+            serde_json::json!({"memory_ids":["older"], "reason":"outdated"}),
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "status":"completed", "deleted_count":1, "unresolved_count":0
@@ -3253,8 +3262,11 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
         .await;
     let mut astra = PtyAstra::spawn(home.path(), &server.uri());
     astra.wait_for("Message Astra", Duration::from_secs(15));
-    astra.paste_and_submit("/memory list --type");
-    astra.wait_for("Choose a type", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory");
+    astra.wait_for("initial preference", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Tab actions", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\t");
+    astra.wait_for("Actions and types", UI_TRANSITION_TIMEOUT);
     astra.wait_for("Workflows and conventions", UI_TRANSITION_TIMEOUT);
     astra.write(b"working");
     astra.write(b"\r");
@@ -3283,9 +3295,11 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
             .iter()
             .all(|request| request.url.path() != "/memory/search")
     );
-    astra.write(b"\x1b");
-    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
-    astra.paste_and_submit(&format!("/memory forget {CURSOR} --reason outdated"));
+    astra.write(b"\r");
+    astra.wait_for("Memory detail", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[3~");
+    astra.wait_for("/memory forget older", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("--reason outdated");
     astra.wait_for("Forgot memory", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
@@ -3315,9 +3329,9 @@ async fn memory_commands_show_exact_details_and_report_unconfirmed_deletion() {
         .and(path("/memory/expand/record-1"))
         .and(header("authorization", "Bearer pty-journey-token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "memory_id":"record-1", "content":"A durable user preference"
+            "memory_id":"record-1", "session_id":"different", "content":"A durable user preference"
         })))
-        .expect(1)
+        .expect(2)
         .mount(&server)
         .await;
     Mock::given(method("POST"))
@@ -3338,11 +3352,23 @@ async fn memory_commands_show_exact_details_and_report_unconfirmed_deletion() {
     astra.wait_for("Total records: 5", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b");
     astra.wait_for_absent("Memory Health", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/memory forget record-1 --if-session-id expected");
+    astra.wait_for("Nothing was deleted", UI_TRANSITION_TIMEOUT);
     astra.paste_and_submit("/memory show record-1");
     astra.wait_for("A durable user preference", UI_TRANSITION_TIMEOUT);
-    astra.write(b"\x1b");
-    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
-    astra.paste_and_submit("/memory forget record-1 --reason outdated");
+    astra.write(b"\x1b[3~");
+    astra.wait_for_screen("review deletion draft", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("/memory forget record-1") && !screen.contains("Memory detail")
+    });
+    assert!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.url.path() != "/memory/purge")
+    );
+    astra.paste_and_submit("--reason outdated");
     astra.wait_for("not confirmed", UI_TRANSITION_TIMEOUT);
     assert!(!astra.current_screen().contains("Forgot memory record-1"));
     astra.paste_and_submit("/exit");

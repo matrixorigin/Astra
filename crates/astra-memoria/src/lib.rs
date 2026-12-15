@@ -800,7 +800,14 @@ impl SessionRuntimeState {
 /// observing a particular shutdown path.
 #[derive(Debug, Default)]
 pub struct MemoriaRuntimeState {
-    sessions: RwLock<HashMap<String, SessionRuntimeState>>,
+    inner: RwLock<RecallState>,
+}
+
+#[derive(Debug, Default)]
+struct RecallState {
+    sessions: HashMap<String, SessionRuntimeState>,
+    // Only live writes have entries. Overlapping requests can finish in any order.
+    writers: HashMap<Option<String>, usize>,
 }
 
 impl MemoriaRuntimeState {
@@ -858,11 +865,14 @@ impl MemoriaRuntimeState {
     /// to complete this invocation; late completions after reset are ignored.
     pub fn begin_recall(&self, session_id: &str, owner: Option<&str>) -> Option<String> {
         let session_id = Self::session_key(session_id)?;
-        let mut sessions = self.sessions.write().ok()?;
-        let state = Self::session_mut(&mut sessions, session_id, Instant::now());
+        let mut inner = self.inner.write().ok()?;
+        let owner = owner.map(str::to_owned);
+        let writing = inner.writers.contains_key(&owner);
+        let state = Self::session_mut(&mut inner.sessions, session_id, Instant::now());
         let token = uuid::Uuid::now_v7().to_string();
         state.latest_recall = None;
-        state.active_recall = Some((token.clone(), owner.map(str::to_owned)));
+        // Keep the read result, but never publish a selection for a racing read.
+        state.active_recall = (!writing).then(|| (token.clone(), owner));
         state
             .in_flight_recall_tokens
             .insert(token.clone(), Instant::now());
@@ -914,10 +924,10 @@ impl MemoriaRuntimeState {
             .filter(|id| unique.insert(id.clone()))
             .take(MAX_RECALL_IDS_PER_SNAPSHOT)
             .collect::<Vec<_>>();
-        let Ok(mut sessions) = self.sessions.write() else {
+        let Ok(mut inner) = self.inner.write() else {
             return;
         };
-        let Some(state) = sessions.get_mut(session_id) else {
+        let Some(state) = inner.sessions.get_mut(session_id) else {
             return;
         };
         state.last_touched = Instant::now();
@@ -940,7 +950,7 @@ impl MemoriaRuntimeState {
         }
         if memory_ids.is_empty() || !owns_latest {
             if state.is_empty() {
-                sessions.remove(session_id);
+                inner.sessions.remove(session_id);
             }
             return;
         }
@@ -963,12 +973,12 @@ impl MemoriaRuntimeState {
     /// Process-local bounds, idle expiry, reset, or a new recall can remove it.
     pub fn latest_recall(&self, session_id: &str) -> Option<RecallSnapshot> {
         let session_id = Self::session_key(session_id)?;
-        let Ok(mut sessions) = self.sessions.write() else {
+        let Ok(mut inner) = self.inner.write() else {
             return None;
         };
         let now = Instant::now();
-        Self::prune_idle_sessions(&mut sessions, now);
-        let state = sessions.get_mut(session_id)?;
+        Self::prune_idle_sessions(&mut inner.sessions, now);
+        let state = inner.sessions.get_mut(session_id)?;
         state.last_touched = now;
         state.latest_recall.clone()
     }
@@ -984,46 +994,28 @@ impl MemoriaRuntimeState {
     ) -> Result<impl Drop + 'a, &'static str> {
         struct Mutation<'a> {
             state: &'a MemoriaRuntimeState,
-            owner: Option<&'a str>,
-            targets: HashSet<&'a str>,
-        }
-        impl Mutation<'_> {
-            fn retire(&self, sessions: &mut HashMap<String, SessionRuntimeState>) {
-                for state in sessions.values_mut() {
-                    if state
-                        .active_recall
-                        .as_ref()
-                        .is_some_and(|(_, pending)| pending.as_deref() == self.owner)
-                    {
-                        state.active_recall = None;
-                    }
-                    if state.latest_recall.as_ref().is_some_and(|selection| {
-                        selection.user_id.as_deref() == self.owner
-                            && (self.targets.is_empty()
-                                || selection
-                                    .memory_ids
-                                    .iter()
-                                    .any(|id| self.targets.contains(id.as_str())))
-                    }) {
-                        state.latest_recall = None;
-                    }
-                }
-            }
+            owner: Option<String>,
         }
         impl Drop for Mutation<'_> {
             fn drop(&mut self) {
-                if let Ok(mut sessions) = self.state.sessions.write() {
-                    self.retire(&mut sessions);
+                if let Ok(mut inner) = self.state.inner.write()
+                    && let Some(count) = inner.writers.get_mut(&self.owner)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        inner.writers.remove(&self.owner);
+                    }
                 }
             }
         }
-        let affected = targets.iter().map(String::as_str).collect();
-        let mut sessions = self
-            .sessions
+        let affected: HashSet<_> = targets.iter().map(String::as_str).collect();
+        let mut inner = self
+            .inner
             .write()
             .map_err(|_| "Memory selections unavailable.")?;
         if let Some(selected) = selected
-            && !sessions
+            && !inner
+                .sessions
                 .get(&selected.session_id)
                 .and_then(|state| state.latest_recall.as_ref())
                 .is_some_and(|current| {
@@ -1037,12 +1029,28 @@ impl MemoriaRuntimeState {
                 "The memory selection is no longer available. Recall again before deleting.",
             );
         }
-        let mutation = Mutation {
-            state: self,
-            owner,
-            targets: affected,
-        };
-        mutation.retire(&mut sessions);
+        for state in inner.sessions.values_mut() {
+            if state
+                .active_recall
+                .as_ref()
+                .is_some_and(|(_, pending)| pending.as_deref() == owner)
+            {
+                state.active_recall = None;
+            }
+            if state.latest_recall.as_ref().is_some_and(|selection| {
+                selection.user_id.as_deref() == owner
+                    && (affected.is_empty()
+                        || selection
+                            .memory_ids
+                            .iter()
+                            .any(|id| affected.contains(id.as_str())))
+            }) {
+                state.latest_recall = None;
+            }
+        }
+        let owner = owner.map(str::to_owned);
+        *inner.writers.entry(owner.clone()).or_default() += 1;
+        let mutation = Mutation { state: self, owner };
         Ok(mutation)
     }
 
@@ -1050,12 +1058,12 @@ impl MemoriaRuntimeState {
         let Some(session_id) = Self::session_key(session_id) else {
             return 0;
         };
-        let Ok(mut sessions) = self.sessions.write() else {
+        let Ok(mut inner) = self.inner.write() else {
             return 0;
         };
         let now = Instant::now();
-        Self::prune_idle_sessions(&mut sessions, now);
-        let Some(state) = sessions.get_mut(session_id) else {
+        Self::prune_idle_sessions(&mut inner.sessions, now);
+        let Some(state) = inner.sessions.get_mut(session_id) else {
             return 0;
         };
         state.last_touched = now;
@@ -1066,8 +1074,8 @@ impl MemoriaRuntimeState {
         let Some(session_id) = Self::session_key(session_id) else {
             return;
         };
-        if let Ok(mut sessions) = self.sessions.write() {
-            sessions.remove(session_id);
+        if let Ok(mut inner) = self.inner.write() {
+            inner.sessions.remove(session_id);
         }
     }
 }
@@ -1473,8 +1481,17 @@ mod tests {
         let correction = state.begin_mutation(Some("alice"), &ids, None).unwrap();
         assert!(state.latest_recall("s").is_none());
         state.record_recall_for_producer("racing", Some("alice"), "test", 1, vec!["a".into()]);
-        let during = state.begin_recall("during", Some("alice")).unwrap();
+        assert!(state.latest_recall("racing").is_none());
+        let second = state.begin_mutation(Some("alice"), &ids, None).unwrap();
         drop(correction);
+        state.record_recall_for_producer("racing", Some("alice"), "test", 2, ids.to_vec());
+        assert!(state.latest_recall("racing").is_none());
+        state.record_recall_for_producer("bob-read", Some("bob"), "test", 2, ids.to_vec());
+        assert!(state.latest_recall("bob-read").is_some());
+        let during = state.begin_recall("during", Some("alice")).unwrap();
+        drop(second);
+        state.record_recall_for_producer("after", Some("alice"), "test", 3, ids.to_vec());
+        assert!(state.latest_recall("after").is_some());
         state.complete_recall_for_producer(
             "during",
             Some("alice"),
@@ -1621,7 +1638,7 @@ mod tests {
                 vec!["m".into()],
             );
         }
-        assert!(state.sessions.read().unwrap().len() <= MAX_RUNTIME_SESSIONS);
+        assert!(state.inner.read().unwrap().sessions.len() <= MAX_RUNTIME_SESSIONS);
         assert!(
             state
                 .latest_recall(&format!("session-{}", MAX_RUNTIME_SESSIONS + 7))
@@ -1638,7 +1655,8 @@ mod tests {
             .checked_sub(RUNTIME_SESSION_IDLE_TTL + Duration::from_secs(1))
             .expect("representable test instant");
         {
-            let mut sessions = state.sessions.write().unwrap();
+            let mut inner = state.inner.write().unwrap();
+            let sessions = &mut inner.sessions;
             let session = sessions.get_mut("active").unwrap();
             session.latest_recall.as_mut().unwrap().at = expired_at;
             session.last_touched = Instant::now();
