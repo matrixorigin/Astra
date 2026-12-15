@@ -40,7 +40,7 @@ pub fn supervise(_executable: &Path, _args: &[String], _root: &Path) -> i32 {
 pub fn management_exit_code(args: &[String], _root: &Path) -> Option<i32> {
     if matches!(
         args.first().map(String::as_str),
-        Some("status" | "stop" | "logs")
+        Some("list" | "status" | "stop" | "logs")
     ) {
         eprintln!(
             "Error: managed background Edge commands are not supported on this platform; run Edge in a foreground terminal"
@@ -200,8 +200,8 @@ pub fn readiness_abandoned() -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn management_commands_fail_instead_of_falling_through_to_foreground() {
-        for command in ["status", "stop", "logs"] {
+    fn windows_foreground_edge_rejects_management_commands() {
+        for command in ["list", "status", "stop", "logs"] {
             let args = vec![command.to_string()];
             assert_eq!(
                 super::management_exit_code(&args, std::path::Path::new("unused")),

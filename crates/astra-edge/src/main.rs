@@ -43,6 +43,10 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+#[cfg(not(unix))]
+const MANAGED_RUNNER_HELP: &str = "Edge runs in the foreground only on this platform.";
+
+#[cfg(unix)]
 const MANAGED_RUNNER_HELP: &str = "\
 Managed Runner commands:
   list     List local Runner records
@@ -3486,6 +3490,15 @@ mod tests {
                 .iter()
                 .any(|name| name.as_str() == Some("bash"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_foreground_edge_help_describes_supported_mode() {
+        use clap::CommandFactory;
+        let help = Args::command().render_long_help().to_string();
+        assert!(help.contains("foreground only"));
+        assert!(!help.contains("Managed Runner commands"));
     }
 
     #[cfg(windows)]
