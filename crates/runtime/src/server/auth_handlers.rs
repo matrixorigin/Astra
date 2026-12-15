@@ -374,7 +374,7 @@ async fn memory_proxy_call_for_user(
     let write_only = authority.write_only();
     let receipt_args = write_only.then(|| body.clone());
     // Only the authenticated owner and route-resolved IDs define the mutation.
-    let _mutation = if matches!(operation, MemoryAction::Update | MemoryAction::Forget) {
+    let _mutation = if astra_tools::memoria::changes_memory_records(operation.as_str()) {
         Some(
             astra_memoria::memoria_runtime_state()
                 .begin_mutation(Some(user_id), mutation_ids, None)
@@ -400,6 +400,17 @@ async fn memory_proxy_call_for_user(
                 );
                 map_memoria_forward_error(MemoriaForwardError::Backend(error))
             })?;
+    // Preserve the expand contract without forwarding retired content.
+    if operation == MemoryAction::Expand
+        && status == StatusCode::OK
+        && response["is_active"] == false
+        && response["error"].is_null()
+    {
+        return Ok(Json(Value::Null));
+    }
+    if !requires_write {
+        require_completed_memory_read(status, &response)?;
+    }
     if write_only || (requires_write && status == StatusCode::ACCEPTED) {
         let receipt = astra_tools::memoria::memory_write_receipt(
             operation.as_str(),
@@ -446,8 +457,8 @@ async fn memory_proxy_call_for_user(
             )
             .await
             {
-                Ok((_, working)) => {
-                    if working.get("error").is_some_and(|error| !error.is_null()) {
+                Ok((status, working)) => {
+                    if require_completed_memory_read(status, &working).is_err() {
                         astra_memoria::note_strict_recall_working_unavailable(&mut response);
                     } else if let Err(error) =
                         astra_memoria::validate_strict_recall_payload(&working, scope)
@@ -1042,22 +1053,14 @@ pub(super) async fn memory_proxy_list_handler(
         }
         request["cursor"] = Value::String(cursor);
     }
-    let page = memoria_management_proxy_call(
+    memoria_management_proxy_call(
         &state,
         &headers,
         reqwest::Method::GET,
         "/v1/memories",
         Some(request),
     )
-    .await?;
-    // Validate before the thin client's typed page drops envelope fields.
-    if !astra_memoria::usable_read(&page.0) {
-        return Err(error_response(
-            StatusCode::BAD_GATEWAY,
-            "Memory list was not confirmed",
-        ));
-    }
-    Ok(page)
+    .await
 }
 
 pub(super) async fn memory_proxy_search_handler(
@@ -1236,6 +1239,21 @@ pub(super) async fn memory_proxy_reflect_handler(
     .await
 }
 
+// The proxy returns JSON with HTTP 200. Do not erase a pending or partial
+// upstream status, or let a typed client discard a negative envelope.
+fn require_completed_memory_read(
+    status: StatusCode,
+    response: &Value,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if status != StatusCode::OK || !astra_memoria::usable_read(response) {
+        return Err(error_response(
+            StatusCode::BAD_GATEWAY,
+            "Memory service did not return a completed read",
+        ));
+    }
+    Ok(())
+}
+
 async fn memoria_management_proxy_call(
     state: &AppState,
     headers: &HeaderMap,
@@ -1249,6 +1267,17 @@ async fn memoria_management_proxy_call(
         resolve_memoria_user_authority(state, &principal, None, !requires_write, requires_write)
             .await
             .map_err(map_memoria_forward_error)?;
+    // Rollbacks, branch changes and governance can replace records without
+    // naming them. Creating the pre-write snapshot must preserve the selection.
+    let _mutation = if requires_write && endpoint != "/v1/snapshots" {
+        Some(
+            astra_memoria::memoria_runtime_state()
+                .begin_mutation(Some(&principal.user.user_id), &[], None)
+                .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, error))?,
+        )
+    } else {
+        None
+    };
     let (status, response) = forward_memoria_with_authority(
         state,
         &authority,
@@ -1271,6 +1300,9 @@ async fn memoria_management_proxy_call(
         );
         map_memoria_forward_error(MemoriaForwardError::Backend(error))
     })?;
+    if !requires_write && endpoint == "/v1/memories" {
+        require_completed_memory_read(status, &response)?;
+    }
     Ok(Json(if authority.write_only() {
         astra_tools::memoria::memory_management_receipt(status, &response)
             .map_err(|error| error_response(StatusCode::BAD_GATEWAY, error))?
@@ -1465,6 +1497,7 @@ mod tests {
         apply_memory_proxy_identity, encode_memoria_memory_id, exact_memory_ids_for_user_purge,
         is_strict_session_recall, memory_access_for_scopes, memory_proxy_scope,
         normalize_exact_memory_purge_receipt, parse_memoria_forward_status,
+        require_completed_memory_read,
     };
     use axum::http::StatusCode;
     use serde_json::json;
@@ -1665,7 +1698,7 @@ mod tests {
             super::strict_working_list_request(&request, "owner", "session-7").unwrap();
         assert_eq!(limit, 100);
         assert_eq!(list["limit"], 50);
-        let mut ranked = json!({"items": (0..80).map(|id| json!({"memory_id":format!("ranked-{id}")})).collect::<Vec<_>>()});
+        let mut ranked = json!({"items": (0..80).map(|id| json!({"memory_id":format!("ranked-{id}"),"content":"ranked fact"})).collect::<Vec<_>>()});
         let working = json!({"items":[{"memory_id":"new-working", "memory_type":"working", "content":"new fact"}]});
         assert!(astra_memoria::merge_strict_recall_working_memory(
             &mut ranked,
@@ -1682,6 +1715,7 @@ mod tests {
         let mut response = json!({
             "items": [{
                 "memory_id": "existing",
+                "content": "existing fact",
                 "memory_type": "episodic",
                 "user_id": "user-3",
                 "session_id": "session-7"
@@ -1771,6 +1805,19 @@ mod tests {
         assert_eq!(receipt["status"], "completed");
         assert!(receipt["warning"].is_string());
         assert!(!receipt.to_string().contains("private backend detail"));
+    }
+
+    #[test]
+    fn memory_proxy_does_not_turn_incomplete_reads_into_success() {
+        let page = json!({"items":[], "next_cursor":null});
+        assert!(require_completed_memory_read(StatusCode::OK, &page).is_ok());
+        for status in [StatusCode::ACCEPTED, StatusCode::PARTIAL_CONTENT] {
+            assert!(require_completed_memory_read(status, &page).is_err());
+        }
+        assert!(
+            require_completed_memory_read(StatusCode::OK, &json!({"skipped":true,"items":[]}))
+                .is_err()
+        );
     }
 
     #[test]

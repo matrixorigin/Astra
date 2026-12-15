@@ -3347,20 +3347,30 @@ async fn memory_empty_pages_keep_actions_and_distinguish_service_failure() {
         .expect(1)
         .mount(&server)
         .await;
-    {
-        let _mixed = Mock::given(method("GET"))
+    for (row, reason) in [
+        (
+            serde_json::json!({"memory_id":"other","memory_type":"procedural","content":"unexpected long-term note"}),
+            "unexpected type",
+        ),
+        (
+            serde_json::json!({"memory_id":"blank","memory_type":"working","content":"  "}),
+            "without content",
+        ),
+    ] {
+        let _page = Mock::given(method("GET"))
             .and(path("/memory/list"))
             .and(wiremock::matchers::query_param("memory_type", "working"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "items":[{"memory_id":"other","memory_type":"procedural","content":"unexpected long-term note"}],
-                "next_cursor":null
+                "items":[row], "next_cursor":null
             })))
             .expect(1)
             .mount_as_scoped(&server)
             .await;
         astra.paste_and_submit("/memory list --type working");
-        astra.wait_for("unexpected type", UI_TRANSITION_TIMEOUT);
-        assert!(!astra.current_screen().contains("unexpected long-term note"));
+        astra.wait_for(reason, UI_TRANSITION_TIMEOUT);
+        let screen = astra.current_screen();
+        assert!(!screen.contains("unexpected long-term note"));
+        assert!(!screen.contains("Memory — 1 result"));
     }
     astra.paste_and_submit("/memory search missing");
     astra.wait_for("No matching memories", UI_TRANSITION_TIMEOUT);

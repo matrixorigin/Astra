@@ -149,14 +149,14 @@ impl HttpMemoriaPort {
                     .send()
                     .await
                     .map_err(|e| format!("Memoria typed list failed: {e}"))?;
-                if !resp.status().is_success() {
+                if resp.status() != reqwest::StatusCode::OK {
                     return Err(self.status_error("typed list", resp.status()).into());
                 }
                 let data: Value = resp
                     .json()
                     .await
                     .map_err(|e| format!("Memoria typed list parse failed: {e}"))?;
-                let page = parse_strict_retrieved_memories(&data, &scope)?;
+                let page = parse_retrieved_memories(&data, Some(&scope))?;
                 if page.len() > remaining.min(500) {
                     return Err("Memoria typed list exceeded its requested page limit".into());
                 }
@@ -552,58 +552,26 @@ impl MemoriaPort for UserScopedMemoriaPort {
     }
 }
 
-fn parse_retrieved_memories(data: &Value) -> Vec<MemoriaMemory> {
-    let Some(arr) = data
-        .get("memories")
-        .and_then(Value::as_array)
-        .or_else(|| data.as_array())
-    else {
-        return Vec::new();
-    };
-
-    let mut memories = Vec::with_capacity(arr.len());
-    let mut dropped = 0usize;
-    let mut first_error = None;
-
-    for (index, value) in arr.iter().enumerate() {
-        match serde_json::from_value::<MemoriaMemory>(value.clone()) {
-            Ok(memory) => memories.push(memory),
-            Err(err) => {
-                dropped += 1;
-                if first_error.is_none() {
-                    first_error = Some(format!("index {index}: {err}"));
-                }
-            }
-        }
-    }
-
-    if dropped > 0 {
-        tracing::warn!(
-            target: "astra_runtime::memoria_compact",
-            parsed = memories.len(),
-            dropped,
-            first_error = first_error.as_deref().unwrap_or("unknown"),
-            "discarded malformed Memoria retrieve entries"
-        );
-    }
-
-    memories
-}
-
-fn parse_strict_retrieved_memories(
+fn parse_retrieved_memories(
     data: &Value,
-    scope: &astra_memoria::MemoryScope,
+    scope: Option<&astra_memoria::MemoryScope>,
 ) -> Result<Vec<MemoriaMemory>, String> {
-    let entries = astra_memoria::validate_strict_recall_payload(data, scope)?;
+    let entries = match scope {
+        Some(scope) => astra_memoria::validate_strict_recall_payload(data, scope)?,
+        None => astra_memoria::strict_recall_entries(data)?,
+    };
+    astra_memoria::validate_memory_rows(entries)?;
     let memories = entries
         .iter()
         .enumerate()
         .map(|(index, value)| {
             serde_json::from_value::<MemoriaMemory>(value.clone())
-                .map_err(|error| format!("invalid strict Memoria retrieve item {index}: {error}"))
+                .map_err(|error| format!("invalid Memoria retrieve item {index}: {error}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    astra_memoria::validate_strict_memories(&memories, scope)?;
+    if let Some(scope) = scope {
+        astra_memoria::validate_strict_memories(&memories, scope)?;
+    }
     Ok(memories)
 }
 
@@ -681,7 +649,7 @@ impl MemoriaPort for HttpMemoriaPort {
             .await
             .map_err(|e| format!("Memoria retrieve failed: {e}"))?;
 
-        if !resp.status().is_success() {
+        if resp.status() != reqwest::StatusCode::OK {
             return Err(self.status_error("retrieve", resp.status()).into());
         }
 
@@ -690,10 +658,7 @@ impl MemoriaPort for HttpMemoriaPort {
             .await
             .map_err(|e| format!("Memoria retrieve parse failed: {e}"))?;
 
-        match strict_scope.as_ref() {
-            Some(scope) => parse_strict_retrieved_memories(&data, scope).map_err(Into::into),
-            None => Ok(parse_retrieved_memories(&data)),
-        }
+        parse_retrieved_memories(&data, strict_scope.as_ref()).map_err(Into::into)
     }
 
     async fn retrieve_scoped_typed(
@@ -1064,25 +1029,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_retrieved_memories_skips_and_reports_malformed_entries() {
-        let data = json!({
-            "memories": [
-                {
-                    "memory_id": "m1",
-                    "content": "working memory",
-                    "memory_type": "working",
-                    "retrieval_score": 0.9
-                },
-                {
-                    "memory_id": "m2",
-                    "content": "missing type"
-                }
-            ]
-        });
-
-        let memories = parse_retrieved_memories(&data);
-        assert_eq!(memories.len(), 1);
-        assert_eq!(memories[0].memory_id, "m1");
+    fn retrieve_never_turns_incomplete_evidence_into_a_partial_or_empty_result() {
+        let row = json!({"memory_id":"a","content":"first","memory_type":"working"});
+        for data in [
+            json!({"skipped":true,"memories":[]}),
+            json!([row, {"memory_id":"b","content":"missing type"}]),
+            json!([row, {"memory_id":"a","content":"second","memory_type":"working"}]),
+        ] {
+            assert!(parse_retrieved_memories(&data, None).is_err());
+        }
     }
 
     #[test]
@@ -1104,7 +1059,7 @@ mod tests {
             }]}),
             json!({"results": {"invalid": "collection"}}),
         ] {
-            let error = parse_strict_retrieved_memories(&data, &scope)
+            let error = parse_retrieved_memories(&data, Some(&scope))
                 .expect_err("strict retrieve must fail as one atomic response");
             assert!(!error.contains("must not surface"));
         }

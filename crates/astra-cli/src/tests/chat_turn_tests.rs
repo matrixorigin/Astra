@@ -147,6 +147,31 @@ async fn memory_command_forwards_list_options_and_reports_show_and_forget_failur
             .contains("unexpected type")
     );
 
+    for (page, reason) in [
+        (
+            json!({"items":[{"memory_id":"m"}],"next_cursor":null}),
+            "without content",
+        ),
+        (
+            json!({"items":[],"next_cursor":null,"skipped":true}),
+            "not confirmed",
+        ),
+    ] {
+        let _page = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(query_param("limit", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        assert!(
+            invoke(&["list", "--limit", "2"])
+                .await
+                .unwrap_err()
+                .contains(reason)
+        );
+    }
+
     for (id, body) in [
         (
             "known",
@@ -266,6 +291,14 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
                 "memory_id":"m","memory_type":"profile","content":"stale","is_active":false
             }])),
             Some("inactive or unconfirmed"),
+        ),
+        (
+            "conflict",
+            ResponseTemplate::new(200).set_body_json(json!([
+                {"memory_id":"m","memory_type":"profile","content":"old"},
+                {"memory_id":"m","memory_type":"profile","content":"new"}
+            ])),
+            Some("conflicting versions"),
         ),
         (
             "wrong type",

@@ -210,6 +210,10 @@ pub fn merge_strict_recall_working_memory(
     let Some(destination) = strict_recall_entries_mut(payload) else {
         return false;
     };
+    // Never let a merge silently pick one of two conflicting ranked rows.
+    if validate_memory_rows(destination).is_err() {
+        return false;
+    }
     let Ok(candidates) = strict_recall_entries(working_payload) else {
         return note_strict_recall_working_unavailable(payload);
     };
@@ -391,6 +395,7 @@ fn set_strict_recall_notice(payload: &mut Value, notice: Value) -> bool {
 /// inactive row cannot supply current evidence, even on HTTP success.
 pub fn usable_read(value: &Value) -> bool {
     value.get("error").is_none_or(Value::is_null)
+        && value.get("skipped").is_none_or(|v| v == false)
         && value.get("success").is_none_or(|v| v == true)
         && value.get("is_active").is_none_or(|v| v == true)
         && value
@@ -398,7 +403,45 @@ pub fn usable_read(value: &Value) -> bool {
             .is_none_or(|v| matches!(v.as_str(), Some("ok" | "success" | "completed")))
 }
 
-fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
+pub fn memory_result_id(m: &Value) -> Option<&str> {
+    let id = match (m.get("memory_id"), m.get("id")) {
+        (Some(primary), Some(alias)) if primary != alias => return None,
+        (Some(value), _) | (_, Some(value)) => value.as_str()?,
+        _ => return None,
+    };
+    validate_memory_id(id).ok()?;
+    (!id.contains(char::is_control)).then_some(id)
+}
+
+/// Validate the complete result before deduplication, previews or user actions.
+/// Ranking fields may differ between hits. The same ID must describe one note.
+pub fn validate_memory_rows(rows: &[Value]) -> Result<(), &'static str> {
+    let mut seen = HashMap::new();
+    for row in rows {
+        if !usable_read(row) {
+            return Err(
+                "Memory service returned an inactive or unconfirmed record. Refresh before continuing.",
+            );
+        }
+        let id =
+            memory_result_id(row).ok_or("Memory service returned a record without a valid ID.")?;
+        let content = row["content"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Memory service returned a record without content.")?;
+        let note = (content, &row["memory_type"]);
+        if rows.len() > 1 && seen.insert(id, note).is_some_and(|prior| prior != note) {
+            return Err(
+                "Memory service returned conflicting versions of the same record. Refresh before continuing.",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check the response envelope and row status. Session reads must also
+/// establish ownership through `validate_strict_recall_payload`.
+pub fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
     let entries = match payload {
         Value::Array(entries) => Some(entries),
         Value::Object(object) => {
@@ -1044,7 +1087,7 @@ impl MemoriaRuntimeState {
     }
 
     /// Check a selection and retire affected reads in one critical section.
-    /// Empty targets mean a query mutation with no known previous identity.
+    /// Empty targets retire the owner’s selections when old IDs are unknown.
     /// No lock is held during I/O. Drop also covers cancellation and lost replies.
     pub fn begin_mutation<'a>(
         &'a self,
@@ -1297,6 +1340,7 @@ mod tests {
         let mut response = json!({
             "items": [{
                 "memory_id": "episodic-1",
+                "content": "ranked",
                 "memory_type": "episodic",
                 "user_id": "user-1",
                 "session_id": "session-1"
@@ -1353,7 +1397,8 @@ mod tests {
 
     #[test]
     fn strict_recall_reports_unranked_and_incomplete_working_results() {
-        let mut response = json!([{"memory_id":"ranked", "memory_type":"episodic"}]);
+        let mut response =
+            json!([{"memory_id":"ranked", "memory_type":"episodic", "content":"ranked"}]);
         let working = json!({"items":[
             {"memory_id":"recent", "memory_type":"working", "content":"recent fact"},
             {"memory_id":"extra", "memory_type":"working", "content":"extra fact"}
@@ -1374,7 +1419,7 @@ mod tests {
             Some(true)
         );
 
-        let mut response = json!({"items":[{"memory_id":"ranked"}]});
+        let mut response = json!({"items":[{"memory_id":"ranked","content":"ranked"}]});
         let working = json!({"items": (0..=MAX_STRICT_RECALL_WORKING_ITEMS)
             .map(|index| json!({"memory_id":format!("m{index}"), "memory_type":"working", "content":"fact"}))
             .collect::<Vec<_>>(), "next_cursor":null});
@@ -1405,7 +1450,7 @@ mod tests {
             Some(true)
         );
 
-        let mut response = json!({"items":[{"memory_id":"ranked"}]});
+        let mut response = json!({"items":[{"memory_id":"ranked","content":"ranked"}]});
         let working = json!({"items":[{
             "memory_id":"x".repeat(MAX_RECALL_NOTICE_ID_BYTES + 1), "memory_type":"working", "content":"fact"
         }], "next_cursor":null});

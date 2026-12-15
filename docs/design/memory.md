@@ -169,8 +169,10 @@ A `remember` call with `scope` is rejected before writing. Use
 correct the relevant record by ID and use the returned ID for later actions.
 Corrections change content only. Supplying `memory_type` on update fails
 before snapshots or writes. A completed ID correction that returns a different
-`memory_id` identifies the old ID as `replaces_memory_id`. Astra rejects failed
-responses and inactive rows before projection. A missing or inactive note is
+`memory_id` identifies the old ID as `replaces_memory_id`. Reads require HTTP 200 and a confirmed
+response. Before displaying or deduplicating notes, Astra rejects missing IDs,
+blank content, inactive rows and conflicting content or types for the same ID.
+Different ranking scores alone do not constitute a conflict. A missing or inactive note is
 reported as unavailable. Previously delivered excerpts remain historical
 evidence in that conversation.
 
@@ -213,8 +215,10 @@ Explicit IDs must match exactly, including whitespace.
 After the safety snapshot, the tool rechecks the selection and its IDs in the
 same critical section that retires affected selections. Corrections and deletes
 via the tool or HTTP proxy retire matching selections across the owner's
-sessions in this process at dispatch. Query mutations retire all of the owner's
-selections. Reads overlapping a write for the same owner still return content
+sessions in this process at dispatch. Query mutations, rollbacks and branch changes
+retire all of the owner's selections. So does saving a note, since Memoria may
+replace a similar record without reporting its previous ID. Creating a safety
+snapshot preserves selections. Reads overlapping a write for the same owner still return content
 but cannot publish a deletion selection. New reads can publish one after the
 last overlapping write finishes or is cancelled. A lost, malformed or
 incomplete write receipt leaves the outcome unknown, even when the service

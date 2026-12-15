@@ -72,12 +72,14 @@ pub(crate) async fn load_memory_detail(
     token: &str,
     memory_id: &str,
 ) -> Result<serde_json::Value, String> {
-    let path = astra_thin_client::paths::memory_expand(memory_id).ok_or("Invalid memory ID")?;
-    let body = api
-        .get_authed_path_text(token, &path)
+    let memory = api
+        .get_memory_detail(token, memory_id)
         .await
         .map_err(|e| format!("Memory show failed: {}", map_thin_err(e)))?;
-    let memory = parse_memory_detail(&body)?;
+    if memory.is_null() || memory["is_active"] == false {
+        return Err("Memory not found.".into());
+    }
+    astra_memoria::validate_memory_rows(std::slice::from_ref(&memory))?;
     if memory_result_id(&memory) != Some(memory_id) {
         return Err("Memory details do not match the requested ID.".into());
     }
@@ -160,6 +162,9 @@ pub(crate) async fn load_memory_list(
             }
             error => format!("Memory list failed: {}", map_thin_err(error)),
         })?;
+    if !astra_memoria::usable_read(&page.metadata) {
+        return Err("Memory list was not confirmed. Refresh before continuing.".into());
+    }
     validate_memory_rows(&page.items, args.memory_type.as_deref())?;
     Ok(page)
 }
@@ -168,15 +173,7 @@ pub(crate) async fn load_memory_list(
 // Memory display helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
-pub(crate) fn memory_result_id(m: &serde_json::Value) -> Option<&str> {
-    let id = match (m.get("memory_id"), m.get("id")) {
-        (Some(primary), Some(alias)) if primary != alias => return None,
-        (Some(value), _) | (_, Some(value)) => value.as_str()?,
-        _ => return None,
-    };
-    astra_memoria::validate_memory_id(id).ok()?;
-    (!id.contains(char::is_control)).then_some(id)
-}
+pub(crate) use astra_memoria::memory_result_id;
 
 /// Build a short one-line display string for a raw memory JSON object.
 pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
@@ -228,19 +225,14 @@ fn validate_memory_rows(
     items: &[serde_json::Value],
     memory_type: Option<&str>,
 ) -> Result<(), String> {
-    for item in items {
-        if let Some(kind) = memory_type
-            && item["memory_type"] != kind
-        {
-            return Err(format!(
-                "Memory service returned an unexpected type. Expected {kind} memories."
-            ));
-        }
-        if !astra_memoria::usable_read(item) {
-            return Err("Memory service returned an inactive or unconfirmed record. Refresh before continuing.".into());
-        }
+    if let Some(kind) = memory_type
+        && items.iter().any(|item| item["memory_type"] != kind)
+    {
+        return Err(format!(
+            "Memory service returned an unexpected type. Expected {kind} memories."
+        ));
     }
-    Ok(())
+    astra_memoria::validate_memory_rows(items).map_err(str::to_owned)
 }
 
 fn format_visible_memories(
@@ -260,25 +252,6 @@ fn format_visible_memories(
         lines.push(format!("  {empty_message}"));
     }
     Ok(lines.join("\n"))
-}
-
-fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
-    let memory: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("Invalid memory details: {e}"))?;
-    if memory.is_null() || memory["is_active"] == false {
-        return Err("Memory not found.".into());
-    }
-    validate_memory_rows(std::slice::from_ref(&memory), None)?;
-    if memory_result_id(&memory).is_none() {
-        return Err("Memory details are missing an ID.".into());
-    }
-    if !memory
-        .get("content")
-        .is_some_and(|content| content.is_string())
-    {
-        return Err("Memory details are missing content.".into());
-    }
-    Ok(memory)
 }
 
 fn print_memory_detail_value(m: &serde_json::Value) {
@@ -545,6 +518,7 @@ mod tests {
             .await;
         for (status, session, active, ok) in [
             (403, "case", true, false),
+            (202, "case", true, false),
             (200, "other", true, false),
             (200, "case", false, false),
             (200, "case", true, true),

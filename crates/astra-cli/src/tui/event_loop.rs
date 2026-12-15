@@ -32973,6 +32973,7 @@ mod tests {
             MemoryReadEffect::List {
                 args: args.clone(),
                 result: Ok(astra_thin_client::MemoryListPage {
+                    metadata: serde_json::json!({}),
                     items: vec![
                         serde_json::json!({"memory_id":"working", "memory_type":"working", "content":"current user memory"}),
                     ],
@@ -33008,6 +33009,7 @@ mod tests {
                     ..args
                 },
                 result: Ok(astra_thin_client::MemoryListPage {
+                    metadata: serde_json::json!({}),
                     items: vec![
                         serde_json::json!({"memory_id":"older", "memory_type":"working", "content":"older user memory"}),
                     ],

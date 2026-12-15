@@ -95,14 +95,10 @@ fn memory_id_segment(id: &str) -> percent_encoding::PercentEncode<'_> {
     utf8_percent_encode(id, SEGMENT)
 }
 
-fn usable_note(row: &Value) -> bool {
-    astra_memoria::usable_read(row)
-        && row["memory_id"]
-            .as_str()
-            .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok())
-        && row["content"]
-            .as_str()
-            .is_some_and(|text| !text.trim().is_empty())
+fn valid_tool_rows(rows: &[Value]) -> bool {
+    // Tool results must expose the canonical field used for follow-up actions.
+    rows.iter().all(|row| row.get("memory_id").is_some())
+        && astra_memoria::validate_memory_rows(rows).is_ok()
 }
 
 /// Derive previews from the current content only. Backend source and arbitrary
@@ -168,6 +164,7 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
         return invalid();
     };
     if rows.len() > PROFILE_INDEX_LIMIT
+        || !valid_tool_rows(rows)
         || next.as_ref().is_some_and(|id| {
             rows.last().and_then(|row| row["memory_id"].as_str()) != Some(id.as_str())
         })
@@ -175,7 +172,7 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
         return invalid();
     }
     for item in rows.iter_mut() {
-        if item["memory_type"] != "profile" || !usable_note(item) {
+        if item["memory_type"] != "profile" {
             return invalid();
         }
         let Some(row) = item.as_object_mut() else {
@@ -372,11 +369,13 @@ fn memory_status_counts_toward_circuit(status: reqwest::StatusCode) -> bool {
         )
 }
 
+/// A store can supersede a near duplicate without returning the old ID.
+pub fn changes_memory_records(operation: &str) -> bool {
+    matches!(operation, "remember" | "update" | "forget")
+}
+
 pub fn memory_operation_requires_write(operation: &str) -> bool {
-    matches!(
-        operation,
-        "remember" | "forget" | "update" | "reflect" | "feedback"
-    )
+    changes_memory_records(operation) || matches!(operation, "reflect" | "feedback")
 }
 
 fn snapshot_transport_error(error: reqwest::Error) -> String {
@@ -1035,7 +1034,7 @@ impl MemoriaToolGateway {
         let Some(arr) = astra_memoria::strict_recall_entries_mut(&mut parsed) else {
             return invalid_read("recall").to_string();
         };
-        if !arr.iter().all(usable_note) {
+        if !valid_tool_rows(arr) {
             return invalid_read("recall").to_string();
         }
         // Deduplicate only within this one backend response. Historical
@@ -1107,7 +1106,7 @@ impl MemoriaToolGateway {
         {
             return missing_memory("expand", requested_id).to_string();
         }
-        if parsed["memory_id"] != requested_id || !usable_note(&parsed) {
+        if parsed["memory_id"] != requested_id || !valid_tool_rows(std::slice::from_ref(&parsed)) {
             return invalid_read("expand").to_string();
         }
         if let Some(level) = requested_level {
@@ -1381,7 +1380,7 @@ impl MemoriaToolGateway {
                 .collect(),
             _ => Vec::new(),
         };
-        let mutation = if matches!(op, "update" | "forget") {
+        let mutation = if changes_memory_records(op) {
             let state = astra_memoria::memoria_runtime_state();
             match state.begin_mutation(owner, &targets, selection.as_ref()) {
                 Ok(guard) => Some(guard),
@@ -1431,6 +1430,9 @@ impl MemoriaToolGateway {
                 return unknown_write(op).to_string();
             }
             return format_memory_http_error(op, args, status, &text);
+        }
+        if !memory_operation_requires_write(op) && status != reqwest::StatusCode::OK {
+            return invalid_read(op).to_string();
         }
         if op == "profile" {
             return profile_index(&text, args["cursor"].as_str()).to_string();
@@ -1570,7 +1572,7 @@ impl MemoriaToolGateway {
             .send()
             .await
             .ok()?;
-        if !response.status().is_success() {
+        if response.status() != reqwest::StatusCode::OK {
             return None;
         }
         let text = response.text().await.ok()?;
@@ -3602,12 +3604,21 @@ mod tests {
             "keep scope ".repeat(12),
             uuid::Uuid::new_v4()
         );
+        let sibling = "store-may-supersede";
+        MemoriaToolGateway::record_recall_for_producer(
+            sibling,
+            Some("preference-lifecycle-owner"),
+            "old",
+            1,
+            vec!["prior".into()],
+        );
         let saved = call(
             "a",
             "remember",
             json!({"content":fact,"memory_type":"profile"}),
         )
         .await;
+        assert!(MemoriaToolGateway::latest_recall(sibling).is_none());
         assert_eq!(saved["status"], "completed");
         assert_eq!(saved, json!({"memory_id":"first","status":"completed"}));
         let index = call("b", "profile", json!({})).await;
@@ -3958,13 +3969,13 @@ mod tests {
     #[test]
     fn strict_recall_working_reconciliation_is_bounded_and_deduplicated() {
         let original = r#"{"items":[
-            {"memory_id":"episodic-1","memory_type":"episodic","user_id":"u","session_id":"s"},
+            {"memory_id":"episodic-1","memory_type":"episodic","content":"event","user_id":"u","session_id":"s"},
             {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s","content":"stale"}
         ]}"#;
         let working = r#"{"items":[
             {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s","content":"current"},
             {"memory_id":"working-2","memory_type":"working","content":"second","user_id":"u","session_id":"s"},
-            {"memory_id":"episodic-2","memory_type":"episodic","user_id":"u","session_id":"s"},
+            {"memory_id":"episodic-2","memory_type":"episodic","content":"event","user_id":"u","session_id":"s"},
             {"memory_id":"working-3","memory_type":"working","content":"third","user_id":"u","session_id":"s"}
         ]}"#;
         let args = json!({"scope":"session", "session_id":"s", "user_id":"u", "top_k":3});
@@ -3982,7 +3993,7 @@ mod tests {
 
     #[test]
     fn strict_recall_working_reconciliation_preserves_transport_for_caller_validation() {
-        let original = r#"{"memories":[{"memory_id":"m1","memory_type":"episodic","user_id":"u","session_id":"s"}]}"#;
+        let original = r#"{"memories":[{"memory_id":"m1","memory_type":"episodic","content":"event","user_id":"u","session_id":"s"}]}"#;
         let foreign = r#"{"memories":[{"memory_id":"m2","memory_type":"working","content":"other","user_id":"other","session_id":"s"}]}"#;
         let args = json!({"scope":"session", "session_id":"s", "user_id":"u"});
         let merged = merge_strict_recall_working_memory(original, foreign, &args);
@@ -4784,7 +4795,7 @@ mod memoria_http_client_tests {
         use super::*;
         let raw = serde_json::json!([
             {"memory_id": "m-duplicate", "content": "first result"},
-            {"memory_id": "m-duplicate", "content": "duplicate result"},
+            {"memory_id": "m-duplicate", "content": "first result", "retrieval_score": 0.4},
             {"memory_id": "m-new", "content": "new one"},
         ])
         .to_string();
@@ -4801,13 +4812,44 @@ mod memoria_http_client_tests {
         assert_eq!(newly, vec!["m-duplicate", "m-new"]);
     }
 
+    #[tokio::test]
+    async fn incomplete_and_conflicting_reads_never_create_a_selection() {
+        let server = wiremock::MockServer::start().await;
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
+        let session = "unconfirmed-read";
+        let row = json!({"memory_id":"a","content":"first"});
+        for (status, body) in [
+            (202, json!([row])),
+            (206, json!([row])),
+            (200, json!({"skipped":true,"items":[row]})),
+            (200, json!([row, {"memory_id":"a","content":"different"}])),
+        ] {
+            let _mock = wiremock::Mock::given(wiremock::matchers::path("/memory/retrieve"))
+                .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(body))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let output = gateway
+                .call(
+                    "recall",
+                    &json!({"session_id":session,"query":"test","top_k":1}),
+                )
+                .await;
+            assert_eq!(
+                serde_json::from_str::<Value>(&output).unwrap(),
+                invalid_read("recall")
+            );
+            assert!(MemoriaToolGateway::latest_recall(session).is_none());
+        }
+    }
+
     #[test]
     fn latest_selection_receipt_resolves_without_model_copying_identities() {
         let session_id = "selection-receipt-resolution";
         MemoriaToolGateway::reset_session_process_state(session_id);
         MemoriaToolGateway::record_recall_for_producer(
             session_id,
-            None,
+            Some(session_id),
             "test",
             4,
             vec!["m1".into(), "m2".into()],
@@ -4819,6 +4861,7 @@ mod memoria_http_client_tests {
             &json!({
                 "selection_id": selection.selection_id(),
                 "session_id": session_id,
+                "user_id": session_id,
                 "reason": "user selected these resources"
             }),
         )
@@ -5016,7 +5059,7 @@ mod memoria_http_client_tests {
                 .call(
                     "recall",
                     &json!({
-                        "session_id":session, "query":"notes", "top_k":LIMIT + 1
+                        "session_id":session, "user_id":session, "query":"notes", "top_k":LIMIT + 1
                     }),
                 )
                 .await;
@@ -5040,7 +5083,7 @@ mod memoria_http_client_tests {
         MemoriaToolGateway::reset_session_process_state(session_id);
         MemoriaToolGateway::record_recall_for_producer(
             session_id,
-            None,
+            Some(session_id),
             "test",
             1,
             vec!["m1".into()],
@@ -5050,7 +5093,7 @@ mod memoria_http_client_tests {
             .selection_id();
         MemoriaToolGateway::record_recall_for_producer(
             session_id,
-            None,
+            Some(session_id),
             "test",
             2,
             vec!["m2".into()],
@@ -5061,6 +5104,7 @@ mod memoria_http_client_tests {
             &json!({
                 "selection_id": stale,
                 "session_id": session_id,
+                "user_id": session_id,
                 "reason": "cleanup"
             }),
         )
