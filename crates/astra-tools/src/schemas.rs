@@ -2664,12 +2664,12 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "compress_context",
-                "description": "Record a manual context-compression request for the current turn. Use when the session is carrying stale or bulky context and future turns should prefer a compacted history.",
+                "description": "Request context compaction before the next model call. Use for bulky history. A request is not proof of reduction. Wait for the outcome before requesting again.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "reason": {"type": "string", "description": "Short reason for manual compression. Defaults to manual_request."}
+                        "reason": {"type": "string", "description": "Brief reason for requesting compaction."}
                     }
                 }
             }
@@ -2678,7 +2678,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "rollback_session_state",
-                "description": "List or restore server-side session-state mutations such as config overrides, task-state snapshots, and manual context-compression markers. This is for session state, not file contents; use rollback_file_edits for file rollback.",
+                "description": "List or restore session configuration changes. Use rollback_file_edits for file changes. Context compaction cannot be undone with this tool.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -3182,6 +3182,10 @@ fn all_tool_schemas_core() -> Vec<Value> {
         }}),
     ]
 }
+
+/// The settled tool round owns scheduling. Only the context pipeline can report savings.
+pub const COMPACTION_REQUEST_RECEIPT: &str =
+    r#"{"status":"requested","when":"before_next_model_call"}"#;
 
 #[cfg(test)]
 #[allow(dead_code, unused_imports, clippy::empty_line_after_doc_comments)]

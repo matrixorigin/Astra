@@ -2056,6 +2056,9 @@ fn summary_for(kind: astra_core::ErrorKind, tool: &str, count: i64) -> String {
         K::BudgetExhausted => {
             format!("Turn/session budget exhausted ({tool}): {count} occurrences")
         }
+        K::ProviderFailure => {
+            format!("Provider stopped the response ({tool}): {count} occurrences")
+        }
         K::ProviderDeadline => {
             format!("Provider inference deadline reached ({tool}): {count} occurrences")
         }

@@ -90,7 +90,7 @@ use crate::server::tool_route_runtime::{
 use crate::server::tool_route_selection::{
     ToolExecutionClass, ToolExecutionRouteKind, tool_execution_class,
 };
-use crate::server::tool_session_config::{execute_adjust_config, execute_compress_context};
+use crate::server::tool_session_config::execute_adjust_config;
 use crate::server::tool_session_state_rollback::{
     self, RollbackSessionStateContext, SessionStateRestoreContext, SessionStateRollbackAction,
     SessionStateRollbackJournal,
@@ -1563,17 +1563,6 @@ impl RuntimeToolExecutor {
             self.journal_turn_index.load(Ordering::Relaxed),
         )
         .await
-    }
-
-    pub(super) fn compress_context(&self, args: &Value) -> String {
-        crate::server::tool_session_config::execute_compress_context(
-            &self.user_id,
-            &self.session_id,
-            self.observability_session.as_ref(),
-            args,
-            &self.session_state_journal,
-            self.journal_turn_index.load(Ordering::Relaxed),
-        )
     }
 
     // ── Introspect snapshot update ──────────────────────────────────────────

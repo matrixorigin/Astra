@@ -915,6 +915,10 @@ pub fn interruption_from_error_kind(
             InterruptionKind::StreamIdle,
             ResumeAction::ContinueImmediately,
         )),
+        ErrorKind::ProviderFailure => Some((
+            InterruptionKind::Interrupted,
+            ResumeAction::ContinueImmediately,
+        )),
         ErrorKind::ProviderDeadline => Some((
             InterruptionKind::ProviderDeadline,
             ResumeAction::ContinueImmediately,

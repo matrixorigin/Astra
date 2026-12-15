@@ -42,6 +42,19 @@ command to finish; independently owned agent/fanout controls can remain availabl
 composer input still addresses the parent. Capability introspection reports
 `shell_task_controls` separately from agent and fanout task controls.
 
+A failed inference ends the current run and closes admission for new Edge
+calls. If the executor has already returned its task handles and no callback
+is active, the stream leaves those jobs running under their existing deadline
+and stop controls. Check their status with `/tasks` or `task_output` before
+starting another copy. An explicit cancellation still reaches the launch
+scope. A terminal received during an active callback cancels and drains that
+scope so the callback cannot hang or continue accepting work.
+
+An explicit provider error without a more specific classification is recorded
+as `provider_failure`. It preserves partial progress for continuation and
+does not authorize automatic replay. The request ID and sanitized stream
+reason remain available for diagnosis.
+
 Retaining output for a completed foreground command does not turn it into a
 background task or create a second completion notification. The task panel
 orders its bounded retained history by active work, actionable results and

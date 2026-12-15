@@ -965,7 +965,6 @@ pub(crate) fn is_server_mutator_tool_name(name: &str) -> bool {
             | "mo_query"
             // session state
             | "adjust_config"
-            | "compress_context"
     )
 }
 
@@ -980,12 +979,9 @@ fn server_database_mutator_in_round(tool_calls: &[Value]) -> bool {
 }
 
 fn server_session_state_mutator_in_round(tool_calls: &[Value]) -> bool {
-    tool_calls.iter().any(|tool_call| {
-        matches!(
-            tool_call_name(tool_call),
-            Some("adjust_config" | "compress_context")
-        )
-    })
+    tool_calls
+        .iter()
+        .any(|tool_call| matches!(tool_call_name(tool_call), Some("adjust_config")))
 }
 
 fn append_session_journal_event(
@@ -2015,6 +2011,9 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             for rec in new_records.iter_mut() {
                 if rec.is_synthetic_placeholder() {
                     continue;
+                }
+                if rec.ok && rec.name == "compress_context" {
+                    state.manual_compaction_requested = true;
                 }
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
@@ -5080,7 +5079,7 @@ esac
         assert!(is_server_mutator_tool_name("mo_query"));
         // Session-state mutators
         assert!(is_server_mutator_tool_name("adjust_config"));
-        assert!(is_server_mutator_tool_name("compress_context"));
+        assert!(!is_server_mutator_tool_name("compress_context"));
 
         // Common read-only tools must NOT be classified as mutators.
         for name in [

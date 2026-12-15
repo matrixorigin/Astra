@@ -8,17 +8,11 @@ use serde_json::Value;
 use super::ToolExecutor;
 
 #[derive(Debug, Clone)]
-pub(crate) enum SessionStateRollbackAction {
-    ConfigOverride {
-        path: String,
-        old_value: Value,
-        snapshot: ObservabilitySessionRollbackSnapshot,
-        expected_revision: Option<Arc<AtomicU64>>,
-    },
-    Compression {
-        turn: u32,
-        snapshot: ObservabilitySessionRollbackSnapshot,
-    },
+pub(crate) struct SessionStateRollbackAction {
+    pub(crate) path: String,
+    pub(crate) old_value: Value,
+    pub(crate) snapshot: ObservabilitySessionRollbackSnapshot,
+    pub(crate) expected_revision: Option<Arc<AtomicU64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,7 +76,7 @@ impl SessionStateRollbackJournal {
             return false;
         };
         if let Some((next_sequence, revision)) = next_config_owner
-            && let Some(SessionStateRollbackAction::ConfigOverride {
+            && let Some(SessionStateRollbackAction {
                 expected_revision: Some(expected_revision),
                 ..
             }) = self
@@ -95,13 +89,6 @@ impl SessionStateRollbackJournal {
         }
         self.entries.remove(index);
         true
-    }
-}
-
-fn action_kind(action: &SessionStateRollbackAction) -> &'static str {
-    match action {
-        SessionStateRollbackAction::ConfigOverride { .. } => "config_override",
-        SessionStateRollbackAction::Compression { .. } => "compression",
     }
 }
 
@@ -133,24 +120,13 @@ impl ToolExecutor {
         let path = path.into();
         self.record_session_state_rollback(
             format!("adjust_config:{path}"),
-            SessionStateRollbackAction::ConfigOverride {
+            SessionStateRollbackAction {
                 path,
                 old_value,
                 snapshot,
                 expected_revision: expected_revision
                     .map(|revision| Arc::new(AtomicU64::new(revision))),
             },
-        );
-    }
-
-    pub(crate) fn record_compression_rollback(
-        &self,
-        turn: u32,
-        snapshot: ObservabilitySessionRollbackSnapshot,
-    ) {
-        self.record_session_state_rollback(
-            format!("compress_context:turn-{turn}"),
-            SessionStateRollbackAction::Compression { turn, snapshot },
         );
     }
 
@@ -216,33 +192,24 @@ impl ToolExecutor {
             ("label".to_string(), Value::String(entry.label.clone())),
             (
                 "kind".to_string(),
-                Value::String(action_kind(&entry.action).to_string()),
+                Value::String("config_override".to_string()),
             ),
             (
                 "turn_index".to_string(),
                 Value::Number(serde_json::Number::from(entry.turn_index)),
             ),
         ]);
-        match &entry.action {
-            SessionStateRollbackAction::ConfigOverride {
-                path,
-                expected_revision,
-                ..
-            } => {
-                value.insert("path".to_string(), Value::String(path.clone()));
-                if let Some(expected_revision) = expected_revision {
-                    value.insert(
-                        "expected_revision".to_string(),
-                        Value::from(expected_revision.load(Ordering::Relaxed)),
-                    );
-                }
-            }
-            SessionStateRollbackAction::Compression { turn, .. } => {
-                value.insert(
-                    "turn".to_string(),
-                    Value::Number(serde_json::Number::from(*turn)),
-                );
-            }
+        let SessionStateRollbackAction {
+            path,
+            expected_revision,
+            ..
+        } = &entry.action;
+        value.insert("path".to_string(), Value::String(path.clone()));
+        if let Some(expected_revision) = expected_revision {
+            value.insert(
+                "expected_revision".to_string(),
+                Value::from(expected_revision.load(Ordering::Relaxed)),
+            );
         }
         Value::Object(value)
     }
@@ -251,105 +218,98 @@ impl ToolExecutor {
         &self,
         entry: &SessionStateRollbackEntry,
     ) -> Result<Option<u64>, String> {
-        match &entry.action {
-            SessionStateRollbackAction::ConfigOverride {
-                path,
-                old_value,
-                snapshot,
-                expected_revision,
+        let SessionStateRollbackAction {
+            path,
+            old_value,
+            snapshot,
+            expected_revision,
+        } = &entry.action;
+        let Some(expected_revision) = expected_revision else {
+            return self.restore_observability_snapshot(snapshot).map(|_| None);
+        };
+        let session_id = self
+            .active_session_id()
+            .ok_or_else(|| "durable config rollback has no active session".to_string())?;
+        let expected = expected_revision.load(Ordering::Relaxed);
+        match crate::cli::self_command::restore_config_override(
+            &session_id,
+            path,
+            old_value.clone(),
+            expected,
+        )
+        .map_err(|error| {
+            format!("failed to persist restored config override for {path}: {error}")
+        })? {
+            astra_services::session_workspace::WorkspaceConfigRestoreOutcome::Applied {
+                config,
+                revision,
+                postcommit,
+                ..
             } => {
-                let Some(expected_revision) = expected_revision else {
-                    return self.restore_observability_snapshot(snapshot).map(|_| None);
-                };
-                let session_id = self
-                    .active_session_id()
-                    .ok_or_else(|| "durable config rollback has no active session".to_string())?;
-                let expected = expected_revision.load(Ordering::Relaxed);
-                match crate::cli::self_command::restore_config_override(
-                        &session_id,
+                if let Some(warning) = postcommit.warning {
+                    tracing::warn!(
+                        session_id,
                         path,
-                        old_value.clone(),
-                        expected,
-                    )
-                    .map_err(|error| {
-                        format!("failed to persist restored config override for {path}: {error}")
-                    })?
-                {
-                    astra_services::session_workspace::WorkspaceConfigRestoreOutcome::Applied {
-                        config,
                         revision,
-                        postcommit,
-                        ..
-                    } => {
-                        if let Some(warning) = postcommit.warning {
-                            tracing::warn!(
-                                session_id,
-                                path,
-                                revision,
-                                warning,
-                                "config rollback committed but its audit event could not be appended"
-                            );
-                        }
-                        if let Err(error) = self.restore_observability_snapshot(snapshot) {
-                            tracing::warn!(
-                                session_id,
-                                path,
-                                revision,
-                                error,
-                                "config rollback committed but observability snapshot could not be restored"
-                            );
-                        }
-                        if let Some(obs) = self.observability_session.as_ref() {
-                            match obs.write() {
-                                Ok(mut session) => session.config = *config,
-                                Err(_) => tracing::warn!(
-                                    session_id,
-                                    path,
-                                    revision,
-                                    "config rollback committed but observability config could not be projected"
-                                ),
-                            }
-                        }
-                        Ok(Some(revision))
-                    }
-                    astra_services::session_workspace::WorkspaceConfigRestoreOutcome::Rejected {
-                        current_revision,
-                        current_config,
-                        ..
-                    } => {
-                        if let Some(obs) = self.observability_session.as_ref() {
-                            obs.write()
-                                .map_err(|_| "Failed to acquire observability session".to_string())?
-                                .config = *current_config;
-                        }
-                        Err(format!(
-                            "config rollback revision conflict for {path}: expected {expected}, current {current_revision}"
-                        ))
-                    }
-                    astra_services::session_workspace::WorkspaceConfigRestoreOutcome::OutcomeUnknown {
+                        warning,
+                        "config rollback committed but its audit event could not be appended"
+                    );
+                }
+                if let Err(error) = self.restore_observability_snapshot(snapshot) {
+                    tracing::warn!(
+                        session_id,
+                        path,
                         revision,
-                        reason,
-                        observed_config,
-                        retry_revision,
-                    } => {
-                        if let Some(retry_revision) = retry_revision {
-                            expected_revision.store(retry_revision, Ordering::Relaxed);
-                        }
-                        if let Some(config) = observed_config
-                            && let Some(obs) = self.observability_session.as_ref()
-                        {
-                            obs.write()
-                                .map_err(|_| "Failed to acquire observability session".to_string())?
-                                .config = *config;
-                        }
-                        Err(format!(
-                            "config rollback outcome unknown for {path} at revision {revision}: {reason}"
-                        ))
+                        error,
+                        "config rollback committed but observability snapshot could not be restored"
+                    );
+                }
+                if let Some(obs) = self.observability_session.as_ref() {
+                    match obs.write() {
+                        Ok(mut session) => session.config = *config,
+                        Err(_) => tracing::warn!(
+                            session_id,
+                            path,
+                            revision,
+                            "config rollback committed but observability config could not be projected"
+                        ),
                     }
                 }
+                Ok(Some(revision))
             }
-            SessionStateRollbackAction::Compression { snapshot, .. } => {
-                self.restore_observability_snapshot(snapshot).map(|_| None)
+            astra_services::session_workspace::WorkspaceConfigRestoreOutcome::Rejected {
+                current_revision,
+                current_config,
+                ..
+            } => {
+                if let Some(obs) = self.observability_session.as_ref() {
+                    obs.write()
+                        .map_err(|_| "Failed to acquire observability session".to_string())?
+                        .config = *current_config;
+                }
+                Err(format!(
+                    "config rollback revision conflict for {path}: expected {expected}, current {current_revision}"
+                ))
+            }
+            astra_services::session_workspace::WorkspaceConfigRestoreOutcome::OutcomeUnknown {
+                revision,
+                reason,
+                observed_config,
+                retry_revision,
+            } => {
+                if let Some(retry_revision) = retry_revision {
+                    expected_revision.store(retry_revision, Ordering::Relaxed);
+                }
+                if let Some(config) = observed_config
+                    && let Some(obs) = self.observability_session.as_ref()
+                {
+                    obs.write()
+                        .map_err(|_| "Failed to acquire observability session".to_string())?
+                        .config = *config;
+                }
+                Err(format!(
+                    "config rollback outcome unknown for {path} at revision {revision}: {reason}"
+                ))
             }
         }
     }
@@ -419,7 +379,7 @@ impl ToolExecutor {
                                     .find(|entry| {
                                         matches!(
                                             &entry.action,
-                                            SessionStateRollbackAction::ConfigOverride {
+                                            SessionStateRollbackAction {
                                                 expected_revision: Some(_),
                                                 ..
                                             }
@@ -521,7 +481,7 @@ mod tests {
         let snapshot = observability.read().unwrap().rollback_snapshot();
         executor.record_session_state_rollback(
             "invalid-owner".into(),
-            SessionStateRollbackAction::ConfigOverride {
+            SessionStateRollbackAction {
                 path: "missing.path".into(),
                 old_value: Value::Null,
                 snapshot,
@@ -554,7 +514,7 @@ mod tests {
                 .iter_mut()
                 .find(|entry| entry.sequence == 1)
                 .unwrap();
-            let SessionStateRollbackAction::ConfigOverride {
+            let SessionStateRollbackAction {
                 path,
                 old_value,
                 expected_revision: Some(expected_revision),

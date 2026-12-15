@@ -3942,6 +3942,8 @@ pub struct AgenticLoopState {
     /// Consecutive fatal ingests whose error matched context-window / PTL patterns.
     pub consecutive_context_window_errors: u32,
 
+    /// Coalesce accepted tool requests until the next preparation boundary.
+    pub manual_compaction_requested: bool,
     /// Tracks compaction effectiveness across retries within a turn.
     /// Records tokens freed per attempt and detects "insufficient compaction"
     /// patterns where compaction runs but the next call still fails.
@@ -4210,6 +4212,7 @@ impl AgenticLoopState {
             last_measured_prompt_tokens: None,
             prompt_measurement_current: false,
             consecutive_context_window_errors: 0,
+            manual_compaction_requested: false,
             compaction_effectiveness: Default::default(),
             pinned_tool_schema_tokens: 0,
             sticky_tool_schemas: Vec::new(),
@@ -13812,6 +13815,96 @@ pub(crate) mod tests {
             "single-round ignore must NOT abort — the model recovered with text"
         );
         assert_eq!(state.final_text, "Done — summary of progress.");
+    }
+
+    #[tokio::test]
+    async fn model_compaction_changes_the_next_request_only_after_an_accepted_call() {
+        for (accepted, bulky) in [(true, true), (false, true), (true, false)] {
+            let call = json!({"id":"compact","type":"function","function":{
+                "name":"compress_context","arguments":"{}"
+            }});
+            let mut host = MockHost::new(vec![
+                server_tool_result(vec![call], vec![], 100, 20, None),
+                text_result("Done.", 100, 20, None),
+            ])
+            .with_valid_tools(&["compress_context"]);
+            if !accepted {
+                host.pre_execution_rejection = Some(
+                    json!({"status":"rejected",
+                    "error_kind":"policy_denied","error":"Denied by policy."})
+                    .to_string(),
+                );
+            }
+            let workspace = tempfile::tempdir().unwrap();
+            let mut state = make_state();
+            state.max_turn_input_tokens = 200_000;
+            state.owner_user_id = Some("test-user".into());
+            state.canonical_turn_chain_id = Some("compact-turn".into());
+            state.session_turn = 18;
+            let mut executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                workspace.path().to_path_buf(),
+                "test-user".into(),
+                "test-session".into(),
+                None,
+                None,
+            );
+            executor.set_current_selected_tool_offers(std::collections::HashMap::from([(
+                "compress_context".into(),
+                crate::server::tool_execution_binding::SelectedToolOfferSnapshot::new_with_route(
+                    "compress_context",
+                    "server-control-plane",
+                    crate::server::tool_route_selection::ToolExecutionRouteKind::ServerControlPlane,
+                ),
+            )]));
+            executor.enable_durable_invocations();
+            state.runtime_tool_executor = Some(Arc::new(executor));
+            if bulky {
+                for i in 0..16 {
+                    state
+                        .messages
+                        .push(json!({"role":"user","content":format!("prior task {i}")}));
+                    state
+                        .messages
+                        .push(json!({"role":"assistant","content":"old evidence ".repeat(200)}));
+                }
+            }
+            state
+                .messages
+                .push(json!({"role":"user","content":"preserve this active goal"}));
+            admit_history_recovery(&mut host, &mut state);
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .unwrap();
+            assert_eq!(host.executed_messages.len(), 2);
+            let before = serde_json::to_string(&host.executed_messages[0]).unwrap();
+            let after = serde_json::to_string(&host.executed_messages[1]).unwrap();
+            assert!(after.contains("preserve this active goal"));
+            assert_eq!(
+                after.len() < before.len(),
+                accepted && bulky,
+                "accepted={accepted} bulky={bulky} calls={:?} events={:?} feedback={:?}",
+                state.stall.tool_call_records,
+                host.compaction_events,
+                state.volatile_pending
+            );
+            assert_eq!(
+                host.compaction_events.iter().any(|e| e.kind
+                    == astra_turn_core::compaction_types::CompactionKind::Manual
+                    && e.tokens_freed > 0),
+                accepted && bulky
+            );
+            let feedback = host.executed_volatile[1]
+                .iter()
+                .filter_map(|inj| inj.payload.as_str())
+                .find(|text| {
+                    text.starts_with("Context compacted.") || text.starts_with("Context unchanged.")
+                });
+            assert_eq!(feedback.is_some(), accepted);
+            if let Some(text) = feedback {
+                assert_eq!(text.starts_with("Context compacted."), bulky);
+            }
+            assert!(!state.manual_compaction_requested);
+        }
     }
 
     // Session 0e37eb46 regression: after preparation compresses history,

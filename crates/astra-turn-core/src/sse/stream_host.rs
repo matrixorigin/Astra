@@ -1376,7 +1376,7 @@ async fn process_sse_event_block<H: SseStreamObserver>(
     first_sse_frame_seen: &mut bool,
     reported_session_id: &mut Option<String>,
     received_at: Option<SseEventReceivedAt>,
-    defer_sse_done: bool,
+    edge_work_in_flight: bool,
     cancel_token: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<bool, astra_core::ClassifiedError> {
     // `[DONE]` establishes the only terminal transport boundary.  The
@@ -1476,11 +1476,18 @@ async fn process_sse_event_block<H: SseStreamObserver>(
         ));
     }
     if lifecycle == Some("run_finished")
-        && accum
-            .run_terminal
-            .as_ref()
-            .and_then(durable_terminal_abort_kind)
-            .is_some()
+        && let Some(kind) = root_terminal_abort(accum)
+        // Closing admission and aborting the stream are independent of
+        // cancelling jobs whose callback already returned a task handle.
+        // A live callback must still be woken and drained before returning.
+        && (edge_work_in_flight || !matches!(kind,
+            astra_core::ErrorKind::ProviderFailure
+            | astra_core::ErrorKind::ProviderDeadline
+            | astra_core::ErrorKind::StreamTransport
+            | astra_core::ErrorKind::StreamIdle
+            | astra_core::ErrorKind::ServerError
+            | astra_core::ErrorKind::RateLimit
+            | astra_core::ErrorKind::ContextWindow))
         && let Some(token) = cancel_token
     {
         token.cancel();
@@ -1538,7 +1545,7 @@ async fn process_sse_event_block<H: SseStreamObserver>(
             pending.push(SsePending::Control(control));
         }
     }
-    if matches!(parsed, Some(SseJsonEvent::Done)) && !defer_sse_done {
+    if matches!(parsed, Some(SseJsonEvent::Done)) && !edge_work_in_flight {
         host.on_sse_done(accum)
             .await
             .map_err(stream_protocol_error)?;
@@ -3166,6 +3173,43 @@ mod tests {
             );
             assert!(result.accum.full_text.is_empty(), "{terminal}");
             assert!(!result.accum.stream_complete);
+        }
+    }
+
+    #[tokio::test]
+    async fn settled_provider_failure_closes_admission_without_stopping_detached_work() {
+        use astra_core::ErrorKind;
+        for (status, kind, stopped) in [
+            ("failed", ErrorKind::ProviderFailure, false),
+            ("failed", ErrorKind::StreamTransport, false),
+            ("failed", ErrorKind::ContractViolation, true),
+            ("cancelled", ErrorKind::Cancelled, true),
+        ] {
+            let (tx, mut source) = test_channel();
+            let mut host = RecordingSseStreamHost::new();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let detached = cancel.child_token();
+            let wire = [
+                sse_event("session_info", ",\"session_id\":\"s\",\"run_id\":\"r\""),
+                sse_event("tool_request", ",\"request_id\":\"pending\",\"tool\":\"bash\",\"args\":{}"),
+                sse_event("run_finished", &format!(
+                    ",\"run_id\":\"r\",\"owner_generation\":4,\"status\":\"{status}\",\"error_kind\":\"{}\"", kind.as_str())),
+            ].concat();
+            tx.send(Ok(wire.into_bytes())).await.unwrap();
+            drop(tx);
+            let (result, abort) = consume_sse_stream_cancellable(
+                &mut source,
+                &mut host,
+                stream_idle_timeout(),
+                Some(&cancel),
+                None,
+            )
+            .await;
+            assert_eq!(abort, Some(kind));
+            assert!(result.tool_results.is_empty());
+            assert_eq!(detached.is_cancelled(), stopped, "{kind:?}");
+            cancel.cancel();
+            assert!(detached.is_cancelled());
         }
     }
 

@@ -2032,7 +2032,7 @@ pub(crate) async fn compact_session<H: AgenticLoopHost>(
     {
         return Ok(outcome);
     }
-    result.map(|()| AgenticLoopOutcome::Completed)
+    result.map(|_| AgenticLoopOutcome::Completed)
 }
 
 /// One preparation owner: exact dedup, optional semantic summary, then durable
@@ -2043,7 +2043,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     state: &mut AgenticLoopState,
     host: &mut H,
     kind: CompactionKind,
-) -> Result<(), astra_core::ClassifiedError> {
+) -> Result<u64, astra_core::ClassifiedError> {
     let manual = kind == CompactionKind::Manual;
     let max_tokens = state.max_turn_input_tokens;
     let budget = TokenBudget {
@@ -2070,7 +2070,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
                 "Session history changed before compaction.".to_owned(),
             ))
         } else {
-            Ok(())
+            Ok(0)
         };
     }
     let before = state.messages.len();
@@ -2170,7 +2170,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     {
         return Err(astra_core::ClassifiedError::from(error.to_owned()));
     }
-    Ok(())
+    Ok(total_freed)
 }
 
 async fn check_preparation_controls<H: AgenticLoopHost>(
@@ -2667,7 +2667,8 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
     }
     maybe_pre_route_skill(host, state).await;
 
-    if turn_index > 0 || state.messages.len() > 1 {
+    let requested = std::mem::take(&mut state.manual_compaction_requested);
+    if requested || turn_index > 0 || state.messages.len() > 1 {
         let (pressure, tokens) = estimate_context_pressure_with_measurement(state);
         if pressure >= CompactionTier::pre_turn_warning(state.max_turn_input_tokens) {
             host.on_compaction(CompactionEvent::new(
@@ -2681,8 +2682,10 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 vec![],
             ));
         }
-        if pressure >= CompactionTier::pre_turn_trigger(state.max_turn_input_tokens) {
-            let kind = if state.prompt_measurement_current
+        if requested || pressure >= CompactionTier::pre_turn_trigger(state.max_turn_input_tokens) {
+            let kind = if requested {
+                CompactionKind::Manual
+            } else if state.prompt_measurement_current
                 && state
                     .last_measured_prompt_tokens
                     .is_some_and(|n| n > state.max_turn_input_tokens)
@@ -2695,7 +2698,24 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
             } else {
                 CompactionKind::ProactiveDefault
             };
-            run_proactive_compaction(pressure, tokens, state, host, kind).await?;
+            let result = run_proactive_compaction(pressure, tokens, state, host, kind).await;
+            if requested {
+                // An optional model request must not abort the user's task.
+                let feedback = match result {
+                    Ok(0) => {
+                        "Context unchanged. No safe reduction was available. Continue the task."
+                            .to_owned()
+                    }
+                    Ok(saved) => format!(
+                        "Context compacted. Estimated tokens saved: {saved}. Continue the task."
+                    ),
+                    Err(_) => "Context compaction unavailable. Continue with the existing history."
+                        .to_owned(),
+                };
+                state.push_volatile(super::host::VolatileKind::CompactResume, feedback);
+            } else {
+                result?;
+            }
             // A process-local host may have no durable identity. Reuse the
             // local stop/deadline owners after I/O without another SQL poll.
             if let Some(finished) = check_preparation_controls(host, state, false).await? {

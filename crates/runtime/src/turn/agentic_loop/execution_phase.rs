@@ -11575,6 +11575,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opaque_provider_failure_preserves_progress_without_automatic_replay() {
+        let mut state = make_state();
+        state.remaining_turns = 5;
+        let error = astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::ProviderFailure,
+            "Provider stopped the response.",
+        )
+        .with_details_json(
+            serde_json::json!({"stream_failure_reason":"provider_error_event",
+            "partial_full_text":"Already checked the build."})
+            .to_string(),
+        );
+        let mut host = DirectErrorHost::new(error);
+        let result = execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(error) if error.kind == astra_core::ErrorKind::ProviderFailure)
+        );
+        assert_eq!(state.llm_rounds_completed, 1);
+        assert!(!state.provider_adaptation.safe_recovery_attempted);
+        let record = state
+            .interruption
+            .as_ref()
+            .expect("recoverable session progress");
+        assert_eq!(record.kind, InterruptionKind::Interrupted);
+        assert_eq!(record.resume_action, ResumeAction::ContinueImmediately);
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|m| m["content"] == "Already checked the build.")
+        );
+    }
+
+    #[tokio::test]
     async fn direct_provider_rate_limit_error_records_interruption_and_cooldown() {
         let mut state = make_state();
         let mut host = DirectErrorHost::new(astra_core::ClassifiedError::new(
