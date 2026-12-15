@@ -164,7 +164,9 @@ impl CommandMeta {
             ("/work", Some("retry")) => Some("<request-id>"),
             ("/memory", Some("list")) => Some("[--type <type>] [--limit <n>] [--cursor <cursor>]"),
             ("/memory", Some("search")) => Some("<query>"),
-            ("/memory", Some("search --type")) => Some("<type> <query>"),
+            ("/memory", Some("list --type" | "search --type")) => {
+                Some("[choose a type with Enter]")
+            }
             ("/memory", Some(suffix))
                 if suffix.starts_with("search --type ")
                     && suffix.split_whitespace().count() == 3 =>
@@ -403,11 +405,11 @@ const MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
 // entered without knowing the underlying CLI spelling.
 const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("list", "Browse saved memories"),
-    ("list --type", "Filter by memory type"),
+    ("list --type", "Choose a type with Enter"),
     ("list --limit", "Page size (1–500)"),
     ("list --cursor", "Continue from a cursor"),
     ("search", "Find by topic or phrase"),
-    ("search --type", "Search one type, such as profile"),
+    ("search --type", "Choose a type, then enter a topic"),
     ("show", "Read a memory by ID"),
     (
         "organize",
@@ -1068,8 +1070,6 @@ mod tests {
                 "/memory forget <id> [--reason <text>]",
                 "/memory list --cursor <cursor>",
                 "/memory list --limit <n>",
-                "/memory list --type <type> [--limit <n>] [--cursor <cursor>]",
-                "/memory search --type <type> <query>",
                 "/memory search <query>",
                 "/memory show <id>",
                 "/rename <name>",

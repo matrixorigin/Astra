@@ -2599,11 +2599,6 @@ fn apply_memory_read_effect(
                 chat_widget
                     .commit_concurrent_system(history_cell::system::SystemCell::error(error));
             }
-            Ok(memories) if memories.is_empty() => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
-                    "No memories found.",
-                ));
-            }
             Ok(memories) => {
                 show_memory_browser(memories, Some(&args), None, bottom_pane, chat_widget)
             }
@@ -2632,15 +2627,16 @@ fn show_memory_browser(
         .or_else(|| search.map(memory_search_command))
         .unwrap_or_else(|| "/memory".into());
     for memory in memories {
-        let Some(id) = crate::cli::slash::slash_memory::memory_result_id(&memory) else {
+        if crate::cli::slash::slash_memory::memory_result_id(&memory).is_none() {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
                 "Memory service returned a record without an ID",
             ));
             return;
-        };
+        }
+        let (name, metadata) = crate::cli::slash::slash_memory::memory_preview(&memory);
         items.push(SelectionItem {
-            name: crate::cli::slash::slash_memory::format_memory_entry_line(&memory),
-            description: Some(format!("id:{}", id.chars().take(8).collect::<String>())),
+            name,
+            description: Some(metadata),
             is_current: false,
         });
         results.push(ViewResult::Memory(MemorySelection {
@@ -2649,6 +2645,8 @@ fn show_memory_browser(
         }));
     }
     let visible = items.len();
+    let filter = page.as_ref().and_then(|(args, _)| args.memory_type.clone());
+    let continued = page.as_ref().is_some_and(|(args, _)| args.cursor.is_some());
     if let Some((args, Some(cursor))) = page {
         items.push(SelectionItem {
             name: "Next page".to_string(),
@@ -2663,8 +2661,12 @@ fn show_memory_browser(
     if items.is_empty() {
         let message = if search.is_some() {
             "No matching memories. Try a shorter query or /memory list."
+        } else if continued {
+            "End of saved memories. Use /memory list to start again."
+        } else if filter.is_some() {
+            "No memories of this type. Use /memory list for all types or /memory list --type to choose another."
         } else {
-            "No memories on this page. Use /memory list to start from the first page."
+            "No saved memories yet. Ask Astra to remember a preference or use /memory organize in a chat."
         };
         chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
         return;
@@ -2678,10 +2680,15 @@ fn show_memory_browser(
             header.push_str(&format!(" · {kind}"));
         }
         header.push_str(&format!(" for {}", args.query.join(" ")));
+    } else if let Some(kind) = filter {
+        header.push_str(&format!(" · {kind}"));
+    } else {
+        header.push_str(" · /memory list --type to choose a category");
     }
     show_read_panel(
         Box::new(
             ListSelectionView::new(items, Some(header))
+                .with_stacked_descriptions()
                 .with_command("/memory")
                 .with_results(results)
                 .with_footer_hint(
@@ -32608,7 +32615,8 @@ mod tests {
             rendered.contains("profile for review preferences"),
             "{rendered}"
         );
-        assert!(rendered.contains("mem-123"), "{rendered}");
+        assert!(rendered.contains("profile  ·  review"), "{rendered}");
+        assert!(!rendered.contains("mem-123"), "{rendered}");
         let BottomPaneAction::ViewCompleted {
             result: Some(bottom_pane::view::ViewResult::Memory(selected)),
             ..
@@ -32626,7 +32634,9 @@ mod tests {
         );
         let detail = render_bottom_pane_text(&bottom_pane, 100, 12);
         assert!(
-            detail.contains("tags: review") && detail.contains("importance: 0.9"),
+            detail.contains("tags: review")
+                && detail.contains("importance: 0.9")
+                && detail.contains("mem-123456789"),
             "{detail}"
         );
         assert!(

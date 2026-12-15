@@ -570,9 +570,8 @@ pub(crate) enum MemorySubcommand {
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MemoryListArgs {
-    /// Filter to a single memory_type (profile / semantic / procedural /
-    /// episodic / working). When omitted, all types are listed.
-    #[arg(long = "type")]
+    /// Filter by type. Omit to browse all saved memories.
+    #[arg(long = "type", value_parser = clap::builder::PossibleValuesParser::new(astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES.iter().copied()))]
     pub memory_type: Option<String>,
     /// Maximum number of entries to print.
     #[arg(long, default_value_t = DEFAULT_MEMORY_LIST_LIMIT, value_parser = clap::value_parser!(u32).range(1..=500))]

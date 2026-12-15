@@ -543,7 +543,12 @@ impl Case {
         let (model_name, _) = astra_turn_core::thinking_config::resolve_model_thinking(model);
         criteria(&mut bound.criteria, model_name)?;
         for step in &mut bound.steps {
-            text(&mut step.prompt, model)?;
+            // The interactive client expands this slash command before submission.
+            if step.prompt.trim() == "/memory organize" {
+                step.prompt = astra_prompts::memory_types::organize_memory_prompt();
+            } else {
+                text(&mut step.prompt, model)?;
+            }
             criteria(&mut step.criteria, model_name)?;
         }
         Ok(bound)

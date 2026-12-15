@@ -532,6 +532,14 @@ pub fn memory_write_receipt(
             Err(error) => return Some(json!({"error":error})),
         };
         receipt["memory_id"] = json!(id);
+        if operation == "update"
+            && status == "completed"
+            && let Some(previous) = args["memory_id"].as_str()
+            && previous != id
+            && astra_memoria::validate_memory_id(previous).is_ok()
+        {
+            receipt["replaces_memory_id"] = json!(previous);
+        }
     }
     if operation == "forget" {
         if !matches!(status, "queued" | "pending" | "accepted") {
@@ -662,6 +670,14 @@ pub fn memory_forbidden_code(body: &str) -> Option<&'static str> {
     }
 }
 
+fn missing_memory(op: &str, id: &str) -> Value {
+    json!({"error":{
+        "code":"memory_not_found", "operation":op, "memory_id":id,
+        "message":"This memory is missing, inactive or not visible.",
+        "recovery":"Use the latest ID returned by update or recall. Do not invent an ID."
+    }})
+}
+
 fn format_memory_http_error(
     op: &str,
     args: &Value,
@@ -686,12 +702,12 @@ fn format_memory_http_error(
             "Memory reading is disabled or not permitted.",
             "Respect the current access settings. Continue without memory and do not retry this read.",
         )
-    } else if status == reqwest::StatusCode::NOT_FOUND && memory_id.is_some() {
-        (
-            "memory_not_found",
-            "The requested memory identity does not exist or is not visible to this caller.",
-            "Use an exact memory_id returned by recall/evidence, or use query-based update when selecting by meaning. Do not invent an ID.",
-        )
+    } else if status == reqwest::StatusCode::NOT_FOUND
+        && let Some(id) = memory_id
+    {
+        let mut missing = missing_memory(op, id);
+        missing["error"]["http_status"] = json!(status.as_u16());
+        return missing.to_string();
     } else if matches!(op, "remember" | "update")
         && matches!(status.as_u16(), 413 | 422)
         && args
@@ -1134,6 +1150,13 @@ impl MemoriaToolGateway {
         let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
             return invalid_read("expand").to_string();
         };
+        if parsed.is_null()
+            || (parsed["memory_id"] == requested_id
+                && parsed["is_active"] == false
+                && parsed["error"].is_null())
+        {
+            return missing_memory("expand", requested_id).to_string();
+        }
         if !parsed["error"].is_null()
             || parsed["memory_id"] != requested_id
             || !usable_note(&parsed)
@@ -2257,6 +2280,11 @@ impl MemoriaToolGateway {
 /// A correction replaces the entire note. Never send an empty replacement or
 /// silently fall back to a semantic match when a supplied ID is invalid.
 fn correction_fields(args: &Value) -> Result<(&str, &str), Value> {
+    if args.get("memory_type").is_some() {
+        return Err(
+            json!({"error":"Update changes content only and keeps the existing memory type. Omit memory_type for factual corrections. Skip classification-only changes."}),
+        );
+    }
     let Some(reason) = args["reason"]
         .as_str()
         .map(str::trim)
@@ -2601,7 +2629,7 @@ mod tests {
                     "/v1/memories/mem-before/correct",
                     json!({"memory_id":"mem-before","content":"corrected fact","reason":"user correction"}),
                     json!({"memory_id":"mem-after","content":"corrected fact","extra_metadata":{"structured_content":"PRIVATE-EXISTING-FACT"},"session_id":"PRIVATE-EXISTING-SESSION"}),
-                    json!({"status":"completed","memory_id":"mem-after"}),
+                    json!({"status":"completed","memory_id":"mem-after","replaces_memory_id":"mem-before"}),
                 ),
                 (
                     "forget",
@@ -2796,7 +2824,7 @@ mod tests {
             (
                 200,
                 r#"{"memory_id":"new-id","content":"private stored text"}"#,
-                json!({"status":"completed","memory_id":"new-id"}),
+                json!({"status":"completed","memory_id":"new-id","replaces_memory_id":"old-id"}),
             ),
         ] {
             let server = MockServer::start().await;
@@ -3414,23 +3442,45 @@ mod tests {
     }
 
     #[test]
-    fn missing_memory_id_error_is_structured_and_actionable() {
-        let output = format_memory_http_error(
-            "update",
-            &json!({"memory_id": "invented-session-state"}),
+    fn expand_distinguishes_missing_notes_from_invalid_evidence() {
+        let expand = |body| {
+            serde_json::from_str::<Value>(&MemoriaToolGateway::decorate_expand_response(
+                body,
+                "old",
+                Some("detail"),
+            ))
+            .unwrap()
+        };
+        let mut missing: Value = serde_json::from_str(&format_memory_http_error(
+            "expand",
+            &json!({"memory_id":"old"}),
             reqwest::StatusCode::NOT_FOUND,
-            "not found",
-        );
-        let parsed: Value = serde_json::from_str(&output).unwrap();
-        assert_eq!(parsed["error"]["code"], "memory_not_found");
-        assert_eq!(parsed["error"]["memory_id"], "invented-session-state");
-        assert!(
-            parsed["error"]["recovery"]
-                .as_str()
+            "private",
+        ))
+        .unwrap();
+        assert_eq!(missing["error"]["code"], "memory_not_found");
+        assert_eq!(
+            missing["error"]
+                .as_object_mut()
                 .unwrap()
-                .contains("Do not invent an ID")
+                .remove("http_status"),
+            Some(json!(404))
         );
+        for body in [
+            "null",
+            r#"{"memory_id":"old","is_active":false,"content":"private"}"#,
+        ] {
+            assert_eq!(expand(body), missing);
+        }
+        for body in [
+            "{}",
+            "invalid",
+            r#"{"memory_id":"other","is_active":false,"content":"private"}"#,
+        ] {
+            assert_eq!(expand(body), invalid_read("expand"));
+        }
     }
+
     use serde_json::json;
 
     #[test]
@@ -4223,6 +4273,11 @@ mod tests {
                 "remember",
                 json!({"memory_type":"profile","content":"only here","scope":"session"}),
                 "working",
+            ),
+            (
+                "update",
+                json!({"memory_id":"m1","content":"unchanged","reason":"reclassify","memory_type":"semantic"}),
+                "memory_type",
             ),
             ("forget", json!({"memory_id":"m1"}), "reason"),
             ("profile", json!({"query":"style"}), "recall"),

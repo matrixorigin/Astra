@@ -3253,7 +3253,13 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
         .await;
     let mut astra = PtyAstra::spawn(home.path(), &server.uri());
     astra.wait_for("Message Astra", Duration::from_secs(15));
-    astra.paste_and_submit("/memory list --type working --limit 2");
+    astra.paste_and_submit("/memory list --type");
+    astra.wait_for("Choose a type", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Workflows and conventions", UI_TRANSITION_TIMEOUT);
+    astra.write(b"working");
+    astra.write(b"\r");
+    astra.wait_for("/memory list --type working", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("--limit 2");
     astra.wait_for("Next page", UI_TRANSITION_TIMEOUT);
     astra.write(b"\r");
     astra.wait_for("Memory detail", UI_TRANSITION_TIMEOUT);

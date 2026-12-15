@@ -2190,7 +2190,8 @@ fn agent_parameters_schema() -> Value {
 }
 
 fn all_tool_schemas_core() -> Vec<Value> {
-    const MEMORY_TYPE: &str = "Use profile for preferences, working for session notes.";
+    const MEMORY_TYPE: &str =
+        "Remember/recall only: profile for preferences, working for session notes.";
     const MEMORY_SCOPE: &str = "Recall only.";
     heap_schema_vec![
         start_work_schema(),
@@ -2545,24 +2546,24 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
-                            "description": "Profile lists preferences without a query. Expand by ID. Current instructions win. Confirm only completed writes."
+                            "description": "Profile needs no query. Expand by ID. Current instructions win. Confirm completed writes only."
                         },
-                        "content": {"type": "string", "description": "Lead with topic and scope. Include rationale."},
+                        "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
                             "x-astra-discovery-summary":"Remember only. Repeat explicit project name in content."},
                         "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
-                        "memory_id": {"type": "string", "description": "Exact opaque ID from evidence; never invent."},
+                        "memory_id": {"type": "string", "description": "Exact latest returned ID. Never invent. Update may change it."},
                         "memory_ids": {
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 64,
                             "items": {"type": "string"},
-                            "description": "Exact IDs from one surfaced selection; max 64."
+                            "description": "Exact IDs from one shown selection."
                         },
                         "selection_id": {
                             "type": "string",
-                            "description": "Session-scoped receipt for referential follow-ups; never invent."
+                            "description": "Session receipt for follow-ups. Never invent."
                         },
                         "memory_type": {
                             "type": "string",
@@ -2599,7 +2600,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "signal": {
                             "type": "string",
                             "enum": ["useful","irrelevant","outdated","wrong"],
-                            "description": "Outdated means once valid, wrong means false."
+                            "description": "Outdated: once valid. Wrong: false."
                         },
                         "context": {"type": "string"},
                         "agent_type": {

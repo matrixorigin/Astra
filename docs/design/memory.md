@@ -87,19 +87,19 @@ If the catalog is full, the reminder yields to tool names.
 
 The interactive client expands an explicit `/memory organize` request into
 one ordinary chat turn on the bound session. It uses the current model,
-context, grants and tool routes. The model is asked to reuse fresh results,
-otherwise recall compact matches by topic with `top_k=3`, expand truncated
-targets before correcting by ID, preserve unrelated details and skip
-duplicates. It should leave
-uncertain, temporary, previously forgotten or private material alone.
+context, grants and tool routes. The model should reuse confirmed writes and
+stop when there is no missing fact or correction. Wording and classification
+alone do not justify a rewrite. Recall by topic only as needed, expand
+truncated targets before correcting by ID and preserve unrelated details.
+Report the outcome in the conversation language. Leave uncertain, temporary,
+previously forgotten or private material alone.
 These are instructions to the model. They do not grant permissions or
 guarantee that it will find every match. A failed or incomplete lookup
 is grounds to skip the affected change. No separate summary is stored.
 The client does not scan old chats. One turn can involve several model
 requests, each with context and tool results. Selection, recall, expansion
 and writes can each add a round trip. A correction also attempts a safety
-snapshot and rechecks write access on the bound transport. The search size
-is guidance, not an overall cost limit.
+snapshot and rechecks write access on the bound transport. The command imposes no additional round limit.
 
 On the first turn of a fresh interactive chat, the runtime can read one
 account-level profile page before the first model request. This uses the same
@@ -145,12 +145,19 @@ to a non-working type skips working-memory reconciliation. Both the terminal
 and the CLI support this filter, for example `/memory search --type profile review`
 or `astra memory search --type profile review`.
 
+In the terminal, submit `/memory list --type` or `/memory search --type` to
+choose a type and fill the command. The list shows content first with type,
+date and tags below. Filter locally by typing and open a row for the full ID.
+
 Start a durable note with its topic and scope so the preview is useful.
 Preserve why a decision was made. The `scope` filter applies to recall.
 A `remember` call with `scope` is rejected before writing. Use
 `memory_type=working` for session notes. When a user revises existing guidance,
 correct the relevant record by ID and use the returned ID for later actions.
-A correction may replace the original identity. Previously delivered excerpts
+Corrections change content only. Supplying `memory_type` on update fails
+before snapshots or writes. A completed ID correction that returns a different
+`memory_id` identifies the old ID as `replaces_memory_id`. An absent or
+inactive note is reported as unavailable, without claiming it was deleted. Previously delivered excerpts
 remain historical evidence in that conversation.
 
 When preferences matter but there is no specific search term, the model can

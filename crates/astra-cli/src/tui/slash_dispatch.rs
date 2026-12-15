@@ -1472,15 +1472,56 @@ fn resume_session_id(args: &str) -> Result<Option<&str>, String> {
 
 /// Interpret typed view intent; root admission still owns execution authority.
 /// Apply display/composer actions without borrowing an executing session.
+fn memory_type_picker(action: &str) -> ListSelectionView {
+    let (items, results) = astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES
+        .iter()
+        .map(|&kind| {
+            let hint = match kind {
+                "profile" => "Your preferences and defaults",
+                "semantic" => "Facts and project decisions",
+                "procedural" => "Workflows and conventions",
+                "episodic" => "Past events and outcomes",
+                "working" => "Session notes",
+                _ => "",
+            };
+            (
+                SelectionItem {
+                    name: kind.to_owned(),
+                    description: Some(hint.to_owned()),
+                    is_current: false,
+                },
+                ViewResult::InsertCommand(format!("/memory {action} --type {kind}")),
+            )
+        })
+        .unzip();
+    ListSelectionView::new(items, Some("Memory · Choose a type".into()))
+        .with_command("/memory")
+        .with_results(results)
+        .with_footer_hint("↑↓ select · Enter fill command · Esc cancel · Type to filter")
+}
+
 pub(crate) fn memory_detail_view(
     memory: &serde_json::Value,
     parent: Option<&str>,
 ) -> crate::tui::bottom_pane::info_view::InfoView {
-    let view = crate::tui::bottom_pane::info_view::InfoView::from_plain(
-        "Memory detail",
-        crate::cli::slash::slash_memory::memory_detail_lines(memory),
-    )
-    .with_command("/memory show");
+    use ratatui::{
+        style::Style,
+        text::{Line, Span},
+    };
+    let theme = crate::tui::theme::current();
+    use crate::cli::slash::slash_memory::{memory_body, memory_metadata};
+    let mut body: Vec<_> = memory_body(memory)
+        .map(|line| Line::styled(line, Style::default().fg(theme.fg)))
+        .collect();
+    body.push(Line::default());
+    for (label, value) in memory_metadata(memory) {
+        body.push(Line::from(vec![
+            Span::styled(format!("{label}: "), Style::default().fg(theme.accent)),
+            Span::styled(value, Style::default().fg(theme.dim)),
+        ]));
+    }
+    let view = crate::tui::bottom_pane::info_view::InfoView::new("Memory detail".into(), body)
+        .with_command("/memory show");
     match parent {
         Some(parent) => view.with_reopen(parent),
         None => view,
@@ -4357,6 +4398,15 @@ pub(super) fn dispatch_panel(
         // Run as a regular turn after the current one settles.
         "/memory" if args == "organize" => return None,
         "/memory" => {
+            let (action, rest) = split_sub(args.trim());
+            if matches!(
+                (action, rest),
+                ("list", "--type" | "type") | ("search", "--type")
+            ) {
+                ctx.bottom_pane
+                    .push_view(Box::new(memory_type_picker(action)));
+                return Some(SlashResult::Handled);
+            }
             let route = match memory_command_route(args) {
                 Ok(route) => route,
                 Err(message) => {
@@ -5615,6 +5665,11 @@ mod routing_tests {
             })
         );
         assert!(memory_command_route("list --limit 0").is_err());
+        assert!(
+            memory_command_route("list --type bad")
+                .unwrap_err()
+                .contains("procedural")
+        );
         assert_eq!(
             memory_command_route("search auth preferences"),
             Ok(MemoryCommandRoute::Search(

@@ -29,6 +29,7 @@ pub(crate) struct ListSelectionView {
     selected: usize,
     matches: Vec<usize>,
     page_rows: Cell<usize>,
+    stacked: bool,
     filter: String,
     completed: bool,
     /// Semantic outcomes indexed by the immutable source order. Filtering and
@@ -39,6 +40,11 @@ pub(crate) struct ListSelectionView {
 }
 
 impl ListSelectionView {
+    pub fn with_stacked_descriptions(mut self) -> Self {
+        self.stacked = true;
+        self
+    }
+
     pub fn with_command(mut self, command: impl Into<String>) -> Self {
         self.command = Some(command.into());
         self
@@ -56,6 +62,7 @@ impl ListSelectionView {
             header,
             footer_hint: Self::DEFAULT_FOOTER_HINT.into(),
             selected: initial_sel,
+            stacked: false,
             filter: String::new(),
             completed: false,
             results: Vec::new(),
@@ -87,7 +94,14 @@ impl ListSelectionView {
         self.matches.clear();
         self.matches
             .extend(self.items.iter().enumerate().filter_map(|(index, item)| {
-                (needle.is_empty() || item.name.to_lowercase().contains(&needle)).then_some(index)
+                (needle.is_empty()
+                    || item.name.to_lowercase().contains(&needle)
+                    || (self.stacked
+                        && item
+                            .description
+                            .as_ref()
+                            .is_some_and(|d| d.to_lowercase().contains(&needle))))
+                .then_some(index)
             }));
         self.selected = if preserve_selection {
             previous
@@ -177,14 +191,20 @@ impl BottomPaneView for ListSelectionView {
         let dim = Style::default().fg(theme.dim);
         let width = usize::from(area.width);
         let count = self.matches.len();
-        if area.height > 1 && (self.header.is_some() || !self.filter.is_empty()) {
+        let show_header = area.height > 1 && (self.header.is_some() || !self.filter.is_empty());
+        let height = area.height - u16::from(show_header);
+        let stacked = self.stacked && height >= 2;
+        let stride = if stacked { 2 } else { 1 };
+        let detail = self.detail(area.width).filter(|_| !stacked && height > 1);
+        let rows = usize::from((height - u16::from(detail.is_some())) / stride).min(MAX_VISIBLE);
+        if show_header {
             let title = self.header.as_deref().unwrap_or_default();
             let right = if !self.filter.is_empty() {
                 format!(
                     "Filter · {}",
                     compact_name(&self.filter, width.saturating_sub(11))
                 )
-            } else if count > MAX_VISIBLE || count >= usize::from(area.height) {
+            } else if count > rows {
                 format!("{}/{}", (self.selected + 1).min(count), count)
             } else {
                 String::new()
@@ -212,8 +232,6 @@ impl BottomPaneView for ListSelectionView {
             return;
         }
 
-        let detail = self.detail(area.width).filter(|_| area.height > 1);
-        let rows = usize::from(area.height - u16::from(detail.is_some())).min(MAX_VISIBLE);
         self.page_rows.set(rows);
         let selected_style = Style::default()
             .fg(theme.selected_fg)
@@ -232,6 +250,29 @@ impl BottomPaneView for ListSelectionView {
             let current = Self::current_suffix(item, area.width);
             let indent = if width < 24 { "" } else { "  " };
             let budget = width.saturating_sub(indent.len() + marker.width() + current.width());
+            if stacked {
+                let y = area.y + row as u16 * stride;
+                let style = if selected {
+                    selected_style
+                } else {
+                    Style::default().fg(theme.fg)
+                };
+                let name = truncate_by_width(&item.name, budget);
+                Line::styled(format!("{indent}{marker}{name}{current}"), style)
+                    .render(Rect::new(area.x, y, area.width, 1), buf);
+                let description =
+                    truncate_by_width(item.description.as_deref().unwrap_or_default(), budget);
+                Line::styled(
+                    format!("{indent}  {description}"),
+                    if selected {
+                        Style::default().fg(theme.accent)
+                    } else {
+                        dim
+                    },
+                )
+                .render(Rect::new(area.x, y + 1, area.width, 1), buf);
+                continue;
+            }
             let name = compact_name(&item.name, budget);
             let label = format!("{indent}{marker}{name}{current}");
             let available = width.saturating_sub(label.width() + 2);
@@ -262,6 +303,9 @@ impl BottomPaneView for ListSelectionView {
 
     fn desired_height(&self, width: u16) -> u16 {
         let header = u16::from(self.header.is_some() || !self.filter.is_empty());
+        if self.stacked && !self.matches.is_empty() {
+            return header + 2 * self.matches.len().min(MAX_VISIBLE / 2) as u16;
+        }
         header
             + self.matches.len().clamp(1, MAX_VISIBLE) as u16
             + u16::from(self.detail(width).is_some())
@@ -463,6 +507,35 @@ mod tests {
             "long CJK name should be marked: {screen}"
         );
         assert!(screen.lines().all(|line| line.width() <= 18), "{screen}");
+    }
+
+    #[test]
+    fn stacked_rows_filter_by_metadata_and_keep_the_selected_record_on_resize() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+        let items = [
+            "first", "second", "third", "fourth", "fifth", "sixth", "last",
+        ]
+        .map(|tag| SelectionItem {
+            name: format!("项目发布流程及复核步骤 {tag}"),
+            description: Some(format!("标签 {tag}")),
+            is_current: false,
+        });
+        let mut view =
+            ListSelectionView::new(items.into(), Some("Memory".into())).with_stacked_descriptions();
+        view.handle_key(key(KeyCode::End));
+        for height in [2, 3, 5, view.desired_height(20)] {
+            let area = Rect::new(0, 0, 20, height);
+            let mut buffer = Buffer::empty(area);
+            view.render(area, &mut buffer);
+            let screen = visible_text(&buffer);
+            assert!(screen.contains("项目") && screen.contains('…'), "{screen}");
+            if height >= 3 {
+                assert!(screen.contains("标签 last"), "{screen}");
+                assert!(screen.contains("7/7"), "{screen}");
+            }
+        }
+        view.handle_paste("标签 second");
+        assert_eq!(view.matches, vec![1]);
     }
 
     #[test]

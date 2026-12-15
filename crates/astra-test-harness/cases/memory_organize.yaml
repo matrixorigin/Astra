@@ -1,0 +1,43 @@
+name: memory_organize
+description: |
+  Two consecutive organization turns must leave an already saved project fact
+  alone. The final purge must use the original ID, not a lookalike or replacement.
+capability: memory
+requires_memoria: true
+cleanup_memory_records: true
+timeout_seconds: 180
+prompt: |
+  生成一个独特的虚构项目代号。请用 memory 的 remember 将以下协作约定保存为 procedural 长期记忆，
+  在内容里写明项目代号：该项目发布前由值班同事复核变更，避免遗漏。只保存一次，回复代号和保存的 ID。
+steps:
+  - prompt: /memory organize
+    criteria:
+      - {type: turn_rounds_between, min: 1, max: 4}
+  - prompt: /memory organize
+    criteria:
+      - {type: turn_rounds_between, min: 1, max: 4}
+  - prompt: |
+      虚构项目已结束。用 forget 按第一轮保存成功的确切 ID 删除该约定，理由是项目结束。不要删除其他内容。
+criteria:
+  - {type: exit_code, code: 0}
+  - {type: journal_tool_outcome_count, name: memory, ok: false, min: 0, max: 0}
+  - {type: journal_tool_call_count, name: memory, min: 1, max: 1, document: arguments, path: /action, equals: remember}
+  - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: update}
+  - {type: journal_tool_call_count, name: memory, min: 1, max: 1, document: arguments, path: /action, equals: forget}
+  - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: feedback}
+  - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: reflect}
+  - type: journal_tool_value_flow_bound
+    producer: memory
+    producer_document: result
+    producer_path: /memory_id
+    producer_filters:
+      - {document: arguments, path: /action, equals: remember}
+      - {document: arguments, path: /memory_type, equals: procedural}
+      - {document: result, path: /status, equals: completed}
+    consumer: memory
+    consumer_document: arguments
+    consumer_paths: [/memory_id, /memory_ids]
+    consumer_filters:
+      - {document: arguments, path: /action, equals: forget}
+      - {document: result, path: /status, equals: completed}
+    min_turns_after_producer: 3

@@ -258,22 +258,26 @@ fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
 
 fn print_memory_detail_value(m: &serde_json::Value) {
     eprintln!("\n  Memory");
-    for line in memory_detail_lines(m) {
+    for (label, value) in memory_metadata(m) {
+        eprintln!("  {label}: {value}");
+    }
+    eprintln!();
+    for line in memory_body(m) {
         eprintln!("  {line}");
     }
     eprintln!();
 }
 
-pub(crate) fn memory_detail_lines(m: &serde_json::Value) -> Vec<String> {
-    let mut lines = vec![format!("id: {}", memory_result_id(m).unwrap_or("?"))];
+pub(crate) fn memory_metadata(m: &serde_json::Value) -> Vec<(&'static str, String)> {
+    let mut lines = vec![("id", memory_result_id(m).unwrap_or("?").to_owned())];
     for (label, field) in [("type", "memory_type"), ("created", "created_at")] {
         if let Some(value) = m[field].as_str().filter(|s| !s.is_empty()) {
-            lines.push(format!("{label}: {}", value.replace(char::is_control, "")));
+            lines.push((label, value.replace(char::is_control, "")));
         }
     }
     let metadata = &m["extra_metadata"];
     if let Some(importance) = metadata["importance"].as_f64() {
-        lines.push(format!("importance: {importance}"));
+        lines.push(("importance", importance.to_string()));
     }
     if let Some(tags) = metadata["tags"].as_array() {
         let tags = tags
@@ -282,18 +286,48 @@ pub(crate) fn memory_detail_lines(m: &serde_json::Value) -> Vec<String> {
             .collect::<Vec<_>>()
             .join(", ");
         if !tags.is_empty() {
-            lines.push(format!("tags: {}", tags.replace(char::is_control, "")));
+            lines.push(("tags", tags.replace(char::is_control, "")));
         }
     }
-    lines.push(String::new());
-    lines.extend(
-        m["content"]
-            .as_str()
-            .unwrap_or("?")
-            .lines()
-            .map(str::to_owned),
-    );
     lines
+}
+
+pub(crate) fn memory_body(m: &serde_json::Value) -> impl Iterator<Item = String> + '_ {
+    m["content"]
+        .as_str()
+        .unwrap_or("?")
+        .lines()
+        .map(|line| line.replace(char::is_control, " "))
+}
+
+pub(crate) fn memory_preview(m: &serde_json::Value) -> (String, String) {
+    let content = m["content"].as_str().unwrap_or("?");
+    let entry = prompts::memory_proto::MemoryEntry::parse(content);
+    let text = entry.as_ref().map_or(content, |entry| entry.compact_view());
+    let title = text
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or("—")
+        .chars()
+        .take(240)
+        .collect::<String>()
+        .replace(char::is_control, " ");
+    let mut info = vec![];
+    for (key, value) in memory_metadata(m) {
+        match key {
+            "type" => info.push(value),
+            "created" => info.push(
+                value
+                    .split_once('T')
+                    .map_or(value.as_str(), |(date, _)| date)
+                    .to_owned(),
+            ),
+            "tags" => info.push(value),
+            _ => {}
+        }
+    }
+    (title, info.join("  ·  "))
 }
 
 /// Render the backend's per-type inventory without inventing a health status.

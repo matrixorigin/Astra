@@ -302,7 +302,7 @@ Allowlist changes take effect only after they reach the trusted base branch.
 
 The standard-window selection is [ci-regression.txt](ci-regression.txt). The
 selector stages those original files unchanged into one suite; it does not copy
-prompts into the workflow or implement another grader. The 22 roots cover
+prompts into the workflow or implement another grader. The 23 roots cover
 distinct delivery, tool, observability, context, memory and delegation boundaries; child
 communication and inherited-model checks bind to the selected model rather than
 requiring an obsolete hard-coded provider version.
@@ -329,6 +329,7 @@ requiring an obsolete hard-coded provider version.
 | `work_two_step_execution_journey` | Durable Work establishment, execution and settlement |
 | `memory_preference_lookup` | Successful recall by project name across sessions, no session-only lookup or memory writes |
 | `memory_one_turn_exception` | Apply a temporary exception and restore the conversation preference without memory calls |
+| `memory_organize` | Two successive `/memory organize` steps use the interactive prompt. A confirmed fact must survive without new writes until explicit deletion by its original ID. |
 | `memory_full_lifecycle` | Save a working memory, recall it in session and forget the exact saved ID |
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
 
@@ -362,7 +363,7 @@ The standard suite runs once, serially, with a **55-minute execution budget** pl
 two minutes for cancellation/settlement. This is a budget, not a measured
 performance claim: build, service startup, registration and artifact publication
 are separate and may make the entire workflow longer. Follow-up turns within
-the 22 cases do not count as additional roots. Per-case timings, results, error classes, usage
+the 23 cases do not count as additional roots. Per-case timings, results, error classes, usage
 coverage and partial-timeout summaries use the same safe live progress as the
 manual workflow. There is no retry-until-green policy. This sample does not
 replace full-suite, long-task, capacity or deterministic protocol coverage.
