@@ -24,6 +24,8 @@ If a turn or another image read is in progress, or another draft holds images,
 Astra keeps the pasted path as text and explains when to retry. Remove the path
 before pasting again. If loading fails while you edit, the original text
 returns at the paste position, before anything you typed there afterward.
+Starting history search or browsing another history entry during a path read
+keeps the path as text in the draft where it was pasted.
 
 In iTerm2 versions that offer a paste options dialog, use Cmd+V and choose
 **Save to Temp File and Paste Path** for a clipboard screenshot, or **Paste Path**
