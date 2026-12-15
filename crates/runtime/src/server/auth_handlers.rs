@@ -299,7 +299,7 @@ async fn memory_proxy_call(
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let principal = state.auth_service.current_principal(headers).await?;
-    memory_proxy_call_for_user(state, &principal, operation, method, endpoint, body).await
+    memory_proxy_call_for_user(state, &principal, operation, method, endpoint, body, None).await
 }
 
 async fn memory_proxy_call_for_user(
@@ -309,6 +309,7 @@ async fn memory_proxy_call_for_user(
     method: reqwest::Method,
     endpoint: &str,
     body: serde_json::Value,
+    correction_id: Option<&str>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let user_id = &principal.user.user_id;
     if operation == MemoryAction::Recall {
@@ -372,6 +373,11 @@ async fn memory_proxy_call_for_user(
 
     let write_only = authority.write_only();
     let receipt_args = write_only.then(|| body.clone());
+    // Use the authenticated Astra owner and the original route ID, just as
+    // the runtime tool does. A query correction has no known previous ID.
+    let _correction = (operation == MemoryAction::Update).then(|| {
+        astra_memoria::memoria_runtime_state().begin_correction(Some(user_id), correction_id)
+    });
     let (status, mut response) =
         forward_memoria_with_authority(state, &authority, method, endpoint, body)
             .await
@@ -1103,6 +1109,7 @@ pub(super) async fn memory_proxy_purge_handler(
         reqwest::Method::POST,
         "/v1/memories/purge",
         request,
+        None,
     )
     .await?
     .0;
@@ -1150,14 +1157,16 @@ pub(super) async fn memory_proxy_correct_by_id_handler(
     Path(memory_id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let memory_id = encode_memoria_memory_id(&memory_id);
-    memory_proxy_call(
+    let principal = state.auth_service.current_principal(&headers).await?;
+    let encoded = encode_memoria_memory_id(&memory_id);
+    memory_proxy_call_for_user(
         &state,
-        &headers,
+        &principal,
         MemoryAction::Update,
         reqwest::Method::PUT,
-        &format!("/v1/memories/{memory_id}/correct"),
+        &format!("/v1/memories/{encoded}/correct"),
         body,
+        Some(&memory_id),
     )
     .await
 }

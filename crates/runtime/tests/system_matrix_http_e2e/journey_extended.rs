@@ -144,6 +144,36 @@ pub async fn run_memory_proxy_user_isolation() {
         "authorized durable session_id must be preserved: {body}"
     );
 
+    drop(calls);
+
+    // The runtime selection belongs to the authenticated user. Neither the
+    // claimed user nor a body ID can override the correction route.
+    let selections = astra_memoria::memoria_runtime_state();
+    let other = format!("{}-other", ctx.session_id);
+    for (session, id) in [
+        (ctx.session_id.as_str(), "note-1"),
+        (other.as_str(), "note-2"),
+    ] {
+        selections.record_recall_for_producer(session, Some(user_id), "test", 1, vec![id.into()]);
+    }
+    let correction = json!({"new_content":"corrected", "user_id":"other", "memory_id":"note-2"});
+    let (status, _) = put_json(app, "/memory/correct/note-1", None, correction.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(selections.latest_recall(&ctx.session_id).is_some());
+    let (status, _) = put_json(app, "/memory/correct/note-1", Some(auth), correction).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(selections.latest_recall(&ctx.session_id).is_none());
+    assert!(selections.latest_recall(&other).is_some());
+    let (status, _) = post_json(
+        app,
+        "/memory/correct",
+        Some(auth),
+        json!({"query":"note","new_content":"revised"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(selections.latest_recall(&other).is_none());
+
     ctx.close().await;
 }
 

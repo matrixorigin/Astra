@@ -1002,10 +1002,13 @@ impl MemoriaToolGateway {
         )
     }
 
-    fn resolve_selection_reference(op: &str, args: &Value) -> Result<Value, Value> {
+    fn resolve_selection_reference(
+        op: &str,
+        args: &Value,
+    ) -> Result<(Value, Option<RecallSnapshot>), Value> {
         let mut resolved = args.clone();
         if op != "forget" {
-            return Ok(resolved);
+            return Ok((resolved, None));
         }
         let Some(selection_id) = args
             .get("selection_id")
@@ -1013,7 +1016,7 @@ impl MemoriaToolGateway {
             .map(str::trim)
             .filter(|selection_id| !selection_id.is_empty())
         else {
-            return Ok(resolved);
+            return Ok((resolved, None));
         };
         if args.get("memory_id").is_some() || args.get("memory_ids").is_some() {
             return Err(json!({
@@ -1053,7 +1056,7 @@ impl MemoriaToolGateway {
         };
         object.remove("selection_id");
         object.insert("memory_ids".to_string(), json!(selection.memory_ids));
-        Ok(resolved)
+        Ok((resolved, Some(selection)))
     }
 
     /// Clear all process-global memory state for a session. Long-lived CLI
@@ -1264,7 +1267,7 @@ impl MemoriaToolGateway {
 
     /// Execute a memoria operation with custom timeout.
     pub async fn call_with_timeout(&self, op: &str, args: &Value, timeout: Duration) -> String {
-        let resolved_args = match Self::resolve_selection_reference(op, args) {
+        let (resolved_args, selection) = match Self::resolve_selection_reference(op, args) {
             Ok(resolved) => resolved,
             Err(error) => return error.to_string(),
         };
@@ -1460,21 +1463,25 @@ impl MemoriaToolGateway {
             HttpMethod::Get => req.query(&payload),
             _ => req.json(&payload),
         };
-        // Once dispatched, cancellation or a lost response cannot prove that
-        // the previous identity survived. Also retire reads racing the request.
-        let invalidate = || {
-            if op == "update" {
-                astra_memoria::memoria_runtime_state()
-                    .invalidate_correction(owner, args["memory_id"].as_str());
-            }
-        };
-        invalidate();
+        // No await between this check and dispatch. Snapshot creation and
+        // reauthorization can race another session's correction.
+        if let Some(selected) = &selection
+            && !astra_memoria::memoria_runtime_state().selection_is_current(selected)
+        {
+            return json!({
+                "error": "The memory selection is no longer available. Recall again before deleting.",
+                "error_kind": astra_core::ErrorKind::ToolInvalidArgs.as_str(),
+            }).to_string();
+        }
         let response = async {
+            let _correction = (op == "update").then(|| {
+                astra_memoria::memoria_runtime_state()
+                    .begin_correction(owner, args["memory_id"].as_str())
+            });
             let response = req.send().await?;
             Ok::<_, reqwest::Error>((response.status(), response.text().await?))
         }
         .await;
-        invalidate();
         let (status, text) = match response {
             Ok(response) => response,
             Err(error) => {
@@ -5016,7 +5023,7 @@ mod memoria_http_client_tests {
         );
         let selection = MemoriaToolGateway::latest_recall(session_id).unwrap();
 
-        let resolved = MemoriaToolGateway::resolve_selection_reference(
+        let (resolved, _) = MemoriaToolGateway::resolve_selection_reference(
             "forget",
             &json!({
                 "selection_id": selection.selection_id(),
@@ -5037,6 +5044,51 @@ mod memoria_http_client_tests {
         assert_eq!(context["selection_id"], selection.selection_id());
         assert_eq!(context["identities"], json!(["m1", "m2"]));
         MemoriaToolGateway::reset_session_process_state(session_id);
+    }
+
+    #[tokio::test]
+    async fn selection_must_still_match_after_the_safety_snapshot() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let session = "forget-during-correction";
+        let owner = Some("snapshot-race-owner");
+        let state = astra_memoria::memoria_runtime_state();
+        Mock::given(method("POST"))
+            .and(path("/memory/snapshots"))
+            .respond_with(move |_: &wiremock::Request| {
+                drop(state.begin_correction(owner, Some("old")));
+                ResponseTemplate::new(201).set_body_json(json!({"status":"created"}))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/memory/purge"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        state.record_recall_for_producer(
+            session,
+            owner,
+            "test",
+            1,
+            vec!["old".into(), "other".into()],
+        );
+        let selection = state.latest_recall(session).unwrap();
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
+        let output = gateway
+            .call(
+                "forget",
+                &json!({
+                    "selection_id":selection.selection_id(), "session_id":session, "user_id":owner,
+                    "reason":"remove the selected memories"
+                }),
+            )
+            .await;
+        assert!(output.contains("no longer available"), "{output}");
+        server.verify().await;
     }
 
     #[tokio::test]

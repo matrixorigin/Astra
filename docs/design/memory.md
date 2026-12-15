@@ -191,10 +191,13 @@ exact ID. An invalid supplied ID cannot fall back to a query. Blank corrections
 and unsupported metadata changes fail before a snapshot or write.
 
 Recall keeps its latest selection for referential follow-ups. Dispatching a
-correction invalidates matching selections for the same owner across sessions
-in this process, including in-flight recalls. A query correction retires all
-of the owner's selections. A lost, malformed or incomplete write receipt leaves the outcome unknown, even
-when the service returned HTTP success. Verify before retrying.
+correction through the tool or HTTP proxy invalidates matching selections for
+the same owner across sessions in this process, including in-flight recalls.
+A selection-based deletion rechecks the selection and its IDs after the safety
+snapshot, immediately before dispatch. A query correction retires all of the
+owner's selections. A lost, malformed or incomplete write receipt leaves the
+outcome unknown, even when the service returned HTTP success. Verify before
+retrying.
 Use the new ID or recall again before a destructive follow-up. A later tool's
 success does not establish usefulness, so it does not generate feedback. Explicit
 feedback remains available. The selection is bounded process-local state; after

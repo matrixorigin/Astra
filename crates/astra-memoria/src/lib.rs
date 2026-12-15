@@ -1023,10 +1023,51 @@ impl MemoriaRuntimeState {
         state.latest_recall.clone()
     }
 
+    /// Recheck only this session under a shared lock. Partial removals can
+    /// change the selected IDs without replacing the recall token.
+    pub fn selection_is_current(&self, selected: &RecallSnapshot) -> bool {
+        let Ok(sessions) = self.sessions.read() else {
+            return false;
+        };
+        sessions
+            .get(&selected.session_id)
+            .and_then(|state| state.latest_recall.as_ref())
+            .is_some_and(|current| {
+                current.at.elapsed() <= RUNTIME_SESSION_IDLE_TTL
+                    && current.selection_token == selected.selection_token
+                    && current.memory_ids == selected.memory_ids
+            })
+    }
+
+    /// Retire selections before dispatch and again on completion or cancellation.
+    /// A racing recall may have observed the previous identity during the write.
+    pub fn begin_correction<'a>(
+        &'a self,
+        owner: Option<&'a str>,
+        previous: Option<&'a str>,
+    ) -> impl Drop + 'a {
+        struct Correction<'a> {
+            state: &'a MemoriaRuntimeState,
+            owner: Option<&'a str>,
+            previous: Option<&'a str>,
+        }
+        impl Drop for Correction<'_> {
+            fn drop(&mut self) {
+                self.state.invalidate_correction(self.owner, self.previous);
+            }
+        }
+        self.invalidate_correction(owner, previous);
+        Correction {
+            state: self,
+            owner,
+            previous,
+        }
+    }
+
     /// Selections are local to a session, but corrections apply to the owner.
     /// A query correction has no exact previous identity. The CLI uses the
     /// anonymous scope within its own process, never a server owner's scope.
-    pub fn invalidate_correction(&self, owner: Option<&str>, previous: Option<&str>) {
+    fn invalidate_correction(&self, owner: Option<&str>, previous: Option<&str>) {
         let Ok(mut sessions) = self.sessions.write() else {
             return;
         };
@@ -1510,7 +1551,9 @@ mod tests {
             vec!["m1", "m2"]
         );
 
+        assert!(state.selection_is_current(&selection));
         state.acknowledge_removed("s", ["m1".to_string()]);
+        assert!(!state.selection_is_current(&selection));
         assert_eq!(state.latest_recall("s").unwrap().memory_ids, vec!["m2"]);
         assert!(!state.seen_snapshot("s").contains("m1"));
 
@@ -1530,7 +1573,19 @@ mod tests {
             state.record_recall_for_producer(session, Some(owner), "test", 1, vec![id.into()]);
         }
         let token = state.begin_recall("pending", Some("alice")).unwrap();
-        state.invalidate_correction(Some("alice"), Some("a"));
+        let correction = state.begin_correction(Some("alice"), Some("a"));
+        assert!(state.latest_recall("s").is_none());
+        state.record_recall_for_producer("racing", Some("alice"), "test", 1, vec!["a".into()]);
+        let during = state.begin_recall("during", Some("alice")).unwrap();
+        drop(correction);
+        state.complete_recall_for_producer(
+            "during",
+            Some("alice"),
+            "test",
+            2,
+            &during,
+            vec!["a".into()],
+        );
         state.complete_recall_for_producer(
             "pending",
             Some("alice"),
@@ -1539,11 +1594,11 @@ mod tests {
             &token,
             vec!["a".into()],
         );
-        for session in ["s", "second", "pending"] {
+        for session in ["s", "second", "pending", "racing", "during"] {
             assert!(state.latest_recall(session).is_none());
         }
         assert!(state.latest_recall("third").is_some());
-        state.invalidate_correction(Some("alice"), None);
+        drop(state.begin_correction(Some("alice"), None));
         assert!(state.latest_recall("third").is_none());
         assert!(state.latest_recall("other").is_some());
     }

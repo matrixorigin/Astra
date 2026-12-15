@@ -35,18 +35,22 @@ async fn missing_identity_is_actionable_without_poisoning_live_memory_service_he
         .unwrap_or_default()
         .as_nanos();
     let gateway = MemoriaToolGateway::new(None, None);
+    let owner = format!("astra-contract-{nonce}");
     let content = format!("Astra online memory contract nonce {nonce}");
     let stored_raw = gateway
         .call(
             "remember",
             &json!({
+                "user_id": owner,
+                "tags": ["contract"],
+                "importance": 0.75,
                 "content": content,
                 "memory_type": "semantic",
             }),
         )
         .await;
     let stored = parse_response("remember", &stored_raw).unwrap();
-    let memory_id = stored
+    let mut memory_id = stored
         .get("memory_id")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
@@ -60,6 +64,7 @@ async fn missing_identity_is_actionable_without_poisoning_live_memory_service_he
                 .call(
                     "update",
                     &json!({
+                        "user_id": owner,
                         "memory_id": missing_id,
                         "content": "must not be created",
                         "reason": "verify missing-identity error contract",
@@ -82,13 +87,29 @@ async fn missing_identity_is_actionable_without_poisoning_live_memory_service_he
             .call(
                 "update",
                 &json!({
+                    "user_id": owner,
                     "memory_id": memory_id,
                     "content": format!("{content} corrected"),
                     "reason": "verify a valid call still succeeds after missing identities",
                 }),
             )
             .await;
-        parse_response("valid update after two 404 responses", &corrected)?;
+        let receipt = parse_response("valid update after two 404 responses", &corrected)?;
+        let replacement = receipt["memory_id"]
+            .as_str()
+            .ok_or("missing correction ID")?;
+        // Corrections supersede the old ID. Clean up the active replacement
+        // even when the subsequent metadata check fails.
+        memory_id = replacement.to_owned();
+        let detail = gateway
+            .call("expand", &json!({"user_id":owner,"memory_id":memory_id}))
+            .await;
+        let note = parse_response("expand correction", &detail)?;
+        if note["extra_metadata"]["tags"] != json!(["contract"])
+            || note["extra_metadata"]["importance"] != 0.75
+        {
+            return Err("correction did not preserve tags and importance".into());
+        }
         Ok(())
     }
     .await;
@@ -98,12 +119,12 @@ async fn missing_identity_is_actionable_without_poisoning_live_memory_service_he
             "forget",
             &json!({
                 "memory_id": memory_id,
+                "user_id": owner,
                 "reason": "online contract cleanup",
             }),
         )
         .await;
-    let cleanup_result = parse_response("cleanup", &cleanup);
-
+    let receipt = parse_response("cleanup", &cleanup).unwrap();
+    assert_eq!(receipt["status"], "completed", "{receipt}");
     outcome.unwrap();
-    cleanup_result.unwrap();
 }
