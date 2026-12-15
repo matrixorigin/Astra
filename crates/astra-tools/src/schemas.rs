@@ -2668,9 +2668,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "properties": {
-                        "reason": {"type": "string", "description": "Brief reason for requesting compaction."}
-                    }
+                    "properties": {}
                 }
             }
         }),

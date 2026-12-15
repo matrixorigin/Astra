@@ -77,8 +77,6 @@ pub enum HistoryWorkSite {
     ServerToolAdmissionSnapshotClone,
     DelegationContextClone,
     DelegationParentMessagesClone,
-    ObservabilityRollbackSnapshotClone,
-    ObservabilityRollbackRestoreClone,
     ForkPrefixMaterialization,
     ForkPrefixHash,
     ForkToolSchemaHash,
@@ -114,7 +112,7 @@ pub enum HistoryWorkSite {
 }
 
 impl HistoryWorkSite {
-    const COUNT: usize = 94;
+    const COUNT: usize = 92;
 
     /// Current instrumented sites; retired producers do not retain zero-only entries.
     pub const ALL: [Self; Self::COUNT] = [
@@ -178,8 +176,6 @@ impl HistoryWorkSite {
         Self::ServerToolAdmissionSnapshotClone,
         Self::DelegationContextClone,
         Self::DelegationParentMessagesClone,
-        Self::ObservabilityRollbackSnapshotClone,
-        Self::ObservabilityRollbackRestoreClone,
         Self::ForkPrefixMaterialization,
         Self::ForkPrefixHash,
         Self::ForkToolSchemaHash,
@@ -282,8 +278,6 @@ impl HistoryWorkSite {
             Self::ServerToolAdmissionSnapshotClone => "server_tool_admission_snapshot_clone",
             Self::DelegationContextClone => "delegation_context_clone",
             Self::DelegationParentMessagesClone => "delegation_parent_messages_clone",
-            Self::ObservabilityRollbackSnapshotClone => "observability_rollback_snapshot_clone",
-            Self::ObservabilityRollbackRestoreClone => "observability_rollback_restore_clone",
             Self::ForkPrefixMaterialization => "fork_prefix_materialization",
             Self::ForkPrefixHash => "fork_prefix_hash",
             Self::ForkToolSchemaHash => "fork_tool_schema_hash",
@@ -392,9 +386,6 @@ impl HistoryWorkSite {
             Self::DelegationContextClone | Self::DelegationParentMessagesClone => {
                 "runtime.server.delegation"
             }
-            Self::ObservabilityRollbackSnapshotClone | Self::ObservabilityRollbackRestoreClone => {
-                "runtime.observability.rollback"
-            }
             Self::ForkPrefixMaterialization => "turn_core.csl_fork",
             Self::ForkPrefixHash | Self::ForkToolSchemaHash => "turn_core.fork_prefix",
             Self::ForkPrefixReconstruction => "runtime.orchestration.fork_reconstruct",
@@ -441,9 +432,7 @@ impl HistoryWorkSite {
         match self {
             // Phase 1 commits before installing live state, removing the
             // whole-session rollback copy from turn settlement.
-            Self::CliSettlementRollbackSnapshot
-            | Self::ObservabilityRollbackSnapshotClone
-            | Self::ObservabilityRollbackRestoreClone => 1,
+            Self::CliSettlementRollbackSnapshot => 1,
             Self::ResumeHintHistoryClone
             | Self::CliDisplayHistoryProjectionClone
             | Self::CliRecoveryCslLogRead

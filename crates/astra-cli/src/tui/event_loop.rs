@@ -2048,6 +2048,7 @@ impl SlashBackgroundReads {
             auth,
             owner,
             request,
+            journal,
             session_id,
             attachment_epoch,
         } = action
@@ -2056,6 +2057,22 @@ impl SlashBackgroundReads {
             durable_action_tasks.spawn(async move {
                 let result =
                     compact_session_action(&api, &auth, &owner, &session_id, request).await;
+                if let (Some(writer), Ok(receipt)) = (journal, &result)
+                    && let Some((turn, saved)) = applied_compaction(receipt)
+                {
+                    // Keep journal I/O off the renderer and bound to the original session.
+                    let audit = astra_turn_core::pipeline_journal::PipelineJournalEvent::compaction_audit(
+                        turn, "manual", receipt.messages_removed.min(u32::MAX as usize) as u32,
+                        saved.min(u64::from(u32::MAX)) as u32,
+                    );
+                    let event = astra_services::session_journal::JournalEvent::pipeline_compaction_audit(
+                        Some(&session_id), turn, serde_json::json!(audit),
+                    ).with_producer_scope(Some(&receipt.run_id));
+                    let write = tokio::task::spawn_blocking(move || writer.append(&event)).await;
+                    if !matches!(write, Ok(Ok(()))) {
+                        tracing::warn!(%session_id, ?write, "compaction committed but local audit was not saved");
+                    }
+                }
                 let _ = effect_tx
                     .send(SlashBackgroundReadCompletion {
                         generation,
@@ -2233,6 +2250,18 @@ fn compact_session_error(error: astra_thin_client::ThinClientError) -> String {
     .into()
 }
 
+fn applied_compaction(receipt: &astra_server_types::CompactSessionResponse) -> Option<(u32, u64)> {
+    if !matches!(
+        receipt.status,
+        astra_server_types::CompactSessionStatus::Applied
+    ) {
+        return None;
+    }
+    let turn = receipt.canonical_context_cursor.as_ref()?.completed_turn;
+    let saved = receipt.tokens_before.saturating_sub(receipt.tokens_after);
+    (saved > 0).then_some((turn, saved))
+}
+
 async fn compact_session_action(
     api: &astra_thin_client::ThinClient,
     auth: &crate::cli::session::session_runtime::AdmittedAuth,
@@ -2265,12 +2294,9 @@ async fn compact_session_action(
     if matches!(
         response.status,
         astra_server_types::CompactSessionStatus::Applied
-    ) && response.canonical_context_cursor.is_none()
+    ) && applied_compaction(&response).is_none()
     {
-        return Err(
-            "The Server omitted the new session cursor. Run `/resume` before continuing."
-                .to_string(),
-        );
+        return Err("The Server did not confirm the reduction and new session cursor. Run `/resume` before continuing.".to_string());
     }
     if let Some(cursor) = response.canonical_context_cursor.as_ref() {
         let expected_owner = owner
@@ -3250,6 +3276,13 @@ fn apply_slash_background_read_effect(
                                 && cursor.compaction_generation >= current.compaction_generation
                         });
                 if cursor_is_newer {
+                    if let Some((turn, saved)) = applied_compaction(response) {
+                        astra_runtime::observability::record_context_savings(
+                            state.observability_session.as_deref(),
+                            turn,
+                            saved,
+                        );
+                    }
                     state.server_resume_attachment = Some((cursor.clone(), attachment_epoch));
                     attached = true;
                 }
@@ -16898,6 +16931,14 @@ mod tests {
         let mut widget = chat_widget::ChatWidget::new("session-1");
         let mut state = crate::cli::session::session_state::SessionState::default();
         state.session_id = Some("session-1".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(tmp.path());
+        state.journal =
+            Some(astra_services::session_journal::JournalWriter::new("session-1").unwrap());
+        state.observability_session = Some(
+            astra_runtime::observability::ObservabilityHub::new()
+                .start_session("owner", "session-1"),
+        );
         let epoch = state.session_attachment_epoch;
         reads.dispatch(
             slash_dispatch::SlashBackgroundRead::Compact {
@@ -16906,6 +16947,7 @@ mod tests {
                 owner: Box::new(owner),
                 session_id: "session-1".into(),
                 attachment_epoch: epoch,
+                journal: state.journal.clone().map(Box::new),
                 request: astra_server_types::CompactSessionRequest {
                     memory_disabled: false,
                     client_action_id: uuid::Uuid::new_v4(),
@@ -16946,6 +16988,23 @@ mod tests {
         let (cursor, attachment) = state.server_resume_attachment.unwrap();
         assert_eq!(attachment, epoch);
         assert_eq!(cursor.compaction_generation, 1);
+        assert_eq!(
+            state
+                .observability_session
+                .unwrap()
+                .read()
+                .unwrap()
+                .compressed_turns,
+            [3]
+        );
+        let events = astra_services::session_journal::read_journal("session-1").unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(astra_services::session_journal::JournalEvent::compressed_turn)
+                .collect::<Vec<_>>(),
+            [3]
+        );
         assert!(rendered_transcript_overlay(&widget, 120).contains("Context compacted"));
     }
 

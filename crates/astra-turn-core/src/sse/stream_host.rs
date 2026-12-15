@@ -400,7 +400,7 @@ pub trait SseStreamObserver: Send {
     fn on_edge_admission_closed(&mut self) {}
 
     /// Wake active invocations without cancelling jobs already handed to the user.
-    fn on_inference_failure(&mut self) {}
+    fn on_foreground_failure(&mut self) {}
 
     /// Called when the server emits bounded, typed inter-agent communication
     /// evidence. This observation lane is intentionally separate from prompt
@@ -1481,19 +1481,21 @@ async fn process_sse_event_block<H: SseStreamObserver>(
     if lifecycle == Some("run_finished")
         && let Some(kind) = root_terminal_abort(accum)
     {
+        use astra_core::ErrorKind;
+        // A failed run owns its outstanding calls. Only explicit cancellation
+        // or a revoked execution boundary also stops handed-off jobs.
         match kind {
-            astra_core::ErrorKind::ProviderFailure
-            | astra_core::ErrorKind::ProviderDeadline
-            | astra_core::ErrorKind::StreamTransport
-            | astra_core::ErrorKind::StreamIdle
-            | astra_core::ErrorKind::ServerError
-            | astra_core::ErrorKind::RateLimit
-            | astra_core::ErrorKind::ContextWindow => host.on_inference_failure(),
-            _ => {
+            ErrorKind::Cancelled
+            | ErrorKind::ContractViolation
+            | ErrorKind::PolicyDenied
+            | ErrorKind::BudgetExhausted
+            | ErrorKind::ToolRoundsExhausted
+            | ErrorKind::ResourceLimit => {
                 if let Some(token) = cancel_token {
                     token.cancel();
                 }
             }
+            _ => host.on_foreground_failure(),
         }
     }
     if pending_cleared {
@@ -2216,7 +2218,7 @@ impl SseStreamObserver for RecordingObserver {
         self.require_sse_done
     }
 
-    fn on_inference_failure(&mut self) {
+    fn on_foreground_failure(&mut self) {
         self.foreground.cancel();
     }
 
@@ -3187,11 +3189,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settled_provider_failure_closes_admission_without_stopping_detached_work() {
+    async fn root_terminal_limits_cancellation_to_its_execution_scope() {
         use astra_core::ErrorKind;
         for (status, kind, stopped) in [
             ("failed", ErrorKind::ProviderFailure, false),
             ("failed", ErrorKind::StreamTransport, false),
+            ("failed", ErrorKind::ProviderQuotaExhausted, false),
+            ("failed", ErrorKind::ProviderForbidden, false),
+            ("failed", ErrorKind::PaymentRequired, false),
+            ("failed", ErrorKind::Auth, false),
+            ("failed", ErrorKind::InvalidRequest, false),
+            ("failed", ErrorKind::Unknown, false),
+            ("failed", ErrorKind::PolicyDenied, true),
+            ("failed", ErrorKind::BudgetExhausted, true),
+            ("failed", ErrorKind::ToolRoundsExhausted, true),
+            ("failed", ErrorKind::ResourceLimit, true),
             ("failed", ErrorKind::ContractViolation, true),
             ("cancelled", ErrorKind::Cancelled, true),
         ] {
@@ -3217,6 +3229,11 @@ mod tests {
             .await;
             assert_eq!(abort, Some(kind));
             assert!(result.tool_results.is_empty());
+            assert_eq!(
+                host.observer.foreground.is_cancelled(),
+                !stopped,
+                "{kind:?}"
+            );
             assert_eq!(detached.is_cancelled(), stopped, "{kind:?}");
             cancel.cancel();
             assert!(detached.is_cancelled());

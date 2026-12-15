@@ -2242,6 +2242,7 @@ fn journal_snapshot_version(
     Ok(journal_file_identity(&metadata).zip(journal_file_version(&metadata)))
 }
 
+#[derive(Clone)]
 pub struct JournalWriter {
     path: PathBuf,
     owner_scope: OwnerScope,
@@ -6254,6 +6255,36 @@ impl JournalEvent {
         evt
     }
 
+    /// A request marker or pressure warning alone does not prove a rewrite.
+    pub fn is_applied_compaction(&self) -> bool {
+        match self.event_type {
+            JournalEventType::Compact => {
+                self.turns_compacted.is_some_and(|n| n > 0)
+                    && !self.metadata.as_ref().is_some_and(|m| m["manual"] == true)
+            }
+            JournalEventType::CompactionRetry => self.metadata.as_ref().is_some_and(|m| {
+                m["compaction"]["tokens_freed"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+            }),
+            JournalEventType::PipelineCompactionAudit => self.metadata.as_ref().is_some_and(|m| {
+                m["compaction_strategy"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s != "pressure_warning")
+                    && m["tokens_freed"].as_u64().is_some_and(|n| n > 0)
+            }),
+            JournalEventType::ContextAssemblyRecorded => self
+                .context_assembly_trace
+                .as_ref()
+                .is_some_and(|trace| trace["token_budget"]["compression_triggered"] == true),
+            _ => false,
+        }
+    }
+
+    pub fn compressed_turn(&self) -> Option<u32> {
+        self.turn.filter(|_| self.is_applied_compaction())
+    }
+
     /// Compact event.
     pub fn compact(
         session_id: Option<&str>,
@@ -7153,6 +7184,16 @@ impl JournalEvent {
         evt.metadata = Some(event_payload);
         evt
     }
+}
+
+/// Multiple compaction layers and their context trace represent one turn.
+pub fn compressed_turns(events: &[JournalEvent]) -> Vec<u32> {
+    events
+        .iter()
+        .filter_map(JournalEvent::compressed_turn)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Stable identity for one logical item in a local run transcript.

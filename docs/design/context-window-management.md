@@ -71,7 +71,9 @@ alone creates no compression audit or rollback entry. Only actual reductions
 count toward compressed turns in session and context displays. Multiple
 reductions in one user turn count once. Recovery uses the same journal
 evidence as the context dump. Session configuration rollback cannot undo a
-conversation rewrite.
+conversation rewrite or rewind queries, corrections and traces. If a model
+immediately repeats an unsuccessful request without other tool work, Astra
+skips the redundant manual attempt. Automatic pressure handling stays active.
 
 The CLI command [`/compact`](../reference/slash-commands.md) asks the Server
 to reduce the history of an idle, bound Session. An authenticated
@@ -79,6 +81,10 @@ to reduce the history of an idle, bound Session. An authenticated
 `client_action_id`, the selected Offering in `model_selection`, an optional
 `requested_model_policy` and an optional `attached_session_cursor`. The CLI
 resolves a restored choice or the Server default before sending the action.
+A confirmed reduction is attributed to the completed turn in the Server
+cursor. When a local journal is attached, the background command appends
+one compaction audit after resolving any transport retry. This local audit
+is best effort and never causes the Server action to run again.
 The route determines the operation. Sending the same
 words in chat has no special meaning. The Server accepts no replacement text,
 tool grants or client history in this request.

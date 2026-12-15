@@ -2029,6 +2029,23 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             }
             new_records.to_vec()
         };
+        // A repeated request alone adds no useful material to summarize.
+        // Automatic pressure handling and explicit /compact stay independent.
+        if state.manual_compaction_requested
+            && state.compaction_effectiveness.consecutive_futile_attempts > 0
+            && state.stall.tool_call_records[..round_records_start]
+                .last()
+                .is_some_and(|rec| rec.ok && rec.name == "compress_context")
+            && state.stall.tool_call_records[round_records_start..]
+                .iter()
+                .all(|rec| rec.name == "compress_context")
+        {
+            state.manual_compaction_requested = false;
+            state.push_volatile(
+                super::host::VolatileKind::CompactResume,
+                "Skipped repeated compaction after no savings. Continue the task.",
+            );
+        }
         let policy_history_error = state
             .stall
             .runtime_policy_evaluation

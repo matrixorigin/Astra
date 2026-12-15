@@ -13851,11 +13851,20 @@ pub(crate) mod tests {
             let call = json!({"id":"compact","type":"function","function":{
                 "name":"compress_context","arguments":"{}"
             }});
-            let mut host = MockHost::new(vec![
-                server_tool_result(vec![call], vec![], 100, 20, None),
-                text_result("Done.", 100, 20, None),
-            ])
-            .with_valid_tools(&["compress_context"]);
+            let mut responses = vec![server_tool_result(
+                vec![call.clone()],
+                vec![],
+                100,
+                20,
+                None,
+            )];
+            if error.is_some() {
+                let mut repeat = call;
+                repeat["id"] = json!("repeat");
+                responses.push(server_tool_result(vec![repeat], vec![], 100, 20, None));
+            }
+            responses.push(text_result("Done.", 100, 20, None));
+            let mut host = MockHost::new(responses).with_valid_tools(&["compress_context"]);
             host.summary_error = error;
             if !accepted {
                 host.pre_execution_rejection = Some(
@@ -13906,7 +13915,18 @@ pub(crate) mod tests {
             run_agentic_loop_with_host(&mut host, &mut state)
                 .await
                 .unwrap();
-            assert_eq!(host.executed_messages.len(), 2);
+            assert_eq!(
+                host.executed_messages.len(),
+                2 + usize::from(error.is_some())
+            );
+            if error.is_some() {
+                assert_eq!(state.compaction_effectiveness.attempt_count, 1);
+                assert!(host.executed_volatile[2].iter().any(|item| {
+                    item.payload
+                        .as_str()
+                        .is_some_and(|s| s.starts_with("Skipped repeated compaction"))
+                }));
+            }
             let before = serde_json::to_string(&host.executed_messages[0]).unwrap();
             let after = serde_json::to_string(&host.executed_messages[1]).unwrap();
             assert!(after.contains("preserve this active goal"));

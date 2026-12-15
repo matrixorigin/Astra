@@ -46,8 +46,10 @@ A failed inference ends the current run and closes admission for new Edge
 calls. Astra cancels and drains active invocations, including pending input
 prompts. Jobs whose task handles have already been returned keep running
 under their existing deadlines, even during another callback. Check their
-status with `/tasks` or `task_output` before starting another copy. Explicit
-user cancellation still reaches the launch scope.
+status with `/tasks` or `task_output` before starting another copy. The launch
+scope also stops on explicit cancellation, policy denial, contract violation
+or exhaustion of execution budgets or resources. A provider rejection,
+including billing and authentication errors, ends only the foreground work.
 
 An explicit provider error without a more specific classification is recorded
 as `provider_failure`. It preserves partial progress for continuation and

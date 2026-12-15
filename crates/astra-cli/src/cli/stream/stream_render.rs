@@ -4774,7 +4774,7 @@ impl CliSseEdgeHost<'_> {
             }
             AskUserResponse::Cancelled => {
                 let error = if self.edge_stop.foreground.is_cancelled() {
-                    "Error: ask_user stopped because the model response failed"
+                    "Error: ask_user stopped because the run failed"
                 } else {
                     "Error: ask_user was cancelled by the user"
                 };
@@ -5494,7 +5494,7 @@ impl SseStreamObserver for CliSseObserver<'_> {
         Some(CliSseControl::Session(session_id.to_string()))
     }
 
-    fn on_inference_failure(&mut self) {
+    fn on_foreground_failure(&mut self) {
         self.edge_stop.foreground.cancel();
     }
 
@@ -14746,7 +14746,7 @@ mod tests {
                 ) {}
                 let prompt = ask_rx.recv().await.expect("question was displayed");
                 if provider_failed {
-                    observer.on_inference_failure();
+                    observer.on_foreground_failure();
                     observer.on_edge_admission_closed();
                 } else {
                     stream_rx.close();
@@ -14762,7 +14762,7 @@ mod tests {
             assert!(prompt.response_tx.is_closed());
             assert_eq!(results[0].status, "failed");
             let expected = if provider_failed {
-                "model response failed"
+                "run failed"
             } else {
                 "observer is unavailable"
             };

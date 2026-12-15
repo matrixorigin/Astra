@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use astra_runtime::observability::ObservabilitySessionRollbackSnapshot;
 use serde_json::Value;
 
 use super::ToolExecutor;
@@ -11,7 +10,6 @@ use super::ToolExecutor;
 pub(crate) struct SessionStateRollbackAction {
     pub(crate) path: String,
     pub(crate) old_value: Value,
-    pub(crate) snapshot: ObservabilitySessionRollbackSnapshot,
     pub(crate) expected_revision: Option<Arc<AtomicU64>>,
 }
 
@@ -114,7 +112,6 @@ impl ToolExecutor {
         &self,
         path: impl Into<String>,
         old_value: Value,
-        snapshot: ObservabilitySessionRollbackSnapshot,
         expected_revision: Option<u64>,
     ) {
         let path = path.into();
@@ -123,7 +120,6 @@ impl ToolExecutor {
             SessionStateRollbackAction {
                 path,
                 old_value,
-                snapshot,
                 expected_revision: expected_revision
                     .map(|revision| Arc::new(AtomicU64::new(revision))),
             },
@@ -173,20 +169,6 @@ impl ToolExecutor {
         }
     }
 
-    fn restore_observability_snapshot(
-        &self,
-        snapshot: &ObservabilitySessionRollbackSnapshot,
-    ) -> Result<(), String> {
-        let Some(obs) = self.observability_session.as_ref() else {
-            return Err("No observability session available".to_string());
-        };
-        let mut session = obs
-            .write()
-            .map_err(|_| "Failed to acquire observability session".to_string())?;
-        session.restore_rollback_snapshot(snapshot);
-        Ok(())
-    }
-
     fn rollback_session_state_entry_json(entry: &SessionStateRollbackEntry) -> Value {
         let mut value = serde_json::Map::from_iter([
             ("label".to_string(), Value::String(entry.label.clone())),
@@ -221,11 +203,27 @@ impl ToolExecutor {
         let SessionStateRollbackAction {
             path,
             old_value,
-            snapshot,
             expected_revision,
         } = &entry.action;
         let Some(expected_revision) = expected_revision else {
-            return self.restore_observability_snapshot(snapshot).map(|_| None);
+            let obs = self
+                .observability_session
+                .as_ref()
+                .ok_or_else(|| "No observability session available".to_string())?;
+            let mut session = obs
+                .write()
+                .map_err(|_| "Failed to acquire observability session".to_string())?;
+            // Restore just the governed field. An earlier value may exceed
+            // the mutation drift ceiling, but must still satisfy invariants.
+            astra_config::apply_governed_config_mutation(
+                &mut session.config,
+                path,
+                old_value,
+                true,
+                astra_runtime::self_model::ConstraintSet::default().config_drift_ceiling,
+            )
+            .map_err(|error| error.to_json().to_string())?;
+            return Ok(None);
         };
         let session_id = self
             .active_session_id()
@@ -253,15 +251,6 @@ impl ToolExecutor {
                         revision,
                         warning,
                         "config rollback committed but its audit event could not be appended"
-                    );
-                }
-                if let Err(error) = self.restore_observability_snapshot(snapshot) {
-                    tracing::warn!(
-                        session_id,
-                        path,
-                        revision,
-                        error,
-                        "config rollback committed but observability snapshot could not be restored"
                     );
                 }
                 if let Some(obs) = self.observability_session.as_ref() {
@@ -451,6 +440,61 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn config_rollback_preserves_later_compaction_and_trace() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(temp.path());
+        for durable in [false, true] {
+            let sid = "rollback-observations";
+            let obs = Arc::new(std::sync::RwLock::new(
+                astra_runtime::observability::ObservabilitySession::new_simple(sid),
+            ));
+            let mut executor =
+                ToolExecutor::new(temp.path()).with_observability_session(obs.clone());
+            if durable {
+                session_workspace::write_workspace(&WorkspaceMetadata::new(sid, "test-model"))
+                    .unwrap();
+                executor = executor.with_active_session_id(sid);
+            }
+            let before = obs.read().unwrap().config.memory.retrieval_top_k;
+            let new_value = if before == 4 { 5 } else { 4 };
+            let changed: Value = serde_json::from_str(
+                &executor
+                    .execute(
+                        "adjust_config",
+                        &json!({"path":"memory.retrieval_top_k","value":new_value,"force":true}),
+                    )
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(changed["status"], "completed", "{changed}");
+            {
+                let mut session = obs.write().unwrap();
+                assert_eq!(session.config.memory.retrieval_top_k, new_value);
+                session.record_compression(3);
+                session.record_context_trace(Default::default());
+                session.user_corrections.push(3);
+            }
+            let result: Value = serde_json::from_str(
+                &executor
+                    .execute("rollback_session_state", &json!({"scope":"current_turn"}))
+                    .await,
+            )
+            .unwrap();
+            assert_eq!(
+                result["restored"].as_array().map(Vec::len),
+                Some(1),
+                "{result}"
+            );
+            let session = obs.read().unwrap();
+            assert_eq!(session.config.memory.retrieval_top_k, before);
+            assert_eq!(session.compressed_turns, [3]);
+            assert_eq!(session.context_traces.len(), 1);
+            assert_eq!(session.user_corrections, [3]);
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn partial_cli_rollback_transfers_revision_across_calls() {
         let temp = tempfile::tempdir().unwrap();
         let _guard = JournalDirGuard::new(temp.path());
@@ -478,13 +522,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(first_result["status"], "completed");
-        let snapshot = observability.read().unwrap().rollback_snapshot();
         executor.record_session_state_rollback(
             "invalid-owner".into(),
             SessionStateRollbackAction {
                 path: "missing.path".into(),
                 old_value: Value::Null,
-                snapshot,
                 expected_revision: Some(Arc::new(AtomicU64::new(2))),
             },
         );

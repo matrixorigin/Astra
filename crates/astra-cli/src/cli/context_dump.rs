@@ -278,8 +278,7 @@ fn build_dump_from_journal(session_id: &str) -> Result<ContextDump, String> {
     let mut cwd: Option<String> = None;
     let mut git_branch: Option<String> = None;
     let mut persistence_error: Option<String> = None;
-    let compressed_turns =
-        crate::cli::session::session_runtime::compressed_turns_from_journal(&events);
+    let compressed_turns = astra_services::session_journal::compressed_turns(&events);
     let mut prompt_tokens: u64 = 0;
     let mut completion_tokens: u64 = 0;
     let mut cache_read_tokens: u64 = 0;
