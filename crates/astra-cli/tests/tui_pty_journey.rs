@@ -4507,6 +4507,45 @@ async fn exit_during_unbound_turn_reconciles_the_exact_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composer_arrows_edit_a_multiline_draft_before_history_recall() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Received."))
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Saved history entry");
+    astra.wait_for("Received.", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+
+    astra.write(b"\x1b[200~alpha ending\nbeta end\x1b[201~");
+    astra.wait_for("beta end", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[D\x1b[A\x1b[A\x1b[200~!\x1b[201~");
+    astra.write(b"\x1b[B\x1b[B\x1b[D\x1b[200~?\x1b[201~");
+    astra.write(b"\r");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().len() < 2 {
+        assert!(Instant::now() < deadline, "the edited draft was not sent");
+        astra.receive(Duration::from_millis(50));
+    }
+    assert_eq!(
+        mock.received_requests()[1]["message"],
+        "alpha e!nding\nbeta en?d"
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[A");
+    astra.wait_for("│› alpha e!nding", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[B");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctrl_o_replays_tool_history_after_a_real_tool_turn() {
     let _journey = pty_journey_lock().lock().await;
     let mock = astra_cli::cli::mock_llm::MockLlmServer::start(
