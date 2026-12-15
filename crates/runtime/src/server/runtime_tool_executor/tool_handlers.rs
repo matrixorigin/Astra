@@ -12,7 +12,7 @@ use astra_tools::tool_engine::{
     DynamicToolHandler, NotifyToolHandler, ToolEngine, ToolHandler, ToolInvocationMetadata,
 };
 
-use super::{RuntimeToolExecutor, memory_producer_id};
+use super::RuntimeToolExecutor;
 use crate::server::tool_agent_info::{AgentInfoIdentity, render_agent_info};
 use crate::server::tool_agent_runtime::execute_agent_fanout_tool;
 use crate::server::tool_database_snapshots::{execute_mo_query, rollback_database_snapshots};
@@ -23,7 +23,7 @@ use crate::server::tool_file_runtime::{
     execute_server_write_file,
 };
 use crate::server::tool_introspect::{current_introspect_snapshot, render_introspect_snapshot};
-use crate::server::tool_local_execution::memory_args_with_context;
+use crate::server::tool_local_execution::{memory_args_with_context, memory_producer_id};
 use crate::server::tool_plan_gate::{execute_enter_plan_mode, execute_exit_plan_mode};
 use crate::server::tool_session_state_rollback::{
     self, RollbackSessionStateContext, SessionStateRestoreContext,
@@ -289,12 +289,28 @@ impl ToolHandler<RuntimeToolExecutor> for ToolSearchToolHandler {
 #[derive(Debug, Clone, Copy, Default)]
 struct MemoryToolHandler;
 
-impl MemoryToolHandler {
-    async fn execute_for_producer(
+#[async_trait]
+impl ToolHandler<RuntimeToolExecutor> for MemoryToolHandler {
+    async fn execute(
         &self,
         context: &RuntimeToolExecutor,
         args: &Value,
-        producer_id: Option<&str>,
+        cancel_token: Option<&CancellationToken>,
+    ) -> astra_tools::ToolResult {
+        self.execute_invocation(
+            context,
+            args,
+            ToolInvocationMetadata::default(),
+            cancel_token,
+        )
+        .await
+    }
+
+    async fn execute_invocation(
+        &self,
+        context: &RuntimeToolExecutor,
+        args: &Value,
+        invocation: ToolInvocationMetadata<'_>,
         cancel_token: Option<&CancellationToken>,
     ) -> astra_tools::ToolResult {
         // P2-C: Cooperative cancellation check at heavy handler entry
@@ -308,46 +324,22 @@ impl MemoryToolHandler {
             }
         };
         let turn = context.journal_turn_index.load(Ordering::Relaxed);
+        let run = invocation.run_id.unwrap_or("server-run");
+        let producer = invocation
+            .tool_call_id
+            .map(|id| memory_producer_id(run, id));
         let isolated_args = memory_args_with_context(
             args,
             &context.session_id,
             &context.user_id,
             turn,
-            memory_producer_id(producer_id),
+            producer.as_deref().unwrap_or(run),
         );
         let output = context
             .memoria_client
             .call(action.as_str(), &isolated_args)
             .await;
-        if astra_tools::memoria::memoria_output_is_error(&output) {
-            astra_tools::ToolResult::error(output)
-        } else {
-            astra_tools::ToolResult::text(output)
-        }
-    }
-}
-
-#[async_trait]
-impl ToolHandler<RuntimeToolExecutor> for MemoryToolHandler {
-    async fn execute(
-        &self,
-        context: &RuntimeToolExecutor,
-        args: &Value,
-        cancel_token: Option<&CancellationToken>,
-    ) -> astra_tools::ToolResult {
-        self.execute_for_producer(context, args, None, cancel_token)
-            .await
-    }
-
-    async fn execute_invocation(
-        &self,
-        context: &RuntimeToolExecutor,
-        args: &Value,
-        invocation: ToolInvocationMetadata<'_>,
-        cancel_token: Option<&CancellationToken>,
-    ) -> astra_tools::ToolResult {
-        self.execute_for_producer(context, args, invocation.run_id, cancel_token)
-            .await
+        astra_tools::memoria::memory_tool_result(output)
     }
 }
 

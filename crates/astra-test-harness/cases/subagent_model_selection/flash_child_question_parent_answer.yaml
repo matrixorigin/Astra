@@ -9,8 +9,8 @@ prompt: |
   task, give it both possible outputs: JSON means exactly
   ASTRA-CHILD-ANSWERED-JSON, while TEXT means exactly
   ASTRA-CHILD-ANSWERED-TEXT. Do not choose the format for it yet. It must ask
-  you which format to use and wait for your answer before producing its final
-  line. When it asks, answer JSON. Report the child's actual final line; do not
+  you once which format to use and wait for your answer before producing its final
+  line. Reply JSON once to that question. Report the child's actual final line; do not
   replace an unobserved child result with your own. Do not use a tool to compare
   the two literal marker strings; that comparison is deterministic and can be
   done in reasoning.

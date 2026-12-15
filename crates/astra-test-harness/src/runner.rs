@@ -447,6 +447,7 @@ pub struct RunnerConfig {
     /// captured. A resumed `--session-id` is never owned by the harness and
     /// is therefore left untouched.
     pub cleanup_created_sessions: bool,
+    pub(crate) fresh_memory_profile: Option<String>,
 }
 
 impl RunnerConfig {
@@ -463,8 +464,46 @@ impl RunnerConfig {
             session_settle_timeout: std::time::Duration::ZERO,
             cancel_flag: None,
             cleanup_created_sessions: false,
+            fresh_memory_profile: None,
         }
     }
+
+    /// Never fall back to an existing account for destructive memory cases.
+    /// Registration and credential persistence belong to the ordinary CLI.
+    pub async fn register_fresh_owner(&mut self) -> Result<(), crate::preflight::PreflightError> {
+        use crate::preflight::PreflightError;
+        let registration_failed = || PreflightError::AuthFailed {
+            detail: "fresh owner registration failed; refusing to use an existing account".into(),
+        };
+        let profile = format!("harness-{}", uuid::Uuid::new_v4().simple());
+        crate::preflight::run_preflight(&self.astra_bin, &[], Some(&profile), None, false).await?;
+        let output = tokio::process::Command::new(&self.astra_bin)
+            .args([
+                "--profile",
+                &profile,
+                "register",
+                "--username",
+                &profile,
+                "--email",
+                &format!("{profile}@example.test"),
+                "--password",
+                &uuid::Uuid::new_v4().to_string(),
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|_| registration_failed())?;
+        if !output.status.success() {
+            return Err(registration_failed());
+        }
+        let identity = resolve_runner_profile_owner(Some(&profile))
+            .map_err(|detail| PreflightError::AuthFailed { detail })?;
+        self.artifact_owner_scopes = identity.artifact_owner_scopes;
+        self.profile = Some(profile.clone());
+        self.fresh_memory_profile = Some(profile);
+        Ok(())
+    }
+
     pub fn with_fallback_models(mut self, models: Vec<String>) -> Self {
         self.fallback_models = models;
         self

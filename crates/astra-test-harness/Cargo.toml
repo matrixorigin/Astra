@@ -19,6 +19,7 @@ astra-core.workspace = true
 astra-credentials.workspace = true
 astra-harness.workspace = true
 astra-pipeline.workspace = true
+astra-prompts.workspace = true
 astra-services.workspace = true
 astra-config.workspace = true
 astra-server-types.workspace = true

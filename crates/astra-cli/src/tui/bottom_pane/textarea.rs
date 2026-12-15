@@ -654,7 +654,7 @@ impl TextArea {
         0
     }
 
-    /// Move within an editor without changing the composer's history keys.
+    /// Move the caret to an adjacent displayed row, preserving its preferred column.
     pub(super) fn move_vertical(&mut self, down: bool, width: u16) {
         let width = width.max(1);
         let lines = self.wrapped_lines(width);
