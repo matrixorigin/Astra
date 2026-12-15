@@ -9,6 +9,7 @@ use super::bottom_pane::BottomPane;
 use super::bottom_pane::chat_composer::ComposerDraft;
 use super::history_cell::system::SystemCell;
 use crate::cli::clipboard::{ClipboardImage, read_clipboard_image_async, read_pasted_image_file};
+use crate::cli::session::session_state::is_initial_session_attachment;
 
 pub(super) enum ImagePasteSource<'a> {
     Clipboard,
@@ -392,8 +393,16 @@ pub(crate) fn apply_clipboard_image_read(
     history: &[std::sync::Arc<dyn super::history_cell::HistoryCell>],
 ) -> Option<crate::tui::history_cell::system::SystemCell> {
     let (position, pasted_text) = pane.composer.finish_image_read(event.request_id)?;
-    if event.session_id != state.session_id
-        || event.attachment_epoch != state.session_attachment_epoch
+    let same_attachment = event.session_id == state.session_id
+        && event.attachment_epoch == state.session_attachment_epoch;
+    // Work can assign the first session ID while this same draft is loading.
+    if !same_attachment
+        && !is_initial_session_attachment(
+            event.session_id.as_deref(),
+            event.attachment_epoch,
+            state.session_id.as_deref(),
+            state.session_attachment_epoch,
+        )
     {
         return Some(SystemCell::info(
             "The session changed. Paste again to attach the image.",
@@ -1177,6 +1186,52 @@ mod tests {
             "draft: /tmp/missing.png compare b.png later"
         );
         assert!(!pane.composer.has_visible_images());
+    }
+
+    #[test]
+    fn pending_file_paste_survives_first_work_session_binding() {
+        let mut state = crate::SessionState::default();
+        let mut pane = test_pane();
+        pane.set_session_attachment(None, state.session_attachment_epoch);
+        pane.composer.set_text("draft: ");
+        let event = ClipboardImageReadEvent {
+            result: Err("Invalid image".into()),
+            ..read_event_for(
+                &mut pane,
+                Some("/tmp/missing.png is a diagram; compare expected.png"),
+            )
+        };
+        pane.handle_paste(" later");
+
+        state.set_session_id("work-session");
+        pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
+        assert_eq!(
+            pane.composer.text(),
+            "draft: /tmp/missing.png is a diagram; compare expected.png later"
+        );
+    }
+
+    #[test]
+    fn pending_read_only_attaches_to_the_first_binding_of_its_draft() {
+        for restore in [false, true] {
+            let mut state = crate::SessionState::default();
+            let mut pane = test_pane();
+            pane.set_session_attachment(None, state.session_attachment_epoch);
+            let event = read_event_for(&mut pane, Some("/tmp/image.png"));
+            if restore {
+                state.reset_for_session_restore();
+            }
+            state.set_session_id("bound");
+            pane.set_session_attachment(
+                state.session_id.as_deref(),
+                state.session_attachment_epoch,
+            );
+
+            let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
+            assert_eq!(pane.composer.has_visible_images(), !restore);
+            assert!(pane.composer.text().is_empty());
+        }
     }
 
     #[test]
