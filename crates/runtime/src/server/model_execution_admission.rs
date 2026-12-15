@@ -168,6 +168,7 @@ mod image_part_tests {
         astra_services::AdmittedModelExecution {
             supports_image_input,
             usage_attestation: None,
+            device_binding: None,
             inference_protocol: None,
             responses_reasoning_history: None,
             response_scope: None,

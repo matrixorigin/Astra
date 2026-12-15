@@ -236,6 +236,21 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             None,
         ),
         (
+            "oversized",
+            ResponseTemplate::new(200).set_body_bytes(vec![
+                b' ';
+                astra_server_types::MEMORY_LIST_MAX_RESPONSE_BYTES
+                    + 1
+            ]),
+            Some("byte capture limit"),
+        ),
+        (
+            "wrong type",
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"memory_id":"m","memory_type":"working"}])),
+            Some("unexpected type"),
+        ),
+        (
             "rejected",
             ResponseTemplate::new(403),
             Some("Memory search failed"),
@@ -249,7 +264,7 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
         Mock::given(method("POST"))
             .and(path("/memory/search"))
             .and(wiremock::matchers::body_partial_json(
-                json!({"query":query}),
+                json!({"query":query,"memory_types":["profile"]}),
             ))
             .respond_with(response)
             .expect(1)
@@ -259,6 +274,7 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             &api,
             "fixture-token",
             Some(MemorySubcommand::Search(MemorySearchArgs {
+                memory_type: Some("profile".into()),
                 query: vec![query.into()],
             })),
         )
@@ -273,6 +289,7 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             &api,
             "fixture-token",
             Some(MemorySubcommand::Search(MemorySearchArgs {
+                memory_type: Some("profile".into()),
                 query: vec![String::new()]
             }))
         )

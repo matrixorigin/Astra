@@ -204,6 +204,11 @@ pub(crate) async fn fetch_cloud_session_snapshot_with_bearer(
     continuation_only: bool,
 ) -> Result<(Option<RestoredSession>, String), String> {
     validate_remote_session_id(session_id)?;
+    if let Some(binding) = crate::cli::runner_terminal_auth::active()
+        && (!binding.matches_endpoint(api) || token != binding.access_token || owner.is_some())
+    {
+        return Err("Server resume does not match the selected Runner terminal".into());
+    }
     let api = api.clone().without_bearer_provider();
     let mut bearer = match owner {
         Some(owner) => {
@@ -296,6 +301,11 @@ pub(crate) async fn list_cloud_resumable_sessions(
     profile: Option<&str>,
     api: &astra_thin_client::ThinClient,
 ) -> Result<Vec<RestoredSession>, String> {
+    if crate::cli::runner_terminal_auth::active()
+        .is_some_and(|binding| !binding.matches_endpoint(api))
+    {
+        return Err("Server resume endpoint does not match the selected Runner terminal".into());
+    }
     let Some(token) = session_runtime::current_access_token(profile) else {
         return Ok(Vec::new());
     };
@@ -311,7 +321,7 @@ pub(crate) async fn list_cloud_resumable_sessions(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         fetch_cloud_session_snapshot_with_client, list_cloud_resumable_sessions,
         validate_restored_session,
@@ -321,7 +331,7 @@ mod tests {
     use wiremock::matchers::{header_exists, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn canonical_bundle(owner: &str, session: &str) -> astra_turn_types::ResumeBundleV1 {
+    pub(crate) fn canonical_bundle(owner: &str, session: &str) -> astra_turn_types::ResumeBundleV1 {
         let messages = vec![serde_json::json!({"role": "user", "content": "hello"})];
         let cursor = astra_turn_types::SessionCursorV1 {
             schema_version: astra_turn_types::SESSION_CURSOR_SCHEMA_VERSION,

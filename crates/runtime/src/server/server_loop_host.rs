@@ -1979,6 +1979,7 @@ fn record_full_llm_response_event(
 #[derive(Clone, Debug)]
 struct ResolvedTurnLlmConfig {
     usage_attestation: Option<astra_services::models::GenesisUsageAttestation>,
+    device_binding: Option<astra_services::runner_model_bindings::ResolvedRunnerModelBinding>,
     inference_protocol: Option<astra_core::model_wire::LlmProviderProtocol>,
     responses_reasoning_history: Option<astra_core::model_wire::responses::ReasoningHistory>,
     response_scope: Option<String>,
@@ -2032,6 +2033,7 @@ impl ResolvedTurnLlmConfig {
     fn execution_route(&self) -> OwnedLlmExecutionRoute {
         OwnedLlmExecutionRoute {
             usage_attestation: self.usage_attestation.clone(),
+            device_binding: self.device_binding.clone(),
             inference_protocol: self.inference_protocol,
             response_scope: self.response_scope.clone(),
             subscription: self.subscription.clone(),
@@ -3264,6 +3266,7 @@ fn resolve_llm_model_for_turn(
     }
     Ok(ResolvedTurnLlmConfig {
         usage_attestation: execution.usage_attestation.clone(),
+        device_binding: execution.device_binding.clone(),
         inference_protocol: execution.inference_protocol,
         responses_reasoning_history: execution.responses_reasoning_history,
         response_scope: execution.response_scope.clone(),
@@ -3609,6 +3612,7 @@ pub struct ServerAgenticLoopHost {
     matrixone: MatrixOneSettings,
     encryptor: Arc<FernetTokenEncryptor>,
     shared_pool: Option<SharedPool>,
+    inference_edges: Option<astra_server_types::edge_connection_pool::EdgeConnectionPool>,
     private_reasoning_origins: Option<HashSet<String>>,
     #[cfg(any(test, feature = "e2e-hooks"))]
     provider_observations:
@@ -3840,6 +3844,8 @@ pub struct ServerAgenticLoopHost {
     /// Runtime-owned memory provider used consistently for prompt recall,
     /// current-session snapshots, compaction, and server-only/subrun paths.
     memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
+    /// Consumed before the first provider attempt, including on failure.
+    pub(super) opening_profile_pending: bool,
     // ── Tool execution ──
     edge_callback_ledger: Arc<TokioMutex<HashMap<String, Value>>>,
     edge_dispatch_service: Option<Arc<dyn EdgeDispatchService>>,
@@ -4383,6 +4389,10 @@ impl RuntimeExecutionHandoff {
 const PRIVATE_CONTEXT_RECOVERY_MESSAGE: &str = "Model context could not be recovered. Try a new turn; if it still fails, start a new session or choose another model.";
 
 impl ServerAgenticLoopHost {
+    pub(super) fn memoria_port(&self) -> Option<Arc<dyn astra_memoria::MemoriaPort>> {
+        self.memoria_client.clone()
+    }
+
     pub(crate) fn set_private_reasoning_origins(&mut self, mut origins: HashSet<String>) {
         origins.insert(self.session_id.clone());
         self.private_reasoning_origins = Some(origins);
@@ -5430,6 +5440,12 @@ impl<'a> ExplainAnalyzeProviderAttemptObserver<'a> {
 impl crate::turn::llm::client::ProviderAttemptObserver
     for ExplainAnalyzeProviderAttemptObserver<'_>
 {
+    fn device_transport(&self) -> Option<&crate::turn::llm::client::RunDeviceInference> {
+        self.inner.device_transport()
+    }
+    fn note_remote_request_id(&self, index: u32, request_id: &str) {
+        self.inner.note_remote_request_id(index, request_id)
+    }
     async fn begin_attempt(
         &self,
         wire: &crate::turn::llm::client::ProviderWireRequestIdentity,
@@ -5519,6 +5535,16 @@ impl crate::turn::llm::client::ProviderAttemptObserver
     ) {
         self.inner
             .note_usage_snapshot(attempt_index, usage, presence);
+        // Device custody collectors include qualified presence in cumulative
+        // snapshots without the HTTP client's separate final presence callback.
+        if let Some(span) = self
+            .spans
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&attempt_index)
+        {
+            span.usage_presence = presence;
+        }
     }
 
     fn note_usage_presence(
@@ -5958,6 +5984,7 @@ pub struct ServerAgenticLoopHostBuilder {
     matrixone: MatrixOneSettings,
     encryptor: Arc<FernetTokenEncryptor>,
     shared_pool: Option<SharedPool>,
+    inference_edges: Option<astra_server_types::edge_connection_pool::EdgeConnectionPool>,
     #[cfg(any(test, feature = "e2e-hooks"))]
     provider_observations:
         Option<crate::server::provider_test_support::ProviderObservationsFixture>,
@@ -6055,6 +6082,7 @@ impl ServerAgenticLoopHostBuilder {
             matrixone,
             encryptor,
             shared_pool: None,
+            inference_edges: None,
             #[cfg(any(test, feature = "e2e-hooks"))]
             provider_observations: None,
             model_override: None,
@@ -6106,6 +6134,14 @@ impl ServerAgenticLoopHostBuilder {
         store: Option<std::sync::Arc<dyn astra_turn_core::fork_prefix_store::PrefixCaptureSink>>,
     ) -> Self {
         self.prefix_store = store;
+        self
+    }
+
+    pub fn with_inference_edges(
+        mut self,
+        edges: Option<astra_server_types::edge_connection_pool::EdgeConnectionPool>,
+    ) -> Self {
+        self.inference_edges = edges;
         self
     }
 
@@ -6330,17 +6366,10 @@ impl ServerAgenticLoopHostBuilder {
         let schema_workspace = binding_snapshot.workspace.clone();
         let schema_executor = binding_snapshot.executor.clone();
         let schema_runtime = binding_snapshot.runtime.clone();
-        let edge_profile_restricted_tool_names: HashSet<String> = self
-            .edge_profile
-            .get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RESTRICTED_TOOL_NAMES)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .collect();
+        let edge_profile_restricted_tool_names: HashSet<String> =
+            astra_turn_core::chat_turn_edge_profile::restricted_tool_names(&self.edge_profile)
+                .map(str::to_owned)
+                .collect();
         let edge_profile_deferred_tool_names: HashSet<String> = self
             .edge_profile
             .get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_DEFERRED_TOOL_NAMES)
@@ -6659,6 +6688,7 @@ impl ServerAgenticLoopHostBuilder {
             matrixone: self.matrixone,
             encryptor: self.encryptor,
             shared_pool: self.shared_pool,
+            inference_edges: self.inference_edges,
             private_reasoning_origins: None,
             #[cfg(any(test, feature = "e2e-hooks"))]
             provider_observations: self.provider_observations,
@@ -6778,7 +6808,10 @@ impl ServerAgenticLoopHostBuilder {
             agent_live_mirror: None,
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
-            memoria_client: self.memoria_client,
+            opening_profile_pending: false,
+            memoria_client: self
+                .memoria_client
+                .filter(|_| !edge_profile_restricted_tool_names.contains("memory")),
             #[cfg(test)]
             test_judgment_clients: self.test_judgment_clients,
             #[cfg(test)]
@@ -12288,8 +12321,32 @@ impl ServerAgenticLoopHost {
         // Route and credential placement remain the admitted Offering's
         // contract. Request-local execution does not grant model access.
         execution?;
-        let client =
-            RuntimeSummaryClient::new(config.execution_route(), max_output_tokens, authority);
+        let client = RuntimeSummaryClient::new(
+            config.execution_route(),
+            max_output_tokens,
+            authority.clone(),
+        );
+        let client = if config.device_binding.is_some() {
+            let transport = crate::turn::llm::client::RunDeviceInference::new(
+                self.shared_pool.clone()?,
+                self.inference_edges.clone()?,
+                self.model_service.clone()?,
+                self.user_id.clone(),
+                astra_turn_types::InferenceInvocationScope::Run {
+                    session_id: self.session_id.clone(),
+                    run_id: state.current_run_id.clone()?,
+                    turn: state.session_turn,
+                    round: state.llm_rounds_completed,
+                    operation_id: operation_id.into(),
+                    logical_attempt: 0,
+                },
+                authority,
+            )
+            .ok()?;
+            client.with_device_transport(transport)
+        } else {
+            client
+        };
         #[cfg(any(test, feature = "e2e-hooks"))]
         let client = match self.provider_observations.clone() {
             Some(observations) => client.with_observations(
@@ -13787,7 +13844,8 @@ impl ServerAgenticLoopHost {
                 }
                 LlmStreamUpdate::Text(_)
                 | LlmStreamUpdate::Reasoning(_)
-                | LlmStreamUpdate::ToolCall { .. } => continue,
+                | LlmStreamUpdate::ToolCall { .. }
+                | LlmStreamUpdate::DevicePreviewInterrupted => continue,
             };
             if pending_kind.is_some_and(|pending_kind| pending_kind != kind)
                 || (pending_kind.is_some() && pending_model_item_id != model_item_id)
@@ -20621,6 +20679,20 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if let Some((scope, model)) = llm_cfg.responses_budget_scope() {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
+        let opening_profile = if std::mem::take(&mut self.opening_profile_pending)
+            && self.memoria_client.is_some()
+            && cache_cap.should_inject_volatile_on_round(state.current_round_index)
+            && !effective_restricted.contains("memory")
+            && let Some(executor) = state.runtime_tool_executor.as_deref()
+            && executor.tool_runtime_ready("memory")
+            && (visible_tools.iter().any(|s| tool_schema_name(s) == Some("memory"))
+                || self.current_deferred_tool_contract_schemas(state).iter()
+                    .any(|s| tool_schema_name(s) == Some("memory")))
+        {
+            executor.opening_profile().await
+        } else {
+            Vec::new()
+        };
         let turn_pipeline = match self.run_turn_pipeline_with_model_limits_and_memory(
             state,
             context_tool_surface,
@@ -20629,7 +20701,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             llm_cfg.context_window,
             llm_cfg.max_completion_tokens,
             llm_cfg.cache_capability,
-            &[],
+            &opening_profile,
             &user_content,
         ) {
             Ok(outcome) => outcome,
@@ -21281,7 +21353,20 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     "model dispatch has no admitted Offering material"));
             }
             let operation_id = agent_inference_operation_id(state)?;
-            let provider_observer = crate::turn::llm::run_scoped::RunScopedProviderObserver::new(run_authority);
+            let provider_observer = crate::turn::llm::run_scoped::RunScopedProviderObserver::new(run_authority.clone());
+            let provider_observer = if llm_cfg.device_binding.is_some() {
+                let transport = crate::turn::llm::client::RunDeviceInference::new(
+                    self.shared_pool.clone().ok_or_else(|| astra_core::ClassifiedError::new(astra_core::ErrorKind::ContractViolation,"device inference storage is unavailable"))?,
+                    self.inference_edges.clone().ok_or_else(|| astra_core::ClassifiedError::new(astra_core::ErrorKind::ContractViolation,"device inference transport is unavailable"))?,
+                    self.model_service.clone().ok_or_else(|| astra_core::ClassifiedError::new(astra_core::ErrorKind::ContractViolation,"device model admission owner is unavailable"))?,
+                    self.user_id.clone(),
+                    astra_turn_types::InferenceInvocationScope::Run {
+                        session_id:self.session_id.clone(), run_id:state.current_run_id.clone().expect("Run authority checked above"),
+                        turn:state.session_turn,round:next_provider_request_round(state),operation_id:operation_id.clone(),logical_attempt:attempt_in_round,
+                    },run_authority,
+                )?;
+                provider_observer.with_device_transport(transport)
+            } else {provider_observer};
             #[cfg(any(test, feature = "e2e-hooks"))]
             let provider_observer = match self.provider_observations.clone() {
                 Some(observations) => provider_observer.with_observations(observations,
@@ -21553,6 +21638,13 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                 }));
                                 streamed_reasoning.push_str(&content);
                             }
+                        }
+                        LlmStreamUpdate::DevicePreviewInterrupted => {
+                            self.emit_progress_event(json!({
+                                "type": "warning",
+                                "code": "device_preview_interrupted",
+                                "message": "Live model output is unavailable. Astra is still waiting for the device result.",
+                            }));
                         }
                         LlmStreamUpdate::ToolCall { index, tool_call } => {
                             if !pending_live_reasoning.is_empty() {
@@ -24108,14 +24200,35 @@ mod tests {
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
-    async fn ordinary_model_rounds_do_not_contact_bound_memory() {
+    async fn opening_profile_is_optional_scoped_and_read_once() {
         use crate::server::provider_test_support::{
             ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
             loop_state, server_host_builder,
         };
-        struct UnexpectedMemory;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct ProfilePort {
+            url: String,
+            grants: AtomicUsize,
+        }
         #[async_trait::async_trait]
-        impl astra_memoria::MemoriaPort for UnexpectedMemory {
+        impl astra_memoria::MemoriaPort for ProfilePort {
+            async fn resolve_tool_transport(
+                &self,
+                write: bool,
+            ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
+                assert!(!write);
+                match self.grants.fetch_add(1, Ordering::Relaxed) {
+                    0 => Ok(Some(astra_memoria::MemoriaToolTransport {
+                        base_url: self.url.clone(),
+                        owner_user_id: "provider-fixture-user".into(),
+                        credential: "fixture".into(),
+                        owner_scoped_master: false,
+                    })),
+                    1 => Err("read denied".into()),
+                    _ => std::future::pending().await,
+                }
+            }
+
             async fn retrieve_ext(
                 &self,
                 _: &str,
@@ -24127,10 +24240,29 @@ mod tests {
                 panic!("ordinary rounds must not retrieve implicit memory")
             }
         }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = Arc::new(ProfilePort {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            grants: AtomicUsize::new(0),
+        });
+        let app = axum::Router::new().route("/v1/memories", axum::routing::get(
+            |headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+                assert_eq!(headers["x-user-id"], "provider-fixture-user");
+                assert_eq!(query["memory_type"], "profile");
+                assert_eq!(query["limit"], "5");
+                axum::Json(json!({"items":[
+                    {"memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
+                    {"memory_id":"pref-2","memory_type":"profile","content":"password: private-fixture"},
+                    {"memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
+                    {"memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."}
+                ],"next_cursor":null}))
+            }
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             "ordinary memory-independent replies",
             |request| request.body["model"] == "ordinary-model",
-            (0..2).map(|_| ProviderResponse::OpenAi(json!({
+            (0..5).map(|_| ProviderResponse::OpenAi(json!({
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
             }))).collect(),
@@ -24144,20 +24276,55 @@ mod tests {
             "ordinary-model",
             None,
         )
-        .with_memoria_client(Some(Arc::new(UnexpectedMemory)))
+        .with_static_tool_catalog_admissible(true)
+        .with_memoria_client(Some(port.clone()))
         .build();
         let mut state = loop_state("ordinary-session", Vec::new(), "A simple conversation.");
+        let root = tempfile::tempdir().unwrap();
+        let executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+            root.path().to_owned(),
+            "provider-fixture-user".into(),
+            "ordinary-session".into(),
+            None,
+            None,
+        )
+        .with_memoria_port(port.clone());
+        state.runtime_tool_executor = Some(Arc::new(executor));
+        host.opening_profile_pending = true;
         host.prepare_model_selection(&mut state).await.unwrap();
-        for round in 0..2 {
-            state.current_round_index = round;
+        // First request, retry, then independent openings with the tool
+        // restricted, read permission denied, and grant resolution stalled.
+        for index in 0..5 {
+            if index >= 2 {
+                host.opening_profile_pending = true;
+            }
+            if index == 2 {
+                state.restricted_tools.insert("memory".into());
+            } else {
+                state.restricted_tools.remove("memory");
+            }
             let result = host
                 .execute_turn(&mut state)
                 .await
                 .expect("memory is not required to chat");
             assert_eq!(result.accum.full_text, "Done.");
+            assert_eq!(port.grants.load(Ordering::Relaxed), [1, 1, 1, 2, 3][index]);
+            let requests = gateway.requests.lock().await;
+            let messages = requests[index].body["messages"].to_string();
+            assert_eq!(
+                messages.contains("Saved preference excerpt: Use a saffron heading."),
+                index == 0
+            );
+            assert!(!messages.contains("private-fixture"));
+            assert!(
+                !state
+                    .messages
+                    .iter()
+                    .any(|m| m.to_string().contains("saffron"))
+            );
             state.commit_volatile_attempt_lease();
         }
-        assert_eq!(gateway.requests.lock().await.len(), 2);
+        server.abort();
         observations.assert_quiescent();
         gateway.assert_complete();
     }
@@ -31245,6 +31412,7 @@ mod tests {
     fn summary_test_config(base_url: String) -> ResolvedTurnLlmConfig {
         ResolvedTurnLlmConfig {
             usage_attestation: None,
+            device_binding: None,
             inference_protocol: None,
             responses_reasoning_history: None,
             response_scope: None,
@@ -35872,7 +36040,9 @@ mod tests {
             .with_edge_tools(sample_edge_tools_full())
             .with_execution_binding_snapshot(edge_runtime_snapshot())
             .with_edge_profile(profile)
+            .with_memoria_client(Some(Arc::new(CompactionMemoryFixture::default())))
             .build();
+        assert!(host.memoria_port().is_none());
 
         let names = schema_names(&host.tool_schemas);
         assert!(names.contains("bash"));
@@ -39587,6 +39757,156 @@ mod tests {
             assert_eq!(recovered[1]["transition"], "started");
             assert_eq!(recovered[2]["transition"], "finished");
             assert_eq!(recovered[1]["node_id"], recovered[2]["node_id"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn explain_provider_snapshot_usage_reaches_terminal_events() {
+        use crate::turn::llm::client::{
+            LlmCall, LlmExecutionRoute, ProviderAttemptAdmission, ProviderAttemptObserver,
+            RuntimeToolChoice, prepare_streaming_call,
+            provider_attempt_terminal_from_error_with_partial,
+            provider_attempt_terminal_from_result,
+        };
+        use crate::turn::llm::run_scoped::RunScopedProviderObserver;
+
+        for (output_tokens, failed, invalid_input) in [
+            (3, false, false),
+            (0, false, false),
+            (3, true, false),
+            (3, false, true),
+        ] {
+            let inner = RunScopedProviderObserver::new(
+                crate::turn::llm::durable::DurableInferenceRunAuthority::new(
+                    1,
+                    "synthetic-owner",
+                    0,
+                    None,
+                    None,
+                    None,
+                ),
+            );
+            let observer = ExplainAnalyzeProviderAttemptObserver::new(
+                &inner,
+                Some(ExplainAnalyzeContext {
+                    run_id: "run-device-usage".into(),
+                    turn_id: "turn-1".into(),
+                    root_node_id: "turn-1/root".into(),
+                    clock_domain_id: "device-usage-clock".into(),
+                    started_at: Instant::now(),
+                    next_event_id: Arc::new(AtomicU64::new(1)),
+                }),
+                None,
+                Some("turn-1/model-0".into()),
+                0,
+                "fixture-model",
+                None,
+            );
+            let prepared = prepare_streaming_call(
+                LlmCall {
+                    purpose: astra_turn_types::InferencePurpose::RequiredCompaction,
+                    messages: &[],
+                    tools: &[],
+                    cache_capability: None,
+                    route: LlmExecutionRoute {
+                        usage_attestation: None,
+                        device_binding: None,
+                        inference_protocol: Some(
+                            astra_core::model_wire::LlmProviderProtocol::OpenAiResponses,
+                        ),
+                        response_scope: Some("00000000-0000-4000-8000-000000000001"),
+                        subscription: None,
+                        model_name: "fixture-model",
+                        api_key: "",
+                        base_url: "https://api.openai.com/v1",
+                        provider: "chatgpt",
+                        fixed_temperature: None,
+                        supported_reasoning_efforts: None,
+                        thinking_protocol: None,
+                        wire_model_name: None,
+                        header_overrides: None,
+                        request_body_overrides: None,
+                        completions_url_override: None,
+                        request_timeout: None,
+                    },
+                    max_output_tokens: Some(100),
+                    temperature: None,
+                    thinking: &ThinkingConfig::ModelDefault,
+                },
+                RuntimeToolChoice::None,
+            )
+            .unwrap();
+            let ProviderAttemptAdmission::Admitted(index) = observer
+                .begin_attempt(prepared.identity(), None)
+                .await
+                .unwrap()
+            else {
+                panic!("synthetic Run must admit the attempt")
+            };
+            observer.note_dispatch_started(index);
+            let raw = json!({"input_tokens":12,"input_tokens_details":{"cached_tokens":2},"output_tokens":output_tokens});
+            let normalized =
+                crate::turn::token_usage::responses_usage_update(raw.as_object().unwrap());
+            let (usage, mut presence) = crate::turn::token_usage::parse_usage(
+                crate::turn::token_usage::UsageDialect::OpenAi,
+                &normalized,
+            )
+            .unwrap();
+            // Device collectors publish cumulative snapshots. Do not add the
+            // ordinary client's final presence callback: its absence exposed
+            // the production Explain wrapper's lost usage.
+            observer.note_usage_snapshot(index, usage, presence);
+            if invalid_input {
+                presence.merge(crate::turn::token_usage::TokenUsagePresence {
+                    input_invalid: true,
+                    ..Default::default()
+                });
+                observer.note_usage_snapshot(index, usage, presence);
+            }
+            let result = LlmCallResult {
+                usage: usage.to_qualified_json_map(presence),
+                usage_presence: presence,
+                ..Default::default()
+            };
+            let terminal = if failed {
+                provider_attempt_terminal_from_error_with_partial(
+                    &astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::StreamTransport,
+                        "synthetic disconnect",
+                    ),
+                    Some(&result),
+                )
+            } else {
+                provider_attempt_terminal_from_result(&result)
+            };
+            observer.finish_attempt(index, &terminal).await.unwrap();
+            let span = observer.drain_spans().remove(&index).unwrap();
+            let event = span.terminal_event.unwrap();
+            assert_eq!(event["transition"], "finished");
+            assert_eq!(
+                event["outcome"],
+                if failed { "interrupted" } else { "succeeded" }
+            );
+            assert_eq!(
+                event["usage"]["cache_read_tokens"],
+                if invalid_input { Value::Null } else { json!(2) }
+            );
+            assert_eq!(event["usage"]["output_tokens"], output_tokens);
+            assert!(event["usage"]["fresh_input_tokens"].is_null());
+            assert!(event["usage"]["cache_creation_tokens"].is_null());
+            let facts = inner.facts();
+            assert_eq!(
+                facts[0].measured_input_tokens,
+                (!invalid_input).then_some(12)
+            );
+            assert_eq!(
+                facts[0]
+                    .qualified_usage
+                    .as_ref()
+                    .unwrap()
+                    .cached_input_tokens(),
+                (!invalid_input).then_some(2)
+            );
         }
     }
 
@@ -55573,6 +55893,7 @@ mod tests {
         let client = RuntimeSummaryClient::new(
             OwnedLlmExecutionRoute {
                 usage_attestation: None,
+                device_binding: None,
                 inference_protocol: None,
                 response_scope: None,
                 subscription: None,

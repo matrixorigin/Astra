@@ -679,16 +679,16 @@ fn running_instance(
             "Error: runner {} is already connected to another workspace ({})",
             record.edge_id, record.workspace
         );
-        eprintln!(
-            "Stop it with: {}",
-            management_command(
-                executable,
-                root,
-                "stop",
-                &record.edge_id,
-                &record.server_url
-            )
-        );
+        if let Some(command) = management_command(
+            &management_prefix(executable, root),
+            "stop",
+            &record.edge_id,
+            Some(&record.server_url),
+        ) {
+            eprintln!("Stop it with: {command}");
+        } else {
+            eprintln!("To stop this Runner, supply its original --server-url (hidden).");
+        }
         return 1;
     }
     let phase = match phase_label(dir) {
@@ -870,6 +870,16 @@ fn lock_registry(root: &Path) -> io::Result<File> {
     let file = open_lock_file(&dir.join("registry.lock"))?;
     file.lock_exclusive()?;
     Ok(file)
+}
+
+// A listing must not initialize a registry or change directory permissions.
+// All managed starts create this lock before publishing their first record.
+fn read_registry_lock(root: &Path) -> io::Result<Option<File>> {
+    let lock = open_existing_lock(&root.join("edge-runners/registry.lock"))?;
+    if let Some(file) = &lock {
+        FileExt::lock_shared(file)?;
+    }
+    Ok(lock)
 }
 
 fn open_lock_file(path: &Path) -> io::Result<File> {
@@ -1184,6 +1194,7 @@ fn stop_unaccepted_child(child: &mut Child) -> Result<(), String> {
 
 #[derive(Clone, Copy)]
 enum Action {
+    List,
     Status,
     Stop,
     Logs,
@@ -1196,7 +1207,7 @@ struct Management {
 }
 
 const MANAGEMENT_USAGE: &str =
-    "Usage: astra-edge status|stop|logs [--edge-id ID] [--server-url URL]";
+    "Usage: astra-edge list|status|stop|logs [--edge-id ID] [--server-url URL]";
 
 fn usage_request(action: Action) -> Management {
     Management {
@@ -1208,6 +1219,7 @@ fn usage_request(action: Action) -> Management {
 
 fn parse_management(args: &[String]) -> Option<Management> {
     let action = match args.first().map(String::as_str) {
+        Some("list") => Action::List,
         Some("status") => Action::Status,
         Some("stop") => Action::Stop,
         Some("logs") => Action::Logs,
@@ -1252,7 +1264,11 @@ fn run_management(root: &Path, request: Management) -> i32 {
     if request.edge_id.as_deref() == Some("") || request.server_url.as_deref() == Some("") {
         return 2;
     }
-    let registry = match lock_registry(root) {
+    let lock = match request.action {
+        Action::List => read_registry_lock(root),
+        _ => lock_registry(root).map(Some),
+    };
+    let registry = match lock {
         Ok(file) => file,
         Err(error) => {
             eprintln!("Error: cannot lock runner startup: {error}");
@@ -1275,14 +1291,10 @@ fn run_management(root: &Path, request: Management) -> i32 {
             PendingStart::Error(code) => code,
         };
     }
-    let uninspectable = report_uninspectable(
-        &instances.unreadable,
-        request.edge_id.as_deref(),
-        request.server_url.as_deref(),
-    );
+    let uninspectable = report_uninspectable(&instances.unreadable, &request);
     // An unreadable live runner may be the one this request means, so it is
     // never stopped or reported absent by elimination.
-    if uninspectable && !matches!(request.action, Action::Status) {
+    if uninspectable && matches!(request.action, Action::Stop | Action::Logs) {
         return 1;
     }
     let selected = match select_instances(
@@ -1297,6 +1309,7 @@ fn run_management(root: &Path, request: Management) -> i32 {
     };
     drop(registry);
     match request.action {
+        Action::List => print_list(&selected).max(i32::from(uninspectable)),
         Action::Status => {
             let mut code = i32::from(uninspectable);
             for record in selected {
@@ -1335,6 +1348,7 @@ fn select_instances<'a>(
             return Err(1);
         }
         match action {
+            Action::List => return Ok(matched),
             Action::Status | Action::Stop => {
                 eprintln!("No managed runner.");
                 return Err(0);
@@ -1345,7 +1359,7 @@ fn select_instances<'a>(
             }
         }
     }
-    let allow_many = matches!(action, Action::Status);
+    let allow_many = matches!(action, Action::List | Action::Status);
     if matched.len() > 1 && !allow_many {
         let hint = match (edge_id, server_url) {
             (None, _) => "pass --edge-id and --server-url",
@@ -1354,7 +1368,11 @@ fn select_instances<'a>(
         };
         eprintln!("Error: more than one managed runner; {hint}");
         for record in matched {
-            eprintln!("  {} {}", record.edge_id, record.server_url);
+            eprintln!(
+                "  {} {}",
+                record.edge_id,
+                display_server_url(&record.server_url)
+            );
         }
         return Err(2);
     }
@@ -1517,6 +1535,44 @@ fn phase_label(dir: &Path) -> io::Result<String> {
     .to_string())
 }
 
+fn print_list(records: &[&Record]) -> i32 {
+    if records.is_empty() {
+        println!("No managed runners.");
+        return 0;
+    }
+    println!("Edge ID\tServer URL\tState\tWorkspace");
+    let mut code = 0;
+    for record in records {
+        let phase = phase_label(&record.dir).unwrap_or_else(|error| {
+            eprintln!("Error: cannot inspect the runner lock: {error}");
+            "unknown".into()
+        });
+        if phase == "unknown" {
+            code = 1;
+        }
+        println!(
+            "{}\t{}\t{}\t{}",
+            list_cell(&record.edge_id),
+            list_cell(&display_server_url(&record.server_url)),
+            list_cell(&phase),
+            list_cell(&record.workspace)
+        );
+    }
+    code
+}
+
+fn list_cell(value: &str) -> String {
+    let mut cell = String::new();
+    for ch in value.chars() {
+        if ch.is_control() {
+            cell.extend(ch.escape_default());
+        } else {
+            cell.push(ch);
+        }
+    }
+    cell
+}
+
 fn print_status(record: &Record) -> i32 {
     eprintln!("edge-id: {}", record.edge_id);
     let code = match phase_label(&record.dir) {
@@ -1530,7 +1586,7 @@ fn print_status(record: &Record) -> i32 {
             1
         }
     };
-    eprintln!("server: {}", record.server_url);
+    eprintln!("server: {}", display_server_url(&record.server_url));
     eprintln!("workspace: {}", record.workspace);
     eprintln!("log: {}", record.dir.join("edge.log").display());
     code
@@ -1692,28 +1748,27 @@ fn list_instances(root: &Path) -> io::Result<Instances> {
             Err(error) => instances.unreadable.push((entry.path(), error)),
         }
     }
-    instances
-        .records
-        .sort_by(|left, right| left.edge_id.cmp(&right.edge_id));
+    instances.records.sort_by(|left, right| {
+        (&left.edge_id, &left.server_url).cmp(&(&right.edge_id, &right.server_url))
+    });
     Ok(instances)
 }
 
-/// Report unreadable state directories that may belong to a live runner the
-/// request selects. Only a positively unheld instance lock, or a directory
-/// that cannot match the requested identity, proves it irrelevant.
-fn report_uninspectable(
-    unreadable: &[(PathBuf, io::Error)],
-    edge_id: Option<&str>,
-    server_url: Option<&str>,
-) -> bool {
-    let requested = edge_id.zip(server_url).and_then(|(edge_id, server_url)| {
-        let server_url = astra_edge::edge_ws_url(server_url).ok()?;
-        Some(identity_key(&Identity {
-            edge_id: edge_id.to_string(),
-            server_url,
-            workspace: PathBuf::new(),
-        }))
-    });
+/// List includes stopped records. Other actions only need to account for
+/// unreadable directories that may belong to a live or starting runner.
+fn report_uninspectable(unreadable: &[(PathBuf, io::Error)], request: &Management) -> bool {
+    let requested = request
+        .edge_id
+        .as_deref()
+        .zip(request.server_url.as_deref())
+        .and_then(|(edge_id, server_url)| {
+            let server_url = astra_edge::edge_ws_url(server_url).ok()?;
+            Some(identity_key(&Identity {
+                edge_id: edge_id.to_string(),
+                server_url,
+                workspace: PathBuf::new(),
+            }))
+        });
     let mut found = false;
     for (dir, error) in unreadable {
         if let Some(requested) = &requested
@@ -1723,6 +1778,10 @@ fn report_uninspectable(
         }
         match instance_is_locked(dir) {
             Ok(false) => match start_lock_is_held(dir) {
+                Ok(false) if matches!(request.action, Action::List) => eprintln!(
+                    "Error: cannot read stopped runner metadata in {}: {error}",
+                    dir.display()
+                ),
                 Ok(false) => continue,
                 Ok(true) => eprintln!(
                     "Error: a runner start is in progress in {}: its state is not published yet",
@@ -1907,36 +1966,167 @@ fn print_connected(executable: &Path, root: &Path, edge_id: &str, server_url: &s
 }
 
 fn print_actions(executable: &Path, root: &Path, edge_id: &str, server_url: &str) {
-    eprintln!("  edge-id: {edge_id}");
-    eprintln!("  server: {server_url}");
-    eprintln!(
-        "  status: {}",
-        management_command(executable, root, "status", edge_id, server_url)
-    );
-    eprintln!(
-        "  logs: {}",
-        management_command(executable, root, "logs", edge_id, server_url)
-    );
-    eprintln!(
-        "  stop: {}",
-        management_command(executable, root, "stop", edge_id, server_url)
-    );
+    eprintln!("  Edge ID     {edge_id}");
+    eprintln!("  Server URL  {}", display_server_url(server_url));
+    eprintln!();
+    let prefix = management_prefix(executable, root);
+    let server = (!runner_is_unique(root, edge_id, server_url)).then_some(server_url);
+    for action in ["status", "logs", "stop"] {
+        let selector = if action == "status" { None } else { server };
+        if let Some(command) = management_command(&prefix, action, edge_id, selector) {
+            eprintln!("  {command}");
+        } else {
+            eprintln!(
+                "  For {action}, supply the original --server-url (hidden) with --edge-id {edge_id}."
+            );
+        }
+    }
+}
+
+fn runner_is_unique(root: &Path, edge_id: &str, server_url: &str) -> bool {
+    let Ok(Some(_registry)) = read_registry_lock(root) else {
+        return false;
+    };
+    let Ok(instances) = list_instances(root) else {
+        return false;
+    };
+    if instances.unreadable.iter().any(|(dir, _)| {
+        !matches!(
+            (instance_is_locked(dir), start_lock_is_held(dir)),
+            (Ok(false), Ok(false))
+        )
+    }) {
+        return false;
+    }
+    let mut matched = instances
+        .records
+        .iter()
+        .filter(|record| record.edge_id == edge_id);
+    matched
+        .next()
+        .is_some_and(|record| same_destination(&record.server_url, server_url))
+        && matched.next().is_none()
+}
+
+fn management_prefix(executable: &Path, root: &Path) -> String {
+    let launcher = managed_launcher_for(executable, root);
+    let program = launcher.as_deref().unwrap_or(executable);
+    // The destination shell may resolve a bare name to another MOI launcher
+    // that overrides even an explicitly supplied state root.
+    let name = shell_quote(&program.to_string_lossy());
+    // A one-shot override can select even the default root. Only the verified
+    // launcher binds the same root when pasted into another shell.
+    if launcher.is_some() {
+        name
+    } else {
+        format!(
+            "ASTRA_LOCAL_STATE_ROOT={} {name}",
+            shell_quote(&root.to_string_lossy())
+        )
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    path.is_file() && nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
+}
+
+fn same_file_path(left: &Path, right: &Path) -> bool {
+    left.canonicalize()
+        .ok()
+        .zip(right.canonicalize().ok())
+        .is_some_and(|(left, right)| left == right)
+}
+
+/// Only use a launcher whose generated invocation reproduces this binary and
+/// state root. Standalone installs and unrecognized launchers use the binary
+/// directly. Keep this check aligned with MOI's client_setup.sh.
+fn managed_launcher_for(executable: &Path, root: &Path) -> Option<PathBuf> {
+    let client = astra_core::client_installation::managed_root(executable).ok()??;
+    let launcher = client.join("bin/astra-edge");
+    if !is_executable(&launcher) || !same_file_path(&client.join("current/astra-edge"), executable)
+    {
+        return None;
+    }
+    let mut script = String::new();
+    File::open(&launcher)
+        .ok()?
+        .take(8193)
+        .read_to_string(&mut script)
+        .ok()?;
+    if script.len() > 8192 {
+        return None;
+    }
+    let lines: Vec<_> = script.lines().collect();
+    let [
+        "#!/bin/sh",
+        "# MOI client launcher. No credentials are embedded.",
+        "set -eu",
+        client_line,
+        api_line,
+        state_line,
+        r#"export MOI_ASTRA_BINARY="$client_root/bin/astra""#,
+        r#"export PATH="$client_root/bin:$client_root/current:$PATH""#,
+        r#"exec "$client_root/current/astra-edge" "$@""#,
+    ] = lines.as_slice()
+    else {
+        return None;
+    };
+    // The API URL is a single-quoted assignment in the generated launcher.
+    let api = api_line
+        .strip_prefix("export ASTRA_API_URL='")?
+        .strip_suffix("'")?;
+    if api.contains('\'')
+        || *client_line != format!("client_root={}", shell_quote(client.to_str()?))
+        || *state_line
+            != format!(
+                "export ASTRA_LOCAL_STATE_ROOT={}",
+                shell_quote(root.to_str()?)
+            )
+    {
+        return None;
+    }
+    Some(launcher)
+}
+
+/// Keep URL credentials out of summaries and hints without changing the
+/// destination used for matching a local record.
+pub(crate) fn display_server_url(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return "<invalid URL>".into();
+    };
+    if !matches!(url.scheme(), "ws" | "wss" | "http" | "https") || !url.has_host() {
+        return "<invalid URL>".into();
+    }
+    if url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+    {
+        return list_cell(raw);
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    format!("{url} (redacted)")
 }
 
 fn management_command(
-    executable: &Path,
-    root: &Path,
+    prefix: &str,
     action: &str,
     edge_id: &str,
-    server_url: &str,
-) -> String {
-    format!(
-        "ASTRA_LOCAL_STATE_ROOT={} {} {action} --edge-id {} --server-url {}",
-        shell_quote(&root.display().to_string()),
-        shell_quote(&executable.display().to_string()),
-        shell_quote(edge_id),
-        shell_quote(server_url)
-    )
+    server_url: Option<&str>,
+) -> Option<String> {
+    let mut command = format!("{prefix} {action} --edge-id {}", shell_quote(edge_id));
+    if let Some(server_url) = server_url {
+        // A redacted selector could match a different Runner.
+        if display_server_url(server_url) != server_url {
+            return None;
+        }
+        command.push_str(" --server-url ");
+        command.push_str(&shell_quote(server_url));
+    }
+    Some(command)
 }
 
 fn shell_quote(value: &str) -> String {
@@ -2022,9 +2212,9 @@ fn start_lock_is_held(dir: &Path) -> io::Result<bool> {
     let Some(file) = open_existing_lock(&dir.join("start.lock"))? else {
         return Ok(false);
     };
-    // Same flock as `lock_start`. std's `File::try_lock` is a different API
-    // and must not be used to observe this lock.
-    match file.try_lock_exclusive() {
+    // Start takes an exclusive flock. A shared probe observes it without
+    // requiring write access or conflicting with other observers.
+    match FileExt::try_lock_shared(&file) {
         Ok(()) => {
             let _ = file.unlock();
             Ok(false)
@@ -2060,11 +2250,9 @@ fn open_existing_lock(path: &Path) -> io::Result<Option<File>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map(Some)
+    // These descriptors only inspect an existing lock. Writers acquire
+    // their own read/write descriptor through open_lock_file.
+    File::open(path).map(Some)
 }
 
 fn write_metadata(dir: &Path, identity: &Identity) -> io::Result<()> {
@@ -2796,13 +2984,12 @@ mod tests {
             "https://example.test/"
         ));
         assert!(!same_destination("https://a.example", "https://b.example"));
-        let command = management_command(
+        let prefix = management_prefix(
             Path::new("/opt/My Tools/astra-edge"),
             Path::new("/test state/it's mine"),
-            "stop",
-            "runner-abc",
-            &left.server_url,
         );
+        let command =
+            management_command(&prefix, "stop", "runner-abc", Some(&left.server_url)).unwrap();
         assert_eq!(
             command,
             format!(
@@ -2811,6 +2998,67 @@ mod tests {
             )
         );
         assert_eq!(shell_quote("/tmp/a'b"), "'/tmp/a'\\''b'");
+    }
+
+    #[test]
+    fn redacted_server_never_becomes_a_different_stop_selector() {
+        let server = "wss://example:fixture-value@example.test/edge/ws";
+        assert_eq!(
+            display_server_url(server),
+            "wss://example.test/edge/ws (redacted)"
+        );
+        assert!(management_command("astra-edge", "stop", "runner-example", Some(server)).is_none());
+    }
+
+    #[test]
+    fn management_hints_prefer_the_matching_launcher_and_preserve_custom_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let client = root.join("moi client");
+        let release = client.join("releases").join("a".repeat(64));
+        let bin = client.join("bin");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(
+            client.join("installation.json"),
+            serde_json::json!({"schema": astra_core::client_installation::PROTOCOL}).to_string(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&release, client.join("current")).unwrap();
+        let executable = release.join("astra-edge");
+        std::fs::write(&executable, "").unwrap();
+        set_mode(&executable, 0o755);
+        let default_root = root.join(".astra");
+        let launcher = bin.join("astra-edge");
+        let script = format!(
+            r#"#!/bin/sh
+# MOI client launcher. No credentials are embedded.
+set -eu
+client_root={}
+export ASTRA_API_URL='https://example.test'
+export ASTRA_LOCAL_STATE_ROOT={}
+export MOI_ASTRA_BINARY="$client_root/bin/astra"
+export PATH="$client_root/bin:$client_root/current:$PATH"
+exec "$client_root/current/astra-edge" "$@"
+"#,
+            shell_quote(client.to_str().unwrap()),
+            shell_quote(default_root.to_str().unwrap()),
+        );
+        std::fs::write(&launcher, script).unwrap();
+        set_mode(&launcher, 0o755);
+        assert_eq!(
+            management_prefix(&executable, &default_root),
+            shell_quote(launcher.to_str().unwrap())
+        );
+        let custom_root = root.join("other state");
+        assert_eq!(
+            management_prefix(&executable, &custom_root),
+            format!(
+                "ASTRA_LOCAL_STATE_ROOT={} {}",
+                shell_quote(custom_root.to_str().unwrap()),
+                shell_quote(executable.to_str().unwrap())
+            )
+        );
     }
 
     #[test]
@@ -3875,7 +4123,7 @@ mod tests {
             "https://example.test",
         ];
         let mut runner = Holder::spawn(&dir, true);
-        for action in ["status", "stop", "logs"] {
+        for action in ["list", "status", "stop", "logs"] {
             let mut request = vec![action];
             request.extend(full);
             assert_eq!(management(root.path(), &request), 1, "{action}");
@@ -3922,7 +4170,7 @@ mod tests {
             instance_is_locked(&dir).unwrap_err().kind(),
             ErrorKind::PermissionDenied
         );
-        for action in ["status", "stop"] {
+        for action in ["list", "status", "stop"] {
             assert_eq!(
                 management(
                     root.path(),

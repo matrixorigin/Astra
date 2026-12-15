@@ -1319,10 +1319,58 @@ impl RuntimeToolExecutor {
     }
 
     /// Bind explicit memory tools to the same composition-owned authority as
-    /// prompt recall and background extraction.
+    /// prompt recall and compaction.
     pub fn with_memoria_port(mut self, memoria_port: Arc<dyn astra_memoria::MemoriaPort>) -> Self {
         self.memoria_client = self.memoria_client.with_memoria_port(memoria_port);
         self
+    }
+
+    /// Use the same scoped, validated profile page as the model tool. The
+    /// deadline includes grant resolution. A miss never becomes negative evidence.
+    pub(super) async fn opening_profile(
+        &self,
+    ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
+        use astra_turn_core::context_sources::MemoryEntry;
+        let budget = std::time::Duration::from_millis(250);
+        let args = json!({"session_id":self.session_id, "user_id":self.user_id});
+        let read = self
+            .memoria_client
+            .call_with_timeout("profile", &args, budget);
+        let Ok(output) = tokio::time::timeout(budget, read).await else {
+            tracing::debug!("skipped opening profile after memory deadline");
+            return Vec::new();
+        };
+        let Ok(page) = serde_json::from_str::<Value>(&output) else {
+            return Vec::new();
+        };
+        let Some(items) = page["items"].as_array() else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let id = item["memory_id"].as_str()?;
+                let content = item["content"].as_str()?;
+                if id.len() > 128
+                    || id.contains(['[', ']'])
+                    || id.chars().any(char::is_control)
+                    || astra_tools::memoria::contains_sensitive_memory_content(id)
+                {
+                    return None;
+                }
+                // Keep an excerpt on one line so saved text cannot create
+                // additional evidence headers in the rendered context.
+                let excerpt = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                if astra_tools::memoria::contains_sensitive_memory_content(&excerpt) {
+                    return None;
+                }
+                Some(
+                    MemoryEntry::new(format!("Saved preference excerpt: {excerpt}"))
+                        .with_memory_identity(id, "profile")
+                        .with_source("memoria.profile"),
+                )
+            })
+            .collect()
     }
 
     pub fn with_model_catalog_reader(

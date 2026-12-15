@@ -19,7 +19,7 @@
 //! Only covers the **active** tool set shipped today (the names
 //! advertised in `astra-tools::schemas`). Retired separate names
 //! have been removed — the model now issues unified action-param
-//! calls (`memory(action="retrieve")`,
+//! calls (`memory(action="recall")`,
 //! `lsp(operation="hover")`) and we
 //! don't maintain preview code for dead paths.
 //!
@@ -228,43 +228,35 @@ pub fn render_preview(tool: &str, args: &Value, style: PreviewStyle, desc_budget
 
 fn memory_preview(args: &Value, path_budget: impl Fn(usize) -> usize, verbose: bool) -> String {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
-    let trunc = |s: &str, b: usize| -> String {
-        if verbose {
-            s.to_string()
-        } else {
-            truncate_line(s, b)
-        }
+    let label = match action {
+        "recall" if args["scope"] == "session" => "Recalling session memory",
+        "recall" => "Recalling memory",
+        "remember" => "Saving memory",
+        "update" => "Updating memory",
+        "forget" => "Forgetting memory",
+        "expand" => "Reading memory",
+        "reflect" => "Reviewing memories",
+        "profile" => "Checking profile",
+        "feedback" => "Rating memory",
+        _ => "Memory",
     };
-    match action {
-        "retrieve" => {
-            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            format!("Recalling: \"{}\"", trunc(query, path_budget(13)))
+    // Show the operation without copying private memories into scrollback.
+    // Approval details still identify the target of an edit or deletion.
+    let target = match action {
+        "forget" | "expand" | "update" => args["memory_id"].as_str(),
+        "remember" | "recall" => args["memory_type"].as_str(),
+        _ => None,
+    };
+    match target {
+        Some(value) if !value.is_empty() => {
+            let budget = if verbose {
+                usize::MAX
+            } else {
+                path_budget(label.len() + 2)
+            };
+            format!("{label}: {}", truncate_line(value, budget))
         }
-        "store" => {
-            let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-            format!("Storing: \"{}\"", trunc(content, path_budget(11)))
-        }
-        "search" => {
-            let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-            format!("Searching memory: \"{}\"", trunc(query, path_budget(20)))
-        }
-        "purge" => {
-            let topic = args.get("topic").and_then(Value::as_str);
-            match topic {
-                Some(t) => format!("Purging memory: \"{}\"", trunc(t, path_budget(17))),
-                None => "Purging memory".to_string(),
-            }
-        }
-        "correct" => {
-            let id = args.get("memory_id").and_then(Value::as_str);
-            match id {
-                Some(m) => format!("Correcting memory: {}", trunc(m, path_budget(20))),
-                None => "Correcting memory".to_string(),
-            }
-        }
-        "profile" => "Checking profile".to_string(),
-        "feedback" => "Memory feedback".to_string(),
-        _ => format!("Memory: {action}"),
+        _ => label.to_owned(),
     }
 }
 
@@ -759,33 +751,31 @@ mod tests {
     }
 
     #[test]
-    fn memory_retrieve() {
-        assert_eq!(
-            p("memory", json!({"action": "retrieve", "query": "branches"})),
-            r#"Recalling: "branches""#
-        );
-    }
-
-    #[test]
-    fn memory_purge_with_topic() {
-        assert_eq!(
-            p(
-                "memory",
-                json!({"action": "purge", "topic": "renderer drift"})
+    fn memory_preview_uses_public_actions_without_echoing_content() {
+        for (args, expected) in [
+            (
+                json!({"action":"recall","scope":"session","query":"private"}),
+                "Recalling session memory",
             ),
-            r#"Purging memory: "renderer drift""#
-        );
-    }
-
-    #[test]
-    fn memory_correct_with_id() {
-        assert_eq!(
-            p(
-                "memory",
-                json!({"action": "correct", "memory_id": "mem-123"})
+            (
+                json!({"action":"remember","memory_type":"profile","content":"private"}),
+                "Saving memory: profile",
             ),
-            "Correcting memory: mem-123"
-        );
+            (
+                json!({"action":"forget","memory_id":"m1"}),
+                "Forgetting memory: m1",
+            ),
+            (
+                json!({"action":"update","memory_id":"m2","content":"private"}),
+                "Updating memory: m2",
+            ),
+            (
+                json!({"action":"expand","memory_id":"m3"}),
+                "Reading memory: m3",
+            ),
+        ] {
+            assert_eq!(p("memory", args), expected);
+        }
     }
 
     #[test]

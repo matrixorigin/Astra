@@ -5160,6 +5160,7 @@ impl LoopExecutionFacts {
         }
         let request_constraints = RequestConstraints::from_durable_run(
             run,
+            &payload.edge_profile,
             payload.original_facts.delegated_model_requirements.clone(),
         )
         .map_err(invalid)?;
@@ -7625,6 +7626,11 @@ impl AgenticRunLifecycleService {
                 "allow_skill_sources",
             )?,
         );
+        constraints.memory_disabled = request
+            .context
+            .as_ref()
+            .and_then(|context| context.get("edge_profile")?.as_object())
+            .is_some_and(RequestConstraints::memory_restricted);
         constraints.delegated_model_requirements = delegated_model_requirements;
         Ok(constraints)
     }
@@ -7634,6 +7640,31 @@ impl AgenticRunLifecycleService {
             Some(RequestedTurnInteractionMode::Deny) => PermissionMode::Deny,
             _ => PermissionMode::Auto,
         }
+    }
+
+    /// Only the fresh root admission can request this hint. In particular,
+    /// an inferred turn number cannot establish that a session is new.
+    fn should_load_opening_profile(
+        request: &ChatRequestData,
+        constraints: &RequestConstraints,
+        reserved_turn: Option<u32>,
+        has_prior_context: bool,
+        work_bound: bool,
+    ) -> bool {
+        reserved_turn == Some(1)
+            && !has_prior_context
+            && !work_bound
+            && !constraints.memory_disabled
+            && request.interactive_client
+            && matches!(
+                Self::effective_requested_interaction_mode(request),
+                RequestedTurnInteractionMode::Prompt | RequestedTurnInteractionMode::Auto
+            )
+            && !request.is_context_compaction()
+            && !is_runtime_reconciliation_request(request)
+            && !astra_turn_core::stop_hooks_yaml::is_plan_subtask_from_chat_context(
+                &request.context,
+            )
     }
 
     fn effective_requested_interaction_mode(
@@ -12413,6 +12444,7 @@ impl AgenticRunLifecycleService {
         .with_provider_scope_bound(provider_scope_bound)
         .with_admitted_execution_deadline(execution_deadline)
         .with_admitted_model_execution(authorization.model_execution.clone())
+        .with_inference_edges(self.edge_connection_pool.clone())
         .with_inference_owner_pod_id(self.run_engine.execution_owner_pod_id().map(str::to_string))
         .with_full_llm_capture(full_llm_capture)
         .with_explain_analyze_requested(explain)
@@ -12632,7 +12664,9 @@ impl AgenticRunLifecycleService {
             self.edge_registry_service.as_ref(),
             cancel_token,
             execution_lease_lost.clone(),
-            self.memoria_client.as_ref(),
+            self.memoria_client
+                .as_ref()
+                .filter(|_| !request_constraints.memory_disabled),
             interaction_sink,
             #[cfg(any(test, feature = "e2e-hooks"))]
             self.provider_observations.as_ref(),
@@ -13099,9 +13133,7 @@ impl AgenticRunLifecycleService {
         .with_runtime_process_authorization(process_authorization)
         .with_runtime_edge_dispatch_authorization(edge_dispatch_authorization)
         .with_admitted_execution_deadline(execution_deadline);
-        if let Some(memoria_port) = self.memoria_client.as_ref().and_then(|service| {
-            crate::turn::cloud::memoria_compact::bind_session_memory(service, user_id, session_id)
-        }) {
+        if let Some(memoria_port) = host.memoria_port() {
             executor = executor.with_memoria_port(memoria_port);
         }
         executor = wire_reflect_service_into_executor(executor, &self.reflect_service)
@@ -16970,11 +17002,12 @@ impl AgenticRunLifecycleService {
             if let Some(admission) = canonical_turn.as_ref() {
                 state.initialize_provider_canonical_wal_base(&admission.prior_messages);
             }
-            if let Some(admission) = canonical_turn.as_ref()
-                && (admission.had_canonical_head
+            let prior_context = canonical_turn.as_ref().filter(|admission| {
+                admission.had_canonical_head
                     || !admission.uncommitted_inputs.is_empty()
-                    || admission.omitted_inputs)
-            {
+                    || admission.omitted_inputs
+            });
+            if let Some(admission) = prior_context {
                 let mut messages = admission.prior_messages.clone();
                 messages.extend(admission.uncommitted_inputs.iter().cloned());
                 messages.append(&mut state.messages);
@@ -17076,6 +17109,13 @@ impl AgenticRunLifecycleService {
                 None,
                 false,
                 work_runtime_binding.as_ref(),
+            );
+            host.opening_profile_pending = Self::should_load_opening_profile(
+                &request,
+                &request_constraints,
+                reserved_session_turn,
+                prior_context.is_some(),
+                work_runtime_binding.is_some(),
             );
             if work_runtime_binding.is_none()
                 && start_identity.as_ref().is_none_or(|identity| {
@@ -21329,6 +21369,7 @@ fn spawn_child_request_constraints(
         parent.allowed_skill_sources.clone(),
     );
     config.delegated_model_requirements.validate()?;
+    constraints.memory_disabled = parent.memory_disabled;
     constraints.delegated_model_requirements = config.delegated_model_requirements.clone();
     Ok(constraints)
 }
@@ -25897,6 +25938,9 @@ impl SubRunExecutor for ServerSubRunExecutor {
         // lives in a different process-local run map.
         // Build edge profile from agent's system prompt and metadata.
         let mut edge_profile = Map::new();
+        if config.request_constraints.memory_disabled {
+            edge_profile.insert(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RESTRICTED_TOOL_NAMES.into(), serde_json::json!(["memory"]));
+        }
         if let Some(prompt) = &config.agent_profile.system_prompt {
             edge_profile.insert(
                 "system_prompt_override".to_string(),
@@ -25987,6 +26031,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
         )
         .with_admitted_model_execution(admitted_model_execution)
         .with_admitted_execution_deadline(config.execution_deadline)
+        .with_inference_edges(self.edge_connection_pool.clone())
         .with_inference_owner_pod_id(
             self.run_engine
                 .as_ref()
@@ -26255,11 +26300,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
             {
                 executor = executor.with_explain_root(engine.clone(), admission.root_run_id.clone());
             }
-            if let Some(memoria_port) = self
-                .memoria_client
-                .as_ref()
-                .and_then(|service| crate::turn::cloud::memoria_compact::bind_session_memory(service, &config.user_id, &config.session_id))
-            {
+            if let Some(memoria_port) = host.memoria_port() {
                 executor = executor.with_memoria_port(memoria_port);
             }
             executor = wire_reflect_service_into_executor(executor, &self.reflect_service)

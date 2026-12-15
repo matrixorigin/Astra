@@ -2,18 +2,18 @@
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
-/// Encode model names as one URL path segment while preserving the standard
+/// Encode opaque resource names as one URL path segment while preserving the standard
 /// unreserved characters. Model names are provider data and may contain `/`,
 /// `?`, or `#`; interpolating them directly changes the route identity.
-const MODEL_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
 
 #[inline]
-fn model_segment(name: &str) -> String {
-    utf8_percent_encode(name, MODEL_SEGMENT_ENCODE_SET).to_string()
+fn path_segment(name: &str) -> String {
+    utf8_percent_encode(name, PATH_SEGMENT_ENCODE_SET).to_string()
 }
 
 /// `POST` — chat turn as SSE (`data: {json}\\n\\n` per event).
@@ -169,13 +169,13 @@ pub fn session(id: &str) -> String {
 pub fn session_run_activity(session_id: &str, run_id: &str) -> String {
     format!(
         "/sessions/{}/runs/{}/activity",
-        model_segment(session_id),
-        model_segment(run_id)
+        path_segment(session_id),
+        path_segment(run_id)
     )
 }
 
 pub fn session_close(id: &str) -> String {
-    format!("/sessions/{}/close", model_segment(id))
+    format!("/sessions/{}/close", path_segment(id))
 }
 
 #[inline]
@@ -189,13 +189,13 @@ pub fn session_resume(id: &str) -> String {
 }
 
 pub fn session_continuation_checkpoint(id: &str) -> String {
-    format!("/sessions/{}/continuation-checkpoint", model_segment(id))
+    format!("/sessions/{}/continuation-checkpoint", path_segment(id))
 }
 
 /// `POST` — compact the canonical context for one bound Session.
 #[inline]
 pub fn session_context_compact(id: &str) -> String {
-    format!("/sessions/{}/context:compact", model_segment(id))
+    format!("/sessions/{}/context:compact", path_segment(id))
 }
 
 #[inline]
@@ -366,7 +366,7 @@ pub const ME_MODEL_VALIDATE_ENDPOINT: &str = "/me/models/validate-endpoint";
 
 #[inline]
 pub fn me_model(model_id: &str) -> String {
-    format!("{ME_MODELS}/{}", model_segment(model_id))
+    format!("{ME_MODELS}/{}", path_segment(model_id))
 }
 
 #[inline]
@@ -376,7 +376,7 @@ pub fn me_model_check(model_id: &str) -> String {
 
 #[inline]
 pub fn model(name: &str) -> String {
-    format!("/models/{}", model_segment(name))
+    format!("/models/{}", path_segment(name))
 }
 
 #[inline]
@@ -386,7 +386,7 @@ pub fn model_memory() -> &'static str {
 
 #[inline]
 pub fn model_check(model_name: &str) -> String {
-    format!("/models/{}/check", model_segment(model_name))
+    format!("/models/{}/check", path_segment(model_name))
 }
 
 pub const SKILLS: &str = "/skills";
@@ -402,7 +402,8 @@ pub const SKILLS_STATUS: &str = "/skills/status";
 pub const MEMORY_LIST: &str = "/memory/list";
 
 pub fn memory_expand(id: &str) -> Option<String> {
-    is_safe_path_segment(id).then(|| format!("/memory/expand/{id}"))
+    (!matches!(id, "" | "." | "..") && id.trim() == id)
+        .then(|| format!("/memory/expand/{}", path_segment(id)))
 }
 
 pub const MEMORY_STORE: &str = "/memory/store";
@@ -542,6 +543,17 @@ mod tests {
     #[test]
     fn session_close_path() {
         assert_eq!(session_close("s1"), "/sessions/s1/close");
+    }
+
+    #[test]
+    fn memory_detail_uses_a_single_opaque_segment() {
+        assert_eq!(
+            memory_expand("a/b ?#%").as_deref(),
+            Some("/memory/expand/a%2Fb%20%3F%23%25")
+        );
+        for invalid in ["", ".", "..", " id"] {
+            assert!(memory_expand(invalid).is_none());
+        }
     }
 
     #[test]

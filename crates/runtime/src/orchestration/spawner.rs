@@ -1,6 +1,7 @@
 //! Dynamic agent spawner — runtime agent creation and lifecycle management.
 
 use crate::messaging::SubRunInfo;
+use crate::turn::run_control::cancellation_retry_global_capacity;
 use astra_messaging::router::AgentMailboxRouter;
 use astra_messaging::types::{AgentAddress, AgentMessage, MessagePayload, MessageTarget};
 use astra_turn_core::fork_prefix_store::PrefixCaptureSink;
@@ -153,11 +154,6 @@ const FANOUT_GROUP_PERSISTENCE_QUEUE_CAPACITY: usize = MAX_FANOUT_GROUPS;
 /// cancellation budget. A large fanout therefore cannot enqueue all of its
 /// database work ahead of a newly-cancelled session.
 const CANCELLATION_RETRY_PER_SPAWNER_CONCURRENCY: usize = 4;
-/// A database outage can leave cancellation debt in many independent
-/// sessions. Keep retries fair within each spawner, but cap the aggregate
-/// control-plane pressure process-wide so one outage cannot turn O(sessions)
-/// supervisors into O(sessions) concurrent database requests.
-const CANCELLATION_RETRY_GLOBAL_CONCURRENCY: usize = 32;
 #[cfg(test)]
 const TEST_SPAWN_PREPARATION_PERMITS: u32 = 1_024;
 
@@ -199,15 +195,6 @@ pub fn selector_for_admitted_spawn_input(
         input.requested_model_policy.as_ref(),
         inherited,
     )
-}
-
-fn cancellation_retry_global_capacity() -> &'static Arc<tokio::sync::Semaphore> {
-    static CAPACITY: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-    CAPACITY.get_or_init(|| {
-        Arc::new(tokio::sync::Semaphore::new(
-            CANCELLATION_RETRY_GLOBAL_CONCURRENCY,
-        ))
-    })
 }
 
 fn remote_child_recovery_capacity() -> &'static Arc<Semaphore> {

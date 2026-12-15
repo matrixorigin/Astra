@@ -903,6 +903,9 @@ pub struct AuthReauthenticateRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompactSessionRequest {
+    /// Opt out of working-memory reads for this action. Cannot grant access.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub memory_disabled: bool,
     pub client_action_id: uuid::Uuid,
     pub model_selection: Option<astra_turn_types::ModelSelection>,
     pub requested_model_policy: Option<astra_turn_types::RequestedModelPolicy>,
@@ -2168,3 +2171,5 @@ mod sse_error_payload_tests {
 
 #[cfg(all(test, feature = "server"))]
 mod http_type_tests;
+
+pub use astra_turn_types::runner_inference;

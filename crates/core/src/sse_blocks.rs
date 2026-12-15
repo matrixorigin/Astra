@@ -1,12 +1,13 @@
 //! Incremental SSE event framing with strict UTF-8 handling.
 
-use std::fmt;
+use serde_json::Value;
+use std::{borrow::Cow, fmt};
 
 /// Return the data of one framed SSE event. Multiple data fields belong to
 /// the same event, and only one optional space after the colon is discarded.
-pub fn event_data(block: &str) -> Option<String> {
-    let mut data: Option<String> = None;
-    for line in block.split(['\r', '\n']) {
+pub fn event_data(block: &str) -> Option<Cow<'_, str>> {
+    let mut data: Option<Cow<'_, str>> = None;
+    for line in block.split('\n').flat_map(|line| line.split('\r')) {
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
         if field != "data" {
             continue;
@@ -14,13 +15,73 @@ pub fn event_data(block: &str) -> Option<String> {
         let value = value.strip_prefix(' ').unwrap_or(value);
         match &mut data {
             Some(data) => {
+                let data = data.to_mut();
                 data.push('\n');
                 data.push_str(value);
             }
-            None => data = Some(value.to_owned()),
+            None => data = Some(Cow::Borrowed(value)),
         }
     }
     data
+}
+
+/// One provider or application SSE event. Its debug representation never
+/// includes the potentially private payload.
+#[derive(Clone, PartialEq)]
+pub enum SseJsonEvent {
+    Data(Value),
+    Done,
+}
+
+impl fmt::Debug for SseJsonEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Data(_) => "Data(<event payload>)",
+            Self::Done => "Done",
+        })
+    }
+}
+
+/// A content-free parse failure for one SSE event's joined data fields.
+#[derive(Debug)]
+pub struct SseJsonError {
+    pub data_bytes: usize,
+    pub source: serde_json::Error,
+}
+
+impl fmt::Display for SseJsonError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid JSON in SSE event ({} data bytes): {}",
+            self.data_bytes, self.source
+        )
+    }
+}
+
+impl std::error::Error for SseJsonError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Decode one complete SSE event after joining all of its data fields.
+pub fn validated_sse_event(block: &str) -> Result<Option<SseJsonEvent>, SseJsonError> {
+    let Some(data) = event_data(block) else {
+        return Ok(None);
+    };
+    if data.trim().is_empty() {
+        return Ok(None);
+    }
+    if data == "[DONE]" {
+        return Ok(Some(SseJsonEvent::Done));
+    }
+    serde_json::from_str(&data)
+        .map(|value| Some(SseJsonEvent::Data(value)))
+        .map_err(|source| SseJsonError {
+            data_bytes: data.len(),
+            source,
+        })
 }
 
 /// A complete SSE event contained invalid UTF-8.
@@ -276,6 +337,31 @@ mod tests {
             Err(SseFrameError::TooLarge { limit: 8 })
         ));
         assert!(frames.buffered_bytes() <= 8);
+    }
+
+    #[test]
+    fn large_partial_frame_survives_small_chunks_at_its_limit() {
+        let body = vec![b'x'; 1024 * 1024];
+        let mut frames = SseBlankLineUtf8Buf::new();
+        for chunk in body.chunks(97) {
+            let mut input = chunk;
+            assert!(
+                frames
+                    .next_frame(&mut input, Some(body.len()))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut ending = b"\r\n\r\n".as_slice();
+        assert_eq!(
+            frames
+                .next_frame(&mut ending, Some(body.len()))
+                .unwrap()
+                .unwrap()
+                .as_bytes(),
+            body,
+        );
+        assert!(frames.finish().unwrap().is_none());
     }
 
     #[test]

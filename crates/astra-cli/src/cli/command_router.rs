@@ -628,8 +628,10 @@ fn effective_one_shot_model<'a>(
         .or_else(|| fallback_model.filter(|model| !model.trim().is_empty()))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct ResolvedOneShotModel {
+    #[cfg(unix)]
+    _device_runner: Option<crate::cli::device_models::DeviceRunner>,
     model: Option<String>,
     offering_id: Option<String>,
 }
@@ -641,20 +643,23 @@ async fn resolve_one_shot_model(
     restored_model: Option<&str>,
     fallback_model: Option<&str>,
 ) -> Result<ResolvedOneShotModel, String> {
-    let Some(requested_model) =
-        effective_one_shot_model(explicit_model, restored_model, fallback_model)
-    else {
+    let requested_model = effective_one_shot_model(explicit_model, restored_model, fallback_model);
+    let Some(requested_model) = requested_model else {
         return match session_runtime::resolve_server_default_model(api, token).await {
             session_runtime::ServerDefaultModel::Selected(selection) => {
                 // The default resolver already validated the Offering against
                 // the authoritative Model Access projection. Do not fetch the
                 // model catalog a second time just to recover the same id.
                 Ok(ResolvedOneShotModel {
+                    #[cfg(unix)]
+                    _device_runner: None,
                     model: Some(selection.name),
                     offering_id: Some(selection.offering_id),
                 })
             }
             session_runtime::ServerDefaultModel::NoModels => Ok(ResolvedOneShotModel {
+                #[cfg(unix)]
+                _device_runner: None,
                 model: None,
                 offering_id: None,
             }),
@@ -662,15 +667,57 @@ async fn resolve_one_shot_model(
         };
     };
 
-    let selection = session_runtime::resolve_server_model_selection(
-        api,
-        token,
-        requested_model,
-        astra_core::model_wire::purpose::ModelCatalogPurpose::Chat,
-    )
-    .await
-    .map_err(|error| format!("failed to resolve selected model '{requested_model}': {error}"))?;
+    let resolve = || {
+        session_runtime::resolve_server_model_selection(
+            api,
+            token,
+            requested_model,
+            astra_core::model_wire::purpose::ModelCatalogPurpose::Chat,
+        )
+    };
+    #[cfg(unix)]
+    let (selection, device_runner) = {
+        use crate::cli::device_models::start_for_model;
+        let exact_device = crate::cli::device_models::is_device_offering_selector(requested_model);
+        let mut runner = if exact_device {
+            start_for_model(Some(requested_model), false).await?
+        } else {
+            None
+        };
+        let mut selection = resolve().await;
+        // Resolve an active organization Offering before inspecting local
+        // device state. A missing alias can still be a saved, offline model.
+        let needs_device_lookup = match &selection {
+            Ok(selected) => {
+                astra_services::runner_model_bindings::is_runner_offering_id(&selected.offering_id)
+            }
+            Err(error) => error.kind == astra_core::ErrorKind::InvalidRequest,
+        };
+        if !exact_device && needs_device_lookup {
+            runner = start_for_model(Some(requested_model), false).await?;
+        }
+        if runner.is_some() && needs_device_lookup {
+            let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+            let catalog =
+                session_runtime::wait_for_device_catalog(api, &owner, requested_model).await?;
+            selection = session_runtime::resolve_server_model_selection_from_catalog(
+                requested_model,
+                &catalog,
+            )
+            .map_err(|error| {
+                astra_core::ClassifiedError::new(astra_core::ErrorKind::InvalidRequest, error)
+            });
+        }
+        (selection, runner)
+    };
+    #[cfg(not(unix))]
+    let selection = resolve().await;
+    let selection = selection.map_err(|error| {
+        format!("failed to resolve selected model '{requested_model}': {error}")
+    })?;
     Ok(ResolvedOneShotModel {
+        #[cfg(unix)]
+        _device_runner: device_runner,
         // Preserve the caller's thinking suffix and spelling in the turn
         // payload; the shared resolver owns the canonical Offering identity.
         model: Some(requested_model.to_string()),
@@ -1952,6 +1999,17 @@ async fn execute_cli_command_impl(
     no_instructions: bool,
     cli_context: &crate::cli::cli_config::cli_context::CliContext,
 ) -> Result<ExitCode, String> {
+    #[cfg(not(unix))]
+    if crate::cli::native_auth::active().is_some()
+        && matches!(
+            &command,
+            Some(Command::Model(
+                ModelCmd::Connect(_) | ModelCmd::Connections | ModelCmd::Disconnect { .. }
+            ))
+        )
+    {
+        return Err("Device ChatGPT requires Linux or macOS. Organizational models remain available; device operations cannot use Server credentials.".into());
+    }
     match command {
         // No subcommand → interactive TUI (Codex-style default)
         None | Some(Command::Interactive) => {
@@ -3290,7 +3348,11 @@ async fn execute_cli_command_impl(
                 );
                 return Ok(ExitCode::Success);
             }
-            let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
+            let token = if crate::cli::runner_terminal_auth::active().is_some() {
+                fresh_access_token_or_error(api, profile.as_deref()).await?
+            } else {
+                get_profile_and_token(profile.as_deref())?.3
+            };
             let body = api
                 .get_session_text(&token, session_id)
                 .await
@@ -3446,6 +3508,34 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Model(ModelCmd::Connect(args))) => {
+            #[cfg(unix)]
+            if let Some(binding) = crate::cli::native_auth::active() {
+                if args.retry_authorization_id.is_some() {
+                    return Err("Device ChatGPT cannot reuse a Server authorization ID. Start a new browser authorization with model connect chatgpt, optionally using --connection.".into());
+                }
+                let device = crate::cli::device_models::DeviceModels::current(binding).await?;
+                let connection = device
+                    .connect(
+                        args.connection,
+                        args.label,
+                        tokio_util::sync::CancellationToken::new(),
+                        |progress| {
+                            if let crate::cli::model_connections::ConnectProgress::Waiting(url) =
+                                progress
+                            {
+                                // Ephemeral authorization output, never persisted in a transcript.
+                                stdout_println!(
+                                    "Open this page to authorize ChatGPT on this device:\n{url}"
+                                );
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                print_json_or_raw(&serde_json::json!({"connection_id":connection.connection_ref,
+                    "label":connection.label,"enabled":connection.enabled,"state":connection.credential_state,"execution":"device"}).to_string());
+                return Ok(ExitCode::Success);
+            }
             let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
             let value =
                 crate::cli::model_connections::connect(api, &token, args, profile.as_deref())
@@ -3454,6 +3544,16 @@ async fn execute_cli_command_impl(
             Ok(ExitCode::Success)
         }
         Some(Command::Model(ModelCmd::Connections)) => {
+            #[cfg(unix)]
+            if let Some(binding) = crate::cli::native_auth::active() {
+                let device = crate::cli::device_models::DeviceModels::current(binding).await?;
+                let rows: Vec<_> = device.connections().await?.into_iter().map(|connection| serde_json::json!({
+                    "connection_id":connection.connection_ref,"label":connection.label,
+                    "enabled":connection.enabled,"state":connection.credential_state,"execution":"device"
+                })).collect();
+                print_json_or_raw(&serde_json::json!({"connections":rows}).to_string());
+                return Ok(ExitCode::Success);
+            }
             let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
             let body = api
                 .get_bearer_path_query_text(&token, crate::cli::model_connections::CONNECTIONS, &[])
@@ -3463,6 +3563,13 @@ async fn execute_cli_command_impl(
             Ok(ExitCode::Success)
         }
         Some(Command::Model(ModelCmd::Disconnect { connection_id })) => {
+            #[cfg(unix)]
+            if let Some(binding) = crate::cli::native_auth::active() {
+                let device = crate::cli::device_models::DeviceModels::current(binding).await?;
+                let revoked = device.disconnect(&connection_id).await?;
+                print_json_or_raw(&serde_json::json!({"disconnected_locally":true,"revocation_confirmed":revoked,"execution":"device"}).to_string());
+                return Ok(ExitCode::Success);
+            }
             let token = fresh_access_token_or_error(api, profile.as_deref()).await?;
             let path =
                 crate::cli::model_connections::connection_path(&connection_id, "disconnect")?;
@@ -3487,6 +3594,9 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Model(ModelCmd::Add(args))) => {
+            if crate::cli::native_auth::active().is_some() {
+                return Err("For MOI device models, open Astra and use /model to choose the ChatGPT model and its context/output limits. Server personal model configuration is separate.".into());
+            }
             let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
             let interactive =
                 !args.api_key_stdin && std::io::IsTerminal::is_terminal(&std::io::stdin());
@@ -3669,6 +3779,9 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Model(ModelCmd::Show(args))) => {
+            if crate::cli::native_auth::active().is_some() {
+                return Err("Use /model to manage MOI device models. This command manages standalone Server personal models.".into());
+            }
             let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
             let body = if let Some(model_id) =
                 find_personal_model_id(api, &token, &args.model_name).await?
@@ -3686,6 +3799,9 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Model(ModelCmd::Probe(args))) => {
+            if crate::cli::native_auth::active().is_some() {
+                return Err("Use /model to manage MOI device models. This command manages standalone Server personal models.".into());
+            }
             let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
             let model_id = find_personal_model_id(api, &token, &args.model_name)
                 .await?
@@ -3699,6 +3815,9 @@ async fn execute_cli_command_impl(
         }
 
         Some(Command::Model(ModelCmd::Delete(args))) => {
+            if crate::cli::native_auth::active().is_some() {
+                return Err("Use /model to manage MOI device models. This command manages standalone Server personal models.".into());
+            }
             let (_, _, _, token) = get_profile_and_token(profile.as_deref())?;
             let model_id = find_personal_model_id(api, &token, &args.model_name)
                 .await?
@@ -4833,7 +4952,8 @@ pub(crate) async fn run_print_mode(
 async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) {
     let owner = cli_utils::cli_owner_auth_snapshot();
     let has_native_binding = owner.native_binding.is_some();
-    let environment_token = if !has_native_binding {
+    let terminal = crate::cli::runner_terminal_auth::active();
+    let environment_token = if terminal.is_none() && !has_native_binding {
         session_runtime::active_env_access_token(chrono::Utc::now().timestamp())
     } else {
         None
@@ -4892,12 +5012,15 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
 
     // 3. Authentication
     stdout_println!("{}", "Authentication".bold().magenta());
-    if environment_token.is_some() {
-        stdout_println!("  {} ASTRA_ACCESS_TOKEN", "Source:".dim());
+    let authentication = if let Some(binding) = terminal {
+        stdout_println!("  {} Runner terminal", "Source:".dim());
+        doctor_runner_terminal(api, binding).await
     } else {
-        stdout_println!("  {} {}", "Profile:".dim(), name);
-    }
-    print_doctor_status(
+        if environment_token.is_some() {
+            stdout_println!("  {} ASTRA_ACCESS_TOKEN", "Source:".dim());
+        } else {
+            stdout_println!("  {} {}", "Profile:".dim(), name);
+        }
         doctor_authentication(
             api,
             &owner,
@@ -4906,9 +5029,9 @@ async fn run_doctor(api: &astra_thin_client::ThinClient, profile: Option<&str>) 
             has_native_binding,
             environment_token,
         )
-        .await,
-        &mut issues,
-    );
+        .await
+    };
+    print_doctor_status(authentication, &mut issues);
     stdout_println!();
 
     // 4. Cloud synchronization
@@ -5204,6 +5327,34 @@ fn doctor_legacy_recovery(
         } else {
             format!("Run {login} to sign in.")
         }
+    }
+}
+
+async fn doctor_runner_terminal(
+    api: &astra_thin_client::ThinClient,
+    binding: &crate::cli::runner_terminal_auth::RunnerTerminalAuth,
+) -> Result<String, String> {
+    if !binding.matches_endpoint(api) {
+        return Err("The server URL does not match the Runner terminal.".into());
+    }
+    // One catalog page verifies the terminal without requesting a model turn.
+    let response = api
+        .clone()
+        .without_bearer_provider()
+        .get_model_access_response_timeout(
+            &binding.access_token,
+            astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT,
+        )
+        .await
+        .map_err(|_| "Could not reach the server to verify Runner terminal access.")?;
+    match response.status().as_u16() {
+        200 => {
+            response.json::<astra_services::ModelAccessProjectionResponse>().await
+                .map_err(|_| "The server returned an invalid model catalog.")?;
+            Ok("Runner terminal authenticated for model access.".into())
+        }
+        401 | 403 => Err("Runner terminal access was denied. Start a new terminal or check your MOI permissions.".into()),
+        status => Err(format!("Could not verify Runner terminal access (HTTP {status}).")),
     }
 }
 
