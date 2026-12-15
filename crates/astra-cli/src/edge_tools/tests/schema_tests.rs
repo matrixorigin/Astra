@@ -279,7 +279,7 @@ fn memory_schema_requires_action_specific_fields() {
     );
     assert_eq!(
         conditional_required_for(mem, "update"),
-        vec!["content".to_string(), "reason".to_string()]
+        ["memory_id", "content", "reason"]
     );
     assert_eq!(
         conditional_required_for(mem, "feedback"),

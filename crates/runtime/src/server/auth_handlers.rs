@@ -312,6 +312,13 @@ async fn memory_proxy_call_for_user(
     mutation_ids: &[String],
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let user_id = &principal.user.user_id;
+    if operation == MemoryAction::Update {
+        astra_tools::memory_tool_contract::validate_correction_request(
+            &body,
+            mutation_ids.first().map(String::as_str),
+        )
+        .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
+    }
     if operation == MemoryAction::Recall {
         astra_memoria::validate_recall_filters(&body)
             .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
@@ -372,7 +379,7 @@ async fn memory_proxy_call_for_user(
         .and_then(|scope| strict_working_list_request(&body, user_id, &scope.session_id));
 
     let write_only = authority.write_only();
-    let receipt_args = write_only.then(|| body.clone());
+    let single_delete = method == reqwest::Method::DELETE;
     // Only the authenticated owner and route-resolved IDs define the mutation.
     let _mutation = if astra_tools::memoria::changes_memory_records(operation.as_str()) {
         Some(
@@ -423,19 +430,22 @@ async fn memory_proxy_call_for_user(
         require_completed_memory_read(status, &response)?;
     }
     if write_only || (requires_write && status == StatusCode::ACCEPTED) {
+        // DELETE /{id} has no count. POST /purge always requires one.
+        if single_delete && status == StatusCode::NO_CONTENT {
+            return Ok(Json(serde_json::json!({"status":"completed"})));
+        }
         let receipt = astra_tools::memoria::memory_write_receipt(
             operation.as_str(),
-            receipt_args.as_ref().unwrap_or(&serde_json::Value::Null),
+            mutation_ids,
             status,
-            &response.to_string(),
-        )
-        .filter(|receipt| receipt.get("error").is_none())
-        .ok_or_else(|| {
-            error_response(
+            response,
+        );
+        if receipt.get("error").is_some() {
+            return Err(error_response(
                 StatusCode::BAD_GATEWAY,
                 "Memory service did not confirm the write",
-            )
-        })?;
+            ));
+        }
         return Ok(Json(receipt));
     }
 
@@ -918,14 +928,17 @@ fn normalize_exact_memory_purge_receipt(
         response.get("status").and_then(serde_json::Value::as_str),
         Some("accepted" | "pending" | "queued")
     ) {
-        return astra_tools::memoria::memory_write_receipt(
+        let receipt = astra_tools::memoria::memory_write_receipt(
             "forget",
-            &serde_json::Value::Null,
+            memory_ids,
             StatusCode::OK,
-            &response.to_string(),
-        )
-        .filter(|receipt| receipt.get("error").is_none())
-        .ok_or("memory backend returned an invalid pending purge receipt");
+            response,
+        );
+        return if receipt.get("error").is_none() {
+            Ok(receipt)
+        } else {
+            Err("memory backend returned an invalid pending purge receipt")
+        };
     }
     let requested_count = memory_ids.len() as u64;
     let astra_memoria::ExactPurgeOutcome {
@@ -1830,6 +1843,39 @@ mod tests {
         assert_eq!(receipt["status"], "completed");
         assert!(receipt["warning"].is_string());
         assert!(!receipt.to_string().contains("private backend detail"));
+    }
+
+    #[test]
+    fn correction_receipts_use_only_the_route_target() {
+        use astra_tools::memory_tool_contract::validate_correction_request;
+        let ids = ["note-1".to_owned()];
+        let row = json!({"memory_id":"new","content":"private"});
+        for (targets, body, previous) in [
+            (&ids[..], json!({"new_content":"corrected"}), Some("note-1")),
+            (
+                &[][..],
+                json!({"query":"style","new_content":"corrected"}),
+                None,
+            ),
+        ] {
+            validate_correction_request(&body, targets.first().map(String::as_str)).unwrap();
+            let receipt = astra_tools::memoria::memory_write_receipt(
+                "update",
+                targets,
+                StatusCode::OK,
+                row.clone(),
+            );
+            assert_eq!(receipt["replaces_memory_id"].as_str(), previous);
+            assert_eq!(receipt["memory_id"], "new");
+            assert!(receipt.get("content").is_none());
+        }
+        assert!(
+            validate_correction_request(&json!({"memory_id":"note-2"}), Some("note-1")).is_err()
+        );
+        assert!(
+            validate_correction_request(&json!({"memory_id":"note-2","query":"style"}), None)
+                .is_err()
+        );
     }
 
     #[test]

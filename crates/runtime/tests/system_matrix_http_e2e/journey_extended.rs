@@ -161,6 +161,16 @@ pub async fn run_memory_proxy_user_isolation() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(selections.latest_recall(&ctx.session_id).is_some());
     let (status, _) = put_json(app, "/memory/correct/note-1", Some(auth), correction).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(selections.latest_recall(&ctx.session_id).is_some());
+    assert!(selections.latest_recall(&other).is_some());
+    let (status, _) = put_json(
+        app,
+        "/memory/correct/note-1",
+        Some(auth),
+        json!({"new_content":"corrected"}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert!(selections.latest_recall(&ctx.session_id).is_none());
     assert!(selections.latest_recall(&other).is_some());

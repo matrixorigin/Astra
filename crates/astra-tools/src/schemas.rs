@@ -1236,9 +1236,11 @@ pub fn validate_tool_arguments_against_schema(
 
     if issues.is_empty()
         && tool_name == "memory"
-        && action == Some("forget")
-        && parameters.contains_key(PER_ACTION_ANY_OF_REQUIRED_KEY)
-        && let Err(message) = crate::memory_tool_contract::forget_target(args)
+        && let Err(message) = match action {
+            Some("forget") => crate::memory_tool_contract::forget_target(args).map(|_| ()),
+            Some("update") => crate::memory_tool_contract::correction_target(args).map(|_| ()),
+            _ => Ok(()),
+        }
     {
         issues.push(ValidationIssue::new(
             ValidationCode::ActionFields,
@@ -2558,14 +2560,14 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
-                            "description": "Profile needs no query. Expand by ID. Current instructions win. Confirm completed writes only."
+                            "description": "Query for recall only. Expand and update by ID. Confirm completed writes only."
                         },
                         "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
                             "x-astra-discovery-summary":"Remember only. Repeat explicit project name in content."},
                         "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
-                        "memory_id": {"type": "string", "description": "Exact latest returned ID. Never invent. Update may change it."},
+                        "memory_id": {"type": "string", "description": "Latest returned ID. Updates may change it."},
                         "memory_ids": {
                             "type": "array",
                             "minItems": 1,
@@ -2626,12 +2628,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "recall": ["query"],
                         "expand": ["memory_id"],
                         "forget": ["reason"],
-                        "update": ["content", "reason"],
+                        "update": ["memory_id", "content", "reason"],
                         "feedback": ["memory_id", "signal"]
                     },
                     "x-astra-per-action-any-of-required": {
-                        "forget": [["memory_id"], ["memory_ids"], ["selection_id"]],
-                        "update": [["memory_id"], ["query"]]
+                        "forget": [["memory_id"], ["memory_ids"], ["selection_id"]]
                     }
                 }
             }

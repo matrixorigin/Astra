@@ -497,38 +497,41 @@ pub fn purge_warning(response: &Value) -> Option<&'static str> {
 /// Project every ordinary write the same way, without an additional read grant.
 pub fn memory_write_receipt(
     operation: &str,
-    args: &Value,
+    targets: &[String],
     http_status: reqwest::StatusCode,
-    body: &str,
-) -> Option<Value> {
-    if !memory_operation_requires_write(operation) {
-        return None;
-    }
+    response: Value,
+) -> Value {
     let invalid = || unknown_write(operation);
-    if operation == "reflect" && http_status != reqwest::StatusCode::ACCEPTED {
-        return (http_status != reqwest::StatusCode::OK).then(invalid);
-    }
-    let Ok(response) = serde_json::from_str::<Value>(body) else {
-        return Some(invalid());
-    };
     let status = match memory_receipt_status(&response, http_status, Some(operation)) {
         Ok(status) => status,
-        Err(INVALID_MEMORY_WRITE_RECEIPT) => return Some(invalid()),
-        Err(error) => return Some(json!({"error": error})),
+        Err(INVALID_MEMORY_WRITE_RECEIPT) => return invalid(),
+        Err(error) => return json!({"error": error}),
     };
+    if operation == "reflect" && status == "completed" {
+        // Only confirmed candidate responses carry content. Pending replies
+        // still use the ordinary receipt projection.
+        return if http_status == reqwest::StatusCode::OK
+            && response["candidates"].is_array()
+            && response.get("scenes_created").is_none_or(|n| n == 0)
+        {
+            response
+        } else {
+            invalid()
+        };
+    }
     let mut receipt = json!({"status":status});
     if matches!(operation, "remember" | "update")
         && (status == "completed" || response.get("memory_id").is_some())
     {
         let id = match astra_memoria::confirmed_memory_id(&response) {
             Ok(id) => id,
-            Err(_) => return Some(invalid()),
+            Err(_) => return invalid(),
         };
         receipt["memory_id"] = json!(id);
         if operation == "update"
             && status == "completed"
-            && let Some(previous) = args["memory_id"].as_str()
-            && previous != id
+            && let [previous] = targets
+            && previous != &id
             && astra_memoria::validate_memory_id(previous).is_ok()
         {
             receipt["replaces_memory_id"] = json!(previous);
@@ -536,12 +539,10 @@ pub fn memory_write_receipt(
     }
     if operation == "forget" {
         if !matches!(status, "queued" | "pending" | "accepted") {
-            if let Ok(ForgetTarget::Ids(ids)) = forget_target(args) {
-                let Ok(outcome) = astra_memoria::exact_purge_outcome(&response, &ids) else {
-                    return Some(invalid());
-                };
-                receipt["status"] = json!(outcome.status);
-            }
+            let Ok(outcome) = astra_memoria::exact_purge_outcome(&response, targets) else {
+                return invalid();
+            };
+            receipt["status"] = json!(outcome.status);
             for key in [
                 "purged",
                 "deleted_count",
@@ -550,7 +551,7 @@ pub fn memory_write_receipt(
             ] {
                 if let Some(count) = response.get(key) {
                     let Some(count) = count.as_u64() else {
-                        return Some(invalid());
+                        return invalid();
                     };
                     receipt[key] = json!(count);
                 }
@@ -572,7 +573,7 @@ pub fn memory_write_receipt(
             receipt[key] = json!(id);
         }
     }
-    Some(receipt)
+    receipt
 }
 
 /// Whether a prompt-facing memory response represents service availability,
@@ -1452,9 +1453,14 @@ impl MemoriaToolGateway {
         if text.trim().is_empty() {
             return Self::empty_success_response(op, status).to_string();
         }
-        let mut raw_text = memory_write_receipt(op, args, status, &text)
-            .map(|receipt| receipt.to_string())
-            .unwrap_or(text);
+        if memory_operation_requires_write(op) {
+            return match serde_json::from_str(&text) {
+                Ok(response) => memory_write_receipt(op, &targets, status, response),
+                Err(_) => unknown_write(op),
+            }
+            .to_string();
+        }
+        let mut raw_text = text;
 
         // Validate the complete response before reconciliation can deduplicate
         // or bound it. Otherwise an out-of-scope row might be discarded first.
@@ -1654,8 +1660,6 @@ impl MemoriaToolGateway {
             format!("{cloud_base}/memory/search")
         } else if direct_endpoint == "/v1/memories/purge" {
             format!("{cloud_base}/memory/purge")
-        } else if direct_endpoint == "/v1/memories/correct" {
-            format!("{cloud_base}/memory/correct")
         } else if direct_endpoint == "/v1/reflect" {
             format!("{cloud_base}/memory/reflect")
         } else if let Some(memory_id) = direct_endpoint
@@ -1731,7 +1735,7 @@ impl MemoriaToolGateway {
             _ if status == reqwest::StatusCode::ACCEPTED && memory_operation_requires_write(op) => {
                 json!({"status":"accepted"})
             }
-            "remember" | "update" | "forget" => unknown_write(op),
+            "remember" | "update" | "forget" | "reflect" => unknown_write(op),
             "feedback" => json!({
                 "status": "completed",
                 "message": "memory feedback recorded",
@@ -2017,26 +2021,17 @@ impl MemoriaToolGateway {
                 (format!("{base}/v1/memories/purge"), pl, HttpMethod::Post)
             }
             "update" => {
-                let (content, reason) = match correction_fields(args) {
+                let (id, content, reason) = match correction_fields(args) {
                     Ok(fields) => fields,
                     Err(error) => return (String::new(), error, HttpMethod::Post),
                 };
                 let mut payload = json!({"new_content": content, "reason": reason});
                 inject_identity(&mut payload);
-                if let Some(id) = args["memory_id"].as_str() {
-                    (
-                        format!("{base}/v1/memories/{}/correct", memory_id_segment(id)),
-                        payload,
-                        HttpMethod::Put,
-                    )
-                } else {
-                    payload["query"] = args["query"].clone();
-                    (
-                        format!("{base}/v1/memories/correct"),
-                        payload,
-                        HttpMethod::Post,
-                    )
-                }
+                (
+                    format!("{base}/v1/memories/{}/correct", memory_id_segment(id)),
+                    payload,
+                    HttpMethod::Put,
+                )
             }
             // ── feedback → v1 feedback (`POST /v1/memories/:id/feedback`) ─
             "feedback" => {
@@ -2199,14 +2194,7 @@ impl MemoriaToolGateway {
     }
 }
 
-/// A correction replaces the entire note. Never send an empty replacement or
-/// silently fall back to a semantic match when a supplied ID is invalid.
-fn correction_fields(args: &Value) -> Result<(&str, &str), Value> {
-    if args.get("memory_type").is_some() {
-        return Err(
-            json!({"error":"Update changes content only and keeps the existing memory type. Omit memory_type for factual corrections. Skip classification-only changes."}),
-        );
-    }
+fn correction_fields(args: &Value) -> Result<(&str, &str, &str), Value> {
     let Some(reason) = args["reason"]
         .as_str()
         .map(str::trim)
@@ -2226,20 +2214,9 @@ fn correction_fields(args: &Value) -> Result<(&str, &str), Value> {
             json!({"error":"memory(action=update) refused sensitive-looking content; do not store secrets, credentials, or tokens"}),
         );
     }
-    let valid_target = match args.get("memory_id") {
-        Some(id) => id
-            .as_str()
-            .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok()),
-        None => args["query"]
-            .as_str()
-            .is_some_and(|query| !query.trim().is_empty()),
-    };
-    if !valid_target {
-        return Err(
-            json!({"error":"memory(action=update) requires an exact memory_id or a non-empty query"}),
-        );
-    }
-    Ok((content, reason))
+    let id = crate::memory_tool_contract::correction_target(args)
+        .map_err(|error| json!({"error":error}))?;
+    Ok((id, content, reason))
 }
 
 /// Build a one-shot Memoria HTTP client + auth header.
@@ -2801,6 +2778,37 @@ mod tests {
                 .await;
             assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), expected);
             server.verify().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn reflection_requires_confirmed_candidates_or_a_pending_receipt() {
+        let server = MockServer::start().await;
+        for (body, expected_error) in [
+            (
+                json!({"status":"failed","success":false,"candidates":[]}),
+                true,
+            ),
+            (json!({"skipped":true,"candidates":[]}), true),
+            (json!({"scenes_created":1,"candidates":[]}), true),
+            (json!({"candidates":[]}), false),
+            (json!({"status":"accepted"}), false),
+        ] {
+            let _reply = Mock::given(path("/memory/reflect"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let client = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
+            let result = memory_tool_result(
+                client
+                    .call("reflect", &json!({"user_id":"reflection-test"}))
+                    .await,
+            );
+            assert_eq!(result.is_error, expected_error, "{body}");
+            if !expected_error {
+                assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap(), body);
+            }
         }
     }
 
@@ -3768,11 +3776,13 @@ mod tests {
             json!({"items":[],"has_more":false})
         );
         let cursor = "a".repeat(32);
-        let repeated = json!({"items":[{"memory_id":cursor,"memory_type":"profile","content":"private"}],"next_cursor":cursor});
-        assert_eq!(
-            profile_index(&repeated.to_string(), Some(&cursor))["error"]["code"],
-            "memory_invalid_response"
-        );
+        for next in [cursor.clone(), "A".repeat(32), "b".repeat(32)] {
+            let page = json!({"items":[{"memory_id":next,"memory_type":"profile","content":"private"}],"next_cursor":next});
+            assert_eq!(
+                profile_index(&page.to_string(), Some(&cursor)),
+                invalid_read("profile")
+            );
+        }
         for body in [
             "",
             "null",
@@ -4225,6 +4235,31 @@ mod tests {
     async fn invalid_memory_requests_never_reach_the_backend_or_create_snapshots() {
         let server = MockServer::start().await;
         let client = MemoriaToolGateway::new(Some(server.uri()), Some("token".to_string()));
+        for extra in [
+            json!({"query":"style"}),
+            json!({"scope":"session"}),
+            json!({"memory_ids":["other"]}),
+            json!({"selection_id":"earlier"}),
+            json!({"trust_tier":"T1Verified"}),
+        ] {
+            for target in [json!({"query":"style"}), json!({"memory_id":"m1"})] {
+                let mut args = json!({"action":"update","content":"new","reason":"fix"});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(target.as_object().unwrap().clone());
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                assert!(
+                    crate::schemas::validate_tool_arguments("memory", &args).is_err(),
+                    "{args}"
+                );
+                assert!(
+                    memoria_output_is_error(&client.call("update", &args).await),
+                    "{args}"
+                );
+            }
+        }
         for (op, args, field) in [
             (
                 "remember",
@@ -4366,11 +4401,10 @@ mod tests {
         ] {
             let receipt = memory_write_receipt(
                 operation,
-                &json!({"memory_id":"A"}),
+                &["A".into()],
                 reqwest::StatusCode::OK,
-                &body.to_string(),
-            )
-            .unwrap();
+                body.clone(),
+            );
             assert_eq!(receipt, unknown_write(operation), "{body}");
             let result = memory_tool_result(receipt.to_string());
             assert!(crate::execution_outcome::outcome_is_unknown(
@@ -4386,11 +4420,11 @@ mod tests {
             assert_eq!(
                 memory_write_receipt(
                     op,
-                    &json!({"memory_id":"m"}),
+                    &["m".into()],
                     reqwest::StatusCode::PARTIAL_CONTENT,
-                    &body.to_string()
+                    body
                 ),
-                Some(unknown_write(op))
+                unknown_write(op)
             );
             let status = reqwest::StatusCode::ACCEPTED;
             assert_eq!(
@@ -4402,13 +4436,7 @@ mod tests {
                 json!({"status":"completed"}),
                 json!({"status":"partial","purged":1}),
             ] {
-                let receipt = memory_write_receipt(
-                    op,
-                    &json!({"memory_ids":["a"]}),
-                    status,
-                    &body.to_string(),
-                )
-                .unwrap();
+                let receipt = memory_write_receipt(op, &["a".into()], status, body);
                 assert_eq!(receipt["status"], "accepted", "{op}: {receipt}");
             }
         }
@@ -4453,18 +4481,11 @@ mod tests {
 
     #[test]
     fn store_receipt_cannot_distinguish_fresh_and_existing_notes() {
-        let args = json!({"session_id":"current"});
         for row in [
             json!({"memory_id":"note","session_id":"current","created_at":null,"retrieval_score":null}),
             json!({"memory_id":"note","session_id":"other","created_at":"2026-01-01"}),
         ] {
-            let receipt = memory_write_receipt(
-                "remember",
-                &args,
-                reqwest::StatusCode::CREATED,
-                &row.to_string(),
-            )
-            .unwrap();
+            let receipt = memory_write_receipt("remember", &[], reqwest::StatusCode::CREATED, row);
             assert_eq!(receipt, json!({"status":"completed","memory_id":"note"}));
         }
     }
@@ -4627,17 +4648,6 @@ mod tests {
 
     #[test]
     fn update_with_valid_reason_builds_correct_endpoint() {
-        let (endpoint, payload, method) = MemoriaToolGateway::build_direct_request(
-            "http://mem",
-            "update",
-            &json!({"query":"style","content":"updated","reason":"correction"}),
-        );
-        assert_eq!(endpoint, "http://mem/v1/memories/correct");
-        assert!(matches!(method, HttpMethod::Post));
-        assert_eq!(
-            payload,
-            json!({"query":"style","new_content":"updated","reason":"correction"})
-        );
         let args = json!({
             "memory_id": "m1",
             "content": "fixed",
@@ -4697,11 +4707,8 @@ mod memoria_http_client_tests {
 
     #[test]
     fn exact_forget_requires_consistent_terminal_evidence() {
-        let args = json!({"memory_ids":["first","second"]});
-        let project = |body: Value| {
-            memory_write_receipt("forget", &args, reqwest::StatusCode::OK, &body.to_string())
-                .unwrap()
-        };
+        let ids = ["first".to_owned(), "second".to_owned()];
+        let project = |body| memory_write_receipt("forget", &ids, reqwest::StatusCode::OK, body);
         for (count, status) in [(0, "not_found"), (1, "partial"), (2, "completed")] {
             assert_eq!(
                 project(json!({"purged":count})),

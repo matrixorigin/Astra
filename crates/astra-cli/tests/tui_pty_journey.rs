@@ -3374,11 +3374,12 @@ async fn memory_empty_pages_keep_actions_and_distinguish_service_failure() {
     }
     {
         let cursor = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let _repeat = Mock::given(method("GET"))
+        let newer = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let _backwards = Mock::given(method("GET"))
             .and(path("/memory/list"))
             .and(wiremock::matchers::query_param("cursor", cursor))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "items":[{"memory_id":cursor,"content":"repeated note"}], "next_cursor":cursor
+                "items":[{"memory_id":newer,"content":"repeated note"}], "next_cursor":newer
             })))
             .expect(1)
             .mount_as_scoped(&server)

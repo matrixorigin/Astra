@@ -182,8 +182,9 @@ request `profile`. One authorized list read returns up to five profile IDs and
 Use `profile` with that cursor only when another page is needed. Each page
 checks the current read grant. For profile, CLI lists and paged compaction
 reads, a continuation cursor must be a 32-digit hexadecimal ID matching
-the final record and must differ from the requested cursor. An inconsistent
-page cannot offer another page or a deletion action.
+the final record. Memoria returns IDs in descending order, so each new cursor
+must be strictly smaller than the previous one. An inconsistent page cannot
+offer another page or a deletion action.
 The opening hint mentions continuation only on that entry. Neither path
 follows a cursor automatically. For a known topic use typed recall with the
 project and topic in the query, then expand the relevant IDs. Project names
@@ -202,9 +203,12 @@ only when requested.
 
 Remember stores tags and importance in Memoria's `extra_metadata`. These
 annotations do not set confidence or affect ranking. Update corrects content
-only. Provide the complete corrected `content` and a `reason`. Prefer the
-exact ID. An invalid supplied ID cannot fall back to a query. Blank corrections
-and unsupported metadata changes fail before a snapshot or write.
+only. The model must supply one exact `memory_id`, the complete corrected
+`content` and a `reason`. Recall first if the ID is unknown. Mixed targets,
+scope filters, blank corrections and metadata changes fail before a snapshot
+or write. The HTTP API keeps query correction separate from correction by ID.
+Only the ID route can attest which previous ID was replaced. It uses the
+same route ID for the operation, selection invalidation and write-only receipt.
 
 A forget call takes exactly one of `memory_id`, `memory_ids` or `selection_id`.
 A selection covers the entire recall result. If more than 64 distinct IDs
@@ -317,7 +321,10 @@ workspace IAM. The grant is `none`, `read_only`, `write_only` or `read_write`;
 write permission alone never enables reads, and read permission alone never
 enables memory writes or maintenance. The model's memory tool requests
 `mode=candidates` for `reflect` so the model can decide whether to save anything.
-The HTTP reflection endpoint also supports backend synthesis. Both paths
+The tool accepts a completed reflection only when Memoria returns a candidate
+array and reports no new scenes. An empty array is a valid result. A failed,
+skipped or missing response is a tool error. The HTTP reflection endpoint
+also supports backend synthesis. Both paths
 require both grants because candidates can contain existing memory content. The canonical port resolves this compound requirement;
 MOI checks both grants against one fresh workspace/identity resolution. Generic
 ports must return matching backend/owner identities for their read/write checks.

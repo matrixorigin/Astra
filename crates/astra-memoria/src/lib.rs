@@ -657,9 +657,18 @@ pub fn valid_list_cursor(cursor: &str) -> bool {
     cursor.len() == 32 && cursor.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Memoria uses the last returned ID as the exclusive continuation cursor.
+/// Memoria pages by memory_id DESC with an exclusive upper bound.
+/// Strict progress rules out cycles without tracking previous pages.
 pub fn valid_next_cursor(next: &str, current: Option<&str>, last_id: Option<&str>) -> bool {
-    valid_list_cursor(next) && Some(next) == last_id && Some(next) != current
+    valid_list_cursor(next)
+        && Some(next) == last_id
+        && current.is_none_or(|bound| {
+            valid_list_cursor(bound)
+                && next
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase())
+                    .lt(bound.bytes().map(|b| b.to_ascii_lowercase()))
+        })
 }
 
 /// Validate a receipt returned by any transport, including non-HTTP ports.

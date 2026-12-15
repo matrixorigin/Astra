@@ -67,6 +67,48 @@ pub fn memory_action_from_args(args: &Value) -> Result<MemoryAction, String> {
     }
 }
 
+/// The model must identify the note before writing. Only the explicit HTTP
+/// query route may ask Memoria to choose a match.
+pub fn correction_target(args: &Value) -> Result<&str, &'static str> {
+    let id = args["memory_id"]
+        .as_str()
+        .ok_or("Update requires the exact memory_id returned by recall.")?;
+    validate_correction_request(args, Some(id))?;
+    Ok(id)
+}
+
+pub fn validate_correction_request(args: &Value, target: Option<&str>) -> Result<(), &'static str> {
+    let has = |field: &str| args.get(field).is_some();
+    if ["memory_type", "trust_tier", "tags", "importance", "project"]
+        .into_iter()
+        .any(has)
+    {
+        return Err("Update changes content only. Omit memory_type and other metadata.");
+    }
+    let mixed = ["memory_ids", "selection_id", "scope", "topic"]
+        .into_iter()
+        .any(has);
+    let valid = match target {
+        Some(id) => {
+            astra_memoria::validate_memory_id(id).is_ok()
+                && args.get("memory_id").is_none_or(|value| value == id)
+                && !["query", "session_scope", "subject_id", "memory_types"]
+                    .into_iter()
+                    .any(has)
+        }
+        None => {
+            args.get("memory_id").is_none()
+                && args["query"].as_str().is_some_and(|q| !q.trim().is_empty())
+        }
+    };
+    if mixed || !valid {
+        return Err(
+            "Use one exact memory_id for update. Recall first, then omit query, selection and scope.",
+        );
+    }
+    Ok(())
+}
+
 /// A tool call has exactly one selector. Resolve selection receipts before
 /// transport. Only explicit IDs can be used as cleanup evidence.
 #[derive(Debug)]
@@ -78,6 +120,11 @@ pub enum ForgetTarget<'a> {
 pub fn forget_target(args: &Value) -> Result<ForgetTarget<'_>, &'static str> {
     const INVALID: &str =
         "memory(action=forget) requires exactly one of memory_id, memory_ids or selection_id";
+    if args.get("query").is_some() || args.get("scope").is_some() {
+        return Err(
+            "Forget requires exact IDs or a selection. Recall first and omit query and scope.",
+        );
+    }
     let values = match (
         args.get("memory_id"),
         args.get("memory_ids"),
