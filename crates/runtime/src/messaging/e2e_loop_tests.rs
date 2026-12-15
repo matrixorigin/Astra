@@ -1030,8 +1030,11 @@ mod tests {
         .await;
         let accepted: Value = serde_json::from_str(&accepted).unwrap();
         assert_eq!(accepted["success"], true);
+        assert_eq!(accepted["status"], "queued");
+        assert_eq!(accepted["request_id"], request_id);
+        assert_ne!(accepted["message_id"], request_id);
         assert!(accepted["instruction"].as_str().is_some_and(|text| {
-            text.contains("queued, not applied")
+            text.contains("Do not resend")
                 && text.contains("agent(action='wait')")
                 && text.contains("observed results")
         }));

@@ -1966,6 +1966,9 @@ async fn provider_session_memory_preserves_owner_scope_and_grant() {
                 _ => (StatusCode::OK, Json(json!({"status":"failed","error":"PRIVATE-EXISTING-MEMORY"}))),
             }
         }))
+        .route("/v1/memories/original/correct", axum::routing::put(|| async {
+            Json(json!({"memory_id":"replacement","content":"private record"}))
+        }))
         .route("/v1/memories/correct", route_post(move |headers: HeaderMap, Json(body): Json<Value>| {
             correction_owner.send(headers["x-user-id"].to_str().unwrap().to_owned()).unwrap();
             async move {
@@ -2611,6 +2614,21 @@ async fn provider_session_memory_preserves_owner_scope_and_grant() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(receipt, json!({"status":"completed"}));
     assert_eq!(management_owners.try_recv().unwrap(), first_owner);
+    let (status, receipt) = response(
+        &app,
+        edge_request(
+            "PUT",
+            "/memory/correct/original",
+            r#"{"new_content":"corrected"}"#,
+            "moi-contract-workspace",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(
+        receipt,
+        json!({"status":"completed","memory_id":"replacement","replaces_memory_id":"original"})
+    );
     for (path, body, expected) in [
         ("/memory/governance", "{}", json!({"status":"skipped"})),
         (
@@ -2695,7 +2713,7 @@ async fn provider_session_memory_preserves_owner_scope_and_grant() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(receipt["registered"], true);
         assert_eq!(snapshot_owners.try_recv().unwrap(), first_owner);
-        let body = json!({"memory_id":"original","new_content":new_content}).to_string();
+        let body = json!({"query":"original","new_content":new_content}).to_string();
         let correction = || call("/memory/correct", &body, "moi-contract-workspace");
         revoked.store(true, Ordering::SeqCst);
         assert_eq!(response(&app, correction()).await.0, StatusCode::FORBIDDEN);

@@ -805,6 +805,7 @@ impl SessionCapture {
                         }
                         for field in [
                             "work_attribution",
+                            "execution_ok",
                             "disposition",
                             "error_kind",
                             "pre_dispatch_rejection",
@@ -824,6 +825,7 @@ impl SessionCapture {
                 calls.push(JournalToolCall {
                     runtime_metadata: serde_json::json!({
                         "work_attribution": record.get("work_attribution"),
+                        "execution_ok": record.get("execution_ok"),
                         "error_kind": record.get("error_kind"),
                         "outcome_unknown": record_outcome_is_unknown(record),
                         "disposition": record.get("disposition"),
@@ -930,61 +932,105 @@ impl SessionCapture {
         calls.into_iter().map(|(call, _)| call).collect()
     }
 
-    /// Exact memory records created by this session according to the store
-    /// response contract. This is intentionally stricter than merely looking
-    /// for `memory_id`: recall results also carry IDs and must never become
-    /// deletion candidates.
-    ///
-    /// A qualifying record is a successful `memory` ToolCallCompleted event
-    /// whose JSON-object response names this capture's session, has a newly
-    /// assigned `memory_id`, and retains the store-only null values for
-    /// `created_at` and `retrieval_score`. Results are de-duplicated in first
-    /// seen order.
-    pub fn created_memory_ids(&self) -> Vec<String> {
-        let mut ids = Vec::new();
-        for event in &self.events {
-            if event.event_type != "ToolCallCompleted" {
-                continue;
-            }
-            let Some(payload) = event.raw.get("payload") else {
-                continue;
-            };
-            if payload.get("tool_name").and_then(|v| v.as_str()) != Some("memory")
-                || payload.get("is_error").and_then(|v| v.as_bool()) != Some(false)
+    /// A store receipt may refer to a pre-existing record. Only the CLI's
+    /// authorized read can confirm session ownership before deletion.
+    pub fn memory_cleanup_candidates(&self) -> Result<Vec<String>, &'static str> {
+        use astra_tools::memory_tool_contract::{ForgetTarget, forget_target};
+        let calls = self.execution_tool_calls()?;
+        // A turn summary can reveal missing rounds, but cannot authorize cleanup.
+        let rounds = calls
+            .iter()
+            .filter(|(call, _, _)| call.name == "memory")
+            .map(|(call, _, _)| ((call.run_id.as_deref(), call.call_id.as_deref()), call))
+            .collect::<std::collections::HashMap<_, _>>();
+        for event in self
+            .events
+            .iter()
+            .filter(|event| event.event_type == "turn")
+        {
+            for record in event.raw["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["name"] == "memory")
             {
-                continue;
-            }
-            let Some(output) = payload.get("output").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Ok(record) = serde_json::from_str::<serde_json::Value>(output) else {
-                continue;
-            };
-            let Some(record) = record.as_object() else {
-                continue;
-            };
-            let Some(id) = record
-                .get("memory_id")
-                .and_then(|v| v.as_str())
-                .filter(|id| !id.trim().is_empty())
-            else {
-                continue;
-            };
-            if record.get("session_id").and_then(|v| v.as_str()) != Some(&self.session_id)
-                || !record
-                    .get("created_at")
-                    .is_some_and(serde_json::Value::is_null)
-                || !record
-                    .get("retrieval_score")
-                    .is_some_and(serde_json::Value::is_null)
-            {
-                continue;
-            }
-            if !ids.iter().any(|seen| seen == id) {
-                ids.push(id.to_string());
+                let key = (event_run_id(&event.raw), record["tool_call_id"].as_str());
+                let call = rounds
+                    .get(&key)
+                    .ok_or("memory turn lacks matching round evidence")?;
+                if record_outcome_is_unknown(record) && !call.outcome_is_unknown()
+                    || record["execution_ok"] == true
+                        && call.runtime_metadata["execution_ok"] != true
+                        && call.ok != Some(true)
+                {
+                    return Err("incomplete memory execution evidence");
+                }
             }
         }
-        ids
+        let mut ids = std::collections::BTreeSet::new();
+        for (call, _, _) in calls {
+            if call.name != "memory" {
+                continue;
+            }
+            // Delivery can fail after execution. Never treat a missing receipt
+            // for a completed side effect as proof that no write occurred.
+            if !call.outcome_is_unknown() {
+                let executed = match &call.runtime_metadata["execution_ok"] {
+                    serde_json::Value::Null => call.ok == Some(true),
+                    serde_json::Value::Bool(ok) => *ok,
+                    _ => return Err("invalid memory execution outcome"),
+                };
+                if !executed || call.runtime_metadata["disposition"] != "executed" {
+                    continue;
+                }
+            }
+            let args = call.arguments.as_ref().ok_or("missing memory arguments")?;
+            let action = args["action"].as_str().ok_or("missing memory action")?;
+            if matches!(action, "recall" | "expand" | "profile") {
+                continue;
+            }
+            if call.outcome_is_unknown() {
+                return Err("memory mutation outcome unknown");
+            }
+            let receipt = call.result.ok_or("missing memory receipt")?;
+            if receipt["status"] != "completed" {
+                return Err("memory mutation not confirmed");
+            }
+            let id = || {
+                receipt["memory_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or("missing memory ID")
+            };
+            match action {
+                "remember" => {
+                    ids.insert(id()?.to_owned());
+                }
+                "update" => {
+                    let new = id()?;
+                    let old = args["memory_id"]
+                        .as_str()
+                        .ok_or("unattributed memory correction")?;
+                    if old != new && ids.contains(old) {
+                        if receipt["replaces_memory_id"] != old {
+                            return Err("unconfirmed memory replacement");
+                        }
+                        ids.remove(old);
+                        ids.insert(new.to_owned());
+                    }
+                }
+                "forget" => {
+                    let ForgetTarget::Ids(deleted) = forget_target(args)? else {
+                        return Err("unattributed memory deletion");
+                    };
+                    for id in deleted {
+                        ids.remove(&id);
+                    }
+                }
+                _ => return Err("untrackable memory mutation"),
+            }
+        }
+        Ok(ids.into_iter().collect())
     }
 }
 
@@ -1249,7 +1295,7 @@ fn tool_occurrence(
 
 fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
     let mut seen =
-        std::collections::HashMap::<String, (String, [Option<&serde_json::Value>; 7])>::new();
+        std::collections::HashMap::<String, (String, [Option<&serde_json::Value>; 8])>::new();
     let mut occurrences = std::collections::HashMap::<_, (Option<String>, Option<bool>)>::new();
     for event in events {
         if event.event_type != "turn" && event.event_type != "llm_round" {
@@ -1312,6 +1358,7 @@ fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
             let descriptors = [
                 "result_artifact",
                 "work_attribution",
+                "execution_ok",
                 "disposition",
                 "error_kind",
                 "pre_dispatch_rejection",
@@ -3836,45 +3883,103 @@ mod tests {
     }
 
     #[test]
-    fn created_memory_ids_selects_only_session_owned_store_responses() {
-        let capture = SessionCapture {
-            session_id: "case-session".into(),
-            journal_path: PathBuf::from("/tmp/case.jsonl"),
-            skipped_lines: 0,
-            dropped_lines: 0,
-            integrity_errors: 0,
-            events: vec![
-                JournalEvent {
-                    event_type: "ToolCallCompleted".into(),
-                    raw: serde_json::json!({
-                        "payload": {
-                            "tool_name": "memory", "is_error": false,
-                            "output": r#"{"memory_id":"created","session_id":"case-session","created_at":null,"retrieval_score":null}"#
-                        }
-                    }),
-                },
-                JournalEvent {
-                    event_type: "ToolCallCompleted".into(),
-                    raw: serde_json::json!({
-                        "payload": {
-                            "tool_name": "memory", "is_error": false,
-                            "output": r#"[{"memory_id":"recalled","session_id":"case-session","created_at":"2026-07-14T00:00:00Z","retrieval_score":0.9}]"#
-                        }
-                    }),
-                },
-                JournalEvent {
-                    event_type: "ToolCallCompleted".into(),
-                    raw: serde_json::json!({
-                        "payload": {
-                            "tool_name": "memory", "is_error": false,
-                            "output": r#"{"memory_id":"other-session","session_id":"other","created_at":null,"retrieval_score":null}"#
-                        }
-                    }),
-                },
-            ],
-        };
+    fn cleanup_requires_round_evidence_even_when_delivery_failed() {
+        use serde_json::json;
+        let mut capture = SessionCapture::default();
+        let record = json!({"tool_call_id":"save","name":"memory","round":0,
+            "args_full":r#"{"action":"remember"}"#,
+            "result_full":r#"{"status":"completed","memory_id":"created"}"#,
+            "disposition":"executed","execution_ok":true,"ok":false});
+        let raw = json!({"turn":1,"round":0,"run_id":"root","tool_calls":[record]});
+        capture.events.push(JournalEvent {
+            event_type: "turn".into(),
+            raw: raw.clone(),
+        });
+        assert!(capture.memory_cleanup_candidates().is_err());
+        capture.events.push(JournalEvent {
+            event_type: "llm_round".into(),
+            raw,
+        });
+        assert_eq!(capture.memory_cleanup_candidates().unwrap(), ["created"]);
+        for event in &mut capture.events {
+            event.raw["tool_calls"][0]["result_full"] = json!("delivery failed");
+        }
+        assert!(capture.memory_cleanup_candidates().is_err());
+    }
 
-        assert_eq!(capture.created_memory_ids(), vec!["created"]);
+    #[test]
+    fn cleanup_candidates_follow_store_receipts_through_exact_replacements() {
+        use serde_json::json;
+        let mut capture = SessionCapture::default();
+        let mut push = |args: serde_json::Value, receipt: serde_json::Value| {
+            let round = capture.events.len();
+            capture.events.push(JournalEvent {
+                event_type:"llm_round".into(),
+                raw:json!({"turn":1,"round":round,"run_id":"root","tool_calls":[{
+                    "tool_call_id":format!("c{round}"),"name":"memory","round":round,
+                    "args_full":args.to_string(),"result_full":receipt.to_string(),"disposition":"executed","ok":true
+                }]})
+            });
+        };
+        for id in ["original", "removed"] {
+            push(
+                json!({"action":"remember"}),
+                json!({"status":"completed","memory_id":id}),
+            );
+        }
+        push(
+            json!({"action":"remember"}),
+            json!({"status":"completed","memory_id":"dedup"}),
+        );
+        push(
+            json!({"action":"recall"}),
+            json!({"status":"completed","memory_id":"foreign"}),
+        );
+        for old in ["original", "foreign", "dedup"] {
+            push(
+                json!({"action":"update","memory_id":old}),
+                json!({"status":"completed","memory_id":format!("{old}-new"),"replaces_memory_id":old}),
+            );
+        }
+        push(
+            json!({"action":"forget","memory_ids":["removed"]}),
+            json!({"status":"completed"}),
+        );
+        assert_eq!(
+            capture.memory_cleanup_candidates().unwrap(),
+            ["dedup-new", "original-new"]
+        );
+        let mut ambiguous = capture.clone();
+        ambiguous.events.last_mut().unwrap().raw["tool_calls"][0]["args_full"] =
+            json!(r#"{"action":"forget","memory_id":"removed","memory_ids":["original-new"]}"#);
+        assert!(ambiguous.memory_cleanup_candidates().is_err());
+        for (action, disposition, result) in [
+            ("reflect", "executed", r#"{"status":"completed"}"#),
+            ("feedback", "unknown", "{}"),
+            ("remember", "unknown", "{}"),
+            ("update", "unknown", "{}"),
+            ("remember", "executed", "not JSON"),
+            ("update", "executed", r#"{"status":"completed"}"#),
+            (
+                "update",
+                "executed",
+                r#"{"status":"completed","memory_id":"new"}"#,
+            ),
+            ("forget", "executed", r#"{"status":"completed"}"#),
+            ("forget", "executed", r#"{"status":"pending"}"#),
+        ] {
+            let mut uncertain = capture.clone();
+            let last = &mut uncertain.events.last_mut().unwrap().raw["tool_calls"][0];
+            last["args_full"] = json!(json!({"action":action,"query":"by topic"}).to_string());
+            last["disposition"] = json!(disposition);
+            last["result_full"] = json!(result);
+            assert!(
+                uncertain.memory_cleanup_candidates().is_err(),
+                "{action} {disposition} {result}"
+            );
+        }
+        capture.dropped_lines = 1;
+        assert!(capture.memory_cleanup_candidates().is_err());
     }
 
     #[test]

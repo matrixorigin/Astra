@@ -605,6 +605,16 @@ impl<'a> SuiteRunner<'a> {
     }
 
     async fn run_one(&self, case: &Case, model: &str, run_index: u32) -> CaseRunReport {
+        if case.cleanup_memory_records
+            && (self.runner_cfg.fresh_memory_profile.is_none()
+                || self.runner_cfg.fresh_memory_profile != self.runner_cfg.profile)
+        {
+            return self.unavailable_case_report(
+                case,
+                "memory writes require a fresh owner; use --fresh-owner on a disposable server",
+                run_index,
+            );
+        }
         let bound = match case.bind_model(model) {
             Ok(bound) => bound,
             Err(error) => {
@@ -1107,37 +1117,32 @@ impl<'a> SuiteRunner<'a> {
             }
         }
         invocation_run_ids.sort_unstable();
-        invocation_run_ids.dedup();
-
-        if !local_rejection && requires_durable_run_binding(&criteria) {
-            let binding_error = if let Some(error) = missing_invocation_id.clone() {
-                Some(format!(
-                    "hard durable evidence requires every invocation identity: {error}"
-                ))
-            } else if invocation_run_ids.is_empty() {
-                Some("hard durable evidence requires terminal run_id(s)".to_string())
-            } else if session.is_none() {
-                Some("hard durable evidence unavailable: no session capture".to_string())
-            } else {
-                invocation_run_ids.iter().find_map(|run_id| {
-                    (!session.as_ref().is_some_and(|capture| {
-                        capture.has_canonical_run_evidence_since(run_id, invocation_started_at)
-                    }))
-                    .then(|| {
-                        format!(
-                            "captured session has no canonical turn for terminal run_id {run_id:?} created during this invocation"
-                        )
-                    })
-                })
-            };
-            if let Some(error) = binding_error {
-                if !outcome.stderr.is_empty() {
-                    outcome.stderr.push('\n');
-                }
-                outcome.stderr.push_str("[astra-test] lifecycle: ");
-                outcome.stderr.push_str(&error);
-                lifecycle_errors.push(error);
+        let binding_error = if local_rejection
+            || !(case.cleanup_memory_records || requires_durable_run_binding(&criteria))
+        {
+            None
+        } else if let Some(error) = missing_invocation_id {
+            Some(format!(
+                "hard durable evidence requires every invocation identity: {error}"
+            ))
+        } else if case.cleanup_memory_records
+            && invocation_run_ids.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            Some("memory cleanup requires distinct terminal run_ids".to_owned())
+        } else if let Some(capture) = &session {
+            invocation_run_ids.iter()
+                .find(|run_id| !capture.has_canonical_run_evidence_since(run_id, invocation_started_at))
+                .map(|run_id| format!("captured session has no canonical turn for terminal run_id {run_id:?} created during this invocation"))
+        } else {
+            Some("hard durable evidence unavailable: no session capture".to_string())
+        };
+        if let Some(error) = &binding_error {
+            if !outcome.stderr.is_empty() {
+                outcome.stderr.push('\n');
             }
+            outcome.stderr.push_str("[astra-test] lifecycle: ");
+            outcome.stderr.push_str(error);
+            lifecycle_errors.push(error.clone());
         }
 
         // Durable criteria must never inspect the whole resumable journal.
@@ -1350,11 +1355,18 @@ impl<'a> SuiteRunner<'a> {
             },
             None => true,
         };
-        cleanup_errors.extend(
+        let memory_errors = if case.cleanup_memory_records
+            && let Some(error) = binding_error
+        {
+            vec![format!("memory cleanup refused; session retained: {error}")]
+        } else {
             self.cleanup_session_owned_memories(case, session.as_ref())
-                .await,
-        );
-        if cleanup_enabled {
+                .await
+        };
+        let memory_cleanup_complete = memory_errors.is_empty();
+        cleanup_errors.extend(memory_errors);
+        // Retain the evidence for manual reconciliation on an uncertain write.
+        if cleanup_enabled && memory_cleanup_complete {
             // Archive/capture evaluation has completed and `CaseRunReport`
             // owns the parsed evidence before any exact root session is
             // deleted. Follow-up identities are validated above but are never
@@ -1511,18 +1523,17 @@ impl<'a> SuiteRunner<'a> {
                 case.name
             )];
         };
-        if session.skipped_lines != 0
-            || session.dropped_lines != 0
-            || session.has_integrity_errors()
-        {
-            return vec![format!(
-                "memory cleanup unavailable for case={}: session capture is incomplete (skipped_lines={}, dropped_lines={}, integrity_errors={})",
-                case.name, session.skipped_lines, session.dropped_lines, session.integrity_errors
-            )];
-        }
-
+        let ids = match session.memory_cleanup_candidates() {
+            Ok(ids) => ids,
+            Err(error) => {
+                return vec![format!(
+                    "memory cleanup unavailable for case={}: {error}",
+                    case.name
+                )];
+            }
+        };
         let mut errors = Vec::new();
-        for memory_id in session.created_memory_ids() {
+        for memory_id in ids {
             let mut command = tokio::process::Command::new(&self.runner_cfg.astra_bin);
             if let Some(profile) = &self.runner_cfg.profile {
                 command.arg("--profile").arg(profile);
@@ -1534,6 +1545,8 @@ impl<'a> SuiteRunner<'a> {
                 .arg("memory")
                 .arg("forget")
                 .arg(&memory_id)
+                .arg("--if-session-id")
+                .arg(&session.session_id)
                 .arg("--reason")
                 .arg(format!("Astra harness cleanup for case {}", case.name))
                 .kill_on_drop(true);
@@ -3746,7 +3759,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_cleanup_uses_only_the_current_sessions_store_record() {
+    async fn memory_cleanup_removes_only_the_confirmed_creation_after_a_followup_timeout() {
         use crate::test_support::write_executable_shim;
         use tempfile::tempdir;
 
@@ -3755,14 +3768,19 @@ mod tests {
         let shim = dir.path().join("astra-cleanup-shim");
         write_executable_shim(
             &shim,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", marker.display()),
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n", marker.display()),
         )
         .unwrap();
 
         let exec = FakeExecutor::new();
         exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+        let mut timeout = negative_outcome("timeout");
+        timeout.exit_code = 124;
+        timeout.session_id = None;
+        timeout.run_id = Some("followup".into());
+        exec.seed("cleanup__step0", "m", timeout);
         let judger = FixedJudger { score: 1.0 };
-        struct StoreLoader;
+        struct StoreLoader(&'static str);
         impl SessionLoader for StoreLoader {
             fn load(&self, session_id: &str) -> Option<SessionCapture> {
                 Some(SessionCapture {
@@ -3771,24 +3789,33 @@ mod tests {
                     skipped_lines: 0,
                     dropped_lines: 0,
                     integrity_errors: 0,
-                    events: vec![crate::session_capture::JournalEvent {
-                        event_type: "ToolCallCompleted".into(),
-                        raw: serde_json::json!({
-                            "ts": chrono::Utc::now().to_rfc3339(),
-                            "metadata": {"run_id": "run-test"},
-                            "payload": {
-                            "tool_name": "memory", "is_error": false,
-                            "output": format!(
-                                r#"{{"memory_id":"created-by-case","session_id":"{}","created_at":null,"retrieval_score":null}}"#,
-                                session_id
-                            )
-                        }}),
-                    }],
+                    events: vec![
+                        crate::session_capture::JournalEvent {
+                            event_type: "turn".into(),
+                            raw: serde_json::json!({"ts":chrono::Utc::now(), "metadata":{"run_id":"run-test"}}),
+                        },
+                        crate::session_capture::JournalEvent {
+                            event_type: "turn_error".into(),
+                            raw: serde_json::json!({"ts":chrono::Utc::now(), "metadata":{"run_id":"followup"}}),
+                        },
+                        crate::session_capture::JournalEvent {
+                            event_type: "llm_round".into(),
+                            raw: serde_json::json!({
+                                "ts": chrono::Utc::now().to_rfc3339(), "turn":1, "round":0,
+                                "producer_scope":{"run_id":"run-test"},
+                                "tool_calls":[{
+                                    "name":"memory","tool_call_id":"save","round":0,"ok":true,"disposition":self.0,
+                                    "args_full":r#"{"action":"remember"}"#,
+                                    "result_full":r#"{"status":"completed","memory_id":"created-by-case"}"#
+                                }]
+                            }),
+                        },
+                    ],
                 })
             }
         }
-        let loader = StoreLoader;
-        let runner = SuiteRunner {
+        let loader = StoreLoader("executed");
+        let mut runner = SuiteRunner {
             executor: &exec,
             judger: &judger,
             session_loader: &loader,
@@ -3803,12 +3830,57 @@ mod tests {
         };
         let mut case = case_with("cleanup", vec![]);
         case.cleanup_memory_records = true;
+        case.steps.push(crate::case::CaseStep {
+            prompt: "/memory organize".into(),
+            criteria: vec![],
+            timeout_seconds: None,
+        });
 
-        let report = runner.run_all(&[case]).await;
-        assert!(report.runs[0].is_passed(), "{:#?}", report.runs[0]);
+        let refused = runner.run_all(std::slice::from_ref(&case)).await;
+        assert!(!refused.runs[0].is_passed());
+        assert!(refused.runs[0].steps.is_empty() && !marker.exists());
+        runner.runner_cfg.profile = Some("isolated".into());
+        runner.runner_cfg.fresh_memory_profile = runner.runner_cfg.profile.clone();
+        let report = runner.run_all(std::slice::from_ref(&case)).await;
+        assert_eq!(report.runs[0].steps[0].outcome.exit_code, 124);
+        assert!(
+            report.runs[0].cleanup_errors.is_empty(),
+            "{:#?}",
+            report.runs[0]
+        );
+        // An indeterminate write cannot authorize either memory or session deletion.
+        runner.runner_cfg.cleanup_created_sessions = true;
+        for (id, expected) in [
+            (None, "no run_id"),
+            (Some("absent"), "no canonical turn"),
+            (Some("run-test"), "distinct terminal"),
+        ] {
+            let mut unbound = negative_outcome("timeout");
+            unbound.run_id = id.map(String::from);
+            exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+            exec.seed("cleanup__step0", "m", unbound);
+            let missing = runner.run_all(std::slice::from_ref(&case)).await;
+            assert!(
+                missing.runs[0]
+                    .cleanup_errors
+                    .iter()
+                    .any(|error| error.contains(expected))
+            );
+        }
+        case.steps.clear();
+        exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+        runner.runner_cfg.cleanup_created_sessions = true;
+        runner.session_loader = &StoreLoader("unknown");
+        let uncertain = runner.run_all(&[case]).await;
+        assert!(
+            uncertain.runs[0]
+                .cleanup_errors
+                .iter()
+                .any(|error| error.contains("memory mutation outcome unknown"))
+        );
         assert_eq!(
             std::fs::read_to_string(marker).unwrap(),
-            "memory\nforget\ncreated-by-case\n--reason\nAstra harness cleanup for case cleanup\n"
+            "--profile\nisolated\nmemory\nforget\ncreated-by-case\n--if-session-id\n550e8400-e29b-41d4-a716-446655440000\n--reason\nAstra harness cleanup for case cleanup\n"
         );
     }
 

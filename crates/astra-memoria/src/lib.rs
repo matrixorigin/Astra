@@ -7,7 +7,7 @@
 //! shape observes the same semantics. Prompt assembly owns per-payload
 //! deduplication; this state never suppresses an explicit memory read.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -210,8 +210,12 @@ pub fn merge_strict_recall_working_memory(
     let Some(destination) = strict_recall_entries_mut(payload) else {
         return false;
     };
-    let Some(candidates) = strict_recall_entries(working_payload).ok() else {
+    // Never let a merge silently pick one of two conflicting ranked rows.
+    if validate_memory_rows(destination).is_err() {
         return false;
+    }
+    let Ok(candidates) = strict_recall_entries(working_payload) else {
+        return note_strict_recall_working_unavailable(payload);
     };
     let list_limit = limit.min(MAX_STRICT_RECALL_WORKING_ITEMS);
     let mut more_may_exist = candidates.len() > list_limit
@@ -387,7 +391,57 @@ fn set_strict_recall_notice(payload: &mut Value, notice: Value) -> bool {
     true
 }
 
-fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
+/// Check before projecting fields or merging rows. A failed envelope or an
+/// inactive row cannot supply current evidence, even on HTTP success.
+pub fn usable_read(value: &Value) -> bool {
+    value.get("error").is_none_or(Value::is_null)
+        && value.get("skipped").is_none_or(|v| v == false)
+        && value.get("success").is_none_or(|v| v == true)
+        && value.get("is_active").is_none_or(|v| v == true)
+        && value
+            .get("status")
+            .is_none_or(|v| matches!(v.as_str(), Some("ok" | "success" | "completed")))
+}
+
+pub fn memory_result_id(m: &Value) -> Option<&str> {
+    let id = match (m.get("memory_id"), m.get("id")) {
+        (Some(primary), Some(alias)) if primary != alias => return None,
+        (Some(value), _) | (_, Some(value)) => value.as_str()?,
+        _ => return None,
+    };
+    validate_memory_id(id).ok()?;
+    Some(id)
+}
+
+/// Validate the complete result before deduplication, previews or user actions.
+/// Ranking fields may differ between hits. The same ID must describe one note.
+pub fn validate_memory_rows(rows: &[Value]) -> Result<(), &'static str> {
+    let mut seen = HashMap::new();
+    for row in rows {
+        if !usable_read(row) {
+            return Err(
+                "Memory service returned an inactive or unconfirmed record. Refresh before continuing.",
+            );
+        }
+        let id =
+            memory_result_id(row).ok_or("Memory service returned a record without a valid ID.")?;
+        let content = row["content"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("Memory service returned a record without content.")?;
+        let note = (content, &row["memory_type"]);
+        if rows.len() > 1 && seen.insert(id, note).is_some_and(|prior| prior != note) {
+            return Err(
+                "Memory service returned conflicting versions of the same record. Refresh before continuing.",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check the response envelope and row status. Session reads must also
+/// establish ownership through `validate_strict_recall_payload`.
+pub fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
     let entries = match payload {
         Value::Array(entries) => Some(entries),
         Value::Object(object) => {
@@ -401,6 +455,9 @@ fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
         }
         _ => None,
     };
+    if !usable_read(payload) || entries.is_some_and(|rows| !rows.iter().all(usable_read)) {
+        return Err("memory backend returned failed or inactive results".into());
+    }
     entries.map(Vec::as_slice).ok_or_else(|| {
         "memory_scope_violation: strict recall response has no single supported memory collection".to_string()
     })
@@ -507,20 +564,44 @@ impl From<&str> for MemoriaOperationError {
 /// A successful write must identify the durable memory it created or updated.
 /// HTTP success alone does not authorize cleanup or a claim of storage.
 pub fn confirmed_memory_id(response: &serde_json::Value) -> Result<String, String> {
-    let id = response
-        .get("memory_id")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "memory backend did not return a valid memory_id receipt".to_string())?;
-    validate_memory_id(id)?;
-    Ok(id.to_string())
+    if response
+        .get("is_active")
+        .is_some_and(|active| active != true)
+    {
+        return Err("memory backend did not confirm an active record".into());
+    }
+    memory_result_id(response)
+        .filter(|_| response.get("memory_id").is_some())
+        .map(str::to_owned)
+        .ok_or_else(|| "memory backend did not return a valid memory_id receipt".to_string())
 }
 
-/// Interpret a settled exact purge from Memoria or the Server proxy. Only a
-/// count matching the distinct requested identities confirms the whole set.
+pub struct ExactPurgeOutcome {
+    pub deleted_count: u64,
+    pub status: &'static str,
+    pub identity_resolution: &'static str,
+}
+
+/// Memoria reports counts. The Server also echoes the distinct requested IDs.
+/// Never accept a different set just because it has the same size.
 pub fn exact_purge_outcome(
-    response: &serde_json::Value,
-    requested: u64,
-) -> Result<(u64, &'static str), &'static str> {
+    response: &Value,
+    ids: &[impl AsRef<str>],
+) -> Result<ExactPurgeOutcome, &'static str> {
+    if let Some(echo) = response.get("requested_memory_ids") {
+        let values = echo
+            .as_array()
+            .ok_or("memory backend returned invalid purge identities")?;
+        let mut expected: HashSet<&str> = ids.iter().map(AsRef::as_ref).collect();
+        if values.len() != ids.len()
+            || !values
+                .iter()
+                .all(|id| id.as_str().is_some_and(|id| expected.remove(id)))
+        {
+            return Err("memory backend returned inconsistent purge identities");
+        }
+    }
+    let requested = ids.len() as u64;
     let deleted = response
         .get("purged")
         .or_else(|| response.get("deleted_count"))
@@ -529,20 +610,26 @@ pub fn exact_purge_outcome(
     let unresolved = requested
         .checked_sub(deleted)
         .ok_or("memory backend returned a purge count larger than the exact request")?;
-    let outcome = if deleted == 0 {
-        "not_found"
+    let (status, identity_resolution) = if deleted == 0 {
+        ("not_found", "none_requested_confirmed")
     } else if unresolved == 0 {
-        "completed"
+        ("completed", "all_requested_confirmed")
     } else {
-        "partial"
+        ("partial", "aggregate_count_only")
     };
     if requested == 0
+        || response
+            .get("skipped")
+            .is_some_and(|v| v.as_bool() != Some(false))
         || response.get("error").is_some_and(|v| !v.is_null())
         || response
             .get("success")
             .is_some_and(|v| v.as_bool() != Some(true))
+        || response
+            .get("identity_resolution")
+            .is_some_and(|v| v != identity_resolution)
         || response.get("status").is_some_and(|v| {
-            !matches!(v.as_str(), Some("ok" | "success" | "deleted")) && v.as_str() != Some(outcome)
+            !matches!(v.as_str(), Some("ok" | "success" | "deleted")) && v.as_str() != Some(status)
         })
         || [
             ("deleted_count", deleted),
@@ -558,7 +645,11 @@ pub fn exact_purge_outcome(
     {
         return Err("memory backend returned an inconsistent exact purge receipt");
     }
-    Ok((deleted, outcome))
+    Ok(ExactPurgeOutcome {
+        deleted_count: deleted,
+        status,
+        identity_resolution,
+    })
 }
 
 /// Memoria treats malformed list cursors as a request for the first page.
@@ -566,9 +657,23 @@ pub fn valid_list_cursor(cursor: &str) -> bool {
     cursor.len() == 32 && cursor.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Memoria pages by memory_id DESC with an exclusive upper bound.
+/// Strict progress rules out cycles without tracking previous pages.
+pub fn valid_next_cursor(next: &str, current: Option<&str>, last_id: Option<&str>) -> bool {
+    valid_list_cursor(next)
+        && Some(next) == last_id
+        && current.is_none_or(|bound| {
+            valid_list_cursor(bound)
+                && next
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase())
+                    .lt(bound.bytes().map(|b| b.to_ascii_lowercase()))
+        })
+}
+
 /// Validate a receipt returned by any transport, including non-HTTP ports.
 pub fn validate_memory_id(id: &str) -> Result<(), String> {
-    if matches!(id, "" | "." | "..") || id.trim() != id {
+    if matches!(id, "" | "." | "..") || id.trim() != id || id.contains(char::is_control) {
         return Err("memory backend did not return a valid memory_id receipt".into());
     }
     Ok(())
@@ -762,18 +867,15 @@ impl RecallSnapshot {
     }
 }
 
-pub const MAX_RECALL_IDS_PER_SNAPSHOT: usize = 64;
-pub const MAX_SEEN_IDS_PER_SESSION: usize = 512;
+pub const MAX_EXACT_PURGE_IDS: usize = 64;
 pub const MAX_RUNTIME_SESSIONS: usize = 1024;
 
 const RUNTIME_SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug)]
 struct SessionRuntimeState {
-    seen: HashSet<String>,
-    seen_order: VecDeque<String>,
     latest_recall: Option<RecallSnapshot>,
-    active_recall_token: Option<String>,
+    active_recall: Option<(String, Option<String>)>,
     in_flight_recall_tokens: HashMap<String, Instant>,
     recall_revision: u64,
     last_touched: Instant,
@@ -782,10 +884,8 @@ struct SessionRuntimeState {
 impl SessionRuntimeState {
     fn new(now: Instant) -> Self {
         Self {
-            seen: HashSet::new(),
-            seen_order: VecDeque::new(),
             latest_recall: None,
-            active_recall_token: None,
+            active_recall: None,
             in_flight_recall_tokens: HashMap::new(),
             recall_revision: 0,
             last_touched: now,
@@ -793,9 +893,7 @@ impl SessionRuntimeState {
     }
 
     fn is_empty(&self) -> bool {
-        self.seen.is_empty()
-            && self.latest_recall.is_none()
-            && self.in_flight_recall_tokens.is_empty()
+        self.latest_recall.is_none() && self.in_flight_recall_tokens.is_empty()
     }
 }
 
@@ -807,7 +905,14 @@ impl SessionRuntimeState {
 /// observing a particular shutdown path.
 #[derive(Debug, Default)]
 pub struct MemoriaRuntimeState {
-    sessions: RwLock<HashMap<String, SessionRuntimeState>>,
+    inner: RwLock<RecallState>,
+}
+
+#[derive(Debug, Default)]
+struct RecallState {
+    sessions: HashMap<String, SessionRuntimeState>,
+    // Only live writes have entries. Overlapping requests can finish in any order.
+    writers: HashMap<Option<String>, usize>,
 }
 
 impl MemoriaRuntimeState {
@@ -827,11 +932,11 @@ impl MemoriaRuntimeState {
                 now.saturating_duration_since(*started_at) <= RUNTIME_SESSION_IDLE_TTL
             });
             if state
-                .active_recall_token
+                .active_recall
                 .as_ref()
-                .is_some_and(|token| !state.in_flight_recall_tokens.contains_key(token))
+                .is_some_and(|(token, _)| !state.in_flight_recall_tokens.contains_key(token))
             {
-                state.active_recall_token = None;
+                state.active_recall = None;
             }
             now.saturating_duration_since(state.last_touched) <= RUNTIME_SESSION_IDLE_TTL
                 && !state.is_empty()
@@ -860,59 +965,19 @@ impl MemoriaRuntimeState {
         state
     }
 
-    pub fn record_seen(&self, session_id: &str, ids: impl IntoIterator<Item = String>) {
-        let Some(session_id) = Self::session_key(session_id) else {
-            return;
-        };
-        let ids = ids
-            .into_iter()
-            .filter(|id| !id.trim().is_empty())
-            .collect::<Vec<_>>();
-        if ids.is_empty() {
-            return;
-        }
-        let Ok(mut sessions) = self.sessions.write() else {
-            return;
-        };
-        let state = Self::session_mut(&mut sessions, session_id, Instant::now());
-        for id in ids {
-            if state.seen.insert(id.clone()) {
-                state.seen_order.push_back(id);
-            }
-            while state.seen_order.len() > MAX_SEEN_IDS_PER_SESSION {
-                if let Some(expired) = state.seen_order.pop_front() {
-                    state.seen.remove(&expired);
-                }
-            }
-        }
-    }
-
-    pub fn seen_snapshot(&self, session_id: &str) -> HashSet<String> {
-        let Some(session_id) = Self::session_key(session_id) else {
-            return HashSet::new();
-        };
-        let Ok(mut sessions) = self.sessions.write() else {
-            return HashSet::new();
-        };
-        let now = Instant::now();
-        Self::prune_idle_sessions(&mut sessions, now);
-        let Some(state) = sessions.get_mut(session_id) else {
-            return HashSet::new();
-        };
-        state.last_touched = now;
-        state.seen.clone()
-    }
-
     /// Open one recall invocation and invalidate the previous referential
     /// selection immediately. The returned token is the producer's authority
     /// to complete this invocation; late completions after reset are ignored.
-    pub fn begin_recall(&self, session_id: &str) -> Option<String> {
+    pub fn begin_recall(&self, session_id: &str, owner: Option<&str>) -> Option<String> {
         let session_id = Self::session_key(session_id)?;
-        let mut sessions = self.sessions.write().ok()?;
-        let state = Self::session_mut(&mut sessions, session_id, Instant::now());
+        let mut inner = self.inner.write().ok()?;
+        let owner = owner.map(str::to_owned);
+        let writing = inner.writers.contains_key(&owner);
+        let state = Self::session_mut(&mut inner.sessions, session_id, Instant::now());
         let token = uuid::Uuid::now_v7().to_string();
         state.latest_recall = None;
-        state.active_recall_token = Some(token.clone());
+        // Keep the read result, but never publish a selection for a racing read.
+        state.active_recall = (!writing).then(|| (token.clone(), owner));
         state
             .in_flight_recall_tokens
             .insert(token.clone(), Instant::now());
@@ -927,7 +992,7 @@ impl MemoriaRuntimeState {
         turn: u32,
         memory_ids: Vec<String>,
     ) {
-        let Some(token) = self.begin_recall(session_id) else {
+        let Some(token) = self.begin_recall(session_id, user_id) else {
             return;
         };
         self.complete_recall_for_producer(
@@ -957,17 +1022,17 @@ impl MemoriaRuntimeState {
         if producer_id.is_empty() || invocation_token.is_empty() {
             return;
         }
+        // The producer already deduplicates visible notes. Never publish a
+        // subset if an invalid or oversized result reaches this boundary.
         let mut unique = HashSet::new();
-        let memory_ids = memory_ids
-            .into_iter()
-            .filter(|id| !id.trim().is_empty())
-            .filter(|id| unique.insert(id.clone()))
-            .take(MAX_RECALL_IDS_PER_SNAPSHOT)
-            .collect::<Vec<_>>();
-        let Ok(mut sessions) = self.sessions.write() else {
+        let selectable = (1..=MAX_EXACT_PURGE_IDS).contains(&memory_ids.len())
+            && memory_ids
+                .iter()
+                .all(|id| validate_memory_id(id).is_ok() && unique.insert(id.as_str()));
+        let Ok(mut inner) = self.inner.write() else {
             return;
         };
-        let Some(state) = sessions.get_mut(session_id) else {
+        let Some(state) = inner.sessions.get_mut(session_id) else {
             return;
         };
         state.last_touched = Instant::now();
@@ -978,19 +1043,20 @@ impl MemoriaRuntimeState {
         {
             return;
         }
-        let owns_latest = state.active_recall_token.as_deref() == Some(invocation_token);
+        let owns_latest = state
+            .active_recall
+            .as_ref()
+            .is_some_and(|(token, _)| token == invocation_token);
         if owns_latest {
-            state.active_recall_token = None;
+            state.active_recall = None;
         }
-        if !memory_ids.is_empty() {
-            state.recall_revision = state.recall_revision.saturating_add(1);
-        }
-        if memory_ids.is_empty() || !owns_latest {
+        if !owns_latest || !selectable {
             if state.is_empty() {
-                sessions.remove(session_id);
+                inner.sessions.remove(session_id);
             }
             return;
         }
+        state.recall_revision = state.recall_revision.saturating_add(1);
         state.latest_recall = Some(RecallSnapshot {
             session_id: session_id.to_string(),
             user_id: user_id
@@ -1006,92 +1072,131 @@ impl MemoriaRuntimeState {
         });
     }
 
+    /// A late delivery failure must never revoke a newer producer's selection.
+    pub fn discard_recall_for_producer(&self, session_id: &str, producer_id: &str) {
+        let Some(session_id) = Self::session_key(session_id) else {
+            return;
+        };
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        if let Some(state) = inner.sessions.get_mut(session_id) {
+            state
+                .latest_recall
+                .take_if(|recall| recall.producer_id == producer_id);
+            if state.is_empty() {
+                inner.sessions.remove(session_id);
+            }
+        }
+    }
+
     /// Latest producer-owned recall selection for later referential turns.
     /// Process-local bounds, idle expiry, reset, or a new recall can remove it.
     pub fn latest_recall(&self, session_id: &str) -> Option<RecallSnapshot> {
         let session_id = Self::session_key(session_id)?;
-        let Ok(mut sessions) = self.sessions.write() else {
+        let Ok(mut inner) = self.inner.write() else {
             return None;
         };
         let now = Instant::now();
-        Self::prune_idle_sessions(&mut sessions, now);
-        let state = sessions.get_mut(session_id)?;
+        Self::prune_idle_sessions(&mut inner.sessions, now);
+        let state = inner.sessions.get_mut(session_id)?;
         state.last_touched = now;
         state.latest_recall.clone()
     }
 
-    /// Remove identities after a producer-confirmed mutation receipt. This
-    /// prevents a completed selection from being offered again while leaving
-    /// unresolved identities available for an explicit retry or inspection.
-    pub fn acknowledge_removed(&self, session_id: &str, ids: impl IntoIterator<Item = String>) {
-        let Some(session_id) = Self::session_key(session_id) else {
-            return;
-        };
-        let removed = ids
-            .into_iter()
-            .filter(|id| !id.trim().is_empty())
-            .collect::<HashSet<_>>();
-        if removed.is_empty() {
-            return;
+    /// Check a selection and retire affected reads in one critical section.
+    /// Empty targets retire the owner’s selections when old IDs are unknown.
+    /// No lock is held during I/O. Drop also covers cancellation and lost replies.
+    pub fn begin_mutation<'a>(
+        &'a self,
+        owner: Option<&'a str>,
+        targets: &'a [String],
+        selected: Option<&RecallSnapshot>,
+    ) -> Result<impl Drop + 'a, &'static str> {
+        struct Mutation<'a> {
+            state: &'a MemoriaRuntimeState,
+            owner: Option<String>,
         }
-        let Ok(mut sessions) = self.sessions.write() else {
-            return;
-        };
-        let Some(state) = sessions.get_mut(session_id) else {
-            return;
-        };
-        state.last_touched = Instant::now();
-        state.seen.retain(|id| !removed.contains(id));
-        state.seen_order.retain(|id| !removed.contains(id));
-        let mut clear_latest = false;
-        if let Some(latest) = state.latest_recall.as_mut() {
-            latest.memory_ids.retain(|id| !removed.contains(id));
-            if latest.memory_ids.is_empty() {
-                clear_latest = true;
+        impl Drop for Mutation<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut inner) = self.state.inner.write()
+                    && let Some(count) = inner.writers.get_mut(&self.owner)
+                {
+                    *count -= 1;
+                    if *count == 0 {
+                        inner.writers.remove(&self.owner);
+                    }
+                }
             }
         }
-        if clear_latest {
-            state.latest_recall = None;
+        let affected: HashSet<_> = targets.iter().map(String::as_str).collect();
+        let mut inner = self
+            .inner
+            .write()
+            .map_err(|_| "Memory selections unavailable.")?;
+        if let Some(selected) = selected
+            && !inner
+                .sessions
+                .get(&selected.session_id)
+                .and_then(|state| state.latest_recall.as_ref())
+                .is_some_and(|current| {
+                    current.user_id.as_deref() == owner
+                        && current.at.elapsed() <= RUNTIME_SESSION_IDLE_TTL
+                        && current.selection_token == selected.selection_token
+                        && current.memory_ids == targets
+                })
+        {
+            return Err(
+                "The memory selection is no longer available. Recall again before deleting.",
+            );
         }
+        for state in inner.sessions.values_mut() {
+            if state
+                .active_recall
+                .as_ref()
+                .is_some_and(|(_, pending)| pending.as_deref() == owner)
+            {
+                state.active_recall = None;
+            }
+            if state.latest_recall.as_ref().is_some_and(|selection| {
+                selection.user_id.as_deref() == owner
+                    && (affected.is_empty()
+                        || selection
+                            .memory_ids
+                            .iter()
+                            .any(|id| affected.contains(id.as_str())))
+            }) {
+                state.latest_recall = None;
+            }
+        }
+        let owner = owner.map(str::to_owned);
+        *inner.writers.entry(owner.clone()).or_default() += 1;
+        let mutation = Mutation { state: self, owner };
+        Ok(mutation)
     }
 
     pub fn in_flight_recall_count(&self, session_id: &str) -> usize {
         let Some(session_id) = Self::session_key(session_id) else {
             return 0;
         };
-        let Ok(mut sessions) = self.sessions.write() else {
+        let Ok(mut inner) = self.inner.write() else {
             return 0;
         };
         let now = Instant::now();
-        Self::prune_idle_sessions(&mut sessions, now);
-        let Some(state) = sessions.get_mut(session_id) else {
+        Self::prune_idle_sessions(&mut inner.sessions, now);
+        let Some(state) = inner.sessions.get_mut(session_id) else {
             return 0;
         };
         state.last_touched = now;
         state.in_flight_recall_tokens.len()
     }
 
-    pub fn reset_seen(&self, session_id: &str) {
-        let Some(session_id) = Self::session_key(session_id) else {
-            return;
-        };
-        if let Ok(mut sessions) = self.sessions.write()
-            && let Some(state) = sessions.get_mut(session_id)
-        {
-            state.seen.clear();
-            state.seen_order.clear();
-            if state.is_empty() {
-                sessions.remove(session_id);
-            }
-        }
-    }
-
     pub fn reset_session(&self, session_id: &str) {
         let Some(session_id) = Self::session_key(session_id) else {
             return;
         };
-        if let Ok(mut sessions) = self.sessions.write() {
-            sessions.remove(session_id);
+        if let Ok(mut inner) = self.inner.write() {
+            inner.sessions.remove(session_id);
         }
     }
 }
@@ -1144,6 +1249,10 @@ mod tests {
             json!({"memory_id": " id"}),
             json!({"memory_id": "."}),
             json!({"memory_id": ".."}),
+            json!({"memory_id": "a\nb"}),
+            json!({"id": "alias-only"}),
+            json!({"memory_id": "a", "id": "b"}),
+            json!({"memory_id": "a", "is_active": false}),
         ] {
             assert!(confirmed_memory_id(&response).is_err(), "{response}");
         }
@@ -1253,6 +1362,7 @@ mod tests {
         let mut response = json!({
             "items": [{
                 "memory_id": "episodic-1",
+                "content": "ranked",
                 "memory_type": "episodic",
                 "user_id": "user-1",
                 "session_id": "session-1"
@@ -1309,7 +1419,8 @@ mod tests {
 
     #[test]
     fn strict_recall_reports_unranked_and_incomplete_working_results() {
-        let mut response = json!([{"memory_id":"ranked", "memory_type":"episodic"}]);
+        let mut response =
+            json!([{"memory_id":"ranked", "memory_type":"episodic", "content":"ranked"}]);
         let working = json!({"items":[
             {"memory_id":"recent", "memory_type":"working", "content":"recent fact"},
             {"memory_id":"extra", "memory_type":"working", "content":"extra fact"}
@@ -1330,7 +1441,7 @@ mod tests {
             Some(true)
         );
 
-        let mut response = json!({"items":[{"memory_id":"ranked"}]});
+        let mut response = json!({"items":[{"memory_id":"ranked","content":"ranked"}]});
         let working = json!({"items": (0..=MAX_STRICT_RECALL_WORKING_ITEMS)
             .map(|index| json!({"memory_id":format!("m{index}"), "memory_type":"working", "content":"fact"}))
             .collect::<Vec<_>>(), "next_cursor":null});
@@ -1361,7 +1472,7 @@ mod tests {
             Some(true)
         );
 
-        let mut response = json!({"items":[{"memory_id":"ranked"}]});
+        let mut response = json!({"items":[{"memory_id":"ranked","content":"ranked"}]});
         let working = json!({"items":[{
             "memory_id":"x".repeat(MAX_RECALL_NOTICE_ID_BYTES + 1), "memory_type":"working", "content":"fact"
         }], "next_cursor":null});
@@ -1444,47 +1555,93 @@ mod tests {
     }
 
     #[test]
-    fn session_state_closes_seen_and_recall_lifecycle() {
+    fn reset_closes_the_recall_lifecycle() {
         let state = MemoriaRuntimeState::default();
-        state.record_seen("s", ["m1".to_string()]);
         state.record_recall_for_producer("s", Some(" owner-1 "), "test", 3, vec!["m1".to_string()]);
 
-        assert!(state.seen_snapshot("s").contains("m1"));
         assert_eq!(
             state.latest_recall("s").unwrap().user_id.as_deref(),
             Some("owner-1")
         );
 
         state.reset_session("s");
-        assert!(state.seen_snapshot("s").is_empty());
         assert!(state.latest_recall("s").is_none());
     }
 
     #[test]
-    fn latest_selection_closes_on_confirmed_removal() {
+    fn a_batch_delete_retires_overlapping_selections_and_rejects_stale_dispatch() {
         let state = MemoriaRuntimeState::default();
-        state.record_seen("s", ["m1".to_string(), "m2".to_string()]);
-        state.record_recall_for_producer(
-            "s",
-            None,
-            "test",
-            7,
-            vec!["m1".to_string(), "m2".to_string()],
+        for (session, ids) in [
+            ("s", vec!["a".into(), "b".into()]),
+            ("other", vec!["b".into()]),
+        ] {
+            state.record_recall_for_producer(session, None, "test", 1, ids);
+        }
+        let selected = state.latest_recall("s").unwrap();
+        drop(
+            state
+                .begin_mutation(None, &["c".into(), "b".into()], None)
+                .unwrap(),
         );
-
-        let selection = state.latest_recall("s").unwrap();
-        assert!(selection.selection_id().starts_with("s:memory-selection:"));
-        assert_eq!(
-            state.latest_recall("s").unwrap().memory_ids,
-            vec!["m1", "m2"]
-        );
-
-        state.acknowledge_removed("s", ["m1".to_string()]);
-        assert_eq!(state.latest_recall("s").unwrap().memory_ids, vec!["m2"]);
-        assert!(!state.seen_snapshot("s").contains("m1"));
-
-        state.acknowledge_removed("s", ["m2".to_string()]);
+        assert!(state.latest_recall("other").is_none());
         assert!(state.latest_recall("s").is_none());
+        assert!(
+            state
+                .begin_mutation(None, &selected.memory_ids, Some(&selected))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn correction_retires_all_matching_owner_selections_including_inflight_reads() {
+        let state = MemoriaRuntimeState::default();
+        for (session, owner, id) in [
+            ("s", "alice", "a"),
+            ("second", "alice", "a"),
+            ("third", "alice", "b"),
+            ("other", "bob", "a"),
+        ] {
+            state.record_recall_for_producer(session, Some(owner), "test", 1, vec![id.into()]);
+        }
+        let token = state.begin_recall("pending", Some("alice")).unwrap();
+        let ids = ["a".into()];
+        let correction = state.begin_mutation(Some("alice"), &ids, None).unwrap();
+        assert!(state.latest_recall("s").is_none());
+        state.record_recall_for_producer("racing", Some("alice"), "test", 1, vec!["a".into()]);
+        assert!(state.latest_recall("racing").is_none());
+        let second = state.begin_mutation(Some("alice"), &ids, None).unwrap();
+        drop(correction);
+        state.record_recall_for_producer("racing", Some("alice"), "test", 2, ids.to_vec());
+        assert!(state.latest_recall("racing").is_none());
+        state.record_recall_for_producer("bob-read", Some("bob"), "test", 2, ids.to_vec());
+        assert!(state.latest_recall("bob-read").is_some());
+        let during = state.begin_recall("during", Some("alice")).unwrap();
+        drop(second);
+        state.record_recall_for_producer("after", Some("alice"), "test", 3, ids.to_vec());
+        assert!(state.latest_recall("after").is_some());
+        state.complete_recall_for_producer(
+            "during",
+            Some("alice"),
+            "test",
+            2,
+            &during,
+            vec!["a".into()],
+        );
+        state.complete_recall_for_producer(
+            "pending",
+            Some("alice"),
+            "test",
+            2,
+            &token,
+            vec!["a".into()],
+        );
+        for session in ["s", "second", "pending", "racing", "during"] {
+            assert!(state.latest_recall(session).is_none());
+        }
+        assert!(state.latest_recall("third").is_some());
+        drop(state.begin_mutation(Some("alice"), &[], None).unwrap());
+        assert!(state.latest_recall("third").is_none());
+        assert!(state.latest_recall("other").is_some());
     }
 
     #[test]
@@ -1493,7 +1650,7 @@ mod tests {
         state.record_recall_for_producer("s", None, "test", 7, vec!["m1".to_string()]);
         assert!(state.latest_recall("s").is_some());
 
-        let empty = state.begin_recall("s").unwrap();
+        let empty = state.begin_recall("s", None).unwrap();
         state.complete_recall_for_producer("s", None, "test", 8, &empty, Vec::new());
 
         assert!(state.latest_recall("s").is_none());
@@ -1515,12 +1672,13 @@ mod tests {
     #[test]
     fn out_of_order_recall_completion_preserves_invocation_order_for_latest_selection() {
         let state = MemoriaRuntimeState::default();
-        let older = state.begin_recall("s").unwrap();
-        let newer = state.begin_recall("s").unwrap();
+        let older = state.begin_recall("s", None).unwrap();
+        let newer = state.begin_recall("s", None).unwrap();
 
         state.complete_recall_for_producer("s", None, "run-b", 2, &newer, vec!["new".to_string()]);
         state.complete_recall_for_producer("s", None, "run-a", 1, &older, vec!["old".to_string()]);
 
+        state.discard_recall_for_producer("s", "run-a");
         let latest = state.latest_recall("s").unwrap();
         assert_eq!(latest.producer_id, "run-b");
         assert_eq!(latest.memory_ids, vec!["new"]);
@@ -1535,8 +1693,8 @@ mod tests {
         std::thread::scope(|scope| {
             for index in 0..SESSIONS {
                 let session = format!("concurrent-{index}");
-                let older = state.begin_recall(&session).unwrap();
-                let newer = state.begin_recall(&session).unwrap();
+                let older = state.begin_recall(&session, None).unwrap();
+                let newer = state.begin_recall(&session, None).unwrap();
                 for (producer, token) in [("old", older), ("new", newer)] {
                     let state = &state;
                     let barrier = &barrier;
@@ -1569,7 +1727,7 @@ mod tests {
     #[test]
     fn completion_from_before_session_reset_has_no_new_lifecycle_authority() {
         let state = MemoriaRuntimeState::default();
-        let stale = state.begin_recall("s").unwrap();
+        let stale = state.begin_recall("s", None).unwrap();
 
         state.reset_session("s");
         state.complete_recall_for_producer(
@@ -1587,35 +1745,32 @@ mod tests {
     #[test]
     fn ephemeral_state_is_bounded_without_lifecycle_cleanup() {
         let state = MemoriaRuntimeState::default();
-        state.record_seen(
-            "bounded",
-            (0..MAX_SEEN_IDS_PER_SESSION + 8).map(|index| format!("m{index}")),
-        );
-        let seen = state.seen_snapshot("bounded");
-        assert_eq!(seen.len(), MAX_SEEN_IDS_PER_SESSION);
-        assert!(!seen.contains("m0"));
-        assert!(seen.contains(&format!("m{}", MAX_SEEN_IDS_PER_SESSION + 7)));
-
         state.record_recall_for_producer(
             "bounded",
             None,
             "test",
             1,
-            (0..MAX_RECALL_IDS_PER_SNAPSHOT + 8)
+            (0..MAX_EXACT_PURGE_IDS + 8)
                 .map(|index| format!("r{index}"))
                 .collect(),
         );
-        let selection = state.latest_recall("bounded").unwrap();
-        assert_eq!(selection.memory_ids.len(), MAX_RECALL_IDS_PER_SNAPSHOT);
+        assert!(state.latest_recall("bounded").is_none());
+        assert_eq!(state.in_flight_recall_count("bounded"), 0);
 
         for index in 0..MAX_RUNTIME_SESSIONS + 8 {
-            state.record_seen(&format!("session-{index}"), ["m".to_string()]);
+            state.record_recall_for_producer(
+                &format!("session-{index}"),
+                None,
+                "test",
+                1,
+                vec!["m".into()],
+            );
         }
-        assert!(state.sessions.read().unwrap().len() <= MAX_RUNTIME_SESSIONS);
+        assert!(state.inner.read().unwrap().sessions.len() <= MAX_RUNTIME_SESSIONS);
         assert!(
             state
-                .seen_snapshot(&format!("session-{}", MAX_RUNTIME_SESSIONS + 7))
-                .contains("m")
+                .latest_recall(&format!("session-{}", MAX_RUNTIME_SESSIONS + 7))
+                .is_some()
         );
     }
 
@@ -1623,12 +1778,13 @@ mod tests {
     fn stale_selection_and_inflight_recalls_expire_even_when_session_is_active() {
         let state = MemoriaRuntimeState::default();
         state.record_recall_for_producer("active", None, "producer", 1, vec!["memory".to_string()]);
-        let inflight = state.begin_recall("inflight").expect("recall token");
+        let inflight = state.begin_recall("inflight", None).expect("recall token");
         let expired_at = Instant::now()
             .checked_sub(RUNTIME_SESSION_IDLE_TTL + Duration::from_secs(1))
             .expect("representable test instant");
         {
-            let mut sessions = state.sessions.write().unwrap();
+            let mut inner = state.inner.write().unwrap();
+            let sessions = &mut inner.sessions;
             let session = sessions.get_mut("active").unwrap();
             session.latest_recall.as_mut().unwrap().at = expired_at;
             session.last_touched = Instant::now();

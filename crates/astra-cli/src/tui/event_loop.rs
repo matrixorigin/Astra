@@ -1416,6 +1416,18 @@ impl SlashBackgroundReadCompletion {
         ) {
             return None;
         }
+        match &self.effect {
+            SlashBackgroundReadEffect::Memory { scope, .. } => {
+                reads
+                    .memory_panel
+                    .take_if(|current| Arc::ptr_eq(current, scope))?;
+            }
+            // A read started during deletion may also have seen the old row.
+            SlashBackgroundReadEffect::MemoryForget { owner, .. } => {
+                reads.memory_panel.take_if(|read| read.owner == **owner);
+            }
+            _ => {}
+        }
         if let SlashBackgroundReadEffect::WorkContinue(Ok(surface)) = &self.effect {
             settled_work_continue_requests.insert(surface.request_id.clone());
             if matches!(&surface.outcome, WorkContinueOutcome::Unknown(_)) {
@@ -1922,6 +1934,8 @@ struct SlashBackgroundReads {
     in_flight: usize,
     tasks: tokio::task::JoinSet<()>,
     status_attachment: Option<u64>,
+    // Each panel request captures a fresh scope, even within one attachment.
+    memory_panel: Option<Arc<slash_dispatch::PanelReadScope>>,
     /// Compaction is a durable Session write. Keep it outside the cancellable
     /// read generation and fence submissions carrying the same attachment
     /// until its receipt has been observed.
@@ -1935,6 +1949,7 @@ impl SlashBackgroundReads {
         self.generation = self.generation.wrapping_add(1);
         self.in_flight = 0;
         self.status_attachment = None;
+        self.memory_panel = None;
         self.settings_loading = false;
     }
 
@@ -2008,6 +2023,13 @@ impl SlashBackgroundReads {
                 return;
             }
         }
+        match &action {
+            slash_dispatch::SlashBackgroundRead::Memory { read, .. } => {
+                self.memory_panel = Some(Arc::clone(&read.scope));
+            }
+            slash_dispatch::SlashBackgroundRead::MemoryForget { .. } => self.memory_panel = None,
+            _ => {}
+        }
         self.in_flight += 1;
         while durable_action_tasks.try_join_next().is_some() {}
         if matches!(
@@ -2049,19 +2071,18 @@ impl SlashBackgroundReads {
             api,
             auth,
             owner,
-            memory_id,
-            reason,
+            args,
         } = action
         {
             let generation = self.generation;
             durable_action_tasks.spawn(async move {
-                let result = forget_memory_action(&api, &auth, &memory_id, reason.as_deref()).await;
+                let result = forget_memory_action(&api, &auth, &args).await;
                 let _ = effect_tx
                     .send(SlashBackgroundReadCompletion {
                         generation,
                         effect: SlashBackgroundReadEffect::MemoryForget {
                             owner,
-                            memory_id,
+                            memory_id: args.memory_id,
                             result,
                         },
                     })
@@ -2077,8 +2098,7 @@ impl SlashBackgroundReads {
 async fn forget_memory_action(
     api: &astra_thin_client::ThinClient,
     auth: &crate::cli::session::session_runtime::AdmittedAuth,
-    memory_id: &str,
-    reason: Option<&str>,
+    args: &crate::cli::cli_config::cli_args::MemoryForgetArgs,
 ) -> Result<String, String> {
     let token = tokio::time::timeout(Duration::from_secs(10), auth.access_token(api, None))
         .await
@@ -2086,7 +2106,7 @@ async fn forget_memory_action(
         .ok_or("The selected Server account is no longer available.")?;
     tokio::time::timeout(
         Duration::from_secs(30),
-        crate::cli::slash::slash_memory::forget_memory(api, &token, memory_id, reason),
+        crate::cli::slash::slash_memory::forget_memory(api, &token, args),
     )
     .await
     .map_err(|_| {
@@ -2569,45 +2589,35 @@ fn apply_memory_read_effect(
                 "Memory health failed: {error}"
             )));
         }
-        MemoryReadEffect::List { args, result } => match result {
-            Ok(page) => show_memory_browser(
-                page.items,
-                None,
-                Some((args, page.next_cursor)),
-                bottom_pane,
-                chat_widget,
-            ),
-            Err(error) => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
-            }
-        },
-        MemoryReadEffect::Show(result) => match result {
-            Ok(memory) => {
-                show_read_panel(
-                    Box::new(slash_dispatch::memory_detail_view(&memory, None)),
-                    "/memory show",
-                    bottom_pane,
-                    chat_widget,
-                );
-            }
-            Err(error) => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
-            }
-        },
-        MemoryReadEffect::Search { args, result } => match result {
-            Err(error) => {
-                chat_widget
-                    .commit_concurrent_system(history_cell::system::SystemCell::error(error));
-            }
-            Ok(memories) if memories.is_empty() => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(
-                    "No memories found.",
-                ));
-            }
-            Ok(memories) => {
-                show_memory_browser(memories, Some(&args), None, bottom_pane, chat_widget)
-            }
-        },
+        MemoryReadEffect::List {
+            args,
+            result: Ok(page),
+        } => show_memory_browser(
+            page.items,
+            None,
+            Some((args, page.next_cursor)),
+            bottom_pane,
+            chat_widget,
+        ),
+        MemoryReadEffect::Search {
+            args,
+            result: Ok(memories),
+        } => show_memory_browser(memories, Some(&args), None, bottom_pane, chat_widget),
+        MemoryReadEffect::Show(Ok(memory)) => show_read_panel(
+            Box::new(slash_dispatch::memory_detail_view(&memory, None)),
+            "/memory show",
+            bottom_pane,
+            chat_widget,
+        ),
+        MemoryReadEffect::List {
+            result: Err(error), ..
+        }
+        | MemoryReadEffect::Search {
+            result: Err(error), ..
+        }
+        | MemoryReadEffect::Show(Err(error)) => {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error));
+        }
     }
 }
 
@@ -2632,15 +2642,16 @@ fn show_memory_browser(
         .or_else(|| search.map(memory_search_command))
         .unwrap_or_else(|| "/memory".into());
     for memory in memories {
-        let Some(id) = crate::cli::slash::slash_memory::memory_result_id(&memory) else {
+        if crate::cli::slash::slash_memory::memory_result_id(&memory).is_none() {
             chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(
                 "Memory service returned a record without an ID",
             ));
             return;
-        };
+        }
+        let (name, metadata) = crate::cli::slash::slash_memory::memory_preview(&memory);
         items.push(SelectionItem {
-            name: crate::cli::slash::slash_memory::format_memory_entry_line(&memory),
-            description: Some(format!("id:{}", id.chars().take(8).collect::<String>())),
+            name,
+            description: Some(metadata),
             is_current: false,
         });
         results.push(ViewResult::Memory(MemorySelection {
@@ -2649,6 +2660,8 @@ fn show_memory_browser(
         }));
     }
     let visible = items.len();
+    let filter = page.as_ref().and_then(|(args, _)| args.memory_type.clone());
+    let continued = page.as_ref().is_some_and(|(args, _)| args.cursor.is_some());
     if let Some((args, Some(cursor))) = page {
         items.push(SelectionItem {
             name: "Next page".to_string(),
@@ -2661,12 +2674,21 @@ fn show_memory_browser(
         )));
     }
     if items.is_empty() {
-        let message = if search.is_some() {
-            "No matching memories. Try a shorter query or /memory list."
+        let title = if search.is_some() {
+            "No matching memories · Try another search"
+        } else if continued {
+            "End of saved memories"
+        } else if filter.is_some() {
+            "No memories of this type · Choose another type"
         } else {
-            "No memories on this page. Use /memory list to start from the first page."
+            "No saved memories yet · Ask Astra to remember a preference"
         };
-        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
+        show_read_panel(
+            Box::new(slash_dispatch::memory_picker(title, None)),
+            "/memory",
+            bottom_pane,
+            chat_widget,
+        );
         return;
     }
     let mut header = format!(
@@ -2678,15 +2700,17 @@ fn show_memory_browser(
             header.push_str(&format!(" · {kind}"));
         }
         header.push_str(&format!(" for {}", args.query.join(" ")));
+    } else if let Some(kind) = filter {
+        header.push_str(&format!(" · {kind}"));
     }
     show_read_panel(
         Box::new(
             ListSelectionView::new(items, Some(header))
+                .with_stacked_descriptions()
                 .with_command("/memory")
                 .with_results(results)
-                .with_footer_hint(
-                    "↑↓ select · Enter open or prepare next · Esc close · Type to filter",
-                ),
+                .with_tab_result(ViewResult::MemoryActions)
+                .with_footer_hint("Tab actions & types · Enter open · Type to filter · Esc close"),
         ),
         "/memory",
         bottom_pane,
@@ -3161,7 +3185,10 @@ fn apply_slash_background_read_effect(
                 )
             } else {
                 match result {
-                    Ok(message) => history_cell::system::SystemCell::response(message),
+                    Ok(message) => {
+                        bottom_pane.dismiss_memory_views(&memory_id);
+                        history_cell::system::SystemCell::response(message)
+                    }
                     Err(error) => history_cell::system::SystemCell::error(format!(
                         "Memory {memory_id}: {error}"
                     )),
@@ -11385,22 +11412,22 @@ pub(crate) async fn run_tui_session(
                 frame_requester.schedule_frame();
             }
             Some(completion) = slash_background_read_rx.recv() => {
-                let Some(effect) = completion.accept(
+                if let Some(effect) = completion.accept(
                     &mut background_reads,
                     &mut pending_work_retries,
                     &mut settled_work_continue_requests,
-                ) else {
-                    continue;
-                };
-                background_reads.finish_compact_write(&effect);
-                apply_slash_background_read_effect(
-                    true,
-                    state.session_attachment_epoch,
-                    effect,
-                    Some(&mut state),
-                    &mut bottom_pane,
-                    &mut chat_widget,
-                );
+                ) {
+                    background_reads.finish_compact_write(&effect);
+                    apply_slash_background_read_effect(
+                        true,
+                        state.session_attachment_epoch,
+                        effect,
+                        Some(&mut state),
+                        &mut bottom_pane,
+                        &mut chat_widget,
+                    );
+                }
+                // A superseded read can still be the last one holding a follow-up.
                 resume_queued_followups_after_modal(
                     &mut queued_followup_submissions,
                     &mut bottom_pane,
@@ -14021,7 +14048,7 @@ pub(crate) async fn run_tui_session(
                                                                                     Err(error) => chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error)),
                                                                                 }
                                                                             }
-                                                                            ViewResult::Memory(_) | ViewResult::InsertCommand(_) => {
+                                                                            ViewResult::Memory(_) | ViewResult::MemoryActions | ViewResult::InsertCommand(_) => {
                                                                                 slash_dispatch::handle_display_view_result(result, &mut bottom_pane);
                                                                             }
                                                                             _ => {
@@ -32573,13 +32600,20 @@ mod tests {
 
         let mut bottom_pane = BottomPane::new();
         let mut widget = chat_widget::ChatWidget::new("session-memory");
-        let payload = vec![serde_json::json!({
-            "memory_id": "mem-123456789",
-            "content": "The user prefers concise review summaries.",
-            "memory_type": "profile",
-            "extra_metadata": {"tags":["review"],"importance":0.9},
-            "score": 0.94,
-        })];
+        let payload = vec![
+            serde_json::json!({
+                "memory_id": "mem-123456789",
+                "content": "[@task/pending] Review summaries.",
+                "memory_type": "profile",
+                "extra_metadata": {"tags":["review"],"importance":0.9},
+                "score": 0.94,
+            }),
+            serde_json::json!({
+                "memory_id":"mem-other",
+                "content":"[@task/done] Review summaries.",
+                "memory_type":"profile",
+            }),
+        ];
 
         apply_slash_background_read_effect(
             true,
@@ -32608,7 +32642,20 @@ mod tests {
             rendered.contains("profile for review preferences"),
             "{rendered}"
         );
-        assert!(rendered.contains("mem-123"), "{rendered}");
+        assert!(rendered.contains("profile  ·  review"), "{rendered}");
+        assert!(!rendered.contains("mem-123"), "{rendered}");
+        assert!(
+            rendered.contains("task/pending") && rendered.contains("task/done"),
+            "{rendered}"
+        );
+        for c in "pending".chars() {
+            bottom_pane.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let filtered = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(
+            filtered.contains("task/pending") && !filtered.contains("task/done"),
+            "{filtered}"
+        );
         let BottomPaneAction::ViewCompleted {
             result: Some(bottom_pane::view::ViewResult::Memory(selected)),
             ..
@@ -32626,13 +32673,122 @@ mod tests {
         );
         let detail = render_bottom_pane_text(&bottom_pane, 100, 12);
         assert!(
-            detail.contains("tags: review") && detail.contains("importance: 0.9"),
+            detail.contains("tags: review")
+                && detail.contains("importance: 0.9")
+                && detail.contains("mem-123456789"),
             "{detail}"
         );
         assert!(
             widget.history().is_empty(),
             "opening a panel should not add chat messages"
         );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn memory_forget_supersedes_late_reads_without_losing_the_next_page() {
+        use crate::cli::session::session_runtime::AdmittedAuth;
+        use slash_dispatch::{
+            MemoryReadRequest, PanelReadAuth, PanelReadScope, SlashBackgroundRead,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items":[{"memory_id":"old","content":"before deletion"}], "next_cursor":null
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status":"completed","deleted_count":1,"unresolved_count":0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let auth = || AdmittedAuth::new("selected-owner", None);
+        let list = || SlashBackgroundRead::Memory {
+            read: Box::new(PanelReadAuth {
+                scope: Arc::new(PanelReadScope {
+                    owner: owner.clone(),
+                    attachment_epoch: 0,
+                }),
+                api: api.clone(),
+                auth: auth(),
+            }),
+            request: MemoryReadRequest::List(Default::default()),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (progress, _) = tokio::sync::mpsc::channel(1);
+        let mut actions = tokio::task::JoinSet::new();
+        let mut reads = SlashBackgroundReads::default();
+        let mut chat = chat_widget::ChatWidget::new("session");
+        let mut dispatch = |reads: &mut SlashBackgroundReads, action| {
+            reads.dispatch(
+                action,
+                tx.clone(),
+                progress.clone(),
+                &mut actions,
+                &mut chat,
+            )
+        };
+
+        // Hold replies in the test to force arrival order without timers.
+        let mut receive = async || {
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        dispatch(&mut reads, list());
+        let old = receive().await;
+        dispatch(
+            &mut reads,
+            SlashBackgroundRead::MemoryForget {
+                api: api.clone(),
+                auth: Box::new(auth()),
+                owner: Box::new(owner.clone()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "old".into(),
+                    reason: None,
+                    if_session_id: None,
+                },
+            },
+        );
+        let deletion = receive().await;
+        let accept = |completion: SlashBackgroundReadCompletion,
+                      reads: &mut SlashBackgroundReads| {
+            completion.accept(reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+        };
+        assert!(matches!(
+            accept(deletion, &mut reads),
+            Some(SlashBackgroundReadEffect::MemoryForget { result: Ok(_), .. })
+        ));
+        assert!(accept(old, &mut reads).is_none());
+        assert_eq!(reads.in_flight, 0);
+
+        // Two reads can have identical accounts and attachments. A stale
+        // completion must leave the newer request eligible to open a panel.
+        dispatch(&mut reads, list());
+        let superseded = receive().await;
+        dispatch(&mut reads, list());
+        assert!(accept(superseded, &mut reads).is_none());
+        assert!(matches!(
+            accept(receive().await, &mut reads),
+            Some(SlashBackgroundReadEffect::Memory {
+                result: MemoryReadEffect::List { result: Ok(_), .. },
+                ..
+            })
+        ));
+        assert_eq!(reads.in_flight, 0);
     }
 
     #[serial_test::serial]
@@ -32663,8 +32819,11 @@ mod tests {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth: Box::new(AdmittedAuth::new("selected-owner", None)),
                 owner: Box::new(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()),
-                memory_id: "record-1".into(),
-                reason: Some("outdated".into()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "record-1".into(),
+                    reason: Some("outdated".into()),
+                    if_session_id: None,
+                },
             },
             effect_tx,
             progress_tx,
@@ -32691,6 +32850,28 @@ mod tests {
         let shown = rendered_transcript_overlay(&next_widget, 100);
         assert!(shown.contains("Forgot memory record-1"), "{shown}");
         actions.join_next().await.unwrap().unwrap();
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn memory_forget_retires_visible_detail_and_covered_list_only_for_deleted_record() {
+        let mut pane = BottomPane::new();
+        let mut chat = chat_widget::ChatWidget::new("session");
+        let row = serde_json::json!({"memory_id":"old","content":"before deletion"});
+        show_memory_browser(vec![row.clone()], None, None, &mut pane, &mut chat);
+        pane.push_view(Box::new(slash_dispatch::memory_detail_view(
+            &row,
+            Some("/memory"),
+        )));
+        let receipt = |id: &str| SlashBackgroundReadEffect::MemoryForget {
+            owner: Box::new(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()),
+            memory_id: id.into(),
+            result: Ok(format!("Forgot memory {id}")),
+        };
+        apply_slash_background_read_effect(true, 0, receipt("other"), None, &mut pane, &mut chat);
+        assert!(pane.has_active_view());
+        apply_slash_background_read_effect(true, 0, receipt("old"), None, &mut pane, &mut chat);
+        assert!(!pane.has_active_view());
     }
 
     #[serial_test::serial]
@@ -32723,8 +32904,11 @@ mod tests {
                 api: astra_thin_client::ThinClient::new(&server.uri(), None).unwrap(),
                 auth: Box::new(AdmittedAuth::new("account-a", None)),
                 owner: Box::new(owner.clone()),
-                memory_id: "private-record".into(),
-                reason: Some("outdated".into()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "private-record".into(),
+                    reason: Some("outdated".into()),
+                    if_session_id: None,
+                },
             },
             effect_tx,
             progress_tx,
@@ -32789,6 +32973,7 @@ mod tests {
             MemoryReadEffect::List {
                 args: args.clone(),
                 result: Ok(astra_thin_client::MemoryListPage {
+                    metadata: serde_json::json!({}),
                     items: vec![
                         serde_json::json!({"memory_id":"working", "memory_type":"working", "content":"current user memory"}),
                     ],
@@ -32824,6 +33009,7 @@ mod tests {
                     ..args
                 },
                 result: Ok(astra_thin_client::MemoryListPage {
+                    metadata: serde_json::json!({}),
                     items: vec![
                         serde_json::json!({"memory_id":"older", "memory_type":"working", "content":"older user memory"}),
                     ],

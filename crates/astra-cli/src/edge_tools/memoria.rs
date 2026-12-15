@@ -168,7 +168,7 @@ mod circuit_contract_tests {
         let value: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(
             value,
-            json!({"status": "completed", "memory_id": "corrected-memory-id"})
+            json!({"status": "completed", "memory_id": "corrected-memory-id", "replaces_memory_id":"real-memory-id"})
         );
         assert!(!executor.memoria_circuit.is_degraded());
     }

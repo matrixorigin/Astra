@@ -193,6 +193,18 @@ CLI-local token threshold cannot prove Server compaction. The default live suite
 therefore does not manufacture compaction pressure; compaction mechanics and
 `CompactionFired` are certified by deterministic Server-owned runtime gates.
 
+Cases with `cleanup_memory_records: true` require `--fresh-owner` on a
+disposable Server. The CLI registers one new user for the suite and keeps its
+credentials in a temporary directory. Registration failure or a change of
+account stops execution. The server account lasts until the deployment is
+discarded. Use a separate disposable deployment for each run.
+Cleanup reads each candidate under the selected account and verifies its
+session before deleting by exact ID. Each invocation needs a distinct run ID
+and a matching turn in the captured journal. Each memory call in a turn must
+have a corresponding round record. A successful execution still needs a write
+receipt when result delivery fails. Missing evidence, uncertain writes
+and unreadable records fail cleanup and retain the session for diagnosis.
+
 ## Quick start
 
 ### Manual GitHub Actions run
@@ -302,7 +314,7 @@ Allowlist changes take effect only after they reach the trusted base branch.
 
 The standard-window selection is [ci-regression.txt](ci-regression.txt). The
 selector stages those original files unchanged into one suite; it does not copy
-prompts into the workflow or implement another grader. The 22 roots cover
+prompts into the workflow or implement another grader. The 23 roots cover
 distinct delivery, tool, observability, context, memory and delegation boundaries; child
 communication and inherited-model checks bind to the selected model rather than
 requiring an obsolete hard-coded provider version.
@@ -329,6 +341,7 @@ requiring an obsolete hard-coded provider version.
 | `work_two_step_execution_journey` | Durable Work establishment, execution and settlement |
 | `memory_preference_lookup` | Successful recall by project name across sessions, no session-only lookup or memory writes |
 | `memory_one_turn_exception` | Apply a temporary exception and restore the conversation preference without memory calls |
+| `memory_organize` | Two successive `/memory organize` steps use the interactive prompt. A final read of the saved ID must return the original review group and checklist code without intervening writes. Only harness cleanup deletes the verified ID. |
 | `memory_full_lifecycle` | Save a working memory, recall it in session and forget the exact saved ID |
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
 
@@ -362,7 +375,7 @@ The standard suite runs once, serially, with a **55-minute execution budget** pl
 two minutes for cancellation/settlement. This is a budget, not a measured
 performance claim: build, service startup, registration and artifact publication
 are separate and may make the entire workflow longer. Follow-up turns within
-the 22 cases do not count as additional roots. Per-case timings, results, error classes, usage
+the 23 cases do not count as additional roots. Per-case timings, results, error classes, usage
 coverage and partial-timeout summaries use the same safe live progress as the
 manual workflow. There is no retry-until-green policy. This sample does not
 replace full-suite, long-task, capacity or deterministic protocol coverage.
@@ -376,7 +389,7 @@ python3 scripts/ci/select_harness_cases.py \
   --list crates/astra-test-harness/ci-regression.txt \
   --destination "$run_dir/cases"
 # Against a fresh, same-revision Server and a disposable checkout as workspace:
-target/debug/astra-test --suite "$run_dir/cases" \
+target/debug/astra-test --fresh-owner --suite "$run_dir/cases" \
   --astra-bin "$PWD/target/debug/astra" --working-dir "$HARNESS_WORKSPACE" \
   --force-model kimi-k3.1-pro --judger-model kimi-k3.1-pro --parallel 1 --runs 1 \
   --progress-file "$run_dir/progress.jsonl" --report-file "$run_dir/report.json"
@@ -510,13 +523,13 @@ from agent-reported duration; token counters keep the existing coverage limits.
 # Local smoke: one case, no judger, parallel 4
 ./target/release/astra-test \
     --suite crates/astra-test-harness/cases \
-    --force-model qwen-flash \
+    --filter hello_text_contains --force-model qwen-flash \
     --no-judger --parallel 4
 
 # Cross-family judger (recommended: different family than tested models)
 ./target/release/astra-test \
     --suite crates/astra-test-harness/cases \
-    --models MiniMax-M2.7 \
+    --fresh-owner --models MiniMax-M2.7 \
     --judger-model us.anthropic.claude-sonnet-4-6 \
     --judger-n 3 --judger-agg median
 
@@ -1060,6 +1073,7 @@ astra-test [OPTIONS] --suite <DIR>
 
 Main options:
   --suite <DIR>                case YAML directory (flat)
+  --fresh-owner                register a new suite account on a disposable server
   --models <CSV>               fallback model list (case `models:` wins)
   --force-model <MODEL>        override all cases to use this model
   --prompt-variants            run meaning-preserving user-turn rewrites with shared criteria

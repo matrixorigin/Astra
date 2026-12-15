@@ -7042,6 +7042,77 @@ mod tests {
     }
 
     #[test]
+    fn memory_organize_requires_one_initial_save_and_a_matching_later_read() {
+        use serde_json::json;
+        let case = crate::case::Case::from_path(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/memory_organize.yaml"),
+        )
+        .unwrap();
+        let mut outcome = outcome_with_tools(&[]);
+        outcome.run_id = Some("initial".into());
+        let call = |run: &str, turn: u32, args: serde_json::Value, result: serde_json::Value| {
+            (
+                "llm_round",
+                json!({
+                    "producer_scope":{"run_id":run}, "round":0, "turn":turn,
+                    "tool_calls":[{"name":"memory","tool_call_id":run,"round":0,"ok":true,
+                        "disposition":"executed", "args_full":args.to_string(), "result_full":result.to_string()}]
+                }),
+            )
+        };
+        let save = |run, content: &str| {
+            call(
+                run,
+                1,
+                json!({"action":"remember","memory_type":"procedural","content":content}),
+                json!({"status":"completed","memory_id":"note"}),
+            )
+        };
+        let read = |turn, id: &str, content: &str| {
+            call(
+                "check",
+                turn,
+                json!({"action":"expand","memory_id":id}),
+                json!({"memory_id":id,"content":content}),
+            )
+        };
+        let initial = save("initial", "[Ops-R7] reviews [REL-27]");
+        let late = save("organize", "[Ops-R7] reviews [REL-27]");
+        let verified = read(4, "note", "[REL-27] / [Ops-R7]");
+        for (events, expected) in [
+            (vec![initial.clone(), verified.clone()], true),
+            (vec![late.clone(), verified.clone()], false),
+            (vec![initial.clone(), late, verified.clone()], false),
+            (vec![save("initial", "[Ops-R70] [REL-27]"), verified], false),
+            (
+                vec![initial.clone(), read(4, "note", "[Ops-R7] [REL-270]")],
+                false,
+            ),
+            (
+                vec![initial.clone(), read(4, "other", "[Ops-R7] [REL-27]")],
+                false,
+            ),
+            (vec![initial.clone(), read(4, "note", "[REL-27]")], false),
+            (
+                vec![initial.clone(), read(2, "note", "[Ops-R7] [REL-27]")],
+                false,
+            ),
+            (vec![initial], false),
+        ] {
+            let results = evaluate_deterministic_with_session(
+                &case.criteria,
+                &outcome,
+                Some(&mk_session(&events)),
+            );
+            assert_eq!(
+                results.iter().all(|result| result.passed),
+                expected,
+                "{events:?}: {results:?}"
+            );
+        }
+    }
+
+    #[test]
     fn model_name_output_case_accepts_equivalent_presentations_but_requires_child_custody() {
         let case = crate::case::Case::from_path(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
