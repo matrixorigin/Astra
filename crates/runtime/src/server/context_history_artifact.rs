@@ -137,7 +137,17 @@ pub(crate) fn project_public_history(messages: &[Value]) -> Result<(usize, Strin
         .map_err(|_| "Previous context contains invalid conversation evidence")?;
     // Live advisory frames can dwarf the evidence and describe a different
     // request. Keep the canonical transcript and summary input untouched.
-    public.retain(|message| {
+    public.retain_mut(|message| {
+        // Internal attribution belongs to the canonical ledger. In a text
+        // page it looks like a credential and triggers a spurious warning.
+        if message["role"] == "tool"
+            && message
+                .get(astra_turn_core::tool_result_storage::TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD)
+                .is_none()
+            && let Some(fields) = message.as_object_mut()
+        {
+            fields.remove(astra_turn_core::tool_result_storage::TOOL_RESULT_RUN_ID_FIELD);
+        }
         !astra_turn_types::runtime_authority_kind(message)
             .is_some_and(crate::turn::wire_assembly::is_advisory_snapshot_kind)
     });
@@ -168,7 +178,46 @@ pub(crate) async fn resolve_manifest_request(
         .await
         .map_err(|_| "Previous context is unavailable for this Session")?;
     let (_, transcript) = project_public_history(&history.messages)?;
-    history_window(handle, &transcript, args, offset, max_bytes)
+    let page = history_window(handle, &transcript, args, offset, max_bytes)?;
+    if offset == 0
+        && args.get("find").is_none()
+        && transcript.len() > max_bytes.min(16 * 1024)
+        && let Some(tools) = snapshot_tools(&history.messages)
+    {
+        return Ok(format!(
+            "Tool calls in this snapshot (excluding linked history): {tools}\n{page}"
+        ));
+    }
+    Ok(page)
+}
+
+// The admitted manifest is already decoded. Give the model a bounded index
+// without fetching any linked snapshots or parsing large tool outputs again.
+fn snapshot_tools(messages: &[Value]) -> Option<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for message in messages.iter().filter(|m| m["role"] == "assistant") {
+        for call in message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let name = call["function"]["name"].as_str()?;
+            if name.is_empty()
+                || name.len() > 48
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            {
+                return None;
+            }
+            names.insert(name);
+            if names.len() > 8 {
+                return None;
+            }
+        }
+    }
+    (!names.is_empty()).then(|| names.into_iter().collect::<Vec<_>>().join(", "))
 }
 
 /// Inspect at most the first page of the serialized message array. Once a
@@ -191,7 +240,7 @@ fn first_turn_end(prefix: &str) -> Option<(usize, &'static str)> {
         if has_result && astra_turn_types::is_human_user_message(&message) {
             return Some((
                 boundary,
-                "End of this turn. The next page starts a later user request. ",
+                "End of this turn. This snapshot may predate later user messages. ",
             ));
         }
         has_result |= astra_turn_types::tool_result_count(&message) > 0;
@@ -301,7 +350,7 @@ fn history_window(
             ""
         };
         format!(
-            "{hint}{search_hint}If needed, read more with introspect(artifact=\"{handle}\", offset={next}, max_bytes={max_bytes})."
+            "{hint}{search_hint}Later content in this same snapshot: offset={next}, max_bytes={max_bytes}."
         )
     };
     Ok(format!(
@@ -453,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn public_history_omits_only_typed_advisory_snapshots() {
+    fn public_history_keeps_tool_evidence_without_internal_attribution_or_advisory_frames() {
         use crate::turn::wire_assembly::{
             RuntimeAuthorityKind, required_append_only_runtime_authority_message,
         };
@@ -480,6 +529,11 @@ mod tests {
             json!({"role":"tool","tool_call_id":"a","content":"original result"}),
         ];
         let mut history = evidence.clone();
+        astra_turn_core::tool_result_storage::mark_tool_result_run_id(
+            history.last_mut().unwrap(),
+            Some("run-history-1"),
+        )
+        .unwrap();
         history.splice(
             1..1,
             [
@@ -493,11 +547,22 @@ mod tests {
         let (count, transcript) = project_public_history(&history).unwrap();
         assert_eq!(count, evidence.len());
         assert_eq!(transcript, serde_json::to_string(&evidence).unwrap());
-        assert!(
-            history_window("current", &transcript, &json!({}), 0, 2048)
-                .unwrap()
-                .contains("original result")
+        assert_eq!(
+            astra_turn_core::tool_result_storage::tool_result_run_id(history.last().unwrap()),
+            Some("run-history-1")
         );
+        let page = history_window("current", &transcript, &json!({}), 0, 2048).unwrap();
+        use astra_turn_core::safety_middleware::sanitize_tool_output_for_llm;
+        assert_eq!(sanitize_tool_output_for_llm(&page).content, page);
+        assert!(page.contains("original result"));
+        let secret = "x".repeat(32);
+        let sensitive = page.replace(
+            "original result",
+            &format!("Authorization: Bearer {secret}"),
+        );
+        let filtered = sanitize_tool_output_for_llm(&sensitive);
+        assert!(filtered.credential_redactions > 0);
+        assert!(!filtered.content.contains(&secret));
     }
 
     #[test]
@@ -528,6 +593,7 @@ mod tests {
             )
             .unwrap();
             assert!(first.contains(boundary));
+            assert!(!first.contains("introspect("));
             assert!(first.contains("Use find with exact text"));
             let page = first
                 .split_once("\n\n")
@@ -595,6 +661,29 @@ mod tests {
         let next = history_window("current", &transcript, &json!({}), summary.len(), 8192).unwrap();
         assert!(next.contains(" 新しいログ"));
         assert!(!next.contains(&older));
+    }
+
+    #[test]
+    fn snapshot_index_uses_only_actual_calls_and_never_reports_a_partial_list() {
+        let call =
+            |name: &str| json!({"role":"assistant","tool_calls":[{"function":{"name":name}}]});
+        let summary = json!({"role":"system","content":"previous bash output"});
+        assert_eq!(
+            snapshot_tools(&[summary, call("read_file"), call("read_file")]).as_deref(),
+            Some("read_file")
+        );
+        assert_eq!(
+            snapshot_tools(&[call("read_file"), call("bad\nname")]),
+            None
+        );
+        assert_eq!(
+            snapshot_tools(
+                &(0..9)
+                    .map(|i| call(&format!("tool{i}")))
+                    .collect::<Vec<_>>()
+            ),
+            None
+        );
     }
 
     #[test]

@@ -411,6 +411,10 @@ pub enum Criterion {
         contains: String,
     },
 
+    /// Require at least one successful artifact read and no repeated starting
+    /// position for the same artifact and literal search.
+    JournalDistinctArtifactReads { consumer: String },
+
     /// Proves that a consumer tool used the exact logical artifact handle
     /// advertised by an earlier producer result. This is a structural
     /// provenance assertion over complete durable records; final assistant
@@ -1099,6 +1103,7 @@ pub fn criterion_severity(c: &Criterion) -> CriterionSeverity {
         | Criterion::JournalToolJson { .. }
         | Criterion::JournalToolJsonContains { .. }
         | Criterion::JournalChildToolCallCount { .. }
+        | Criterion::JournalDistinctArtifactReads { .. }
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
         | Criterion::JournalToolValueFlowBound { .. }
@@ -1894,6 +1899,7 @@ fn criterion_requires_session_capture(c: &Criterion) -> bool {
         | Criterion::JournalWorkItemExecutionFromStart { .. }
         | Criterion::JournalWorkReplacementLifecycle { .. }
         | Criterion::JournalWorkGraphPatch { .. }
+        | Criterion::JournalDistinctArtifactReads { .. }
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
         | Criterion::JournalToolValueFlowBound { .. }
@@ -4663,6 +4669,57 @@ fn evaluate_one_with_primary_cache(
                 score: None,
             }
         }
+        Criterion::JournalDistinctArtifactReads { consumer } => {
+            let Some(session) = session else {
+                return missing_required_session(c, "journal_distinct_artifact_reads");
+            };
+            let calls = session.journal_tool_calls();
+            let mut positions = std::collections::HashSet::new();
+            let mut reads = 0;
+            let mut incomplete = 0;
+            for call in &calls {
+                if call.name != *consumer || call.ok == Some(false) {
+                    continue;
+                }
+                let Some(args) = call
+                    .arguments
+                    .as_ref()
+                    .and_then(serde_json::Value::as_object)
+                else {
+                    incomplete += 1;
+                    continue;
+                };
+                let Some(artifact) = args.get("artifact") else {
+                    continue;
+                };
+                let Some(handle) = artifact.as_str().filter(|s| !s.is_empty()) else {
+                    incomplete += 1;
+                    continue;
+                };
+                if call.ok != Some(true) || call.outcome_is_unknown() {
+                    incomplete += 1;
+                    continue;
+                }
+                reads += 1;
+                let offset = args
+                    .get("offset")
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or(0);
+                let find = args.get("find").and_then(|value| value.as_str());
+                positions.insert((handle, offset, find));
+            }
+            CriterionResult {
+                criterion: c.clone(),
+                severity: criterion_severity(c),
+                passed: incomplete == 0 && reads > 0 && reads == positions.len(),
+                detail: format!(
+                    "{consumer} successful artifact reads={reads}, distinct positions={}, incomplete={incomplete}",
+                    positions.len()
+                ),
+                full_detail: None,
+                score: None,
+            }
+        }
         Criterion::JournalArtifactConsumed { producer, consumer } => {
             let Some(session) = session else {
                 return missing_required_session(c, "journal_artifact_consumed");
@@ -6242,6 +6299,12 @@ fn validate_criterion_at_depth(c: &Criterion, composite_depth: usize) -> Result<
                 return Err(format!(
                     "JournalToolJsonContains.path must be an RFC 6901 JSON pointer; got {path:?}"
                 ));
+            }
+            Ok(())
+        }
+        Criterion::JournalDistinctArtifactReads { consumer } => {
+            if consumer.trim().is_empty() {
+                return Err("JournalDistinctArtifactReads consumer must not be empty".into());
             }
             Ok(())
         }
@@ -11156,6 +11219,48 @@ all_consumers: true
             Some(&sess),
         );
         assert!(!strict[0].passed, "{strict:?}");
+    }
+
+    #[test]
+    fn artifact_reads_distinguish_paging_and_search_from_replaying_a_page() {
+        let check = Criterion::JournalDistinctArtifactReads {
+            consumer: "introspect".into(),
+        };
+        let passes = |args: Vec<serde_json::Value>| {
+            let calls: Vec<_> = args
+                .into_iter()
+                .enumerate()
+                .map(|(i, args)| {
+                    serde_json::json!({
+                        "tool_call_id": format!("read-{i}"), "name":"introspect", "ok":true,
+                        "args_full":args.to_string(), "result_full":"bounded page"
+                    })
+                })
+                .collect();
+            let session = mk_session(&[("turn", serde_json::json!({"tool_calls":calls}))]);
+            evaluate_deterministic_with_session(
+                std::slice::from_ref(&check),
+                &outcome_with_tools(&[]),
+                Some(&session),
+            )[0]
+            .passed
+        };
+        assert!(!passes(vec![serde_json::json!({"facet":"overview"})]));
+        let mut reads = vec![
+            serde_json::json!({"artifact":"a"}),
+            serde_json::json!({"artifact":"b"}),
+            serde_json::json!({"artifact":"a","offset":100}),
+            serde_json::json!({"artifact":"a","find":"value"}),
+        ];
+        assert!(passes(reads.clone()));
+        assert!(!passes(vec![
+            reads[0].clone(),
+            serde_json::json!("truncated")
+        ]));
+        reads.push(
+            serde_json::json!({"artifact":"a","offset":0,"question":"again","max_bytes":2048}),
+        );
+        assert!(!passes(reads));
     }
 
     #[test]

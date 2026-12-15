@@ -162,9 +162,15 @@ typed duplicate references, so a later summary cannot strand earlier evidence.
 It uses the existing bounded artifact format and reader authorization.
 The public transcript omits typed advisory context and feedback snapshots.
 Canonical history and summary inputs keep those frames. The public view retains
-human messages, tool evidence and required controls. Its byte offsets refer
+human messages, tool evidence and required controls. The ledger retains internal
+tool run IDs. Plain tool results omit that field in the public view, while
+artifact descriptors keep their run binding. Check visible user messages for
+corrections first, since a snapshot can predate them. Its byte offsets refer
 to the serialized public transcript. The first page distinguishes a later
 user turn from an incomplete message when it stops after a tool result.
+For large manifests the first page can list up to eight distinct tool names
+from the snapshot. This index excludes linked history and is omitted if the
+complete list would exceed its bounds. It requires no extra history reads.
 
 History reads return at most 16 KiB of transcript per page, even when callers
 request more. Follow the returned UTF-8 byte offset or use `find` to locate

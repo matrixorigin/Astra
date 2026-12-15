@@ -77,6 +77,7 @@ fn is_deterministic_product_oracle(criterion: &Criterion) -> bool {
         | Criterion::JournalToolOutcomeCount { .. }
         | Criterion::JournalToolJson { .. }
         | Criterion::JournalToolJsonContains { .. }
+        | Criterion::JournalDistinctArtifactReads { .. }
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
         | Criterion::JournalToolValueFlowBound { .. }

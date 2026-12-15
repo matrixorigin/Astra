@@ -608,10 +608,10 @@ pub(crate) fn project_artifact_recovery_guidance(
             "No retained tool-result or context-history artifact handles are available in the current context. Native tool pagination instructions remain authoritative for their own results."
         }
         (true, ArtifactRecoveryRoute::Direct) => {
-            "For retained tool-result or context-history artifact handles, use introspect(artifact=HANDLE) only when the preview lacks needed evidence. Use the returned offset to continue. Native tool pagination instructions remain authoritative for their own results."
+            "For retained tool-result or context-history artifact handles, use introspect(artifact=HANDLE) only when the preview lacks needed evidence. Offsets advance within that artifact. Follow native pagination for other tools."
         }
         (true, ArtifactRecoveryRoute::Deferred) => {
-            "For retained tool-result or context-history artifact handles, discover select:introspect with tool_search, then invoke the returned selected contract with artifact=HANDLE only when the preview lacks needed evidence. Use the returned offset to continue. Native tool pagination instructions remain authoritative for their own results."
+            "For retained tool-result or context-history artifact handles, discover select:introspect with tool_search, then invoke the returned selected contract with artifact=HANDLE only when the preview lacks needed evidence. Offsets advance within that artifact. Follow native pagination for other tools."
         }
         (true, ArtifactRecoveryRoute::Unavailable) => {
             "Retained artifact handles have no authorized reader in the current tool surface. Their previews may be incomplete; do not invent a recovery call or read runtime storage paths. Native tool pagination instructions remain authoritative for their own results."
@@ -619,7 +619,7 @@ pub(crate) fn project_artifact_recovery_guidance(
     };
     let replacement = (has_artifact || active_guidance).then(|| {
         let search = if has_history && !matches!(route, ArtifactRecoveryRoute::Unavailable) {
-            " For context-history only, prefer find with a distinctive literal from the original request or tool arguments. For early events, try the Earliest linked history handle when present. For intermediate events, follow the latest snapshot back. Stop once verified; avoid rereading pages."
+            " Check visible user messages first for requirements and corrections. Context-history snapshots may predate later turns. Use Earliest linked history for early events, or follow the latest snapshot back for intermediate ones. Within a snapshot, prefer find with a distinctive literal. Stop once verified."
         } else {
             ""
         };
@@ -2437,6 +2437,10 @@ mod tests {
                 !matches!(route, ArtifactRecoveryRoute::Unavailable)
             );
             assert!(text.contains(expected));
+            assert_eq!(
+                text.contains("visible user messages"),
+                !matches!(route, ArtifactRecoveryRoute::Unavailable)
+            );
             assert_eq!(
                 text.contains("prefer find"),
                 !matches!(route, ArtifactRecoveryRoute::Unavailable)

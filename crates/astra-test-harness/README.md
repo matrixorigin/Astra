@@ -1285,7 +1285,11 @@ Compare correct handoffs, successful history reads, submission counts, elapsed
 time, provider attempts, input tokens and cache reads. Check ordinary-turn SQL
 separately in the Server trace. Missing counters are unknown. Fewer than three
 summary replacements fails the pressure requirement even with a correct answer.
-The pilot uses real model choices, so check the read arguments and summary for
+The handoff allows at most four successful introspections and one file write.
+The `journal_distinct_artifact_reads` check requires successful artifact reads
+and rejects repeated (artifact, offset, find) positions. Missing offset means
+zero. Changing the question or page size does not move the cursor. These are
+pilot assertions only. The pilot uses real model choices, so check the read arguments and summary for
 evidence of actual recovery. The deterministic runtime test
 `pre_turn_summary_continuity_survives_three_generations_and_resume` deliberately
 omits the receipt and rationale and follows the links through `introspect`.
