@@ -470,9 +470,13 @@ impl RunnerConfig {
 
     /// Never fall back to an existing account for destructive memory cases.
     /// Registration and credential persistence belong to the ordinary CLI.
-    pub async fn register_fresh_owner(&mut self) -> anyhow::Result<()> {
+    pub async fn register_fresh_owner(&mut self) -> Result<(), crate::preflight::PreflightError> {
+        use crate::preflight::PreflightError;
+        let registration_failed = || PreflightError::AuthFailed {
+            detail: "fresh owner registration failed; refusing to use an existing account".into(),
+        };
         let profile = format!("harness-{}", uuid::Uuid::new_v4().simple());
-        crate::preflight::run_preflight(&self.astra_bin, &[], Some(&profile), false).await?;
+        crate::preflight::run_preflight(&self.astra_bin, &[], Some(&profile), None, false).await?;
         let output = tokio::process::Command::new(&self.astra_bin)
             .args([
                 "--profile",
@@ -487,12 +491,13 @@ impl RunnerConfig {
             ])
             .kill_on_drop(true)
             .output()
-            .await?;
-        anyhow::ensure!(
-            output.status.success(),
-            "fresh owner registration failed; refusing to use an existing account"
-        );
-        let identity = resolve_runner_profile_owner(Some(&profile)).map_err(anyhow::Error::msg)?;
+            .await
+            .map_err(|_| registration_failed())?;
+        if !output.status.success() {
+            return Err(registration_failed());
+        }
+        let identity = resolve_runner_profile_owner(Some(&profile))
+            .map_err(|detail| PreflightError::AuthFailed { detail })?;
         self.artifact_owner_scopes = identity.artifact_owner_scopes;
         self.profile = Some(profile.clone());
         self.fresh_memory_profile = Some(profile);

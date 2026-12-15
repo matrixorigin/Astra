@@ -309,6 +309,7 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                    "stream_transport", "stream_idle", "provider_deadline", "harness_blocked",
                    "harness_paused", "interrupted", "execution_incomplete", "executor_dropped")
         cases = [("execution", "interrupted", kind, kind) for kind in allowed]
+        cases.append(("authentication", None, None, None))
         cases += [("execution", "interrupted", kind, None) for kind in
                   (None, [], {}, 1, "private_sentinel", "x" * 256)]
         cases += [(stage, state, "provider_deadline", None) for stage, state in
@@ -333,11 +334,14 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     raw = (root / "harness/diagnostic.json").read_text()
                     failure = json.loads(raw)["preflight"]["failure"]
-                    self.assertEqual(failure["exit_code"], 5)
-                    self.assertEqual(failure["interruption_kind"], expected)
-                    expected_state = state if (stage == "execution" and isinstance(state, str)
-                        and state in ("completed", "interrupted", "failed")) else None
-                    self.assertEqual(failure["final_state"], expected_state)
+                    if stage == "authentication":
+                        self.assertEqual(failure, {"stage": "authentication"})
+                    else:
+                        self.assertEqual(failure["exit_code"], 5)
+                        self.assertEqual(failure["interruption_kind"], expected)
+                        expected_state = state if (stage == "execution" and isinstance(state, str)
+                            and state in ("completed", "interrupted", "failed")) else None
+                        self.assertEqual(failure["final_state"], expected_state)
                     self.assertNotIn("private_sentinel", raw + result.stdout + result.stderr
                                      + (root / "job-summary").read_text())
 
@@ -418,7 +422,7 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                 return json.loads((root / "argv.json").read_text())
 
             args = invoke(script)
-            self.assertIn("--fresh-owner", args)
+            self.assertEqual(args.count("--fresh-owner"), 1)
             self.assertNotIn("--no-judger", args)
             self.assertEqual(args[args.index("--judger-model") + 1], model)
             self.assertEqual(args[args.index("--force-model") + 1], model)

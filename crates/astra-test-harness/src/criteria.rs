@@ -7042,6 +7042,47 @@ mod tests {
     }
 
     #[test]
+    fn memory_organize_requires_the_only_save_in_the_initial_run() {
+        let case = crate::case::Case::from_path(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/memory_organize.yaml"),
+        )
+        .unwrap();
+        let mut outcome = outcome_with_tools(&[]);
+        outcome.run_id = Some("initial".into());
+        for (runs, expected) in [
+            (vec!["initial"], true),
+            (vec!["organize"], false),
+            (vec!["initial", "organize"], false),
+        ] {
+            let events = runs
+                .iter()
+                .map(|run| {
+                    (
+                        "llm_round",
+                        serde_json::json!({
+                            "producer_scope":{"run_id":run}, "round":0,
+                            "tool_calls":[{"name":"memory","tool_call_id":run,"round":0,"ok":true,
+                                "disposition":"executed",
+                                "args_full":r#"{"action":"remember","memory_type":"procedural"}"#,
+                                "result_full":r#"{"status":"completed","memory_id":"note"}"#}]
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let results = evaluate_deterministic_with_session(
+                &case.criteria,
+                &outcome,
+                Some(&mk_session(&events)),
+            );
+            assert_eq!(
+                results.iter().all(|result| result.passed),
+                expected,
+                "{runs:?}: {results:?}"
+            );
+        }
+    }
+
+    #[test]
     fn model_name_output_case_accepts_equivalent_presentations_but_requires_child_custody() {
         let case = crate::case::Case::from_path(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

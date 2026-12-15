@@ -1117,37 +1117,32 @@ impl<'a> SuiteRunner<'a> {
             }
         }
         invocation_run_ids.sort_unstable();
-        invocation_run_ids.dedup();
-
-        if !local_rejection && requires_durable_run_binding(&criteria) {
-            let binding_error = if let Some(error) = missing_invocation_id.clone() {
-                Some(format!(
-                    "hard durable evidence requires every invocation identity: {error}"
-                ))
-            } else if invocation_run_ids.is_empty() {
-                Some("hard durable evidence requires terminal run_id(s)".to_string())
-            } else if session.is_none() {
-                Some("hard durable evidence unavailable: no session capture".to_string())
-            } else {
-                invocation_run_ids.iter().find_map(|run_id| {
-                    (!session.as_ref().is_some_and(|capture| {
-                        capture.has_canonical_run_evidence_since(run_id, invocation_started_at)
-                    }))
-                    .then(|| {
-                        format!(
-                            "captured session has no canonical turn for terminal run_id {run_id:?} created during this invocation"
-                        )
-                    })
-                })
-            };
-            if let Some(error) = binding_error {
-                if !outcome.stderr.is_empty() {
-                    outcome.stderr.push('\n');
-                }
-                outcome.stderr.push_str("[astra-test] lifecycle: ");
-                outcome.stderr.push_str(&error);
-                lifecycle_errors.push(error);
+        let binding_error = if local_rejection
+            || !(case.cleanup_memory_records || requires_durable_run_binding(&criteria))
+        {
+            None
+        } else if let Some(error) = missing_invocation_id {
+            Some(format!(
+                "hard durable evidence requires every invocation identity: {error}"
+            ))
+        } else if case.cleanup_memory_records
+            && invocation_run_ids.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            Some("memory cleanup requires distinct terminal run_ids".to_owned())
+        } else if let Some(capture) = &session {
+            invocation_run_ids.iter()
+                .find(|run_id| !capture.has_canonical_run_evidence_since(run_id, invocation_started_at))
+                .map(|run_id| format!("captured session has no canonical turn for terminal run_id {run_id:?} created during this invocation"))
+        } else {
+            Some("hard durable evidence unavailable: no session capture".to_string())
+        };
+        if let Some(error) = &binding_error {
+            if !outcome.stderr.is_empty() {
+                outcome.stderr.push('\n');
             }
+            outcome.stderr.push_str("[astra-test] lifecycle: ");
+            outcome.stderr.push_str(error);
+            lifecycle_errors.push(error.clone());
         }
 
         // Durable criteria must never inspect the whole resumable journal.
@@ -1361,7 +1356,7 @@ impl<'a> SuiteRunner<'a> {
             None => true,
         };
         let memory_errors = if case.cleanup_memory_records
-            && let Some(error) = missing_invocation_id
+            && let Some(error) = binding_error
         {
             vec![format!("memory cleanup refused; session retained: {error}")]
         } else {
@@ -3782,6 +3777,7 @@ mod tests {
         let mut timeout = negative_outcome("timeout");
         timeout.exit_code = 124;
         timeout.session_id = None;
+        timeout.run_id = Some("followup".into());
         exec.seed("cleanup__step0", "m", timeout);
         let judger = FixedJudger { score: 1.0 };
         struct StoreLoader(&'static str);
@@ -3793,18 +3789,28 @@ mod tests {
                     skipped_lines: 0,
                     dropped_lines: 0,
                     integrity_errors: 0,
-                    events: vec![crate::session_capture::JournalEvent {
-                        event_type: "llm_round".into(),
-                        raw: serde_json::json!({
-                            "ts": chrono::Utc::now().to_rfc3339(), "turn":1, "round":0,
-                            "producer_scope":{"run_id":"run-test"},
-                            "tool_calls":[{
-                                "name":"memory","tool_call_id":"save","round":0,"ok":true,"disposition":self.0,
-                                "args_full":r#"{"action":"remember"}"#,
-                                "result_full":r#"{"status":"completed","memory_id":"created-by-case"}"#
-                            }]
-                        }),
-                    }],
+                    events: vec![
+                        crate::session_capture::JournalEvent {
+                            event_type: "turn".into(),
+                            raw: serde_json::json!({"ts":chrono::Utc::now(), "metadata":{"run_id":"run-test"}}),
+                        },
+                        crate::session_capture::JournalEvent {
+                            event_type: "turn_error".into(),
+                            raw: serde_json::json!({"ts":chrono::Utc::now(), "metadata":{"run_id":"followup"}}),
+                        },
+                        crate::session_capture::JournalEvent {
+                            event_type: "llm_round".into(),
+                            raw: serde_json::json!({
+                                "ts": chrono::Utc::now().to_rfc3339(), "turn":1, "round":0,
+                                "producer_scope":{"run_id":"run-test"},
+                                "tool_calls":[{
+                                    "name":"memory","tool_call_id":"save","round":0,"ok":true,"disposition":self.0,
+                                    "args_full":r#"{"action":"remember"}"#,
+                                    "result_full":r#"{"status":"completed","memory_id":"created-by-case"}"#
+                                }]
+                            }),
+                        },
+                    ],
                 })
             }
         }
@@ -3843,18 +3849,24 @@ mod tests {
             report.runs[0]
         );
         // An indeterminate write cannot authorize either memory or session deletion.
-        let mut unbound = negative_outcome("timeout");
-        unbound.run_id = None;
-        exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
-        exec.seed("cleanup__step0", "m", unbound);
         runner.runner_cfg.cleanup_created_sessions = true;
-        let missing = runner.run_all(std::slice::from_ref(&case)).await;
-        assert!(
-            missing.runs[0]
-                .cleanup_errors
-                .iter()
-                .any(|error| error.contains("no run_id"))
-        );
+        for (id, expected) in [
+            (None, "no run_id"),
+            (Some("absent"), "no canonical turn"),
+            (Some("run-test"), "distinct terminal"),
+        ] {
+            let mut unbound = negative_outcome("timeout");
+            unbound.run_id = id.map(String::from);
+            exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+            exec.seed("cleanup__step0", "m", unbound);
+            let missing = runner.run_all(std::slice::from_ref(&case)).await;
+            assert!(
+                missing.runs[0]
+                    .cleanup_errors
+                    .iter()
+                    .any(|error| error.contains(expected))
+            );
+        }
         case.steps.clear();
         exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
         runner.runner_cfg.cleanup_created_sessions = true;

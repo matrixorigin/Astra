@@ -540,17 +540,8 @@ async fn run(args: Args) -> Result<()> {
         .with_fallback_models(fallback_models.clone())
         .with_required_memoria_subsystem_health();
     let mut runner_profile = args.profile.clone();
-    anyhow::ensure!(
-        args.fresh_owner || !cases.iter().any(|case| case.cleanup_memory_records),
-        "memory-writing cases require --fresh-owner on a disposable server"
-    );
-    if args.fresh_owner {
-        runner_cfg.register_fresh_owner().await?;
-        runner_profile = runner_cfg.profile.clone();
-    }
-
-    // Pre-flight checks — verify all unique models in the matrix, not just the first.
-    if !args.skip_preflight {
+    let memory_cleanup = cases.iter().any(|case| case.cleanup_memory_records);
+    if !args.skip_preflight || args.fresh_owner || memory_cleanup {
         let preflight_models = collect_preflight_models(
             &cases,
             &fallback_models,
@@ -558,30 +549,41 @@ async fn run(args: Args) -> Result<()> {
             !args.no_judger,
         );
         let require_memoria = cases.iter().any(Case::requires_memoria);
-        let preflight = run_preflight(
-            &astra_bin,
-            &preflight_models,
-            runner_profile.as_deref(),
-            require_memoria,
-        )
+        let preflight = async {
+            if args.fresh_owner {
+                runner_cfg.register_fresh_owner().await?;
+                runner_profile = runner_cfg.profile.clone();
+            } else if memory_cleanup {
+                return Err(astra_test_harness::preflight::PreflightError::AuthFailed {
+                    detail: "memory-writing cases require --fresh-owner on a disposable server"
+                        .into(),
+                });
+            }
+            if args.skip_preflight {
+                return Ok(runner_profile.clone());
+            }
+            run_preflight(
+                &astra_bin,
+                &preflight_models,
+                runner_profile.as_deref(),
+                (!args.fresh_owner).then_some(args.profile.as_deref().unwrap_or("harness-auto")),
+                require_memoria,
+            )
+            .await
+        }
         .await;
-        if let Err(error) = astra_test_harness::preflight::write_preflight_result(
-            args.report_file.as_deref(),
-            &preflight_models,
-            &preflight,
-        ) {
+        if (!args.skip_preflight || preflight.is_err())
+            && let Err(error) = astra_test_harness::preflight::write_preflight_result(
+                args.report_file.as_deref(),
+                &preflight_models,
+                &preflight,
+            )
+        {
             eprintln!("[astra-test] WARNING: could not persist safe preflight facts: {error}");
         }
-        match preflight {
-            Ok(effective_profile) => {
-                if effective_profile.is_some() {
-                    runner_profile = effective_profile;
-                }
-            }
-            Err(e) => {
-                anyhow::bail!("pre-flight check failed: {e}");
-            }
-        }
+        runner_profile = preflight
+            .map_err(|error| anyhow::anyhow!("pre-flight check failed: {error}"))?
+            .or(runner_profile);
     }
 
     let runner_identity =

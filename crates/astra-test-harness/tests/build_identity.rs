@@ -332,6 +332,8 @@ esac
             .args([
                 "--filter",
                 "memory_organize",
+                "--report-file",
+                "report.json",
                 "--models",
                 "fixture",
                 "--no-judger",
@@ -348,6 +350,14 @@ esac
         let output = cmd.output().unwrap();
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("report.preflight.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            report["failure"],
+            serde_json::json!({"stage":"authentication"})
+        );
+        std::fs::remove_file(root.join("report.preflight.json")).unwrap();
         if fresh {
             assert!(
                 stderr.contains("fresh owner registration failed"),

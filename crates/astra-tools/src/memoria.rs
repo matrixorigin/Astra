@@ -515,12 +515,13 @@ pub fn memory_write_receipt(
     {
         return None;
     }
-    let invalid = || json!({"error":INVALID_MEMORY_WRITE_RECEIPT});
+    let invalid = || unknown_write(operation);
     let Ok(response) = serde_json::from_str::<Value>(body) else {
         return Some(invalid());
     };
     let status = match memory_receipt_status(&response, http_status, Some(operation)) {
         Ok(status) => status,
+        Err(INVALID_MEMORY_WRITE_RECEIPT) => return Some(invalid()),
         Err(error) => return Some(json!({"error": error})),
     };
     let mut receipt = json!({"status":status});
@@ -529,7 +530,7 @@ pub fn memory_write_receipt(
     {
         let id = match astra_memoria::confirmed_memory_id(&response) {
             Ok(id) => id,
-            Err(error) => return Some(json!({"error":error})),
+            Err(_) => return Some(invalid()),
         };
         receipt["memory_id"] = json!(id);
         if operation == "update"
@@ -623,9 +624,9 @@ pub fn memory_unavailable(op: &str, message: &str) -> String {
     json!({"error":{"code":"memory_service_failure","operation":op,"message":message,"recovery":unavailable_recovery(op)}}).to_string()
 }
 
-fn unknown_write(op: &str) -> String {
+fn unknown_write(op: &str) -> Value {
     json!({"error":{"code":"memory_service_failure","operation":op,"outcome_unknown":true,
-        "message":"Memory write outcome unknown after dispatch.","recovery":unavailable_recovery(op)}}).to_string()
+        "message":"Memory write outcome unknown after dispatch.","recovery":unavailable_recovery(op)}})
 }
 
 /// Preserve the same execution evidence across server and edge journals.
@@ -1479,7 +1480,7 @@ impl MemoriaToolGateway {
             Err(error) => {
                 self.record_service_failure();
                 if memory_operation_requires_write(op) && !error.is_connect() {
-                    return unknown_write(op);
+                    return unknown_write(op).to_string();
                 }
                 return memory_unavailable(
                     op,
@@ -1500,7 +1501,7 @@ impl MemoriaToolGateway {
             if memory_operation_requires_write(op)
                 && (status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT)
             {
-                return unknown_write(op);
+                return unknown_write(op).to_string();
             }
             return format_memory_http_error(op, args, status, &text);
         }
@@ -1806,12 +1807,8 @@ impl MemoriaToolGateway {
             _ if status == reqwest::StatusCode::ACCEPTED && memory_operation_requires_write(op) => {
                 json!({"status":"accepted"})
             }
-            "remember" | "update" => {
-                json!({"error": "memory backend did not return a valid memory_id receipt"})
-            }
-            "forget" if !exact_memory_ids_from_args(args).is_empty() => {
-                json!({"error":"memory backend did not return a confirmed purge count"})
-            }
+            "remember" | "update" => unknown_write(op),
+            "forget" if !exact_memory_ids_from_args(args).is_empty() => unknown_write(op),
             "forget" => json!({
                 "status": "completed",
                 "message": "memory purge completed",
@@ -2722,16 +2719,20 @@ mod tests {
 
     #[tokio::test]
     async fn write_receipt_errors_do_not_disclose_backend_content() {
-        for (status, body) in [
-            (200, r#"{"error":{"content":"PRIVATE-EXISTING-FACT"}}"#),
-            (200, "PRIVATE-EXISTING-FACT: invalid JSON"),
-            (400, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#),
-            (401, "PRIVATE-EXISTING-FACT: invalid credential"),
-            (403, "Blocked: dsn_password PRIVATE-EXISTING-FACT"),
-            (403, "PRIVATE-EXISTING-FACT: write grant denied"),
-            (408, "PRIVATE-EXISTING-FACT"),
-            (429, "PRIVATE-EXISTING-FACT"),
-            (503, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#),
+        for (status, body, service_failure) in [
+            (
+                200,
+                r#"{"error":{"content":"PRIVATE-EXISTING-FACT"}}"#,
+                false,
+            ),
+            (200, "PRIVATE-EXISTING-FACT: invalid JSON", true),
+            (400, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#, false),
+            (401, "PRIVATE-EXISTING-FACT: invalid credential", false),
+            (403, "Blocked: dsn_password PRIVATE-EXISTING-FACT", false),
+            (403, "PRIVATE-EXISTING-FACT: write grant denied", false),
+            (408, "PRIVATE-EXISTING-FACT", true),
+            (429, "PRIVATE-EXISTING-FACT", true),
+            (503, r#"{"detail":"PRIVATE-EXISTING-FACT"}"#, true),
         ] {
             let server = MockServer::start().await;
             let (operation, verb, endpoint, args) = if body.starts_with("Blocked:") {
@@ -2770,10 +2771,10 @@ mod tests {
             );
             assert_eq!(
                 memory_output_indicates_service_failure(&output),
-                matches!(status, 408 | 429 | 503)
+                service_failure
             );
             let receipt: Value = serde_json::from_str(&output).unwrap();
-            if matches!(status, 408 | 429 | 503) {
+            if service_failure {
                 assert_eq!(receipt["error"]["code"], "memory_service_failure");
                 assert!(
                     receipt["error"]["recovery"]
@@ -2840,7 +2841,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_requires_a_confirmed_identity_to_report_completion() {
-        let missing = json!({"error":"memory backend did not return a valid memory_id receipt"});
+        let missing = unknown_write("update");
         for (status, body, expected) in [
             (200, "{}", missing.clone()),
             (
@@ -2899,11 +2900,11 @@ mod tests {
             ),
             (
                 json!({"memory_id":"mem-pending","status":"PRIVATE-EXISTING-FACT"}),
-                json!({"error":"memory backend returned a malformed write receipt"}),
+                unknown_write("remember"),
             ),
             (
                 json!({"memory_id":"mem-pending","status":{"state":"pending"}}),
-                json!({"error":"memory backend returned a malformed write receipt"}),
+                unknown_write("remember"),
             ),
         ] {
             let server = MockServer::start().await;
@@ -3717,6 +3718,7 @@ mod tests {
             }).mount(&server).await;
         let call = async |session: &str, action: &str, mut args: Value| {
             args["session_id"] = json!(session);
+            args["user_id"] = json!("preference-lifecycle-owner");
             let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
             let output = gateway.call(action, &args).await;
             let result = serde_json::from_str::<Value>(&output).unwrap();
@@ -3749,7 +3751,7 @@ mod tests {
         let revised = call("b","update",json!({"memory_id":full["memory_id"], "content":"Astra review: include scope", "reason":"user correction"})).await;
         assert!(MemoriaToolGateway::latest_selection_context("b").is_none());
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
-        let stale = gateway.call("forget", &json!({"session_id":"b","selection_id":selection.selection_id(),"reason":"selected"})).await;
+        let stale = gateway.call("forget", &json!({"session_id":"b","user_id":"preference-lifecycle-owner","selection_id":selection.selection_id(),"reason":"selected"})).await;
         assert!(stale.contains("no longer available"), "{stale}");
         let index = call("c", "profile", json!({})).await;
         assert_eq!(
@@ -4594,9 +4596,10 @@ mod tests {
             if body.contains("mem-ok") {
                 assert_eq!(response, json!({"status":"completed","memory_id":"mem-ok"}));
             } else {
+                let result = memory_tool_result(output);
                 assert!(
-                    response.get("error").is_some(),
-                    "body={body:?}, output={output}"
+                    crate::execution_outcome::outcome_is_unknown(result.metadata.as_ref()),
+                    "body={body:?}, response={response}"
                 );
                 assert!(response.get("status").is_none());
             }
@@ -4835,7 +4838,7 @@ mod memoria_http_client_tests {
             json!({"purged":2,"unresolved_count":1}),
             json!({"status":"not_found","purged":2}),
         ] {
-            assert!(project(body).get("error").is_some());
+            assert_eq!(project(body)["error"]["outcome_unknown"], true);
         }
         for status in ["accepted", "pending", "queued"] {
             let receipt = project(json!({"status":status,"purged":2}));

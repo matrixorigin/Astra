@@ -256,7 +256,7 @@ jobs:
             --root "$RUNNER_TEMP/harness" --started-at "$run_started" \
             --timeout-seconds "$budget" --grace-seconds 120 -- ./target/debug/astra-test \
             --astra-bin "$GITHUB_WORKSPACE/target/debug/astra" \
-            --suite "$suite" --fresh-owner \
+            --suite "$suite" \
             --working-dir "$RUNNER_TEMP/harness/workspace" \
             --filter "$CASE_FILTER" --force-model "$HARNESS_MODEL" \
             --judger-model "$HARNESS_MODEL" --parallel 1 --runs "$CASE_RUNS" \
@@ -339,7 +339,9 @@ jobs:
                   and (raw.get("unavailable_model") is None or isinstance(raw["unavailable_model"], str))):
                   preflight = {k: raw.get(k) for k in ("status", "models", "unavailable_model")}
                   failure = raw.get("failure")
-                  if isinstance(failure, dict) and failure.get("model") in raw["models"]:
+                  if isinstance(failure, dict) and failure.get("stage") == "authentication":
+                      preflight["failure"] = {"stage": "authentication"}
+                  elif isinstance(failure, dict) and failure.get("model") in raw["models"]:
                       stage = failure.get("stage")
                       if stage in ("execution", "terminal_protocol", "probe_process", "session_cleanup"):
                           preflight["failure"] = {"model": failure["model"], "stage": stage}

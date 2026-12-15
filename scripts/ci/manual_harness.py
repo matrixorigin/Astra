@@ -760,7 +760,9 @@ def run(root, command, timeout, grace, started_at=None):
             execution = {"exit_code":2, "termination":"unsupported_source"}
             return 2
         with (root / "harness.log").open("wb") as log:
-            process = subprocess.Popen([*command, "--progress-file", str(root / "progress.jsonl")],
+            # The base workflow launches the checked-out revision. Its disposable
+            # suite must use an isolated account even before workflow changes merge.
+            process = subprocess.Popen([*command, "--fresh-owner", "--progress-file", str(root / "progress.jsonl")],
                 stdout=log, stderr=log, start_new_session=True)
             stopping = None
             try:
