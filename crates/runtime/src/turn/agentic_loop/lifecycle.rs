@@ -1994,7 +1994,7 @@ fn record_context_compaction<H: AgenticLoopHost>(
     event: CompactionEvent,
     layers: u32,
 ) {
-    state.context_compression_triggered = true;
+    state.record_context_savings(event.tokens_freed);
     let kind = event.kind.to_string();
     state.step_recorder.record_compaction_with_kind(
         &kind,
@@ -2032,7 +2032,9 @@ pub(crate) async fn compact_session<H: AgenticLoopHost>(
     {
         return Ok(outcome);
     }
-    result.map(|_| AgenticLoopOutcome::Completed)
+    result
+        .map(|_| AgenticLoopOutcome::Completed)
+        .map_err(|reason| astra_core::ClassifiedError::from(reason.to_owned()))
 }
 
 /// One preparation owner: exact dedup, optional semantic summary, then durable
@@ -2043,7 +2045,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     state: &mut AgenticLoopState,
     host: &mut H,
     kind: CompactionKind,
-) -> Result<u64, astra_core::ClassifiedError> {
+) -> Result<u64, &'static str> {
     let manual = kind == CompactionKind::Manual;
     let max_tokens = state.max_turn_input_tokens;
     let budget = TokenBudget {
@@ -2066,9 +2068,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
         .is_some_and(|permit| !permit.is_valid())
     {
         return if manual {
-            Err(astra_core::ClassifiedError::from(
-                "Session history changed before compaction.".to_owned(),
-            ))
+            Err("Session history changed before compaction.")
         } else {
             Ok(0)
         };
@@ -2168,7 +2168,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
         && total_freed == 0
         && let Some(error) = summary_error
     {
-        return Err(astra_core::ClassifiedError::from(error.to_owned()));
+        return Err(error);
     }
     Ok(total_freed)
 }
@@ -2703,18 +2703,20 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 // An optional model request must not abort the user's task.
                 let feedback = match result {
                     Ok(0) => {
-                        "Context unchanged. No safe reduction was available. Continue the task."
+                        "Context unchanged. No safe reduction was available. Continue the task without retrying until the history changes materially."
                             .to_owned()
                     }
                     Ok(saved) => format!(
                         "Context compacted. Estimated tokens saved: {saved}. Continue the task."
                     ),
-                    Err(_) => "Context compaction unavailable. Continue with the existing history."
-                        .to_owned(),
+                    Err(reason) => {
+                        tracing::warn!(reason, "model-requested context compaction unavailable");
+                        format!(
+                            "Context compaction unavailable. {reason} Continue with the existing history without repeating this request."
+                        )
+                    }
                 };
                 state.push_volatile(super::host::VolatileKind::CompactResume, feedback);
-            } else {
-                result?;
             }
             // A process-local host may have no durable identity. Reuse the
             // local stop/deadline owners after I/O without another SQL poll.

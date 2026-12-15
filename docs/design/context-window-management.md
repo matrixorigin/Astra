@@ -68,7 +68,9 @@ receives a one-time outcome with estimated savings, unchanged history, or
 unavailability. An unavailable optional summary leaves the task free to
 continue under the usual input budget and cancellation checks. A request
 alone creates no compression audit or rollback entry. Only actual reductions
-produce compaction events. Session configuration rollback cannot undo a
+count toward compressed turns in session and context displays. Multiple
+reductions in one user turn count once. Recovery uses the same journal
+evidence as the context dump. Session configuration rollback cannot undo a
 conversation rewrite.
 
 The CLI command [`/compact`](../reference/slash-commands.md) asks the Server

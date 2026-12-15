@@ -43,12 +43,11 @@ composer input still addresses the parent. Capability introspection reports
 `shell_task_controls` separately from agent and fanout task controls.
 
 A failed inference ends the current run and closes admission for new Edge
-calls. If the executor has already returned its task handles and no callback
-is active, the stream leaves those jobs running under their existing deadline
-and stop controls. Check their status with `/tasks` or `task_output` before
-starting another copy. An explicit cancellation still reaches the launch
-scope. A terminal received during an active callback cancels and drains that
-scope so the callback cannot hang or continue accepting work.
+calls. Astra cancels and drains active invocations, including pending input
+prompts. Jobs whose task handles have already been returned keep running
+under their existing deadlines, even during another callback. Check their
+status with `/tasks` or `task_output` before starting another copy. Explicit
+user cancellation still reaches the launch scope.
 
 An explicit provider error without a more specific classification is recorded
 as `provider_failure`. It preserves partial progress for continuation and

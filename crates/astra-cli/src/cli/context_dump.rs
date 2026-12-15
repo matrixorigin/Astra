@@ -278,7 +278,8 @@ fn build_dump_from_journal(session_id: &str) -> Result<ContextDump, String> {
     let mut cwd: Option<String> = None;
     let mut git_branch: Option<String> = None;
     let mut persistence_error: Option<String> = None;
-    let mut compressed_turns: Vec<u32> = Vec::new();
+    let compressed_turns =
+        crate::cli::session::session_runtime::compressed_turns_from_journal(&events);
     let mut prompt_tokens: u64 = 0;
     let mut completion_tokens: u64 = 0;
     let mut cache_read_tokens: u64 = 0;
@@ -336,13 +337,6 @@ fn build_dump_from_journal(session_id: &str) -> Result<ContextDump, String> {
                         role: "assistant".into(),
                         text: assistant_text.clone(),
                     });
-                }
-            }
-            JournalEventType::Compact => {
-                if let Some(t) = ev.turn
-                    && !compressed_turns.contains(&t)
-                {
-                    compressed_turns.push(t);
                 }
             }
             JournalEventType::ContextAssemblyRecorded => {
@@ -507,9 +501,24 @@ mod tests {
                 trace.to_json_value(),
             ))
             .unwrap();
+        for (turn, strategy, saved) in [
+            (1, "manual", 10),
+            (1, "manual", 20),
+            (2, "manual", 0),
+            (3, "pressure_warning", 10),
+        ] {
+            writer
+                .append(&JournalEvent::pipeline_compaction_audit(
+                    Some(sid),
+                    turn,
+                    serde_json::json!({"compaction_strategy":strategy,"tokens_freed":saved}),
+                ))
+                .unwrap();
+        }
         let hub = astra_runtime::observability::ObservabilityHub::new();
         let session = hub.start_session("dump-owner", sid);
         session.write().unwrap().record_context_trace(trace.clone());
+        session.write().unwrap().record_compression(1);
         let mut state = crate::cli::session::session_state::SessionState::default();
         state.session_id = Some(sid.into());
         state.observability_session = Some(session);
@@ -524,6 +533,8 @@ mod tests {
         assert_eq!(live["schema"], "astra.context_dump/v3");
         assert_eq!(live["schema"], persisted["schema"]);
         assert_eq!(live["trace"], persisted["trace"]);
+        assert_eq!(persisted["compressed_turns"], serde_json::json!([1]));
+        assert_eq!(live["compressed_turns"], persisted["compressed_turns"]);
         assert!(persisted["trace"].get("explanations").is_none());
         assert_eq!(
             persisted["trace"]["request_identity"]["request_id"],

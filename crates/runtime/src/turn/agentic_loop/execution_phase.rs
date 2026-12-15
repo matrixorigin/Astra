@@ -3701,7 +3701,7 @@ pub(crate) fn record_context_compactions<H: AgenticLoopHost>(
         ) else {
             continue;
         };
-        state.context_compression_triggered = true;
+        state.record_context_savings(event.tokens_freed);
         state.compact_tier_applied = state.compact_tier_applied.max(observation.tier);
         state
             .compaction_effectiveness
@@ -4786,7 +4786,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                         } else {
                             (tokens_before as f64 / state.max_turn_input_tokens as f64).min(1.0)
                         };
-                        state.context_compression_triggered = true;
+                        state.record_context_savings(tokens_freed);
                         state.step_recorder.record_compaction_with_kind(
                             &result.tier.to_string(),
                             result.messages_removed.min(u32::MAX as usize) as u32,
@@ -11607,7 +11607,13 @@ mod tests {
             .interruption
             .as_ref()
             .expect("recoverable session progress");
-        assert_eq!(record.kind, InterruptionKind::Interrupted);
+        assert_eq!(record.kind, InterruptionKind::ProviderFailure);
+        assert!(
+            record
+                .public_projection()
+                .user_message
+                .starts_with("The model provider reported an error")
+        );
         assert_eq!(record.resume_action, ResumeAction::ContinueImmediately);
         assert!(
             state

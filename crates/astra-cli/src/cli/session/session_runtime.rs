@@ -2490,6 +2490,39 @@ pub fn session_state_from_journal(session_id: &str) -> Result<RestoredSessionSta
     Ok(restore_session_state_from_journal(session_id)?.session)
 }
 
+/// Fold durable evidence once per outer turn, even when several layers
+/// freed tokens and a context trace reports the same reduction.
+pub(crate) fn compressed_turns_from_journal(events: &[session_journal::JournalEvent]) -> Vec<u32> {
+    use session_journal::JournalEventType;
+    let mut turns = std::collections::BTreeSet::new();
+    for event in events {
+        let Some(turn) = event.turn else { continue };
+        let reduced = match event.event_type {
+            JournalEventType::Compact => event.turns_compacted.is_some_and(|n| n > 0),
+            JournalEventType::CompactionRetry => event.metadata.as_ref().is_some_and(|m| {
+                m["compaction"]["tokens_freed"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+            }),
+            JournalEventType::PipelineCompactionAudit => event.metadata.as_ref().is_some_and(|m| {
+                m["compaction_strategy"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s != "pressure_warning")
+                    && m["tokens_freed"].as_u64().is_some_and(|n| n > 0)
+            }),
+            JournalEventType::ContextAssemblyRecorded => event
+                .context_assembly_trace
+                .as_ref()
+                .is_some_and(|trace| trace["token_budget"]["compression_triggered"] == true),
+            _ => false,
+        };
+        if reduced {
+            turns.insert(turn);
+        }
+    }
+    turns.into_iter().collect()
+}
+
 /// Return the newest durable context-assembly trace for a local session.
 ///
 /// Context traces are derived sidecar evidence, but the journal is still the
@@ -2499,6 +2532,7 @@ pub fn session_state_from_journal(session_id: &str) -> Result<RestoredSessionSta
 /// than a user turn.
 pub(crate) fn latest_context_assembly_trace_from_journal(
     session_id: &str,
+    restore_compressed_turns: Option<&mut Vec<u32>>,
 ) -> Result<
     Option<(
         u32,
@@ -2513,6 +2547,9 @@ pub(crate) fn latest_context_assembly_trace_from_journal(
     }
     let events = session_journal::read_journal(session_id)
         .map_err(|error| format!("failed to read session journal for {session_id}: {error}"))?;
+    if let Some(turns) = restore_compressed_turns {
+        *turns = compressed_turns_from_journal(&events);
+    }
     for event in events.into_iter().rev() {
         let Some(turn) = event.turn else {
             continue;

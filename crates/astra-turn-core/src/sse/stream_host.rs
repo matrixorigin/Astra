@@ -399,6 +399,9 @@ pub trait SseStreamObserver: Send {
     /// a final root failure or terminal. Already-started work remains owned and settles.
     fn on_edge_admission_closed(&mut self) {}
 
+    /// Wake active invocations without cancelling jobs already handed to the user.
+    fn on_inference_failure(&mut self) {}
+
     /// Called when the server emits bounded, typed inter-agent communication
     /// evidence. This observation lane is intentionally separate from prompt
     /// messages and from rendering effects.
@@ -1376,7 +1379,7 @@ async fn process_sse_event_block<H: SseStreamObserver>(
     first_sse_frame_seen: &mut bool,
     reported_session_id: &mut Option<String>,
     received_at: Option<SseEventReceivedAt>,
-    edge_work_in_flight: bool,
+    defer_sse_done: bool,
     cancel_token: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<bool, astra_core::ClassifiedError> {
     // `[DONE]` establishes the only terminal transport boundary.  The
@@ -1477,20 +1480,21 @@ async fn process_sse_event_block<H: SseStreamObserver>(
     }
     if lifecycle == Some("run_finished")
         && let Some(kind) = root_terminal_abort(accum)
-        // Closing admission and aborting the stream are independent of
-        // cancelling jobs whose callback already returned a task handle.
-        // A live callback must still be woken and drained before returning.
-        && (edge_work_in_flight || !matches!(kind,
+    {
+        match kind {
             astra_core::ErrorKind::ProviderFailure
             | astra_core::ErrorKind::ProviderDeadline
             | astra_core::ErrorKind::StreamTransport
             | astra_core::ErrorKind::StreamIdle
             | astra_core::ErrorKind::ServerError
             | astra_core::ErrorKind::RateLimit
-            | astra_core::ErrorKind::ContextWindow))
-        && let Some(token) = cancel_token
-    {
-        token.cancel();
+            | astra_core::ErrorKind::ContextWindow => host.on_inference_failure(),
+            _ => {
+                if let Some(token) = cancel_token {
+                    token.cancel();
+                }
+            }
+        }
     }
     if pending_cleared {
         // A root terminal revokes executable work, not already accepted
@@ -1545,7 +1549,7 @@ async fn process_sse_event_block<H: SseStreamObserver>(
             pending.push(SsePending::Control(control));
         }
     }
-    if matches!(parsed, Some(SseJsonEvent::Done)) && !edge_work_in_flight {
+    if matches!(parsed, Some(SseJsonEvent::Done)) && !defer_sse_done {
         host.on_sse_done(accum)
             .await
             .map_err(stream_protocol_error)?;
@@ -2102,6 +2106,7 @@ struct RecordingObserver {
     stream_completed: bool,
     fail_observer_on_tick: bool,
     fail_observer_on_render: bool,
+    foreground: tokio_util::sync::CancellationToken,
     admission_closures: usize,
     admission_closed: Option<std::sync::Arc<tokio::sync::Notify>>,
     observer_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2144,6 +2149,7 @@ impl RecordingSseStreamHost {
                 stream_completed: false,
                 fail_observer_on_tick: false,
                 fail_observer_on_render: false,
+                foreground: Default::default(),
                 admission_closures: 0,
                 admission_closed: None,
                 observer_failed: observer_failed.clone(),
@@ -2208,6 +2214,10 @@ impl SseStreamObserver for RecordingObserver {
 
     fn requires_sse_done(&self) -> bool {
         self.require_sse_done
+    }
+
+    fn on_inference_failure(&mut self) {
+        self.foreground.cancel();
     }
 
     fn on_edge_admission_closed(&mut self) {
@@ -3219,7 +3229,9 @@ mod tests {
         let started = std::sync::Arc::new(tokio::sync::Notify::new());
         let cancel = tokio_util::sync::CancellationToken::new();
         let mut host = RecordingSseStreamHost::new();
-        host.edge.tool_gate = Some((started.clone(), cancel.clone()));
+        let detached = cancel.child_token();
+        host.observer.foreground = cancel.child_token();
+        host.edge.tool_gate = Some((started.clone(), host.observer.foreground.clone()));
         let bridge = tokio::spawn(async move {
             tx.send(Ok(format!(
                 "{}{}",
@@ -3266,6 +3278,10 @@ mod tests {
                 .any(|event| { event.get("type").and_then(Value::as_str) == Some("context_meta") })
         );
         assert!(result.accum.has_authoritative_failed_terminal());
+        assert!(host.observer.foreground.is_cancelled());
+        assert!(!detached.is_cancelled());
+        cancel.cancel();
+        assert!(detached.is_cancelled());
         bridge.await.unwrap();
     }
 

@@ -995,7 +995,7 @@ pub trait AgenticLoopHost: Send {
     /// against the current history, not the historical tier. Lifecycle
     /// accounting and delivery are owned by the caller, independently of
     /// quiet rendering.
-    /// Default is a no-op so non-server hosts preserve legacy behavior.
+    /// Errors are safe, static explanations that can be shown to the model.
     async fn maybe_pre_turn_compact(
         &mut self,
         _state: &mut AgenticLoopState,
@@ -5060,6 +5060,14 @@ impl AgenticLoopState {
         self.recent_rounds.last().map(|round| round.model.as_str())
     }
 
+    pub(super) fn record_context_savings(&mut self, tokens_saved: u64) {
+        self.context_compression_triggered |= crate::observability::record_context_savings(
+            self.telemetry.observability_session.as_deref(),
+            self.current_session_turn_number(),
+            tokens_saved,
+        );
+    }
+
     /// 1-based session turn number for the turn currently in progress.
     ///
     /// Two ways to derive it, in order:
@@ -6589,6 +6597,7 @@ pub(crate) mod tests {
         pub(crate) valid_tools: HashSet<String>,
         pub(crate) emitted_lines: Vec<String>,
         pub(crate) compaction_events: Vec<CompactionEvent>,
+        summary_error: Option<&'static str>,
         pub(crate) cancel_after_compaction: Option<Arc<CancellationToken>>,
         pub(crate) history_artifacts: Vec<astra_turn_types::ContextHistoryArtifactV1>,
         pub(crate) history_artifact_error: bool,
@@ -6661,6 +6670,7 @@ pub(crate) mod tests {
                 valid_tools: HashSet::new(),
                 emitted_lines: Vec::new(),
                 compaction_events: Vec::new(),
+                summary_error: None,
                 cancel_after_compaction: None,
                 history_artifacts: Vec::new(),
                 history_artifact_error: false,
@@ -7099,6 +7109,15 @@ pub(crate) mod tests {
 
         fn emit_headless_line(&mut self, _style: HeadlessStderrStyle, line: String) {
             self.emitted_lines.push(line);
+        }
+
+        async fn maybe_pre_turn_compact(
+            &mut self,
+            _state: &mut AgenticLoopState,
+            _pressure: f64,
+            _kind: CompactionKind,
+        ) -> Result<Option<CompactionEvent>, &'static str> {
+            self.summary_error.map_or(Ok(None), Err)
         }
 
         fn on_compaction(&mut self, event: CompactionEvent) {
@@ -13819,7 +13838,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn model_compaction_changes_the_next_request_only_after_an_accepted_call() {
-        for (accepted, bulky) in [(true, true), (false, true), (true, false)] {
+        for (accepted, bulky, error) in [
+            (true, true, None),
+            (false, true, None),
+            (true, false, None),
+            (
+                true,
+                false,
+                Some("Context summary inference is unavailable."),
+            ),
+        ] {
             let call = json!({"id":"compact","type":"function","function":{
                 "name":"compress_context","arguments":"{}"
             }});
@@ -13828,6 +13856,7 @@ pub(crate) mod tests {
                 text_result("Done.", 100, 20, None),
             ])
             .with_valid_tools(&["compress_context"]);
+            host.summary_error = error;
             if !accepted {
                 host.pre_execution_rejection = Some(
                     json!({"status":"rejected",
@@ -13841,6 +13870,8 @@ pub(crate) mod tests {
             state.owner_user_id = Some("test-user".into());
             state.canonical_turn_chain_id = Some("compact-turn".into());
             state.session_turn = 18;
+            let session = make_hub().start_session("test-user", "test-session");
+            state.telemetry.observability_session = Some(session.clone());
             let mut executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
                 workspace.path().to_path_buf(),
                 "test-user".into(),
@@ -13893,15 +13924,24 @@ pub(crate) mod tests {
                     && e.tokens_freed > 0),
                 accepted && bulky
             );
+            assert_eq!(
+                session.read().unwrap().compressed_turns,
+                if accepted && bulky { vec![18] } else { vec![] }
+            );
             let feedback = host.executed_volatile[1]
                 .iter()
                 .filter_map(|inj| inj.payload.as_str())
                 .find(|text| {
-                    text.starts_with("Context compacted.") || text.starts_with("Context unchanged.")
+                    text.starts_with("Context compacted.")
+                        || text.starts_with("Context unchanged.")
+                        || text.starts_with("Context compaction unavailable.")
                 });
             assert_eq!(feedback.is_some(), accepted);
             if let Some(text) = feedback {
                 assert_eq!(text.starts_with("Context compacted."), bulky);
+                if let Some(reason) = error {
+                    assert!(text.contains(reason));
+                }
             }
             assert!(!state.manual_compaction_requested);
         }
