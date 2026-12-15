@@ -721,6 +721,38 @@ fn validate_capture_projection(
     Ok(())
 }
 
+/// Resolve only immutable session report handles, never paths or external URLs.
+pub fn explain_snapshot_id(handle: &str) -> Option<&str> {
+    artifact_id_from_handle(handle)
+}
+
+/// Reuse the canonical reader for artifacts fetched through the authenticated
+/// session API. Expiry is checked here even before the next retention sweep.
+pub fn verified_explain_snapshot(
+    artifact: &StoredSessionArtifact,
+    handle: &str,
+    user: &str,
+    session: &str,
+) -> Option<Vec<u8>> {
+    if artifact.user_id != user
+        || artifact_id_from_handle(handle)? != artifact.artifact_id
+        || artifact_id(artifact.content["run_id"].as_str()?) != artifact.artifact_id
+    {
+        return None;
+    }
+    if let Some(expiry) = artifact.retention_until.as_deref() {
+        let deadline = chrono::DateTime::parse_from_rfc3339(expiry)
+            .map(|dt| dt.naive_utc())
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(expiry, "%Y-%m-%d %H:%M:%S%.f"))
+            .ok()?;
+        if deadline <= chrono::Utc::now().naive_utc() {
+            return None;
+        }
+    }
+    let (_, bytes, _) = validate_snapshot_payload_with_bytes(artifact, session, None, None).ok()?;
+    Some(bytes)
+}
+
 fn validate_snapshot_payload<'a>(
     artifact: &'a StoredSessionArtifact,
     reader_session_id: &str,
@@ -3151,6 +3183,28 @@ pub(crate) mod tests {
         artifact.content["capture_status"] = Value::String("complete".to_string());
         artifact.content["artifact_schema_version"] = Value::from(999_u64);
         assert!(envelope_status(&artifact).is_err());
+    }
+
+    #[test]
+    fn verified_stdio_report_requires_owner_session_retention_and_integrity() {
+        let id = artifact_id("run-1");
+        let handle = artifact_handle(&id);
+        let mut report = stored(explain_record(&id, "user-a", "session-a", "complete"));
+        let valid = |report: &StoredSessionArtifact| {
+            verified_explain_snapshot(report, &handle, "user-a", "session-a").is_some()
+        };
+        assert!(valid(&report));
+        assert!(verified_explain_snapshot(&report, &handle, "other", "session-a").is_none());
+        assert!(verified_explain_snapshot(&report, &handle, "user-a", "other").is_none());
+        assert!(
+            verified_explain_snapshot(&report, "file:///tmp/report", "user-a", "session-a")
+                .is_none()
+        );
+        report.retention_until = Some("2000-01-01 00:00:00".into());
+        assert!(!valid(&report));
+        report.retention_until = None;
+        report.content["turn_id"] = json!("modified");
+        assert!(!valid(&report));
     }
 
     #[test]

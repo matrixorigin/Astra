@@ -2036,16 +2036,8 @@ async fn execute_cli_command_impl(
                 Some(crate::cli::cli_config::cli_args::ServeMode::Http(http_args)) => {
                     start_http_server(&http_args.host, http_args.port).await?;
                 }
-                Some(crate::cli::cli_config::cli_args::ServeMode::Stdio) => {
-                    crate::cli::app_server::run_stdio_app_server(
-                        "stdio://",
-                        api,
-                        profile.as_deref(),
-                        global_model.as_deref(),
-                        system_prompt.as_deref(),
-                        auto_approve,
-                    )
-                    .await?;
+                Some(crate::cli::cli_config::cli_args::ServeMode::Stdio { .. }) => {
+                    return Err("stdio must launch before workspace setup".into());
                 }
             }
             Ok(ExitCode::Success)

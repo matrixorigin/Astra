@@ -272,6 +272,17 @@ class CiScopeTests(unittest.TestCase):
         scopes = classify(["./.agent/skills/verify_task/SKILL.md"])
         self.assertFalse(any(scopes.values()))
 
+    def test_python_bridge_and_shared_stdio_fixture(self) -> None:
+        for path in (
+            "astra_stdio.py", "astra_a2a.py", "a2a_contract.py",
+            "test_astra_stdio.py", "requirements-a2a.txt", "fixture_stdio.py",
+        ):
+            with self.subTest(path=path):
+                scopes = classify([f"packages/python/{path}"])
+                self.assertTrue(scopes["test_cli"])
+                self.assertEqual(scopes["sdk"], path == "fixture_stdio.py")
+        self.assertFalse(any(classify(["packages/python/README.md"]).values()))
+
     def test_sdk_change_also_validates_web_consumer(self) -> None:
         scopes = classify(["packages/sdk/src/client.ts"])
         self.assertTrue(scopes["sdk"])

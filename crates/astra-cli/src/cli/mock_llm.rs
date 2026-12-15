@@ -1001,13 +1001,24 @@ async fn handle_chat_turn(
             .expect("fixture stream");
     }
 
+    let action_header = request_body["client_action_id"]
+        .as_str()
+        .and_then(|id| id.parse().ok());
+    let acknowledge = |mut response: Response<axum::body::Body>| {
+        if let Some(value) = action_header {
+            response
+                .headers_mut()
+                .insert(astra_server_types::CHAT_ACTION_HEADER, value);
+        }
+        response
+    };
     if matches!(
         state.scenario,
         MockScenario::AgentThenComplete
             | MockScenario::FanoutThenComplete
             | MockScenario::FanoutPartialThenComplete
     ) {
-        return server_orchestration_response(state);
+        return acknowledge(server_orchestration_response(state));
     }
 
     if matches!(
@@ -1016,7 +1027,7 @@ async fn handle_chat_turn(
             | MockScenario::BackgroundThenQuestion
             | MockScenario::ForegroundThenQuestion
     ) {
-        return orchestration_response(state, request_body);
+        return acknowledge(orchestration_response(state, request_body));
     }
 
     let action_receipt = request_body["client_action_id"].as_str().filter(|_| {
@@ -1883,6 +1894,7 @@ impl MockLlmServer {
             .route("/sessions/{session_id}/transcript", get(handle_transcript))
             .route("/sessions/{session_id}/runs", get(handle_run_tree))
             .route("/chat/runs/{run_id}", delete(handle_cancel_run))
+            .route("/runtime/capabilities",get(||async{axum::Json(serde_json::json!({"external_invocation":["model_only_v1","scoped_tools_v1"]}))}))
             .route("/models", get(handle_models))
             .route("/model-access", get(handle_model_access))
             .route("/model-access/admit", post(handle_model_admission))

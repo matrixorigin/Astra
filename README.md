@@ -581,13 +581,15 @@ astra memory search "deployment preferences"
 
 ```bash
 astra serve http --host 127.0.0.1 --port 17001
-astra serve stdio
+astra serve stdio --caller-profile reviewer
 ```
 
 HTTP mode exposes the Axum API, SSE, and WebSocket transports. Stdio mode is a
 long-lived newline-delimited JSON-RPC app-server for parent processes. In stdio
-mode, `turn/start.threadId` must match the thread established by `thread/start`
-or `thread/resume`; use `thread/resume` to switch sessions. See the
+mode, initialize protocol version `"1"` and bind one Session per process.
+Launch with `--bound-thread <id>` to recover a previous action.
+The [A2A 1.0 bridge](packages/python/README.md#a2a-10-bridge) exposes
+Agent Card discovery, authenticated JSON-RPC and SSE on loopback. See the
 [CLI reference](docs/reference/cli-commands.md),
 [HTTP API](docs/reference/api-reference.md), and
 [TypeScript SDK](packages/sdk/README.md) for complete integration contracts.

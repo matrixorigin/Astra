@@ -126,6 +126,40 @@ async fn run_async() -> i32 {
             return exit_code;
         }
     };
+    if let Some(cli::cli_config::cli_args::Command::Serve(args)) = &cli.command
+        && let Some(cli::cli_config::cli_args::ServeMode::Stdio {
+            caller_profile,
+            bound_thread,
+        }) = &args.mode
+    {
+        if cli.yes
+            || cli.settings.is_some()
+            || cli.system_prompt.is_some()
+            || cli.profile.is_some()
+            || cli.api_url.is_some()
+            || cli.model.is_some()
+            || cli.continue_last
+            || cli.resume.is_some()
+            || cli.session_id.is_some()
+            || cli.no_journal_content
+            || !cli.allowed_tools.is_empty()
+            || !cli.disallowed_tools.is_empty()
+            || !cli.mcp_config.is_empty()
+            || !cli.add_dir.is_empty()
+        {
+            eprintln!("stdio accepts authority only from --caller-profile");
+            return 2;
+        }
+        return match cli::app_server::run_stdio_app_server(caller_profile, bound_thread.clone())
+            .await
+        {
+            Ok(()) => 0,
+            Err(error) => {
+                eprintln!("stdio: {error}");
+                1
+            }
+        };
+    }
     if let Err(error) = cli.validate_external_message_shorthand() {
         eprintln!("Error: {error}");
         return 2;

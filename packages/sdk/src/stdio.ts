@@ -1,0 +1,322 @@
+/** Node-only Astra stdio v1 client. Import from @astra/sdk/stdio. */
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+
+type ObjectFrame = Record<string, any>;
+export type Key = { actionScope: string; threadId: string; actionId: string };
+export interface Start {
+  outputSchema?: Record<string, unknown>;
+  input: ({ type: 'text'; text: string } | { type: 'artifactRef'; handle: string } | { type: 'image'; mediaType: string; dataBase64: string })[];
+  budget?: { timeoutSeconds?: number; hardTurnLimit?: number };
+  permissionMode?: 'deny' | 'prompt';
+  allowTools?: string[];
+  offeringId?: string;
+}
+export type Pending = { profile: string; revision: string; key: Key; request: Start; stopPending: boolean; admitted: boolean; runId?: string };
+export type Receipt = Omit<Key, 'actionScope'> & {
+  status: string; requestId: string; basis: string; runId?: string;
+  output: ({ type: 'text'; text: string } | { type: 'json'; value: unknown })[] | null;
+  outputError?: { code: string };
+};
+export interface Options {
+  profile: string;
+  executable?: string;
+  save(record: Pending): Promise<void>;
+  approve?(approval: ObjectFrame): Promise<boolean>;
+  event?(frame: ObjectFrame): Promise<void>;
+}
+export class Rejected extends Error {
+  constructor(readonly error: ObjectFrame, readonly method: string) { super(error.message); }
+}
+class PipeLoss extends Error {}
+const limit = 8 * 1024 * 1024;
+
+function checkNumber(_key: string, value: unknown) {
+  if (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
+    throw new RangeError('stdio number outside the safe JavaScript range');
+  }
+  return value;
+}
+
+function encode(method: string, params: ObjectFrame, id: string) {
+  const data = JSON.stringify({ jsonrpc: '2.0', id, method, params }, checkNumber);
+  if (Buffer.byteLength(data) > limit) throw new RangeError('frame too large');
+  return data;
+}
+
+class Pipe {
+  private readonly child;
+  private readonly closed: Promise<void>;
+  private readonly replies = new Map<string, { method: string; resolve(v: any): void; reject(e: Error): void }>();
+  private queue: { frame: ObjectFrame; size: number }[] = [];
+  private size = 0;
+  private previewGap = false;
+  private previews = 0;
+  private wake?: () => void;
+  private space?: () => void;
+  private ended = false;
+  private failure: Error = new PipeLoss();
+
+  constructor(options: Options, thread?: string) {
+    const args = ['serve', 'stdio', '--caller-profile', options.profile];
+    if (thread) args.push('--bound-thread', thread);
+    const child = this.child = spawn(options.executable ?? 'astra', args, { stdio: ['pipe', 'pipe', 'ignore'] });
+    this.closed = new Promise(resolve => child.once('close', () => resolve()));
+    child.on('error', () => this.end());
+    child.stdin.on('error', () => this.end());
+    void this.read();
+  }
+
+  private end() {
+    this.ended = true;
+    for (const reply of this.replies.values()) reply.reject(this.failure);
+    this.replies.clear();
+    this.wake?.();
+    this.space?.();
+  }
+
+  private async enqueue(frame: ObjectFrame, size: number) {
+    const tail = this.queue.at(-1);
+    const { method, params } = frame;
+    if (method === 'item/agentMessage/delta') {
+      // Reserve eight entries and one full frame for reliable notifications.
+      if (this.previewGap || this.size + size > limit) {
+        this.previewGap = true;
+        return;
+      }
+      if (tail && tail.frame.method === method && tail.size + size <= 65536 &&
+          ['requestId', 'threadId', 'actionId', 'runId', 'model_item_id'].every(k => tail.frame.params[k] === params[k])) {
+        tail.frame.params.delta += params.delta;
+        tail.size += size;
+        this.size += size;
+        return;
+      }
+      if (this.queue.length >= 24) {
+        this.previewGap = true;
+        return;
+      }
+    } else if (method === 'turn/status' && tail && tail.frame.method === method &&
+               JSON.stringify(tail.frame.params) === JSON.stringify(params)) {
+      return;
+    }
+    // Evict previews first. If only reliable events remain, let the pipe
+    // apply backpressure until the consumer makes room.
+    if (this.queue.length >= 32 || this.size + size > 2 * limit) {
+      if (this.previews) {
+        this.queue = this.queue.filter(entry => entry.frame.method !== 'item/agentMessage/delta');
+        this.previews = 0;
+        this.previewGap = true;
+        this.size = this.queue.reduce((total, entry) => total + entry.size, 0);
+      }
+      while (this.queue.length >= 32 || this.size + size > 2 * limit) {
+        // A callback can be waiting for a reply behind this burst.
+        // Bound read-ahead by both bytes and entries, then recover by key.
+        if (this.replies.size) {
+          if (this.queue.length >= 2048 || this.size + size > 2 * limit) throw new PipeLoss();
+          break;
+        }
+        await new Promise<void>(resolve => { this.space = resolve; });
+        this.space = undefined;
+        if (this.ended) return;
+      }
+    }
+    if (method === 'item/completed' && params.item?.type === 'agentMessage') this.previewGap = false;
+    if (method === 'item/agentMessage/delta') this.previews++;
+    this.queue.push({ frame, size });
+    this.size += size;
+    this.wake?.();
+  }
+
+  private async read() {
+    let parts: Buffer[] = [];
+    let size = 0;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    try {
+      for await (const chunk of this.child.stdout) {
+        let offset = 0;
+        while (offset < chunk.length) {
+          const next = chunk.indexOf(10, offset);
+          const part = chunk.subarray(offset, next < 0 ? chunk.length : next);
+          size += part.length;
+          if (size > limit) return;
+          parts.push(part);
+          if (next < 0) break;
+          const frame = JSON.parse(decoder.decode(Buffer.concat(parts)), checkNumber);
+          if (frame.jsonrpc !== '2.0') return;
+          if ('id' in frame) {
+            const reply = this.replies.get(frame.id);
+            if (!reply) return;
+            this.replies.delete(frame.id);
+            if (frame.error) reply.reject(new Rejected(frame.error, reply.method));
+            else reply.resolve(frame.result);
+          } else if (frame.method !== 'thread/started') {
+            await this.enqueue(frame, size);
+            if (this.ended) return;
+          }
+          offset = next + 1;
+          parts = [];
+          size = 0;
+        }
+      }
+    } catch (error) {
+      if (error instanceof RangeError) this.failure = error;
+      // A malformed or truncated stream cannot establish an outcome.
+    } finally {
+      this.end();
+      this.child.kill();
+    }
+  }
+
+  async rpc(method: string, params: ObjectFrame): Promise<any> {
+    const id = randomUUID();
+    return this.send(method, id, encode(method, params, id));
+  }
+
+  async send(method: string, id: string, data: string): Promise<any> {
+    if (this.ended) throw this.failure;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.end(), 30000);
+      this.replies.set(id, {
+        method,
+        resolve(value) { clearTimeout(timer); resolve(value); },
+        reject(error) { clearTimeout(timer); reject(error); },
+      });
+      this.space?.();
+      this.child.stdin.write(data + '\n');
+    });
+  }
+
+  async next() {
+    if (!this.queue.length && !this.ended) await new Promise<void>(resolve => { this.wake = resolve; });
+    const entry = this.queue.shift();
+    if (!entry) throw this.failure;
+    if (entry.frame.method === 'item/agentMessage/delta') this.previews--;
+    this.size -= entry.size;
+    this.space?.();
+    return entry.frame;
+  }
+
+  async close() {
+    this.end();
+    this.child.stdin.end();
+    const timer = setTimeout(() => this.child.kill('SIGKILL'), 2000);
+    await this.closed;
+    clearTimeout(timer);
+  }
+}
+
+export class StdioClient {
+  private active?: { pipe: Pipe; record: Pending };
+  private busy = false;
+  private saved = Promise.resolve();
+  private save(record: Pending, changes: Partial<Pick<Pending, 'stopPending' | 'admitted' | 'runId'>> = {}) {
+    const commit = this.saved.then(async () => {
+      await this.options.save(structuredClone({ ...record, ...changes }));
+      Object.assign(record, changes);
+    });
+    // The caller sees the failure. Later writes start from the last committed record.
+    this.saved = commit.catch(() => {});
+    return commit;
+  }
+  constructor(private options: Options) {}
+
+  async interrupt() {
+    if (!this.active) throw new Error('no attachment');
+    const { pipe, record } = this.active;
+    await this.save(record, { stopPending: true });
+    if (this.active?.pipe !== pipe) throw new PipeLoss();
+    return pipe.rpc('turn/interrupt', record.key);
+  }
+
+  async guide(text: string, intentId: string, runId?: string) {
+    if (!this.active) throw new Error('no attachment');
+    return this.active.pipe.rpc('turn/guide', { ...this.active.record.key, text, intentId, runId });
+  }
+
+  async run(input: { request: Start; thread?: string } | { pending: Pending }, retries = 2):
+    Promise<Receipt | { pending: Pending }> {
+    if (this.busy) throw new Error('busy');
+    if (!Number.isInteger(retries) || retries < 0 || retries > 6) throw new RangeError('expected 0 to 6 retries');
+    if ('request' in input) {
+      JSON.stringify(input.request.outputSchema, checkNumber);
+      JSON.stringify(input.request.budget, checkNumber);
+    }
+    let record = 'pending' in input ? structuredClone(input.pending) : undefined;
+    this.busy = true;
+    this.saved = Promise.resolve();
+    const { profile, approve, event } = this.options;
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const thread = record?.key.threadId ?? ('thread' in input ? input.thread : undefined);
+        const pipe = new Pipe(this.options, thread);
+        try {
+          const hello = await pipe.rpc('initialize', { protocolVersion: '1', approvals: !!approve });
+          const actionScope = hello.actionScope;
+          if (hello.protocolVersion !== '1' || !actionScope || !hello.callerRevision || !hello.capabilities.methods.includes('turn/observe')) throw new Error('invalid handshake');
+          let method: string;
+          if (!record && 'request' in input) {
+            if (!hello.capabilities.methods.includes('turn/start')) throw new Error('execution unavailable');
+            const { threadId } = await pipe.rpc(thread ? 'thread/resume' : 'thread/start', { actionScope, threadId: thread });
+            if (!threadId || (thread && thread !== threadId)) throw new Error('thread changed');
+            const key = { actionScope, threadId, actionId: randomUUID() };
+            record = { profile, revision: hello.callerRevision, key, admitted: false, stopPending: false, request: structuredClone(input.request) };
+            method = 'turn/start';
+          } else {
+            if (record?.profile !== profile || record.revision !== hello.callerRevision || record.key.actionScope !== actionScope) throw new Error('authority changed');
+            await this.saved;
+            method = record.stopPending ? 'turn/interrupt' : 'turn/observe';
+          }
+          const key = record.key;
+          const id = randomUUID();
+          const params = method === 'turn/start' ? { ...record.request, ...key } : { ...key, outputSchema: record.request.outputSchema };
+          const data = encode(method, params, id);
+          if (method === 'turn/start') await this.save(record);
+          this.active = { pipe, record };
+          const receipt = await pipe.send(method, id, data);
+          if (receipt.requestId !== id || receipt.actionId !== key.actionId || receipt.threadId !== key.threadId)
+            throw new Error('attachment changed');
+          for (;;) {
+            const frame = await pipe.next();
+            const p = frame.params;
+            if (p.requestId !== id || p.threadId !== key.threadId || p.actionId !== key.actionId)
+              throw new Error('attachment changed');
+            if (frame.method === 'turn/admitted' && !record.admitted) {
+              await this.save(record, { admitted: true });
+            }
+            if (p.runId && record.runId !== p.runId) {
+              if (record.runId) throw new Error('run changed');
+              await this.save(record, { runId: p.runId });
+            }
+            await event?.(structuredClone(frame));
+            if (frame.method === 'approval/requested') {
+              const allow = await approve?.(structuredClone(p.approval));
+              try {
+                await pipe.rpc('approval/respond', { ...key, approvalId: p.approval.id,
+                  decision: allow === true ? 'allow_once' : 'deny' });
+              } catch (error) {
+                // Guidance or Stop may have closed only this approval.
+                if (!(error instanceof Rejected) || error.error.data?.code !== 'approval_closed') throw error;
+              }
+            }
+            if (frame.method === 'turn/completed') {
+              if ((record.runId && record.runId !== p.runId) || (record.admitted && p.basis !== 'run'))
+                throw new Error('contradictory receipt');
+              return p;
+            }
+            if (frame.method === 'turn/deferred') break;
+          }
+        } catch (error) {
+          if (!(error instanceof PipeLoss) || !record) throw error;
+        } finally {
+          this.active = undefined;
+          await Promise.all([pipe.close(), this.saved]);
+        }
+        if (attempt >= retries) return { pending: record! };
+        await delay(100 * 2 ** attempt);
+      }
+    } finally {
+      this.busy = false;
+    }
+  }
+}

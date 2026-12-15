@@ -75,8 +75,13 @@ impl Observation<'_> {
         // interpretation requires the canonical output and tool facts.
         let mut preview = Some(String::new());
         let mut delay = Duration::from_millis(250);
+        let mut misses = 0;
 
         loop {
+            if misses >= (if stopping { 3 } else { 5 }) {
+                return Ok(TurnOutcome::Deferred("observation_unavailable"));
+            }
+            misses += 1;
             stopping |= self.stop.is_cancelled();
             let status = if stopping { "stopping" } else { "reconnecting" };
             if last_status != Some(status) {
@@ -316,6 +321,19 @@ impl Observation<'_> {
                     Some("text_done") if position.is_some() => {
                         answer = event["full_text"].as_str().map(str::to_owned);
                     }
+                    Some("artifact_publication") if position.is_some() => {
+                        if let Ok(publication) =
+                            astra_turn_types::ArtifactPublicationV1::from_wire(&event)
+                            && Some(publication.run_id.as_str()) == bound_run.as_deref()
+                        {
+                            write_notification(
+                                writer,
+                                "turn/artifactPublication",
+                                publication.to_wire(),
+                            )
+                            .await?;
+                        }
+                    }
                     Some("tool_call_end") if position.is_some() => {
                         if let (Some(id), Some(tool), Some(status)) = (
                             event["call_id"].as_str(),
@@ -330,6 +348,7 @@ impl Observation<'_> {
                                     tool,
                                     &status,
                                     event["duration_ms"].as_u64(),
+                                    Some(&event),
                                 ),
                             )
                             .await?;
@@ -409,7 +428,11 @@ impl Observation<'_> {
                                 paused = Some(terminal.error);
                             }
                         } else if let Some(generation) = terminal.owner_generation {
-                            if !tools_confirmed(&event, &terminal.run_id, generation) {
+                            let confirmed = tools_confirmed(&event, &terminal.run_id, generation);
+                            if let Some(wire) = &writer.1 {
+                                wire.confirmed(confirmed);
+                            }
+                            if !confirmed {
                                 super::warn_unconfirmed_tool_outcomes(writer, self.action_id).await;
                             }
                             return self
@@ -422,6 +445,9 @@ impl Observation<'_> {
                     _ => {}
                 }
                 if let Some(next) = position.and_then(|position| position.checked_add(1)) {
+                    if next > cursor {
+                        misses = 0;
+                    }
                     cursor = next;
                     delay = Duration::from_millis(250);
                 }

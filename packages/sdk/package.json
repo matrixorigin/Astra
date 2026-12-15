@@ -32,6 +32,12 @@
       "import": "./dist/index.js",
       "require": "./dist/index.cjs"
     },
+    "./stdio": {
+      "types": "./dist/stdio.d.ts",
+      "import": "./dist/stdio.js",
+      "require": "./dist/stdio.cjs"
+    },
+    "./stdio-v1.schema.json": "./stdio-v1.schema.json",
     "./react": {
       "types": "./dist/react.d.ts",
       "import": "./dist/react.js",
@@ -39,7 +45,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "stdio-v1.schema.json"
   ],
   "scripts": {
     "prepare": "npm run build",
