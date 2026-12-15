@@ -1468,7 +1468,7 @@ fn resume_session_id(args: &str) -> Result<Option<&str>, String> {
     Ok(Some(session_id))
 }
 
-fn memory_picker(action: Option<&str>) -> ListSelectionView {
+pub(super) fn memory_picker(title: &str, action: Option<&str>) -> ListSelectionView {
     let mut items = Vec::new();
     let mut results = Vec::new();
     let mut add = |name: &str, hint: &str, command: String| {
@@ -1507,11 +1507,6 @@ fn memory_picker(action: Option<&str>) -> ListSelectionView {
             format!("/memory {} --type {kind}", action.unwrap_or("list")),
         );
     }
-    let title = if action.is_some() {
-        "Memory · Choose a type"
-    } else {
-        "Memory · Actions and types"
-    };
     ListSelectionView::new(items, Some(title.into()))
         .with_command("/memory")
         .with_results(results)
@@ -1554,7 +1549,9 @@ pub(crate) fn memory_detail_view(
 
 pub(crate) fn handle_display_view_result(result: ViewResult, bottom_pane: &mut BottomPane) {
     match result {
-        ViewResult::MemoryActions => bottom_pane.push_view(Box::new(memory_picker(None))),
+        ViewResult::MemoryActions => {
+            bottom_pane.push_view(Box::new(memory_picker("Memory · Actions and types", None)))
+        }
         ViewResult::Memory(memory) => {
             bottom_pane.push_view(Box::new(memory_detail_view(
                 &memory.memory,
@@ -4424,8 +4421,10 @@ pub(super) fn dispatch_panel(
                 (action, rest),
                 ("list", "--type" | "type") | ("search", "--type")
             ) {
-                ctx.bottom_pane
-                    .push_view(Box::new(memory_picker(Some(action))));
+                ctx.bottom_pane.push_view(Box::new(memory_picker(
+                    "Memory · Choose a type",
+                    Some(action),
+                )));
                 return Some(SlashResult::Handled);
             }
             let route = match memory_command_route(args) {

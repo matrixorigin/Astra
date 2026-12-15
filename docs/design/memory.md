@@ -44,8 +44,10 @@ If persistence was requested but cannot be performed under those constraints,
 the assistant must distinguish acknowledgment from an actual stored memory.
 A completed correction must return a valid identifier for the corrected memory.
 HTTP 202 and queued write receipts report pending work, even when they carry a
-memory ID. A completed store receipt confirms persistence. Proving later-session
-recall requires a separate read.
+memory ID. A completed store receipt confirms persistence. Operation-specific
+statuses must match the requested action. Conflicting success and failure
+signals leave execution unknown. Verify the change before retrying.
+Proving later-session recall requires a separate read.
 
 For a forbidden write, the tool reports a recognized sensitivity-filter or
 access denial using a stable category. Unknown backend reasons remain unknown.
@@ -150,9 +152,11 @@ and the CLI support this filter, for example `/memory search --type profile revi
 or `astra memory search --type profile review`.
 
 In the terminal, open `/memory` and press Tab to search, organize the chat
-or choose a type. Enter fills the composer for review. The list shows content
-first with type, date and tags below. Type to filter this page. Open a row
-to see its full ID and press Delete to prepare a deletion for review.
+or choose a type. Empty lists and searches open those actions directly.
+A failed request shows its error. Enter fills the composer for review.
+The list shows content first with type, date and tags below. Type to filter
+this page. Open a row to see its full ID and press Delete to prepare a
+deletion for review.
 
 Start a durable note with its topic and scope so the preview is useful.
 Preserve why a decision was made. The `scope` filter applies to recall.

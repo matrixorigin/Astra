@@ -3306,6 +3306,63 @@ async fn memory_list_restores_page_after_details_in_a_real_pty() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_empty_pages_keep_actions_and_distinguish_service_failure() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+    let _journey = pty_journey_lock().lock().await;
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let server = MockServer::start().await;
+    let mut astra = PtyAstra::spawn(home.path(), &server.uri());
+    astra.wait_for("Message Astra", Duration::from_secs(15));
+    {
+        let _empty = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"items":[],"next_cursor":null})),
+            )
+            .expect(2)
+            .mount_as_scoped(&server)
+            .await;
+        astra.paste_and_submit("/memory");
+        astra.wait_for("No saved memories yet", UI_TRANSITION_TIMEOUT);
+        astra.wait_for("Organize this chat", UI_TRANSITION_TIMEOUT);
+        astra.write(b"working");
+        astra.write(b"\r");
+        astra.wait_for("/memory list --type working", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\r");
+        astra.wait_for("No memories of this type", UI_TRANSITION_TIMEOUT);
+        astra.wait_for("All memories", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\x1b");
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    }
+    Mock::given(method("POST"))
+        .and(path("/memory/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    astra.paste_and_submit("/memory search missing");
+    astra.wait_for("No matching memories", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("All memories", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    Mock::given(method("GET"))
+        .and(path("/memory/list"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    astra.paste_and_submit("/memory");
+    astra.wait_for("Service temporarily unavailable", UI_TRANSITION_TIMEOUT);
+    assert!(!astra.current_screen().contains("No saved memories yet"));
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn memory_commands_show_exact_details_and_report_unconfirmed_deletion() {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,

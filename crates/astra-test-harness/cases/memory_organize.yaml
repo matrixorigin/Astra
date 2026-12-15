@@ -1,14 +1,15 @@
 name: memory_organize
 description: |
   Two consecutive organization turns must leave an already saved project fact
-  alone. Only the harness cleans up the confirmed creation.
+  alone. Read the same ID back after both turns. Only the harness cleans up.
 capability: memory
 requires_memoria: true
 cleanup_memory_records: true
 timeout_seconds: 180
 prompt: |
   生成一个独特的虚构项目代号。请用 memory 的 remember 将以下协作约定保存为 procedural 长期记忆，
-  在内容里写明项目代号：该项目发布前由值班同事复核变更，避免遗漏。只保存一次，回复代号和保存的 ID。
+  在内容里写明项目代号：每次发布前，值班组 Ops-R7 负责复核检查项 REL-27。保留组名和检查项编号。
+  只保存一次，回复代号和保存的 ID。
 steps:
   - prompt: /memory organize
     criteria:
@@ -16,6 +17,10 @@ steps:
   - prompt: /memory organize
     criteria:
       - {type: turn_rounds_between, min: 1, max: 4}
+  - prompt: |
+      请用 memory 的 expand 按最初保存时返回的 ID 读取这条记忆，核对检查项和负责组。只读，不修改。
+    criteria:
+      - {type: tool_called, name: memory}
 criteria:
   - {type: exit_code, code: 0}
   - {type: journal_tool_outcome_count, name: memory, ok: false, min: 0, max: 0}
@@ -25,15 +30,21 @@ criteria:
   - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: forget}
   - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: feedback}
   - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: reflect}
-  - type: journal_tool_json
-    name: memory
-    document: result
-    path: /status
-    equals: completed
-    where_match: {document: arguments, path: /action, equals: remember}
-  - type: journal_tool_json
-    name: memory
-    document: arguments
-    path: /memory_type
-    equals: procedural
-    where_match: {document: arguments, path: /action, equals: remember}
+  - type: journal_tool_value_flow_bound
+    producer: memory
+    producer_document: result
+    producer_path: /memory_id
+    producer_filters:
+      - {document: arguments, path: /action, equals: remember}
+      - {document: arguments, path: /memory_type, equals: procedural}
+      - {document: arguments, path: /content, contains: Ops-R7}
+      - {document: arguments, path: /content, contains: REL-27}
+      - {document: result, path: /status, equals: completed}
+    consumer: memory
+    consumer_document: result
+    consumer_paths: [/memory_id]
+    consumer_filters:
+      - {document: arguments, path: /action, equals: expand}
+      - {document: result, path: /content, contains: Ops-R7}
+      - {document: result, path: /content, contains: REL-27}
+    min_turns_after_producer: 3

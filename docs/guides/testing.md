@@ -958,7 +958,8 @@ with the project name before reporting an absent preference),
 `memory_one_turn_exception` (use local context without calling the memory
 tool), `memory_full_lifecycle` (one exact ID across store, recall and deletion),
 and `memory_organize` (two successive organization requests without rewriting
-the saved note). The workflow uses `--fresh-owner` to register one isolated
+the saved note, followed by an exact-ID read checking both saved identifiers).
+The workflow uses `--fresh-owner` to register one isolated
 account on its disposable Server before running the suite. Follow-up steps
 reuse the original session.
 These cases do not measure cross-session recall or semantic ranking.

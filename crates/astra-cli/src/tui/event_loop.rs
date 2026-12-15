@@ -2567,40 +2567,35 @@ fn apply_memory_read_effect(
                 "Memory health failed: {error}"
             )));
         }
-        MemoryReadEffect::List { args, result } => match result {
-            Ok(page) => show_memory_browser(
-                page.items,
-                None,
-                Some((args, page.next_cursor)),
-                bottom_pane,
-                chat_widget,
-            ),
-            Err(error) => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
-            }
-        },
-        MemoryReadEffect::Show(result) => match result {
-            Ok(memory) => {
-                show_read_panel(
-                    Box::new(slash_dispatch::memory_detail_view(&memory, None)),
-                    "/memory show",
-                    bottom_pane,
-                    chat_widget,
-                );
-            }
-            Err(error) => {
-                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error))
-            }
-        },
-        MemoryReadEffect::Search { args, result } => match result {
-            Err(error) => {
-                chat_widget
-                    .commit_concurrent_system(history_cell::system::SystemCell::error(error));
-            }
-            Ok(memories) => {
-                show_memory_browser(memories, Some(&args), None, bottom_pane, chat_widget)
-            }
-        },
+        MemoryReadEffect::List {
+            args,
+            result: Ok(page),
+        } => show_memory_browser(
+            page.items,
+            None,
+            Some((args, page.next_cursor)),
+            bottom_pane,
+            chat_widget,
+        ),
+        MemoryReadEffect::Search {
+            args,
+            result: Ok(memories),
+        } => show_memory_browser(memories, Some(&args), None, bottom_pane, chat_widget),
+        MemoryReadEffect::Show(Ok(memory)) => show_read_panel(
+            Box::new(slash_dispatch::memory_detail_view(&memory, None)),
+            "/memory show",
+            bottom_pane,
+            chat_widget,
+        ),
+        MemoryReadEffect::List {
+            result: Err(error), ..
+        }
+        | MemoryReadEffect::Search {
+            result: Err(error), ..
+        }
+        | MemoryReadEffect::Show(Err(error)) => {
+            chat_widget.commit_concurrent_system(history_cell::system::SystemCell::error(error));
+        }
     }
 }
 
@@ -2657,16 +2652,21 @@ fn show_memory_browser(
         )));
     }
     if items.is_empty() {
-        let message = if search.is_some() {
-            "No matching memories. Try a shorter query or /memory list."
+        let title = if search.is_some() {
+            "No matching memories · Try another search"
         } else if continued {
-            "End of saved memories. Use /memory list to start again."
+            "End of saved memories"
         } else if filter.is_some() {
-            "No memories of this type. Use /memory list for all types or /memory list --type to choose another."
+            "No memories of this type · Choose another type"
         } else {
-            "No saved memories yet. Ask Astra to remember a preference or use /memory organize in a chat."
+            "No saved memories yet · Ask Astra to remember a preference"
         };
-        chat_widget.commit_concurrent_system(history_cell::system::SystemCell::info(message));
+        show_read_panel(
+            Box::new(slash_dispatch::memory_picker(title, None)),
+            "/memory",
+            bottom_pane,
+            chat_widget,
+        );
         return;
     }
     let mut header = format!(

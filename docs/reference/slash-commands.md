@@ -282,7 +282,8 @@ again. A search count means the tool found matches. It does not establish
 which memories influenced the answer. The completion line omits note contents.
 
 Open `/memory` and press **Tab** to search all memories, organize this chat
-or browse by type. Choose an action with **Enter**, review the command and
+or browse by type. If the list or search has no results, the actions open
+automatically. Choose an action with **Enter**, review the command and
 press **Enter** again to run it. Typing in the list filters the current page.
 Open a memory with **Enter**. Press **Delete** to prepare its deletion command.
 Review the ID and press **Enter** to submit, or **Esc** to cancel.

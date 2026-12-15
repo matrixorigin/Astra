@@ -410,40 +410,53 @@ fn memory_receipt_status(
     {
         return Err(INVALID_MEMORY_WRITE_RECEIPT);
     }
-    if response.get("error").is_some_and(|error| !error.is_null())
-        || response.get("success") == Some(&Value::Bool(false))
-        || matches!(
-            response.get("status").and_then(Value::as_str),
-            Some("error" | "failed")
-        )
+    let status = response.get("status").and_then(Value::as_str);
+    let success = response.get("success").and_then(Value::as_bool);
+    let rejected = matches!(status, Some("error" | "failed" | "rejected"));
+    if rejected
+        || success == Some(false)
+        || response.get("error").is_some_and(|error| !error.is_null())
     {
+        // Conflicting evidence after dispatch cannot establish a rejection.
+        if !management
+            && (http_status == reqwest::StatusCode::ACCEPTED
+                || success == Some(true)
+                || (status.is_some() && !rejected)
+                || ["purged", "deleted_count"]
+                    .iter()
+                    .any(|key| response[*key].as_u64().is_some_and(|n| n > 0)))
+        {
+            return Err(INVALID_MEMORY_WRITE_RECEIPT);
+        }
         return Err(if management {
             "memory backend did not complete the operation"
         } else {
             "memory backend rejected the write"
         });
     }
-    if management {
-        match response.get("skipped") {
-            Some(Value::Bool(true)) => return Ok("skipped"),
-            Some(Value::Bool(false)) | None => {}
-            _ => return Err(INVALID_MEMORY_WRITE_RECEIPT),
-        }
+    match response.get("skipped") {
+        Some(Value::Bool(true)) if management => return Ok("skipped"),
+        Some(Value::Bool(false)) | None => {}
+        _ => return Err(INVALID_MEMORY_WRITE_RECEIPT),
     }
-    let status = match response.get("status").and_then(Value::as_str) {
-        None | Some("ok" | "success" | "completed" | "created" | "updated" | "deleted") => {
-            "completed"
-        }
+    let status = match status {
+        None | Some("ok" | "success" | "completed") => "completed",
+        Some("created") if management || tool_operation == Some("remember") => "completed",
+        Some("updated") if management || tool_operation == Some("update") => "completed",
+        Some("deleted") if management || tool_operation == Some("forget") => "completed",
         Some("not_found") if tool_operation == Some("forget") => "not_found",
         Some("degraded") if management => "degraded",
         Some("skipped") if management => "skipped",
-        Some("rejected") if management => {
-            return Err("memory backend rejected the operation");
-        }
         Some("queued") => "queued",
         Some("pending") => "pending",
         Some("accepted") => "accepted",
-        Some("partial") => "partial",
+        Some("partial")
+            if management
+                || tool_operation == Some("forget")
+                || http_status == reqwest::StatusCode::ACCEPTED =>
+        {
+            "partial"
+        }
         Some(_) => return Err(INVALID_MEMORY_WRITE_RECEIPT),
     };
     Ok(
@@ -4387,6 +4400,38 @@ mod tests {
             assert!(!output.contains("private stored memory"));
             assert!(output.len() < 1024);
             server.verify().await;
+        }
+    }
+
+    #[test]
+    fn contradictory_write_receipts_preserve_unknown_execution() {
+        for (operation, body) in [
+            (
+                "remember",
+                json!({"status":"completed","memory_id":"A","success":false}),
+            ),
+            ("remember", json!({"status":"partial"})),
+            ("remember", json!({"memory_id":"A","skipped":true})),
+            ("update", json!({"status":"deleted","memory_id":"B"})),
+            (
+                "forget",
+                json!({"status":"completed","deleted_count":1,"error":"private"}),
+            ),
+            ("forget", json!({"status":"failed","purged":1})),
+            ("feedback", json!({"status":"failed","success":true})),
+        ] {
+            let receipt = memory_write_receipt(
+                operation,
+                &json!({"memory_id":"A"}),
+                reqwest::StatusCode::OK,
+                &body.to_string(),
+            )
+            .unwrap();
+            assert_eq!(receipt, unknown_write(operation), "{body}");
+            let result = memory_tool_result(receipt.to_string());
+            assert!(crate::execution_outcome::outcome_is_unknown(
+                result.metadata.as_ref()
+            ));
         }
     }
 
