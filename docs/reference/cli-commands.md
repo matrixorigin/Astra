@@ -646,11 +646,19 @@ Navigation also preserves the draft suspended while browsing history, including
 pasted content. An unchanged recalled message remains in history; edited recall
 and distinct original drafts return for editing through the same unsent list.
 These editable drafts remain local to the running client.
+
+In a draft spanning several displayed rows, Up and Down move the cursor between
+rows, including when a long line wraps. At the top or bottom, they keep the draft
+in the editor. With an empty composer, Up still recalls the previous input.
+An unchanged recalled entry can continue browsing history at the document
+boundary.
+
 While you type ordinary text, fuzzy history matches appear below the input box
-and update as you edit. Longer queries use prefix matching. Use Up and Down to
-select a visible match, Tab to put it in the input box for editing, or Esc to
-close the list. Enter sends the text in the input box. Slash, skill and mention
-completion take priority. Ctrl+R also finds entries beyond the inline scan budget.
+and update as you edit. Longer queries use prefix matching. In a single-row
+draft, use Up and Down to select a visible match. Use Tab to put the selected
+match in the input box for editing, or Esc to close the list. Enter sends the
+text in the input box. Slash, skill and mention completion take priority.
+Ctrl+R also finds entries beyond the inline scan budget.
 Ctrl+R starts inline readline-style history search in the existing composer,
 including when it already contains a draft; no popup replaces the input box.
 The `(reverse-i-search)` line shows the query and current match. Type to filter,

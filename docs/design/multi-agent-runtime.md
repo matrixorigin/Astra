@@ -35,7 +35,10 @@ identity so presentation compaction cannot leave an accepted tool call open.
 Malformed, unknown, rejected, or uncertain-delivery receipts must not gain
 accepted-control authority. Existing run/call ownership checks, child completion
 barriers and Work settlement remain authoritative. Question correlation is
-advisory and does not create another lifecycle dependency. Evaluation,
+advisory and does not create another lifecycle dependency. A queued answer
+receipt identifies the original question by `request_id` and the outgoing
+answer by `message_id`. The sender should wait for new evidence before
+assuming delivery or completion and avoid resending the answer. Evaluation,
 recovery, and Server result projection consume the same classification; a later
 control receipt cannot erase an unrelated failed verification.
 An observation error does not establish child termination or release ownership.

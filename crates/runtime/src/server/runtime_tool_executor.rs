@@ -112,7 +112,6 @@ use astra_turn_core::file_edit_journal::FileEditJournal;
 
 mod tool_handlers;
 
-pub(super) const DEFAULT_MEMORY_PRODUCER_ID: &str = "server-run";
 pub(crate) const PRE_DISPATCH_REJECTION_FIELD: &str = "astra_pre_dispatch_rejection";
 const PROVIDER_SCHEMA_VALIDATION_REJECTION: &str = "provider_schema_validation";
 
@@ -141,13 +140,6 @@ impl WorkRuntimeBinding {
             branch_id,
         }
     }
-}
-
-pub(super) fn memory_producer_id(run_id: Option<&str>) -> &str {
-    run_id
-        .map(str::trim)
-        .filter(|run_id| !run_id.is_empty())
-        .unwrap_or(DEFAULT_MEMORY_PRODUCER_ID)
 }
 
 #[cfg(test)]

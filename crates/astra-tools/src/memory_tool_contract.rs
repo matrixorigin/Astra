@@ -67,6 +67,93 @@ pub fn memory_action_from_args(args: &Value) -> Result<MemoryAction, String> {
     }
 }
 
+/// The model must identify the note before writing. Only the explicit HTTP
+/// query route may ask Memoria to choose a match.
+pub fn correction_target(args: &Value) -> Result<&str, &'static str> {
+    let id = args["memory_id"]
+        .as_str()
+        .ok_or("Update requires the exact memory_id returned by recall.")?;
+    validate_correction_request(args, Some(id))?;
+    Ok(id)
+}
+
+pub fn validate_correction_request(args: &Value, target: Option<&str>) -> Result<(), &'static str> {
+    let has = |field: &str| args.get(field).is_some();
+    if ["memory_type", "trust_tier", "tags", "importance", "project"]
+        .into_iter()
+        .any(has)
+    {
+        return Err("Update changes content only. Omit memory_type and other metadata.");
+    }
+    let mixed = ["memory_ids", "selection_id", "scope", "topic"]
+        .into_iter()
+        .any(has);
+    let valid = match target {
+        Some(id) => {
+            astra_memoria::validate_memory_id(id).is_ok()
+                && args.get("memory_id").is_none_or(|value| value == id)
+                && !["query", "session_scope", "subject_id", "memory_types"]
+                    .into_iter()
+                    .any(has)
+        }
+        None => {
+            args.get("memory_id").is_none()
+                && args["query"].as_str().is_some_and(|q| !q.trim().is_empty())
+        }
+    };
+    if mixed || !valid {
+        return Err(
+            "Use one exact memory_id for update. Recall first, then omit query, selection and scope.",
+        );
+    }
+    Ok(())
+}
+
+/// A tool call has exactly one selector. Resolve selection receipts before
+/// transport. Only explicit IDs can be used as cleanup evidence.
+#[derive(Debug)]
+pub enum ForgetTarget<'a> {
+    Ids(Vec<String>),
+    Selection(&'a str),
+}
+
+pub fn forget_target(args: &Value) -> Result<ForgetTarget<'_>, &'static str> {
+    const INVALID: &str =
+        "memory(action=forget) requires exactly one of memory_id, memory_ids or selection_id";
+    if args.get("query").is_some() || args.get("scope").is_some() {
+        return Err(
+            "Forget requires exact IDs or a selection. Recall first and omit query and scope.",
+        );
+    }
+    let values = match (
+        args.get("memory_id"),
+        args.get("memory_ids"),
+        args.get("selection_id"),
+        args.get("topic"),
+    ) {
+        (Some(id), None, None, None) => std::slice::from_ref(id),
+        (None, Some(Value::Array(ids)), None, None) if !ids.is_empty() => ids.as_slice(),
+        (None, None, Some(Value::String(id)), None) if !id.trim().is_empty() => {
+            return Ok(ForgetTarget::Selection(id.trim()));
+        }
+        _ => return Err(INVALID),
+    };
+    let mut ids = Vec::new();
+    for value in values {
+        let id = value.as_str().ok_or(INVALID)?;
+        if astra_memoria::validate_memory_id(id).is_err() {
+            return Err("memory(action=forget) requires valid, nonempty memory IDs");
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            if ids.len() == astra_memoria::MAX_EXACT_PURGE_IDS {
+                return Err("memory purge accepts at most 64 distinct memory_ids");
+            }
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ForgetTarget::Ids(ids))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

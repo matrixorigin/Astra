@@ -22,3 +22,4 @@ subagent_model_selection/flash_model_name_is_output.yaml
 memory_preference_lookup.yaml
 memory_one_turn_exception.yaml
 memory_full_lifecycle.yaml
+memory_organize.yaml
