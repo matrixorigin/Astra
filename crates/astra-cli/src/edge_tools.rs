@@ -5623,7 +5623,7 @@ impl ToolExecutor {
                 "enter_plan_mode" => self.enter_plan_mode_remote(args).await,
                 "exit_plan_mode" => self.exit_plan_mode_remote(args).await,
                 "adjust_config" => self.adjust_config(args, tool_result_fields),
-                "compress_context" => self.compress_context(args),
+                "compress_context" => astra_tools::schemas::COMPACTION_REQUEST_RECEIPT.to_owned(),
                 "get_agent_info" => self.get_agent_info(args).await,
                 "reflect" => {
                     let topic = args

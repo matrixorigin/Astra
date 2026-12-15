@@ -2972,6 +2972,48 @@ async fn task_execution_plan_authoring_denies_writes_and_child_input_at_public_e
 }
 
 #[tokio::test]
+async fn detached_shell_finishes_after_provider_failure_without_relaunch() {
+    use astra_turn_core::sse_stream_host::{NoopSseStreamHost, consume_sse_stream_cancellable};
+    let (workspace, executor) = fixture();
+    let token = tokio_util::sync::CancellationToken::new();
+    let launch = executor.execute_with_invocation_metadata_cancelable(
+        "bash",
+        &json!({"command":"printf ready; while [ ! -f release ]; do sleep 0.05; done; printf finished",
+            "yield_time_ms":0,"timeout":10}),
+        ToolInvocationMetadata::default(),
+        Some(&token),
+    ).await;
+    let fields = launch.tool_result_fields.unwrap();
+    let id = fields["task_id"].as_str().unwrap();
+    wait_for_live_bytes(&executor, id, 5).await;
+    let wire = concat!(
+        "data: {\"type\":\"session_info\",\"session_id\":\"s\",\"run_id\":\"r\"}\n\n",
+        "data: {\"type\":\"run_finished\",\"run_id\":\"r\",\"owner_generation\":1,\"status\":\"failed\",\"error_kind\":\"provider_failure\"}\n\n"
+    );
+    let (_, abort) = consume_sse_stream_cancellable(
+        &mut futures_util::stream::iter([Ok(wire.as_bytes().to_vec())]),
+        &mut NoopSseStreamHost::default(),
+        Duration::from_secs(2),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(abort, Some(astra_core::ErrorKind::ProviderFailure));
+    std::fs::write(workspace.path().join("release"), b"").unwrap();
+    let result = call(
+        &executor,
+        "task_output",
+        json!({"task_id":id,"block":true,"timeout_ms":5000}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    assert!(
+        output_chunk(&result).contains("readyfinished"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
 async fn task_execution_background_task_retains_launch_cancellation() {
     let (_root, executor) = fixture();
     let cancellation = tokio_util::sync::CancellationToken::new();

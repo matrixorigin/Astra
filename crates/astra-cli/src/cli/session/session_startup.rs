@@ -302,7 +302,14 @@ fn initialize_session_artifacts(
     // before the deferred workspace sidecar runs. Repair that deterministic
     // recovery window from the journal so `/resume`, `/session`, and explain
     // do not keep presenting an older context surface forever.
-    match session_runtime::latest_context_assembly_trace_from_journal(session_id) {
+    let mut compressed_turns = Vec::new();
+    match session_runtime::latest_context_assembly_trace_from_journal(
+        session_id,
+        state
+            .observability_session
+            .is_none()
+            .then_some(&mut compressed_turns),
+    ) {
         Ok(Some((trace_turn, trace))) => {
             // Live settlement may already hold a newer trace whose sidecar
             // has not reached the journal/workspace yet. Order by producer
@@ -408,6 +415,10 @@ fn initialize_session_artifacts(
                 astra_runtime::observability::ObservabilitySession::new_simple(session_id),
             ))
         });
+        if let Some(session) = &state.observability_session {
+            astra_core::sync_poison::recover_rwlock_write(session).compressed_turns =
+                compressed_turns;
+        }
         // Rebound sessions must project the active configuration again, even
         // when the previous observability instance already consumed the marker.
         state.observability_config_pending = true;
@@ -1240,11 +1251,12 @@ mod tests {
                     Some("gpt-5"),
                 ))
                 .unwrap();
-            let trace = astra_turn_core::context_assembly_trace::ContextAssemblyTrace {
+            let mut trace = astra_turn_core::context_assembly_trace::ContextAssemblyTrace {
                 turn_id: "opaque-recovered-request".into(),
                 session_id: sid.clone(),
                 ..Default::default()
             };
+            trace.token_budget.compression_triggered = true;
             writer
                 .append(&session_journal::JournalEvent::context_assembly_recorded(
                     Some(&sid),
@@ -1284,6 +1296,16 @@ mod tests {
                 }
             });
             initialize_journal(&mut state, &sid);
+            assert_eq!(
+                state
+                    .observability_session
+                    .as_ref()
+                    .unwrap()
+                    .read()
+                    .unwrap()
+                    .compressed_turns,
+                [3]
+            );
             let persisted = astra_services::session_workspace::read_workspace(&sid).unwrap();
             assert_eq!(persisted.turn_count, workspace_turn, "{label}");
             assert_eq!(

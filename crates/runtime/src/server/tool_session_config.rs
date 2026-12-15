@@ -252,7 +252,7 @@ fn record_config_rollback(
         journal,
         journal_turn_index,
         format!("adjust_config:{path}"),
-        SessionStateRollbackAction::ConfigOverride {
+        SessionStateRollbackAction {
             path: path.to_string(),
             old_value: mutation.update.old_value.clone(),
             expected_revision: Arc::new(std::sync::atomic::AtomicU64::new(owner_revision)),
@@ -797,102 +797,6 @@ where
     }
 }
 
-pub(crate) fn persist_manual_compression(
-    user_id: &str,
-    session_id: &str,
-    turn: u32,
-    reason: &str,
-    source: &str,
-) -> Result<(), String> {
-    let writer = astra_services::session_journal::JournalWriter::for_user(user_id, session_id)
-        .map_err(|e| e.to_string())?;
-    let mut event = astra_services::session_journal::JournalEvent::compact_with_summary(
-        Some(session_id),
-        turn,
-        1,
-        0,
-        Some(reason),
-    );
-    event.metadata = Some(json!({
-        "source": source,
-        "reason": reason,
-        "manual": true,
-    }));
-    writer.append(&event).map_err(|e| e.to_string())
-}
-
-pub(crate) fn execute_compress_context(
-    user_id: &str,
-    session_id: &str,
-    observability_session: Option<&Arc<RwLock<crate::observability::ObservabilitySession>>>,
-    args: &Value,
-    session_state_journal: &StdMutex<SessionStateRollbackJournal>,
-    journal_turn_index: u32,
-) -> String {
-    let reason = args
-        .get("reason")
-        .and_then(Value::as_str)
-        .unwrap_or("manual_request");
-    let Some(observability_session) = observability_session else {
-        return session_tool_output(json!({"error": "No observability session available"}));
-    };
-    let mut session = match observability_session.write() {
-        Ok(guard) => guard,
-        Err(_) => {
-            return session_tool_output(
-                json!({"error": "Failed to acquire observability session"}),
-            );
-        }
-    };
-    let session_snapshot = session.rollback_snapshot();
-
-    let turn = if session.turn_number == 0 {
-        1
-    } else {
-        session.turn_number
-    };
-    let previous_compression_count = session.compressed_turns.len();
-    let already_compressed_this_turn = session.compressed_turns.contains(&turn);
-
-    if let Err(error) = persist_manual_compression(
-        user_id,
-        session_id,
-        turn,
-        reason,
-        "runtime_tool_executor:compress_context",
-    ) {
-        return session_tool_output(json!({
-            "error": "failed_to_persist_manual_compression",
-            "detail": error,
-            "turn": turn,
-            "reason": reason,
-        }));
-    }
-
-    session.record_compression(turn);
-    let compression_count = session.compressed_turns.len();
-
-    tool_session_state_rollback::record(
-        session_state_journal,
-        journal_turn_index,
-        format!("compress_context:turn-{turn}"),
-        SessionStateRollbackAction::Compression {
-            turn,
-            snapshot: Box::new(session_snapshot),
-        },
-    );
-
-    json!({
-        "status": "ok",
-        "turn": turn,
-        "reason": reason,
-        "previous_compression_count": previous_compression_count,
-        "already_compressed_this_turn": already_compressed_this_turn,
-        "compression_count": compression_count,
-    })
-    .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,76 +917,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_compress_context_records_and_replays_canonical_rollback() {
-        let sessions = tempfile::TempDir::new().expect("sessions tempdir");
-        let _journal_guard = astra_services::session_journal::JournalDirGuard::new(sessions.path());
-        let session_id = "sess-compress-context";
-        let session = Arc::new(RwLock::new(
-            crate::observability::ObservabilitySession::new_simple(session_id),
-        ));
-        session.write().expect("session write").turn_number = 3;
-
-        let journal = StdMutex::new(SessionStateRollbackJournal::default());
-        let output = execute_compress_context(
-            "test-user",
-            session_id,
-            Some(&session),
-            &json!({"reason": "manual_test"}),
-            &journal,
-            0,
-        );
-        let output: Value = serde_json::from_str(&output).expect("json output");
-
-        assert_eq!(output["status"], "ok");
-        assert_eq!(output["turn"], 3);
-        assert_eq!(output["reason"], "manual_test");
-        assert_eq!(output["previous_compression_count"], 0);
-        assert_eq!(output["compression_count"], 1);
-        assert!(
-            session
-                .read()
-                .expect("session read")
-                .compressed_turns
-                .contains(&3)
-        );
-        let rollback_entries = tool_session_state_rollback::entries(&journal);
-        assert_eq!(rollback_entries.len(), 1);
-        match &rollback_entries[0].action {
-            SessionStateRollbackAction::Compression { turn, snapshot } => {
-                assert_eq!(*turn, 3);
-                assert!(snapshot.compressed_turns.is_empty());
-            }
-            other => panic!("expected compression rollback, got {other:?}"),
-        }
-        tool_session_state_rollback::restore_entry(
-            &tool_session_state_rollback::SessionStateRestoreContext {
-                user_id: "test-user".into(),
-                session_id: session_id.into(),
-                observability_session: Some(session.clone()),
-            },
-            &rollback_entries[0],
-            None,
-        )
-        .await
-        .expect("replay compression rollback");
-        assert!(
-            !session
-                .read()
-                .expect("session read after rollback")
-                .compressed_turns
-                .contains(&3)
-        );
-
-        let events =
-            astra_services::session_journal::read_journal_for_user("test-user", session_id)
-                .expect("compression journal");
-        assert!(events.iter().any(|event| {
-            event.event_type == astra_services::session_journal::JournalEventType::Compact
-                && event.turn == Some(3)
-        }));
-    }
-
-    #[tokio::test]
     async fn execute_adjust_config_updates_and_replays_canonical_rollback() {
         let fixture = ConfigFixture::new("sess-adjust-config", 5);
         let old_top_k = fixture.alternate();
@@ -1094,21 +928,17 @@ mod tests {
         assert_eq!(output["new"], new_top_k);
         let rollback_entries = tool_session_state_rollback::entries(&fixture.rollback_journal);
         assert_eq!(rollback_entries.len(), 1);
-        match &rollback_entries[0].action {
-            SessionStateRollbackAction::ConfigOverride {
-                path,
-                old_value,
-                expected_revision,
-            } => {
-                assert_eq!(path, TOP_K_PATH);
-                assert_eq!(old_value, &json!(old_top_k));
-                assert_eq!(
-                    expected_revision.load(std::sync::atomic::Ordering::Relaxed),
-                    2
-                );
-            }
-            other => panic!("expected config rollback, got {other:?}"),
-        }
+        let SessionStateRollbackAction {
+            path,
+            old_value,
+            expected_revision,
+        } = &rollback_entries[0].action;
+        assert_eq!(path, TOP_K_PATH);
+        assert_eq!(old_value, &json!(old_top_k));
+        assert_eq!(
+            expected_revision.load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
         tool_session_state_rollback::restore_entry(
             &tool_session_state_rollback::SessionStateRestoreContext {
                 user_id: TEST_USER.into(),
@@ -1212,11 +1042,11 @@ mod tests {
         let owner_revisions =
             tool_session_state_rollback::restore_plan_for_turn(&fixture.rollback_journal, 0)
                 .iter()
-                .map(|entry| match &entry.action {
-                    SessionStateRollbackAction::ConfigOverride {
-                        expected_revision, ..
-                    } => expected_revision.load(std::sync::atomic::Ordering::Relaxed),
-                    other => panic!("expected config rollback, got {other:?}"),
+                .map(|entry| {
+                    entry
+                        .action
+                        .expected_revision
+                        .load(std::sync::atomic::Ordering::Relaxed)
                 })
                 .collect::<Vec<_>>();
         assert_eq!(owner_revisions, vec![2, 1]);
@@ -1406,21 +1236,17 @@ mod tests {
         assert_eq!(fixture.config.lock().unwrap().mutation_counter, (6, 1));
         let entries = tool_session_state_rollback::entries(&fixture.rollback_journal);
         assert_eq!(entries.len(), 1);
-        match &entries[0].action {
-            SessionStateRollbackAction::ConfigOverride {
-                path,
-                old_value,
-                expected_revision,
-            } => {
-                assert_eq!(path, TOP_K_PATH);
-                assert_eq!(old_value, &json!(fixture.baseline));
-                assert_eq!(
-                    expected_revision.load(std::sync::atomic::Ordering::Relaxed),
-                    1
-                );
-            }
-            other => panic!("expected config rollback, got {other:?}"),
-        }
+        let SessionStateRollbackAction {
+            path,
+            old_value,
+            expected_revision,
+        } = &entries[0].action;
+        assert_eq!(path, TOP_K_PATH);
+        assert_eq!(old_value, &json!(fixture.baseline));
+        assert_eq!(
+            expected_revision.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     #[test]
@@ -1571,12 +1397,9 @@ mod tests {
         assert_eq!(fixture.config.lock().unwrap().mutation_counter, (7, 0));
         let entries = tool_session_state_rollback::entries(&fixture.rollback_journal);
         assert_eq!(entries.len(), 1);
-        let SessionStateRollbackAction::ConfigOverride {
+        let SessionStateRollbackAction {
             expected_revision, ..
-        } = &entries[0].action
-        else {
-            panic!("superseded config mutation must retain its revision-owned rollback");
-        };
+        } = &entries[0].action;
         assert_eq!(
             expected_revision.load(std::sync::atomic::Ordering::Relaxed),
             1
@@ -1732,12 +1555,9 @@ mod tests {
         assert_eq!(fixture.config.lock().unwrap().mutation_counter, (3, 1));
         let entries = tool_session_state_rollback::entries(&fixture.rollback_journal);
         assert_eq!(entries.len(), 1);
-        let SessionStateRollbackAction::ConfigOverride {
+        let SessionStateRollbackAction {
             expected_revision, ..
-        } = &entries[0].action
-        else {
-            panic!("durable config mutation must retain its rollback fact");
-        };
+        } = &entries[0].action;
         assert_eq!(
             expected_revision.load(std::sync::atomic::Ordering::Relaxed),
             1
@@ -1800,12 +1620,9 @@ mod tests {
         assert_eq!(output["remote_projection_current"], true);
         let entries = tool_session_state_rollback::entries(&fixture.rollback_journal);
         assert_eq!(entries.len(), 1);
-        let SessionStateRollbackAction::ConfigOverride {
+        let SessionStateRollbackAction {
             expected_revision, ..
-        } = &entries[0].action
-        else {
-            panic!("superseded config mutation must retain its rollback fact");
-        };
+        } = &entries[0].action;
         assert_eq!(
             expected_revision.load(std::sync::atomic::Ordering::Relaxed),
             1

@@ -224,6 +224,9 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     }
     use astra_core::ErrorKind;
     let mut message = match terminal.error_kind? {
+        ErrorKind::ProviderFailure => {
+            "The provider stopped the model response. Astra did not retry automatically."
+        }
         ErrorKind::StreamTransport | ErrorKind::StreamIdle => {
             "The model response was interrupted and this run stopped."
         }
@@ -576,6 +579,16 @@ mod tests {
             .unwrap()
             .recovery_block = None;
         assert!(super::stopped_model_request(&failure).is_none());
+        failure
+            .partial
+            .observed_run_terminal
+            .as_mut()
+            .unwrap()
+            .error_kind = Some(astra_core::ErrorKind::ProviderFailure);
+        let message = super::stopped_model_request(&failure).unwrap();
+        assert!(message.contains("did not retry automatically"));
+        assert!(message.contains("continue in this session"));
+        assert!(message.contains("effects of unconfirmed calls"));
         failure.partial.observed_run_terminal = terminal("stream_transport");
         failure.partial.tool_calls_count = 69;
         assert!(

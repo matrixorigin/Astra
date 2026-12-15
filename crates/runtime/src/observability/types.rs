@@ -103,17 +103,6 @@ pub struct ObservabilitySession {
     pub injection_history: astra_turn_core::injection_tracking::InjectionHistory,
 }
 
-#[derive(Debug)]
-pub struct ObservabilitySessionRollbackSnapshot {
-    pub config: RuntimeConfig,
-    pub original_query: Option<String>,
-    pub recent_queries: Vec<String>,
-    pub compressed_turns: Vec<u32>,
-    pub user_corrections: Vec<u32>,
-    pub context_traces: Vec<ContextAssemblyTrace>,
-    pub last_query_at: Option<Instant>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryBehavior {
     pub delay_since_last_query_ms: Option<u64>,

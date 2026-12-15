@@ -42,6 +42,20 @@ command to finish; independently owned agent/fanout controls can remain availabl
 composer input still addresses the parent. Capability introspection reports
 `shell_task_controls` separately from agent and fanout task controls.
 
+A failed inference ends the current run and closes admission for new Edge
+calls. Astra cancels and drains active invocations, including pending input
+prompts. Jobs whose task handles have already been returned keep running
+under their existing deadlines, even during another callback. Check their
+status with `/tasks` or `task_output` before starting another copy. The launch
+scope also stops on explicit cancellation, policy denial, contract violation
+or exhaustion of execution budgets or resources. A provider rejection,
+including billing and authentication errors, ends only the foreground work.
+
+An explicit provider error without a more specific classification is recorded
+as `provider_failure`. It preserves partial progress for continuation and
+does not authorize automatic replay. The request ID and sanitized stream
+reason remain available for diagnosis.
+
 Retaining output for a completed foreground command does not turn it into a
 background task or create a second completion notification. The task panel
 orders its bounded retained history by active work, actionable results and

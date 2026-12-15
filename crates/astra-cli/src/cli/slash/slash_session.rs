@@ -151,7 +151,7 @@ pub(crate) fn build_export_markdown(
                     evt.duration_ms.unwrap_or(0) as f64 / 1000.0,
                 ));
             }
-            session_journal::JournalEventType::Compact => {
+            session_journal::JournalEventType::Compact if evt.is_applied_compaction() => {
                 let summary_line = evt
                     .metadata
                     .as_ref()

@@ -3701,7 +3701,7 @@ pub(crate) fn record_context_compactions<H: AgenticLoopHost>(
         ) else {
             continue;
         };
-        state.context_compression_triggered = true;
+        state.record_context_savings(event.tokens_freed);
         state.compact_tier_applied = state.compact_tier_applied.max(observation.tier);
         state
             .compaction_effectiveness
@@ -4786,7 +4786,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                         } else {
                             (tokens_before as f64 / state.max_turn_input_tokens as f64).min(1.0)
                         };
-                        state.context_compression_triggered = true;
+                        state.record_context_savings(tokens_freed);
                         state.step_recorder.record_compaction_with_kind(
                             &result.tier.to_string(),
                             result.messages_removed.min(u32::MAX as usize) as u32,
@@ -11571,6 +11571,55 @@ mod tests {
         assert!(
             host.turn_completed_run_ids.is_empty(),
             "hook must not fire on execute_turn error"
+        );
+    }
+
+    #[tokio::test]
+    async fn opaque_provider_failure_preserves_progress_without_automatic_replay() {
+        let mut state = make_state();
+        state.remaining_turns = 5;
+        let error = astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::ProviderFailure,
+            "Provider stopped the response.",
+        )
+        .with_details_json(
+            serde_json::json!({"stream_failure_reason":"provider_error_event",
+            "partial_full_text":"Already checked the build."})
+            .to_string(),
+        );
+        let mut host = DirectErrorHost::new(error);
+        let result = execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(error) if error.kind == astra_core::ErrorKind::ProviderFailure)
+        );
+        assert_eq!(state.llm_rounds_completed, 1);
+        assert!(!state.provider_adaptation.safe_recovery_attempted);
+        let record = state
+            .interruption
+            .as_ref()
+            .expect("recoverable session progress");
+        assert_eq!(record.kind, InterruptionKind::ProviderFailure);
+        assert!(
+            record
+                .public_projection()
+                .user_message
+                .starts_with("The model provider reported an error")
+        );
+        assert_eq!(record.resume_action, ResumeAction::ContinueImmediately);
+        assert!(
+            state
+                .messages
+                .iter()
+                .any(|m| m["content"] == "Already checked the build.")
         );
     }
 

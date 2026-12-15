@@ -11,16 +11,10 @@ use crate::server::tool_session_config::{
 };
 
 #[derive(Debug, Clone)]
-pub(crate) enum SessionStateRollbackAction {
-    ConfigOverride {
-        path: String,
-        old_value: Value,
-        expected_revision: Arc<AtomicU64>,
-    },
-    Compression {
-        turn: u32,
-        snapshot: Box<crate::observability::ObservabilitySessionRollbackSnapshot>,
-    },
+pub(crate) struct SessionStateRollbackAction {
+    pub(crate) path: String,
+    pub(crate) old_value: Value,
+    pub(crate) expected_revision: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone)]
@@ -125,7 +119,7 @@ impl SessionStateRollbackJournal {
             return false;
         };
         if let Some((next_sequence, revision)) = next_config_owner
-            && let Some(SessionStateRollbackAction::ConfigOverride {
+            && let Some(SessionStateRollbackAction {
                 expected_revision, ..
             }) = self
                 .entries
@@ -140,33 +134,9 @@ impl SessionStateRollbackJournal {
     }
 }
 
-fn config_owner_revision(entry: &SessionStateRollbackEntry) -> Option<u64> {
-    match &entry.action {
-        SessionStateRollbackAction::ConfigOverride {
-            expected_revision, ..
-        } => Some(expected_revision.load(Ordering::Relaxed)),
-        SessionStateRollbackAction::Compression { .. } => None,
-    }
-}
-
-/// Preserve the established sequence slots for heterogeneous rollback actions,
-/// while ordering config actions by their durable workspace ownership token.
-/// This avoids treating asynchronous publication completion as config order.
+/// Publication may finish out of order. Restore the newest durable owner first.
 fn order_config_rollbacks_by_owner(plan: &mut [SessionStateRollbackEntry]) {
-    let mut configs = plan
-        .iter()
-        .filter(|entry| config_owner_revision(entry).is_some())
-        .cloned()
-        .collect::<Vec<_>>();
-    configs.sort_by_key(|entry| Reverse(config_owner_revision(entry).unwrap_or_default()));
-    let mut configs = configs.into_iter();
-    for entry in plan.iter_mut() {
-        if config_owner_revision(entry).is_some() {
-            *entry = configs
-                .next()
-                .expect("config rollback slot count must remain stable");
-        }
-    }
+    plan.sort_by_key(|entry| Reverse(entry.action.expected_revision.load(Ordering::Relaxed)));
 }
 
 fn with_journal_mut<T>(
@@ -275,13 +245,6 @@ fn settle_restored_sequence(
     })
 }
 
-pub(crate) fn action_kind(action: &SessionStateRollbackAction) -> &'static str {
-    match action {
-        SessionStateRollbackAction::ConfigOverride { .. } => "config_override",
-        SessionStateRollbackAction::Compression { .. } => "compression",
-    }
-}
-
 pub(crate) fn rollback_session_state_entry_json(entry: &SessionStateRollbackEntry) -> Value {
     let timestamp_ms = entry
         .timestamp
@@ -309,7 +272,7 @@ pub(crate) fn rollback_session_state_entry_json(entry: &SessionStateRollbackEntr
         ("label".to_string(), Value::String(entry.label.clone())),
         (
             "kind".to_string(),
-            Value::String(action_kind(&entry.action).to_string()),
+            Value::String("config_override".to_string()),
         ),
         (
             "turn_index".to_string(),
@@ -322,25 +285,16 @@ pub(crate) fn rollback_session_state_entry_json(entry: &SessionStateRollbackEntr
             Value::Number(serde_json::Number::from(timestamp_ms)),
         );
     }
-    match &entry.action {
-        SessionStateRollbackAction::ConfigOverride {
-            path,
-            expected_revision,
-            ..
-        } => {
-            value.insert("path".to_string(), Value::String(path.clone()));
-            value.insert(
-                "expected_revision".to_string(),
-                Value::from(expected_revision.load(Ordering::Relaxed)),
-            );
-        }
-        SessionStateRollbackAction::Compression { turn, .. } => {
-            value.insert(
-                "turn".to_string(),
-                Value::Number(serde_json::Number::from(*turn)),
-            );
-        }
-    }
+    let SessionStateRollbackAction {
+        path,
+        expected_revision,
+        ..
+    } = &entry.action;
+    value.insert("path".to_string(), Value::String(path.clone()));
+    value.insert(
+        "expected_revision".to_string(),
+        Value::from(expected_revision.load(Ordering::Relaxed)),
+    );
     Value::Object(value)
 }
 
@@ -349,29 +303,22 @@ pub(crate) async fn restore_entry(
     entry: &SessionStateRollbackEntry,
     chained_config_revision: Option<u64>,
 ) -> Result<Option<u64>, String> {
-    match &entry.action {
-        SessionStateRollbackAction::ConfigOverride {
-            path,
-            old_value,
-            expected_revision,
-        } => {
-            let expected = chained_config_revision
-                .unwrap_or_else(|| expected_revision.load(Ordering::Relaxed));
-            let outcome = restore_config_override(
-                &context.user_id,
-                &context.session_id,
-                path,
-                old_value.clone(),
-                expected,
-                "tool_session_state_rollback:restore_entry",
-            )?;
-            settle_config_restore(context, path, expected_revision, expected, outcome)
-        }
-        SessionStateRollbackAction::Compression { snapshot, .. } => {
-            restore_observability_snapshot(context.observability_session.as_ref(), snapshot)?;
-            Ok(chained_config_revision)
-        }
-    }
+    let SessionStateRollbackAction {
+        path,
+        old_value,
+        expected_revision,
+    } = &entry.action;
+    let expected =
+        chained_config_revision.unwrap_or_else(|| expected_revision.load(Ordering::Relaxed));
+    let outcome = restore_config_override(
+        &context.user_id,
+        &context.session_id,
+        path,
+        old_value.clone(),
+        expected,
+        "tool_session_state_rollback:restore_entry",
+    )?;
+    settle_config_restore(context, path, expected_revision, expected, outcome)
 }
 
 fn settle_config_restore(
@@ -611,15 +558,7 @@ where
             Ok(next_revision) => {
                 chained_config_revision = next_revision;
                 let next_config_owner = next_revision.and_then(|revision| {
-                    plan[index + 1..]
-                        .iter()
-                        .find(|entry| {
-                            matches!(
-                                entry.action,
-                                SessionStateRollbackAction::ConfigOverride { .. }
-                            )
-                        })
-                        .map(|entry| (entry.sequence, revision))
+                    plan.get(index + 1).map(|entry| (entry.sequence, revision))
                 });
                 settle_restored_sequence(&context.journal, entry.sequence, next_config_owner);
                 restored.push(rollback_session_state_entry_json(entry));
@@ -679,20 +618,6 @@ where
         "summary": summary,
     })
     .to_string()
-}
-
-fn restore_observability_snapshot(
-    observability_session: Option<&Arc<RwLock<crate::observability::ObservabilitySession>>>,
-    snapshot: &crate::observability::ObservabilitySessionRollbackSnapshot,
-) -> Result<(), String> {
-    let Some(observability_session) = observability_session else {
-        return Err("No observability session available".to_string());
-    };
-    let mut session = observability_session
-        .write()
-        .map_err(|_| "Failed to acquire observability session".to_string())?;
-    session.restore_rollback_snapshot(snapshot);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -791,61 +716,21 @@ mod tests {
     }
 
     fn config_action(value: u32, expected_revision: u64) -> SessionStateRollbackAction {
-        SessionStateRollbackAction::ConfigOverride {
+        SessionStateRollbackAction {
             path: TOP_K_PATH.into(),
             old_value: serde_json::json!(value),
             expected_revision: Arc::new(AtomicU64::new(expected_revision)),
         }
     }
 
-    fn observability_snapshot() -> Box<crate::observability::ObservabilitySessionRollbackSnapshot> {
-        Box::new(crate::observability::ObservabilitySessionRollbackSnapshot {
-            config: astra_config::runtime_config::RuntimeConfig::default(),
-            original_query: None,
-            recent_queries: vec![],
-            compressed_turns: vec![],
-            user_corrections: vec![],
-            context_traces: vec![],
-            last_query_at: None,
-        })
-    }
-
     #[test]
     fn restore_plan_returns_newest_first_and_honors_checkpoint() {
         let mut journal = SessionStateRollbackJournal::default();
-        journal.record(
-            3,
-            "before".to_string(),
-            SessionStateRollbackAction::Compression {
-                turn: 2,
-                snapshot: observability_snapshot(),
-            },
-        );
+        journal.record(3, "before".to_string(), config_action(1, 2));
         let checkpoint = journal.checkpoint();
-        journal.record(
-            3,
-            "first".to_string(),
-            SessionStateRollbackAction::Compression {
-                turn: 3,
-                snapshot: observability_snapshot(),
-            },
-        );
-        journal.record(
-            3,
-            "second".to_string(),
-            SessionStateRollbackAction::Compression {
-                turn: 3,
-                snapshot: observability_snapshot(),
-            },
-        );
-        journal.record(
-            4,
-            "wrong-turn".to_string(),
-            SessionStateRollbackAction::Compression {
-                turn: 4,
-                snapshot: observability_snapshot(),
-            },
-        );
+        journal.record(3, "first".to_string(), config_action(1, 3));
+        journal.record(3, "second".to_string(), config_action(1, 3));
+        journal.record(4, "wrong-turn".to_string(), config_action(1, 4));
 
         let labels = journal
             .restore_plan_for_turn_since(3, checkpoint)
@@ -860,23 +745,12 @@ mod tests {
     fn journal_helpers_record_list_and_remove() {
         let journal = Arc::new(Mutex::new(SessionStateRollbackJournal::default()));
 
+        record(&journal, 5, "config-1".to_string(), config_action(1, 4));
         record(
             &journal,
             5,
-            "compression-1".to_string(),
-            SessionStateRollbackAction::Compression {
-                turn: 4,
-                snapshot: observability_snapshot(),
-            },
-        );
-        record(
-            &journal,
-            5,
-            "compression".to_string(),
-            SessionStateRollbackAction::Compression {
-                turn: 5,
-                snapshot: observability_snapshot(),
-            },
+            "config_override".to_string(),
+            config_action(1, 5),
         );
 
         assert_eq!(journal_checkpoint(&journal), 2);
@@ -893,17 +767,14 @@ mod tests {
             sequence: 0,
             turn_index: 9,
             timestamp: UNIX_EPOCH - Duration::from_millis(1),
-            label: "compression".to_string(),
-            action: SessionStateRollbackAction::Compression {
-                turn: 9,
-                snapshot: observability_snapshot(),
-            },
+            label: "config_override".to_string(),
+            action: config_action(1, 9),
         };
 
         let value = rollback_session_state_entry_json(&entry);
 
-        assert_eq!(value["label"], "compression");
-        assert_eq!(value["kind"], "compression");
+        assert_eq!(value["label"], "config_override");
+        assert_eq!(value["kind"], "config_override");
         assert_eq!(value["turn_index"], 9);
         assert!(value.get("timestamp_ms").is_none());
     }
@@ -911,44 +782,12 @@ mod tests {
     #[test]
     fn remove_sequence_reports_missing_entries_without_mutating() {
         let mut journal = SessionStateRollbackJournal::default();
-        journal.record(
-            1,
-            "compression".to_string(),
-            SessionStateRollbackAction::Compression {
-                turn: 1,
-                snapshot: observability_snapshot(),
-            },
-        );
+        journal.record(1, "config_override".to_string(), config_action(1, 1));
 
         assert!(!journal.remove_sequence(42));
         assert_eq!(journal.list().len(), 1);
         assert!(journal.remove_sequence(0));
         assert!(journal.list().is_empty());
-    }
-
-    #[tokio::test]
-    async fn restore_entry_requires_observability_session_for_compression() {
-        let entry = SessionStateRollbackEntry {
-            sequence: 0,
-            turn_index: 1,
-            timestamp: UNIX_EPOCH,
-            label: "compression".to_string(),
-            action: SessionStateRollbackAction::Compression {
-                turn: 1,
-                snapshot: observability_snapshot(),
-            },
-        };
-        let context = SessionStateRestoreContext {
-            user_id: "test-user".into(),
-            session_id: "session-1".into(),
-            observability_session: None,
-        };
-
-        let error = restore_entry(&context, &entry, None)
-            .await
-            .expect_err("missing observability session must fail closed");
-
-        assert_eq!(error, "No observability session available");
     }
 
     #[tokio::test]
@@ -1014,36 +853,32 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn execute_rollback_session_state_keeps_restore_success_when_publish_fails() {
+        let fixture = ConfigRollbackFixture::new("rollback-publish-failure");
+        let revision = fixture.apply(if fixture.baseline == 5 { 6 } else { 5 }, 0);
         let journal = Arc::new(Mutex::new(SessionStateRollbackJournal::default()));
         record(
             &journal,
             4,
-            "compression".to_string(),
-            SessionStateRollbackAction::Compression {
-                turn: 4,
-                snapshot: observability_snapshot(),
-            },
+            "config".into(),
+            config_action(fixture.baseline, revision),
         );
-        let observability_session = Arc::new(RwLock::new(
-            crate::observability::ObservabilitySession::new_simple("session-1"),
-        ));
-
         let output = execute_rollback_session_state(
             RollbackSessionStateContext {
                 journal,
                 current_turn_index: 4,
                 restore_context: SessionStateRestoreContext {
                     user_id: "test-user".into(),
-                    session_id: "session-1".into(),
-                    observability_session: Some(observability_session),
+                    session_id: fixture.session_id.into(),
+                    observability_session: Some(fixture.observability.clone()),
                 },
             },
             serde_json::json!({"scope": "current_turn"}),
             || async { Err("publish failed".to_string()) },
         )
         .await;
-
+        assert_eq!(fixture.persisted(), (fixture.baseline, 2));
         let value: Value = serde_json::from_str(&output).expect("rollback json");
         assert_eq!(value["success"], true);
         assert_eq!(value["failed"].as_array().map(Vec::len), Some(0));
@@ -1171,7 +1006,7 @@ mod tests {
             &journal,
             1,
             "failed".into(),
-            SessionStateRollbackAction::ConfigOverride {
+            SessionStateRollbackAction {
                 path: "missing.path".into(),
                 old_value: Value::Null,
                 expected_revision: Arc::new(AtomicU64::new(2)),
@@ -1190,28 +1025,22 @@ mod tests {
         let remaining = entries(&journal);
         assert_eq!(remaining.len(), 2);
         assert_eq!(remaining[0].sequence, 1);
-        let SessionStateRollbackAction::ConfigOverride {
+        let SessionStateRollbackAction {
             expected_revision, ..
-        } = &remaining[0].action
-        else {
-            panic!("next rollback entry must be config-owned");
-        };
+        } = &remaining[0].action;
         assert_eq!(expected_revision.load(Ordering::Relaxed), 3);
         assert_eq!(publish_calls.load(Ordering::Relaxed), 1);
 
         {
             let mut journal = journal.lock().unwrap();
-            let SessionStateRollbackAction::ConfigOverride {
+            let SessionStateRollbackAction {
                 path, old_value, ..
             } = &mut journal
                 .entries
                 .iter_mut()
                 .find(|entry| entry.sequence == 1)
                 .unwrap()
-                .action
-            else {
-                panic!("failed entry must remain config-owned");
-            };
+                .action;
             *path = "memory.retrieval_top_k".into();
             *old_value = Value::from(first);
         }
@@ -1249,12 +1078,9 @@ mod tests {
             &astra_services::session_workspace::read_workspace(fixture.session_id).unwrap(),
         ))
         .unwrap();
-        let SessionStateRollbackAction::ConfigOverride {
+        let SessionStateRollbackAction {
             expected_revision, ..
-        } = &entry.action
-        else {
-            unreachable!()
-        };
+        } = &entry.action;
 
         let error = settle_config_restore(
             &context,

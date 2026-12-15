@@ -424,7 +424,7 @@ pub enum Criterion {
         allow_extra: bool,
     },
 
-    /// Warn about rereading the same artifact position and literal search.
+    /// Warn about failed consumer calls and repeated artifact positions.
     JournalDistinctArtifactReads { consumer: String },
 
     /// Proves that a consumer tool used the exact logical artifact handle
@@ -4752,9 +4752,11 @@ fn evaluate_one_with_primary_cache(
             let calls = session.journal_tool_calls();
             let mut positions = std::collections::HashSet::new();
             let mut reads = 0;
+            let mut failed = 0;
             let mut incomplete = 0;
-            for call in &calls {
-                if call.name != *consumer || call.ok == Some(false) {
+            for call in calls.iter().filter(|call| call.name == *consumer) {
+                if call.ok == Some(false) {
+                    failed += 1;
                     continue;
                 }
                 let Some(args) = call
@@ -4787,9 +4789,9 @@ fn evaluate_one_with_primary_cache(
             CriterionResult {
                 criterion: c.clone(),
                 severity: criterion_severity(c),
-                passed: incomplete == 0 && reads > 0 && reads == positions.len(),
+                passed: failed == 0 && incomplete == 0 && reads > 0 && reads == positions.len(),
                 detail: format!(
-                    "{consumer} successful artifact reads={reads}, distinct positions={}, incomplete={incomplete}",
+                    "{consumer} successful artifact reads={reads}, distinct positions={}, failed calls={failed}, incomplete={incomplete}",
                     positions.len()
                 ),
                 full_detail: None,
@@ -11399,10 +11401,10 @@ all_consumers: true
                     Criterion::JournalToolArgumentSet { .. }
                         | Criterion::JournalToolJsonContains { .. }
                         | Criterion::JournalDistinctArtifactReads { .. }
+                        | Criterion::JournalToolOutcomeCount { .. }
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(checks.len(), 3);
         let evaluate = |calls: &[serde_json::Value]| {
             let session = mk_session(&[("turn", json!({"tool_calls":calls}))]);
             evaluate_deterministic_with_session(&checks, &outcome_with_tools(&[]), Some(&session))
@@ -11431,6 +11433,17 @@ all_consumers: true
         let history = json!({"artifact":"artifact://session/context-history/abc"});
         calls.push(executed("history", "introspect", history.clone()));
         assert!(evaluate(&calls).iter().all(|r| r.passed));
+        let mut failed = executed("failed", "introspect", history.clone());
+        failed["ok"] = json!(false);
+        let mut recovered = calls.clone();
+        recovered.insert(12, failed);
+        let results = evaluate(&recovered);
+        assert!(hard_pass(&results), "{results:?}");
+        assert!(results.iter().any(|r| !r.passed
+            && r.severity == CriterionSeverity::Soft
+            && r.detail.contains("failed calls=1")));
+        recovered.pop();
+        assert!(!hard_pass(&evaluate(&recovered)));
         for disposition in [
             "suppressed",
             "deferred",
