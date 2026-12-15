@@ -943,7 +943,7 @@ impl MemoriaToolGateway {
                 "selection_id": selection.selection_id(),
                 "selected_at_turn": selection.turn,
                 "identities": selection.memory_ids,
-                "instruction": "For a referential follow-up about these selected resources, use selection_id directly. Do not recall again and do not invent or transcribe identities."
+                "instruction": "Use selection_id only for the entire result. If the preview is incomplete or the intended set is unclear, verify the records first. Never invent IDs."
             })
             .to_string(),
         )
@@ -976,7 +976,7 @@ impl MemoriaToolGateway {
             })?;
         let selection = Self::latest_recall(session_id).ok_or_else(|| {
             json!({
-                "error": "The memory selection is no longer available. Narrow the recall to the intended records before deleting.",
+                "error": "The memory selection is no longer available. Recall just the intended records in compact view before deleting.",
                 "error_kind": astra_core::ErrorKind::ToolInvalidArgs.as_str(),
             })
         })?;
@@ -1519,10 +1519,13 @@ impl MemoriaToolGateway {
             let mut returned_memory_ids = Vec::new();
             let decorated =
                 Self::decorate_recall_response_with_view(&raw_text, &mut returned_memory_ids, args);
-            // The invocation token, rather than response arrival order, owns
-            // the session's referential selection, even if calls finish out
-            // of order.
-            if let Some(lifecycle) = recall_lifecycle.as_mut() {
+            // Generic tool delivery can omit whole rows from oversized results.
+            // Keep the full document for recovery, but never offer a bulk
+            // selection for a preview. Dropping the guard settles an empty read.
+            let limit = astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS;
+            if let Some(lifecycle) = recall_lifecycle.as_mut()
+                && (decorated.len() <= limit || decorated.chars().nth(limit).is_none())
+            {
                 lifecycle.complete(returned_memory_ids);
             }
             return decorated;
@@ -5086,9 +5089,16 @@ mod memoria_http_client_tests {
         let server = MockServer::start().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("token".into()));
         let session = "selection-size-boundary";
-        for count in [LIMIT, LIMIT + 1, LIMIT, 0] {
+        for (count, content, selectable) in [
+            (LIMIT, "note".to_owned(), true),
+            (LIMIT + 1, "note".to_owned(), false),
+            (32, "记".repeat(90), true),
+            (32, "记".repeat(280), false),
+            (LIMIT, "note".to_owned(), true),
+            (0, "note".to_owned(), false),
+        ] {
             let rows: Vec<_> = (0..count)
-                .map(|i| json!({"memory_id":format!("m{i}"),"content":"note"}))
+                .map(|i| json!({"memory_id":format!("m{i}"),"content":content}))
                 .collect();
             let _page = Mock::given(method("POST"))
                 .and(path("/memory/retrieve"))
@@ -5107,8 +5117,8 @@ mod memoria_http_client_tests {
             let result: Value = serde_json::from_str(&output).unwrap();
             assert_eq!(result["memories"].as_array().unwrap().len(), count);
             let selection = MemoriaToolGateway::latest_recall(session);
-            if count == LIMIT {
-                assert_eq!(selection.unwrap().memory_ids.len(), LIMIT);
+            if selectable {
+                assert_eq!(selection.unwrap().memory_ids.len(), count);
             } else {
                 assert!(
                     selection.is_none(),

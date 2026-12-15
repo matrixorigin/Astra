@@ -1416,6 +1416,18 @@ impl SlashBackgroundReadCompletion {
         ) {
             return None;
         }
+        match &self.effect {
+            SlashBackgroundReadEffect::Memory { scope, .. } => {
+                reads
+                    .memory_panel
+                    .take_if(|current| Arc::ptr_eq(current, scope))?;
+            }
+            // A read started during deletion may also have seen the old row.
+            SlashBackgroundReadEffect::MemoryForget { owner, .. } => {
+                reads.memory_panel.take_if(|read| read.owner == **owner);
+            }
+            _ => {}
+        }
         if let SlashBackgroundReadEffect::WorkContinue(Ok(surface)) = &self.effect {
             settled_work_continue_requests.insert(surface.request_id.clone());
             if matches!(&surface.outcome, WorkContinueOutcome::Unknown(_)) {
@@ -1922,6 +1934,8 @@ struct SlashBackgroundReads {
     in_flight: usize,
     tasks: tokio::task::JoinSet<()>,
     status_attachment: Option<u64>,
+    // Each panel request captures a fresh scope, even within one attachment.
+    memory_panel: Option<Arc<slash_dispatch::PanelReadScope>>,
     /// Compaction is a durable Session write. Keep it outside the cancellable
     /// read generation and fence submissions carrying the same attachment
     /// until its receipt has been observed.
@@ -1935,6 +1949,7 @@ impl SlashBackgroundReads {
         self.generation = self.generation.wrapping_add(1);
         self.in_flight = 0;
         self.status_attachment = None;
+        self.memory_panel = None;
         self.settings_loading = false;
     }
 
@@ -2007,6 +2022,13 @@ impl SlashBackgroundReads {
                 ));
                 return;
             }
+        }
+        match &action {
+            slash_dispatch::SlashBackgroundRead::Memory { read, .. } => {
+                self.memory_panel = Some(Arc::clone(&read.scope));
+            }
+            slash_dispatch::SlashBackgroundRead::MemoryForget { .. } => self.memory_panel = None,
+            _ => {}
         }
         self.in_flight += 1;
         while durable_action_tasks.try_join_next().is_some() {}
@@ -11387,22 +11409,22 @@ pub(crate) async fn run_tui_session(
                 frame_requester.schedule_frame();
             }
             Some(completion) = slash_background_read_rx.recv() => {
-                let Some(effect) = completion.accept(
+                if let Some(effect) = completion.accept(
                     &mut background_reads,
                     &mut pending_work_retries,
                     &mut settled_work_continue_requests,
-                ) else {
-                    continue;
-                };
-                background_reads.finish_compact_write(&effect);
-                apply_slash_background_read_effect(
-                    true,
-                    state.session_attachment_epoch,
-                    effect,
-                    Some(&mut state),
-                    &mut bottom_pane,
-                    &mut chat_widget,
-                );
+                ) {
+                    background_reads.finish_compact_write(&effect);
+                    apply_slash_background_read_effect(
+                        true,
+                        state.session_attachment_epoch,
+                        effect,
+                        Some(&mut state),
+                        &mut bottom_pane,
+                        &mut chat_widget,
+                    );
+                }
+                // A superseded read can still be the last one holding a follow-up.
                 resume_queued_followups_after_modal(
                     &mut queued_followup_submissions,
                     &mut bottom_pane,
@@ -32657,6 +32679,113 @@ mod tests {
             widget.history().is_empty(),
             "opening a panel should not add chat messages"
         );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn memory_forget_supersedes_late_reads_without_losing_the_next_page() {
+        use crate::cli::session::session_runtime::AdmittedAuth;
+        use slash_dispatch::{
+            MemoryReadRequest, PanelReadAuth, PanelReadScope, SlashBackgroundRead,
+        };
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items":[{"memory_id":"old","content":"before deletion"}], "next_cursor":null
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status":"completed","deleted_count":1,"unresolved_count":0
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+        let auth = || AdmittedAuth::new("selected-owner", None);
+        let list = || SlashBackgroundRead::Memory {
+            read: Box::new(PanelReadAuth {
+                scope: Arc::new(PanelReadScope {
+                    owner: owner.clone(),
+                    attachment_epoch: 0,
+                }),
+                api: api.clone(),
+                auth: auth(),
+            }),
+            request: MemoryReadRequest::List(Default::default()),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (progress, _) = tokio::sync::mpsc::channel(1);
+        let mut actions = tokio::task::JoinSet::new();
+        let mut reads = SlashBackgroundReads::default();
+        let mut chat = chat_widget::ChatWidget::new("session");
+        let mut dispatch = |reads: &mut SlashBackgroundReads, action| {
+            reads.dispatch(
+                action,
+                tx.clone(),
+                progress.clone(),
+                &mut actions,
+                &mut chat,
+            )
+        };
+
+        // Hold replies in the test to force arrival order without timers.
+        let mut receive = async || {
+            tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        dispatch(&mut reads, list());
+        let old = receive().await;
+        dispatch(
+            &mut reads,
+            SlashBackgroundRead::MemoryForget {
+                api: api.clone(),
+                auth: Box::new(auth()),
+                owner: Box::new(owner.clone()),
+                args: crate::cli::cli_config::cli_args::MemoryForgetArgs {
+                    memory_id: "old".into(),
+                    reason: None,
+                    if_session_id: None,
+                },
+            },
+        );
+        let deletion = receive().await;
+        let accept = |completion: SlashBackgroundReadCompletion,
+                      reads: &mut SlashBackgroundReads| {
+            completion.accept(reads, &mut BTreeMap::new(), &mut BTreeSet::new())
+        };
+        assert!(matches!(
+            accept(deletion, &mut reads),
+            Some(SlashBackgroundReadEffect::MemoryForget { result: Ok(_), .. })
+        ));
+        assert!(accept(old, &mut reads).is_none());
+        assert_eq!(reads.in_flight, 0);
+
+        // Two reads can have identical accounts and attachments. A stale
+        // completion must leave the newer request eligible to open a panel.
+        dispatch(&mut reads, list());
+        let superseded = receive().await;
+        dispatch(&mut reads, list());
+        assert!(accept(superseded, &mut reads).is_none());
+        assert!(matches!(
+            accept(receive().await, &mut reads),
+            Some(SlashBackgroundReadEffect::Memory {
+                result: MemoryReadEffect::List { result: Ok(_), .. },
+                ..
+            })
+        ));
+        assert_eq!(reads.in_flight, 0);
     }
 
     #[serial_test::serial]

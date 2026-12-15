@@ -2575,7 +2575,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "selection_id": {
                             "type": "string",
-                            "description": format!("Use only an issued selection. Above {} results, narrow the recall first.", astra_memoria::MAX_EXACT_PURGE_IDS)
+                            "description": format!("All rows only. Narrow partial or >{} results.", astra_memoria::MAX_EXACT_PURGE_IDS)
                         },
                         "memory_type": {
                             "type": "string",

@@ -201,9 +201,11 @@ exact ID. An invalid supplied ID cannot fall back to a query. Blank corrections
 and unsupported metadata changes fail before a snapshot or write.
 
 A forget call takes exactly one of `memory_id`, `memory_ids` or `selection_id`.
-A selection covers the entire visible recall result. Above 64 distinct IDs,
-recall still returns the notes but issues no selection. Narrow the request
-before deleting. Explicit IDs must match exactly, including whitespace.
+A selection covers the entire recall result. If more than 64 distinct IDs
+match or the result exceeds the inline tool budget, the notes remain
+available but no bulk selection is issued. Use a narrower query or compact
+view to verify the intended records before deleting. Explicit IDs must
+match exactly, including whitespace.
 After the safety snapshot, the tool rechecks the selection and its IDs in the
 same critical section that retires affected selections. Corrections and deletes
 via the tool or HTTP proxy retire matching selections across the owner's
@@ -219,7 +221,9 @@ feedback remains available. The selection is bounded process-local state; after
 eviction, restart or routing to another Server, recall again before using it.
 
 Model-saved memories can be inspected or deleted by their exact IDs through the
-memory browser, or found through an explicit recall.
+memory browser, or found through an explicit recall. Only the latest memory
+panel request can open a view. Deletion invalidates outstanding panel reads,
+so a late response cannot redisplay a deleted record.
 
 ## Credential authority and admission
 
