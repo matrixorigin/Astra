@@ -1086,6 +1086,12 @@ mod tests {
             assert_eq!(tokens.refresh_token(), "synthetic-new-refresh");
         }
         let requests = server.received_requests().await.unwrap();
+        // Joining the contenders can exhaust this task's cooperative budget.
+        // Wiremock verifies expectations synchronously in Drop using a Tokio
+        // lock. Let it block outside this task and propagate verification failures.
+        tokio::task::spawn_blocking(move || drop(server))
+            .await
+            .unwrap();
         let request = requests.iter().find(|r| r.url.path() == "/token").unwrap();
         let form: std::collections::BTreeMap<_, _> = reqwest::Url::parse(&format!(
             "http://fixture.invalid/?{}",
