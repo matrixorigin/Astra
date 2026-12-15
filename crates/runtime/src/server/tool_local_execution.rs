@@ -93,6 +93,11 @@ pub(crate) fn memory_producer_id(run_id: &str, call_id: &str) -> String {
     format!("{}:{run_id}{call_id}:", run_id.len())
 }
 
+pub(crate) fn discard_memory_selection(session_id: &str, run_id: &str, call_id: &str) {
+    astra_memoria::memoria_runtime_state()
+        .discard_recall_for_producer(session_id, &memory_producer_id(run_id, call_id));
+}
+
 pub(crate) fn memory_args_with_context(
     args: &Value,
     session_id: &str,

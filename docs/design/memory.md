@@ -169,9 +169,10 @@ A `remember` call with `scope` is rejected before writing. Use
 correct the relevant record by ID and use the returned ID for later actions.
 Corrections change content only. Supplying `memory_type` on update fails
 before snapshots or writes. A completed ID correction that returns a different
-`memory_id` identifies the old ID as `replaces_memory_id`. An absent or
-inactive note is reported as unavailable, without claiming it was deleted. Previously delivered excerpts
-remain historical evidence in that conversation.
+`memory_id` identifies the old ID as `replaces_memory_id`. Astra rejects failed
+responses and inactive rows before projection. A missing or inactive note is
+reported as unavailable. Previously delivered excerpts remain historical
+evidence in that conversation.
 
 When preferences matter but there is no specific search term, the model can
 request `profile`. One authorized list read returns up to five profile IDs and
@@ -204,10 +205,11 @@ A forget call takes exactly one of `memory_id`, `memory_ids` or `selection_id`.
 A selection covers the entire recall result. If more than 64 distinct IDs
 match or the result exceeds the inline tool budget, the notes remain
 available but no bulk selection is issued. The Server retires a call’s selection
-if redaction, hooks or delivery change or omit its result. A late failure cannot
-retire a newer call’s selection. Use a narrower query or compact
-view to verify the intended records before deleting. Explicit IDs must
-match exactly, including whitespace.
+if redaction, hooks or the final batch byte budget change or omit its result.
+A late failure cannot retire a newer call’s selection. A stale selection error
+asks for a fresh recall and never supplies another selection ID. Use a narrower
+query or compact view to verify the intended records before deleting.
+Explicit IDs must match exactly, including whitespace.
 After the safety snapshot, the tool rechecks the selection and its IDs in the
 same critical section that retires affected selections. Corrections and deletes
 via the tool or HTTP proxy retire matching selections across the owner's

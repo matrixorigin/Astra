@@ -73,7 +73,6 @@ pub fn memory_action_from_args(args: &Value) -> Result<MemoryAction, String> {
 pub enum ForgetTarget<'a> {
     Ids(Vec<String>),
     Selection(&'a str),
-    Topic(&'a str),
 }
 
 pub fn forget_target(args: &Value) -> Result<ForgetTarget<'_>, &'static str> {
@@ -89,9 +88,6 @@ pub fn forget_target(args: &Value) -> Result<ForgetTarget<'_>, &'static str> {
         (None, Some(Value::Array(ids)), None, None) if !ids.is_empty() => ids.as_slice(),
         (None, None, Some(Value::String(id)), None) if !id.trim().is_empty() => {
             return Ok(ForgetTarget::Selection(id.trim()));
-        }
-        (None, None, None, Some(Value::String(topic))) if !topic.trim().is_empty() => {
-            return Ok(ForgetTarget::Topic(topic));
         }
         _ => return Err(INVALID),
     };

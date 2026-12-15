@@ -96,9 +96,10 @@ fn memory_id_segment(id: &str) -> percent_encoding::PercentEncode<'_> {
 }
 
 fn usable_note(row: &Value) -> bool {
-    row["memory_id"]
-        .as_str()
-        .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok())
+    astra_memoria::usable_read(row)
+        && row["memory_id"]
+            .as_str()
+            .is_some_and(|id| astra_memoria::validate_memory_id(id).is_ok())
         && row["content"]
             .as_str()
             .is_some_and(|text| !text.trim().is_empty())
@@ -151,7 +152,7 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
     let Ok(mut page) = serde_json::from_str::<Value>(body) else {
         return invalid();
     };
-    if !page["error"].is_null() {
+    if !astra_memoria::usable_read(&page) {
         return invalid();
     }
     let next = match page.get("next_cursor") {
@@ -974,19 +975,12 @@ impl MemoriaToolGateway {
                     "error_kind": astra_core::ErrorKind::ToolInvalidArgs.as_str(),
                 })
             })?;
-        let selection = Self::latest_recall(session_id).ok_or_else(|| {
-            json!({
+        let selection = Self::latest_recall(session_id)
+            .filter(|current| current.selection_id() == selection_id)
+            .ok_or_else(|| json!({
                 "error": "The memory selection is no longer available. Recall just the intended records in compact view before deleting.",
                 "error_kind": astra_core::ErrorKind::ToolInvalidArgs.as_str(),
-            })
-        })?;
-        if selection.selection_id() != selection_id {
-            return Err(json!({
-                "error": "selection_id does not match the latest producer-owned selection for this session",
-                "error_kind": astra_core::ErrorKind::ToolInvalidArgs.as_str(),
-                "expected_selection_id": selection.selection_id(),
-            }));
-        }
+            }))?;
         let Some(object) = resolved.as_object_mut() else {
             return Err(json!({
                 "error": "memory arguments must be an object",
@@ -1035,7 +1029,7 @@ impl MemoriaToolGateway {
         let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
             return invalid_read("recall").to_string();
         };
-        if !parsed["error"].is_null() {
+        if !astra_memoria::usable_read(&parsed) {
             return invalid_read("recall").to_string();
         }
         let Some(arr) = astra_memoria::strict_recall_entries_mut(&mut parsed) else {
@@ -1113,10 +1107,7 @@ impl MemoriaToolGateway {
         {
             return missing_memory("expand", requested_id).to_string();
         }
-        if !parsed["error"].is_null()
-            || parsed["memory_id"] != requested_id
-            || !usable_note(&parsed)
-        {
+        if parsed["memory_id"] != requested_id || !usable_note(&parsed) {
             return invalid_read("expand").to_string();
         }
         if let Some(level) = requested_level {
@@ -1381,7 +1372,6 @@ impl MemoriaToolGateway {
         let targets = match op {
             "forget" => match forget_target(args) {
                 Ok(ForgetTarget::Ids(ids)) => ids,
-                Ok(ForgetTarget::Topic(_)) => Vec::new(),
                 _ => return json!({"error":"Unresolved memory deletion target"}).to_string(),
             },
             "update" => args["memory_id"]
@@ -1446,7 +1436,7 @@ impl MemoriaToolGateway {
             return profile_index(&text, args["cursor"].as_str()).to_string();
         }
         if text.trim().is_empty() {
-            return Self::empty_success_response(op, args, status).to_string();
+            return Self::empty_success_response(op, status).to_string();
         }
         let mut raw_text = memory_write_receipt(op, args, status, &text)
             .map(|receipt| receipt.to_string())
@@ -1721,20 +1711,13 @@ impl MemoriaToolGateway {
         }
     }
 
-    fn empty_success_response(op: &str, args: &Value, status: reqwest::StatusCode) -> Value {
+    fn empty_success_response(op: &str, status: reqwest::StatusCode) -> Value {
         match op {
             "recall" | "expand" => invalid_read(op),
             _ if status == reqwest::StatusCode::ACCEPTED && memory_operation_requires_write(op) => {
                 json!({"status":"accepted"})
             }
-            "remember" | "update" => unknown_write(op),
-            "forget" if !matches!(forget_target(args), Ok(ForgetTarget::Topic(_))) => {
-                unknown_write(op)
-            }
-            "forget" => json!({
-                "status": "completed",
-                "message": "memory purge completed",
-            }),
+            "remember" | "update" | "forget" => unknown_write(op),
             "feedback" => json!({
                 "status": "completed",
                 "message": "memory feedback recorded",
@@ -2010,7 +1993,6 @@ impl MemoriaToolGateway {
                 };
                 let pl = match forget_target(args) {
                     Ok(ForgetTarget::Ids(ids)) => json!({"memory_ids":ids,"reason":reason}),
-                    Ok(ForgetTarget::Topic(topic)) => json!({"topic":topic,"reason":reason}),
                     Ok(ForgetTarget::Selection(_)) => {
                         return (
                             String::new(),
@@ -3417,6 +3399,7 @@ mod tests {
         for body in [
             "{}",
             "invalid",
+            r#"{"memory_id":"old","success":false,"content":"private"}"#,
             r#"{"memory_id":"other","is_active":false,"content":"private"}"#,
         ] {
             assert_eq!(expand(body), invalid_read("expand"));
@@ -3500,23 +3483,6 @@ mod tests {
             MemoriaToolGateway::build_direct_request("http://mem", "remember", &store_args);
         assert_eq!(pl["session_id"], "user-42");
         assert_eq!(pl["user_id"], "user-42");
-
-        // purge — Memoria requires ONLY ONE of memory_ids, topic, session_id.
-        // inject_identity is NOT called (would add session_id alongside topic → 422).
-        // `reason` is REQUIRED at the runtime boundary (P8).
-        let purge_args = json!({
-            "topic": "old",
-            "reason": "user asked to forget",
-            "session_id": "user-42",
-            "user_id": "user-42"
-        });
-        let (_, pl, _) =
-            MemoriaToolGateway::build_direct_request("http://mem", "forget", &purge_args);
-        assert_eq!(pl["topic"], "old", "purge should use topic as the filter");
-        assert!(
-            pl.get("session_id").is_none() || pl.get("topic").is_some(),
-            "purge must not send both topic AND session_id"
-        );
 
         // correct — `reason` is REQUIRED at the runtime boundary (P8).
         let correct_args = json!({
@@ -3949,21 +3915,13 @@ mod tests {
 
     #[test]
     fn empty_success_response_is_not_evidence_of_no_memories() {
-        let value = MemoriaToolGateway::empty_success_response(
-            "recall",
-            &json!({"query": "q"}),
-            reqwest::StatusCode::OK,
-        );
+        let value = MemoriaToolGateway::empty_success_response("recall", reqwest::StatusCode::OK);
         assert_eq!(value["error"]["code"], "memory_invalid_response");
     }
 
     #[test]
     fn empty_success_response_remember_rejects_missing_receipt() {
-        let value = MemoriaToolGateway::empty_success_response(
-            "remember",
-            &json!({"content": "prefers smoke tests"}),
-            reqwest::StatusCode::OK,
-        );
+        let value = MemoriaToolGateway::empty_success_response("remember", reqwest::StatusCode::OK);
         assert!(value.get("error").is_some());
         assert!(value.get("status").is_none());
     }
@@ -4202,23 +4160,6 @@ mod tests {
         assert!(pl.get("include_tags").is_none());
     }
 
-    // ── purge exclusivity (Memoria requires ONE of memory_ids/topic/session_id) ──
-
-    #[test]
-    fn purge_with_topic_does_not_include_session_id() {
-        let args = json!({
-            "topic": "NEPTUNE",
-            "reason": "obsolete project",
-            "session_id": "sess-42"
-        });
-        let (_, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "forget", &args);
-        assert_eq!(pl["topic"], "NEPTUNE");
-        assert!(
-            pl.get("session_id").is_none(),
-            "purge by topic must not include session_id"
-        );
-    }
-
     #[test]
     fn purge_with_memory_ids() {
         let args = json!({"memory_ids": ["id1", "id2"], "reason": "user cleanup"});
@@ -4419,7 +4360,7 @@ mod tests {
         for op in ["remember", "update", "forget", "feedback", "reflect"] {
             let status = reqwest::StatusCode::ACCEPTED;
             assert_eq!(
-                MemoriaToolGateway::empty_success_response(op, &Value::Null, status),
+                MemoriaToolGateway::empty_success_response(op, status),
                 json!({"status":"accepted"})
             );
             for body in [
@@ -4721,41 +4662,6 @@ mod memoria_http_client_tests {
     }
 
     #[test]
-    fn purge_session_id_not_supported() {
-        // Memoria PurgeRequest only accepts memory_ids and topic.
-        // session_id is NOT a valid filter — it would cause 422.
-        let args = json!({"session_id": "sess-42"});
-        let (ep, _, _) = MemoriaToolGateway::build_direct_request("http://mem", "forget", &args);
-        assert!(
-            ep.is_empty(),
-            "purge with only session_id must fail (not supported by Memoria)"
-        );
-    }
-
-    #[test]
-    fn purge_empty_filter_returns_error() {
-        let args = json!({});
-        let (name, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "forget", &args);
-        assert_eq!(name, "");
-        assert!(pl.get("error").is_some());
-        assert!(
-            pl["error"]
-                .as_str()
-                .unwrap()
-                .contains("memory(action=forget)")
-        );
-    }
-
-    #[test]
-    fn purge_topic_returns_topic_filter() {
-        let args = json!({"topic": "NEPTUNE", "reason": "obsolete project"});
-        let (_, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "forget", &args);
-        assert_eq!(pl["topic"], "NEPTUNE");
-        assert!(pl.get("session_id").is_none());
-        assert!(pl.get("memory_ids").is_none());
-    }
-
-    #[test]
     fn exact_forget_requires_consistent_terminal_evidence() {
         let args = json!({"memory_ids":["first","second"]});
         let project = |body: Value| {
@@ -4788,13 +4694,9 @@ mod memoria_http_client_tests {
             assert!(receipt.get("purged").is_none());
         }
         assert!(
-            MemoriaToolGateway::empty_success_response(
-                "forget",
-                &args,
-                reqwest::StatusCode::NO_CONTENT
-            )
-            .get("error")
-            .is_some()
+            MemoriaToolGateway::empty_success_response("forget", reqwest::StatusCode::NO_CONTENT)
+                .get("error")
+                .is_some()
         );
     }
 
@@ -4985,6 +4887,10 @@ mod memoria_http_client_tests {
         let server = wiremock::MockServer::start().await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("token".into()));
         for mut args in [
+            json!({}),
+            json!({"session_id":"sess-42"}),
+            json!({"topic":"old"}),
+            json!({"topic":"old","memory_id":"a"}),
             json!({"memory_id":"a","memory_ids":["b"]}),
             json!({"memory_id":"a","selection_id":"recent"}),
             json!({"memory_ids":["a",".."]}),
@@ -5164,6 +5070,9 @@ mod memoria_http_client_tests {
             error["error_kind"],
             astra_core::ErrorKind::ToolInvalidArgs.as_str()
         );
+        let current = MemoriaToolGateway::latest_recall(session_id).unwrap();
+        assert!(!error.to_string().contains(&current.selection_id()));
+        assert!(error["error"].as_str().unwrap().contains("Recall"));
         MemoriaToolGateway::reset_session_process_state(session_id);
     }
 
@@ -5284,11 +5193,27 @@ mod memoria_http_client_tests {
     }
 
     #[test]
+    fn profile_rejects_negative_evidence_before_projecting_previews() {
+        for page in [
+            json!({"items":[], "next_cursor":null, "status":"failed"}),
+            json!({"items":[{"memory_id":"a","content":"old","memory_type":"profile","is_active":false}], "next_cursor":null}),
+        ] {
+            assert_eq!(
+                profile_index(&page.to_string(), None),
+                invalid_read("profile")
+            );
+        }
+    }
+
+    #[test]
     fn malformed_recall_never_supplies_evidence_or_echoes_the_response() {
         for body in [
             "private",
             r#"{"error":"private","items":[{"memory_id":"untrusted"}]}"#,
             r#"{"result":"private"}"#,
+            r#"{"success":false,"items":[{"memory_id":"a","content":"private"}]}"#,
+            r#"{"status":"failed","items":[{"memory_id":"b","content":"private"}]}"#,
+            r#"[{"memory_id":"c","is_active":false,"content":"private"}]"#,
             r#"[{"content":"private"}]"#,
             r#"[{"memory_id":"m1","content":"  "}]"#,
         ] {

@@ -1608,9 +1608,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             && let (Some(session), Some(run)) =
                 (self.ctx.current_session_id, self.ctx.current_run_id)
         {
-            astra_memoria::memoria_runtime_state().discard_recall_for_producer(
+            crate::server::tool_local_execution::discard_memory_selection(
                 session,
-                &crate::server::tool_local_execution::memory_producer_id(run, &execution.id),
+                run,
+                &execution.id,
             );
         }
 

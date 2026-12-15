@@ -1042,14 +1042,22 @@ pub(super) async fn memory_proxy_list_handler(
         }
         request["cursor"] = Value::String(cursor);
     }
-    memoria_management_proxy_call(
+    let page = memoria_management_proxy_call(
         &state,
         &headers,
         reqwest::Method::GET,
         "/v1/memories",
         Some(request),
     )
-    .await
+    .await?;
+    // Validate before the thin client's typed page drops envelope fields.
+    if !astra_memoria::usable_read(&page.0) {
+        return Err(error_response(
+            StatusCode::BAD_GATEWAY,
+            "Memory list was not confirmed",
+        ));
+    }
+    Ok(page)
 }
 
 pub(super) async fn memory_proxy_search_handler(

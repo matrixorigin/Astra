@@ -210,8 +210,8 @@ pub fn merge_strict_recall_working_memory(
     let Some(destination) = strict_recall_entries_mut(payload) else {
         return false;
     };
-    let Some(candidates) = strict_recall_entries(working_payload).ok() else {
-        return false;
+    let Ok(candidates) = strict_recall_entries(working_payload) else {
+        return note_strict_recall_working_unavailable(payload);
     };
     let list_limit = limit.min(MAX_STRICT_RECALL_WORKING_ITEMS);
     let mut more_may_exist = candidates.len() > list_limit
@@ -387,6 +387,17 @@ fn set_strict_recall_notice(payload: &mut Value, notice: Value) -> bool {
     true
 }
 
+/// Check before projecting fields or merging rows. A failed envelope or an
+/// inactive row cannot supply current evidence, even on HTTP success.
+pub fn usable_read(value: &Value) -> bool {
+    value.get("error").is_none_or(Value::is_null)
+        && value.get("success").is_none_or(|v| v == true)
+        && value.get("is_active").is_none_or(|v| v == true)
+        && value
+            .get("status")
+            .is_none_or(|v| matches!(v.as_str(), Some("ok" | "success" | "completed")))
+}
+
 fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
     let entries = match payload {
         Value::Array(entries) => Some(entries),
@@ -401,6 +412,9 @@ fn strict_recall_entries(payload: &Value) -> Result<&[Value], String> {
         }
         _ => None,
     };
+    if !usable_read(payload) || entries.is_some_and(|rows| !rows.iter().all(usable_read)) {
+        return Err("memory backend returned failed or inactive results".into());
+    }
     entries.map(Vec::as_slice).ok_or_else(|| {
         "memory_scope_violation: strict recall response has no single supported memory collection".to_string()
     })

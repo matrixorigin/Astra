@@ -261,6 +261,13 @@ async fn memory_search_distinguishes_no_matches_from_failed_requests() {
             Some("byte capture limit"),
         ),
         (
+            "retired",
+            ResponseTemplate::new(200).set_body_json(json!([{
+                "memory_id":"m","memory_type":"profile","content":"stale","is_active":false
+            }])),
+            Some("inactive or unconfirmed"),
+        ),
+        (
             "wrong type",
             ResponseTemplate::new(200)
                 .set_body_json(json!([{"memory_id":"m","memory_type":"working"}])),

@@ -160,7 +160,7 @@ pub(crate) async fn load_memory_list(
             }
             error => format!("Memory list failed: {}", map_thin_err(error)),
         })?;
-    validate_memory_types(&page.items, args.memory_type.as_deref())?;
+    validate_memory_rows(&page.items, args.memory_type.as_deref())?;
     Ok(page)
 }
 
@@ -220,20 +220,25 @@ pub(crate) async fn load_memory_search(
             }
             other => format!("Memory search failed: {}", map_thin_err(other)),
         })?;
-    validate_memory_types(&items, memory_type)?;
+    validate_memory_rows(&items, memory_type)?;
     Ok(items)
 }
 
-fn validate_memory_types(
+fn validate_memory_rows(
     items: &[serde_json::Value],
     memory_type: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(kind) = memory_type
-        && items.iter().any(|item| item["memory_type"] != kind)
-    {
-        return Err(format!(
-            "Memory service returned an unexpected type. Expected {kind} memories."
-        ));
+    for item in items {
+        if let Some(kind) = memory_type
+            && item["memory_type"] != kind
+        {
+            return Err(format!(
+                "Memory service returned an unexpected type. Expected {kind} memories."
+            ));
+        }
+        if !astra_memoria::usable_read(item) {
+            return Err("Memory service returned an inactive or unconfirmed record. Refresh before continuing.".into());
+        }
     }
     Ok(())
 }
@@ -260,9 +265,10 @@ fn format_visible_memories(
 fn parse_memory_detail(body: &str) -> Result<serde_json::Value, String> {
     let memory: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("Invalid memory details: {e}"))?;
-    if memory.is_null() {
+    if memory.is_null() || memory["is_active"] == false {
         return Err("Memory not found.".into());
     }
+    validate_memory_rows(std::slice::from_ref(&memory), None)?;
     if memory_result_id(&memory).is_none() {
         return Err("Memory details are missing an ID.".into());
     }
@@ -537,16 +543,17 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        for (status, session, ok) in [
-            (403, "case", false),
-            (200, "other", false),
-            (200, "case", true),
+        for (status, session, active, ok) in [
+            (403, "case", true, false),
+            (200, "other", true, false),
+            (200, "case", false, false),
+            (200, "case", true, true),
         ] {
             let _read = Mock::given(method("GET"))
                 .and(path("/memory/expand/record"))
                 .respond_with(
                     ResponseTemplate::new(status).set_body_json(serde_json::json!({
-                        "memory_id":"record","session_id":session,"content":"fixture"
+                        "memory_id":"record","session_id":session,"content":"fixture","is_active":active
                     })),
                 )
                 .expect(1)
