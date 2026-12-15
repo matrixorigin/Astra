@@ -51,6 +51,12 @@ pub(crate) async fn execute_memory_command(
             print_memory_detail_value(&memory);
         }
         MemorySubcommand::Forget(args) => {
+            if let Some(session) = &args.if_session_id {
+                let record = load_memory_detail(api, token, &args.memory_id).await?;
+                if session.trim().is_empty() || record["session_id"].as_str() != Some(session) {
+                    return Err("Memory session does not match. Nothing was deleted.".into());
+                }
+            }
             eprintln!(
                 "{}",
                 forget_memory(api, token, &args.memory_id, args.reason.as_deref()).await?
@@ -487,6 +493,48 @@ mod tests {
             .is_err()
         );
         assert!(confirmed_memory_purge_notice(r#"{"memory_id":"generic"}"#, "mem-1").is_err());
+    }
+
+    #[tokio::test]
+    async fn guarded_forget_never_purges_unverified_or_deduplicated_records() {
+        use crate::cli::cli_config::cli_args::{MemoryForgetArgs, MemorySubcommand};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/memory/purge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"status":"completed","deleted_count":1,"unresolved_count":0}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        for (status, session, ok) in [
+            (403, "case", false),
+            (200, "other", false),
+            (200, "case", true),
+        ] {
+            let _read = Mock::given(method("GET"))
+                .and(path("/memory/expand/record"))
+                .respond_with(
+                    ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                        "memory_id":"record","session_id":session,"content":"fixture"
+                    })),
+                )
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let args = MemoryForgetArgs {
+                memory_id: "record".into(),
+                reason: None,
+                if_session_id: Some("case".into()),
+            };
+            let result =
+                super::execute_memory_command(&api, "token", Some(MemorySubcommand::Forget(args)))
+                    .await;
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+        }
     }
 
     #[tokio::test]

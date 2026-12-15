@@ -605,6 +605,16 @@ impl<'a> SuiteRunner<'a> {
     }
 
     async fn run_one(&self, case: &Case, model: &str, run_index: u32) -> CaseRunReport {
+        if case.cleanup_memory_records
+            && (self.runner_cfg.fresh_memory_profile.is_none()
+                || self.runner_cfg.fresh_memory_profile != self.runner_cfg.profile)
+        {
+            return self.unavailable_case_report(
+                case,
+                "memory writes require a fresh owner; use --fresh-owner on a disposable server",
+                run_index,
+            );
+        }
         let bound = match case.bind_model(model) {
             Ok(bound) => bound,
             Err(error) => {
@@ -1350,9 +1360,14 @@ impl<'a> SuiteRunner<'a> {
             },
             None => true,
         };
-        let memory_errors = self
-            .cleanup_session_owned_memories(case, session.as_ref())
-            .await;
+        let memory_errors = if case.cleanup_memory_records
+            && let Some(error) = missing_invocation_id
+        {
+            vec![format!("memory cleanup refused; session retained: {error}")]
+        } else {
+            self.cleanup_session_owned_memories(case, session.as_ref())
+                .await
+        };
         let memory_cleanup_complete = memory_errors.is_empty();
         cleanup_errors.extend(memory_errors);
         // Retain the evidence for manual reconciliation on an uncertain write.
@@ -1513,7 +1528,7 @@ impl<'a> SuiteRunner<'a> {
                 case.name
             )];
         };
-        let ids = match session.created_memory_ids() {
+        let ids = match session.memory_cleanup_candidates() {
             Ok(ids) => ids,
             Err(error) => {
                 return vec![format!(
@@ -1535,6 +1550,8 @@ impl<'a> SuiteRunner<'a> {
                 .arg("memory")
                 .arg("forget")
                 .arg(&memory_id)
+                .arg("--if-session-id")
+                .arg(&session.session_id)
                 .arg("--reason")
                 .arg(format!("Astra harness cleanup for case {}", case.name))
                 .kill_on_drop(true);
@@ -3784,7 +3801,7 @@ mod tests {
                             "tool_calls":[{
                                 "name":"memory","tool_call_id":"save","round":0,"ok":true,"disposition":self.0,
                                 "args_full":r#"{"action":"remember"}"#,
-                                "result_full":r#"{"status":"completed","memory_id":"created-by-case","created_in_session":true}"#
+                                "result_full":r#"{"status":"completed","memory_id":"created-by-case"}"#
                             }]
                         }),
                     }],
@@ -3813,6 +3830,11 @@ mod tests {
             timeout_seconds: None,
         });
 
+        let refused = runner.run_all(std::slice::from_ref(&case)).await;
+        assert!(!refused.runs[0].is_passed());
+        assert!(refused.runs[0].steps.is_empty() && !marker.exists());
+        runner.runner_cfg.profile = Some("isolated".into());
+        runner.runner_cfg.fresh_memory_profile = runner.runner_cfg.profile.clone();
         let report = runner.run_all(std::slice::from_ref(&case)).await;
         assert_eq!(report.runs[0].steps[0].outcome.exit_code, 124);
         assert!(
@@ -3821,6 +3843,18 @@ mod tests {
             report.runs[0]
         );
         // An indeterminate write cannot authorize either memory or session deletion.
+        let mut unbound = negative_outcome("timeout");
+        unbound.run_id = None;
+        exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+        exec.seed("cleanup__step0", "m", unbound);
+        runner.runner_cfg.cleanup_created_sessions = true;
+        let missing = runner.run_all(std::slice::from_ref(&case)).await;
+        assert!(
+            missing.runs[0]
+                .cleanup_errors
+                .iter()
+                .any(|error| error.contains("no run_id"))
+        );
         case.steps.clear();
         exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
         runner.runner_cfg.cleanup_created_sessions = true;
@@ -3834,7 +3868,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(marker).unwrap(),
-            "memory\nforget\ncreated-by-case\n--reason\nAstra harness cleanup for case cleanup\n"
+            "--profile\nisolated\nmemory\nforget\ncreated-by-case\n--if-session-id\n550e8400-e29b-41d4-a716-446655440000\n--reason\nAstra harness cleanup for case cleanup\n"
         );
     }
 

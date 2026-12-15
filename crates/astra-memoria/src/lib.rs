@@ -773,7 +773,7 @@ struct SessionRuntimeState {
     seen: HashSet<String>,
     seen_order: VecDeque<String>,
     latest_recall: Option<RecallSnapshot>,
-    active_recall_token: Option<String>,
+    active_recall: Option<(String, Option<String>)>,
     in_flight_recall_tokens: HashMap<String, Instant>,
     recall_revision: u64,
     last_touched: Instant,
@@ -785,7 +785,7 @@ impl SessionRuntimeState {
             seen: HashSet::new(),
             seen_order: VecDeque::new(),
             latest_recall: None,
-            active_recall_token: None,
+            active_recall: None,
             in_flight_recall_tokens: HashMap::new(),
             recall_revision: 0,
             last_touched: now,
@@ -827,11 +827,11 @@ impl MemoriaRuntimeState {
                 now.saturating_duration_since(*started_at) <= RUNTIME_SESSION_IDLE_TTL
             });
             if state
-                .active_recall_token
+                .active_recall
                 .as_ref()
-                .is_some_and(|token| !state.in_flight_recall_tokens.contains_key(token))
+                .is_some_and(|(token, _)| !state.in_flight_recall_tokens.contains_key(token))
             {
-                state.active_recall_token = None;
+                state.active_recall = None;
             }
             now.saturating_duration_since(state.last_touched) <= RUNTIME_SESSION_IDLE_TTL
                 && !state.is_empty()
@@ -906,13 +906,13 @@ impl MemoriaRuntimeState {
     /// Open one recall invocation and invalidate the previous referential
     /// selection immediately. The returned token is the producer's authority
     /// to complete this invocation; late completions after reset are ignored.
-    pub fn begin_recall(&self, session_id: &str) -> Option<String> {
+    pub fn begin_recall(&self, session_id: &str, owner: Option<&str>) -> Option<String> {
         let session_id = Self::session_key(session_id)?;
         let mut sessions = self.sessions.write().ok()?;
         let state = Self::session_mut(&mut sessions, session_id, Instant::now());
         let token = uuid::Uuid::now_v7().to_string();
         state.latest_recall = None;
-        state.active_recall_token = Some(token.clone());
+        state.active_recall = Some((token.clone(), owner.map(str::to_owned)));
         state
             .in_flight_recall_tokens
             .insert(token.clone(), Instant::now());
@@ -927,7 +927,7 @@ impl MemoriaRuntimeState {
         turn: u32,
         memory_ids: Vec<String>,
     ) {
-        let Some(token) = self.begin_recall(session_id) else {
+        let Some(token) = self.begin_recall(session_id, user_id) else {
             return;
         };
         self.complete_recall_for_producer(
@@ -978,9 +978,12 @@ impl MemoriaRuntimeState {
         {
             return;
         }
-        let owns_latest = state.active_recall_token.as_deref() == Some(invocation_token);
+        let owns_latest = state
+            .active_recall
+            .as_ref()
+            .is_some_and(|(token, _)| token == invocation_token);
         if owns_latest {
-            state.active_recall_token = None;
+            state.active_recall = None;
         }
         if !memory_ids.is_empty() {
             state.recall_revision = state.recall_revision.saturating_add(1);
@@ -1020,32 +1023,32 @@ impl MemoriaRuntimeState {
         state.latest_recall.clone()
     }
 
-    /// A correction must never silently retarget an earlier selection. A
-    /// query-based correction has no proven previous ID, so retire any selection.
-    pub fn acknowledge_correction(&self, session_id: &str, previous: Option<&str>) {
-        let Some(key) = Self::session_key(session_id) else {
-            return;
-        };
+    /// Selections are local to a session, but corrections apply to the owner.
+    /// A query correction has no exact previous identity. The CLI uses the
+    /// anonymous scope within its own process, never a server owner's scope.
+    pub fn invalidate_correction(&self, owner: Option<&str>, previous: Option<&str>) {
         let Ok(mut sessions) = self.sessions.write() else {
             return;
         };
-        let Some(state) = sessions.get_mut(key) else {
-            return;
-        };
-        // A recall started before the write may still return the old version.
-        state.active_recall_token = None;
-        if let Some(id) = previous {
-            state.seen.remove(id);
-            state.seen_order.retain(|seen| seen != id);
-            if !state
-                .latest_recall
+        for state in sessions.values_mut() {
+            if state
+                .active_recall
                 .as_ref()
-                .is_some_and(|r| r.memory_ids.iter().any(|seen| seen == id))
+                .is_some_and(|(_, pending)| pending.as_deref() == owner)
             {
-                return;
+                state.active_recall = None;
+            }
+            if state.latest_recall.as_ref().is_some_and(|selection| {
+                selection.user_id.as_deref() == owner
+                    && previous.is_none_or(|id| selection.memory_ids.iter().any(|seen| seen == id))
+            }) {
+                state.latest_recall = None;
+                if let Some(id) = previous {
+                    state.seen.remove(id);
+                    state.seen_order.retain(|seen| seen != id);
+                }
             }
         }
-        state.latest_recall = None;
     }
 
     /// Remove identities after a producer-confirmed mutation receipt. This
@@ -1516,19 +1519,32 @@ mod tests {
     }
 
     #[test]
-    fn correction_retires_stale_and_inflight_selections_only_in_its_session() {
+    fn correction_retires_all_matching_owner_selections_including_inflight_reads() {
         let state = MemoriaRuntimeState::default();
-        for session in ["s", "other"] {
-            state.record_recall_for_producer(session, None, "test", 1, vec!["a".into()]);
+        for (session, owner, id) in [
+            ("s", "alice", "a"),
+            ("second", "alice", "a"),
+            ("third", "alice", "b"),
+            ("other", "bob", "a"),
+        ] {
+            state.record_recall_for_producer(session, Some(owner), "test", 1, vec![id.into()]);
         }
-        state.acknowledge_correction("s", Some("unrelated"));
-        assert!(state.latest_recall("s").is_some());
-        state.acknowledge_correction("s", None);
-        assert!(state.latest_recall("s").is_none());
-        let token = state.begin_recall("s").unwrap();
-        state.acknowledge_correction("s", Some("a"));
-        state.complete_recall_for_producer("s", None, "test", 2, &token, vec!["a".into()]);
-        assert!(state.latest_recall("s").is_none());
+        let token = state.begin_recall("pending", Some("alice")).unwrap();
+        state.invalidate_correction(Some("alice"), Some("a"));
+        state.complete_recall_for_producer(
+            "pending",
+            Some("alice"),
+            "test",
+            2,
+            &token,
+            vec!["a".into()],
+        );
+        for session in ["s", "second", "pending"] {
+            assert!(state.latest_recall(session).is_none());
+        }
+        assert!(state.latest_recall("third").is_some());
+        state.invalidate_correction(Some("alice"), None);
+        assert!(state.latest_recall("third").is_none());
         assert!(state.latest_recall("other").is_some());
     }
 
@@ -1538,7 +1554,7 @@ mod tests {
         state.record_recall_for_producer("s", None, "test", 7, vec!["m1".to_string()]);
         assert!(state.latest_recall("s").is_some());
 
-        let empty = state.begin_recall("s").unwrap();
+        let empty = state.begin_recall("s", None).unwrap();
         state.complete_recall_for_producer("s", None, "test", 8, &empty, Vec::new());
 
         assert!(state.latest_recall("s").is_none());
@@ -1560,8 +1576,8 @@ mod tests {
     #[test]
     fn out_of_order_recall_completion_preserves_invocation_order_for_latest_selection() {
         let state = MemoriaRuntimeState::default();
-        let older = state.begin_recall("s").unwrap();
-        let newer = state.begin_recall("s").unwrap();
+        let older = state.begin_recall("s", None).unwrap();
+        let newer = state.begin_recall("s", None).unwrap();
 
         state.complete_recall_for_producer("s", None, "run-b", 2, &newer, vec!["new".to_string()]);
         state.complete_recall_for_producer("s", None, "run-a", 1, &older, vec!["old".to_string()]);
@@ -1580,8 +1596,8 @@ mod tests {
         std::thread::scope(|scope| {
             for index in 0..SESSIONS {
                 let session = format!("concurrent-{index}");
-                let older = state.begin_recall(&session).unwrap();
-                let newer = state.begin_recall(&session).unwrap();
+                let older = state.begin_recall(&session, None).unwrap();
+                let newer = state.begin_recall(&session, None).unwrap();
                 for (producer, token) in [("old", older), ("new", newer)] {
                     let state = &state;
                     let barrier = &barrier;
@@ -1614,7 +1630,7 @@ mod tests {
     #[test]
     fn completion_from_before_session_reset_has_no_new_lifecycle_authority() {
         let state = MemoriaRuntimeState::default();
-        let stale = state.begin_recall("s").unwrap();
+        let stale = state.begin_recall("s", None).unwrap();
 
         state.reset_session("s");
         state.complete_recall_for_producer(
@@ -1668,7 +1684,7 @@ mod tests {
     fn stale_selection_and_inflight_recalls_expire_even_when_session_is_active() {
         let state = MemoriaRuntimeState::default();
         state.record_recall_for_producer("active", None, "producer", 1, vec!["memory".to_string()]);
-        let inflight = state.begin_recall("inflight").expect("recall token");
+        let inflight = state.begin_recall("inflight", None).expect("recall token");
         let expired_at = Instant::now()
             .checked_sub(RUNTIME_SESSION_IDLE_TTL + Duration::from_secs(1))
             .expect("representable test instant");

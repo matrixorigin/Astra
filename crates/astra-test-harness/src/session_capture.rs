@@ -930,9 +930,9 @@ impl SessionCapture {
         calls.into_iter().map(|(call, _)| call).collect()
     }
 
-    /// Only fresh stores in this invocation confer cleanup authority. A
-    /// deduplicated store, a recall or a correction alone cannot grant it.
-    pub fn created_memory_ids(&self) -> Result<Vec<String>, &'static str> {
+    /// A store receipt may refer to a pre-existing record. Only the CLI's
+    /// authorized read can confirm session ownership before deletion.
+    pub fn memory_cleanup_candidates(&self) -> Result<Vec<String>, &'static str> {
         let mut ids = std::collections::BTreeSet::new();
         for (call, _, _) in self.execution_tool_calls()? {
             if call.name != "memory" || (!call.outcome_is_unknown() && call.ok != Some(true)) {
@@ -958,10 +958,7 @@ impl SessionCapture {
             };
             match action {
                 "remember" => {
-                    let id = id()?;
-                    if receipt["created_in_session"] == true {
-                        ids.insert(id.to_owned());
-                    }
+                    ids.insert(id()?.to_owned());
                 }
                 "update" => {
                     let new = id()?;
@@ -3842,7 +3839,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_follows_only_confirmed_session_creations_through_replacements() {
+    fn cleanup_candidates_follow_store_receipts_through_exact_replacements() {
         use serde_json::json;
         let mut capture = SessionCapture::default();
         let mut push = |args: serde_json::Value, receipt: serde_json::Value| {
@@ -3858,7 +3855,7 @@ mod tests {
         for id in ["original", "removed"] {
             push(
                 json!({"action":"remember"}),
-                json!({"status":"completed","memory_id":id,"created_in_session":true}),
+                json!({"status":"completed","memory_id":id}),
             );
         }
         push(
@@ -3867,7 +3864,7 @@ mod tests {
         );
         push(
             json!({"action":"recall"}),
-            json!({"status":"completed","memory_id":"foreign","created_in_session":true}),
+            json!({"status":"completed","memory_id":"foreign"}),
         );
         for old in ["original", "foreign", "dedup"] {
             push(
@@ -3879,7 +3876,10 @@ mod tests {
             json!({"action":"forget","memory_ids":["removed"]}),
             json!({"status":"completed"}),
         );
-        assert_eq!(capture.created_memory_ids().unwrap(), ["original-new"]);
+        assert_eq!(
+            capture.memory_cleanup_candidates().unwrap(),
+            ["dedup-new", "original-new"]
+        );
         for (action, disposition, result) in [
             ("reflect", "executed", r#"{"status":"completed"}"#),
             ("feedback", "unknown", "{}"),
@@ -3901,12 +3901,12 @@ mod tests {
             last["disposition"] = json!(disposition);
             last["result_full"] = json!(result);
             assert!(
-                uncertain.created_memory_ids().is_err(),
+                uncertain.memory_cleanup_candidates().is_err(),
                 "{action} {disposition} {result}"
             );
         }
         capture.dropped_lines = 1;
-        assert!(capture.created_memory_ids().is_err());
+        assert!(capture.memory_cleanup_candidates().is_err());
     }
 
     #[test]

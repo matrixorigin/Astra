@@ -27,8 +27,8 @@ criteria:
   - type: journal_tool_json
     name: memory
     document: result
-    path: /created_in_session
-    equals: true
+    path: /status
+    equals: completed
     where_match: {document: arguments, path: /action, equals: remember}
   - type: journal_tool_json
     name: memory

@@ -297,7 +297,7 @@ impl RecallInvocationGuard {
         producer_id: &str,
         turn: u32,
     ) -> Option<Self> {
-        let token = MemoriaToolGateway::begin_recall(session_id)?;
+        let token = astra_memoria::memoria_runtime_state().begin_recall(session_id, user_id)?;
         Some(Self {
             session_id: session_id.to_string(),
             user_id: user_id
@@ -510,16 +510,6 @@ pub fn memory_write_receipt(
     http_status: reqwest::StatusCode,
     body: &str,
 ) -> Option<Value> {
-    project_write_receipt(operation, args, http_status, body, false)
-}
-
-fn project_write_receipt(
-    operation: &str,
-    args: &Value,
-    http_status: reqwest::StatusCode,
-    body: &str,
-    from_astra_proxy: bool,
-) -> Option<Value> {
     if !memory_operation_requires_write(operation)
         || (operation == "reflect" && http_status != reqwest::StatusCode::ACCEPTED)
     {
@@ -542,20 +532,6 @@ fn project_write_receipt(
             Err(error) => return Some(json!({"error":error})),
         };
         receipt["memory_id"] = json!(id);
-        // A deduplicated store can return an existing ID. Only a fresh
-        // store response bound to the caller's session proves creation.
-        if operation == "remember"
-            && status == "completed"
-            && let Some(session) = args["session_id"].as_str().filter(|s| !s.is_empty())
-            && ((response["session_id"] == session
-                && response.get("created_at").is_some_and(Value::is_null)
-                && response.get("retrieval_score").is_some_and(Value::is_null))
-                || (from_astra_proxy
-                    && response["status"] == "completed"
-                    && response["created_in_session"] == true))
-        {
-            receipt["created_in_session"] = json!(true);
-        }
         if operation == "update"
             && status == "completed"
             && let Some(previous) = args["memory_id"].as_str()
@@ -645,6 +621,26 @@ fn unavailable_recovery(op: &str) -> &'static str {
 
 pub fn memory_unavailable(op: &str, message: &str) -> String {
     json!({"error":{"code":"memory_service_failure","operation":op,"message":message,"recovery":unavailable_recovery(op)}}).to_string()
+}
+
+fn unknown_write(op: &str) -> String {
+    json!({"error":{"code":"memory_service_failure","operation":op,"outcome_unknown":true,
+        "message":"Memory write outcome unknown after dispatch.","recovery":unavailable_recovery(op)}}).to_string()
+}
+
+/// Preserve the same execution evidence across server and edge journals.
+pub fn memory_tool_result(output: String) -> crate::ToolResult {
+    if !memoria_output_is_error(&output) {
+        return crate::ToolResult::text(output);
+    }
+    let unknown = serde_json::from_str::<Value>(&output)
+        .is_ok_and(|value| value["error"]["outcome_unknown"] == true);
+    let result = crate::ToolResult::error(output);
+    if unknown {
+        result.with_execution_outcome_unknown()
+    } else {
+        result
+    }
 }
 
 fn invalid_read(op: &str) -> Value {
@@ -957,10 +953,6 @@ impl MemoriaToolGateway {
             turn,
             memory_ids,
         );
-    }
-
-    pub fn begin_recall(session_id: &str) -> Option<String> {
-        astra_memoria::memoria_runtime_state().begin_recall(session_id)
     }
 
     pub fn complete_recall_for_producer(
@@ -1284,6 +1276,7 @@ impl MemoriaToolGateway {
             return validation_error.to_string();
         }
 
+        let owner = args["user_id"].as_str();
         let mut recall_lifecycle = if op == "recall" {
             let session_id = args
                 .get("session_id")
@@ -1466,15 +1459,28 @@ impl MemoriaToolGateway {
             HttpMethod::Get => req.query(&payload),
             _ => req.json(&payload),
         };
+        // Once dispatched, cancellation or a lost response cannot prove that
+        // the previous identity survived. Also retire reads racing the request.
+        let invalidate = || {
+            if op == "update" {
+                astra_memoria::memoria_runtime_state()
+                    .invalidate_correction(owner, args["memory_id"].as_str());
+            }
+        };
+        invalidate();
         let response = async {
             let response = req.send().await?;
             Ok::<_, reqwest::Error>((response.status(), response.text().await?))
         }
         .await;
+        invalidate();
         let (status, text) = match response {
             Ok(response) => response,
             Err(error) => {
                 self.record_service_failure();
+                if memory_operation_requires_write(op) && !error.is_connect() {
+                    return unknown_write(op);
+                }
                 return memory_unavailable(
                     op,
                     if error.is_timeout() {
@@ -1491,6 +1497,11 @@ impl MemoriaToolGateway {
             self.record_service_success();
         }
         if !status.is_success() {
+            if memory_operation_requires_write(op)
+                && (status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT)
+            {
+                return unknown_write(op);
+            }
             return format_memory_http_error(op, args, status, &text);
         }
         if op == "profile" {
@@ -1499,19 +1510,8 @@ impl MemoriaToolGateway {
         if text.trim().is_empty() {
             return Self::empty_success_response(op, args, status).to_string();
         }
-        let from_astra_proxy =
-            tool_transport.is_none() && self.cloud_base.is_some() && self.cloud_token.is_some();
-        let mut raw_text = project_write_receipt(op, args, status, &text, from_astra_proxy)
-            .map(|receipt| {
-                if op == "update"
-                    && receipt["status"] == "completed"
-                    && let Some(session) = args["session_id"].as_str()
-                {
-                    astra_memoria::memoria_runtime_state()
-                        .acknowledge_correction(session, args["memory_id"].as_str());
-                }
-                receipt.to_string()
-            })
+        let mut raw_text = memory_write_receipt(op, args, status, &text)
+            .map(|receipt| receipt.to_string())
             .unwrap_or(text);
 
         // Validate the complete response before reconciliation can deduplicate
@@ -3735,7 +3735,7 @@ mod tests {
         )
         .await;
         assert_eq!(saved["status"], "completed");
-        assert_eq!(saved["created_in_session"], true);
+        assert_eq!(saved, json!({"memory_id":"first","status":"completed"}));
         let index = call("b", "profile", json!({})).await;
         let preview = &index["items"][0];
         assert_eq!(preview["memory_id"], saved["memory_id"]);
@@ -3801,6 +3801,49 @@ mod tests {
             }
             assert_eq!(memory_output_indicates_service_failure(&out), status == 503);
         }
+    }
+
+    #[tokio::test]
+    async fn lost_update_response_retires_other_session_selection_and_marks_unknown_execution() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/memory/snapshots"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/memory/correct/old"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"memory_id":"new"}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("fixture".into()));
+        let session = "recall-before-timeout";
+        MemoriaToolGateway::record_recall_for_producer(
+            session,
+            Some("owner-timeout"),
+            "test",
+            1,
+            vec!["old".into()],
+        );
+        let result = memory_tool_result(gateway.call_with_timeout("update",&json!({
+            "user_id":"owner-timeout","session_id":"writer","memory_id":"old","content":"revised","reason":"correction"
+        }),Duration::from_millis(200)).await);
+        assert!(
+            crate::execution_outcome::outcome_is_unknown(result.metadata.as_ref()),
+            "{}",
+            result.output
+        );
+        assert!(MemoriaToolGateway::latest_recall(session).is_none());
+        assert!(!crate::execution_outcome::outcome_is_unknown(
+            memory_tool_result(memory_unavailable("remember", "circuit open"))
+                .metadata
+                .as_ref()
+        ));
     }
 
     #[tokio::test]
@@ -4494,37 +4537,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn write_only_proxy_preserves_creation_proof_without_trusting_backend_flags() {
-        let server = MockServer::start().await;
-        let args = json!({"session_id":"current","content":"Synthetic note"});
-        for (raw, fresh) in [
-            (
-                json!({"session_id":"current","created_at":null,"retrieval_score":null,"memory_id":"note"}),
-                true,
-            ),
-            (
-                json!({"status":"completed","memory_id":"note","created_in_session":true}),
-                false,
-            ),
+    #[test]
+    fn store_receipt_cannot_distinguish_fresh_and_existing_notes() {
+        let args = json!({"session_id":"current"});
+        for row in [
+            json!({"memory_id":"note","session_id":"current","created_at":null,"retrieval_score":null}),
+            json!({"memory_id":"note","session_id":"other","created_at":"2026-01-01"}),
         ] {
-            let projected = memory_write_receipt(
+            let receipt = memory_write_receipt(
                 "remember",
                 &args,
                 reqwest::StatusCode::CREATED,
-                &raw.to_string(),
+                &row.to_string(),
             )
             .unwrap();
-            assert_eq!(projected.get("created_in_session").is_some(), fresh);
-            let _mock = Mock::given(method("POST"))
-                .and(path("/memory/store"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(&projected))
-                .expect(1)
-                .mount_as_scoped(&server)
-                .await;
-            let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
-            let output = gateway.call("remember", &args).await;
-            assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), projected);
+            assert_eq!(receipt, json!({"status":"completed","memory_id":"note"}));
         }
     }
 

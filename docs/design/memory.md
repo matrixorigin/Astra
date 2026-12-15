@@ -49,9 +49,10 @@ recall requires a separate read.
 
 For a forbidden write, the tool reports a recognized sensitivity-filter or
 access denial using a stable category. Unknown backend reasons remain unknown.
-Mutation tool receipts omit free-form backend text. A completed store includes
-`created_in_session: true` only when the backend confirms a fresh record in
-the calling session. A returned ID alone can refer to a deduplicated record.
+Mutation receipts omit free-form backend text and do not distinguish creation
+from deduplication. A write receipt alone cannot prove session ownership.
+`astra memory forget <id> --if-session-id <session>` performs an authorized
+read and requires an exact ID and session match before sending a purge.
 
 ## Loading policy
 
@@ -189,9 +190,10 @@ only. Provide the complete corrected `content` and a `reason`. Prefer the
 exact ID. An invalid supplied ID cannot fall back to a query. Blank corrections
 and unsupported metadata changes fail before a snapshot or write.
 
-Recall keeps its latest selection for referential follow-ups. A completed
-correction invalidates the whole selection if it includes the corrected ID
-or the previous ID is unknown. Earlier in-flight recalls cannot restore it.
+Recall keeps its latest selection for referential follow-ups. Dispatching a
+correction invalidates matching selections for the same owner across sessions
+in this process, including in-flight recalls. A query correction retires all
+of the owner's selections. A lost write response means the outcome is unknown.
 Use the new ID or recall again before a destructive follow-up. A later tool's
 success does not establish usefulness, so it does not generate feedback. Explicit
 feedback remains available. The selection is bounded process-local state; after

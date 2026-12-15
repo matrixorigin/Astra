@@ -150,6 +150,10 @@ struct Args {
     #[arg(long, value_name = "PROFILE")]
     profile: Option<String>,
 
+    /// Register a dedicated account on a disposable server for memory-writing cases.
+    #[arg(long, conflicts_with_all = ["profile", "skip_preflight", "executor_cmd"])]
+    fresh_owner: bool,
+
     /// Run an LLM-powered post-run summary analyzing cross-model
     /// performance, capability gaps, and efficiency patterns.
     /// Uses the judger model by default; override with --summarize-model.
@@ -350,6 +354,13 @@ fn main() -> Result<()> {
     }
     let args = Args::parse();
     initialize_execution_environment()?;
+    // Registration selects a new current profile. Keep it out of the caller's
+    // credential store, including the admin profile used to seed live CI.
+    let credentials = args.fresh_owner.then(tempfile::tempdir).transpose()?;
+    if let Some(dir) = &credentials {
+        // SAFETY: the runtime and worker threads have not been started.
+        unsafe { std::env::set_var("ASTRA_CLI_CREDENTIALS_DIR", dir.path()) };
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -508,7 +519,7 @@ async fn run(args: Args) -> Result<()> {
         eprintln!("[astra-test] filter matched {} case(s)", cases.len());
     }
 
-    if std::env::var_os("ASTRA_EXPECTED_BUILD_GIT_SHA").is_some() {
+    if args.fresh_owner || std::env::var_os("ASTRA_EXPECTED_BUILD_GIT_SHA").is_some() {
         validate_revision_bound_cases(&cases)?;
     }
 
@@ -525,7 +536,18 @@ async fn run(args: Args) -> Result<()> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut runner_cfg = RunnerConfig::new(astra_bin.clone())
+        .with_fallback_models(fallback_models.clone())
+        .with_required_memoria_subsystem_health();
     let mut runner_profile = args.profile.clone();
+    anyhow::ensure!(
+        args.fresh_owner || !cases.iter().any(|case| case.cleanup_memory_records),
+        "memory-writing cases require --fresh-owner on a disposable server"
+    );
+    if args.fresh_owner {
+        runner_cfg.register_fresh_owner().await?;
+        runner_profile = runner_cfg.profile.clone();
+    }
 
     // Pre-flight checks — verify all unique models in the matrix, not just the first.
     if !args.skip_preflight {
@@ -539,7 +561,7 @@ async fn run(args: Args) -> Result<()> {
         let preflight = run_preflight(
             &astra_bin,
             &preflight_models,
-            args.profile.as_deref(),
+            runner_profile.as_deref(),
             require_memoria,
         )
         .await;
@@ -565,11 +587,15 @@ async fn run(args: Args) -> Result<()> {
     let runner_identity =
         resolve_runner_profile_owner(runner_profile.as_deref()).map_err(anyhow::Error::msg)?;
     astra_services::configure_local_owner_scope(runner_identity.local_owner_scope.clone());
+    if args.fresh_owner {
+        anyhow::ensure!(
+            runner_cfg.profile == runner_profile
+                && runner_cfg.artifact_owner_scopes == runner_identity.artifact_owner_scopes,
+            "fresh owner changed during preflight"
+        );
+    }
     runner_profile = Some(runner_identity.profile_name);
 
-    let mut runner_cfg = RunnerConfig::new(astra_bin.clone())
-        .with_fallback_models(fallback_models.clone())
-        .with_required_memoria_subsystem_health();
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     runner_cfg.cancel_flag = Some(cancel_flag.clone());
     runner_cfg.working_dir = args.working_dir.clone();

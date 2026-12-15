@@ -418,6 +418,7 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                 return json.loads((root / "argv.json").read_text())
 
             args = invoke(script)
+            self.assertIn("--fresh-owner", args)
             self.assertNotIn("--no-judger", args)
             self.assertEqual(args[args.index("--judger-model") + 1], model)
             self.assertEqual(args[args.index("--force-model") + 1], model)

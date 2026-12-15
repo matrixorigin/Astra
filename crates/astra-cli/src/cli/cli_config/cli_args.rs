@@ -614,6 +614,9 @@ pub(crate) struct MemoryForgetArgs {
     /// Reason to record in the audit trail.
     #[arg(long)]
     pub reason: Option<String>,
+    /// Require read access and verify the record belongs to this session before deleting.
+    #[arg(long)]
+    pub if_session_id: Option<String>,
 }
 
 #[derive(Args, Debug)]

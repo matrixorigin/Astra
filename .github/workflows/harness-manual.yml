@@ -256,7 +256,7 @@ jobs:
             --root "$RUNNER_TEMP/harness" --started-at "$run_started" \
             --timeout-seconds "$budget" --grace-seconds 120 -- ./target/debug/astra-test \
             --astra-bin "$GITHUB_WORKSPACE/target/debug/astra" \
-            --suite "$suite" \
+            --suite "$suite" --fresh-owner \
             --working-dir "$RUNNER_TEMP/harness/workspace" \
             --filter "$CASE_FILTER" --force-model "$HARNESS_MODEL" \
             --judger-model "$HARNESS_MODEL" --parallel 1 --runs "$CASE_RUNS" \
