@@ -2774,6 +2774,7 @@ pub(crate) struct OriginalLoopExecutionFacts {
     pub evaluation_thresholds: crate::turn::runtime_policy::PolicyThresholds,
     pub loop_entry: LoopEntry,
     pub context_compression_triggered: bool,
+    pub manual_compaction_requested: bool,
     #[serde(
         serialize_with = "serialize_pending_context",
         deserialize_with = "deserialize_pending_context"
@@ -2860,6 +2861,7 @@ impl OriginalLoopExecutionFacts {
             evaluation_thresholds: state.evaluation_thresholds,
             loop_entry: state.loop_entry.clone(),
             context_compression_triggered: state.context_compression_triggered,
+            manual_compaction_requested: state.manual_compaction_requested,
             pending_context,
             skill_execution: state.skills.execution.clone(),
             runtime_policy_evaluation: state.stall.runtime_policy_evaluation.clone(),

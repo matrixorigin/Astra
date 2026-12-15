@@ -63,10 +63,11 @@ their dependencies remain protected even when they exceed the allowance.
 
 During a run, an admitted `compress_context` call returns `requested`. The
 agent loop coalesces successful requests from the same batch and runs the
-existing manual compaction pipeline before the next inference. The model
-receives a one-time outcome with estimated savings, unchanged history, or
-unavailability. An unavailable optional summary leaves the task free to
-continue under the usual input budget and cancellation checks. A request
+existing manual compaction pipeline before the next inference. If ownership
+changes before that step, the pending request travels with the execution
+checkpoint. The model receives a one-time outcome with estimated savings,
+unchanged history, or unavailability. If the optional summary is unavailable,
+the task continues under the usual budget and cancellation checks. A request
 alone creates no compression audit or rollback entry. Only actual reductions
 count toward compressed turns in session and context displays. Multiple
 reductions in one user turn count once. Recovery uses the same journal
