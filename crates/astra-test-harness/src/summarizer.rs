@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use crate::report::SuiteReport;
 
+const SUMMARY_DETAIL_CHARS: usize = 512;
+
 /// Build a rich summary payload for the LLM. Includes criteria details,
 /// severity, warnings, and truncated output for failed cases.
 fn build_summary_payload(report: &SuiteReport) -> serde_json::Value {
@@ -26,7 +28,7 @@ fn build_summary_payload(report: &SuiteReport) -> serde_json::Value {
                     let mut check = serde_json::json!({
                         "passed": c.passed,
                         "severity": format!("{:?}", c.severity),
-                        "detail": &c.detail,
+                        "detail": crate::judger::truncate_for_judger(&c.detail, SUMMARY_DETAIL_CHARS),
                         "score": c.score,
                     });
                     if let Some(index) = step_index {
@@ -194,6 +196,7 @@ pub async fn summarize(
     report: &SuiteReport,
     timeout_seconds: u64,
 ) -> Result<String, String> {
+    use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
     let payload = build_summary_payload(report);
@@ -203,16 +206,15 @@ pub async fn summarize(
     if let Some(profile) = profile {
         command.arg("--profile").arg(profile);
     }
-    let child = command
+    let mut child = command
         .arg("chat")
-        .arg("-m")
-        .arg(&prompt)
+        .arg("--stdin")
         .arg("--no-resume")
         .arg("--model")
         .arg(model)
         .arg("--json")
         .arg("--quiet")
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -220,10 +222,15 @@ pub async fn summarize(
         .map_err(|e| format!("spawn summarizer: {e}"))?;
 
     let timeout = Duration::from_secs(timeout_seconds);
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| format!("summarizer timed out after {timeout_seconds}s"))?
-        .map_err(|e| format!("summarizer wait: {e}"))?;
+    // Drain output while writing large suites. EOF lets chat finish reading the prompt.
+    let mut stdin = child.stdin.take().expect("piped summary input");
+    let write = async move { stdin.write_all(prompt.as_bytes()).await };
+    let (written, output) = tokio::time::timeout(timeout, async {
+        tokio::join!(write, child.wait_with_output())
+    })
+    .await
+    .map_err(|_| format!("summarizer timed out after {timeout_seconds}s"))?;
+    let output = output.map_err(|e| format!("summarizer wait: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {
@@ -234,6 +241,7 @@ pub async fn summarize(
             stderr.chars().take(500).collect::<String>()
         ));
     }
+    written.map_err(|e| format!("summarizer input: {e}"))?;
     let envelope: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|error| format!("summarizer stdout is not valid JSON: {error}"))?;
     let text = envelope
@@ -261,9 +269,8 @@ mod tests {
     use crate::report::{AttemptRecord, CaseRunReport, CaseRunStatus, SuiteReport};
     use crate::runner::RunOutcome;
 
-    #[test]
-    fn summary_payload_is_compact_json() {
-        let r = SuiteReport {
+    fn multi_turn_report() -> SuiteReport {
+        SuiteReport {
             runs: vec![CaseRunReport {
                 case_name: "c1".into(),
                 model: "m".into(),
@@ -329,8 +336,12 @@ mod tests {
                 has_warnings: true,
             }],
             ..Default::default()
-        };
-        let payload = build_summary_payload(&r);
+        }
+    }
+
+    #[test]
+    fn summary_payload_is_compact_json() {
+        let payload = build_summary_payload(&multi_turn_report());
         assert_eq!(payload["total"], 1);
         assert_eq!(payload["passed"], 1);
         let run = &payload["runs"][0];
@@ -444,6 +455,58 @@ mod tests {
         assert!(prompt.contains("Model Capability Comparison"));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_step_failures_reach_summary_over_stdin_with_bounded_details() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shim = tmp.path().join("fake-astra");
+        crate::test_support::write_executable_shim(
+            &shim,
+            r#"#!/bin/sh
+set -eu
+test "$1" = chat && test "$2" = --stdin || exit 2
+cat > "$0.input"
+echo '{"text":"received"}'
+"#,
+        )
+        .unwrap();
+        let mut report = multi_turn_report();
+        let step = &mut report.runs[0].steps[0];
+        step.outcome.text = format!("start-{}-end", "界".repeat(5000));
+        step.criteria = crate::criteria::evaluate_deterministic(
+            &[Criterion::TextEquals {
+                expected: "ACK".into(),
+            }],
+            &step.outcome,
+        );
+        step.passed = false;
+        report.runs[0].status = CaseRunStatus::Failed;
+        report.runs = vec![report.runs.pop().unwrap(); 100];
+        assert_eq!(
+            summarize(&shim, None, "summary-model", &report, 5)
+                .await
+                .unwrap(),
+            "received"
+        );
+        let input = std::fs::read_to_string(shim.with_extension("input")).unwrap();
+        assert!(input.len() > 128 * 1024);
+        let json = input
+            .split_once("```json\n")
+            .unwrap()
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0;
+        let payload: serde_json::Value = serde_json::from_str(json).unwrap();
+        let runs = payload["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 100);
+        for run in runs {
+            let detail = run["criteria"][0]["detail"].as_str().unwrap();
+            assert!(detail.contains("start-") && detail.contains("-end"));
+            assert!(detail.len() < 4096 && detail.contains("elided"));
+        }
+    }
+
     #[tokio::test]
     async fn summarizer_rejects_text_emitted_by_failed_subprocess() {
         use crate::test_support::write_executable_shim;
@@ -470,8 +533,11 @@ mod tests {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let shim = tmp.path().join("fake-astra");
-        write_executable_shim(&shim, "#!/bin/sh\nprintf '%s\\n' 'raw summary'\n")
-            .expect("write shim");
+        write_executable_shim(
+            &shim,
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' 'raw summary'\n",
+        )
+        .expect("write shim");
 
         let error = summarize(&shim, None, "summary-model", &SuiteReport::default(), 5)
             .await

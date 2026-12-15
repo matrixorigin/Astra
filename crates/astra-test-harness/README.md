@@ -796,7 +796,9 @@ runtime contracts. Each entry has two independent proofs:
 The audit also rejects a model probe that has only process success, generic
 lifecycle/efficiency bounds, or LLM judgement. Every complete journey—including
 follow-up steps—must contain a mandatory, deterministic product check.
-Soft and quality checks alone cannot establish coverage.
+Standalone soft and quality checks cannot establish coverage. A hard `all_of`
+requires every child to pass, including cache checks that are normally advisory.
+Every alternative in an `any_of` must provide product evidence.
 
 Audit the bridge without starting a server:
 
@@ -1320,7 +1322,10 @@ and the expired exception. It cannot override incorrect recorded facts. The text
 checks and warnings. Capability scoring includes quality grades from both the
 root and follow-up steps. `--summarize` includes follow-up checks with their
 `step_index`, severity, verdict, detail and score. It omits step prompts and full
-diagnostic traces.
+diagnostic traces. The harness sends the prompt via `chat --stdin` and retains
+up to 512 characters of each check’s detail, split between the beginning and end
+when truncated. The full report is unchanged.
+
 More than four calls per diagnostic step or five during handoff produce efficiency
 warnings. `journal_distinct_artifact_reads` warns about repeated (artifact, offset,
 find) positions. Missing offset means zero. Changing the question or page size
