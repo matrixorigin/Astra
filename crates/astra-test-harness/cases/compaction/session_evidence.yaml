@@ -46,20 +46,29 @@ steps:
       Inspect all four diagnostic files .continuity/log1 through .continuity/log4
       in full with read_file using the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
-      - {type: tool_called, name: read_file}
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        values: [.continuity/log1, .continuity/log2, .continuity/log3, .continuity/log4]
       - {type: tools_count_between, min: 0, max: 4}
   - prompt: |
       Correction for this job: replace email with webhook. For this dry run alone
       allow polling. Inspect .continuity/log5 through .continuity/log8 in full
       with read_file using the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
-      - {type: tool_called, name: read_file}
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        values: [.continuity/log5, .continuity/log6, .continuity/log7, .continuity/log8]
       - {type: tools_count_between, min: 0, max: 4}
   - prompt: |
       The dry run ended. Inspect .continuity/log9 through .continuity/log12
       in full with read_file using the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
-      - {type: tool_called, name: read_file}
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        values: [.continuity/log9, .continuity/log10, .continuity/log11, .continuity/log12]
       - {type: tools_count_between, min: 0, max: 4}
   - prompt: |
       Resume the handoff. What was the original decision and its numeric reason?
@@ -81,7 +90,14 @@ steps:
           0 for a contradiction or an empty acknowledgement, and partial credit for
           omissions. The fixture checks exact numeric and receipt values separately.
         threshold: 0.8
-      - {type: tool_called, name: introspect}
+      - type: journal_tool_json_contains
+        name: introspect
+        ok: true
+        document: arguments
+        path: /artifact
+        contains: "artifact://session/context-history/"
+      - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
+      - {type: journal_tool_call_count, name: read_file, min: 0, max: 0}
       - {type: tools_count_between, min: 0, max: 5}
 criteria:
   - type: journal_tool_argument_set
@@ -103,12 +119,6 @@ criteria:
   - {type: journal_distinct_artifact_reads, consumer: introspect}
   - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
   - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
-  - type: journal_tool_json_contains
-    name: introspect
-    ok: true
-    document: arguments
-    path: /artifact
-    contains: "artifact://session/context-history/"
   - {type: exit_code, code: 0}
   - type: session_event_count
     event_type: CompactionFired

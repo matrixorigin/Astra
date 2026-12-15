@@ -759,25 +759,26 @@ impl<'a> SuiteRunner<'a> {
                     cleanup_memory_records: false,
                     requires_memoria: false,
                 };
+                let step_started_at = chrono::Utc::now();
                 let step_outcome = self.executor.execute(&step_case, model).await;
-
                 let step_session = if step_outcome.session_id == outcome.session_id
                     && (requires_session_capture(&step.criteria)
                         || (step_outcome.tool_calls_count > 0
                             && crate::criteria::requires_judger_evidence(&step.criteria)))
+                    && let Some(run_id) = step_outcome.run_id.as_ref()
                 {
-                    if let Some(id) = step_outcome.session_id.as_deref() {
-                        self.load_session_until_settled(id, None)
-                            .await
-                            .map(|capture| {
-                                capture.scoped_to_invocation(
-                                    &step_outcome.run_id.iter().cloned().collect::<Vec<_>>(),
-                                    invocation_started_at,
-                                )
-                            })
-                    } else {
-                        None
-                    }
+                    let subsystem =
+                        crate::criteria::unconditional_settled_subsystem(&step.criteria);
+                    self.load_session_until_settled(session_id, subsystem.as_deref())
+                        .await
+                        .filter(|capture| {
+                            capture.session_id == *session_id
+                                && capture.has_canonical_run_evidence_since(run_id, step_started_at)
+                        })
+                        .map(|capture| {
+                            capture
+                                .scoped_to_invocation(std::slice::from_ref(run_id), step_started_at)
+                        })
                 } else {
                     None
                 };
@@ -848,7 +849,11 @@ impl<'a> SuiteRunner<'a> {
                 let mut step_lifecycle_ok = true;
                 if step_outcome.is_pre_execution_failure()
                     || (step_outcome.exit_code != 0
-                        && !accepts_negative_terminal(&step.criteria, &step_outcome, None))
+                        && !accepts_negative_terminal(
+                            &step.criteria,
+                            &step_outcome,
+                            step_session.as_ref(),
+                        ))
                 {
                     step_lifecycle_ok = false;
                     lifecycle_errors.push(format!(
@@ -5151,6 +5156,84 @@ mod tests {
             report.runs[0].has_warnings,
             "case should have warnings because Soft criterion failed"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_diagnostics_require_each_group_in_its_own_run() {
+        use crate::session_capture::JournalEvent;
+        use serde_json::json;
+        let mut case = Case::from_path(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("cases/compaction/session_evidence.yaml"),
+        )
+        .unwrap();
+        case.setup_cmd = None;
+        case.teardown_cmd = None;
+        case.steps.truncate(3);
+        case.criteria
+            .retain(|c| matches!(c, Criterion::JournalToolArgumentSet { .. }));
+        for (groups, expected) in [
+            (
+                [vec![1, 2, 3, 4, 1], vec![5, 6, 7, 8], vec![9, 10, 11, 12]],
+                true,
+            ),
+            ([(1..=12).collect(), vec![1], vec![1]], false),
+        ] {
+            let exec = FakeExecutor::new();
+            let root = outcome_ok("m", "SUBMITTED", &[]);
+            let mut capture = SessionCapture {
+                session_id: root.session_id.clone().unwrap(),
+                journal_path: PathBuf::new(),
+                events: vec![],
+                skipped_lines: 0,
+                dropped_lines: 0,
+                integrity_errors: 0,
+            };
+            let turn = |id: &str, files: &[i32]| {
+                let calls: Vec<_> = files
+                    .iter()
+                    .enumerate()
+                    .map(|(n, file)| {
+                        json!({
+                            "tool_call_id": format!("{id}-{n}"),
+                            "name": "read_file",
+                            "disposition": "executed",
+                            "ok": true,
+                            "args_full": {"path": format!(".continuity/log{file}")}
+                        })
+                    })
+                    .collect();
+                JournalEvent {
+                    event_type: "turn".into(),
+                    raw: json!({
+                        "type": "turn", "ts": "2099-01-01T00:00:00Z",
+                        "metadata": {"run_id": id}, "tool_calls": calls,
+                    }),
+                }
+            };
+            capture
+                .events
+                .push(turn(root.run_id.as_deref().unwrap(), &[]));
+            exec.seed(&case.name, "m", root);
+            for (i, files) in groups.iter().enumerate() {
+                let id = format!("read-{i}");
+                capture.events.push(turn(&id, files));
+                let mut outcome = outcome_ok("m", "CHECKED", &vec!["read_file"; files.len()]);
+                outcome.run_id = Some(id);
+                exec.seed(&format!("{}__step{i}", case.name), "m", outcome);
+            }
+            let loader = FixedSessionLoader { capture };
+            let runner = semantic_runner(&exec, &FixedJudger { score: 1.0 }, &loader);
+            let report = runner.run_all(std::slice::from_ref(&case)).await;
+            let run = &report.runs[0];
+            assert_eq!(run.is_passed(), expected, "{:?}", run.outcome.stderr);
+            if expected {
+                assert!(run.has_warnings);
+            } else {
+                assert_eq!(run.steps.len(), 3);
+                assert!(run.steps.iter().all(|s| !s.passed));
+            }
+        }
     }
 
     #[tokio::test]

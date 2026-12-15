@@ -151,7 +151,7 @@ pub struct CaseStep {
     /// Prompt for this turn.
     pub prompt: String,
     /// Per-step criteria evaluated against this step's outcome.
-    /// If any step criterion fails, the overall case FAILs.
+    /// Hard checks gate the case. Journal checks use this step’s run only.
     #[serde(default)]
     pub criteria: Vec<super::criteria::Criterion>,
     /// Optional per-step timeout override.
@@ -712,14 +712,6 @@ impl Case {
                 anyhow::bail!(
                     "case {}: steps[{i}].timeout_seconds must be >= 1",
                     path.display()
-                );
-            }
-            if crate::criteria::requires_session_capture(&step.criteria) {
-                anyhow::bail!(
-                    "case {}: steps[{i}] contains a session/journal criterion; \
-                     step outcomes are evaluated before the complete session is captured, so \
-                     move this assertion to case-level criteria",
-                    path.display(),
                 );
             }
         }
@@ -1420,31 +1412,6 @@ criteria:
             "memory lifecycle must prove remember->forget ID provenance"
         );
         assert!(case.cleanup_memory_records);
-    }
-
-    #[test]
-    fn rejects_step_level_session_criteria_before_execution() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("step-session.yaml");
-        std::fs::write(
-            &path,
-            r#"name: invalid-step-session
-prompt: first
-steps:
-  - prompt: second
-    criteria:
-      - type: journal_tool_called
-        name: memory
-"#,
-        )
-        .unwrap();
-
-        let error = Case::from_path(&path).expect_err("step journal criteria must fail fast");
-        assert!(
-            error
-                .to_string()
-                .contains("steps[0] contains a session/journal criterion")
-        );
     }
 
     #[test]

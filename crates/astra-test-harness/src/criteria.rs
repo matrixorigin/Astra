@@ -11379,6 +11379,7 @@ all_consumers: true
         let checks = case
             .criteria
             .into_iter()
+            .chain(case.steps.into_iter().next_back().unwrap().criteria)
             .filter(|c| {
                 matches!(
                     c,

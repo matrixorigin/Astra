@@ -798,7 +798,9 @@ lifecycle/efficiency bounds, or LLM judgement. Every complete journey—includin
 follow-up steps—must contain a mandatory, deterministic product check.
 Standalone soft and quality checks cannot establish coverage. A hard `all_of`
 requires every child to pass, including cache checks that are normally advisory.
-Every alternative in an `any_of` must provide product evidence.
+Every alternative in an `any_of` must provide product evidence. A cache rate
+that can skip when no calls ran (`min_calls: 0`) and an alert ceiling that can
+pass with no pipeline events cannot establish coverage alone.
 
 Audit the bridge without starting a server:
 
@@ -1314,8 +1316,10 @@ Compare correct handoffs, successful history reads, submission counts, elapsed
 time, provider attempts, input tokens and cache reads. Check ordinary-turn SQL
 separately in the Server trace. Missing counters are unknown. Fewer than three
 summary replacements fails the pressure requirement even with a correct answer.
-The journal must show successful reads of all twelve diagnostic paths and no
-other files, successful session history access, one submission and one write.
+Each diagnostic step must read its own four files successfully within that run.
+The session-wide check also rejects other file paths. The handoff run must
+recover session history and write the answer without reading files. Submission
+and writing must each occur once across the session.
 The ledger and JSON fixture check the original receipt, site, quota and latest
 requirements. A step-level LLM judge scores the explanation of the correction
 and the expired exception. It cannot override incorrect recorded facts. The text report shows each step’s
