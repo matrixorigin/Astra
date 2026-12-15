@@ -906,7 +906,11 @@ fn normalize_exact_memory_purge_receipt(
         .ok_or("memory backend returned an invalid pending purge receipt");
     }
     let requested_count = memory_ids.len() as u64;
-    let (deleted_count, status) = astra_memoria::exact_purge_outcome(&response, requested_count)?;
+    let astra_memoria::ExactPurgeOutcome {
+        deleted_count,
+        status,
+        identity_resolution,
+    } = astra_memoria::exact_purge_outcome(&response, memory_ids)?;
     let unresolved_count = requested_count - deleted_count;
     let message = match status {
         "completed" => format!(
@@ -918,11 +922,6 @@ fn normalize_exact_memory_purge_receipt(
         _ => format!(
             "memory_purge: backend confirmed {deleted_count}/{requested_count} exact entries removed; {unresolved_count} remain unresolved"
         ),
-    };
-    let identity_resolution = match status {
-        "completed" => "all_requested_confirmed",
-        "not_found" => "none_requested_confirmed",
-        _ => "aggregate_count_only",
     };
     let mut receipt = serde_json::json!({
         "status": status,
@@ -1752,6 +1751,7 @@ mod tests {
             json!({"purged": 2}),
             json!({"purged":1,"skipped":true}),
             json!({"purged":1,"skipped":"yes"}),
+            json!({"purged":1,"requested_memory_ids":["other"]}),
         ] {
             assert!(normalize_exact_memory_purge_receipt(invalid, &ids).is_err());
         }

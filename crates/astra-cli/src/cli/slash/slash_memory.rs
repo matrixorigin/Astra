@@ -8,7 +8,7 @@ fn confirmed_memory_purge_notice(body: &str, memory_id: &str) -> Result<String, 
     let confirmed = receipt["status"] == "completed"
         && receipt["deleted_count"] == 1
         && receipt["unresolved_count"] == 0
-        && astra_memoria::exact_purge_outcome(&receipt, 1).is_ok();
+        && astra_memoria::exact_purge_outcome(&receipt, &[memory_id]).is_ok();
     let mut notice = if confirmed {
         format!("Forgot memory {memory_id}")
     } else {
@@ -514,6 +514,7 @@ mod tests {
         );
         for invalid in [
             r#"{"memory_id":"generic"}"#,
+            r#"{"status":"completed","deleted_count":1,"unresolved_count":0,"requested_memory_ids":["other"]}"#,
             r#"{"status":"completed","deleted_count":1,"unresolved_count":0,"skipped":true}"#,
             r#"{"status":"completed","deleted_count":1,"unresolved_count":0,"requested_count":2}"#,
         ] {

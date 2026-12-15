@@ -529,12 +529,10 @@ pub fn memory_write_receipt(
     if operation == "forget" {
         if !matches!(status, "queued" | "pending" | "accepted") {
             if let Ok(ForgetTarget::Ids(ids)) = forget_target(args) {
-                let requested = ids.len() as u64;
-                let Ok((_, outcome)) = astra_memoria::exact_purge_outcome(&response, requested)
-                else {
+                let Ok(outcome) = astra_memoria::exact_purge_outcome(&response, &ids) else {
                     return Some(invalid());
                 };
-                receipt["status"] = json!(outcome);
+                receipt["status"] = json!(outcome.status);
             }
             for key in [
                 "purged",
@@ -978,7 +976,7 @@ impl MemoriaToolGateway {
             })?;
         let selection = Self::latest_recall(session_id).ok_or_else(|| {
             json!({
-                "error": "the referenced resource selection is no longer available; read the resources once to create a fresh selection receipt",
+                "error": "The memory selection is no longer available. Narrow the recall to the intended records before deleting.",
                 "error_kind": astra_core::ErrorKind::ToolInvalidArgs.as_str(),
             })
         })?;
@@ -1126,29 +1124,6 @@ impl MemoriaToolGateway {
             parsed["resolved_level"] = json!(level);
         }
         serde_json::to_string(&parsed).unwrap_or_else(|_| raw_text.to_string())
-    }
-
-    /// Builds a tool result that confirms purge success to the agent.
-    /// Use this instead of returning the raw Memoria `{}` response.
-    pub fn purge_result_to_agent_response(raw: &Value, filter: &str) -> Value {
-        let deleted = raw
-            .get("deleted_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        json!({
-            "status": "completed",
-            "deleted_count": deleted,
-            "message": Self::purge_success_message(deleted, filter),
-        })
-    }
-
-    /// Returns a human-readable success message for a purge response.
-    pub fn purge_success_message(deleted_count: u64, filter: &str) -> String {
-        if deleted_count == 0 {
-            format!("memory_purge: no entries matched filter [{filter}] (0 deleted)")
-        } else {
-            format!("memory_purge: deleted {deleted_count} entries matching [{filter}]")
-        }
     }
 
     fn record_service_failure(&self) {
@@ -4795,6 +4770,11 @@ mod memoria_http_client_tests {
             json!({"purged":3}),
             json!({"purged":1,"deleted_count":2}),
             json!({"purged":2,"unresolved_count":1}),
+            json!({"purged":2,"requested_memory_ids":["first","other"]}),
+            json!({"purged":2,"requested_memory_ids":["first","first"]}),
+            json!({"purged":2,"requested_memory_ids":["first"]}),
+            json!({"purged":2,"requested_memory_ids":null}),
+            json!({"purged":2,"identity_resolution":"aggregate_count_only"}),
             json!({"status":"not_found","purged":2}),
         ] {
             assert_eq!(project(body)["error"]["outcome_unknown"], true);
@@ -4813,35 +4793,6 @@ mod memoria_http_client_tests {
             .get("error")
             .is_some()
         );
-    }
-
-    #[test]
-    fn purge_responses_are_not_empty() {
-        let args = json!({"topic": "NEPTUNE", "reason": "project wound down"});
-        let (_, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "forget", &args);
-        assert!(
-            pl.is_object() && !pl.as_object().unwrap().contains_key("error"),
-            "purge with valid filter must produce non-error payload, got: {pl}"
-        );
-    }
-
-    #[test]
-    fn purge_result_to_agent_response_delivers_message() {
-        use super::*;
-        let raw = json!({"deleted_count": 3});
-        let enriched = MemoriaToolGateway::purge_result_to_agent_response(&raw, "topic:NEPTUNE");
-        assert_eq!(enriched["status"], "completed");
-        assert_eq!(enriched["deleted_count"], 3);
-        assert!(enriched["message"].as_str().unwrap().contains("3"));
-    }
-
-    #[test]
-    fn purge_result_to_agent_response_zero_deleted() {
-        use super::*;
-        let raw = json!({"deleted_count": 0});
-        let enriched = MemoriaToolGateway::purge_result_to_agent_response(&raw, "session:abc");
-        assert_eq!(enriched["deleted_count"], 0);
-        assert!(enriched["message"].as_str().unwrap().contains("0 deleted"));
     }
 
     #[test]
@@ -5035,6 +4986,7 @@ mod memoria_http_client_tests {
             json!({"memory_id":"a","selection_id":"recent"}),
             json!({"memory_ids":["a",".."]}),
             json!({"memory_ids":["a"," "]}),
+            json!({"memory_id":" a"}),
         ] {
             args["action"] = json!("forget");
             args["reason"] = json!("test");
@@ -5075,6 +5027,7 @@ mod memoria_http_client_tests {
             })))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "completed",
+                "requested_memory_ids": ["m2", "m1"],
                 "requested_count": 2,
                 "deleted_count": 2,
                 "unresolved_count": 0
@@ -5125,49 +5078,44 @@ mod memoria_http_client_tests {
     }
 
     #[tokio::test]
-    async fn newer_empty_recall_cannot_leave_an_older_selection_active() {
-        use wiremock::matchers::{header, method, path};
+    async fn recall_only_issues_a_selection_for_the_entire_visible_set() {
+        use astra_memoria::MAX_EXACT_PURGE_IDS as LIMIT;
+        use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/memory/retrieve"))
-            .and(header("authorization", "Bearer token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"memories": []})))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let session_id = "selection-empty-recall-boundary";
-        MemoriaToolGateway::reset_session_process_state(session_id);
-        MemoriaToolGateway::record_recall_for_producer(
-            session_id,
-            None,
-            "test",
-            1,
-            vec!["old-id".into()],
-        );
-        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("token".to_string()));
-
-        let output = gateway
-            .call_with_timeout(
-                "recall",
-                &json!({
-                    "session_id": session_id,
-                    "query": "new producer query",
-                    "turn": 2
-                }),
-                Duration::from_secs(1),
-            )
-            .await;
-
-        assert_eq!(
-            serde_json::from_str::<Value>(&output).unwrap()["memories"],
-            json!([])
-        );
-        assert!(MemoriaToolGateway::latest_recall(session_id).is_none());
-        server.verify().await;
-        MemoriaToolGateway::reset_session_process_state(session_id);
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("token".into()));
+        let session = "selection-size-boundary";
+        for count in [LIMIT, LIMIT + 1, LIMIT, 0] {
+            let rows: Vec<_> = (0..count)
+                .map(|i| json!({"memory_id":format!("m{i}"),"content":"note"}))
+                .collect();
+            let _page = Mock::given(method("POST"))
+                .and(path("/memory/retrieve"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"memories":rows})))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let output = gateway
+                .call(
+                    "recall",
+                    &json!({
+                        "session_id":session, "query":"notes", "top_k":LIMIT + 1
+                    }),
+                )
+                .await;
+            let result: Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(result["memories"].as_array().unwrap().len(), count);
+            let selection = MemoriaToolGateway::latest_recall(session);
+            if count == LIMIT {
+                assert_eq!(selection.unwrap().memory_ids.len(), LIMIT);
+            } else {
+                assert!(
+                    selection.is_none(),
+                    "neither a prefix nor an old selection is valid"
+                );
+            }
+        }
     }
 
     #[test]

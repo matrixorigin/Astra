@@ -515,12 +515,32 @@ pub fn confirmed_memory_id(response: &serde_json::Value) -> Result<String, Strin
     Ok(id.to_string())
 }
 
-/// Interpret a settled exact purge from Memoria or the Server proxy. Only a
-/// count matching the distinct requested identities confirms the whole set.
+pub struct ExactPurgeOutcome {
+    pub deleted_count: u64,
+    pub status: &'static str,
+    pub identity_resolution: &'static str,
+}
+
+/// Memoria reports counts. The Server also echoes the distinct requested IDs.
+/// Never accept a different set just because it has the same size.
 pub fn exact_purge_outcome(
-    response: &serde_json::Value,
-    requested: u64,
-) -> Result<(u64, &'static str), &'static str> {
+    response: &Value,
+    ids: &[impl AsRef<str>],
+) -> Result<ExactPurgeOutcome, &'static str> {
+    if let Some(echo) = response.get("requested_memory_ids") {
+        let values = echo
+            .as_array()
+            .ok_or("memory backend returned invalid purge identities")?;
+        let mut expected: HashSet<&str> = ids.iter().map(AsRef::as_ref).collect();
+        if values.len() != ids.len()
+            || !values
+                .iter()
+                .all(|id| id.as_str().is_some_and(|id| expected.remove(id)))
+        {
+            return Err("memory backend returned inconsistent purge identities");
+        }
+    }
+    let requested = ids.len() as u64;
     let deleted = response
         .get("purged")
         .or_else(|| response.get("deleted_count"))
@@ -529,12 +549,12 @@ pub fn exact_purge_outcome(
     let unresolved = requested
         .checked_sub(deleted)
         .ok_or("memory backend returned a purge count larger than the exact request")?;
-    let outcome = if deleted == 0 {
-        "not_found"
+    let (status, identity_resolution) = if deleted == 0 {
+        ("not_found", "none_requested_confirmed")
     } else if unresolved == 0 {
-        "completed"
+        ("completed", "all_requested_confirmed")
     } else {
-        "partial"
+        ("partial", "aggregate_count_only")
     };
     if requested == 0
         || response
@@ -544,8 +564,11 @@ pub fn exact_purge_outcome(
         || response
             .get("success")
             .is_some_and(|v| v.as_bool() != Some(true))
+        || response
+            .get("identity_resolution")
+            .is_some_and(|v| v != identity_resolution)
         || response.get("status").is_some_and(|v| {
-            !matches!(v.as_str(), Some("ok" | "success" | "deleted")) && v.as_str() != Some(outcome)
+            !matches!(v.as_str(), Some("ok" | "success" | "deleted")) && v.as_str() != Some(status)
         })
         || [
             ("deleted_count", deleted),
@@ -561,7 +584,11 @@ pub fn exact_purge_outcome(
     {
         return Err("memory backend returned an inconsistent exact purge receipt");
     }
-    Ok((deleted, outcome))
+    Ok(ExactPurgeOutcome {
+        deleted_count: deleted,
+        status,
+        identity_resolution,
+    })
 }
 
 /// Memoria treats malformed list cursors as a request for the first page.
@@ -765,7 +792,7 @@ impl RecallSnapshot {
     }
 }
 
-pub const MAX_RECALL_IDS_PER_SNAPSHOT: usize = 64;
+pub const MAX_EXACT_PURGE_IDS: usize = 64;
 pub const MAX_RUNTIME_SESSIONS: usize = 1024;
 
 const RUNTIME_SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -920,13 +947,13 @@ impl MemoriaRuntimeState {
         if producer_id.is_empty() || invocation_token.is_empty() {
             return;
         }
+        // The producer already deduplicates visible notes. Never publish a
+        // subset if an invalid or oversized result reaches this boundary.
         let mut unique = HashSet::new();
-        let memory_ids = memory_ids
-            .into_iter()
-            .filter(|id| !id.trim().is_empty())
-            .filter(|id| unique.insert(id.clone()))
-            .take(MAX_RECALL_IDS_PER_SNAPSHOT)
-            .collect::<Vec<_>>();
+        let selectable = (1..=MAX_EXACT_PURGE_IDS).contains(&memory_ids.len())
+            && memory_ids
+                .iter()
+                .all(|id| validate_memory_id(id).is_ok() && unique.insert(id.as_str()));
         let Ok(mut inner) = self.inner.write() else {
             return;
         };
@@ -948,15 +975,13 @@ impl MemoriaRuntimeState {
         if owns_latest {
             state.active_recall = None;
         }
-        if !memory_ids.is_empty() {
-            state.recall_revision = state.recall_revision.saturating_add(1);
-        }
-        if memory_ids.is_empty() || !owns_latest {
+        if !owns_latest || !selectable {
             if state.is_empty() {
                 inner.sessions.remove(session_id);
             }
             return;
         }
+        state.recall_revision = state.recall_revision.saturating_add(1);
         state.latest_recall = Some(RecallSnapshot {
             session_id: session_id.to_string(),
             user_id: user_id
@@ -1625,12 +1650,12 @@ mod tests {
             None,
             "test",
             1,
-            (0..MAX_RECALL_IDS_PER_SNAPSHOT + 8)
+            (0..MAX_EXACT_PURGE_IDS + 8)
                 .map(|index| format!("r{index}"))
                 .collect(),
         );
-        let selection = state.latest_recall("bounded").unwrap();
-        assert_eq!(selection.memory_ids.len(), MAX_RECALL_IDS_PER_SNAPSHOT);
+        assert!(state.latest_recall("bounded").is_none());
+        assert_eq!(state.in_flight_recall_count("bounded"), 0);
 
         for index in 0..MAX_RUNTIME_SESSIONS + 8 {
             state.record_recall_for_producer(

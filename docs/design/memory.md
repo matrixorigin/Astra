@@ -201,6 +201,9 @@ exact ID. An invalid supplied ID cannot fall back to a query. Blank corrections
 and unsupported metadata changes fail before a snapshot or write.
 
 A forget call takes exactly one of `memory_id`, `memory_ids` or `selection_id`.
+A selection covers the entire visible recall result. Above 64 distinct IDs,
+recall still returns the notes but issues no selection. Narrow the request
+before deleting. Explicit IDs must match exactly, including whitespace.
 After the safety snapshot, the tool rechecks the selection and its IDs in the
 same critical section that retires affected selections. Corrections and deletes
 via the tool or HTTP proxy retire matching selections across the owner's
@@ -399,9 +402,10 @@ provider actions retain their 30-second deadline and 8 MiB response limit.
 
 Exact memory deletion reports `not_found`, `partial` or `completed` from the
 confirmed removal count and the number of distinct requested identities.
-Only full confirmation clears those identities from the local recall selection.
-A pending receipt leaves the selection available. An empty or inconsistent
-terminal receipt cannot confirm an exact deletion.
+When the proxy echoes the requested IDs, they must match the request as a
+set without duplicates. A conflicting identity or count cannot confirm a
+deletion. Dispatch retires the affected selection even if the receipt is
+pending or lost. Recall again before retrying.
 
 MOI built-in read-only grants use product-neutral remediation, while scoped
 Memoria logins retain their Connected apps instructions. Authority failures expose

@@ -97,12 +97,12 @@ pub fn forget_target(args: &Value) -> Result<ForgetTarget<'_>, &'static str> {
     };
     let mut ids = Vec::new();
     for value in values {
-        let id = value.as_str().ok_or(INVALID)?.trim();
+        let id = value.as_str().ok_or(INVALID)?;
         if astra_memoria::validate_memory_id(id).is_err() {
             return Err("memory(action=forget) requires valid, nonempty memory IDs");
         }
         if !ids.iter().any(|existing| existing == id) {
-            if ids.len() == 64 {
+            if ids.len() == astra_memoria::MAX_EXACT_PURGE_IDS {
                 return Err("memory purge accepts at most 64 distinct memory_ids");
             }
             ids.push(id.to_owned());

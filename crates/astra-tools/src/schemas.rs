@@ -2569,13 +2569,13 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "memory_ids": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 64,
+                            "maxItems": astra_memoria::MAX_EXACT_PURGE_IDS,
                             "items": {"type": "string"},
                             "description": "Exact IDs from one shown selection."
                         },
                         "selection_id": {
                             "type": "string",
-                            "description": "Use receipt alone. Never invent."
+                            "description": format!("Use only an issued selection. Above {} results, narrow the recall first.", astra_memoria::MAX_EXACT_PURGE_IDS)
                         },
                         "memory_type": {
                             "type": "string",
