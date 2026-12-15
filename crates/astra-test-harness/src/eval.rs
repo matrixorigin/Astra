@@ -140,8 +140,8 @@ fn build_run_summary(report: &SuiteReport, models: &[String]) -> RunSummary {
         .filter(|r| {
             r.is_evidence()
                 && !r.is_passed()
-                && r.all_criteria()
-                    .any(|c| c.severity == CriterionSeverity::Hard && !c.passed)
+                && r.criteria_with_step()
+                    .any(|(_, c)| c.severity == CriterionSeverity::Hard && !c.passed)
         })
         .count();
     let warnings = report.runs.iter().filter(|r| r.has_warnings).count();
@@ -214,7 +214,7 @@ fn score_model(report: &SuiteReport, model: &str) -> ModelScore {
                 let scores: Vec<f64> = cap_runs
                     .iter()
                     .flat_map(|r| {
-                        r.all_criteria().filter_map(|c| {
+                        r.criteria_with_step().filter_map(|(_, c)| {
                             (c.severity == CriterionSeverity::Quality)
                                 .then_some(c.score)
                                 .flatten()

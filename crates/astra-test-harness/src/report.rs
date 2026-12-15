@@ -139,10 +139,18 @@ pub struct AttemptRecord {
 }
 
 impl CaseRunReport {
-    pub(crate) fn all_criteria(&self) -> impl Iterator<Item = &CriterionResult> {
+    /// Root checks have no step index. Preserve the recorded index for follow-ups.
+    pub(crate) fn criteria_with_step(
+        &self,
+    ) -> impl Iterator<Item = (Option<u32>, &CriterionResult)> {
         self.criteria
             .iter()
-            .chain(self.steps.iter().flat_map(|step| &step.criteria))
+            .map(|c| (None, c))
+            .chain(self.steps.iter().flat_map(|step| {
+                step.criteria
+                    .iter()
+                    .map(move |c| (Some(step.step_index), c))
+            }))
     }
 
     pub fn is_passed(&self) -> bool {

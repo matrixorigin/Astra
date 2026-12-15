@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use astra_harness::{CAPABILITY_CASES, ModelValidation};
 
 use crate::case::Case;
-use crate::criteria::Criterion;
+use crate::criteria::{Criterion, CriterionSeverity, criterion_severity};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilityCoverage {
@@ -25,10 +25,15 @@ pub struct CapabilityCoverage {
 /// behavior. Keep this match exhaustive so adding a criterion forces an
 /// explicit decision about whether it is a product oracle.
 fn is_deterministic_product_oracle(criterion: &Criterion) -> bool {
+    // An advisory check can fail while the journey still passes.
+    if criterion_severity(criterion) != CriterionSeverity::Hard {
+        return false;
+    }
     match criterion {
         Criterion::ExitCode { .. }
         | Criterion::FinalState { .. }
         | Criterion::ToolsCountBetween { .. }
+        | Criterion::JournalDistinctArtifactReads { .. }
         | Criterion::JournalToolSuccessRatio { .. }
         | Criterion::StderrMatches { .. }
         | Criterion::TextNotContains { .. }
@@ -78,7 +83,6 @@ fn is_deterministic_product_oracle(criterion: &Criterion) -> bool {
         | Criterion::JournalToolJson { .. }
         | Criterion::JournalToolJsonContains { .. }
         | Criterion::JournalToolArgumentSet { .. }
-        | Criterion::JournalDistinctArtifactReads { .. }
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
         | Criterion::JournalToolValueFlowBound { .. }
@@ -235,6 +239,18 @@ mod tests {
         weak.criteria = vec![
             Criterion::ExitCode { code: 0 },
             Criterion::ToolsCountBetween { min: 0, max: 3 },
+            Criterion::JournalDistinctArtifactReads {
+                consumer: "introspect".into(),
+            },
+            Criterion::CacheRateAbove {
+                threshold: 0.5,
+                min_calls: 2,
+            },
+            Criterion::PipelineAlertCount {
+                rule: "loop".into(),
+                max: 0,
+                optional: false,
+            },
             Criterion::Judger {
                 question: "Does it look right?".into(),
                 threshold: 0.9,

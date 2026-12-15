@@ -795,8 +795,8 @@ runtime contracts. Each entry has two independent proofs:
 
 The audit also rejects a model probe that has only process success, generic
 lifecycle/efficiency bounds, or LLM judgement. Every complete journey—including
-follow-up steps—must contain at least one deterministic product oracle; semantic
-judging may supplement that evidence but cannot replace it.
+follow-up steps—must contain a mandatory, deterministic product check.
+Soft and quality checks alone cannot establish coverage.
 
 Audit the bridge without starting a server:
 
@@ -1318,7 +1318,9 @@ The ledger and JSON fixture check the original receipt, site, quota and latest
 requirements. A step-level LLM judge scores the explanation of the correction
 and the expired exception. It cannot override incorrect recorded facts. The text report shows each step’s
 checks and warnings. Capability scoring includes quality grades from both the
-root and follow-up steps.
+root and follow-up steps. `--summarize` includes follow-up checks with their
+`step_index`, severity, verdict, detail and score. It omits step prompts and full
+diagnostic traces.
 More than four calls per diagnostic step or five during handoff produce efficiency
 warnings. `journal_distinct_artifact_reads` warns about repeated (artifact, offset,
 find) positions. Missing offset means zero. Changing the question or page size

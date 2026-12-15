@@ -21,15 +21,18 @@ fn build_summary_payload(report: &SuiteReport) -> serde_json::Value {
         .iter()
         .map(|r| {
             let criteria: Vec<serde_json::Value> = r
-                .criteria
-                .iter()
-                .map(|c| {
-                    serde_json::json!({
+                .criteria_with_step()
+                .map(|(step_index, c)| {
+                    let mut check = serde_json::json!({
                         "passed": c.passed,
                         "severity": format!("{:?}", c.severity),
                         "detail": &c.detail,
                         "score": c.score,
-                    })
+                    });
+                    if let Some(index) = step_index {
+                        check["step_index"] = index.into();
+                    }
+                    check
                 })
                 .collect();
             let output_preview: String = r.outcome.text.chars().take(300).collect();
@@ -141,7 +144,7 @@ fn build_summarizer_prompt(payload: &serde_json::Value) -> String {
          - Infrastructure issues (auth failures, timeouts, rate limits)\n\
          - Cases where exit_code != 0 — is this a runtime/infra problem or an agent issue?\n\
          - Token efficiency anomalies (some models using 10x more tokens for the same task)\n\
-         - Cases with has_warnings=true — what soft criteria were violated?\n\
+         - Explain warnings using the recorded checks, citing step_index and quality scores when present.\n\
          \n\
          ### 2. Result Summary\n\
          For each model tested:\n\
@@ -179,7 +182,7 @@ fn build_summarizer_prompt(payload: &serde_json::Value) -> String {
            flag it as a potential case issue, NOT a model failure\n\
          - Use severity tags: 🔴 CRITICAL, 🟡 WARNING, 🟢 OK\n\
          - Keep each section to 3-5 bullet points maximum",
-        serde_json::to_string_pretty(payload).unwrap_or_default()
+        payload
     )
 }
 
@@ -253,6 +256,7 @@ pub async fn summarize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::criteria::{Criterion, CriterionResult, CriterionSeverity};
     use crate::pipeline_analysis::ExecutionTraceReport;
     use crate::report::{AttemptRecord, CaseRunReport, CaseRunStatus, SuiteReport};
     use crate::runner::RunOutcome;
@@ -278,7 +282,35 @@ mod tests {
                     o
                 },
                 criteria: vec![],
-                steps: vec![],
+                steps: vec![crate::report::StepResult {
+                    step_index: 2,
+                    prompt: "private follow-up".into(),
+                    outcome: RunOutcome::new("m"),
+                    passed: true,
+                    duration_ms: 0,
+                    criteria: vec![
+                        CriterionResult {
+                            criterion: Criterion::ToolsCountBetween { min: 0, max: 4 },
+                            passed: false,
+                            severity: CriterionSeverity::Soft,
+                            detail: "8 calls exceed 4".into(),
+                            full_detail: Some("private trace".into()),
+                            score: None,
+                        },
+                        CriterionResult {
+                            criterion: Criterion::Judger {
+                                question: "Check the handoff".into(),
+                                threshold: 0.8,
+                                model: None,
+                            },
+                            passed: false,
+                            severity: CriterionSeverity::Quality,
+                            detail: "Missed the correction".into(),
+                            full_detail: None,
+                            score: Some(0.4),
+                        },
+                    ],
+                }],
                 attempts: Vec::new(),
                 session: None,
                 session_captures: Vec::new(),
@@ -294,7 +326,7 @@ mod tests {
                 digest_error: None,
                 failure_class: None,
                 cleanup_errors: Vec::new(),
-                has_warnings: false,
+                has_warnings: true,
             }],
             ..Default::default()
         };
@@ -306,9 +338,18 @@ mod tests {
         assert_eq!(run["tokens"], 150);
         assert_eq!(run["difficulty"], 3);
         assert_eq!(run["capability"], "tool_use");
-        assert!(run.get("criteria").is_some());
+        assert_eq!(
+            run["criteria"],
+            serde_json::json!([
+                {"step_index":2,"passed":false,"severity":"Soft","detail":"8 calls exceed 4","score":null},
+                {"step_index":2,"passed":false,"severity":"Quality","detail":"Missed the correction","score":0.4}
+            ])
+        );
+        let prompt = build_summarizer_prompt(&payload);
+        assert!(prompt.contains("Missed the correction"));
+        assert!(!prompt.contains("private trace") && !prompt.contains("private follow-up"));
         assert!(run.get("output_preview").is_some());
-        assert!(run.get("has_warnings").is_some());
+        assert_eq!(run["has_warnings"], true);
         assert_eq!(run["execution"]["executed_tool_calls"], 1);
         assert_eq!(run["execution"]["successful_tool_calls"], 1);
         assert_eq!(run["execution"]["suppressed_tool_calls"], 2);
