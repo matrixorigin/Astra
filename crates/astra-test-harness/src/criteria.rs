@@ -409,10 +409,20 @@ pub enum Criterion {
         document: JournalToolDocument,
         path: String,
         contains: String,
+        /// Bind the matched value to the outcome of that same call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<bool>,
     },
 
-    /// Require at least one successful artifact read and no repeated starting
-    /// position for the same artifact and literal search.
+    /// Every call must succeed and the set of string arguments must match
+    /// exactly. Ordering and repeated reads do not change coverage.
+    JournalToolArgumentSet {
+        name: String,
+        path: String,
+        values: BTreeSet<String>,
+    },
+
+    /// Warn about rereading the same artifact position and literal search.
     JournalDistinctArtifactReads { consumer: String },
 
     /// Proves that a consumer tool used the exact logical artifact handle
@@ -1042,9 +1052,10 @@ pub struct CriterionResult {
 // Numeric evidence produced by the same evaluator that decides the verdict.
 // Never carry tool names, JSON paths/values, commands, or response text here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", deny_unknown_fields)]
 pub(crate) enum JournalDiagnostic {
-    JournalCount {
+    #[serde(rename = "journal_count")]
+    Count {
         min: u32,
         max: u32,
         actual: u32,
@@ -1054,7 +1065,15 @@ pub(crate) enum JournalDiagnostic {
         type_mismatch: u32,
         value_mismatch: u32,
     },
-    JournalRatio {
+    #[serde(rename = "journal_coverage")]
+    Coverage {
+        expected: usize,
+        matched: usize,
+        unexpected: usize,
+        invalid: usize,
+    },
+    #[serde(rename = "journal_ratio")]
+    Ratio {
         min: f64,
         min_calls: u32,
         allowed_failures: u32,
@@ -1103,7 +1122,7 @@ pub fn criterion_severity(c: &Criterion) -> CriterionSeverity {
         | Criterion::JournalToolJson { .. }
         | Criterion::JournalToolJsonContains { .. }
         | Criterion::JournalChildToolCallCount { .. }
-        | Criterion::JournalDistinctArtifactReads { .. }
+        | Criterion::JournalToolArgumentSet { .. }
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
         | Criterion::JournalToolValueFlowBound { .. }
@@ -1126,7 +1145,8 @@ pub fn criterion_severity(c: &Criterion) -> CriterionSeverity {
             optional: false, ..
         } => CriterionSeverity::Hard,
 
-        Criterion::ToolsCountBetween { .. }
+        Criterion::JournalDistinctArtifactReads { .. }
+        | Criterion::ToolsCountBetween { .. }
         | Criterion::TokensBetween { .. }
         | Criterion::DurationBetween { .. }
         | Criterion::TurnRoundsBetween { .. }
@@ -1899,6 +1919,7 @@ fn criterion_requires_session_capture(c: &Criterion) -> bool {
         | Criterion::JournalWorkItemExecutionFromStart { .. }
         | Criterion::JournalWorkReplacementLifecycle { .. }
         | Criterion::JournalWorkGraphPatch { .. }
+        | Criterion::JournalToolArgumentSet { .. }
         | Criterion::JournalDistinctArtifactReads { .. }
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
@@ -3751,7 +3772,7 @@ fn evaluate_one_with_primary_cache(
                     if *root_only { " root-only" } else { "" }
                 ),
                 full_detail: Some(
-                    serde_json::to_string(&JournalDiagnostic::JournalCount {
+                    serde_json::to_string(&JournalDiagnostic::Count {
                         min: *min,
                         max: *max,
                         actual: count,
@@ -3819,7 +3840,7 @@ fn evaluate_one_with_primary_cache(
                     min = min * 100.0,
                 ),
                 full_detail: Some(
-                    serde_json::to_string(&JournalDiagnostic::JournalRatio {
+                    serde_json::to_string(&JournalDiagnostic::Ratio {
                         min: *min,
                         min_calls: *min_calls,
                         allowed_failures: *allowed_failures,
@@ -3888,12 +3909,17 @@ fn evaluate_one_with_primary_cache(
             document,
             path,
             contains,
+            ok,
         } => {
             let Some(session) = session else {
                 return missing_required_session(c, "journal_tool_json_contains");
             };
             let calls = session.journal_tool_calls();
             let passed = calls.iter().filter(|call| call.name == *name).any(|call| {
+                if ok.is_some_and(|expected| call.ok != Some(expected) || call.outcome_is_unknown())
+                {
+                    return false;
+                }
                 let value = journal_tool_document(call, *document);
                 value
                     .and_then(|value| value.pointer(path))
@@ -4666,6 +4692,46 @@ fn evaluate_one_with_primary_cache(
                     })
                 },
                 full_detail: None,
+                score: None,
+            }
+        }
+        Criterion::JournalToolArgumentSet { name, path, values } => {
+            let Some(session) = session else {
+                return missing_required_session(c, "journal_tool_argument_set");
+            };
+            let calls = session.journal_tool_calls();
+            let mut seen = BTreeSet::new();
+            let mut invalid = 0;
+            for call in calls.iter().filter(|call| call.name == *name) {
+                match call
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.pointer(path))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    Some(value) if call.ok == Some(true) && !call.outcome_is_unknown() => {
+                        seen.insert(value);
+                    }
+                    _ => invalid += 1,
+                }
+            }
+            let matched = seen.iter().filter(|&&value| values.contains(value)).count();
+            let expected = values.len();
+            let unexpected = seen.len() - matched;
+            CriterionResult {
+                criterion: c.clone(),
+                severity: criterion_severity(c),
+                passed: matched == expected && unexpected == 0 && invalid == 0,
+                detail: format!(
+                    "{name} {path}: matched {matched}/{expected}, {unexpected} unexpected values, {invalid} failed or incomplete calls"
+                ),
+                full_detail: serde_json::to_string(&JournalDiagnostic::Coverage {
+                    expected,
+                    matched,
+                    unexpected,
+                    invalid,
+                })
+                .ok(),
                 score: None,
             }
         }
@@ -6287,7 +6353,7 @@ fn validate_criterion_at_depth(c: &Criterion, composite_depth: usize) -> Result<
             name,
             path,
             contains,
-            document: _,
+            ..
         } => {
             if name.trim().is_empty() {
                 return Err("JournalToolJsonContains.name must not be empty".into());
@@ -6301,6 +6367,15 @@ fn validate_criterion_at_depth(c: &Criterion, composite_depth: usize) -> Result<
                 ));
             }
             Ok(())
+        }
+        Criterion::JournalToolArgumentSet { name, path, values } => {
+            if name.trim().is_empty()
+                || values.is_empty()
+                || values.iter().any(|v| v.trim().is_empty())
+            {
+                return Err("JournalToolArgumentSet requires a name and nonempty values".into());
+            }
+            validate_json_pointer("JournalToolArgumentSet.path", path)
         }
         Criterion::JournalDistinctArtifactReads { consumer } => {
             if consumer.trim().is_empty() {
@@ -11080,6 +11155,7 @@ all_consumers: true
             document: JournalToolDocument::Error,
             path: String::new(),
             contains: "[exit code: 1]".into(),
+            ok: None,
         };
 
         let results = evaluate_deterministic_with_session(
@@ -11128,6 +11204,7 @@ all_consumers: true
             document: JournalToolDocument::Error,
             path: String::new(),
             contains: "exit code".into(),
+            ok: None,
         };
 
         let results = evaluate_deterministic_with_session(
@@ -11290,6 +11367,74 @@ all_consumers: true
             Some(&sess),
         );
         assert!(!strict[0].passed, "{strict:?}");
+    }
+
+    #[test]
+    fn compaction_requires_exact_coverage_and_successful_history_recovery() {
+        use serde_json::json;
+        let case = crate::case::Case::from_path(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("cases/compaction/session_evidence.yaml"),
+        )
+        .unwrap();
+        let checks = case
+            .criteria
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Criterion::JournalToolArgumentSet { .. }
+                        | Criterion::JournalToolJsonContains { .. }
+                        | Criterion::JournalDistinctArtifactReads { .. }
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(checks.len(), 3);
+        let evaluate = |calls: &[serde_json::Value]| {
+            let session = mk_session(&[("turn", json!({"tool_calls":calls}))]);
+            evaluate_deterministic_with_session(&checks, &outcome_with_tools(&[]), Some(&session))
+        };
+        let hard_pass = |results: &[CriterionResult]| {
+            results
+                .iter()
+                .all(|r| r.passed || r.severity != CriterionSeverity::Hard)
+        };
+        let mut calls = (1..=12)
+            .rev()
+            .map(|i| {
+                json!({
+                    "tool_call_id": format!("read-{i}"), "name":"read_file","ok":true,
+                    "args_full":{"path":format!(".continuity/log{i}")}
+                })
+            })
+            .collect::<Vec<_>>();
+        let history = "artifact://session/context-history/abc";
+        calls.push(json!({"tool_call_id":"history","name":"introspect","ok":true,"args_full":{"artifact":history}}));
+        assert!(evaluate(&calls).iter().all(|r| r.passed));
+        calls.push(json!({"tool_call_id":"again","name":"read_file","ok":true,"args_full":{"path":".continuity/log1"}}));
+        calls.push(json!({"tool_call_id":"page","name":"introspect","ok":true,"args_full":{"artifact":history}}));
+        let replayed = evaluate(&calls);
+        assert!(hard_pass(&replayed));
+        assert!(
+            replayed
+                .iter()
+                .any(|r| !r.passed && r.severity == CriterionSeverity::Soft)
+        );
+        for (index, field, value) in [
+            (0, "args_full", json!({"path":".continuity/log1"})),
+            (13, "args_full", json!({"path":".continuity/input"})),
+            (13, "args_full", json!({})),
+            (13, "ok", json!(false)),
+            (13, "disposition", json!("unknown")),
+        ] {
+            let mut altered = calls.clone();
+            altered[index][field] = value;
+            assert!(!hard_pass(&evaluate(&altered)), "{index} {field}");
+        }
+        // A successful overview cannot certify another call's failed history read.
+        calls.last_mut().unwrap()["args_full"] = json!({"facet":"overview"});
+        calls[12]["ok"] = json!(false);
+        assert!(!hard_pass(&evaluate(&calls)));
     }
 
     #[test]

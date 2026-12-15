@@ -336,7 +336,7 @@ requiring an obsolete hard-coded provider version.
 | `multi_turn_local_followup_focus` | Topic change, local follow-up and explicit historical recall |
 | `flash_rejected_delegation_preserves_parent_tools` | Parent remains usable after a rejected child request |
 | `flash_fanout_invalid_final_slot` | Atomic rejection: an invalid slot must not launch any child |
-| `flash_child_question_parent_answer` | Correlated child question, parent answer and actual result adoption |
+| `flash_child_question_parent_answer` | One correlated child question, one parent answer and actual result adoption |
 | `agent_workspace_evidence_chain` | Child reaches the inherited workspace, parent uses its evidence |
 | `work_two_step_execution_journey` | Durable Work establishment, execution and settlement |
 | `memory_preference_lookup` | Successful recall by project name across sessions, no session-only lookup or memory writes |
@@ -361,7 +361,7 @@ once in a fresh workspace. It updates only the disposable model registration
 through the admin CLI (32,768 context tokens and 8,192 output tokens). The
 provider and credentials stay in place. Using a separate step keeps the
 standard cases at their configured window. At least three pre-turn summaries,
-bounded distinct reads and an exact handoff are required. The step has seven
+successful coverage of the diagnostic files and an exact handoff are required. The step has seven
 minutes plus one minute for cancellation and publishes its own sanitized
 summary and progress under `compaction/`. Full manual runs keep their original
 model configuration.
@@ -641,7 +641,8 @@ focus without duplicating the whole scripted journey.
 | `journal_tool_call_count { name, min, max, root_only? }` | complete durable calls for `name` are within the range; `root_only: true` excludes child runs and fails on unattributed matching calls | journal |
 | `journal_tool_success_ratio { min, min_calls, allowed_failures? }` | raw and expected-negative-adjusted typed tool success meet the minimum | journal |
 | `journal_tool_json { name, document, path, equals, where_match? }`| arguments, result, or bounded runtime metadata has the exact JSON-pointer value; optional `{ document, path, equals }` predicate constrains the same call | journal     |
-| `journal_tool_json_contains { name, document, path, contains }` | arguments, result, failure error, or bounded runtime metadata has a string at the JSON pointer containing the semantic marker; formatting remains provider data | journal |
+| `journal_tool_json_contains { name, document, path, contains, ok? }` | arguments, result, failure error, or bounded runtime metadata has a string at the JSON pointer containing the semantic marker; optional `ok` filters the same call by outcome | journal |
+| `journal_tool_argument_set { name, path, values }` | All calls must succeed and the set of string arguments at the JSON pointer must equal `values`. Order and repetitions are immaterial. | journal |
 | `journal_tool_sequence { tools }` | durable tool calls contain the ordered lifecycle subsequence | journal |
 | `journal_tool_precedence { predecessor, successor }` | every durable successor call happens after its predecessor | journal |
 | `journal_artifact_consumed { producer, consumer }` | consumer used the exact session artifact advertised by a prior producer result | journal |
@@ -682,7 +683,7 @@ Each criterion has a severity that controls how failures are treated:
 | Severity    | Meaning                                                                                                                            | Criteria types                                                                                                                                  |
 | ----------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Hard**    | Fundamental correctness — failure means the case did not work. The judger still runs for diagnostics.                              | envelope correctness, `hard_judger`, strict journal checks, durable tool JSON/count checks                                                     |
-| **Soft**    | Efficiency / performance bounds — failure means the case worked but outside acceptable limits. Does NOT block the judger.          | `tools_count_between`, `tokens_between`, `duration_between`, `turn_rounds_between`, `cache_rate_above`, provider prompt-cache checks, `stderr_matches` |
+| **Soft**    | Efficiency / performance bounds — failure means the case worked but outside acceptable limits. Does NOT block the judger.          | `tools_count_between`, `tokens_between`, `duration_between`, `turn_rounds_between`, `cache_rate_above`, provider prompt-cache checks, `journal_distinct_artifact_reads`, `stderr_matches` |
 | **Quality** | Advisory quality signal; failure is a warning rather than a product failure.                                                       | `judger`, optional journal checks                                                                                                               |
 
 Severity is assigned automatically based on criterion type (see
@@ -1311,11 +1312,15 @@ Compare correct handoffs, successful history reads, submission counts, elapsed
 time, provider attempts, input tokens and cache reads. Check ordinary-turn SQL
 separately in the Server trace. Missing counters are unknown. Fewer than three
 summary replacements fails the pressure requirement even with a correct answer.
-The handoff allows at most four successful introspections and one file write.
-The `journal_distinct_artifact_reads` check requires successful artifact reads
-and rejects repeated (artifact, offset, find) positions. Missing offset means
-zero. Changing the question or page size does not move the cursor. These are
-pilot assertions only. The pilot uses real model choices, so check the read arguments and summary for
-evidence of actual recovery. The deterministic runtime test
+The journal must show successful reads of all twelve diagnostic paths and no
+other files, successful session history access, one submission and one write.
+The ledger and JSON fixture check the original receipt, site, quota and latest
+requirements. A step-level LLM judge scores the explanation of the correction
+and the expired exception. It cannot override incorrect recorded facts.
+More than four calls per diagnostic step or five during handoff produce efficiency
+warnings. `journal_distinct_artifact_reads` warns about repeated (artifact, offset,
+find) positions. Missing offset means zero. Changing the question or page size
+does not move the cursor. Inspect read arguments and summaries for evidence of
+actual recovery. The deterministic runtime test
 `pre_turn_summary_continuity_survives_three_generations_and_resume` deliberately
 omits the receipt and rationale and follows the links through `introspect`.

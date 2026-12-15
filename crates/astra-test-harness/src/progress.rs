@@ -308,6 +308,7 @@ fn criteria(
                         .filter(|value| value == &json!({"kind":"unavailable"}))
                         .unwrap_or(Value::Null),
                 Criterion::JournalToolCallCount { .. }
+                | Criterion::JournalToolArgumentSet { .. }
                 | Criterion::JournalToolSuccessRatio { .. } => {
                     match c.full_detail.as_deref().and_then(|raw| {
                         serde_json::from_str::<crate::criteria::JournalDiagnostic>(raw).ok()

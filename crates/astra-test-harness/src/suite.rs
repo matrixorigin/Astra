@@ -1285,7 +1285,10 @@ impl<'a> SuiteRunner<'a> {
             .iter()
             .filter(|c| c.severity == crate::criteria::CriterionSeverity::Hard)
             .all(|c| c.passed);
-        let all_passed = det.iter().all(|c| c.passed) && steps_passed;
+        let all_passed = det
+            .iter()
+            .chain(step_results.iter().flat_map(|step| &step.criteria))
+            .all(|c| c.passed);
         let product_passed =
             local_failure.is_none() && lifecycle_errors.is_empty() && hard_passed && steps_passed;
 
@@ -5193,6 +5196,7 @@ mod tests {
             report.runs[0].steps[0].passed,
             "step should be passed since only Soft criterion failed"
         );
+        assert!(report.runs[0].has_warnings);
         // Verify the soft criterion actually failed.
         assert!(
             !report.runs[0].steps[0].criteria[0].passed,

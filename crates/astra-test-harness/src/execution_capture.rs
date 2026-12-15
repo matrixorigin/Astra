@@ -89,7 +89,7 @@ pub(crate) enum ChildProofReason {
     OfferingMismatch,
     ThinkingMismatch,
     MutationMismatch,
-    QuestionUnanswered,
+    QuestionExchangeMismatch,
     LogicalRoundsMismatch,
     ChildResultConflict,
     ExpectedResultMismatch,
@@ -1126,7 +1126,7 @@ impl SessionExecutionCapture {
                 match self.proves_correlated_answer_delivery(root, child, trace) {
                     Ok(false) => {
                         return Err(ChildProofFailure::contradicted(
-                            ChildProofReason::QuestionUnanswered,
+                            ChildProofReason::QuestionExchangeMismatch,
                         ));
                     }
                     Err(reason) => {

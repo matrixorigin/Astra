@@ -23,7 +23,7 @@ fanout_rejection_executed fanout_selection_invalid fanout_title_invalid
 fanout_child_count_mismatch fanout_label_invalid fanout_identity_mismatch
 fanout_children_mismatch spawn_identity_mismatch slot_missing model_ambiguous
 child_selection_repeated offering_mismatch thinking_mismatch mutation_mismatch
-question_unanswered logical_rounds_mismatch child_result_conflict
+question_exchange_mismatch logical_rounds_mismatch child_result_conflict
 expected_result_mismatch result_digest_mismatch finalization_before_adoption
 """.split())
 CHILD_PROOF_UNAVAILABLE = frozenset("""
@@ -216,6 +216,7 @@ def safe_diagnostic(value, depth):
     kind = value.get("kind")
     fields = {"count": {"min", "max", "actual"}, "exit": {"expected", "actual"},
               "tool_count": {"min", "max", "actual", "considered", "expected_ok", "outcome_matches", "error_matches", "predicate_matches", "predicate_mismatches", "observed_outcomes", "outcomes_omitted"},
+              "journal_coverage": {"expected", "matched", "unexpected", "invalid"},
               "journal_count": {"min", "max", "actual", "considered", "outcome_matches", "missing", "type_mismatch", "value_mismatch"},
               "journal_ratio": {"min", "min_calls", "allowed_failures", "terminal", "succeeded", "failed", "pending", "adjusted_terminal"},
               "sequence": {"matched", "expected"}, "proof": {"proven"},
@@ -252,6 +253,11 @@ def safe_diagnostic(value, depth):
             for key in ("scope_count", "cache_read_tokens"):
                 if execution[key] is not None:
                     integer(execution[key])
+    elif kind == "journal_coverage":
+        for key in fields[kind]:
+            integer(value[key])
+        if not value["expected"] or value["matched"] > value["expected"]:
+            raise ValueError("inconsistent journal coverage")
     elif kind == "journal_count":
         for key in fields[kind]:
             integer(value[key])
@@ -491,6 +497,9 @@ def check_lines(items, prefix):
                     reason += "; Attribution: invalid request reported; the safe code alone does not identify which input was invalid"
                 else:
                     reason += "; Attribution: contract mismatch observed; root cause is not established by these counts"
+        elif kind == "journal_coverage":
+            reason = (f"matched {diagnostic['matched']}/{diagnostic['expected']} required values, "
+                      f"{diagnostic['unexpected']} unexpected values, {diagnostic['invalid']} failed or incomplete calls")
         elif kind == "journal_ratio":
             reason = (f"success={diagnostic['succeeded']}, failed={diagnostic['failed']}, "
                       f"terminal={diagnostic['terminal']}, pending={diagnostic['pending']}; "
