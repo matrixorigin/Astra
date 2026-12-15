@@ -194,6 +194,11 @@ async fn check_tool_permission_inner(
             "runtime",
             None,
         );
+        if ctx_guard.mode().disables_executor_sandbox()
+            && matches!(envelope.decision, HardDecision::Allow)
+        {
+            return PermissionCheckResult::Allowed;
+        }
         if matches!(
             (&envelope.decision, &envelope.source),
             (

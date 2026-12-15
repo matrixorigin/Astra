@@ -19326,7 +19326,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
     ) -> Result<(), String> {
         use astra_turn_types::PermissionMode;
         self.interaction_mode = Some(match mode {
-            PermissionMode::Auto | PermissionMode::Bypass => RequestedTurnInteractionMode::Auto,
+            PermissionMode::Auto | PermissionMode::Bypass | PermissionMode::DangerFullAccess => {
+                RequestedTurnInteractionMode::Auto
+            }
             PermissionMode::Deny => RequestedTurnInteractionMode::Deny,
             PermissionMode::Prompt | PermissionMode::AcceptEdits | PermissionMode::Plan => {
                 RequestedTurnInteractionMode::Prompt

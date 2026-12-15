@@ -74,6 +74,9 @@ pub(crate) struct Cli {
     /// Skip approval prompts; hard safety denies still apply
     #[arg(short = 'y', long = "yes")]
     pub yes: bool,
+    /// Skip approval prompts and disable executor sandbox restrictions (EXTREMELY DANGEROUS)
+    #[arg(long = "dangerously-bypass-approvals-and-sandbox")]
+    pub dangerously_bypass_approvals_and_sandbox: bool,
     /// System prompt to prepend (useful with --print for scripting)
     #[arg(long = "system-prompt")]
     pub system_prompt: Option<String>,

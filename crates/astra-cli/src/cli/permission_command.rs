@@ -67,7 +67,7 @@ pub(crate) fn next_permission_mode_for_cycle(current: PermissionMode) -> Permiss
         PermissionMode::AcceptEdits => PermissionMode::Plan,
         PermissionMode::Plan => PermissionMode::Auto,
         PermissionMode::Auto => PermissionMode::Bypass,
-        PermissionMode::Bypass => PermissionMode::Prompt,
+        PermissionMode::Bypass | PermissionMode::DangerFullAccess => PermissionMode::Prompt,
     }
 }
 
@@ -82,6 +82,9 @@ pub(crate) fn permission_mode_cli_detail(mode: PermissionMode) -> Option<&'stati
         }
         PermissionMode::Bypass => {
             Some("skip approval prompts; catastrophic and policy hard-denies still apply")
+        }
+        PermissionMode::DangerFullAccess => {
+            Some("skip approvals and executor sandbox; output redaction remains")
         }
         PermissionMode::Plan => Some("read-only investigation mode"),
         PermissionMode::AcceptEdits => Some("workspace-local edits auto-approved"),

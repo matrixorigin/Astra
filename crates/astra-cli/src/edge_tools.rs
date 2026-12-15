@@ -1608,15 +1608,21 @@ impl ToolExecutor {
         mode: crate::cli::permission_manager::PermissionMode,
     ) {
         *astra_core::sync_poison::recover_rwlock_write(&self.permission_mode) = mode;
+        self.default_executor
+            .set_danger_full_access(mode.disables_executor_sandbox());
         let basis = astra_core::sync_poison::recover_mutex_lock(&self.permission_sandbox_basis);
         let Some(basis) = basis.as_ref() else {
             return;
         };
-        let next = basis.skill_policy.clone().or_else(|| {
-            (mode != crate::cli::permission_manager::PermissionMode::Bypass)
-                .then(|| basis.baseline.clone())
-                .flatten()
-        });
+        let next = if mode.disables_executor_sandbox() {
+            None
+        } else {
+            basis.skill_policy.clone().or_else(|| {
+                (mode != crate::cli::permission_manager::PermissionMode::Bypass)
+                    .then(|| basis.baseline.clone())
+                    .flatten()
+            })
+        };
         *astra_core::sync_poison::recover_rwlock_write(&self.sandbox_policy) = next;
     }
 

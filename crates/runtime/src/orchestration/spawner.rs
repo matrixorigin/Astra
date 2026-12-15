@@ -11068,6 +11068,9 @@ fn build_permission_summary(context: &SpawnContext) -> PermissionSummary {
     summary.mode = match inherited.mode {
         super::permission_sync::PermissionMode::Auto => "auto".to_string(),
         super::permission_sync::PermissionMode::Bypass => "bypass".to_string(),
+        super::permission_sync::PermissionMode::DangerFullAccess => {
+            "danger_full_access".to_string()
+        }
         super::permission_sync::PermissionMode::Plan => "plan".to_string(),
         super::permission_sync::PermissionMode::AcceptEdits => "accept_edits".to_string(),
         super::permission_sync::PermissionMode::Prompt => "prompt".to_string(),
