@@ -299,7 +299,7 @@ async fn memory_proxy_call(
     body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let principal = state.auth_service.current_principal(headers).await?;
-    memory_proxy_call_for_user(state, &principal, operation, method, endpoint, body, None).await
+    memory_proxy_call_for_user(state, &principal, operation, method, endpoint, body, &[]).await
 }
 
 async fn memory_proxy_call_for_user(
@@ -309,7 +309,7 @@ async fn memory_proxy_call_for_user(
     method: reqwest::Method,
     endpoint: &str,
     body: serde_json::Value,
-    correction_id: Option<&str>,
+    mutation_ids: &[String],
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let user_id = &principal.user.user_id;
     if operation == MemoryAction::Recall {
@@ -373,11 +373,16 @@ async fn memory_proxy_call_for_user(
 
     let write_only = authority.write_only();
     let receipt_args = write_only.then(|| body.clone());
-    // Use the authenticated Astra owner and the original route ID, just as
-    // the runtime tool does. A query correction has no known previous ID.
-    let _correction = (operation == MemoryAction::Update).then(|| {
-        astra_memoria::memoria_runtime_state().begin_correction(Some(user_id), correction_id)
-    });
+    // Only the authenticated owner and route-resolved IDs define the mutation.
+    let _mutation = if matches!(operation, MemoryAction::Update | MemoryAction::Forget) {
+        Some(
+            astra_memoria::memoria_runtime_state()
+                .begin_mutation(Some(user_id), mutation_ids, None)
+                .map_err(|error| error_response(StatusCode::SERVICE_UNAVAILABLE, error))?,
+        )
+    } else {
+        None
+    };
     let (status, mut response) =
         forward_memoria_with_authority(state, &authority, method, endpoint, body)
             .await
@@ -874,32 +879,13 @@ async fn ensure_memory_proxy_session_owner(
 }
 
 fn exact_memory_ids_for_user_purge(body: &serde_json::Value) -> Result<Vec<String>, &'static str> {
-    const MAX_IDS: usize = 64;
-    if body.get("topic").is_some() {
-        return Err(
-            "topic purge is not available through the multi-tenant user endpoint; delete exact memory_ids instead",
-        );
+    use astra_tools::memory_tool_contract::{ForgetTarget, forget_target};
+    if body.get("memory_ids").is_some()
+        && let ForgetTarget::Ids(ids) = forget_target(body)?
+    {
+        return Ok(ids);
     }
-    let Some(ids) = body.get("memory_ids").and_then(serde_json::Value::as_array) else {
-        return Err("memory purge requires a non-empty memory_ids array");
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut exact = Vec::new();
-    for id in ids {
-        let Some(id) = id.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
-            return Err("memory_ids must contain only non-empty strings");
-        };
-        if seen.insert(id.to_string()) {
-            exact.push(id.to_string());
-        }
-    }
-    if exact.is_empty() {
-        return Err("memory purge requires a non-empty memory_ids array");
-    }
-    if exact.len() > MAX_IDS {
-        return Err("memory purge accepts at most 64 distinct memory_ids");
-    }
-    Ok(exact)
+    Err("memory purge requires a non-empty memory_ids array")
 }
 
 fn normalize_exact_memory_purge_receipt(
@@ -1109,7 +1095,7 @@ pub(super) async fn memory_proxy_purge_handler(
         reqwest::Method::POST,
         "/v1/memories/purge",
         request,
-        None,
+        &memory_ids,
     )
     .await?
     .0;
@@ -1166,7 +1152,7 @@ pub(super) async fn memory_proxy_correct_by_id_handler(
         reqwest::Method::PUT,
         &format!("/v1/memories/{encoded}/correct"),
         body,
-        Some(&memory_id),
+        std::slice::from_ref(&memory_id),
     )
     .await
 }
@@ -1194,14 +1180,16 @@ pub(super) async fn memory_proxy_delete_by_id_handler(
     headers: HeaderMap,
     Path(memory_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let memory_id = encode_memoria_memory_id(&memory_id);
-    memory_proxy_call(
+    let principal = state.auth_service.current_principal(&headers).await?;
+    let encoded = encode_memoria_memory_id(&memory_id);
+    memory_proxy_call_for_user(
         &state,
-        &headers,
+        &principal,
         MemoryAction::Forget,
         reqwest::Method::DELETE,
-        &format!("/v1/memories/{memory_id}"),
+        &format!("/v1/memories/{encoded}"),
         serde_json::json!({}),
+        std::slice::from_ref(&memory_id),
     )
     .await
 }
@@ -1808,7 +1796,13 @@ mod tests {
             (["found1", "found2"], "completed", 2),
         ] {
             let session = format!("server-purge-projection-{status}");
-            MemoriaToolGateway::record_seen(&session, ids.map(str::to_owned));
+            MemoriaToolGateway::record_recall_for_producer(
+                &session,
+                None,
+                "test",
+                1,
+                ids.map(str::to_owned).to_vec(),
+            );
             let result = gateway
                 .call(
                     "forget",
@@ -1821,10 +1815,8 @@ mod tests {
                     "status":status, "requested_count":2, "deleted_count":deleted, "unresolved_count":2-deleted
                 })
             );
-            assert_eq!(
-                MemoriaToolGateway::seen_snapshot(&session).len(),
-                if deleted == 2 { 0 } else { 2 }
-            );
+            // Even partial or absent matches make the original selection stale.
+            assert!(MemoriaToolGateway::latest_recall(&session).is_none());
             MemoriaToolGateway::reset_session_process_state(&session);
         }
         server.abort();

@@ -174,6 +174,35 @@ pub async fn run_memory_proxy_user_isolation() {
     assert_eq!(status, StatusCode::OK);
     assert!(selections.latest_recall(&other).is_none());
 
+    for (session, id) in [
+        (ctx.session_id.as_str(), "note-1"),
+        (other.as_str(), "note-2"),
+    ] {
+        selections.record_recall_for_producer(session, Some(user_id), "test", 2, vec![id.into()]);
+    }
+    let (status, _) = post_json(
+        app,
+        "/memory/purge",
+        Some(auth),
+        json!({"memory_id":"note-1","memory_ids":["note-2"],"reason":"test"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(selections.latest_recall(&other).is_some());
+    let (status, receipt) = post_json(
+        app,
+        "/memory/purge",
+        Some(auth),
+        json!({"memory_ids":["note-2"],"reason":"test"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert!(selections.latest_recall(&other).is_none());
+    assert!(selections.latest_recall(&ctx.session_id).is_some());
+    let (status, _) = delete_json(app, "/memory/note-1", Some(auth)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(selections.latest_recall(&ctx.session_id).is_none());
+
     ctx.close().await;
 }
 

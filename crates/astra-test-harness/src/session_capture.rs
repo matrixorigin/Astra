@@ -805,6 +805,7 @@ impl SessionCapture {
                         }
                         for field in [
                             "work_attribution",
+                            "execution_ok",
                             "disposition",
                             "error_kind",
                             "pre_dispatch_rejection",
@@ -824,6 +825,7 @@ impl SessionCapture {
                 calls.push(JournalToolCall {
                     runtime_metadata: serde_json::json!({
                         "work_attribution": record.get("work_attribution"),
+                        "execution_ok": record.get("execution_ok"),
                         "error_kind": record.get("error_kind"),
                         "outcome_unknown": record_outcome_is_unknown(record),
                         "disposition": record.get("disposition"),
@@ -933,10 +935,54 @@ impl SessionCapture {
     /// A store receipt may refer to a pre-existing record. Only the CLI's
     /// authorized read can confirm session ownership before deletion.
     pub fn memory_cleanup_candidates(&self) -> Result<Vec<String>, &'static str> {
+        use astra_tools::memory_tool_contract::{ForgetTarget, forget_target};
+        let calls = self.execution_tool_calls()?;
+        // A turn summary can reveal missing rounds, but cannot authorize cleanup.
+        let rounds = calls
+            .iter()
+            .filter(|(call, _, _)| call.name == "memory")
+            .map(|(call, _, _)| ((call.run_id.as_deref(), call.call_id.as_deref()), call))
+            .collect::<std::collections::HashMap<_, _>>();
+        for event in self
+            .events
+            .iter()
+            .filter(|event| event.event_type == "turn")
+        {
+            for record in event.raw["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["name"] == "memory")
+            {
+                let key = (event_run_id(&event.raw), record["tool_call_id"].as_str());
+                let call = rounds
+                    .get(&key)
+                    .ok_or("memory turn lacks matching round evidence")?;
+                if record_outcome_is_unknown(record) && !call.outcome_is_unknown()
+                    || record["execution_ok"] == true
+                        && call.runtime_metadata["execution_ok"] != true
+                        && call.ok != Some(true)
+                {
+                    return Err("incomplete memory execution evidence");
+                }
+            }
+        }
         let mut ids = std::collections::BTreeSet::new();
-        for (call, _, _) in self.execution_tool_calls()? {
-            if call.name != "memory" || (!call.outcome_is_unknown() && call.ok != Some(true)) {
+        for (call, _, _) in calls {
+            if call.name != "memory" {
                 continue;
+            }
+            // Delivery can fail after execution. Never treat a missing receipt
+            // for a completed side effect as proof that no write occurred.
+            if !call.outcome_is_unknown() {
+                let executed = match &call.runtime_metadata["execution_ok"] {
+                    serde_json::Value::Null => call.ok == Some(true),
+                    serde_json::Value::Bool(ok) => *ok,
+                    _ => return Err("invalid memory execution outcome"),
+                };
+                if !executed || call.runtime_metadata["disposition"] != "executed" {
+                    continue;
+                }
             }
             let args = call.arguments.as_ref().ok_or("missing memory arguments")?;
             let action = args["action"].as_str().ok_or("missing memory action")?;
@@ -974,14 +1020,11 @@ impl SessionCapture {
                     }
                 }
                 "forget" => {
-                    if let Some(id) = args["memory_id"].as_str() {
-                        ids.remove(id);
-                    } else if let Some(batch) = args["memory_ids"].as_array() {
-                        for id in batch {
-                            ids.remove(id.as_str().ok_or("invalid memory deletion target")?);
-                        }
-                    } else {
+                    let ForgetTarget::Ids(deleted) = forget_target(args)? else {
                         return Err("unattributed memory deletion");
+                    };
+                    for id in deleted {
+                        ids.remove(&id);
                     }
                 }
                 _ => return Err("untrackable memory mutation"),
@@ -1252,7 +1295,7 @@ fn tool_occurrence(
 
 fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
     let mut seen =
-        std::collections::HashMap::<String, (String, [Option<&serde_json::Value>; 7])>::new();
+        std::collections::HashMap::<String, (String, [Option<&serde_json::Value>; 8])>::new();
     let mut occurrences = std::collections::HashMap::<_, (Option<String>, Option<bool>)>::new();
     for event in events {
         if event.event_type != "turn" && event.event_type != "llm_round" {
@@ -1315,6 +1358,7 @@ fn nested_tool_identity_conflict(events: &[JournalEvent]) -> bool {
             let descriptors = [
                 "result_artifact",
                 "work_attribution",
+                "execution_ok",
                 "disposition",
                 "error_kind",
                 "pre_dispatch_rejection",
@@ -3839,6 +3883,31 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_requires_round_evidence_even_when_delivery_failed() {
+        use serde_json::json;
+        let mut capture = SessionCapture::default();
+        let record = json!({"tool_call_id":"save","name":"memory","round":0,
+            "args_full":r#"{"action":"remember"}"#,
+            "result_full":r#"{"status":"completed","memory_id":"created"}"#,
+            "disposition":"executed","execution_ok":true,"ok":false});
+        let raw = json!({"turn":1,"round":0,"run_id":"root","tool_calls":[record]});
+        capture.events.push(JournalEvent {
+            event_type: "turn".into(),
+            raw: raw.clone(),
+        });
+        assert!(capture.memory_cleanup_candidates().is_err());
+        capture.events.push(JournalEvent {
+            event_type: "llm_round".into(),
+            raw,
+        });
+        assert_eq!(capture.memory_cleanup_candidates().unwrap(), ["created"]);
+        for event in &mut capture.events {
+            event.raw["tool_calls"][0]["result_full"] = json!("delivery failed");
+        }
+        assert!(capture.memory_cleanup_candidates().is_err());
+    }
+
+    #[test]
     fn cleanup_candidates_follow_store_receipts_through_exact_replacements() {
         use serde_json::json;
         let mut capture = SessionCapture::default();
@@ -3880,6 +3949,10 @@ mod tests {
             capture.memory_cleanup_candidates().unwrap(),
             ["dedup-new", "original-new"]
         );
+        let mut ambiguous = capture.clone();
+        ambiguous.events.last_mut().unwrap().raw["tool_calls"][0]["args_full"] =
+            json!(r#"{"action":"forget","memory_id":"removed","memory_ids":["original-new"]}"#);
+        assert!(ambiguous.memory_cleanup_candidates().is_err());
         for (action, disposition, result) in [
             ("reflect", "executed", r#"{"status":"completed"}"#),
             ("feedback", "unknown", "{}"),

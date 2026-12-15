@@ -190,12 +190,13 @@ only. Provide the complete corrected `content` and a `reason`. Prefer the
 exact ID. An invalid supplied ID cannot fall back to a query. Blank corrections
 and unsupported metadata changes fail before a snapshot or write.
 
-Recall keeps its latest selection for referential follow-ups. Dispatching a
-correction through the tool or HTTP proxy invalidates matching selections for
-the same owner across sessions in this process, including in-flight recalls.
-A selection-based deletion rechecks the selection and its IDs after the safety
-snapshot, immediately before dispatch. A query correction retires all of the
-owner's selections. A lost, malformed or incomplete write receipt leaves the
+A forget call takes exactly one of `memory_id`, `memory_ids` or `selection_id`.
+After the safety snapshot, the tool rechecks the selection and its IDs in the
+same critical section that retires affected selections. Corrections and deletes
+via the tool or HTTP proxy retire matching selections across the owner's
+sessions in this process, both at dispatch and when the request ends, including
+on cancellation. This also invalidates in-flight recalls. Query mutations
+retire all of the owner's selections. A lost, malformed or incomplete write receipt leaves the
 outcome unknown, even when the service returned HTTP success. Verify before
 retrying.
 Use the new ID or recall again before a destructive follow-up. A later tool's

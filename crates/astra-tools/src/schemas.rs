@@ -1234,6 +1234,18 @@ pub fn validate_tool_arguments_against_schema(
             validate_invocation_fields(args, parameter_schema, parameters, arguments, action, true);
     }
 
+    if issues.is_empty()
+        && tool_name == "memory"
+        && action == Some("forget")
+        && parameters.contains_key(PER_ACTION_ANY_OF_REQUIRED_KEY)
+        && let Err(message) = crate::memory_tool_contract::forget_target(args)
+    {
+        issues.push(ValidationIssue::new(
+            ValidationCode::ActionFields,
+            &[],
+            message.into(),
+        ));
+    }
     if issues.is_empty() {
         Ok(())
     } else {
@@ -2563,7 +2575,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         },
                         "selection_id": {
                             "type": "string",
-                            "description": "Session receipt for follow-ups. Never invent."
+                            "description": "Use receipt alone. Never invent."
                         },
                         "memory_type": {
                             "type": "string",

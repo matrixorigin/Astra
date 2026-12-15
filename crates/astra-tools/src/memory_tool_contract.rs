@@ -67,6 +67,50 @@ pub fn memory_action_from_args(args: &Value) -> Result<MemoryAction, String> {
     }
 }
 
+/// A tool call has exactly one selector. Resolve selection receipts before
+/// transport. Only explicit IDs can be used as cleanup evidence.
+#[derive(Debug)]
+pub enum ForgetTarget<'a> {
+    Ids(Vec<String>),
+    Selection(&'a str),
+    Topic(&'a str),
+}
+
+pub fn forget_target(args: &Value) -> Result<ForgetTarget<'_>, &'static str> {
+    const INVALID: &str =
+        "memory(action=forget) requires exactly one of memory_id, memory_ids or selection_id";
+    let values = match (
+        args.get("memory_id"),
+        args.get("memory_ids"),
+        args.get("selection_id"),
+        args.get("topic"),
+    ) {
+        (Some(id), None, None, None) => std::slice::from_ref(id),
+        (None, Some(Value::Array(ids)), None, None) if !ids.is_empty() => ids.as_slice(),
+        (None, None, Some(Value::String(id)), None) if !id.trim().is_empty() => {
+            return Ok(ForgetTarget::Selection(id.trim()));
+        }
+        (None, None, None, Some(Value::String(topic))) if !topic.trim().is_empty() => {
+            return Ok(ForgetTarget::Topic(topic));
+        }
+        _ => return Err(INVALID),
+    };
+    let mut ids = Vec::new();
+    for value in values {
+        let id = value.as_str().ok_or(INVALID)?.trim();
+        if astra_memoria::validate_memory_id(id).is_err() {
+            return Err("memory(action=forget) requires valid, nonempty memory IDs");
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            if ids.len() == 64 {
+                return Err("memory purge accepts at most 64 distinct memory_ids");
+            }
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ForgetTarget::Ids(ids))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

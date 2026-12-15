@@ -200,7 +200,9 @@ account stops execution. The server account lasts until the deployment is
 discarded. Use a separate disposable deployment for each run.
 Cleanup reads each candidate under the selected account and verifies its
 session before deleting by exact ID. Each invocation needs a distinct run ID
-and a matching turn in the captured journal. Missing evidence, uncertain writes
+and a matching turn in the captured journal. Each memory call in a turn must
+have a corresponding round record. A successful execution still needs a write
+receipt when result delivery fails. Missing evidence, uncertain writes
 and unreadable records fail cleanup and retain the session for diagnosis.
 
 ## Quick start
