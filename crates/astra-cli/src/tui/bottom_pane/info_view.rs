@@ -40,7 +40,7 @@ pub(crate) struct InfoView {
     scroll: Cell<usize>,
     completed: bool,
     reopen: Option<String>,
-    delete_draft: Option<String>,
+    memory_id: Option<String>,
     prepare_delete: bool,
     primary_workspace: bool,
     data_rows: bool,
@@ -63,7 +63,7 @@ impl InfoView {
             scroll: Cell::new(0),
             completed: false,
             reopen: None,
-            delete_draft: None,
+            memory_id: None,
             prepare_delete: false,
             primary_workspace: false,
             data_rows: false,
@@ -72,9 +72,15 @@ impl InfoView {
         }
     }
 
-    /// Delete only prepares a draft. Submission stays with the composer.
-    pub fn with_delete_draft(mut self, command: String) -> Self {
-        self.delete_draft = Some(command);
+    // Keep the identity for invalidation even when it cannot be used as a positional argument.
+    fn can_prepare_delete(&self) -> bool {
+        self.memory_id
+            .as_deref()
+            .is_some_and(|id| !id.starts_with('-'))
+    }
+
+    pub fn with_memory_id(mut self, id: &str) -> Self {
+        self.memory_id = Some(id.to_owned());
         self
     }
 
@@ -443,6 +449,10 @@ fn compact_refs(refs: &[String]) -> String {
 }
 
 impl BottomPaneView for InfoView {
+    fn references_memory(&self, id: &str) -> bool {
+        self.memory_id.as_deref() == Some(id)
+    }
+
     fn command_path(&self) -> Option<&str> {
         self.command.as_deref()
     }
@@ -510,7 +520,7 @@ impl BottomPaneView for InfoView {
         } else {
             "Esc close"
         };
-        if self.delete_draft.is_some() {
+        if self.can_prepare_delete() {
             return Some(format!("{back} · Del prepare deletion · ↑↓ scroll"));
         }
         let rows = self.layout.borrow().rows.len().max(self.lines.len());
@@ -541,7 +551,7 @@ impl BottomPaneView for InfoView {
             KeyCode::Home => 0,
             KeyCode::End => last,
             KeyCode::Delete if key.modifiers.is_empty() => {
-                if self.delete_draft.is_some() {
+                if self.can_prepare_delete() {
                     self.prepare_delete = true;
                     self.reopen = None;
                     self.completed = true;
@@ -578,11 +588,15 @@ impl BottomPaneView for InfoView {
         if self.completed {
             Some(ViewCompletion {
                 result: self
-                    .delete_draft
+                    .memory_id
                     .as_ref()
                     .filter(|_| self.prepare_delete)
-                    .cloned()
-                    .map(super::view::ViewResult::InsertCommand),
+                    .map(|id| {
+                        super::view::ViewResult::InsertCommand(format!(
+                            "/memory forget {}",
+                            shell_words::quote(id)
+                        ))
+                    }),
                 reopen: self.reopen.clone(),
             })
         } else {

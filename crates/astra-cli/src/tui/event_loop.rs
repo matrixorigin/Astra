@@ -3185,7 +3185,10 @@ fn apply_slash_background_read_effect(
                 )
             } else {
                 match result {
-                    Ok(message) => history_cell::system::SystemCell::response(message),
+                    Ok(message) => {
+                        bottom_pane.dismiss_memory_views(&memory_id);
+                        history_cell::system::SystemCell::response(message)
+                    }
                     Err(error) => history_cell::system::SystemCell::error(format!(
                         "Memory {memory_id}: {error}"
                     )),
@@ -32847,6 +32850,28 @@ mod tests {
         let shown = rendered_transcript_overlay(&next_widget, 100);
         assert!(shown.contains("Forgot memory record-1"), "{shown}");
         actions.join_next().await.unwrap().unwrap();
+    }
+
+    #[serial_test::serial]
+    #[test]
+    fn memory_forget_retires_visible_detail_and_covered_list_only_for_deleted_record() {
+        let mut pane = BottomPane::new();
+        let mut chat = chat_widget::ChatWidget::new("session");
+        let row = serde_json::json!({"memory_id":"old","content":"before deletion"});
+        show_memory_browser(vec![row.clone()], None, None, &mut pane, &mut chat);
+        pane.push_view(Box::new(slash_dispatch::memory_detail_view(
+            &row,
+            Some("/memory"),
+        )));
+        let receipt = |id: &str| SlashBackgroundReadEffect::MemoryForget {
+            owner: Box::new(crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot()),
+            memory_id: id.into(),
+            result: Ok(format!("Forgot memory {id}")),
+        };
+        apply_slash_background_read_effect(true, 0, receipt("other"), None, &mut pane, &mut chat);
+        assert!(pane.has_active_view());
+        apply_slash_background_read_effect(true, 0, receipt("old"), None, &mut pane, &mut chat);
+        assert!(!pane.has_active_view());
     }
 
     #[serial_test::serial]

@@ -1536,9 +1536,7 @@ pub(crate) fn memory_detail_view(
     let view = crate::tui::bottom_pane::info_view::InfoView::new("Memory detail".into(), body)
         .with_command("/memory show");
     let view = match crate::cli::slash::slash_memory::memory_result_id(memory) {
-        Some(id) if !id.starts_with('-') => {
-            view.with_delete_draft(format!("/memory forget {}", shell_words::quote(id)))
-        }
+        Some(id) => view.with_memory_id(id),
         _ => view,
     };
     match parent {

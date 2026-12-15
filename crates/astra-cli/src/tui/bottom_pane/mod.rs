@@ -2642,6 +2642,11 @@ impl BottomPane {
         })
     }
 
+    pub(crate) fn dismiss_memory_views(&mut self, id: &str) {
+        // A detail may cover a retained list. Both snapshots can predate the receipt.
+        self.view_stack.retain(|view| !view.references_memory(id));
+    }
+
     pub fn close_active_view(&mut self) -> bool {
         self.pop_active_view().is_some()
     }

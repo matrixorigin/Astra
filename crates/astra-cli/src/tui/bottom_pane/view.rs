@@ -287,6 +287,10 @@ pub(crate) trait BottomPaneView: Send {
         None
     }
 
+    fn references_memory(&self, _id: &str) -> bool {
+        false
+    }
+
     /// A title previously carried by a standalone widget's own border.
     fn command_title(&self, _width: usize) -> Option<ratatui::text::Line<'static>> {
         None

@@ -399,6 +399,12 @@ impl BottomPaneView for ListSelectionView {
         CancellationEvent::Consumed
     }
 
+    fn references_memory(&self, id: &str) -> bool {
+        self.results.iter().any(|result| matches!(result,
+            ViewResult::Memory(row) if crate::cli::slash::slash_memory::memory_result_id(&row.memory) == Some(id)
+        ))
+    }
+
     fn take_detail_selection(&mut self) -> Option<ViewResult> {
         if matches!(
             self.accepted_result,

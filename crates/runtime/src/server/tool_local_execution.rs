@@ -87,6 +87,12 @@ pub(crate) fn unknown_local_tool_result(name: &str) -> astra_tools::ToolResult {
     result
 }
 
+/// Parallel recalls in the same run must settle independently. Length-prefix
+/// the run so delimiters in provider call IDs cannot alias another invocation.
+pub(crate) fn memory_producer_id(run_id: &str, call_id: &str) -> String {
+    format!("{}:{run_id}{call_id}:", run_id.len())
+}
+
 pub(crate) fn memory_args_with_context(
     args: &Value,
     session_id: &str,

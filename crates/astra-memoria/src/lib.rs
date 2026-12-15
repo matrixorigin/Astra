@@ -997,6 +997,24 @@ impl MemoriaRuntimeState {
         });
     }
 
+    /// A late delivery failure must never revoke a newer producer's selection.
+    pub fn discard_recall_for_producer(&self, session_id: &str, producer_id: &str) {
+        let Some(session_id) = Self::session_key(session_id) else {
+            return;
+        };
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        if let Some(state) = inner.sessions.get_mut(session_id) {
+            state
+                .latest_recall
+                .take_if(|recall| recall.producer_id == producer_id);
+            if state.is_empty() {
+                inner.sessions.remove(session_id);
+            }
+        }
+    }
+
     /// Latest producer-owned recall selection for later referential turns.
     /// Process-local bounds, idle expiry, reset, or a new recall can remove it.
     pub fn latest_recall(&self, session_id: &str) -> Option<RecallSnapshot> {
@@ -1579,6 +1597,7 @@ mod tests {
         state.complete_recall_for_producer("s", None, "run-b", 2, &newer, vec!["new".to_string()]);
         state.complete_recall_for_producer("s", None, "run-a", 1, &older, vec!["old".to_string()]);
 
+        state.discard_recall_for_producer("s", "run-a");
         let latest = state.latest_recall("s").unwrap();
         assert_eq!(latest.producer_id, "run-b");
         assert_eq!(latest.memory_ids, vec!["new"]);

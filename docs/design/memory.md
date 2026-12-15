@@ -203,7 +203,9 @@ and unsupported metadata changes fail before a snapshot or write.
 A forget call takes exactly one of `memory_id`, `memory_ids` or `selection_id`.
 A selection covers the entire recall result. If more than 64 distinct IDs
 match or the result exceeds the inline tool budget, the notes remain
-available but no bulk selection is issued. Use a narrower query or compact
+available but no bulk selection is issued. The Server retires a call’s selection
+if redaction, hooks or delivery change or omit its result. A late failure cannot
+retire a newer call’s selection. Use a narrower query or compact
 view to verify the intended records before deleting. Explicit IDs must
 match exactly, including whitespace.
 After the safety snapshot, the tool rechecks the selection and its IDs in the
@@ -223,7 +225,8 @@ eviction, restart or routing to another Server, recall again before using it.
 Model-saved memories can be inspected or deleted by their exact IDs through the
 memory browser, or found through an explicit recall. Only the latest memory
 panel request can open a view. Deletion invalidates outstanding panel reads,
-so a late response cannot redisplay a deleted record.
+so a late response cannot redisplay a deleted record. Confirmation also closes
+open lists and details containing that record, including a covered parent list.
 
 ## Credential authority and admission
 
