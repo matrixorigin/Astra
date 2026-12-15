@@ -331,6 +331,12 @@ The atomic claim binds the durable frontier identity and version; credential
 resolution and history loading happen outside that transaction. Execution must
 still verify its owner generation after loading.
 
+When the recovery owner settles an orphaned run as failed or cancelled, the
+durable terminal records the generation checked by that settlement. Crash
+failure events use the existing `unknown` error kind and retain the
+`crash_recovery` code. This lets the observer accept the terminal outcome
+and the user continue in the same session without replaying the previous run.
+
 The existing run-start and checkpoint contracts own reconstruction inputs:
 
 - Persist stable capability and authorization references plus explicit execution
