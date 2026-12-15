@@ -78,6 +78,29 @@ Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
 background extraction queue or discovery scan.
 
+When the deferred catalog includes `memory` and has room after listing
+the tools, its session-stable footer carries the same short reminder as
+the selected and pinned tool. It asks for explicit lasting preferences and
+decisions, excluding one-off instructions and inferred traits. It starts no
+retrieval or write. A model can decide to use the tool while working.
+If the catalog is full, the reminder yields to tool names.
+
+The interactive client expands an explicit `/memory organize` request into
+one ordinary chat turn on the bound session. It uses the current model,
+context, grants and tool routes. The model is asked to reuse fresh results,
+otherwise recall compact matches by topic with `top_k=3`, expand truncated
+targets before correcting by ID, preserve unrelated details and skip
+duplicates. It should leave
+uncertain, temporary, previously forgotten or private material alone.
+These are instructions to the model. They do not grant permissions or
+guarantee that it will find every match. A failed or incomplete lookup
+is grounds to skip the affected change. No separate summary is stored.
+The client does not scan old chats. One turn can involve several model
+requests, each with context and tool results. Selection, recall, expansion
+and writes can each add a round trip. A correction also attempts a safety
+snapshot and rechecks write access on the bound transport. The search size
+is guidance, not an overall cost limit.
+
 On the first turn of a fresh interactive chat, the runtime can read one
 account-level profile page before the first model request. This uses the same
 session binding, current read grant and tool availability as explicit profile
@@ -122,10 +145,23 @@ to a non-working type skips working-memory reconciliation. Both the terminal
 and the CLI support this filter, for example `/memory search --type profile review`
 or `astra memory search --type profile review`.
 
+Start a durable note with its topic and scope so the preview is useful.
+Preserve why a decision was made. The `scope` filter applies to recall.
+A `remember` call with `scope` is rejected before writing. Use
+`memory_type=working` for session notes. When a user revises existing guidance,
+correct the relevant record by ID and use the returned ID for later actions.
+A correction may replace the original identity. Previously delivered excerpts
+remain historical evidence in that conversation.
+
 When preferences matter but there is no specific search term, the model can
 request `profile`. One authorized list read returns up to five profile IDs and
-96-character excerpts. `has_more` flags a partial index. Use typed recall for
-a particular topic and expand by ID for details. Passing a query to `profile`
+96-character excerpts. A partial page includes `has_more` and `next_cursor`.
+Use `profile` with that cursor only when another page is needed. Each page
+checks the current read grant. The cursor must match the last returned ID.
+The opening hint mentions continuation only on that entry. Neither path
+follows a cursor automatically. For a known topic use typed recall with the
+project and topic in the query, then expand the relevant IDs. Project names
+guide relevance within the account and do not enforce repository isolation. Passing a query to `profile`
 returns guidance to use `recall` before any backend read. This account-level browse
 does not change the latest ranked recall selection or request aggregate stats. No client cache survives a change of account.
 
@@ -208,8 +244,8 @@ Memory is not training data by default. Learning artifacts require consent, reda
 A memory retention request alone does not establish a durable Work task. A turn
 that prohibits tools must not create Work through automatic admission. Ordinary
 conversation-only acknowledgment needs no lookup or storage caveat. The compact
-resident memory surface supports remember/recall; select the full memory contract
-and use its invocation carrier for operations such as forget or update.
+resident memory surface supports remember, recall, profile and expand. Select
+the full memory contract and use its invocation carrier for forget or update.
 
 ## MOI request identity bridge
 
@@ -346,3 +382,11 @@ The callback's explicit identity denial is HTTP 403 with error code
 Service-authentication failures, unclassified 403 responses, dependency failures
 and malformed payloads remain authority errors. A denied account must not be
 reported as a backend outage, nor may an outage be converted into consent denial.
+
+For project-specific writes, supply the stable project name in both
+`remember.project` and the content. Astra maps it to the Memoria subject
+`project:<name>` to separate near-duplicate writes. The name is case-sensitive.
+Unscoped writes remain unscoped. This hint neither filters recall nor grants
+access. Existing notes are not repartitioned. When memory is disabled, the
+model should use available conversation context and user fallbacks without
+looking for alternate storage.

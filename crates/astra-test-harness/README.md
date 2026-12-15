@@ -300,7 +300,7 @@ is disposable. Keep this lane optional in branch protection: offline required
 checks retain existing coverage. Superseded runs are cancelled by PR number.
 Allowlist changes take effect only after they reach the trusted base branch.
 
-The authoritative selection is [ci-regression.txt](ci-regression.txt). The
+The standard-window selection is [ci-regression.txt](ci-regression.txt). The
 selector stages those original files unchanged into one suite; it does not copy
 prompts into the workflow or implement another grader. The 22 roots cover
 distinct delivery, tool, observability, context, memory and delegation boundaries; child
@@ -341,12 +341,24 @@ The same CI harness job also runs the standalone Edge WS shell contract against
 a synthetic provider and an actual `astra-edge` process. It verifies the exact
 model-facing shell schema and executes a normal command; it is reported
 separately from the live-model case counts.
+
+After the standard suite and Edge check, the regression job runs
+[`session_evidence_after_compaction`](cases/compaction/session_evidence.yaml)
+once in a fresh workspace. It updates only the disposable model registration
+through the admin CLI (32,768 context tokens and 8,192 output tokens). The
+provider and credentials stay in place. Using a separate step keeps the
+standard cases at their configured window. At least three pre-turn summaries,
+bounded distinct reads and an exact handoff are required. The step has seven
+minutes plus one minute for cancellation and publishes its own sanitized
+summary and progress under `compaction/`. Full manual runs keep their original
+model configuration.
+
 An explicit `deepseek-v4.1-flash` entry in `HARNESS_ADDITIONAL_MODELS_JSON`
 replaces its default configuration unchanged; other additional models remain
 self-contained. Missing/unavailable models fail preflight;
 they are never silently substituted or omitted. No Jev configuration is required.
 
-Run once, serially, with an aggregate **55-minute execution budget** plus at most
+The standard suite runs once, serially, with a **55-minute execution budget** plus at most
 two minutes for cancellation/settlement. This is a budget, not a measured
 performance claim: build, service startup, registration and artifact publication
 are separate and may make the entire workflow longer. Follow-up turns within
@@ -452,6 +464,8 @@ their parent `models` matrix. These are checked by the existing fail-fast
 preflight after filtering and are not replaced by `--force-model`.
 Prompts and assertion string values can use the explicit `{{model}}` marker,
 bound independently to each resolved matrix model (including `--force-model`).
+Prompts keep the full selector. Assertions use its configured model name, since
+reasoning effort is recorded separately and can be checked with `initial_thinking`.
 This includes follow-up prompts and criteria, nested assertions and exact child
 model identity checks. Unknown or malformed markers fail before execution.
 Model lists, grader model overrides, shell hooks and environment are literal,
@@ -1261,3 +1275,33 @@ child's normal Completed fence. PendingReply owns stable parent mailbox identity
 recipient spellings and an additional root Sent transcript mirror are not proof
 requirements. Correlated Sent observations, when present, must remain consistent.
 A queued answer alone cannot prove delivery or successful model consumption.
+
+### Session evidence after compaction
+
+To reproduce locally, run the [pressure pilot](cases/compaction/session_evidence.yaml) on a dedicated
+small-window Server with session artifacts, direct `introspect` and memory off.
+Use a fresh CLI workspace and the same seed, model, cache policy and context
+window on both revisions. Each follow-up starts another CLI process bound to
+the same session. Python 3.9+ is required for the local simulated submission.
+
+```sh
+run_dir=$(mktemp -d)
+mkdir "$run_dir/work"
+ASTRA_PILOT_SEED=continuity-01 target/debug/astra-test \
+  --suite crates/astra-test-harness/cases/compaction \
+  --astra-bin "$PWD/target/debug/astra" --working-dir "$run_dir/work" \
+  --force-model "$MODEL" --parallel 1 --runs 1 --report-file "$run_dir/report.json"
+```
+
+Compare correct handoffs, successful history reads, submission counts, elapsed
+time, provider attempts, input tokens and cache reads. Check ordinary-turn SQL
+separately in the Server trace. Missing counters are unknown. Fewer than three
+summary replacements fails the pressure requirement even with a correct answer.
+The handoff allows at most four successful introspections and one file write.
+The `journal_distinct_artifact_reads` check requires successful artifact reads
+and rejects repeated (artifact, offset, find) positions. Missing offset means
+zero. Changing the question or page size does not move the cursor. These are
+pilot assertions only. The pilot uses real model choices, so check the read arguments and summary for
+evidence of actual recovery. The deterministic runtime test
+`pre_turn_summary_continuity_survives_three_generations_and_resume` deliberately
+omits the receipt and rationale and follows the links through `introspect`.

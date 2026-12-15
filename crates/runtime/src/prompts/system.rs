@@ -437,6 +437,17 @@ pub fn build_deferred_tool_names_prompt_block_with_budget<'a>(
          Reuse selected contracts across turns while available.",
     );
 
+    // The manifest contains names only. A model deciding whether to select
+    // memory needs the cue before selection. Never displace a tool for it.
+    let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
+    const LABEL: &str = "\nmemory: ";
+    if rendered_names.iter().any(|name| name == "memory")
+        && body.len() + LABEL.len() + cue.len() <= char_budget
+    {
+        body.push_str(LABEL);
+        body.push_str(cue);
+    }
+
     Some(DeferredToolsPromptBlock {
         section: PromptSection::stable(body, CacheScope::Session),
         names: rendered_names,
@@ -2295,6 +2306,23 @@ mod tests {
         assert_eq!(block.section.text.matches("<deferred-tools>").count(), 1);
         assert_eq!(block.section.text.matches("\nzeta\n").count(), 1);
         assert!(block.section.text.contains("\nedge&lt;&amp;tool\n"));
+    }
+
+    #[test]
+    fn deferred_memory_cue_uses_only_spare_budget_and_never_promotes_an_omitted_tool() {
+        let render = |names: &[&str], tokens| {
+            build_deferred_tool_names_prompt_block_with_budget(names.iter().copied(), Some(tokens))
+                .unwrap()
+        };
+        let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
+        let full = render(&["memory", "memory"], 16_000);
+        assert_eq!(full.section.text.matches(cue).count(), 1);
+        let tight = render(&["memory"], 1_200);
+        assert_eq!(tight.names, full.names);
+        assert!(!tight.section.text.contains(cue));
+        let omitted = render(&["a_tool_that_fills_the_listing_budget", "memory"], 1_200);
+        assert_eq!(omitted.omitted_names, ["memory"]);
+        assert!(!omitted.section.text.contains(cue));
     }
 
     #[test]

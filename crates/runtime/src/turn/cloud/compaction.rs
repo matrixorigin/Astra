@@ -116,7 +116,9 @@ fn summary_keep_mask(messages: &[Value], spill_count: usize) -> Option<Vec<bool>
                 || authority.protected[index]
         })
         .collect();
-    retain_latest_tool_batch(semantic, &mut keep);
+    if let Some(index) = unobserved_tool_result(semantic) {
+        keep[index] = true;
+    }
     close_retained_dependencies(semantic, &mut keep);
     (authority_retention(semantic, Some(&keep), None, true)?.active == authority.active)
         .then_some(keep)
@@ -369,7 +371,16 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
     }
 
     let mut summary = String::new();
+    // The new source already contains earlier summaries. Bound the preview
+    // across generations so repeated spills cannot nest the entire transcript.
+    const PRIOR_SUMMARY_BYTES: usize = 4096;
     for previous in historical_summaries {
+        let remaining = PRIOR_SUMMARY_BYTES.saturating_sub(summary.len());
+        if previous.len() > remaining {
+            summary.push_str(&previous[..previous.floor_char_boundary(remaining)]);
+            summary.push_str("… [earlier summary continues in source]\n\n");
+            break;
+        }
         summary.push_str(previous);
         summary.push_str("\n\n");
     }
@@ -431,7 +442,7 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         summary.push_str("(no structured content extracted from spilled messages)");
     }
 
-    summary
+    astra_turn_core::cloud_summary::history_preview(&summary)
 }
 
 // ---------------------------------------------------------------------------
@@ -606,7 +617,7 @@ fn close_retained_dependencies(messages: &[Value], keep: &mut [bool]) {
 
 /// Keep an unobserved tool batch paired until the next model response.
 /// Individual result bodies remain eligible for normal bounded compaction.
-fn retain_latest_tool_batch(messages: &[Value], keep: &mut [bool]) {
+pub(crate) fn unobserved_tool_result(messages: &[Value]) -> Option<usize> {
     let latest_user = messages
         .iter()
         .rposition(astra_turn_types::is_human_user_message);
@@ -620,14 +631,13 @@ fn retain_latest_tool_batch(messages: &[Value], keep: &mut [bool]) {
                 .and_then(Value::as_array)
                 .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result")))
     });
-    if let Some(index) = latest_result
-        && latest_user.is_none_or(|user| index > user)
-        && !messages[index + 1..].iter().any(|message| {
-            message["role"] == "assistant" && !astra_turn_types::is_runtime_owned_message(message)
-        })
-    {
-        keep[index] = true;
-    }
+    latest_result.filter(|&index| {
+        latest_user.is_none_or(|user| index > user)
+            && !messages[index + 1..].iter().any(|message| {
+                message["role"] == "assistant"
+                    && !astra_turn_types::is_runtime_owned_message(message)
+            })
+    })
 }
 
 /// Identify the active frames and the messages they depend on without making
@@ -1204,13 +1214,12 @@ pub(crate) fn prepare_request_summary(
     canonical: &[Value],
     source: &[Value],
     result: &CompactResult,
+    summary: &str,
 ) -> Option<Vec<Value>> {
     use astra_turn_core::cloud::history_summary::history_summary_text;
 
     result.boundary.as_ref()?;
-    let summary = astra_turn_core::cloud::compact_prompt::validated_structured_summary(
-        result.history_summary.as_deref()?,
-    )?;
+    let summary = astra_turn_core::cloud::compact_prompt::validated_structured_summary(summary)?;
     let is_frame = |message: &&Value| {
         astra_turn_types::runtime_message_delivery(message)
             == Some(astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext)
@@ -1522,6 +1531,15 @@ mod tests {
             history_summary: None,
         };
         result.history_summary = Some(summary.into());
+        let prepare_request_summary =
+            |canonical: &[Value], source: &[Value], result: &CompactResult| {
+                self::prepare_request_summary(
+                    canonical,
+                    source,
+                    result,
+                    result.history_summary.as_deref()?,
+                )
+            };
         let accepted = prepare_request_summary(&canonical, &source, &result).unwrap();
         assert!(accepted.ends_with(&canonical[2..]));
 

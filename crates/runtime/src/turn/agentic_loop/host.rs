@@ -166,6 +166,22 @@ pub struct ToolCallAdmission {
     pub(crate) completion_action_applied: bool,
 }
 
+impl ToolCallAdmission {
+    /// Only these singleton batches are synthesized by the host. Settlement
+    /// can use a provider carrier and must retain its provider replay proof.
+    pub(crate) fn is_host_generated(&self) -> bool {
+        use astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::*;
+        let [call] = self.admitted.as_slice() else {
+            return false;
+        };
+        self.rejected.is_empty()
+            && matches!(
+                call.runtime_control_kind(),
+                Some(WorkEstablishment | WorkScheduler)
+            )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnIntentJudgeOutcome {
     /// The caller explicitly selected the request's deterministic baseline

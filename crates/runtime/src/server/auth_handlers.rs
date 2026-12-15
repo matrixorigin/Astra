@@ -1039,7 +1039,7 @@ pub(super) async fn memory_proxy_list_handler(
     }
     if let Some(cursor) = query.cursor {
         // Memoria ignores malformed cursors, which would silently repeat page one.
-        if cursor.len() != 32 || !cursor.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !astra_memoria::valid_list_cursor(&cursor) {
             return Err(error_response(
                 StatusCode::BAD_REQUEST,
                 "memory list cursor must be a 32-character hexadecimal memory ID",

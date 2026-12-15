@@ -1364,8 +1364,14 @@ impl RuntimeToolExecutor {
                 if astra_tools::memoria::contains_sensitive_memory_content(&excerpt) {
                     return None;
                 }
+                // The cursor is the last visible ID. Keep navigation attached
+                // to that entry so filtering or budgeting it also drops the hint.
+                let mut preview = format!("Saved preference excerpt: {excerpt}");
+                if page["next_cursor"].as_str() == Some(id) {
+                    preview.push_str("\nMore preferences available. Use this ID as the profile cursor or recall a specific topic.");
+                }
                 Some(
-                    MemoryEntry::new(format!("Saved preference excerpt: {excerpt}"))
+                    MemoryEntry::new(preview)
                         .with_memory_identity(id, "profile")
                         .with_source("memoria.profile"),
                 )

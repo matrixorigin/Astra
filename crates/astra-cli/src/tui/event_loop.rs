@@ -4330,6 +4330,7 @@ fn admit_idle_followup(
 fn submission_starts_conversation(text: &str) -> bool {
     let trimmed = text.trim_start();
     slash_plan_goal(trimmed).is_some()
+        || slash_dispatch::is_memory_organization(trimmed)
         || (!trimmed.is_empty()
             && !slash_dispatch::parse_submission(trimmed).is_command()
             && !trimmed.starts_with('!'))
@@ -9783,6 +9784,9 @@ fn submission_projection(text: &str) -> SubmissionProjection<'_> {
         slash_dispatch::SubmissionInput::Command(text) => match slash_plan_goal(text) {
             Some("") => SubmissionProjection::Conversation(text.trim()),
             Some(goal) => SubmissionProjection::Conversation(goal),
+            None if slash_dispatch::is_memory_organization(text) => {
+                SubmissionProjection::Conversation(text.trim())
+            }
             None => SubmissionProjection::LocalAction(text),
         },
         slash_dispatch::SubmissionInput::Conversation(text)
@@ -12215,6 +12219,8 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 }
 
+                                let organization = (continuation.is_none() && slash_dispatch::is_memory_organization(&text))
+                                    .then(|| slash_dispatch::check_memory_organization(&state));
                                 let flush_submission_immediately = continuation.is_some()
                                     || should_flush_submission_immediately(&text);
                                 // Persist the semantic submission, not merely the
@@ -12222,7 +12228,10 @@ pub(crate) async fn run_tui_session(
                                 // durable workbench transcript, while only actual
                                 // conversational input becomes a User turn.
                                 if !runtime_notification_submission {
-                                    if continuation.is_some() {
+                                    if let Some(Err(message)) = organization {
+                                        chat_widget.commit_system(history_cell::system::SystemCell::action(text.clone()));
+                                        chat_widget.commit_system(history_cell::system::SystemCell::error(message));
+                                    } else if continuation.is_some() {
                                         chat_widget.handle_event(chat_widget::AppEvent::user(text.clone(), 0));
                                     } else {
                                         commit_submission_projection(&mut chat_widget, &text, image_draft.as_ref().map_or(0, |draft| draft.images.len()));
@@ -12286,7 +12295,7 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 }
 
-                                let mut inline_chat_submit = None;
+                                let mut inline_chat_submit = organization.and_then(Result::ok).map(|()| astra_prompts::memory_types::organize_memory_prompt());
                                 if let Some(plan_goal) = continuation.is_none().then(|| slash_plan_goal(&text)).flatten() {
                                     let before = capture_plan_mode_ui_snapshot(&state);
                                     crate::cli::slash::slash_plan::ensure_local_plan_mode(
@@ -12330,7 +12339,11 @@ pub(crate) async fn run_tui_session(
                                         client_id: &tui_client_id,
                                         pending_work_retries: &mut pending_work_retries,
                                     };
-                                    let result = slash_dispatch::dispatch(&text, &mut dctx).await;
+                                    let result = if matches!(organization, Some(Err(_))) {
+                                        slash_dispatch::SlashResult::Handled
+                                    } else {
+                                        slash_dispatch::dispatch(&text, &mut dctx).await
+                                    };
                                     bottom_pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
                                     let slash_finished_synchronously =
                                         slash_result_releases_followups(&result);
@@ -12596,20 +12609,20 @@ pub(crate) async fn run_tui_session(
                                     frame_requester.schedule_frame();
                                 } else {
                                     let parsed = slash_dispatch::parse_submission(&text);
-                                    let plan_submission = inline_chat_submit.is_some();
-                                    let plan_command = plan_submission.then(|| text.clone());
+                                    let command_submission = inline_chat_submit.is_some();
+                                    let original_command = command_submission.then(|| text.clone());
                                     let literal_submission = continuation.is_some()
-                                        || plan_submission
+                                        || command_submission
                                         || parsed.is_literal();
-                                    let submit_text = if let Some(goal) = inline_chat_submit {
-                                        goal
+                                    let submit_text = if let Some(guidance) = inline_chat_submit {
+                                        guidance
                                     } else if continuation.is_some() {
                                         text
                                     } else {
                                         parsed.text().to_owned()
                                     };
                                     if !runtime_notification_submission
-                                        && !plan_submission
+                                        && !command_submission
                                         && crate::cli::plan::plan_lifecycle::looks_like_pending_local_plan_entry(
                                             &state,
                                         )
@@ -12852,7 +12865,7 @@ pub(crate) async fn run_tui_session(
                                                     );
                                                     let _ = crate::cli::ui_adapter::ReplUiAdapter::restore_input(
                                                         &mut tui_ui,
-                                                        plan_command.as_deref().unwrap_or(&submit_text),
+                                                        original_command.as_deref().unwrap_or(&submit_text),
                                                         state.session_id.as_deref(),
                                                     );
                                                 }
@@ -12872,8 +12885,8 @@ pub(crate) async fn run_tui_session(
                                                 .await
                                             } else {
                                                 crate::cli::turn::turn_entry::handle_chat_input_with_ui(
-                                                    if let Some(original) = plan_command {
-                                                        crate::cli::turn::turn_entry::ChatInput::PlanGuidance { wire: submit_text, original }
+                                                    if let Some(original) = original_command {
+                                                        crate::cli::turn::turn_entry::ChatInput::CommandGuidance { wire: submit_text, original }
                                                     } else if literal_submission {
                                                         crate::cli::turn::turn_entry::ChatInput::Conversation(submit_text)
                                                     } else {
@@ -16787,7 +16800,13 @@ mod tests {
             );
         }
         assert!(!super::compact_write_blocks_input(true, "!pwd", false));
-        for command in ["/plan", "/pla", "/pla follow up", "//compact"] {
+        for command in [
+            "/plan",
+            "/pla",
+            "/pla follow up",
+            "/memory organize",
+            "//compact",
+        ] {
             assert!(
                 super::compact_write_blocks_input(true, command, false),
                 "{command}"
@@ -21857,12 +21876,13 @@ mod tests {
     }
 
     #[test]
-    fn explicit_plan_followups_keep_the_command_for_replay_and_a_visible_user_turn() {
+    fn explicit_command_followups_keep_the_command_for_replay_and_a_visible_user_turn() {
         let mut pane = explicit_followup_pane();
         for (command, visible) in [
             ("/plan", "/plan"),
             ("/pla", "/pla"),
             ("/pla check", "check"),
+            ("/memory organize", "/memory organize"),
         ] {
             let action = explicit_followup_action(&mut pane, command);
             assert!(queue_explicit_active_followup(&action, &mut pane));
@@ -21873,7 +21893,7 @@ mod tests {
         }
         assert_eq!(
             interactive_texts(pane.take_queued_next_turn_submissions()),
-            vec!["/plan", "/pla", "/pla check"]
+            vec!["/plan", "/pla", "/pla check", "/memory organize"]
         );
     }
 

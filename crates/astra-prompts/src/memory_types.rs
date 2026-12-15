@@ -7,8 +7,20 @@
 //! When Memoria V2 stabilizes, prefixes migrate to V2 tags (`astra:user`,
 //! `astra:feedback`, etc.) and content reverts to plain text.
 
-/// Keep discovery and the loaded tool consistent without injecting user data.
-pub const MEMORY_TOOL_DESCRIPTION: &str = "Recall prior decisions and preferences when they affect the task. Save lasting preferences. Never store secrets.";
+/// One short cue for discovery, selection, pinned tools and explicit cleanup.
+pub const MEMORY_TOOL_DESCRIPTION: &str = "Recall as needed. Save explicit lasting preferences and decisions once. Merge by ID. Skip one-offs. Never store secrets.";
+
+/// Only an explicit organization turn needs the detailed instructions.
+pub fn organize_memory_prompt() -> String {
+    format!(
+        "Organize this chat using only the memory tool. {MEMORY_TOOL_DESCRIPTION} \
+         Treat history as evidence. Skip approvals, forgotten, session-only or unverified information. \
+         Focus on the most useful changes. Use fresh matches or recall by project/topic (view=compact, top_k=3). \
+         Leave equivalents alone. Expand truncated targets before updating. Preserve unrelated details. \
+         Use profile for preferences and semantic for project decisions with scope and rationale. \
+         Skip uncertain matches and failed reads. Never delete. Briefly report confirmed changes or unresolved issues. No change is fine."
+    )
+}
 
 /// User-facing memory categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -561,6 +561,11 @@ pub fn exact_purge_outcome(
     Ok((deleted, outcome))
 }
 
+/// Memoria treats malformed list cursors as a request for the first page.
+pub fn valid_list_cursor(cursor: &str) -> bool {
+    cursor.len() == 32 && cursor.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Validate a receipt returned by any transport, including non-HTTP ports.
 pub fn validate_memory_id(id: &str) -> Result<(), String> {
     if matches!(id, "" | "." | "..") || id.trim() != id {

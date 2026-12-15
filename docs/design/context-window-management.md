@@ -53,6 +53,12 @@ request; restored diagnostic history is not retry authority.
 - Compaction must preserve recoverability and attribution.
 - Large tool outputs should become artifacts or summaries, not raw prompt bloat.
 
+Server summaries prefer the newest quarter of messages (at least four when
+available), budgeting up to a quarter of usable input tokens for that tail.
+A completed parallel batch that exceeds this allowance can move into the
+summary together. Required user messages, active tool results, authority and
+their dependencies remain protected even when they exceed the allowance.
+
 ## Explicit session compaction
 
 The CLI command [`/compact`](../reference/slash-commands.md) asks the Server
@@ -105,6 +111,42 @@ existing durable context-history artifact owner replace history; request-time
 and final-wire fallback preserve unique evidence when those owners cannot make
 a useful replacement.
 
+### Recovery after a semantic summary
+
+Manual, pre-turn and request-time summaries use the same session history reader.
+The model supplies the topic guide, including decision rationale, corrections,
+temporary exceptions, confirmed actions and pending work. The runtime supplies
+the link. It reuses the admitted immutable manifest when it covers the removed
+prefix. Otherwise, with a current reader, it can save one bounded public snapshot
+after checking that the linked replacement still saves tokens. This optional
+write has a two-second timeout within the execution deadline. Ordinary turns
+perform no archive queries or additional inference.
+
+The source includes the preceding summary. A successful archive replaces the
+old reference list with the latest source and, when the budget allows, one
+shortcut to the earliest linked snapshot. The shortcut comes from an earlier
+summary footer and needs no separate archive read or write. Use it for early
+evidence. For intermediate details follow the latest source back through
+earlier summaries with authorized, paged `introspect` reads. Each read checks the
+current owner and session. Historical approvals cannot authorize actions.
+The provider view shortens links from canonical summaries to
+`artifact://session/context-history/ref-<16 hex digits>`. The reference is
+derived from the full URI. Before tool policy and deduplication, the runtime
+resolves it against the current conversation's summary links. Missing or
+ambiguous references fail closed. Stored summaries, request-only links and
+pagination cursors retain full identifiers. No lookup table is persisted.
+
+Check current run and tool records before acting on an old receipt. Report gaps
+when a read fails and avoid repeating actions to reconstruct a result.
+
+If the reader, storage or link budget is unavailable, a useful summary can
+still carry the previous references. Details omitted from that summary may
+be unrecoverable. Memoria is independent of this path. The stable system
+prefix is unchanged. The summary and recovery guidance use the existing
+history and volatile context placements.
+
+### Artifact fallback under pressure
+
 The pre-turn owner uses the session-scoped database history artifact and its
 admitted introspection reader. Server-local per-tool microcompaction files are
 not a canonical cross-instance recovery contract. Automatic artifact storage requires
@@ -117,7 +159,29 @@ or cancelled salvage preserves the selected provider error and the live source;
 a late stored snapshot is evidence, not proof of rollback. The artifact
 stores the complete public history snapshot, including retained targets of
 typed duplicate references, so a later summary cannot strand earlier evidence.
-It uses the existing bounded artifact format and reader authorization. If summary, storage or reader authority
+It uses the existing bounded artifact format and reader authorization.
+The public transcript omits typed advisory context and feedback snapshots.
+Canonical history and summary inputs keep those frames. The public view retains
+human messages, tool evidence and required controls. The ledger retains internal
+tool run IDs. Plain tool results omit that field in the public view, while
+artifact descriptors keep their run binding. Check visible user messages for
+corrections first, since a snapshot can predate them. Its byte offsets refer
+to the serialized public transcript. The first page distinguishes a later
+user turn from an incomplete message when it stops after a tool result.
+For large manifests the first page can list up to eight distinct tool names
+from the snapshot. This index excludes linked history and is omitted if the
+complete list would exceed its bounds. It requires no extra history reads.
+
+History reads return at most 16 KiB of transcript per page, even when callers
+request more. Follow the returned UTF-8 byte offset or use `find` to locate
+specific evidence without loading the entire transcript. A literal search
+returns up to 2 KiB by default, starting at the match.
+For long transcripts, an initial sequential read that already contains tool
+results can stop before the next user request or an incomplete message.
+An initial page can stop at an earlier history link. The adjacent earliest
+link stays on the same page when it fits. Follow the link for older
+evidence or continue from the returned offset for subsequent bytes.
+If summary, storage or reader authority
 is unavailable, history remains intact and the existing context-window error
 reports that the request cannot fit.
 
@@ -350,3 +414,9 @@ pipeline-stage history. Runtime compaction events, step facts and audit remain
 their owners. A positive compression-trigger flag is evidence of a trigger,
 not a reconstruction of the rewrite. Session marker lists identify turns with
 recorded markers; they do not count all compactions or prove absence.
+
+For a known context-history handle, `introspect(artifact=…, find=…)` starts
+the bounded page at the first case-sensitive literal match in the public JSON
+transcript at or after the UTF-8 byte offset. The literal is limited to 256
+bytes. A miss applies only to that artifact. Follow the returned offset without
+`find` to continue reading. This uses the same authorized transcript as paging.

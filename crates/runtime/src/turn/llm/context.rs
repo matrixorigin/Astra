@@ -1368,6 +1368,10 @@ pub(crate) fn assemble_wire_messages_with_drained(
         &input.compacted_messages,
         input.artifact_recovery_route,
     );
+    crate::server::context_history_artifact::project_history_refs(
+        &mut input.compacted_messages,
+        &input.state.messages,
+    );
     let mut skills: Vec<_> = input.state.skills.execution.invoked.values().collect();
     skills.sort_by(|left, right| {
         right

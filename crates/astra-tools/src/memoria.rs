@@ -145,7 +145,7 @@ fn truncate_preview(row: &mut serde_json::Map<String, Value>, limit: usize) {
 
 /// A small, query-free entry point. Never treat a malformed page as an empty
 /// profile or pass the original backend payload through to the model.
-fn profile_index(body: &str) -> Value {
+fn profile_index(body: &str, cursor: Option<&str>) -> Value {
     let invalid = || invalid_read("profile");
     let Ok(mut page) = serde_json::from_str::<Value>(body) else {
         return invalid();
@@ -153,16 +153,25 @@ fn profile_index(body: &str) -> Value {
     if !page["error"].is_null() {
         return invalid();
     }
-    let more = match page.get("next_cursor") {
-        Some(Value::Null) => false,
-        Some(Value::String(cursor)) if !cursor.is_empty() => true,
+    let next = match page.get("next_cursor") {
+        Some(Value::Null) => None,
+        Some(Value::String(id))
+            if astra_memoria::valid_list_cursor(id) && Some(id.as_str()) != cursor =>
+        {
+            Some(id.clone())
+        }
         _ => return invalid(),
     };
     let Some(rows) = page["items"].as_array_mut() else {
         return invalid();
     };
-    let has_more = more || rows.len() > PROFILE_INDEX_LIMIT;
-    rows.truncate(PROFILE_INDEX_LIMIT);
+    if rows.len() > PROFILE_INDEX_LIMIT
+        || next.as_ref().is_some_and(|id| {
+            rows.last().and_then(|row| row["memory_id"].as_str()) != Some(id.as_str())
+        })
+    {
+        return invalid();
+    }
     for item in rows.iter_mut() {
         if item["memory_type"] != "profile" || !usable_note(item) {
             return invalid();
@@ -173,7 +182,11 @@ fn profile_index(body: &str) -> Value {
         row.retain(|key, _| matches!(key.as_str(), "memory_id" | "content"));
         truncate_preview(row, MEMORY_COMPACT_VIEW_MAX_CHARS);
     }
-    json!({"items":rows, "has_more":has_more})
+    let mut index = json!({"items":rows, "has_more":next.is_some()});
+    if let Some(id) = next {
+        index["next_cursor"] = Value::String(id);
+    }
+    index
 }
 
 pub use astra_memoria::RecallSnapshot;
@@ -1434,7 +1447,7 @@ impl MemoriaToolGateway {
             return format_memory_http_error(op, args, status, &text);
         }
         if op == "profile" {
-            return profile_index(&text).to_string();
+            return profile_index(&text, args["cursor"].as_str()).to_string();
         }
         if text.trim().is_empty() {
             return Self::empty_success_response(op, args, status).to_string();
@@ -1869,6 +1882,11 @@ impl MemoriaToolGateway {
                 let mut payload =
                     json!({"content": resolved_content, "memory_type": resolved_type});
 
+                // Memoria deduplicates within a subject. This is not an access boundary.
+                if let Some(project) = args["project"].as_str() {
+                    payload["subject_id"] = json!(format!("project:{}", project.trim()));
+                }
+
                 // Explicit `trust_tier` from the caller wins over the
                 // category default — agents occasionally need to downgrade
                 // confidence (e.g. speculative project memory).
@@ -2098,11 +2116,13 @@ impl MemoriaToolGateway {
                 (format!("{base}/v1/reflect"), pl, HttpMethod::Post)
             }
             // Account preferences span sessions. The transport owns identity.
-            "profile" => (
-                format!("{base}/v1/memories"),
-                json!({"memory_type":"profile","limit":PROFILE_INDEX_LIMIT}),
-                HttpMethod::Get,
-            ),
+            "profile" => {
+                let mut params = json!({"memory_type":"profile","limit":PROFILE_INDEX_LIMIT});
+                if let Some(cursor) = args.get("cursor") {
+                    params["cursor"] = cursor.clone();
+                }
+                (format!("{base}/v1/memories"), params, HttpMethod::Get)
+            }
             _ => (
                 String::new(),
                 json!({"error": format!("Unknown memory action: {op}")}),
@@ -2115,6 +2135,29 @@ impl MemoriaToolGateway {
     /// Entry points with a longer-lived circuit should run this first so an
     /// open circuit cannot hide a deterministic, actionable request error.
     pub fn validate_before_side_effects(op: &str, args: &Value) -> Option<Value> {
+        if let Some(project) = args.get("project")
+            && (op != "remember"
+                || !project.as_str().is_some_and(|name| {
+                    !name.trim().is_empty()
+                        && name.chars().count() <= 120
+                        && !name.contains(char::is_control)
+                        && !contains_sensitive_memory_content(name)
+                }))
+        {
+            return Some(
+                json!({"error":"Use project only with remember and a non-sensitive project name of up to 120 characters."}),
+            );
+        }
+        if let Some(cursor) = args.get("cursor")
+            && (op != "profile"
+                || !cursor
+                    .as_str()
+                    .is_some_and(astra_memoria::valid_list_cursor))
+        {
+            return Some(
+                json!({"error":"Use cursor only with profile. Copy next_cursor from the preceding page."}),
+            );
+        }
         if args.get("tags_add").is_some()
             || args.get("tags_remove").is_some()
             || (op != "remember"
@@ -2142,6 +2185,9 @@ impl MemoriaToolGateway {
             return Some(json!({"error":"Use nonempty text tags without sensitive information."}));
         }
         match op {
+            "remember" if args.get("scope").is_some() => Some(
+                json!({"error":"scope filters recall only. Use memory_type=working for session notes. Include the project in content for durable project decisions."}),
+            ),
             "profile"
                 if args.get("query").is_some()
                     || args
@@ -3420,6 +3466,16 @@ mod tests {
             MemoriaToolGateway::build_direct_request("http://mem", "remember", &args);
         assert_eq!(payload["content"], "Durable preference");
         assert!(payload.get("source").is_none());
+        assert!(payload.get("subject_id").is_none());
+        for project in ["North", "South"] {
+            let mut scoped = args.clone();
+            scoped["project"] = json!(project);
+            let (_, payload, _) =
+                MemoriaToolGateway::build_cloud_proxy_request("http://proxy", "remember", &scoped)
+                    .unwrap();
+            assert_eq!(payload["subject_id"], format!("project:{project}"));
+            assert!(MemoriaToolGateway::validate_before_side_effects("recall", &scoped).is_some());
+        }
     }
 
     #[test]
@@ -3493,32 +3549,127 @@ mod tests {
         assert_eq!(url, "http://mem/v1/memories");
         assert_eq!(verb, HttpMethod::Get);
         assert_eq!(params, json!({"limit":5,"memory_type":"profile"}));
+        let id = "a".repeat(32);
         let row = json!({
-            "memory_id":"p1", "memory_type":"profile", "content":"文".repeat(120), "source":"private"
+            "memory_id":id, "memory_type":"profile", "content":"文".repeat(120), "source":"private"
         });
-        let page = json!({"items":[row], "next_cursor":"more"});
-        Mock::given(method("GET"))
+        let page = json!({"items":[row], "next_cursor":id});
+        let first = Mock::given(method("GET"))
             .and(path("/memory/list"))
             .and(header("authorization", "Bearer scoped"))
             .and(wiremock::matchers::query_param("memory_type", "profile"))
             .and(wiremock::matchers::query_param("limit", "5"))
             .respond_with(ResponseTemplate::new(200).set_body_json(page))
             .expect(1)
-            .mount(&server)
+            .mount_as_scoped(&server)
             .await;
         let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
         let result = gateway.call("profile", &args).await;
         assert_eq!(
             serde_json::from_str::<Value>(&result).unwrap(),
             json!({
-                "items":[{"memory_id":"p1","content":format!("{}…","文".repeat(96)),"truncated":true}],
-                "has_more":true
+                "items":[{"memory_id":id,"content":format!("{}…","文".repeat(96)),"truncated":true}],
+                "has_more":true, "next_cursor":id
             })
         );
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].url.query_pairs().count(), 2);
         assert!(requests[0].body.is_empty());
+        drop(first);
+        Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(wiremock::matchers::query_param("cursor", id.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[
+                {"memory_id":"p6","memory_type":"profile","content":"Review workflow"}
+            ],"next_cursor":null})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut args = args;
+        args["cursor"] = json!(id);
+        let next: Value = serde_json::from_str(&gateway.call("profile", &args).await).unwrap();
+        assert_eq!(next["items"][0]["memory_id"], "p6");
+        assert_eq!(next["has_more"], false);
+        assert!(next.get("next_cursor").is_none());
+        args["cursor"] = json!("invalid");
+        assert!(gateway.call("profile", &args).await.contains("next_cursor"));
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn new_sessions_browse_expand_correct_and_forget_the_same_preference() {
+        let server = MockServer::start().await;
+        let note = std::sync::Mutex::new(None::<Value>);
+        Mock::given(header("authorization", "Bearer scoped"))
+            .respond_with(move |request: &wiremock::Request| {
+                let mut note = note.lock().unwrap();
+                let body = || request.body_json::<Value>().unwrap();
+                let response = match request.url.path() {
+                    "/memory/store" => {
+                        let row = json!({"memory_type":body()["memory_type"],"content":body()["content"],"memory_id":"first"});
+                        assert!(note.replace(row).is_none());
+                        json!({"memory_id":"first"})
+                    }
+                    "/memory/list" => json!({"items":note.iter().collect::<Vec<_>>(),"next_cursor":null}),
+                    "/memory/expand/first" => note.clone().unwrap(),
+                    "/memory/snapshots" => json!({}),
+                    "/memory/correct/first" => {
+                        let row = note.as_mut().unwrap();
+                        row["content"] = body()["new_content"].clone();
+                        row["memory_id"] = json!("revised");
+                        json!({"memory_id":"revised"})
+                    }
+                    "/memory/purge" => {
+                        assert_eq!(body()["memory_ids"], json!(["revised"]));
+                        assert!(note.take().is_some());
+                        json!({"purged":1})
+                    }
+                    _ => return ResponseTemplate::new(404),
+                };
+                ResponseTemplate::new(200).set_body_json(response)
+            }).mount(&server).await;
+        let call = async |session: &str, action: &str, mut args: Value| {
+            args["session_id"] = json!(session);
+            let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
+            let output = gateway.call(action, &args).await;
+            let result = serde_json::from_str::<Value>(&output).unwrap();
+            assert!(result["error"].is_null(), "{output}");
+            result
+        };
+        let fact = format!(
+            "Astra review: {} {}",
+            "keep scope ".repeat(12),
+            uuid::Uuid::new_v4()
+        );
+        let saved = call(
+            "a",
+            "remember",
+            json!({"content":fact,"memory_type":"profile"}),
+        )
+        .await;
+        assert_eq!(saved["status"], "completed");
+        let index = call("b", "profile", json!({})).await;
+        let preview = &index["items"][0];
+        assert_eq!(preview["memory_id"], saved["memory_id"]);
+        assert_eq!(preview["truncated"], true);
+        assert_ne!(preview["content"], fact);
+        let full = call("b", "expand", json!({"memory_id":preview["memory_id"]})).await;
+        assert_eq!(full["content"], fact);
+        let revised = call("b","update",json!({"memory_id":full["memory_id"], "content":"Astra review: include scope", "reason":"user correction"})).await;
+        let index = call("c", "profile", json!({})).await;
+        assert_eq!(
+            index["items"],
+            json!([{"memory_id":revised["memory_id"],"content":"Astra review: include scope"}])
+        );
+        let removed = call(
+            "c",
+            "forget",
+            json!({"memory_id":revised["memory_id"], "reason":"user request"}),
+        )
+        .await;
+        assert_eq!(removed["status"], "completed");
+        assert_eq!(call("d", "profile", json!({})).await["items"], json!([]));
     }
 
     #[tokio::test]
@@ -3581,17 +3732,25 @@ mod tests {
     #[test]
     fn preference_index_distinguishes_empty_from_unusable_results() {
         assert_eq!(
-            profile_index(r#"{"items":[],"next_cursor":null}"#),
+            profile_index(r#"{"items":[],"next_cursor":null}"#, None),
             json!({"items":[],"has_more":false})
+        );
+        let cursor = "a".repeat(32);
+        let repeated = json!({"items":[{"memory_id":cursor,"memory_type":"profile","content":"private"}],"next_cursor":cursor});
+        assert_eq!(
+            profile_index(&repeated.to_string(), Some(&cursor))["error"]["code"],
+            "memory_invalid_response"
         );
         for body in [
             "",
             "null",
             r#"{"items":[]}"#,
+            r#"{"items":[],"next_cursor":"invalid"}"#,
+            r#"{"items":[{"memory_id":"p","memory_type":"profile","content":"private"}],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
             r#"{"items":[{"memory_id":"p","content":"private","memory_type":"working"}],"next_cursor":null}"#,
             r#"{"items":[{"content":"private","memory_type":"profile"}],"next_cursor":null}"#,
         ] {
-            let result = profile_index(body);
+            let result = profile_index(body, None);
             assert_eq!(result["error"]["code"], "memory_invalid_response");
             assert!(!result.to_string().contains("private"));
         }
@@ -4060,6 +4219,11 @@ mod tests {
         let server = MockServer::start().await;
         let client = MemoriaToolGateway::new(Some(server.uri()), Some("token".to_string()));
         for (op, args, field) in [
+            (
+                "remember",
+                json!({"memory_type":"profile","content":"only here","scope":"session"}),
+                "working",
+            ),
             ("forget", json!({"memory_id":"m1"}), "reason"),
             ("profile", json!({"query":"style"}), "recall"),
             ("profile", json!({"memory_type":"working"}), "recall"),
