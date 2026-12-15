@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 
 use astra_test_harness::case::{Case, expand_prompt_variants, matches_filter};
-use astra_test_harness::criteria::{Criterion, requires_session_capture};
+use astra_test_harness::criteria::Criterion;
 use astra_test_harness::digest::AstraCliDigestCollector;
 use astra_test_harness::exec::AstraCliExecutor;
 use astra_test_harness::judger::{
@@ -670,10 +670,8 @@ async fn run(args: Args) -> Result<()> {
 
     let session_loader =
         ScopedDiskSessionLoader::new(runner_identity.artifact_owner_scopes.clone());
-    let needs_session_capture = cases
-        .iter()
-        .any(|case| requires_session_capture(&case.criteria));
-    let session_mode = if args.capture_session || args.verbose || needs_session_capture {
+    // The runner loads criterion evidence per case and per step.
+    let session_mode = if args.capture_session || args.verbose {
         SessionCaptureMode::Always
     } else {
         SessionCaptureMode::OnDebugLog

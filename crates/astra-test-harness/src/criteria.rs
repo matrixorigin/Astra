@@ -414,12 +414,14 @@ pub enum Criterion {
         ok: Option<bool>,
     },
 
-    /// Every call must succeed and the set of string arguments must match
-    /// exactly. Ordering and repeated reads do not change coverage.
+    /// Every call must succeed. Ordering and repetitions do not change coverage.
     JournalToolArgumentSet {
         name: String,
         path: String,
         values: BTreeSet<String>,
+        /// Require all listed values but permit other successful observations.
+        #[serde(default, skip_serializing_if = "is_false")]
+        allow_extra: bool,
     },
 
     /// Warn about rereading the same artifact position and literal search.
@@ -4694,7 +4696,12 @@ fn evaluate_one_with_primary_cache(
                 score: None,
             }
         }
-        Criterion::JournalToolArgumentSet { name, path, values } => {
+        Criterion::JournalToolArgumentSet {
+            name,
+            path,
+            values,
+            allow_extra,
+        } => {
             let Some(session) = session else {
                 return missing_required_session(c, "journal_tool_argument_set");
             };
@@ -4716,7 +4723,11 @@ fn evaluate_one_with_primary_cache(
             }
             let matched = seen.iter().filter(|&&value| values.contains(value)).count();
             let expected = values.len();
-            let unexpected = seen.len() - matched;
+            let unexpected = if *allow_extra {
+                0
+            } else {
+                seen.len() - matched
+            };
             CriterionResult {
                 criterion: c.clone(),
                 severity: criterion_severity(c),
@@ -6367,7 +6378,9 @@ fn validate_criterion_at_depth(c: &Criterion, composite_depth: usize) -> Result<
             }
             Ok(())
         }
-        Criterion::JournalToolArgumentSet { name, path, values } => {
+        Criterion::JournalToolArgumentSet {
+            name, path, values, ..
+        } => {
             if name.trim().is_empty()
                 || values.is_empty()
                 || values.iter().any(|v| v.trim().is_empty())

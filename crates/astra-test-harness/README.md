@@ -642,7 +642,7 @@ focus without duplicating the whole scripted journey.
 | `journal_tool_success_ratio { min, min_calls, allowed_failures? }` | raw and expected-negative-adjusted typed tool success meet the minimum | journal |
 | `journal_tool_json { name, document, path, equals, where_match? }`| arguments, result, or bounded runtime metadata has the exact JSON-pointer value; optional `{ document, path, equals }` predicate constrains the same call | journal     |
 | `journal_tool_json_contains { name, document, path, contains, ok? }` | arguments, result, failure error, or bounded runtime metadata has a string at the JSON pointer containing the semantic marker; optional `ok` requires an executed call with that outcome | journal |
-| `journal_tool_argument_set { name, path, values }` | All calls must have an explicit `executed` disposition and succeed. The set of string arguments at the JSON pointer must equal `values`. Order and repetitions are immaterial. | journal |
+| `journal_tool_argument_set { name, path, values, allow_extra? }` | All calls must have an explicit `executed` disposition and succeed. The string arguments at the JSON pointer must cover `values`. Extra values fail unless `allow_extra: true`. Order and repetitions are immaterial. | journal |
 | `journal_tool_sequence { tools }` | durable tool calls contain the ordered lifecycle subsequence | journal |
 | `journal_tool_precedence { predecessor, successor }` | every durable successor call happens after its predecessor | journal |
 | `journal_artifact_consumed { producer, consumer }` | consumer used the exact session artifact advertised by a prior producer result | journal |
@@ -731,7 +731,9 @@ and `journal_tool_json` always fail without complete durable evidence. The JSON
 criterion parses `args_full`/`result_full` and applies an RFC 6901 pointer, so
 truncated previews and assistant self-reports cannot satisfy it.
 
-Enable capture by either:
+The runner automatically loads journal evidence for checks that require it.
+When only steps need journals, their scoped captures remain available to
+progress reporting. Additional capture can be enabled with either of the following.
 
 - `debug_log: true` on the case, or
 - `--capture-session` on the CLI (forces capture for every case).
@@ -1317,7 +1319,8 @@ time, provider attempts, input tokens and cache reads. Check ordinary-turn SQL
 separately in the Server trace. Missing counters are unknown. Fewer than three
 summary replacements fails the pressure requirement even with a correct answer.
 Each diagnostic step must read its own four files successfully within that run.
-The session-wide check also rejects other file paths. The handoff run must
+Revisiting another group’s files is allowed. The session-wide check rejects
+paths outside the twelve logs. The handoff run must
 recover session history and write the answer without reading files. Submission
 and writing must each occur once across the session.
 The ledger and JSON fixture check the original receipt, site, quota and latest

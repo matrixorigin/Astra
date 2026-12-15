@@ -661,6 +661,7 @@ impl<'a> SuiteRunner<'a> {
             outcome: outcome.clone(),
         }];
         let mut step_results: Vec<StepResult> = Vec::new();
+        let mut step_captures = Vec::new();
         let mut lifecycle_errors = Vec::new();
         if let Some(error) = &setup_error {
             lifecycle_errors.push(format!("setup command failed: {error}"));
@@ -761,8 +762,9 @@ impl<'a> SuiteRunner<'a> {
                 };
                 let step_started_at = chrono::Utc::now();
                 let step_outcome = self.executor.execute(&step_case, model).await;
+                let needs_journal = requires_session_capture(&step.criteria);
                 let step_session = if step_outcome.session_id == outcome.session_id
-                    && (requires_session_capture(&step.criteria)
+                    && (needs_journal
                         || (step_outcome.tool_calls_count > 0
                             && crate::criteria::requires_judger_evidence(&step.criteria)))
                     && let Some(run_id) = step_outcome.run_id.as_ref()
@@ -890,6 +892,11 @@ impl<'a> SuiteRunner<'a> {
                         .filter(|r| r.severity == CriterionSeverity::Hard)
                         .all(|r| r.passed);
 
+                // Keep the already scoped evidence for progress when no complete
+                // session is requested. Never reload a journal just for reporting.
+                if needs_journal && let Some(capture) = step_session {
+                    step_captures.push(capture);
+                }
                 step_results.push(StepResult {
                     step_index: idx as u32,
                     prompt: step.prompt.clone(),
@@ -1450,8 +1457,12 @@ impl<'a> SuiteRunner<'a> {
             steps: step_results,
             attempts,
             execution,
+            session_captures: if session.is_none() && cleanup_captures.is_empty() {
+                step_captures
+            } else {
+                cleanup_captures.into_values().collect()
+            },
             session,
-            session_captures: cleanup_captures.into_values().collect(),
             reproducer,
             digest,
             digest_error,
@@ -1998,7 +2009,34 @@ mod tests {
         exec.seed("passing", "m", outcome_ok("m", "answer", &[]));
         exec.seed("failing", "m", outcome_ok("m", "answer", &[]));
         let judger = FixedJudger { score: 1.0 };
-        let loader = NoopSessionLoader;
+        let mut step = outcome_ok("m", "answer", &["read_file"]);
+        step.run_id = Some("step-only".into());
+        let loader = FixedSessionLoader {
+            capture: SessionCapture {
+                session_id: step.session_id.clone().unwrap(),
+                events: vec![crate::session_capture::JournalEvent {
+                    event_type: "turn".into(),
+                    raw: serde_json::json!({
+                        "ts":"2099-01-01T00:00:00Z", "metadata":{"run_id":"step-only"},
+                        "tool_calls":[{"name":"read_file","tool_call_id":"r","ok":true,
+                            "disposition":"executed","args_full":{"path":"private-sentinel"}}]
+                    }),
+                }],
+                ..Default::default()
+            },
+        };
+        exec.seed("failing__step0", "m", step);
+        let mut failing = case_with("failing", vec![Criterion::ExitCode { code: 0 }]);
+        failing.steps.push(crate::case::CaseStep {
+            prompt: "private-sentinel".into(),
+            criteria: vec![Criterion::JournalToolOutcomeCount {
+                name: "read_file".into(),
+                ok: true,
+                min: 2,
+                max: 2,
+            }],
+            timeout_seconds: None,
+        });
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("progress.jsonl");
         let (tx, rx) = tokio::sync::broadcast::channel(64);
@@ -2015,27 +2053,30 @@ mod tests {
             digest_collector: None,
             runner_cfg: RunnerConfig::new("astra").with_fallback_models(vec!["m".into()]),
             no_judger: true,
-            session_mode: SessionCaptureMode::Never,
+            session_mode: SessionCaptureMode::OnDebugLog,
             suite_cfg: SuiteConfig::default(),
             dashboard_tx: Some(tx.clone()),
             run_id: "cli".into(),
             cancel_flag: Some(cancel.clone()),
         };
         let report = runner
-            .run_all(&[
-                case_with("passing", vec![]),
-                case_with(
-                    "failing",
-                    vec![Criterion::TextContains {
-                        needle: "private-sentinel".into(),
-                    }],
-                ),
-            ])
+            .run_all(&[case_with("passing", vec![]), failing])
             .await;
         tokio::task::yield_now().await;
         let prefix = std::fs::read_to_string(&path).unwrap();
         assert_eq!(prefix.matches("case_completed").count(), 2);
         assert!(!prefix.contains("private-sentinel"));
+        let failed = prefix
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["row"]["case"] == "failing")
+            .unwrap();
+        let check = &failed["row"]["steps"][0]["criteria"][0];
+        assert_eq!(check["passed"], false);
+        assert_eq!(
+            check["diagnostic"],
+            serde_json::json!({"kind":"count","min":2,"max":2,"actual":1})
+        );
         assert!(!prefix.contains("suite_completed"));
         tx.send(crate::dashboard::DashboardEvent::SuiteCompleted {
             run_id: "cli".into(),
@@ -5172,12 +5213,27 @@ mod tests {
         case.steps.truncate(3);
         case.criteria
             .retain(|c| matches!(c, Criterion::JournalToolArgumentSet { .. }));
-        for (groups, expected) in [
+        for (groups, expected_steps, global_pass) in [
             (
                 [vec![1, 2, 3, 4, 1], vec![5, 6, 7, 8], vec![9, 10, 11, 12]],
+                [true; 3],
                 true,
             ),
-            ([(1..=12).collect(), vec![1], vec![1]], false),
+            (
+                [vec![1, 2, 3, 4], vec![5, 6, 7, 8, 1], vec![9, 10, 11, 12]],
+                [true; 3],
+                true,
+            ),
+            (
+                [vec![1, 2, 3, 4], vec![5, 6, 7, 8, 13], vec![9, 10, 11, 12]],
+                [true; 3],
+                false,
+            ),
+            (
+                [(1..=12).collect(), vec![1], vec![1]],
+                [true, false, false],
+                true,
+            ),
         ] {
             let exec = FakeExecutor::new();
             let root = outcome_ok("m", "SUBMITTED", &[]);
@@ -5226,12 +5282,15 @@ mod tests {
             let runner = semantic_runner(&exec, &FixedJudger { score: 1.0 }, &loader);
             let report = runner.run_all(std::slice::from_ref(&case)).await;
             let run = &report.runs[0];
+            assert_eq!(
+                run.steps.iter().map(|s| s.passed).collect::<Vec<_>>(),
+                expected_steps
+            );
+            assert_eq!(run.criteria[0].passed, global_pass);
+            let expected = global_pass && expected_steps.into_iter().all(|passed| passed);
             assert_eq!(run.is_passed(), expected, "{:?}", run.outcome.stderr);
             if expected {
                 assert!(run.has_warnings);
-            } else {
-                assert_eq!(run.steps.len(), 3);
-                assert!(run.steps.iter().all(|s| !s.passed));
             }
         }
     }

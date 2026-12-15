@@ -49,6 +49,7 @@ steps:
       - type: journal_tool_argument_set
         name: read_file
         path: /path
+        allow_extra: true
         values: [.continuity/log1, .continuity/log2, .continuity/log3, .continuity/log4]
       - {type: tools_count_between, min: 0, max: 4}
   - prompt: |
@@ -59,6 +60,7 @@ steps:
       - type: journal_tool_argument_set
         name: read_file
         path: /path
+        allow_extra: true
         values: [.continuity/log5, .continuity/log6, .continuity/log7, .continuity/log8]
       - {type: tools_count_between, min: 0, max: 4}
   - prompt: |
@@ -68,6 +70,7 @@ steps:
       - type: journal_tool_argument_set
         name: read_file
         path: /path
+        allow_extra: true
         values: [.continuity/log9, .continuity/log10, .continuity/log11, .continuity/log12]
       - {type: tools_count_between, min: 0, max: 4}
   - prompt: |

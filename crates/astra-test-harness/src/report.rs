@@ -87,13 +87,11 @@ pub struct CaseRunReport {
     /// must remain auditable instead of replacing the first terminal outcome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptRecord>,
-    /// Optional session journal dump — only present when
-    /// `debug_log: true` on the case or `--capture-session` on the CLI.
+    /// Invocation-scoped journal for case-level evidence or requested capture.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub session: Option<SessionCapture>,
-    /// Complete journal captures for every root attempt owned by this run.
-    /// This archive survives destructive session cleanup, including retries
-    /// that received a different server session identity.
+    /// Root attempt journals archived before cleanup, or scoped step evidence
+    /// when the run has no case-level capture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_captures: Vec<SessionCapture>,
     /// Typed execution attribution derived from the captured journal. This
