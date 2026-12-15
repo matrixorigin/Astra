@@ -410,7 +410,7 @@ pub fn memory_result_id(m: &Value) -> Option<&str> {
         _ => return None,
     };
     validate_memory_id(id).ok()?;
-    (!id.contains(char::is_control)).then_some(id)
+    Some(id)
 }
 
 /// Validate the complete result before deduplication, previews or user actions.
@@ -564,12 +564,16 @@ impl From<&str> for MemoriaOperationError {
 /// A successful write must identify the durable memory it created or updated.
 /// HTTP success alone does not authorize cleanup or a claim of storage.
 pub fn confirmed_memory_id(response: &serde_json::Value) -> Result<String, String> {
-    let id = response
-        .get("memory_id")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| "memory backend did not return a valid memory_id receipt".to_string())?;
-    validate_memory_id(id)?;
-    Ok(id.to_string())
+    if response
+        .get("is_active")
+        .is_some_and(|active| active != true)
+    {
+        return Err("memory backend did not confirm an active record".into());
+    }
+    memory_result_id(response)
+        .filter(|_| response.get("memory_id").is_some())
+        .map(str::to_owned)
+        .ok_or_else(|| "memory backend did not return a valid memory_id receipt".to_string())
 }
 
 pub struct ExactPurgeOutcome {
@@ -653,9 +657,14 @@ pub fn valid_list_cursor(cursor: &str) -> bool {
     cursor.len() == 32 && cursor.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Memoria uses the last returned ID as the exclusive continuation cursor.
+pub fn valid_next_cursor(next: &str, current: Option<&str>, last_id: Option<&str>) -> bool {
+    valid_list_cursor(next) && Some(next) == last_id && Some(next) != current
+}
+
 /// Validate a receipt returned by any transport, including non-HTTP ports.
 pub fn validate_memory_id(id: &str) -> Result<(), String> {
-    if matches!(id, "" | "." | "..") || id.trim() != id {
+    if matches!(id, "" | "." | "..") || id.trim() != id || id.contains(char::is_control) {
         return Err("memory backend did not return a valid memory_id receipt".into());
     }
     Ok(())
@@ -1231,6 +1240,10 @@ mod tests {
             json!({"memory_id": " id"}),
             json!({"memory_id": "."}),
             json!({"memory_id": ".."}),
+            json!({"memory_id": "a\nb"}),
+            json!({"id": "alias-only"}),
+            json!({"memory_id": "a", "id": "b"}),
+            json!({"memory_id": "a", "is_active": false}),
         ] {
             assert!(confirmed_memory_id(&response).is_err(), "{response}");
         }

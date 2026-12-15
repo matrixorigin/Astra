@@ -153,11 +153,7 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
     }
     let next = match page.get("next_cursor") {
         Some(Value::Null) => None,
-        Some(Value::String(id))
-            if astra_memoria::valid_list_cursor(id) && Some(id.as_str()) != cursor =>
-        {
-            Some(id.clone())
-        }
+        Some(Value::String(id)) => Some(id.clone()),
         _ => return invalid(),
     };
     let Some(rows) = page["items"].as_array_mut() else {
@@ -166,7 +162,11 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
     if rows.len() > PROFILE_INDEX_LIMIT
         || !valid_tool_rows(rows)
         || next.as_ref().is_some_and(|id| {
-            rows.last().and_then(|row| row["memory_id"].as_str()) != Some(id.as_str())
+            !astra_memoria::valid_next_cursor(
+                id,
+                cursor,
+                rows.last().and_then(astra_memoria::memory_result_id),
+            )
         })
     {
         return invalid();
@@ -369,13 +369,20 @@ fn memory_status_counts_toward_circuit(status: reqwest::StatusCode) -> bool {
         )
 }
 
-/// A store can supersede a near duplicate without returning the old ID.
+/// Reflection can run a store on the server. Even when the tool requests
+/// candidates, a stale backend may run its default synthesis instead.
 pub fn changes_memory_records(operation: &str) -> bool {
-    matches!(operation, "remember" | "update" | "forget")
+    matches!(operation, "remember" | "update" | "forget" | "reflect")
 }
 
 pub fn memory_operation_requires_write(operation: &str) -> bool {
-    changes_memory_records(operation) || matches!(operation, "reflect" | "feedback")
+    changes_memory_records(operation) || operation == "feedback"
+}
+
+/// Only these Memoria write responses have defined receipt semantics.
+/// Accepted means pending. The operation still has to validate its own body.
+pub fn valid_memory_write_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 200 | 201 | 202 | 204)
 }
 
 fn snapshot_transport_error(error: reqwest::Error) -> String {
@@ -398,7 +405,7 @@ fn memory_receipt_status(
 ) -> Result<&'static str, &'static str> {
     // Management operations have no tool action and may be skipped or degraded.
     let management = tool_operation.is_none();
-    if !response.is_object() {
+    if !valid_memory_write_status(http_status) || !response.is_object() {
         return Err(INVALID_MEMORY_WRITE_RECEIPT);
     }
     if response
@@ -494,12 +501,13 @@ pub fn memory_write_receipt(
     http_status: reqwest::StatusCode,
     body: &str,
 ) -> Option<Value> {
-    if !memory_operation_requires_write(operation)
-        || (operation == "reflect" && http_status != reqwest::StatusCode::ACCEPTED)
-    {
+    if !memory_operation_requires_write(operation) {
         return None;
     }
     let invalid = || unknown_write(operation);
+    if operation == "reflect" && http_status != reqwest::StatusCode::ACCEPTED {
+        return (http_status != reqwest::StatusCode::OK).then(invalid);
+    }
     let Ok(response) = serde_json::from_str::<Value>(body) else {
         return Some(invalid());
     };
@@ -1431,7 +1439,11 @@ impl MemoriaToolGateway {
             }
             return format_memory_http_error(op, args, status, &text);
         }
-        if !memory_operation_requires_write(op) && status != reqwest::StatusCode::OK {
+        if memory_operation_requires_write(op) {
+            if !valid_memory_write_status(status) {
+                return unknown_write(op).to_string();
+            }
+        } else if status != reqwest::StatusCode::OK {
             return invalid_read(op).to_string();
         }
         if op == "profile" {
@@ -1734,9 +1746,7 @@ impl MemoriaToolGateway {
     /// The LLM only ever sees v2 verbs: `remember`, `recall`, `expand`,
     /// `forget`, `update`, `reflect`, `profile`, `feedback`.
     /// Runtime translates each to the v1 endpoint with the appropriate
-    /// body shape. Some richer semantics (`expand` detail levels and
-    /// `reflect` candidate synthesis) are synthesized client-side on top of
-    /// what v1 exposes — see per-verb comments.
+    /// body shape. Reflection requests candidates for the calling model.
     ///
     /// Returns `(endpoint, payload, method)`. An empty `endpoint` signals
     /// "client-side only, return `payload` verbatim as the tool output"
@@ -2052,16 +2062,9 @@ impl MemoriaToolGateway {
             }
             // ── reflect → v1 reflect (`POST /v1/reflect`) ────────────────
             "reflect" => {
-                let mut pl = json!({});
-                if let Some(force) = args.get("force").and_then(Value::as_bool) {
-                    pl["force"] = json!(force);
-                }
-                if let Some(mode) = args.get("mode").and_then(Value::as_str) {
-                    pl["mode"] = json!(mode);
-                }
-                if let Some(limit) = args.get("limit").and_then(Value::as_i64) {
-                    pl["limit"] = json!(limit);
-                }
+                // Let the calling model decide what to save. Memoria's default
+                // mode can invoke another model and silently replace notes.
+                let mut pl = json!({"mode":"candidates"});
                 inject_identity(&mut pl);
                 (format!("{base}/v1/reflect"), pl, HttpMethod::Post)
             }
@@ -2361,15 +2364,6 @@ pub async fn memoria_branch_diff(name: &str) -> Result<String, String> {
 }
 pub async fn memoria_branches_list() -> Result<String, String> {
     memoria_cloud_request(HttpMethod::Get, "/v1/branches", 5, None).await
-}
-pub async fn memoria_reflect() -> Result<String, String> {
-    memoria_cloud_request(
-        HttpMethod::Post,
-        "/v1/reflect",
-        15,
-        Some(json!({"mode": "auto"})),
-    )
-    .await
 }
 pub async fn memoria_health() -> Result<String, String> {
     memoria_cloud_request(HttpMethod::Get, "/v1/health/analyze", 5, None).await
@@ -2815,6 +2809,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/reflect"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"mode":"candidates"}),
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "candidates":[{"memories":[{"content":"PRIVATE-EXISTING-FACT"}]}]
             })))
@@ -2842,7 +2839,20 @@ mod tests {
                 after_snapshot: None,
             });
             let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
-            let output = gateway.call("reflect", &json!({"mode":"candidates"})).await;
+            let sibling = "before-reflection";
+            MemoriaToolGateway::record_recall_for_producer(
+                sibling,
+                Some(sibling),
+                "test",
+                1,
+                vec!["prior".into()],
+            );
+            let output = gateway.call("reflect", &json!({"user_id":sibling})).await;
+            assert_eq!(
+                MemoriaToolGateway::latest_recall(sibling).is_none(),
+                allowed
+            );
+            MemoriaToolGateway::reset_session_process_state(sibling);
             assert_eq!(memoria_output_is_error(&output), !allowed);
             assert_eq!(output.contains("PRIVATE-EXISTING-FACT"), allowed);
             assert_eq!(
@@ -4341,6 +4351,9 @@ mod tests {
                 "remember",
                 json!({"status":"completed","memory_id":"A","success":false}),
             ),
+            ("remember", json!({"memory_id":"A","is_active":false})),
+            ("update", json!({"memory_id":"B","is_active":false})),
+            ("remember", json!({"memory_id":"A","id":"B"})),
             ("remember", json!({"status":"partial"})),
             ("remember", json!({"memory_id":"A","skipped":true})),
             ("update", json!({"status":"deleted","memory_id":"B"})),
@@ -4367,8 +4380,18 @@ mod tests {
     }
 
     #[test]
-    fn accepted_writes_are_nonterminal_on_direct_and_proxy_receipts() {
+    fn partial_and_accepted_http_responses_never_confirm_writes() {
         for op in ["remember", "update", "forget", "feedback", "reflect"] {
+            let body = json!({"memory_id":"m", "purged":1});
+            assert_eq!(
+                memory_write_receipt(
+                    op,
+                    &json!({"memory_id":"m"}),
+                    reqwest::StatusCode::PARTIAL_CONTENT,
+                    &body.to_string()
+                ),
+                Some(unknown_write(op))
+            );
             let status = reqwest::StatusCode::ACCEPTED;
             assert_eq!(
                 MemoriaToolGateway::empty_success_response(op, status),

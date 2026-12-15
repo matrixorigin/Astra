@@ -126,7 +126,6 @@ impl HttpMemoriaPort {
         let mut seen = std::collections::HashSet::new();
         for memory_type in requested_types {
             let mut cursor: Option<String> = None;
-            let mut seen_cursors = std::collections::HashSet::new();
             loop {
                 let remaining = top_k - memories.len();
                 if remaining == 0 {
@@ -164,10 +163,11 @@ impl HttpMemoriaPort {
                     Some(Value::Null) => None,
                     None => None,
                     Some(Value::String(next))
-                        if next.len() == 32
-                            && next.bytes().all(|byte| byte.is_ascii_hexdigit())
-                            && page.last().is_some_and(|memory| memory.memory_id == *next)
-                            && seen_cursors.insert(next.clone()) =>
+                        if astra_memoria::valid_next_cursor(
+                            next,
+                            cursor.as_deref(),
+                            page.last().map(|memory| memory.memory_id.as_str()),
+                        ) =>
                     {
                         Some(next.clone())
                     }
@@ -184,6 +184,8 @@ impl HttpMemoriaPort {
                                 .into(),
                         );
                     }
+                    // Every cursor is the last ID of its page, so this also
+                    // catches longer cursor cycles without a second set.
                     if !seen.insert(memory.memory_id.clone()) {
                         return Err("Memoria typed list repeated a memory across pages".into());
                     }

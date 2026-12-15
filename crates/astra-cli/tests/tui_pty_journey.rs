@@ -3372,6 +3372,22 @@ async fn memory_empty_pages_keep_actions_and_distinguish_service_failure() {
         assert!(!screen.contains("unexpected long-term note"));
         assert!(!screen.contains("Memory — 1 result"));
     }
+    {
+        let cursor = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let _repeat = Mock::given(method("GET"))
+            .and(path("/memory/list"))
+            .and(wiremock::matchers::query_param("cursor", cursor))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "items":[{"memory_id":cursor,"content":"repeated note"}], "next_cursor":cursor
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        astra.paste_and_submit(&format!("/memory list --cursor {cursor}"));
+        astra.wait_for("inconsistent page", UI_TRANSITION_TIMEOUT);
+        let screen = astra.current_screen();
+        assert!(!screen.contains("Next page") && !screen.contains("repeated note"));
+    }
     astra.paste_and_submit("/memory search missing");
     astra.wait_for("No matching memories", UI_TRANSITION_TIMEOUT);
     astra.wait_for("All memories", UI_TRANSITION_TIMEOUT);

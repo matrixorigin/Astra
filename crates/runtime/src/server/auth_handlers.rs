@@ -408,7 +408,18 @@ async fn memory_proxy_call_for_user(
     {
         return Ok(Json(Value::Null));
     }
-    if !requires_write {
+    if requires_write {
+        require_memory_write_status(status)?;
+        if matches!(operation, MemoryAction::Remember | MemoryAction::Update)
+            && response.get("memory_id").is_some()
+            && astra_memoria::confirmed_memory_id(&response).is_err()
+        {
+            return Err(error_response(
+                StatusCode::BAD_GATEWAY,
+                "Memory service returned an invalid record receipt",
+            ));
+        }
+    } else {
         require_completed_memory_read(status, &response)?;
     }
     if write_only || (requires_write && status == StatusCode::ACCEPTED) {
@@ -1239,6 +1250,18 @@ pub(super) async fn memory_proxy_reflect_handler(
     .await
 }
 
+fn require_memory_write_status(
+    status: StatusCode,
+) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if !astra_tools::memoria::valid_memory_write_status(status) {
+        return Err(error_response(
+            StatusCode::BAD_GATEWAY,
+            "Memory service did not confirm the write",
+        ));
+    }
+    Ok(())
+}
+
 // The proxy returns JSON with HTTP 200. Do not erase a pending or partial
 // upstream status, or let a typed client discard a negative envelope.
 fn require_completed_memory_read(
@@ -1300,7 +1323,9 @@ async fn memoria_management_proxy_call(
         );
         map_memoria_forward_error(MemoriaForwardError::Backend(error))
     })?;
-    if !requires_write && endpoint == "/v1/memories" {
+    if requires_write {
+        require_memory_write_status(status)?;
+    } else if endpoint == "/v1/memories" {
         require_completed_memory_read(status, &response)?;
     }
     Ok(Json(if authority.write_only() {
@@ -1808,7 +1833,9 @@ mod tests {
     }
 
     #[test]
-    fn memory_proxy_does_not_turn_incomplete_reads_into_success() {
+    fn memory_proxy_does_not_turn_incomplete_responses_into_success() {
+        assert!(super::require_memory_write_status(StatusCode::PARTIAL_CONTENT).is_err());
+        assert!(super::require_memory_write_status(StatusCode::CREATED).is_ok());
         let page = json!({"items":[], "next_cursor":null});
         assert!(require_completed_memory_read(StatusCode::OK, &page).is_ok());
         for status in [StatusCode::ACCEPTED, StatusCode::PARTIAL_CONTENT] {

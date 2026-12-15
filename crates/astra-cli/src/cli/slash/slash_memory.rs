@@ -137,8 +137,8 @@ pub(crate) async fn forget_memory(
             crate::cli::cli_config::cli_utils::read_api_error(status.as_u16(), &body)
         ));
     }
-    if status == reqwest::StatusCode::ACCEPTED {
-        return Err("Memory deletion was not confirmed: purge request accepted.".into());
+    if status != reqwest::StatusCode::OK {
+        return Err(format!("Memory deletion was not confirmed: {status}."));
     }
     confirmed_memory_purge_notice(&body, memory_id)
 }
@@ -164,6 +164,17 @@ pub(crate) async fn load_memory_list(
         })?;
     if !astra_memoria::usable_read(&page.metadata) {
         return Err("Memory list was not confirmed. Refresh before continuing.".into());
+    }
+    if page.items.len() > args.limit as usize
+        || page.next_cursor.as_deref().is_some_and(|next| {
+            !astra_memoria::valid_next_cursor(
+                next,
+                args.cursor.as_deref(),
+                page.items.last().and_then(memory_result_id),
+            )
+        })
+    {
+        return Err("Memory list returned an inconsistent page. Run /memory to refresh.".into());
     }
     validate_memory_rows(&page.items, args.memory_type.as_deref())?;
     Ok(page)

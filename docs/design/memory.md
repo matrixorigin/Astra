@@ -180,7 +180,10 @@ When preferences matter but there is no specific search term, the model can
 request `profile`. One authorized list read returns up to five profile IDs and
 96-character excerpts. A partial page includes `has_more` and `next_cursor`.
 Use `profile` with that cursor only when another page is needed. Each page
-checks the current read grant. The cursor must match the last returned ID.
+checks the current read grant. For profile, CLI lists and paged compaction
+reads, a continuation cursor must be a 32-digit hexadecimal ID matching
+the final record and must differ from the requested cursor. An inconsistent
+page cannot offer another page or a deletion action.
 The opening hint mentions continuation only on that entry. Neither path
 follows a cursor automatically. For a known topic use typed recall with the
 project and topic in the query, then expand the relevant IDs. Project names
@@ -215,10 +218,11 @@ Explicit IDs must match exactly, including whitespace.
 After the safety snapshot, the tool rechecks the selection and its IDs in the
 same critical section that retires affected selections. Corrections and deletes
 via the tool or HTTP proxy retire matching selections across the owner's
-sessions in this process at dispatch. Query mutations, rollbacks and branch changes
-retire all of the owner's selections. So does saving a note, since Memoria may
-replace a similar record without reporting its previous ID. Creating a safety
-snapshot preserves selections. Reads overlapping a write for the same owner still return content
+sessions in this process at dispatch. Query mutations, rollbacks, branch changes,
+saves and reflection retire all of the owner's selections. Memoria can replace
+a similar note without reporting its previous ID, including during automatic
+reflection. Creating a safety snapshot preserves selections.
+Reads overlapping a write for the same owner still return content
 but cannot publish a deletion selection. New reads can publish one after the
 last overlapping write finishes or is cancelled. A lost, malformed or
 incomplete write receipt leaves the outcome unknown, even when the service
@@ -311,8 +315,10 @@ workspace or grant fails closed before UC/Memoria access.
 MOI decides `memory.read` and `memory.write` independently through current
 workspace IAM. The grant is `none`, `read_only`, `write_only` or `read_write`;
 write permission alone never enables reads, and read permission alone never
-enables memory writes or maintenance. Reflection also requires both grants because candidate responses can contain
-existing memory content. The canonical port resolves this compound requirement;
+enables memory writes or maintenance. The model's memory tool requests
+`mode=candidates` for `reflect` so the model can decide whether to save anything.
+The HTTP reflection endpoint also supports backend synthesis. Both paths
+require both grants because candidates can contain existing memory content. The canonical port resolves this compound requirement;
 MOI checks both grants against one fresh workspace/identity resolution. Generic
 ports must return matching backend/owner identities for their read/write checks.
 
@@ -324,8 +330,9 @@ purge counts, newly created snapshot/feedback identifiers and bounded status
 categories. Backend warning text is replaced by a local purge warning, and
 mutation HTTP errors retain their structured status/remediation without the
 upstream body. Pending/partial statuses remain distinguishable from completed
-writes. Empty success responses retain their existing operation semantics;
-`remember` still requires an exact nonempty memory ID. This projection is shared
+writes. HTTP 206 cannot confirm a mutation, even with a success body.
+Completed stores and corrections require an exact, unambiguous memory ID
+and cannot return an inactive record. This projection is shared
 by direct and Server-proxy tools for every grant; it adds no read request or
 authorization lookup. Reading a resulting record requires a separate authorized
 read operation. Reflection remains the compound read/write operation above.
