@@ -510,6 +510,16 @@ pub fn memory_write_receipt(
     http_status: reqwest::StatusCode,
     body: &str,
 ) -> Option<Value> {
+    project_write_receipt(operation, args, http_status, body, false)
+}
+
+fn project_write_receipt(
+    operation: &str,
+    args: &Value,
+    http_status: reqwest::StatusCode,
+    body: &str,
+    from_astra_proxy: bool,
+) -> Option<Value> {
     if !memory_operation_requires_write(operation)
         || (operation == "reflect" && http_status != reqwest::StatusCode::ACCEPTED)
     {
@@ -532,6 +542,20 @@ pub fn memory_write_receipt(
             Err(error) => return Some(json!({"error":error})),
         };
         receipt["memory_id"] = json!(id);
+        // A deduplicated store can return an existing ID. Only a fresh
+        // store response bound to the caller's session proves creation.
+        if operation == "remember"
+            && status == "completed"
+            && let Some(session) = args["session_id"].as_str().filter(|s| !s.is_empty())
+            && ((response["session_id"] == session
+                && response.get("created_at").is_some_and(Value::is_null)
+                && response.get("retrieval_score").is_some_and(Value::is_null))
+                || (from_astra_proxy
+                    && response["status"] == "completed"
+                    && response["created_in_session"] == true))
+        {
+            receipt["created_in_session"] = json!(true);
+        }
         if operation == "update"
             && status == "completed"
             && let Some(previous) = args["memory_id"].as_str()
@@ -1475,8 +1499,19 @@ impl MemoriaToolGateway {
         if text.trim().is_empty() {
             return Self::empty_success_response(op, args, status).to_string();
         }
-        let mut raw_text = memory_write_receipt(op, args, status, &text)
-            .map(|receipt| receipt.to_string())
+        let from_astra_proxy =
+            tool_transport.is_none() && self.cloud_base.is_some() && self.cloud_token.is_some();
+        let mut raw_text = project_write_receipt(op, args, status, &text, from_astra_proxy)
+            .map(|receipt| {
+                if op == "update"
+                    && receipt["status"] == "completed"
+                    && let Some(session) = args["session_id"].as_str()
+                {
+                    astra_memoria::memoria_runtime_state()
+                        .acknowledge_correction(session, args["memory_id"].as_str());
+                }
+                receipt.to_string()
+            })
             .unwrap_or(text);
 
         // Validate the complete response before reconciliation can deduplicate
@@ -3659,8 +3694,9 @@ mod tests {
                     "/memory/store" => {
                         let row = json!({"memory_type":body()["memory_type"],"content":body()["content"],"memory_id":"first"});
                         assert!(note.replace(row).is_none());
-                        json!({"memory_id":"first"})
+                        json!({"memory_id":"first","session_id":body()["session_id"],"created_at":null,"retrieval_score":null})
                     }
+                    "/memory/retrieve" => json!([note.as_ref().unwrap(), {"memory_id":"other","content":"unrelated"}]),
                     "/memory/list" => json!({"items":note.iter().collect::<Vec<_>>(),"next_cursor":null}),
                     "/memory/expand/first" => note.clone().unwrap(),
                     "/memory/snapshots" => json!({}),
@@ -3699,6 +3735,7 @@ mod tests {
         )
         .await;
         assert_eq!(saved["status"], "completed");
+        assert_eq!(saved["created_in_session"], true);
         let index = call("b", "profile", json!({})).await;
         let preview = &index["items"][0];
         assert_eq!(preview["memory_id"], saved["memory_id"]);
@@ -3706,7 +3743,14 @@ mod tests {
         assert_ne!(preview["content"], fact);
         let full = call("b", "expand", json!({"memory_id":preview["memory_id"]})).await;
         assert_eq!(full["content"], fact);
+        call("b", "recall", json!({"query":"review"})).await;
+        let selection = MemoriaToolGateway::latest_recall("b").unwrap();
+        assert_eq!(selection.memory_ids, ["first", "other"]);
         let revised = call("b","update",json!({"memory_id":full["memory_id"], "content":"Astra review: include scope", "reason":"user correction"})).await;
+        assert!(MemoriaToolGateway::latest_selection_context("b").is_none());
+        let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
+        let stale = gateway.call("forget", &json!({"session_id":"b","selection_id":selection.selection_id(),"reason":"selected"})).await;
+        assert!(stale.contains("no longer available"), "{stale}");
         let index = call("c", "profile", json!({})).await;
         assert_eq!(
             index["items"],
@@ -4451,6 +4495,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_only_proxy_preserves_creation_proof_without_trusting_backend_flags() {
+        let server = MockServer::start().await;
+        let args = json!({"session_id":"current","content":"Synthetic note"});
+        for (raw, fresh) in [
+            (
+                json!({"session_id":"current","created_at":null,"retrieval_score":null,"memory_id":"note"}),
+                true,
+            ),
+            (
+                json!({"status":"completed","memory_id":"note","created_in_session":true}),
+                false,
+            ),
+        ] {
+            let projected = memory_write_receipt(
+                "remember",
+                &args,
+                reqwest::StatusCode::CREATED,
+                &raw.to_string(),
+            )
+            .unwrap();
+            assert_eq!(projected.get("created_in_session").is_some(), fresh);
+            let _mock = Mock::given(method("POST"))
+                .and(path("/memory/store"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&projected))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let gateway = MemoriaToolGateway::new(Some(server.uri()), Some("scoped".into()));
+            let output = gateway.call("remember", &args).await;
+            assert_eq!(serde_json::from_str::<Value>(&output).unwrap(), projected);
+        }
+    }
+
+    #[tokio::test]
     async fn remember_requires_a_confirmed_http_write_receipt() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -4463,6 +4541,9 @@ mod tests {
             "not-json",
             r#"{"error":null}"#,
             r#"{"memory_id":"mem-ok"}"#,
+            r#"{"memory_id":"mem-ok","session_id":"other","created_at":null,"retrieval_score":null}"#,
+            r#"{"memory_id":"mem-ok","session_id":"current","created_at":"2026-01-01","retrieval_score":null}"#,
+            r#"{"memory_id":"mem-ok","session_id":"current","created_in_session":true}"#,
         ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
@@ -4477,14 +4558,14 @@ mod tests {
                     "remember",
                     &json!({
                         "content": "A durable preference for small focused changes",
-                        "memory_type": "semantic"
+                        "memory_type": "semantic", "session_id":"current"
                     }),
                     Duration::from_secs(1),
                 )
                 .await;
             let response: Value = serde_json::from_str(&output).unwrap();
             if body.contains("mem-ok") {
-                assert_eq!(response["memory_id"], "mem-ok");
+                assert_eq!(response, json!({"status":"completed","memory_id":"mem-ok"}));
             } else {
                 assert!(
                     response.get("error").is_some(),

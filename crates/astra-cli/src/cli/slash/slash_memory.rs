@@ -314,6 +314,9 @@ pub(crate) fn memory_preview(m: &serde_json::Value) -> (String, String) {
         .collect::<String>()
         .replace(char::is_control, " ");
     let mut info = vec![];
+    if let Some(entry) = entry {
+        info.push(format!("{}/{}", entry.ns, entry.status).replace(char::is_control, ""));
+    }
     for (key, value) in memory_metadata(m) {
         match key {
             "type" => info.push(value),

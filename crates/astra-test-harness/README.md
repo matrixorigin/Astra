@@ -329,7 +329,7 @@ requiring an obsolete hard-coded provider version.
 | `work_two_step_execution_journey` | Durable Work establishment, execution and settlement |
 | `memory_preference_lookup` | Successful recall by project name across sessions, no session-only lookup or memory writes |
 | `memory_one_turn_exception` | Apply a temporary exception and restore the conversation preference without memory calls |
-| `memory_organize` | Two successive `/memory organize` steps use the interactive prompt. A confirmed fact must survive without new writes until explicit deletion by its original ID. |
+| `memory_organize` | Two successive `/memory organize` steps use the interactive prompt. A confirmed creation must survive without further writes. Only harness cleanup deletes the verified ID. |
 | `memory_full_lifecycle` | Save a working memory, recall it in session and forget the exact saved ID |
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
 

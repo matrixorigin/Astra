@@ -131,7 +131,7 @@ pub struct Case {
     /// Remove only memory records that this case demonstrably created.
     ///
     /// The harness derives exact IDs from the case session's structured
-    /// `ToolCallCompleted` events, then invokes the normal authenticated
+    /// executed round receipts, then invokes the normal authenticated
     /// `astra memory forget` command. This deliberately avoids broad topic
     /// purges and avoids a separate privileged Memoria credential.
     #[serde(default)]

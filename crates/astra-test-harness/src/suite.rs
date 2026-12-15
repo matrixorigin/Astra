@@ -1350,11 +1350,13 @@ impl<'a> SuiteRunner<'a> {
             },
             None => true,
         };
-        cleanup_errors.extend(
-            self.cleanup_session_owned_memories(case, session.as_ref())
-                .await,
-        );
-        if cleanup_enabled {
+        let memory_errors = self
+            .cleanup_session_owned_memories(case, session.as_ref())
+            .await;
+        let memory_cleanup_complete = memory_errors.is_empty();
+        cleanup_errors.extend(memory_errors);
+        // Retain the evidence for manual reconciliation on an uncertain write.
+        if cleanup_enabled && memory_cleanup_complete {
             // Archive/capture evaluation has completed and `CaseRunReport`
             // owns the parsed evidence before any exact root session is
             // deleted. Follow-up identities are validated above but are never
@@ -1511,18 +1513,17 @@ impl<'a> SuiteRunner<'a> {
                 case.name
             )];
         };
-        if session.skipped_lines != 0
-            || session.dropped_lines != 0
-            || session.has_integrity_errors()
-        {
-            return vec![format!(
-                "memory cleanup unavailable for case={}: session capture is incomplete (skipped_lines={}, dropped_lines={}, integrity_errors={})",
-                case.name, session.skipped_lines, session.dropped_lines, session.integrity_errors
-            )];
-        }
-
+        let ids = match session.created_memory_ids() {
+            Ok(ids) => ids,
+            Err(error) => {
+                return vec![format!(
+                    "memory cleanup unavailable for case={}: {error}",
+                    case.name
+                )];
+            }
+        };
         let mut errors = Vec::new();
-        for memory_id in session.created_memory_ids() {
+        for memory_id in ids {
             let mut command = tokio::process::Command::new(&self.runner_cfg.astra_bin);
             if let Some(profile) = &self.runner_cfg.profile {
                 command.arg("--profile").arg(profile);
@@ -3746,7 +3747,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_cleanup_uses_only_the_current_sessions_store_record() {
+    async fn memory_cleanup_removes_only_the_confirmed_creation_after_a_followup_timeout() {
         use crate::test_support::write_executable_shim;
         use tempfile::tempdir;
 
@@ -3755,14 +3756,18 @@ mod tests {
         let shim = dir.path().join("astra-cleanup-shim");
         write_executable_shim(
             &shim,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", marker.display()),
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n", marker.display()),
         )
         .unwrap();
 
         let exec = FakeExecutor::new();
         exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+        let mut timeout = negative_outcome("timeout");
+        timeout.exit_code = 124;
+        timeout.session_id = None;
+        exec.seed("cleanup__step0", "m", timeout);
         let judger = FixedJudger { score: 1.0 };
-        struct StoreLoader;
+        struct StoreLoader(&'static str);
         impl SessionLoader for StoreLoader {
             fn load(&self, session_id: &str) -> Option<SessionCapture> {
                 Some(SessionCapture {
@@ -3772,23 +3777,22 @@ mod tests {
                     dropped_lines: 0,
                     integrity_errors: 0,
                     events: vec![crate::session_capture::JournalEvent {
-                        event_type: "ToolCallCompleted".into(),
+                        event_type: "llm_round".into(),
                         raw: serde_json::json!({
-                            "ts": chrono::Utc::now().to_rfc3339(),
-                            "metadata": {"run_id": "run-test"},
-                            "payload": {
-                            "tool_name": "memory", "is_error": false,
-                            "output": format!(
-                                r#"{{"memory_id":"created-by-case","session_id":"{}","created_at":null,"retrieval_score":null}}"#,
-                                session_id
-                            )
-                        }}),
+                            "ts": chrono::Utc::now().to_rfc3339(), "turn":1, "round":0,
+                            "producer_scope":{"run_id":"run-test"},
+                            "tool_calls":[{
+                                "name":"memory","tool_call_id":"save","round":0,"ok":true,"disposition":self.0,
+                                "args_full":r#"{"action":"remember"}"#,
+                                "result_full":r#"{"status":"completed","memory_id":"created-by-case","created_in_session":true}"#
+                            }]
+                        }),
                     }],
                 })
             }
         }
-        let loader = StoreLoader;
-        let runner = SuiteRunner {
+        let loader = StoreLoader("executed");
+        let mut runner = SuiteRunner {
             executor: &exec,
             judger: &judger,
             session_loader: &loader,
@@ -3803,9 +3807,31 @@ mod tests {
         };
         let mut case = case_with("cleanup", vec![]);
         case.cleanup_memory_records = true;
+        case.steps.push(crate::case::CaseStep {
+            prompt: "/memory organize".into(),
+            criteria: vec![],
+            timeout_seconds: None,
+        });
 
-        let report = runner.run_all(&[case]).await;
-        assert!(report.runs[0].is_passed(), "{:#?}", report.runs[0]);
+        let report = runner.run_all(std::slice::from_ref(&case)).await;
+        assert_eq!(report.runs[0].steps[0].outcome.exit_code, 124);
+        assert!(
+            report.runs[0].cleanup_errors.is_empty(),
+            "{:#?}",
+            report.runs[0]
+        );
+        // An indeterminate write cannot authorize either memory or session deletion.
+        case.steps.clear();
+        exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+        runner.runner_cfg.cleanup_created_sessions = true;
+        runner.session_loader = &StoreLoader("unknown");
+        let uncertain = runner.run_all(&[case]).await;
+        assert!(
+            uncertain.runs[0]
+                .cleanup_errors
+                .iter()
+                .any(|error| error.contains("memory mutation outcome unknown"))
+        );
         assert_eq!(
             std::fs::read_to_string(marker).unwrap(),
             "memory\nforget\ncreated-by-case\n--reason\nAstra harness cleanup for case cleanup\n"

@@ -406,6 +406,14 @@ async fn memory_proxy_call_for_user(
         return Ok(Json(receipt));
     }
 
+    // Only the proxy's write-only projection may attest to a new store.
+    // A read-enabled client verifies fresh-store evidence on the raw row.
+    if operation == MemoryAction::Remember
+        && let Some(row) = response.as_object_mut()
+    {
+        row.remove("created_in_session");
+    }
+
     if let Some(scope) = strict_validation_scope.as_ref() {
         if let Err(error) = astra_memoria::validate_strict_recall_payload(&response, scope) {
             tracing::error!(

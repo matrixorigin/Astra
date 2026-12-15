@@ -1020,6 +1020,34 @@ impl MemoriaRuntimeState {
         state.latest_recall.clone()
     }
 
+    /// A correction must never silently retarget an earlier selection. A
+    /// query-based correction has no proven previous ID, so retire any selection.
+    pub fn acknowledge_correction(&self, session_id: &str, previous: Option<&str>) {
+        let Some(key) = Self::session_key(session_id) else {
+            return;
+        };
+        let Ok(mut sessions) = self.sessions.write() else {
+            return;
+        };
+        let Some(state) = sessions.get_mut(key) else {
+            return;
+        };
+        // A recall started before the write may still return the old version.
+        state.active_recall_token = None;
+        if let Some(id) = previous {
+            state.seen.remove(id);
+            state.seen_order.retain(|seen| seen != id);
+            if !state
+                .latest_recall
+                .as_ref()
+                .is_some_and(|r| r.memory_ids.iter().any(|seen| seen == id))
+            {
+                return;
+            }
+        }
+        state.latest_recall = None;
+    }
+
     /// Remove identities after a producer-confirmed mutation receipt. This
     /// prevents a completed selection from being offered again while leaving
     /// unresolved identities available for an explicit retry or inspection.
@@ -1485,6 +1513,23 @@ mod tests {
 
         state.acknowledge_removed("s", ["m2".to_string()]);
         assert!(state.latest_recall("s").is_none());
+    }
+
+    #[test]
+    fn correction_retires_stale_and_inflight_selections_only_in_its_session() {
+        let state = MemoriaRuntimeState::default();
+        for session in ["s", "other"] {
+            state.record_recall_for_producer(session, None, "test", 1, vec!["a".into()]);
+        }
+        state.acknowledge_correction("s", Some("unrelated"));
+        assert!(state.latest_recall("s").is_some());
+        state.acknowledge_correction("s", None);
+        assert!(state.latest_recall("s").is_none());
+        let token = state.begin_recall("s").unwrap();
+        state.acknowledge_correction("s", Some("a"));
+        state.complete_recall_for_producer("s", None, "test", 2, &token, vec!["a".into()]);
+        assert!(state.latest_recall("s").is_none());
+        assert!(state.latest_recall("other").is_some());
     }
 
     #[test]

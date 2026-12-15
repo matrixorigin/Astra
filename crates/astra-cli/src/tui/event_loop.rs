@@ -32580,13 +32580,20 @@ mod tests {
 
         let mut bottom_pane = BottomPane::new();
         let mut widget = chat_widget::ChatWidget::new("session-memory");
-        let payload = vec![serde_json::json!({
-            "memory_id": "mem-123456789",
-            "content": "The user prefers concise review summaries.",
-            "memory_type": "profile",
-            "extra_metadata": {"tags":["review"],"importance":0.9},
-            "score": 0.94,
-        })];
+        let payload = vec![
+            serde_json::json!({
+                "memory_id": "mem-123456789",
+                "content": "[@task/pending] Review summaries.",
+                "memory_type": "profile",
+                "extra_metadata": {"tags":["review"],"importance":0.9},
+                "score": 0.94,
+            }),
+            serde_json::json!({
+                "memory_id":"mem-other",
+                "content":"[@task/done] Review summaries.",
+                "memory_type":"profile",
+            }),
+        ];
 
         apply_slash_background_read_effect(
             true,
@@ -32617,6 +32624,18 @@ mod tests {
         );
         assert!(rendered.contains("profile  ·  review"), "{rendered}");
         assert!(!rendered.contains("mem-123"), "{rendered}");
+        assert!(
+            rendered.contains("task/pending") && rendered.contains("task/done"),
+            "{rendered}"
+        );
+        for c in "pending".chars() {
+            bottom_pane.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let filtered = render_bottom_pane_text(&bottom_pane, 100, 12);
+        assert!(
+            filtered.contains("task/pending") && !filtered.contains("task/done"),
+            "{filtered}"
+        );
         let BottomPaneAction::ViewCompleted {
             result: Some(bottom_pane::view::ViewResult::Memory(selected)),
             ..
