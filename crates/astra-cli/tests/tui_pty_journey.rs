@@ -3796,6 +3796,74 @@ async fn settled_explain_report_expands_evidence_and_prepares_a_follow_up() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_before_first_message_is_restored_on_local_resume() {
+    check_prebound_name(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_before_work_start_is_restored_on_local_resume() {
+    check_prebound_name(true).await;
+}
+
+async fn check_prebound_name(start_work: bool) {
+    let _journey = pty_journey_lock().lock().await;
+    let routes = axum::Router::new().route(
+        "/v1/works/session-bindings/mock-session",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({"overview":{"work_id":"work-1"}}))
+        }),
+    );
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_routes(
+        astra_cli::cli::mock_llm::MockScenario::Slow,
+        routes,
+    )
+    .await
+    .expect("start scripted LLM server");
+    let home = tempfile::tempdir().expect("temporary isolated Astra home");
+    seed_trusted_workspace(home.path());
+    let title = b"\x1b]0;triage notes\x1b\\";
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/rename triage notes");
+    astra.wait_for("Named new session triage notes", UI_TRANSITION_TIMEOUT);
+    assert!(
+        astra
+            .output
+            .windows(title.len())
+            .any(|bytes| bytes == title)
+    );
+    assert!(mock.received_requests().is_empty());
+
+    if start_work {
+        astra.paste_and_submit("/work start investigate the incident");
+        astra.wait_for("Work started · work-1", UI_TRANSITION_TIMEOUT);
+    }
+    astra.paste_and_submit("start the named session");
+    astra.wait_for("successfully.", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+
+    let mut resumed = PtyAstra::spawn_with_config(
+        home.path(),
+        &mock.base_url,
+        "mock-model",
+        "",
+        &["--resume", "mock-session"],
+    );
+    resumed.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    assert!(
+        resumed
+            .output
+            .windows(title.len())
+            .any(|bytes| bytes == title)
+    );
+    resumed.paste_and_submit("/exit");
+    assert!(resumed.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exit_after_a_completed_turn_prints_a_copyable_resume_command() {
     let _journey = pty_journey_lock().lock().await;
     let mock = astra_cli::cli::mock_llm::MockLlmServer::start(
@@ -4364,6 +4432,303 @@ fn spawn_with_clipboard(
     )
 }
 
+const PASTE_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_image_paste_reports_while_clipboard_read_is_pending() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let gate = home.path().join("pending");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let command = if cfg!(target_os = "macos") {
+        "osascript"
+    } else {
+        "wl-paste"
+    };
+    let mut astra = spawn_with_clipboard(
+        home.path(),
+        &mock.base_url,
+        command,
+        &format!("#!/bin/sh\nexec /bin/cat '{}'\n", gate.display()),
+        false,
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~Check: \x1b[201~");
+    astra.write(b"\x16");
+    astra.wait_for("Reading image", UI_TRANSITION_TIMEOUT);
+    for (index, input) in [
+        b"\x1b[200~/tmp/a.png compare b.png\x1b[201~".as_slice(),
+        b"\x16",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        astra.write(input);
+        astra.wait_for_screen("immediate busy notice", UI_TRANSITION_TIMEOUT, |screen| {
+            screen.contains("Reading image")
+                && screen.matches("An image is still loading").count() > index
+        });
+    }
+    astra.wait_for("Check: /tmp/a.png compare b.png", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for_screen("read cancelled", UI_TRANSITION_TIMEOUT, |screen| {
+        !screen.contains("Reading image")
+    });
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_path_paste_keeps_text_while_an_image_draft_is_parked() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::Slow).await.unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let image = home.path().join("parked.png");
+    std::fs::write(&image, STANDARD.decode(PASTE_PNG).unwrap()).unwrap();
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("earlier");
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(format!("\x1b[200~{}\x1b[201~", image.display()).as_bytes());
+    astra.wait_for("[Image #1", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[A");
+    astra.write(b"\x1b[200~ /tmp/a.png compare b.png\x1b[201~");
+    astra.wait_for("Another draft has images", UI_TRANSITION_TIMEOUT);
+    astra.wait_for("earlier /tmp/a.png compare b.png", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[B");
+    astra.write(b"\x18");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pasted_image_paths_attach_images_before_sending() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Images received."))
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let screenshot = home.path().join(r"pasted-image\clipboard.png");
+    let shell_interpretation = home.path().join("pasted-imageclipboard.png");
+    let saved_image = home.path().join("saved screenshot.png");
+    let bytes = STANDARD.decode(PASTE_PNG).unwrap();
+    for image in [&screenshot, &saved_image] {
+        std::fs::write(image, &bytes).unwrap();
+    }
+    std::fs::write(shell_interpretation, b"not an image").unwrap();
+
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(format!("\x1b[200~{}\x1b[201~", screenshot.display()).as_bytes());
+    astra.wait_for("Ambiguous image path", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x15");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(format!("\x1b[200~'{}'\x1b[201~", screenshot.display()).as_bytes());
+    astra.wait_for("[Image #1", UI_TRANSITION_TIMEOUT);
+
+    let escaped_path = saved_image.to_string_lossy().replace(' ', "\\ ");
+    astra.write(format!("\x1b[200~{escaped_path}\x1b[201~").as_bytes());
+    astra.wait_for("[Image #2", UI_TRANSITION_TIMEOUT);
+    astra.write(format!("\x1b[200~{}\x1b[201~", saved_image.display()).as_bytes());
+    astra.wait_for("[Image #3", UI_TRANSITION_TIMEOUT);
+
+    let uri = url::Url::from_file_path(&saved_image).unwrap();
+    astra.write(format!("\x1b[200~{uri}\x1b[201~").as_bytes());
+    astra.wait_for("[Image #4", UI_TRANSITION_TIMEOUT);
+    assert!(mock.received_requests().is_empty());
+
+    astra.paste_and_submit("Read the images.");
+    astra.wait_for("Images received.", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    let request = requests
+        .iter()
+        .find(|request| request["message"] == "Read the images.")
+        .expect("ordinary text paste still submits the typed message");
+    let image_part = serde_json::json!({
+        "type": "image_url",
+        "image_url": {"url": format!("data:image/png;base64,{PASTE_PNG}")},
+    });
+    assert_eq!(
+        request["parts"],
+        serde_json::json!([image_part, image_part, image_part, image_part])
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ambiguous_dot_escape_keeps_the_paste_editable_without_attaching_either_file() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Text received."))
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let literal = home.path().join(r"proof\.png");
+    let decoded = home.path().join("proof.png");
+    std::fs::write(
+        &literal,
+        STANDARD
+            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(decoded, STANDARD.decode(PASTE_PNG).unwrap()).unwrap();
+
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~Inspect: \x1b[201~");
+    astra.write(format!("\x1b[200~{}\x1b[201~", literal.display()).as_bytes());
+    astra.wait_for_screen("path decision", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Ambiguous image path") || screen.contains("[Image #1")
+    });
+    assert!(mock.received_requests().is_empty());
+    astra.paste_and_submit(" as text");
+    astra.wait_for("Text received.", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    assert!(requests[0]["parts"].as_array().is_none_or(Vec::is_empty));
+    assert_eq!(
+        requests[0]["message"],
+        format!("Inspect: {} as text", literal.display())
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_image_path_paste_preserves_the_original_description() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Description received."))
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    let description = format!(
+        "{} is a diagram; compare expected.png",
+        home.path().join("missing.png").display()
+    );
+    astra.write(b"\x1b[200~Please investigate: \x1b[201~");
+    astra.write(format!("\x1b[200~{description}\x1b[201~").as_bytes());
+    astra.wait_for_screen("paste handled", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Could not open the pasted image") || screen.contains("expected.png")
+    });
+    assert!(mock.received_requests().is_empty());
+    astra.write(b"\r");
+    astra.wait_for("Description received.", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    assert_eq!(
+        requests[0]["message"],
+        format!("Please investigate: {description}")
+    );
+    assert!(requests[0]["parts"].as_array().is_none_or(Vec::is_empty));
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_path_paste_stays_text_in_a_command_draft() {
+    use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start(MockScenario::SlowWithFirstAnswer("Unexpected chat."))
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let image = home.path().join("image-argument.png");
+    std::fs::write(&image, STANDARD.decode(PASTE_PNG).unwrap()).unwrap();
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+
+    for command in ["!file ", "/model "] {
+        astra.write(format!("\x1b[200~{command}\x1b[201~").as_bytes());
+        astra.wait_for(command.trim(), UI_TRANSITION_TIMEOUT);
+        astra.write(format!("\x1b[200~{}\x1b[201~", image.display()).as_bytes());
+        astra.wait_for_screen(
+            "file path remains a command argument",
+            UI_TRANSITION_TIMEOUT,
+            |screen| {
+                screen.contains("image-argument.png")
+                    && screen.contains(command.trim())
+                    && !screen.contains("[Image #")
+            },
+        );
+        astra.write(b"\x15");
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    }
+    assert!(mock.received_requests().is_empty());
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_paste_preserves_annotations_and_rejects_busy_attachments() {
+    use astra_cli::cli::mock_llm::MockLlmServer;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let _journey = pty_journey_lock().lock().await;
+    let mock = MockLlmServer::start_with_held_slow_answer(axum::Router::new(), "Working.")
+        .await
+        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let file = home.path().join("probe.png");
+    std::fs::write(&file, STANDARD.decode(PASTE_PNG).unwrap()).unwrap();
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.write(b"Inspect: ");
+    let annotated = format!("{} # keep this text", file.display());
+    astra.write(format!("\x1b[200~{annotated}\x1b[201~").as_bytes());
+    astra.wait_for("keep this text", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~/tmp/while-running.png\x1b[201~");
+    astra.wait_for(
+        "Paste the image after the current turn finishes.",
+        UI_TRANSITION_TIMEOUT,
+    );
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    let requests = mock.received_requests();
+    assert_eq!(requests[0]["message"], format!("Inspect: {annotated}"));
+    assert!(requests[0]["parts"].as_array().is_none_or(Vec::is_empty));
+    astra.wait_for("/tmp/while-running.png", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x15");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
@@ -4385,7 +4750,7 @@ async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
     astra.wait_for("Tab insert", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x16");
     astra.wait_for_screen("pending paste with menu", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.contains("Tab insert") && screen.contains("Reading clipboard image")
+        screen.contains("Tab insert") && screen.contains("Reading image")
     });
     astra.write(b"\x1b");
     astra.wait_for_screen(
@@ -4394,12 +4759,12 @@ async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
         |screen| {
             !screen.contains("Tab insert")
                 && screen.contains("│› /")
-                && screen.contains("Reading clipboard image")
+                && screen.contains("Reading image")
         },
     );
     astra.write(b"\x1b");
     astra.wait_for_screen("discarded draft", UI_TRANSITION_TIMEOUT, |screen| {
-        screen.contains("Message Astra") && !screen.contains("Reading clipboard image")
+        screen.contains("Message Astra") && !screen.contains("Reading image")
     });
     astra.paste_and_submit("/exit");
     assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());

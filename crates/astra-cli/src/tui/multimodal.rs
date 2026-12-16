@@ -3,9 +3,275 @@ use astra_services::image_input::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
+use super::bottom_pane::BottomPane;
 use super::bottom_pane::chat_composer::ComposerDraft;
-use crate::cli::clipboard::ClipboardImage;
+use super::history_cell::system::SystemCell;
+use crate::cli::clipboard::{ClipboardImage, read_clipboard_image_async, read_pasted_image_file};
+use crate::cli::session::session_state::is_initial_session_attachment;
+
+pub(super) enum ImagePasteSource<'a> {
+    Clipboard,
+    File {
+        path: PastedImagePath,
+        text: &'a str,
+    },
+}
+
+pub(super) fn report_busy_image_paste(widget: &mut super::chat_widget::ChatWidget) {
+    // Rejecting a paste is a concurrent UI notice. A transcript boundary
+    // would finalize the active answer and any tools still in flight.
+    widget.commit_concurrent_system(SystemCell::info(
+        "Paste the image after the current turn finishes.",
+    ));
+}
+
+pub(super) struct PastedImagePath {
+    path: PathBuf,
+    shell_alternative: Option<PathBuf>,
+}
+
+impl PastedImagePath {
+    async fn read(self) -> Result<ClipboardImage, String> {
+        // Compare every distinct shell interpretation. Only infer a missing
+        // literal from the escape conventions used by terminal path pastes.
+        let path = if let Some(alternative) = self.shell_alternative {
+            let literal = tokio::fs::symlink_metadata(&self.path).await;
+            let decoded = tokio::fs::symlink_metadata(&alternative).await;
+            match (literal, decoded) {
+                (_, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => self.path,
+                (Err(e), Ok(_)) if e.kind() == std::io::ErrorKind::NotFound
+                    && self.path.to_str().is_some_and(has_terminal_path_escapes) => alternative,
+                _ => return Err("Ambiguous image path. Paste the exact path in single quotes or use a file:// URI.".into()),
+            }
+        } else {
+            self.path
+        };
+        read_pasted_image_file(&path).await
+    }
+}
+
+pub(super) fn composer_image_path(pane: &BottomPane, text: &str) -> Option<PastedImagePath> {
+    if pane.has_active_view() || pane.composer.is_history_search_active() {
+        return None;
+    }
+    let draft = pane.composer.expanded_raw_text();
+    if super::slash_dispatch::parse_submission(&draft).is_command()
+        || crate::cli::turn::turn_entry::shell_input_body(&draft).is_some()
+    {
+        return None;
+    }
+    pasted_image_path(text)
+}
+
+fn pasted_image_path(text: &str) -> Option<PastedImagePath> {
+    let text = text.trim_matches(' ');
+    // A shell lexer would silently discard an annotation after a space and '#'.
+    // Never turn a paste containing commentary into an attachment.
+    if text.contains(char::is_control) || has_path_comment(text) {
+        return None;
+    }
+    let mut shell_alternative = None;
+    let path = if let Some(uri) = text.strip_prefix("file://") {
+        // Check the literal authority and path before URL normalization can
+        // collapse file:////host/... into an ordinary local path.
+        let (host, path) = uri.split_once('/')?;
+        if !(host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+            || path.starts_with('/')
+            || path.contains(['?', '#', '\\'])
+            || path.contains(char::is_whitespace)
+        {
+            return None;
+        }
+        url::Url::parse(text).ok()?.to_file_path().ok()?
+    } else if text.starts_with(['\'', '"']) {
+        single_shell_path(text)?
+    } else {
+        // Other terminals send the literal filesystem path, spaces included.
+        // Keep lists of paths and slash commands with arguments as text.
+        let path = Path::new(text);
+        if !path.is_absolute() {
+            return None;
+        }
+        let mut words = text.split_ascii_whitespace();
+        let first = words.next()?;
+        if first != text
+            && (crate::cli::command_registry::resolve_command_meta(first).is_some()
+                || words.any(|word| {
+                    let word = word.trim_start_matches(['\'', '"']);
+                    word.starts_with('/') || word.starts_with("file://")
+                }))
+        {
+            return None;
+        }
+        if text.starts_with('/') && text.contains(['\\', '\'', '"']) {
+            shell_alternative = single_shell_path(text)
+                .and_then(local_image_path)
+                .filter(|decoded| decoded != path);
+        }
+        path.to_path_buf()
+    };
+    Some(PastedImagePath {
+        path: local_image_path(path)?,
+        shell_alternative,
+    })
+}
+
+fn has_path_comment(text: &str) -> bool {
+    if !text.contains(" #") {
+        return false;
+    }
+    // Only a quoted paste opts into shell quoting. A quote in an ordinary
+    // absolute path may just be part of a filename.
+    if !text.starts_with(['\'', '"']) {
+        return true;
+    }
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') => {
+                chars.next();
+            }
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            _ if quote == Some(c) => quote = None,
+            ' ' if quote.is_none() && chars.peek() == Some(&'#') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn single_shell_path(text: &str) -> Option<PathBuf> {
+    let [field]: [String; 1] = shell_words::split(text).ok()?.try_into().ok()?;
+    Some(PathBuf::from(field))
+}
+
+fn has_terminal_path_escapes(text: &str) -> bool {
+    let mut chars = text.chars();
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                // Terminals escape shell metacharacters, never arbitrary
+                // letters. In particular, a literal "\b" is not an escape.
+                if !chars.next().is_some_and(|next| {
+                    matches!(
+                        next,
+                        ' ' | '\\'
+                            | '\''
+                            | '"'
+                            | '$'
+                            | '^'
+                            | '!'
+                            | '#'
+                            | '`'
+                            | '~'
+                            | '&'
+                            | ';'
+                            | '|'
+                            | '<'
+                            | '>'
+                            | '('
+                            | ')'
+                            | '{'
+                            | '}'
+                            | '['
+                            | ']'
+                            | '*'
+                            | '?'
+                    )
+                }) {
+                    return false;
+                }
+                escaped = true;
+            }
+            '\'' | '"' => return false,
+            _ => {}
+        }
+    }
+    escaped
+}
+
+fn local_image_path(path: PathBuf) -> Option<PathBuf> {
+    let name = path.to_str()?;
+    if !path.is_absolute() || name.starts_with("//") || name.contains(char::is_control) {
+        return None;
+    }
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif").then_some(path)
+}
+
+pub(super) fn start_image_paste(
+    source: ImagePasteSource<'_>,
+    state: &crate::SessionState,
+    pane: &mut BottomPane,
+    api: &astra_thin_client::ThinClient,
+    profile: Option<&str>,
+    events: &tokio::sync::mpsc::Sender<ClipboardImageReadEvent>,
+) -> Option<SystemCell> {
+    if pane.has_parked_images() {
+        return Some(SystemCell::info(
+            "Another draft has images. Return to it before pasting more. If browsing history, press Down.",
+        ));
+    }
+    let (path, pasted_text) = match source {
+        ImagePasteSource::Clipboard => (None, None),
+        ImagePasteSource::File { path, text } => (Some(path), Some(text)),
+    };
+    let Some((request_id, cancel)) = pane.composer.begin_image_read(pasted_text) else {
+        return Some(SystemCell::info(
+            "An image is still loading. Try again when the read finishes.",
+        ));
+    };
+    let session_id = state.session_id.clone();
+    let attachment_epoch = state.session_attachment_epoch;
+    let image_usage = astra_services::image_input::message_image_usage(&pane.composer.images);
+    let model_name = astra_core::model_override::normalize_model_override(state.model.as_deref())
+        .map(str::to_owned);
+    let offering_id = state
+        .model
+        .as_ref()
+        .and_then(|model| model.offering_id())
+        .map(str::to_owned);
+    let cached_support = pane
+        .loaded_model_catalog()
+        .map(|catalog| check_image_support(model_name.as_deref(), offering_id.as_deref(), catalog));
+    let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
+    let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
+    let api = api.clone();
+    let events = events.clone();
+    tokio::spawn(cancel.run_until_cancelled_owned(async move {
+        let read = async move {
+            match path {
+                None => read_clipboard_image_async().await,
+                Some(path) => path.read().await,
+            }
+        };
+        let result = prepare_pasted_image(
+            image_usage,
+            model_name.as_deref(),
+            offering_id.as_deref(),
+            cached_support,
+            &api,
+            auth.as_ref(),
+            read,
+        )
+        .await;
+        let _ = events
+            .send(ClipboardImageReadEvent {
+                request_id,
+                session_id,
+                attachment_epoch,
+                model_name,
+                offering_id,
+                result,
+            })
+            .await;
+    }));
+    None
+}
 
 #[derive(Debug)]
 pub(crate) struct ClipboardImageReadEvent {
@@ -68,7 +334,7 @@ pub(crate) fn check_image_support(
     }
 }
 
-pub(crate) async fn read_clipboard_image(
+async fn prepare_pasted_image(
     (image_count, attached_bytes): (usize, usize),
     current_model: Option<&str>,
     offering_id: Option<&str>,
@@ -84,7 +350,7 @@ pub(crate) async fn read_clipboard_image(
     }
     let needs_catalog = cached_support.transpose()?.is_none();
     // Capture one immutable paste before waiting on the network. A later
-    // copy must never change the bytes associated with this key press.
+    // copy or file change cannot substitute bytes after the read.
     let image = read.await?;
     if attached_bytes.saturating_add(image.bytes.len()) > MAX_MESSAGE_IMAGE_BYTES {
         return Err(MESSAGE_IMAGE_LIMIT_NOTICE.into());
@@ -124,28 +390,54 @@ pub(crate) fn apply_clipboard_image_read(
     state: &crate::SessionState,
     pane: &mut crate::tui::bottom_pane::BottomPane,
     event: ClipboardImageReadEvent,
+    history: &[std::sync::Arc<dyn super::history_cell::HistoryCell>],
 ) -> Option<crate::tui::history_cell::system::SystemCell> {
-    use crate::tui::history_cell::system::SystemCell;
-
-    if !pane.composer.finish_image_read(event.request_id) {
-        return None;
+    let (position, pasted_text) = pane.composer.finish_image_read(event.request_id)?;
+    let same_attachment = event.session_id == state.session_id
+        && event.attachment_epoch == state.session_attachment_epoch;
+    // Work can assign the first session ID while this same draft is loading.
+    if !same_attachment
+        && !is_initial_session_attachment(
+            event.session_id.as_deref(),
+            event.attachment_epoch,
+            state.session_id.as_deref(),
+            state.session_attachment_epoch,
+        )
+    {
+        return Some(SystemCell::info(
+            "The session changed. Paste again to attach the image.",
+        ));
     }
-    if event.session_id != state.session_id
-        || event.attachment_epoch != state.session_attachment_epoch
-        || event.model_name.as_deref()
-            != astra_core::model_override::normalize_model_override(state.model.as_deref())
+    if event.model_name.as_deref()
+        != astra_core::model_override::normalize_model_override(state.model.as_deref())
         || event.offering_id.as_deref()
             != state.model.as_ref().and_then(|model| model.offering_id())
         || pane.has_active_view()
         || pane.composer.is_history_search_active()
     {
+        if let Some(text) = pasted_text {
+            pane.restore_image_paste(&text, position, history);
+            return Some(SystemCell::info(
+                "The model or view changed. Kept the paste as editable text.",
+            ));
+        }
         return Some(SystemCell::info(
-            "The model, session, or draft changed. Paste again to attach the image.",
+            "The model or view changed. Paste again to attach the image.",
         ));
     }
     let (part, label) = match event.result {
         Ok(image) => image,
-        Err(error) => return Some(SystemCell::error(error)),
+        Err(error) => {
+            // Only the still-current composer can own this paste. Go straight
+            // through text handling so a failed path cannot start another read.
+            if let Some(text) = pasted_text {
+                pane.restore_image_paste(&text, position, history);
+                return Some(SystemCell::error(format!(
+                    "{error} Kept the paste as editable text."
+                )));
+            }
+            return Some(SystemCell::error(error));
+        }
     };
     pane.attach_image(part);
     Some(SystemCell::info(format!(
@@ -225,10 +517,142 @@ fn unsupported_image_model_message_from_names(current_model: &str, capable: &[&s
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn pasted_image_path_allows_quoted_hashes_but_preserves_comments() {
+        for text in ["'/tmp/photo #1.png'", r#""/tmp/photo #1.png""#] {
+            assert_eq!(
+                pasted_image_path(text).unwrap().path,
+                Path::new("/tmp/photo #1.png")
+            );
+        }
+        assert!(pasted_image_path("'/tmp/photo #1.png' # note.png").is_none());
+    }
+
+    #[test]
+    fn pasted_image_path_accepts_only_a_single_absolute_image_path() {
+        let expected = Path::new("/tmp/saved image.PNG");
+        for text in [
+            "'/tmp/saved image.PNG' ",
+            "/tmp/saved image.PNG",
+            "file:///tmp/saved%20image.PNG",
+            "file://localhost/tmp/saved%20image.PNG",
+        ] {
+            assert_eq!(pasted_image_path(text).unwrap().path, expected);
+        }
+        for text in [
+            "Explain /tmp/screenshot.png",
+            "/model example.png",
+            "/tmp/screenshot.png # explain",
+            "'/tmp/screenshot.png' # explain",
+            r"/tmp/saved\ image.PNG # explain",
+            "/tmp/screenshot.png # compare.png",
+            "/tmp/first.png '/tmp/second.png'",
+            "file:///tmp/first.png file:///tmp/second.png",
+            "file://remote/tmp/a.png",
+            "file:////remote/tmp/a.png",
+            "file:///%2Fremote/tmp/a.png",
+            "file://localhost//remote/tmp/a.png",
+            "file:///tmp/a.png?download",
+            "file:///tmp/a.png#fragment",
+            "file:///tmp/a%0Aname.png",
+            "/tmp/first.png /tmp/second.png",
+            "/tmp/first.png\n/tmp/second.png",
+            "screenshot.png",
+            "/tmp/notes.txt",
+            "https://example.com/screenshot.png",
+        ] {
+            assert!(pasted_image_path(text).is_none(), "{text}");
+        }
+    }
+
     fn test_pane() -> crate::tui::bottom_pane::BottomPane {
         let mut pane = crate::tui::bottom_pane::BottomPane::new();
         pane.composer = crate::tui::bottom_pane::chat_composer::ChatComposer::new_ephemeral();
         pane
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_paste_requires_a_choice_when_literal_and_shell_paths_both_exist() {
+        let workspace = tempfile::tempdir().unwrap();
+        let escaped = workspace.path().join(r"saved\ image.png");
+        let decoded = workspace.path().join("saved image.png");
+        let png = image().bytes;
+        let gif = STANDARD
+            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .unwrap();
+        tokio::fs::write(&escaped, &gif).await.unwrap();
+        tokio::fs::write(&decoded, &png).await.unwrap();
+
+        let paste = || pasted_image_path(escaped.to_str().unwrap()).unwrap();
+        assert!(paste().read().await.is_err());
+        for (path, bytes) in [(&escaped, &gif), (&decoded, &png)] {
+            let quoted = format!("'{}'", path.display());
+            assert_eq!(
+                &pasted_image_path(&quoted)
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap()
+                    .bytes,
+                bytes
+            );
+        }
+        tokio::fs::remove_file(&decoded).await.unwrap();
+        assert_eq!(paste().read().await.unwrap().bytes, gif);
+        tokio::fs::write(&decoded, &png).await.unwrap();
+        tokio::fs::remove_file(&escaped).await.unwrap();
+        assert_eq!(paste().read().await.unwrap().bytes, png);
+
+        let decoded_unescaped_letter = workspace.path().join("ab.png");
+        tokio::fs::write(decoded_unescaped_letter, &png)
+            .await
+            .unwrap();
+        let literal = workspace.path().join(r"a\b.png");
+        let suspicious_paste = pasted_image_path(literal.to_str().unwrap()).unwrap();
+        assert!(suspicious_paste.read().await.is_err());
+    }
+
+    #[test]
+    fn busy_image_paste_keeps_the_running_tool_live() {
+        use crate::tui::chat_widget::{AppEvent, ChatWidget, WireEvent};
+
+        let mut widget = ChatWidget::new("paste");
+        widget.handle_event(AppEvent::wire(WireEvent::ToolStarted {
+            name: "read_file".into(),
+            description: "Reading".into(),
+            tool_use_id: "read-1".into(),
+            parent_tool_use_id: None,
+        }));
+        assert!(widget.has_live_tool_projection());
+        report_busy_image_paste(&mut widget);
+        assert!(widget.has_live_tool_projection());
+    }
+
+    #[test]
+    fn a_second_image_paste_reports_the_pending_read_without_replacing_it() {
+        let state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let (pending, cancel) = pane.composer.begin_image_read(None).unwrap();
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let (events, mut received) = tokio::sync::mpsc::channel(1);
+        let notice = start_image_paste(
+            ImagePasteSource::Clipboard,
+            &state,
+            &mut pane,
+            &api,
+            None,
+            &events,
+        )
+        .expect("the blocked paste must be visible");
+        assert_eq!(
+            notice.message(),
+            "An image is still loading. Try again when the read finishes."
+        );
+        assert!(received.try_recv().is_err());
+        assert!(!cancel.is_cancelled());
+        assert!(pane.composer.finish_image_read(pending).is_some());
     }
 
     fn image() -> ClipboardImage {
@@ -252,7 +676,7 @@ mod tests {
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
         let auth = crate::cli::session::session_runtime::AdmittedAuth::new("test", None);
-        let (part, _) = read_clipboard_image(
+        let (part, _) = prepare_pasted_image(
             (0, 0),
             Some("vision"),
             Some("offer-1"),
@@ -279,7 +703,7 @@ mod tests {
         pane.handle_key(key(KeyCode::Enter));
         pane.composer.set_text("describe ");
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
         let original = pane.composer.text();
         pane.handle_key(key(KeyCode::Up));
         assert_eq!(pane.composer.text(), "earlier history");
@@ -320,7 +744,7 @@ mod tests {
         pane.composer.set_text("unfinished");
         pane.handle_key(key(KeyCode::Up));
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
         pane.handle_key(key(KeyCode::Down));
         assert_eq!(pane.composer.text(), "previous");
         assert!(pane.composer.has_visible_images());
@@ -353,7 +777,7 @@ mod tests {
         let mut pane = test_pane();
         pane.composer.set_text("describe this");
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event);
+        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event, &[]);
         for cut in ['u', 'w'] {
             pane.handle_key(ctrl(cut));
             assert!(pane.composer.has_visible_images());
@@ -381,7 +805,7 @@ mod tests {
         )]);
         pane.replace_composer_text("/help");
         assert!(pane.slash_menu_is_open());
-        let (_, cancel) = pane.composer.begin_image_read().unwrap();
+        let (_, cancel) = pane.composer.begin_image_read(None).unwrap();
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         for key in [
             enter,
@@ -406,7 +830,7 @@ mod tests {
         let state = crate::SessionState::default();
         let mut pane = test_pane();
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
         let (tx, _rx) = tokio::sync::oneshot::channel();
         pane.enqueue_approval(
             "bash".into(),
@@ -436,7 +860,7 @@ mod tests {
         pane.handle_key(key(KeyCode::Enter));
         pane.composer.set_text("describe ");
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
         let original = pane.composer.text();
         pane.handle_key(key(KeyCode::Up));
         pane.handle_paste(" with edits");
@@ -455,10 +879,10 @@ mod tests {
     #[tokio::test]
     async fn replacing_a_draft_cancels_its_reader_and_a_new_paste_can_start() {
         let mut pane = test_pane();
-        let (_, cancel) = pane.composer.begin_image_read().unwrap();
+        let (_, cancel) = pane.composer.begin_image_read(None).unwrap();
         let read = tokio::spawn(cancel.run_until_cancelled_owned(std::future::pending::<()>()));
         pane.composer.clear_draft();
-        let (_, next) = pane.composer.begin_image_read().unwrap();
+        let (_, next) = pane.composer.begin_image_read(None).unwrap();
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(1), read)
                 .await
@@ -483,7 +907,7 @@ mod tests {
             pane.handle_key(key(KeyCode::Enter));
             pane.composer.set_text("unfinished");
             let event = read_event(&mut pane);
-            let _ = apply_clipboard_image_read(&state, &mut pane, event);
+            let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
             assert!(pane.composer.has_visible_images());
             pane.handle_key(key(KeyCode::Up));
             assert!(pane.has_parked_images());
@@ -508,7 +932,7 @@ mod tests {
         let mut pane = test_pane();
         pane.set_session_attachment(Some("first"), 1);
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
         pane.start_composer_draft("other text");
         pane.set_session_attachment(Some("second"), 2);
         pane.composer.clear_draft();
@@ -566,8 +990,12 @@ mod tests {
     }
 
     fn read_event(pane: &mut crate::tui::bottom_pane::BottomPane) -> ClipboardImageReadEvent {
+        read_event_for(pane, None)
+    }
+
+    fn read_event_for(pane: &mut BottomPane, pasted_text: Option<&str>) -> ClipboardImageReadEvent {
         ClipboardImageReadEvent {
-            request_id: pane.composer.begin_image_read().unwrap().0,
+            request_id: pane.composer.begin_image_read(pasted_text).unwrap().0,
             session_id: None,
             attachment_epoch: 0,
             model_name: None,
@@ -581,7 +1009,7 @@ mod tests {
         let mut state = crate::SessionState::default();
         let mut pane = test_pane();
         let event = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let crate::tui::bottom_pane::BottomPaneAction::SubmitImage(draft) =
             pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -631,7 +1059,7 @@ mod tests {
         let mut pane = test_pane();
         pane.composer.set_text("Describe");
         let event = read_event(&mut pane);
-        assert!(pane.composer.begin_image_read().is_none());
+        assert!(pane.composer.begin_image_read(None).is_none());
         pane.composer.handle_paste(" this");
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         for key in [
@@ -644,7 +1072,7 @@ mod tests {
             ));
             assert_eq!(pane.composer.text(), "Describe this");
         }
-        let _ = apply_clipboard_image_read(&state, &mut pane, event);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
         let BottomPaneAction::SubmitImage(text) =
             pane.handle_key_at(enter, std::time::Instant::now())
         else {
@@ -668,7 +1096,7 @@ mod tests {
         let mut pane = test_pane();
         pane.composer.set_text("keep this text");
         let first = read_event(&mut pane);
-        let _ = apply_clipboard_image_read(&state, &mut pane, first);
+        let _ = apply_clipboard_image_read(&state, &mut pane, first, &[]);
         let second = read_event(&mut pane);
         pane.handle_key_at(
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
@@ -677,9 +1105,156 @@ mod tests {
         assert_eq!(pane.composer.text(), "keep this text");
         assert!(pane.composer.images.is_empty());
         assert!(!pane.composer.image_read_pending());
-        let _ = apply_clipboard_image_read(&state, &mut pane, second);
+        let _ = apply_clipboard_image_read(&state, &mut pane, second, &[]);
         assert!(pane.composer.images.is_empty());
         assert!(!pane.composer.image_read_pending());
+    }
+
+    #[test]
+    fn failed_file_paste_precedes_later_text_and_preserves_the_cursor() {
+        let mut pane = test_pane();
+        pane.composer.set_text("A");
+        let event = ClipboardImageReadEvent {
+            result: Err("Invalid image".into()),
+            ..read_event_for(&mut pane, Some("/tmp/a.png"))
+        };
+        pane.handle_paste("B");
+        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event, &[]);
+        pane.handle_paste("C");
+        assert_eq!(pane.composer.text(), "A/tmp/a.pngBC");
+    }
+
+    #[test]
+    fn failed_file_paste_keeps_its_place_during_edits() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut pane = test_pane();
+        pane.composer.set_text("原文");
+        let event = ClipboardImageReadEvent {
+            result: Err("Invalid image".into()),
+            ..read_event_for(&mut pane, Some("/tmp/a.png compare b.png"))
+        };
+        pane.handle_paste("后续");
+        pane.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        pane.handle_paste("前缀:");
+        pane.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event, &[]);
+        assert_eq!(pane.composer.text(), "前缀原文/tmp/a.png compare b.png后续");
+        assert_eq!(pane.composer.cursor_byte(), "前缀".len());
+    }
+
+    #[test]
+    fn pending_file_paste_survives_reverse_history_search() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut pane = test_pane();
+        pane.composer.set_text("draft: ");
+        let event = ClipboardImageReadEvent {
+            result: Err("Invalid image".into()),
+            ..read_event_for(&mut pane, Some("/tmp/missing.png"))
+        };
+        pane.handle_paste(" later");
+        pane.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        assert!(pane.composer.is_history_search_active());
+        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event, &[]);
+        assert!(pane.composer.is_history_search_active());
+        pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(pane.composer.text(), "draft: /tmp/missing.png later");
+    }
+
+    #[test]
+    fn pending_file_paste_survives_history_navigation() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut pane = test_pane();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        pane.composer.set_text("earlier message");
+        pane.handle_key(key(KeyCode::Enter));
+        pane.composer.set_text("draft: ");
+        let event = ClipboardImageReadEvent {
+            result: Err("Invalid image".into()),
+            ..read_event_for(&mut pane, Some("/tmp/missing.png compare b.png"))
+        };
+        pane.handle_paste(" later");
+        pane.handle_key(key(KeyCode::Up));
+        assert_eq!(pane.composer.text(), "earlier message");
+        pane.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            pane.composer.text(),
+            "draft: /tmp/missing.png compare b.png later"
+        );
+        let _ = apply_clipboard_image_read(&crate::SessionState::default(), &mut pane, event, &[]);
+        assert_eq!(
+            pane.composer.text(),
+            "draft: /tmp/missing.png compare b.png later"
+        );
+        assert!(!pane.composer.has_visible_images());
+    }
+
+    #[test]
+    fn pending_file_paste_survives_first_work_session_binding() {
+        let mut state = crate::SessionState::default();
+        let mut pane = test_pane();
+        pane.set_session_attachment(None, state.session_attachment_epoch);
+        pane.composer.set_text("draft: ");
+        let event = ClipboardImageReadEvent {
+            result: Err("Invalid image".into()),
+            ..read_event_for(
+                &mut pane,
+                Some("/tmp/missing.png is a diagram; compare expected.png"),
+            )
+        };
+        pane.handle_paste(" later");
+
+        state.set_session_id("work-session");
+        pane.set_session_attachment(state.session_id.as_deref(), state.session_attachment_epoch);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
+        assert_eq!(
+            pane.composer.text(),
+            "draft: /tmp/missing.png is a diagram; compare expected.png later"
+        );
+    }
+
+    #[test]
+    fn pending_read_only_attaches_to_the_first_binding_of_its_draft() {
+        for restore in [false, true] {
+            let mut state = crate::SessionState::default();
+            let mut pane = test_pane();
+            pane.set_session_attachment(None, state.session_attachment_epoch);
+            let event = read_event_for(&mut pane, Some("/tmp/image.png"));
+            if restore {
+                state.reset_for_session_restore();
+            }
+            state.set_session_id("bound");
+            pane.set_session_attachment(
+                state.session_id.as_deref(),
+                state.session_attachment_epoch,
+            );
+
+            let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
+            assert_eq!(pane.composer.has_visible_images(), !restore);
+            assert!(pane.composer.text().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_file_paste_belongs_only_to_the_original_draft() {
+        let mut state = crate::SessionState::default();
+        let mut pane = test_pane();
+        let failed = |pane: &mut BottomPane| ClipboardImageReadEvent {
+            result: Err("Invalid image".into()),
+            ..read_event_for(pane, Some("  '/tmp/not an image.png'  "))
+        };
+        pane.composer.set_text("原文");
+        let event = failed(&mut pane);
+        let _ = apply_clipboard_image_read(&state, &mut pane, event, &[]);
+        assert_eq!(pane.composer.text(), "原文  '/tmp/not an image.png'  ");
+        let cancelled = failed(&mut pane);
+        pane.composer.set_text("fresh");
+        let _ = apply_clipboard_image_read(&state, &mut pane, cancelled, &[]);
+        assert_eq!(pane.composer.text(), "fresh");
+        let stale = failed(&mut pane);
+        state.reset_for_new_session();
+        let _ = apply_clipboard_image_read(&state, &mut pane, stale, &[]);
+        assert_eq!(pane.composer.text(), "fresh");
+        assert!(pane.composer.images.is_empty());
     }
 
     #[test]
@@ -689,16 +1264,16 @@ mod tests {
         let stale = read_event(&mut pane);
         pane.composer.set_text("new draft");
         let current = read_event(&mut pane);
-        assert!(apply_clipboard_image_read(&state, &mut pane, stale).is_none());
+        assert!(apply_clipboard_image_read(&state, &mut pane, stale, &[]).is_none());
         assert!(pane.composer.image_read_pending());
         assert_eq!(pane.composer.text(), "new draft");
         state.model = Some("different".into());
-        let _ = apply_clipboard_image_read(&state, &mut pane, current);
+        let _ = apply_clipboard_image_read(&state, &mut pane, current, &[]);
         assert!(!pane.composer.image_read_pending());
         state.model = None;
         let old_session = read_event(&mut pane);
         state.reset_for_new_session();
-        let _ = apply_clipboard_image_read(&state, &mut pane, old_session);
+        let _ = apply_clipboard_image_read(&state, &mut pane, old_session, &[]);
         assert!(pane.composer.images.is_empty());
     }
 
