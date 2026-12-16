@@ -6826,7 +6826,7 @@ async fn call_prepared_llm_attempts(
                                 )
                             }
                             RetryKind::Terminal => (
-                                astra_core::ErrorKind::Unknown,
+                                astra_core::ErrorKind::ProviderFailure,
                                 "The model provider reported a response failure.",
                             ),
                         };
@@ -8743,7 +8743,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
                         "The model provider reported a temporary response failure.",
                     ),
                     _ => (
-                        astra_core::ErrorKind::Unknown,
+                        astra_core::ErrorKind::ProviderFailure,
                         "The model provider reported a response failure.",
                     ),
                 };
@@ -15096,7 +15096,7 @@ mod tests {
             .unwrap_err();
         // The opaque type is deliberately logged as unavailable and makes
         // the otherwise transient code ineligible for safe recovery.
-        assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+        assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
         assert_eq!(details["stream_before_output"], true);
         assert_eq!(details["provider_response_observed"], true);
@@ -15523,7 +15523,7 @@ mod tests {
         call.route.response_scope = Some("scope");
         call.thinking = &ThinkingConfig::ModelDefault;
         let error = call_trace_fixture(call, true, None).await.unwrap_err();
-        assert_eq!(error.kind, astra_core::ErrorKind::Unknown);
+        assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
         assert!(error.message.contains("incomplete response"));
         assert!(!error.message.contains("rejected the request"));
         assert!(!format!("{error:?}").contains("private-provider-detail"));
@@ -15621,7 +15621,7 @@ mod tests {
                 "accessDeniedException",
                 astra_core::ErrorKind::ProviderForbidden,
             ),
-            ("privateException", astra_core::ErrorKind::Unknown),
+            ("privateException", astra_core::ErrorKind::ProviderFailure),
         ] {
             let mut headers = Vec::new();
             for (name, value) in [
@@ -20212,7 +20212,10 @@ mod tests {
         for (provider_type, expected) in [
             ("overloaded_error", astra_core::ErrorKind::ServerError),
             ("api_error", astra_core::ErrorKind::ServerError),
-            ("private_unknown_error", astra_core::ErrorKind::Unknown),
+            (
+                "private_unknown_error",
+                astra_core::ErrorKind::ProviderFailure,
+            ),
         ] {
             let events = vec![
                 json!({"type":"message_start","message":{"usage":{"input_tokens":1,"output_tokens":0}}}),

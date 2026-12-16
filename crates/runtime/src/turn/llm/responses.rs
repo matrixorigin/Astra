@@ -440,7 +440,7 @@ fn classify_stream_failure(
         }
     }
     error(
-        ErrorKind::Unknown,
+        ErrorKind::ProviderFailure,
         if incomplete {
             "provider_incomplete"
         } else {

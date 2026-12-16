@@ -238,6 +238,7 @@ pub(crate) enum SlashBackgroundRead {
         auth: Box<crate::cli::session::session_runtime::AdmittedAuth>,
         owner: Box<crate::cli::cli_config::cli_utils::CliOwnerAuthSnapshot>,
         request: astra_server_types::CompactSessionRequest,
+        journal: Option<Box<astra_services::session_journal::JournalWriter>>,
         session_id: String,
         attachment_epoch: u64,
     },
@@ -1017,6 +1018,13 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
                 auth: Box::new(auth),
                 owner: Box::new(owner),
                 request,
+                journal: ctx
+                    .state
+                    .journal
+                    .as_ref()
+                    .filter(|writer| writer.session_id() == session_id)
+                    .cloned()
+                    .map(Box::new),
                 session_id,
                 attachment_epoch: ctx.state.session_attachment_epoch,
             })

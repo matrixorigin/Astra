@@ -42,6 +42,8 @@ pub enum InterruptionKind {
     /// One physical provider inference exceeded its deadline. The run itself
     /// may still have capacity for a bounded convergence step.
     ProviderDeadline,
+    /// The provider reported a failure without a more specific cause.
+    ProviderFailure,
     /// Harness verifier returned Fatal → session blocked.
     HarnessBlocked,
     /// Harness debug breakpoint hit → session paused.
@@ -74,6 +76,7 @@ impl InterruptionKind {
             Self::StreamTransport => "stream_transport",
             Self::StreamIdle => "stream_idle",
             Self::ProviderDeadline => "provider_deadline",
+            Self::ProviderFailure => "provider_failure",
             Self::HarnessBlocked => "harness_blocked",
             Self::HarnessPaused => "harness_paused",
             Self::Interrupted => "interrupted",
@@ -99,6 +102,7 @@ impl InterruptionKind {
             "stream_transport" => Some(Self::StreamTransport),
             "stream_idle" => Some(Self::StreamIdle),
             "provider_deadline" => Some(Self::ProviderDeadline),
+            "provider_failure" => Some(Self::ProviderFailure),
             "harness_blocked" => Some(Self::HarnessBlocked),
             "harness_paused" => Some(Self::HarnessPaused),
             "interrupted" => Some(Self::Interrupted),
@@ -123,6 +127,7 @@ impl InterruptionKind {
             | Self::StreamTransport
             | Self::StreamIdle
             | Self::ProviderDeadline
+            | Self::ProviderFailure
             | Self::Interrupted
             | Self::ExecutionIncomplete
             | Self::ExecutorDropped => true,
@@ -152,6 +157,7 @@ impl InterruptionKind {
             Self::ApprovalRejected => "Approval declined",
             Self::StreamTransport | Self::StreamIdle => "Connection interrupted",
             Self::ProviderDeadline => "Model response deadline reached",
+            Self::ProviderFailure => "Model provider error",
             Self::HarnessPaused => "Paused",
             Self::Interrupted => "Needs continuation",
             Self::ExecutionIncomplete => "Needs verification",
@@ -180,6 +186,9 @@ impl InterruptionKind {
             Self::StreamTransport => "The model response connection failed.",
             Self::StreamIdle => "The model response stopped making progress.",
             Self::ProviderDeadline => "The current model response exceeded its inference deadline.",
+            Self::ProviderFailure => {
+                "The model provider reported an error before completing the response."
+            }
             Self::HarnessBlocked => "The execution harness blocked the run.",
             Self::HarnessPaused => "The execution harness paused the run.",
             Self::Interrupted => "The run stopped before it completed.",
@@ -915,6 +924,10 @@ pub fn interruption_from_error_kind(
             InterruptionKind::StreamIdle,
             ResumeAction::ContinueImmediately,
         )),
+        ErrorKind::ProviderFailure => Some((
+            InterruptionKind::ProviderFailure,
+            ResumeAction::ContinueImmediately,
+        )),
         ErrorKind::ProviderDeadline => Some((
             InterruptionKind::ProviderDeadline,
             ResumeAction::ContinueImmediately,
@@ -953,6 +966,7 @@ mod tests {
             InterruptionKind::StreamTransport,
             InterruptionKind::StreamIdle,
             InterruptionKind::ProviderDeadline,
+            InterruptionKind::ProviderFailure,
             InterruptionKind::HarnessBlocked,
             InterruptionKind::HarnessPaused,
             InterruptionKind::Interrupted,

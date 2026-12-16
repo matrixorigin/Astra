@@ -634,7 +634,10 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
             "subscription_sharing_usage_unavailable",
             astra_core::ErrorKind::ServerError,
         ),
-        ("private-unknown-code", astra_core::ErrorKind::Unknown),
+        (
+            "private-unknown-code",
+            astra_core::ErrorKind::ProviderFailure,
+        ),
     ] {
         for shape in [
             "top-level-code",
@@ -706,13 +709,13 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                 use astra_core::ErrorKind;
                 let expected = match expected {
                     ErrorKind::Auth | ErrorKind::ProviderQuotaExhausted if gateway != "none" => {
-                        ErrorKind::Unknown
+                        ErrorKind::ProviderFailure
                     }
                     ErrorKind::ServerError
                         if code != "subscription_sharing_usage_unavailable"
                             && (gateway != "none" || shape == "incomplete-code") =>
                     {
-                        ErrorKind::Unknown
+                        ErrorKind::ProviderFailure
                     }
                     _ => expected,
                 };
@@ -739,7 +742,7 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                         _ => "provider_error_event",
                     }
                 );
-                if expected == astra_core::ErrorKind::Unknown {
+                if expected == astra_core::ErrorKind::ProviderFailure {
                     assert!(error.message.contains(if shape == "incomplete-code" {
                         "incomplete response"
                     } else {

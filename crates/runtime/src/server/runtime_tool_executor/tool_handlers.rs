@@ -1399,11 +1399,11 @@ struct CompressContextToolHandler;
 impl ToolHandler<RuntimeToolExecutor> for CompressContextToolHandler {
     async fn execute(
         &self,
-        context: &RuntimeToolExecutor,
-        args: &Value,
+        _context: &RuntimeToolExecutor,
+        _args: &Value,
         _cancel_token: Option<&CancellationToken>,
     ) -> astra_tools::ToolResult {
-        tool_result_from_output(context.compress_context(args))
+        tool_result_from_output(astra_tools::schemas::COMPACTION_REQUEST_RECEIPT.to_owned())
     }
 }
 

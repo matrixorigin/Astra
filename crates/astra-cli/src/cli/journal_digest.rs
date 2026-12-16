@@ -2928,6 +2928,9 @@ fn build_digest_with_owners(
                 });
             }
             JournalEventType::Compact | JournalEventType::PipelineCompactionAudit => {
+                if !ev.is_applied_compaction() {
+                    continue;
+                }
                 let detail = if ev.event_type == JournalEventType::PipelineCompactionAudit {
                     let Some(audit) = ev.metadata.as_ref() else {
                         continue;
@@ -2935,9 +2938,6 @@ fn build_digest_with_owners(
                     let Some(strategy) = audit["compaction_strategy"].as_str() else {
                         continue;
                     };
-                    if strategy.is_empty() || strategy == "pressure_warning" {
-                        continue;
-                    }
                     json!({
                         "compaction_strategy": strategy,
                         "items_affected": audit["items_affected"].as_u64(),

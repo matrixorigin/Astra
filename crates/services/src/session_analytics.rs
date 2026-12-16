@@ -42,8 +42,12 @@ pub fn compute_session_stats(session_id: &str, events: &[JournalEvent]) -> Sessi
     };
 
     let mut tools_set = std::collections::HashSet::new();
+    let mut compressed_turns = std::collections::HashSet::new();
 
     for event in events {
+        if let Some(turn) = event.compressed_turn() {
+            compressed_turns.insert(turn);
+        }
         match event.event_type {
             JournalEventType::SessionStart if stats.model.is_none() => {
                 stats.model = event.model.clone();
@@ -85,7 +89,6 @@ pub fn compute_session_stats(session_id: &str, events: &[JournalEvent]) -> Sessi
             JournalEventType::TurnError => stats.error_count += 1,
             JournalEventType::StallDetected => stats.stall_count += 1,
             JournalEventType::Checkpoint => stats.checkpoint_count += 1,
-            JournalEventType::Compact => stats.compact_count += 1,
             JournalEventType::ExecutionBoundaryOpened => {
                 stats.execution_boundary_opened_count += 1;
             }
@@ -102,6 +105,7 @@ pub fn compute_session_stats(session_id: &str, events: &[JournalEvent]) -> Sessi
         }
     }
 
+    stats.compact_count = compressed_turns.len() as u32;
     stats.unique_tools = tools_set.into_iter().collect();
     stats.unique_tools.sort();
 
@@ -311,14 +315,33 @@ mod tests {
 
     #[test]
     fn checkpoint_and_compact_counts() {
+        let mut request = JournalEvent::compact(Some("s1"), 7, 1, 0);
+        request.metadata = Some(serde_json::json!({"manual":true}));
+        let audit = |turn, saved| {
+            JournalEvent::pipeline_compaction_audit(
+                Some("s1"),
+                turn,
+                serde_json::json!({"compaction_strategy":"manual","tokens_freed":saved}),
+            )
+        };
         let events = vec![
             JournalEvent::checkpoint(Some("s1"), 5, "Phase A done", 50000, 3),
             JournalEvent::checkpoint(Some("s1"), 10, "Phase B done", 100000, 5),
             JournalEvent::compact(Some("s1"), 5, 5, 3),
+            request,
+            audit(8, 0),
+            audit(9, 42),
+            audit(9, 71),
+            JournalEvent::context_assembly_recorded(
+                Some("s1"),
+                9,
+                serde_json::json!({"token_budget":{"compression_triggered":true}}),
+            ),
         ];
         let stats = compute_session_stats("s1", &events);
         assert_eq!(stats.checkpoint_count, 2);
-        assert_eq!(stats.compact_count, 1);
+        assert_eq!(stats.compact_count, 2);
+        assert_eq!(crate::session_journal::compressed_turns(&events), [5, 9]);
     }
 
     #[test]

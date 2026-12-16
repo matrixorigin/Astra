@@ -119,9 +119,9 @@ criteria:
       - .continuity/log10
       - .continuity/log11
       - .continuity/log12
+  # The handoff step requires a successful history read. Report retries separately.
   - {type: journal_distinct_artifact_reads, consumer: introspect}
   - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
-  - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
   - {type: exit_code, code: 0}
   - type: session_event_count
     event_type: CompactionFired

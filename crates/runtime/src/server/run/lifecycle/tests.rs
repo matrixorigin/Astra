@@ -22586,43 +22586,17 @@ fn finalize_run_events_separates_run_accounting_from_latest_request_context() {
     assert!(accounting["last_request_input_tokens"].is_null());
 }
 
-fn restored_measured_input_wait_state(
+fn round_trip_loop_facts(
     svc: &AgenticRunLifecycleService,
     request: &ChatRequestData,
     session_id: &str,
     run_id: &str,
+    state: &AgenticLoopState,
 ) -> AgenticLoopState {
-    use crate::turn::agentic_loop::host::{
-        LoopEntry, OriginalLoopExecutionFacts, RuntimeInputWait,
-    };
+    use crate::turn::agentic_loop::host::OriginalLoopExecutionFacts;
 
     let constraints = RequestConstraints::default();
-    let mut state =
-        svc.build_initial_state("test-user", request, session_id, run_id, None, None, None);
-    state.loop_entry = LoopEntry::InputWait {
-        next_index: 1,
-        harness_pause_recovery_count: 0,
-        wait: RuntimeInputWait::Completion,
-    };
-    state.llm_rounds_completed = 1;
-    state.record_prompt_measurement(Some(7150));
-    state.total_prompt = 2150;
-    state.total_cache_read = 6000;
-    state.total_completion = 27;
-    state.total_tool_calls = 3;
-    state.unpartitioned_input_tokens = 13;
-    state.add_qualified_usage(Some(
-        astra_turn_types::CanonicalTokenUsage::new(Some(2150), Some(6000), Some(0), Some(27))
-            .unwrap(),
-    ));
-    state.last_request_usage =
-        Some(astra_turn_types::RequestTokenUsage::try_new(1150, 6000, 0, 17).unwrap());
-    state.last_llm_context_manifest_trace = Some(json!({
-        "wire":{"budget":{"estimated_input_tokens":7000,"effective_input_limit":8000}},
-        "request_identity":{"request_id":"request-1","request_hash":"wire-hash","round":0,"attempt":0},
-        "diagnostic_detail":"not needed to restore the last budget",
-    }));
-    let original = OriginalLoopExecutionFacts::capture(&state).unwrap();
+    let original = OriginalLoopExecutionFacts::capture(state).unwrap();
     let wire = serde_json::to_value(original).unwrap();
     assert!(!wire.to_string().contains("diagnostic_detail"));
     let mut facts = svc
@@ -22655,7 +22629,87 @@ fn restored_measured_input_wait_state(
         Some(3),
         &facts.hooks,
     );
-    let restored = AgenticRunLifecycleService::assemble_loop_state(environment, facts);
+    AgenticRunLifecycleService::assemble_loop_state(environment, facts)
+}
+
+#[tokio::test]
+async fn handoff_after_compaction_tool_delivers_feedback_before_next_inference_once() {
+    use crate::turn::agentic_loop::host::{
+        LoopEntry, OriginalLoopExecutionFacts, run_agentic_loop_impl,
+        tests::{MockHost, admit_history_recovery, text_result},
+    };
+
+    let svc = test_service();
+    let request = test_request("continue the task");
+    let (session, run) = ("handoff-session", "handoff-run");
+    let mut state = svc.build_initial_state("test-user", &request, session, run, None, None, None);
+    // Settled tool round, before the next iteration consumes the request.
+    state.loop_entry = LoopEntry::IterationBoundary {
+        next_index: 1,
+        harness_pause_recovery_count: 0,
+    };
+    state.llm_rounds_completed = 1;
+    state.max_turn_input_tokens = 200_000;
+    state.manual_compaction_requested = true;
+
+    let mut restored = round_trip_loop_facts(&svc, &request, session, run, &state);
+    let mut host = MockHost::new(vec![text_result("Done.", 100, 20, None)]);
+    admit_history_recovery(&mut host, &mut restored);
+    run_agentic_loop_impl(&mut host, &mut restored)
+        .await
+        .unwrap();
+    assert_eq!(host.executed_volatile.len(), 1);
+    assert_eq!(
+        host.executed_volatile[0]
+            .iter()
+            .filter(|item| item
+                .payload
+                .as_str()
+                .is_some_and(|text| text.starts_with("Context unchanged.")))
+            .count(),
+        1
+    );
+    assert!(
+        !OriginalLoopExecutionFacts::capture(&restored)
+            .unwrap()
+            .manual_compaction_requested
+    );
+}
+
+fn restored_measured_input_wait_state(
+    svc: &AgenticRunLifecycleService,
+    request: &ChatRequestData,
+    session_id: &str,
+    run_id: &str,
+) -> AgenticLoopState {
+    use crate::turn::agentic_loop::host::{LoopEntry, RuntimeInputWait};
+
+    let mut state =
+        svc.build_initial_state("test-user", request, session_id, run_id, None, None, None);
+    state.loop_entry = LoopEntry::InputWait {
+        next_index: 1,
+        harness_pause_recovery_count: 0,
+        wait: RuntimeInputWait::Completion,
+    };
+    state.llm_rounds_completed = 1;
+    state.record_prompt_measurement(Some(7150));
+    state.total_prompt = 2150;
+    state.total_cache_read = 6000;
+    state.total_completion = 27;
+    state.total_tool_calls = 3;
+    state.unpartitioned_input_tokens = 13;
+    state.add_qualified_usage(Some(
+        astra_turn_types::CanonicalTokenUsage::new(Some(2150), Some(6000), Some(0), Some(27))
+            .unwrap(),
+    ));
+    state.last_request_usage =
+        Some(astra_turn_types::RequestTokenUsage::try_new(1150, 6000, 0, 17).unwrap());
+    state.last_llm_context_manifest_trace = Some(json!({
+        "wire":{"budget":{"estimated_input_tokens":7000,"effective_input_limit":8000}},
+        "request_identity":{"request_id":"request-1","request_hash":"wire-hash","round":0,"attempt":0},
+        "diagnostic_detail":"not needed to restore the last budget",
+    }));
+    let restored = round_trip_loop_facts(svc, request, session_id, run_id, &state);
     assert!(matches!(restored.loop_entry, LoopEntry::InputWait { .. }));
     assert_eq!(restored.current_prompt_measurement(), Some(7150));
     restored

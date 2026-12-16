@@ -1269,20 +1269,6 @@ pub(crate) fn restore_config_override(
     Ok(outcome)
 }
 
-pub(crate) fn persist_manual_compression(
-    session_id: &str,
-    turn: u32,
-    reason: &str,
-) -> Result<(), String> {
-    let writer = session_journal::JournalWriter::new(session_id).map_err(|e| e.to_string())?;
-    let mut evt = JournalEvent::compact(Some(session_id), turn, 1, 0);
-    evt.metadata = Some(serde_json::json!({
-        "source": "compress_context",
-        "reason": reason,
-    }));
-    writer.append(&evt).map_err(|e| e.to_string())
-}
-
 fn append_config_change_event(
     session_id: &str,
     turn: u32,
