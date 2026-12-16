@@ -34,6 +34,8 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
         self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", workflow)
         self.assertIn("repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}", workflow)
         self.assertIn("profile: regression", workflow)
+        server = WORKFLOW.read_text().split("- name: Start disposable dependencies and candidate Server", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('ASTRA_MODEL_CONNECTIVITY_TIMEOUT_SECONDS: "60"', server)
         self.assertNotIn("secrets: inherit", workflow)
 
     def test_actual_trust_expression_rejects_name_or_id_spoofing(self):

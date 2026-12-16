@@ -1466,6 +1466,14 @@ mod tests {
                 "provider_diagnostic",
                 serde_json::json!({"code":"missing","error_type":"missing","event_status":200}),
             ),
+            (
+                "provider_diagnostic",
+                serde_json::json!({"code":"unrecognized","error_type":"missing","fingerprint":1_u64 << 52}),
+            ),
+            (
+                "provider_diagnostic",
+                serde_json::json!({"code":"missing","error_type":"missing","delivery":"private upstream text"}),
+            ),
             ("provider_request_id", serde_json::json!("sk-private")),
             (
                 "stream_failure_reason",

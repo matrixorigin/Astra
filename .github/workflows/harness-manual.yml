@@ -173,6 +173,7 @@ jobs:
           BUILD_MODE: debug
           SKIP_BUILD: "1"
           API_START_TIMEOUT_SECONDS: "600"
+          ASTRA_MODEL_CONNECTIVITY_TIMEOUT_SECONDS: "60"
         run: |
           make dev-deps-up dev-deps-wait
           make dev-api-start-debug

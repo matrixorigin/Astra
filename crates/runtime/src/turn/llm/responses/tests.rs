@@ -64,12 +64,28 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
         ),
         json!({"code":"filtered","error_type":"malformed"})
     );
-    assert_eq!(
-        inspect(
-            json!({"type":"error","error":{"status_code":503,"code":"private","type":"invalid_request_error"}})
-        ),
-        json!({"code":"unrecognized","error_type":{"recognized":"invalid_request_error"},"event_status":503})
+    let opaque = |code, message| {
+        inspect(json!({"type":"error","error":{
+            "status_code":503,"code":code,"type":"invalid_request_error","message":message
+        }}))
+    };
+    let evidence = opaque("private", "one");
+    assert!(evidence["fingerprint"].is_u64());
+    assert_eq!(evidence, opaque("private", "two"));
+    assert_ne!(
+        evidence["fingerprint"],
+        opaque("other", "one")["fingerprint"]
     );
+    assert_eq!(evidence["code"], "unrecognized");
+    assert_eq!(evidence["event_status"], 503);
+    assert_eq!(
+        evidence["error_type"]["recognized"],
+        "invalid_request_error"
+    );
+    assert!(!evidence.to_string().contains("private"));
+    for code in ["private text", "server_error", &"x".repeat(129)] {
+        assert!(opaque(code, "one").get("fingerprint").is_none());
+    }
 }
 
 #[test]
@@ -267,6 +283,14 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
         assert_eq!(details["code"], code);
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
+        assert_eq!(
+            details["provider_diagnostic"]["delivery"],
+            if wait_ms > 0 {
+                "tail_timeout"
+            } else {
+                "reasoning_only"
+            }
+        );
         if code == "server_error" {
             assert_eq!(details["stream_before_output"], false);
         }
@@ -829,8 +853,13 @@ fn stream_diagnostics_only_include_recognized_machine_values() {
 #[tokio::test]
 async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
     let error = json!({"type":"error","error":{"code":"server_error"}});
-    for (events, before_output, expected_text) in [
-        (vec![json!({"type":"error","status":503})], true, ""),
+    for (events, before_output, expected_text, delivery) in [
+        (
+            vec![json!({"type":"error","status":503})],
+            true,
+            "",
+            "no_output_observed",
+        ),
         (
             vec![
                 json!({"type":"response.output_text.delta","delta":"answer"}),
@@ -838,6 +867,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             false,
             "answer",
+            "assistant_text",
         ),
         (
             vec![
@@ -847,6 +877,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             true,
             "",
+            "no_output_observed",
         ),
         (
             vec![
@@ -856,6 +887,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             false,
             "",
+            "tool_selection",
         ),
         (
             vec![
@@ -864,6 +896,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             false,
             "answer",
+            "assistant_text",
         ),
         (
             vec![
@@ -873,6 +906,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             ],
             false,
             "",
+            "unverified_event",
         ),
     ] {
         let body = events
@@ -915,6 +949,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
         assert_eq!(details["stream_before_output"], before_output);
+        assert_eq!(details["provider_diagnostic"]["delivery"], delivery);
     }
 }
 

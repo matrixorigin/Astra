@@ -15101,10 +15101,11 @@ mod tests {
         assert_eq!(details["stream_before_output"], true);
         assert_eq!(details["provider_response_observed"], true);
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
-        assert_eq!(
-            details["provider_diagnostic"],
-            json!({"code":{"recognized":"upstream_error"},"error_type":"unrecognized"})
-        );
+        let evidence = &details["provider_diagnostic"];
+        assert_eq!(evidence["code"]["recognized"], "upstream_error");
+        assert_eq!(evidence["error_type"], "unrecognized");
+        assert_eq!(evidence["delivery"], "no_output_observed");
+        assert!(evidence["fingerprint"].is_u64());
         assert_eq!(details["upstream_code"], "upstream_error");
         assert!(details.get("upstream_type").is_none());
         assert_eq!(details["request_composition"]["conversation_items"], 1);

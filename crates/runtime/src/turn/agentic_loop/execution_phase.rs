@@ -4275,6 +4275,8 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     upstream_code = diagnostic.as_ref().map(|d| d.code.description()),
                     upstream_type = diagnostic.as_ref().map(|d| d.error_type.description()),
                     upstream_status = diagnostic.as_ref().and_then(|d| d.event_status),
+                    provider_error_fingerprint = diagnostic.as_ref().and_then(|d| d.fingerprint),
+                    delivery = ?diagnostic.as_ref().and_then(|d| d.delivery),
                     error_kind = error.kind.as_str(),
                     recovery_already_attempted = state.provider_adaptation.safe_recovery_attempted,
                     round = state.current_round_index, reason = ?block,

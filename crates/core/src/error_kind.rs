@@ -1134,6 +1134,29 @@ impl ProviderFieldState {
     }
 }
 
+/// First observation that prevents proving an empty response. Reasoning
+/// alone does not deliver an answer or select a tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamDeliveryEvidence {
+    NoOutputObserved,
+    ReasoningOnly,
+    AssistantText,
+    ToolSelection,
+    UnverifiedFrame,
+    UnverifiedEvent,
+    ResponseIdChanged,
+    ExtraData,
+    TailTimeout,
+    TailInterrupted,
+}
+
+impl StreamDeliveryEvidence {
+    pub fn before_output(self) -> bool {
+        matches!(self, Self::NoOutputObserved | Self::ReasoningOnly)
+    }
+}
+
 /// The status inside an error event is independent of the HTTP handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1142,6 +1165,11 @@ pub struct ProviderStreamDiagnostic {
     pub error_type: ProviderFieldState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<StreamDeliveryEvidence>,
+    /// Process-local correlation for opaque machine labels, never retry evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<u64>,
 }
 
 impl ProviderStreamDiagnostic {
@@ -1151,6 +1179,11 @@ impl ProviderStreamDiagnostic {
 
     pub fn is_valid(&self) -> bool {
         self.event_status.is_none_or(|s| (400..=599).contains(&s))
+            && self.fingerprint.is_none_or(|id| {
+                id < (1 << 52)
+                    && (self.code == ProviderFieldState::Unrecognized
+                        || self.error_type == ProviderFieldState::Unrecognized)
+            })
     }
 }
 

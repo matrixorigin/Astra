@@ -27,6 +27,12 @@ and invariant is implemented by these stages.
   not describe the complete stage-2 adapter set. User Runner purpose authorization
   is unchanged; these changes do not enable Runner Work admission.
 
+The Harness starts its disposable Server with
+`ASTRA_MODEL_CONNECTIVITY_TIMEOUT_SECONDS=60` for model registration. The
+standard connectivity check defaults to 15 seconds and accepts 1–60 seconds.
+Invalid values use the default. The separate compatible BYOK chat budget
+and thinking checks remain unchanged.
+
 Thinking checks use a 30-second total budget, including client setup and both
 legs, with at most 15 seconds per HTTP request and a 1 MiB response limit.
 The separate connectivity check can add its own time; 30 seconds is not an
@@ -94,6 +100,15 @@ handshake can precede a stream error. The event status is recorded separately
 when numeric statuses agree. Each code and error type is either a recognized
 label or marked missing, malformed, unrecognized or filtered. The envelope
 type `error` is never a diagnosis.
+
+The CLI and run record show the first evidence that prevents proving an
+empty response, including answer text, a tool selection, an unverifiable
+event or an unconfirmed stream close. A tool selection alone cannot establish
+execution. For bounded unknown machine labels, the CLI reference matches
+`provider_error_fingerprint` in Server logs. It is a keyed digest of the
+unknown fields only, scoped to one process lifetime. Use the provider request
+ID for escalation. Neither the digest nor the event description grants retry
+permission.
 
 When available, the failed inference step records the pre-dispatch
 `request_budget` separately from measured `qualified_usage`. Missing usage
