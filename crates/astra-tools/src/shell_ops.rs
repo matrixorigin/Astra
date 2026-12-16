@@ -1334,6 +1334,7 @@ pub(crate) async fn execute_bash_with_environment_with_access(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_bash_with_environment_at_workdir(
     ctx: &crate::ToolContext,
     args: &Value,
@@ -1551,6 +1552,7 @@ fn validate_approved_bash_write(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_bash_inner(
     ctx: &crate::ToolContext,
     args: &Value,
@@ -8566,7 +8568,6 @@ exec sleep 15
             Some(allow_test_bash_preflight),
             None,
             None,
-            false,
         )
         .await;
 
