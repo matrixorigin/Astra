@@ -22198,6 +22198,7 @@ impl ServerSpawnAgentExecutor {
             run_state_store: Arc::clone(engine.store()),
         };
         Ok(ServerPreparedSpawn {
+            spawn_trace: None,
             max_output_tokens: None,
             executor: Arc::clone(self),
             parent: parent.clone(),
@@ -22226,7 +22227,10 @@ impl ServerPreparedExecution {
     }
 }
 
+type SpawnTraceSubmission = Box<dyn FnOnce() + Send>;
+
 struct ServerPreparedSpawn {
+    spawn_trace: Option<SpawnTraceSubmission>,
     max_output_tokens: Option<u32>,
     executor: Arc<ServerSpawnAgentExecutor>,
     parent: ServerSpawnRuntimeContext,
@@ -22240,6 +22244,14 @@ struct ServerPreparedSpawn {
 
 #[async_trait]
 impl PreparedSpawn for ServerPreparedSpawn {
+    fn schedule_spawn_trace(&mut self, submit: SpawnTraceSubmission) {
+        if self.executor.run_engine.is_some() {
+            self.spawn_trace = Some(submit);
+        } else {
+            submit();
+        }
+    }
+
     fn effective_thinking(&self) -> Option<astra_turn_core::thinking_config::ThinkingConfig> {
         Some(self.thinking.clone())
     }
@@ -22313,7 +22325,7 @@ impl PreparedSpawn for ServerPreparedSpawn {
                 return Err("prepared child parent generation is no longer current".to_string());
             }
             self.executor
-                .execute_with_prepared(config, self.parent, self.execution)
+                .execute_with_prepared(config, self.parent, self.execution, self.spawn_trace)
                 .await
         }))
     }
@@ -22777,6 +22789,7 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
                 offering_id: execution.offering_id.clone(),
             };
             prepared.push(Box::new(ServerPreparedSpawn {
+                spawn_trace: None,
                 max_output_tokens: input.max_output_tokens,
                 executor: Arc::clone(&self),
                 parent: parent.clone(),
@@ -23082,6 +23095,7 @@ impl ServerSpawnAgentExecutor {
         config: SpawnRunConfig,
         context: ServerSpawnRuntimeContext,
         prepared_execution: ServerPreparedExecution,
+        spawn_trace: Option<SpawnTraceSubmission>,
     ) -> Result<SpawnRunResult, String> {
         let admitted_model_execution = prepared_execution.model().cloned();
         let dynamic_agent_spawner = context.spawner.upgrade().ok_or_else(|| {
@@ -23257,7 +23271,7 @@ impl ServerSpawnAgentExecutor {
                 executor.with_native_execution(*native)
             }
         };
-        let execution = AssertUnwindSafe(executor.execute(subrun))
+        let execution = AssertUnwindSafe(executor.execute_with_spawn_trace(subrun, spawn_trace))
             .catch_unwind()
             .await;
         let receipt = match execution {
@@ -25662,9 +25676,19 @@ impl SubRunExecutor for ServerSubRunExecutor {
 
     async fn execute(
         &self,
-        mut config: SubRunConfig,
+        config: SubRunConfig,
     ) -> Result<crate::server::delegation::engine::SubRunExecutionResult, String> {
-        // All callers share the trait's boxed execution body.
+        self.execute_with_spawn_trace(config, None).await
+    }
+}
+
+impl ServerSubRunExecutor {
+    async fn execute_with_spawn_trace(
+        &self,
+        mut config: SubRunConfig,
+        spawn_trace: Option<SpawnTraceSubmission>,
+    ) -> Result<crate::server::delegation::engine::SubRunExecutionResult, String> {
+        // All callers share one boxed execution body.
         // Do not embed this large lifecycle future in every caller's stack.
         Box::pin(async move {
             config.agent_profile.validate_capability_bounds()?;
@@ -25731,9 +25755,15 @@ impl SubRunExecutor for ServerSubRunExecutor {
             let durable_admission = self
                 .ensure_durable_subrun_started(&config, selected_execution.as_ref())
                 .await?;
+            // 事件会校验子 Run 与会话的归属。准入成功后只派发异步写入，不阻塞租约确认。
+            if let Some(submit) = spawn_trace {
+                submit();
+            }
             let execution_authority = durable_admission.as_ref().map(|admission| {
                 crate::server::run::engine::RunExecutionAuthority {
-                    opening_control_tail: admission.initial_authority.and_then(|authority| authority.opening_control_tail),
+                    opening_control_tail: admission
+                        .initial_authority
+                        .and_then(|authority| authority.opening_control_tail),
                     owner_generation: admission.owner_generation,
                     owner_lease_expires_at: None,
                 }
@@ -25752,19 +25782,23 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 // A child created by this invocation has the same committed
                 // initial lease as a root run. Preclaimed/recovered children
                 // carry only their captured generation and must renew durably.
-                let confirmation = match durable_admission.as_ref()
+                let confirmation = match durable_admission
+                    .as_ref()
                     .and_then(|admission| admission.initial_authority)
                 {
-                    Some(initial) => engine.confirm_started_execution_authority(
-                        initial, local_cancel_token.as_ref(),
-                    ),
-                    None => engine.confirm_execution_authority(
-                        &config.user_id,
-                        &config.session_id,
-                        &config.run_id,
-                        authority.owner_generation,
-                        local_cancel_token.as_ref(),
-                    ).await,
+                    Some(initial) => engine
+                        .confirm_started_execution_authority(initial, local_cancel_token.as_ref()),
+                    None => {
+                        engine
+                            .confirm_execution_authority(
+                                &config.user_id,
+                                &config.session_id,
+                                &config.run_id,
+                                authority.owner_generation,
+                                local_cancel_token.as_ref(),
+                            )
+                            .await
+                    }
                 };
                 let confirmed = match confirmation {
                     Ok(ExecutionAuthorityConfirmation::Confirmed(confirmed)) => confirmed,
@@ -27157,11 +27191,13 @@ impl SubRunExecutor for ServerSubRunExecutor {
                     .await;
             }
             drop(owner_lease_heartbeat.take());
-            execution_result.map(|result| crate::server::delegation::engine::SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result,
-                committed_frontier,
-                applied_user_intents,
+            execution_result.map(|result| {
+                crate::server::delegation::engine::SubRunExecutionResult {
+                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
+                    result,
+                    committed_frontier,
+                    applied_user_intents,
+                }
             })
         })
         .await

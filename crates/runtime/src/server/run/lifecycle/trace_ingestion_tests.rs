@@ -341,3 +341,215 @@ async fn trace_flush_worker_public_reflect_multi_owner_db() {
         crate::server::run::cleanup_run_session_fixture(&pool, owner, session).await;
     }
 }
+
+async fn spawn_traced_child(
+    engine: &RunEngine,
+    mut runtime: ServerSpawnRuntimeContext,
+    writer: Arc<dyn TraceEventWriter>,
+) -> (Arc<DynamicAgentSpawner>, String, String) {
+    use crate::orchestration::{SpawnAgentInput, SpawnAgentOutput};
+    let executor = Arc::new(
+        ServerSpawnAgentExecutor::new(
+            test_settings(),
+            test_encryptor(),
+            Arc::new(TokioMutex::new(HashMap::new())),
+        )
+        .with_run_engine(engine.clone()),
+    );
+    let spawner = Arc::new(
+        Arc::try_unwrap(test_dynamic_agent_spawner())
+            .ok()
+            .unwrap()
+            .with_executor(executor.clone())
+            .with_trace_writer(writer),
+    );
+    runtime.execution_contract = Some((
+        ExecutionBindingSnapshot::inferred(
+            WorkspaceBinding::none(),
+            ExecutorBinding::server_control_plane(),
+        ),
+        astra_turn_types::StopHookObligations::default(),
+    ));
+    runtime.spawner = Arc::downgrade(&spawner);
+    let mut context = test_spawn_context(&runtime.parent_run_id);
+    context.trace_context = Some(runtime.trace_context.clone());
+    assert!(executor.set_runtime_context(runtime).await);
+    let SpawnAgentOutput::Launched {
+        agent_id, run_id, ..
+    } = spawner
+        .spawn(
+            SpawnAgentInput {
+                agent_type: "explore".into(),
+                prompt: "review".into(),
+                description: "review".into(),
+                ..Default::default()
+            },
+            &context,
+        )
+        .await
+        .unwrap();
+    (spawner, agent_id, run_id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn spawned_trace_waits_for_child_admission_and_keeps_model_configuration() {
+    struct Capture(tokio::sync::mpsc::UnboundedSender<(tokio::time::Instant, TraceEvent)>);
+    #[async_trait]
+    impl TraceEventWriter for Capture {
+        async fn write(
+            &self,
+            event: TraceEvent,
+        ) -> Result<(), astra_turn_core::trace_event::TraceWriteError> {
+            if event.event_type == "agent_spawned" {
+                self.0.send((tokio::time::Instant::now(), event)).unwrap();
+                // 模拟慢写入，子 Run 不需要等到 Trace 写入超时才能完成。
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+    let delay = Duration::from_secs(3);
+    let engine = RunEngine::new(Arc::new(
+        FaultInjectedRunStateStore::new(&[], &[]).with_run_start_ack_delay(delay),
+    ));
+    let model = test_admitted_model_execution();
+    start_model_bound_test_parent(&engine, "root", "user-a", "session-1", &model).await;
+    // 两个运行时上下文都能完成准备，只有第一个父 Run 在持久层存在。
+    for parent in ["root", "missing-parent"] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let start = tokio::time::Instant::now();
+        let (spawner, agent, run) = spawn_traced_child(
+            &engine,
+            test_spawn_runtime_context(parent, "user-a"),
+            Arc::new(Capture(tx)),
+        )
+        .await;
+        let status = spawner
+            .wait_for_agent(&agent, delay + Duration::from_secs(2))
+            .await;
+        assert!(status.is_some(), "{parent}");
+        tokio::task::yield_now().await;
+        let child = engine.load_run("user-a", &run).await.unwrap();
+        if parent == "root" {
+            assert!(child.is_some(), "{status:?}");
+            let (submitted, event) = rx.try_recv().expect("admitted child spawn");
+            assert!(
+                submitted >= start + delay,
+                "trace was submitted before admission"
+            );
+            assert_eq!(event.run_id.as_deref(), Some(run.as_str()));
+            assert_eq!(event.parent_run_id.as_deref(), Some(parent));
+            assert_eq!(
+                event.metadata["model_configuration"]["prepared_selection"]["offering_id"],
+                model.offering_id
+            );
+        } else {
+            assert!(child.is_none());
+        }
+        assert!(rx.try_recv().is_err(), "duplicate or unadmitted spawn");
+    }
+}
+
+#[tokio::test]
+#[ignore = "需要独立 MatrixOne 和 ASTRA_TEST_DB_IT=1"]
+async fn db_spawned_trace_inherits_the_admitted_child_tenant() {
+    let pool = setup_lifecycle_run_db_it().await;
+    let key = test_encryptor();
+    let user = format!("provider_authorized:moi:{}", Uuid::new_v4());
+    let session = Uuid::new_v4().to_string();
+    let parent = Uuid::new_v4().to_string();
+    let tenant = Uuid::new_v4().to_string();
+    let owner = astra_services::runs::ProviderRunOwner {
+        provider_id: "moi".into(),
+        provider_scope_id: tenant.clone(),
+    };
+    let proof = key.sign_provider_session_scope(&user, &session, "moi", &tenant);
+    sqlx::query(
+        "INSERT INTO agent_sessions (user_id, session_id, tenant_id, metadata) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&user)
+    .bind(&session)
+    .bind(&tenant)
+    .bind(json!({(astra_services::auth::session::PROVIDER_SCOPE_PROOF_KEY):proof}).to_string())
+    .execute(pool.get())
+    .await
+    .unwrap();
+    let engine = RunEngine::new(Arc::new(
+        DatabaseRunStateStore::new(pool.clone())
+            .with_owner_pod_id("spawn-trace-test")
+            .with_scope_encryptor(key),
+    ));
+    let model = test_admitted_model_execution();
+    engine
+        .start_run_with_context(
+            &parent,
+            &user,
+            &session,
+            crate::server::run::engine::RunStartContext {
+                provider_run_owner: Some(owner.clone()),
+                model_identity_admitted: true,
+                model_selection: Some(ModelSelection {
+                    offering_id: model.offering_id.clone(),
+                }),
+                resolved_model_selection: Some(ResolvedModelSelection {
+                    offering_id: model.offering_id.clone(),
+                    model_name: model.model_name.clone(),
+                    source_identity: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut runtime = test_spawn_runtime_context(&parent, &user);
+    runtime.session_id = session.clone();
+    runtime.trace_context = server_trace_context(&user, &session, &parent, 1);
+    runtime.provider_run_owner = Some(owner);
+    let writer = DatabaseTraceEventWriter::new(pool.settings().clone()).with_pool(pool.clone());
+    let (spawner, agent, run) = spawn_traced_child(&engine, runtime, Arc::new(writer)).await;
+    assert!(
+        spawner
+            .wait_for_agent(&agent, Duration::from_secs(20))
+            .await
+            .is_some()
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT e.tenant_id, CAST(e.metadata AS CHAR) FROM agent_events e
+                 JOIN agent_runs r ON r.run_id=e.run_id AND r.tenant_id=e.tenant_id
+                   AND r.session_id=e.session_id AND r.user_id=e.user_id
+                 WHERE e.user_id=? AND e.session_id=? AND e.run_id=? AND e.parent_run_id=?
+                   AND e.event_type='agent_spawned'",
+            )
+            .bind(&user)
+            .bind(&session)
+            .bind(&run)
+            .bind(&parent)
+            .fetch_optional(pool.get())
+            .await
+            .unwrap();
+            if let Some((actual, metadata)) = row {
+                assert_eq!(actual, tenant);
+                let metadata: Value = serde_json::from_str(&metadata).unwrap();
+                assert_eq!(
+                    metadata["model_configuration"]["prepared_selection"]["offering_id"],
+                    model.offering_id
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("scoped spawn trace");
+    cleanup_lifecycle_run_fixture(&pool, &user, &run).await;
+    cleanup_lifecycle_run_fixture(&pool, &user, &parent).await;
+    sqlx::query("DELETE FROM agent_events WHERE user_id=? AND session_id=?")
+        .bind(&user)
+        .bind(&session)
+        .execute(pool.get())
+        .await
+        .unwrap();
+    crate::server::run::cleanup_run_session_fixture(&pool, &user, &session).await;
+}
