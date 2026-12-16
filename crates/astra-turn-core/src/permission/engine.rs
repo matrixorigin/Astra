@@ -3314,6 +3314,34 @@ mod tests {
     }
 
     #[test]
+    fn auto_mode_requires_approval_for_ambiguous_forced_push_destination() {
+        let ctx = PermissionSyncContext::root(PermissionMode::Auto);
+        let evaluate_push = |refspec| {
+            evaluate_permission(
+                "bash",
+                &serde_json::json!({
+                    "command": format!("git push --force fixture-remote {refspec}")
+                }),
+                &ctx,
+            )
+        };
+
+        let unresolved = evaluate_push("HEAD");
+        assert!(
+            matches!(unresolved.decision, HardDecision::NeedExternal { .. }),
+            "{unresolved:?}"
+        );
+        assert!(matches!(
+            unresolved.source,
+            DecisionSource::GitSafety { .. }
+        ));
+
+        let explicit = evaluate_push("HEAD:refs/heads/feature/docs");
+        assert!(matches!(explicit.decision, HardDecision::Allow));
+        assert!(explicit.risk_tags.contains(&RiskTag::GitDestructive));
+    }
+
+    #[test]
     fn git_worktree_destructive_bash_is_advisory_in_auto_mode() {
         let ctx = crate::permission::types::PermissionSyncContext::root(
             crate::permission::types::PermissionMode::Auto,

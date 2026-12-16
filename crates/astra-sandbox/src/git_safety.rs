@@ -357,13 +357,6 @@ fn parse_git_push_arguments<'a>(mut args: impl Iterator<Item = &'a str>) -> GitP
     push
 }
 
-fn push_destination(refspec: &str) -> &str {
-    let refspec = refspec.strip_prefix('+').unwrap_or(refspec);
-    refspec
-        .split_once(':')
-        .map_or(refspec, |(_, destination)| destination)
-}
-
 fn is_protected_push_target(branch: &str) -> bool {
     matches!(
         branch.rsplit('/').next(),
@@ -375,27 +368,32 @@ fn classify_forced_push(push: &GitPushArguments<'_>, violations: &mut Vec<GitSaf
     use GitSafetyViolation as V;
 
     let global_force = push.force || push.mirror;
-    let mut forced_destinations = push
+    let mut forced_refspecs = push
         .refspecs
         .iter()
         .copied()
         .filter(|spec| global_force || spec.starts_with('+'))
-        .map(push_destination)
         .peekable();
-    if !global_force && forced_destinations.peek().is_none() {
+    if !global_force && forced_refspecs.peek().is_none() {
         return;
     }
     violations.push(V::ForcePush);
     let mut unresolved_branches = global_force
         && (push.all_branches || push.mirror || (push.refspecs.is_empty() && !push.tags));
-    for branch in forced_destinations {
+    for refspec in forced_refspecs {
+        let refspec = refspec.strip_prefix('+').unwrap_or(refspec);
+        let destination = refspec.split_once(':').map(|(_, destination)| destination);
+        let branch = destination.unwrap_or(refspec);
         if is_protected_push_target(branch) {
             violations.push(V::ForcePushProtectedBranch {
                 branch: branch.to_owned(),
             });
             return;
         }
-        unresolved_branches |= branch.is_empty() || branch.contains('*');
+        // A source-only refspec lets Git choose the destination from its
+        // symbolic ref or the remote's push configuration.
+        unresolved_branches |=
+            destination.is_none() || branch.is_empty() || branch == "HEAD" || branch.contains('*');
     }
     if unresolved_branches {
         violations.push(V::ForcePushUnresolvedBranches);
@@ -587,12 +585,19 @@ EOF
     fn push_options_do_not_become_targets() {
         for option in ["-o", "--push-option", "-vo"] {
             let push = parse_git_push_arguments(
-                [option, "staging", "--", "origin", "refs/heads/feature/docs"].into_iter(),
+                [
+                    "--force",
+                    option,
+                    "staging",
+                    "--",
+                    "origin",
+                    "topic:refs/heads/feature/docs",
+                ]
+                .into_iter(),
             );
-            assert_eq!(push.refspecs, ["refs/heads/feature/docs"]);
-            assert!(!is_protected_push_target(push_destination(
-                push.refspecs[0]
-            )));
+            let mut violations = Vec::new();
+            classify_forced_push(&push, &mut violations);
+            assert_eq!(violations, [GitSafetyViolation::ForcePush]);
         }
         let push = parse_git_push_arguments(
             ["--push-option", "--no-verify", "origin", "feature"].into_iter(),
@@ -609,11 +614,20 @@ EOF
             ("main:feature/docs", None),
             ("refs/heads/main", Some("refs/heads/main")),
         ] {
-            let destination = push_destination(refspec);
-            assert_eq!(
-                is_protected_push_target(destination).then_some(destination),
-                expected
+            let mut violations = Vec::new();
+            classify_forced_push(
+                &GitPushArguments {
+                    force: true,
+                    refspecs: vec![refspec],
+                    ..Default::default()
+                },
+                &mut violations,
             );
+            let protected = violations.iter().find_map(|violation| match violation {
+                GitSafetyViolation::ForcePushProtectedBranch { branch } => Some(branch.as_str()),
+                _ => None,
+            });
+            assert_eq!(protected, expected);
         }
     }
 
@@ -632,12 +646,31 @@ EOF
         let mut violations = Vec::new();
         classify_forced_push(
             &GitPushArguments {
-                refspecs: vec!["+feature/docs", "main"],
+                refspecs: vec!["+feature/docs:refs/heads/feature/docs", "main"],
                 ..Default::default()
             },
             &mut violations,
         );
         assert_eq!(violations, [GitSafetyViolation::ForcePush]);
+    }
+
+    #[test]
+    fn force_push_without_explicit_destination_requires_approval() {
+        for refspec in ["HEAD", "refs/heads/feature/docs", "+feature/docs"] {
+            let mut violations = Vec::new();
+            classify_forced_push(
+                &GitPushArguments {
+                    force: !refspec.starts_with('+'),
+                    refspecs: vec![refspec],
+                    ..Default::default()
+                },
+                &mut violations,
+            );
+            assert!(
+                violations.contains(&GitSafetyViolation::ForcePushUnresolvedBranches),
+                "{refspec} has no explicit destination: {violations:?}"
+            );
+        }
     }
 
     #[test]
