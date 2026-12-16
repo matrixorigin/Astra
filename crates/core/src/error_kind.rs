@@ -1784,6 +1784,23 @@ mod tests {
     }
 
     #[test]
+    fn explain_analyze_sdk_matches_reportable_error_kinds() {
+        let mut sdk: Vec<&str> = serde_json::from_str(include_str!(
+            "../../../packages/sdk/src/explain-analyze-error-kinds.json"
+        ))
+        .unwrap();
+        let mut runtime: Vec<_> = ALL_VARIANTS
+            .iter()
+            .copied()
+            .filter(|kind| *kind != ErrorKind::Unknown)
+            .map(ErrorKind::as_str)
+            .collect();
+        sdk.sort_unstable();
+        runtime.sort_unstable();
+        assert_eq!(sdk, runtime);
+    }
+
+    #[test]
     fn error_kind_meta_properties() {
         for &kind in ALL_VARIANTS {
             assert!(!kind.guidance().is_empty(), "empty guidance for {kind:?}");
