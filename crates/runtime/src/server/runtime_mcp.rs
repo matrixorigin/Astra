@@ -56,7 +56,6 @@ pub(crate) struct RuntimeMcpBundle {
     pub stop_after_success_tools: crate::turn::tool_completion::RuntimeStopAfterSuccessToolSnapshot,
     pub manager: Option<Arc<RwLock<McpClientManager>>>,
     pub agent_binding_mcp: Option<Arc<AgentBindingMcpRuntime>>,
-    pub capability_source: Option<Arc<super::capability_source::CapabilitySourceRuntime>>,
     pub semantic_read_capabilities:
         crate::server::semantic_read_freshness::ProviderSemanticFreshnessRegistry,
 }
@@ -83,6 +82,48 @@ pub(crate) fn parse_agent_binding_mcp_tool_call_timeout(
 }
 
 impl RuntimeMcpBundle {
+    /// The binding and its descriptor snapshot belong to the request. Selections,
+    /// cancellation and custody belong to one run generation, including for children.
+    pub(crate) fn new_capability_source(
+        &self,
+        store: Arc<dyn astra_services::runs::RunStateStore>,
+    ) -> Option<Arc<super::capability_source::CapabilitySourceRuntime>> {
+        super::capability_source::CapabilitySourceRuntime::new(
+            self.agent_binding_mcp.clone()?,
+            store,
+        )
+        .map(Arc::new)
+    }
+
+    pub(crate) fn install_on_host(
+        &self,
+        host: &mut super::server_loop_host::ServerAgenticLoopHost,
+        schemas: &[Value],
+    ) {
+        host.install_runtime_tool_schemas_with_native_ids(
+            schemas.to_vec(),
+            self.control_tools.clone(),
+            self.native_tool_ids_by_public_name(),
+        );
+        host.install_runtime_stop_after_success_tools(self.stop_after_success_tools.clone());
+    }
+
+    pub(crate) fn install_on_executor(
+        &self,
+        executor: &mut crate::server::runtime_tool_executor::RuntimeToolExecutor,
+        schemas: Vec<Value>,
+        source: Option<Arc<super::capability_source::CapabilitySourceRuntime>>,
+    ) {
+        if let Some(manager) = &self.manager {
+            executor.set_mcp_manager(manager.clone());
+        }
+        if let Some(binding) = &self.agent_binding_mcp {
+            executor.set_agent_binding_mcp(binding.clone());
+        }
+        executor.set_request_scoped_mcp_schemas(schemas);
+        executor.set_capability_source(source);
+    }
+
     pub(crate) fn with_tool_call_timeout(mut self, timeout: Duration) -> Self {
         if let Some(runtime) = self.agent_binding_mcp.as_mut() {
             Arc::make_mut(runtime).tool_call_timeout = timeout;
@@ -1030,7 +1071,6 @@ pub(crate) async fn prepare_request_scoped_runtime_bundle(
         stop_after_success_tools: Default::default(),
         manager: Some(Arc::new(RwLock::new(manager))),
         agent_binding_mcp: None,
-        capability_source: None,
         semantic_read_capabilities: Default::default(),
     }))
 }
@@ -2285,7 +2325,6 @@ fn build_agent_binding_mcp_bundle(
         stop_after_success_tools,
         manager: None,
         agent_binding_mcp: Some(agent_binding_mcp),
-        capability_source: None,
         semantic_read_capabilities,
     })
 }

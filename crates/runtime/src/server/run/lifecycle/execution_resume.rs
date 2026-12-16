@@ -776,6 +776,7 @@ impl AgenticRunLifecycleService {
             admitted_model_execution: Some(execution),
             interaction_mode,
             edge_tools: Arc::new(handoff.edge_provider_tool_schemas.clone()),
+            mcp_bundle: runtime.mcp_bundle.clone(),
             request_constraints: constraints.clone(),
             execution_contract: Some((
                 bindings.clone(),

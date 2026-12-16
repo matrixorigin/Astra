@@ -4903,7 +4903,8 @@ struct ResolvedAgentBindingRuntime {
 struct PreparedRuntimeCapabilities {
     authenticated_edge_discovery: Option<server_loop_host::AuthenticatedEdgeDiscovery>,
     provider_policy_index: astra_turn_core::provider_resolution::ResolvedProviderPolicyIndex,
-    mcp_bundle: Option<runtime_mcp::RuntimeMcpBundle>,
+    mcp_bundle: Option<Arc<runtime_mcp::RuntimeMcpBundle>>,
+    capability_source: Option<Arc<super::super::capability_source::CapabilitySourceRuntime>>,
     request_scoped_skill_resolver: Option<Arc<dyn crate::turn::skill_tool::SkillResolver>>,
     server_skill_resolver: ServerSkillResolverBundle,
     agent_binding: Option<PreparedAgentBindingLoopContext>,
@@ -5472,6 +5473,7 @@ struct ServerSpawnRuntimeContext {
     /// `allowed_tools` constraint. Workspace/executor metadata alone cannot
     /// reconstruct request-scoped edge schemas (for example `web_fetch`).
     edge_tools: Arc<Vec<Value>>,
+    mcp_bundle: Option<Arc<runtime_mcp::RuntimeMcpBundle>>,
     request_constraints: RequestConstraints,
     execution_contract: Option<(
         ExecutionBindingSnapshot,
@@ -7719,6 +7721,7 @@ impl AgenticRunLifecycleService {
         turn_seq: u32,
         request: &ChatRequestData,
         edge_tools: &[Value],
+        mcp_bundle: Option<Arc<runtime_mcp::RuntimeMcpBundle>>,
         execution_bindings: Option<&ExecutionBindingSnapshot>,
         completion_checks: &astra_turn_types::StopHookObligations,
         execution_owner_generation: u64,
@@ -7746,6 +7749,7 @@ impl AgenticRunLifecycleService {
             admitted_model_execution: request.admitted_model_execution.clone(),
             interaction_mode: Self::effective_requested_interaction_mode(request),
             edge_tools: Arc::new(edge_tools.to_vec()),
+            mcp_bundle,
             request_constraints: request_constraints.clone(),
             execution_contract: execution_bindings
                 .cloned()
@@ -11295,7 +11299,8 @@ impl AgenticRunLifecycleService {
                     .as_ref()
                     .map(|bundle| bundle.provider_policy_index.clone())
                     .unwrap_or_default(),
-                mcp_bundle,
+                mcp_bundle: mcp_bundle.map(Arc::new),
+                capability_source: None,
                 request_scoped_skill_resolver,
                 server_skill_resolver,
                 agent_binding: None,
@@ -11421,18 +11426,9 @@ impl AgenticRunLifecycleService {
                 })?,
             ));
         }
-        bundle.capability_source = bundle
-            .agent_binding_mcp
-            .clone()
-            .and_then(|transport| {
-                super::super::capability_source::CapabilitySourceRuntime::new(
-                    transport,
-                    self.run_engine.store().clone(),
-                )
-            })
-            .map(Arc::new);
+        let capability_source = bundle.new_capability_source(self.run_engine.store().clone());
         let resolver: Option<Arc<dyn crate::turn::skill_tool::SkillResolver>> =
-            match bundle.capability_source.clone() {
+            match capability_source.clone() {
                 Some(source) => Some(Arc::new(
                     super::super::capability_source::CapabilitySourceSkillResolver {
                         source,
@@ -11468,7 +11464,8 @@ impl AgenticRunLifecycleService {
         Ok(PreparedRuntimeCapabilities {
             authenticated_edge_discovery: None,
             provider_policy_index: bundle.provider_policy_index.clone(),
-            mcp_bundle: Some(bundle),
+            mcp_bundle: Some(Arc::new(bundle)),
+            capability_source,
             request_scoped_skill_resolver: None,
             server_skill_resolver: ServerSkillResolverBundle::default(),
             agent_binding: Some(PreparedAgentBindingLoopContext {
@@ -13165,14 +13162,11 @@ impl AgenticRunLifecycleService {
             executor = executor.with_tool_execution_service(builder.build());
         }
         if let Some(ref bundle) = runtime_capabilities.mcp_bundle {
-            if let Some(manager) = &bundle.manager {
-                executor.set_mcp_manager(manager.clone());
-            }
-            if let Some(agent_binding_mcp) = &bundle.agent_binding_mcp {
-                executor.set_agent_binding_mcp(agent_binding_mcp.clone());
-            }
-            executor.set_request_scoped_mcp_schemas(bundle.schemas.clone());
-            executor.set_capability_source(bundle.capability_source.clone());
+            bundle.install_on_executor(
+                &mut executor,
+                bundle.schemas.clone(),
+                runtime_capabilities.capability_source.clone(),
+            );
         }
         executor.set_provider_policy_index(runtime_capabilities.provider_policy_index.clone());
         // The authenticated Edge discovery is the authority for native
@@ -13208,7 +13202,7 @@ impl AgenticRunLifecycleService {
         );
         configure_runtime_semantic_read_cache(
             &mut executor,
-            runtime_capabilities.mcp_bundle.as_ref(),
+            runtime_capabilities.mcp_bundle.as_deref(),
         );
         // Share the host's plan-resume hint slot so tool-triggered
         // plan-mode changes refresh the system prompt mid-run.
@@ -17171,14 +17165,7 @@ impl AgenticRunLifecycleService {
 
             // ── MCP: inject request-scoped schemas into host tool surface ─
             if let Some(ref bundle) = runtime_capabilities.mcp_bundle {
-                host.install_runtime_tool_schemas_with_native_ids(
-                    bundle.schemas.clone(),
-                    bundle.control_tools.clone(),
-                    bundle.native_tool_ids_by_public_name(),
-                );
-                host.install_runtime_stop_after_success_tools(
-                    bundle.stop_after_success_tools.clone(),
-                );
+                bundle.install_on_host(&mut host, &bundle.schemas);
             }
             // In agent-binding mode with an EdgeAgent executor, the host only installs
             // MCP schemas by default. Merge edge-builtin tool schemas (bash, read_file, …)
@@ -17300,6 +17287,7 @@ impl AgenticRunLifecycleService {
                         state.session_turn,
                         &request,
                         &edge_context.edge_tools,
+                        runtime_capabilities.mcp_bundle.clone(),
                         execution_bindings.as_ref(),
                         &completion_checks,
                         execution_owner_generation,
@@ -20843,6 +20831,7 @@ impl ServerSpawnAgentExecutor {
             admitted_model_execution,
             interaction_mode: parent.interaction_mode,
             edge_tools: parent.edge_tools.clone(),
+            mcp_bundle: parent.mcp_bundle.clone(),
             request_constraints,
             execution_contract: parent.execution_contract.clone(),
             execution_metadata: config
@@ -20872,12 +20861,14 @@ impl ServerSpawnAgentExecutor {
         client_tool_delivery_tx: Option<ClientToolDeliverySender>,
         admitted_model_execution: Option<&astra_services::AdmittedModelExecution>,
         edge_tools: Arc<Vec<Value>>,
+        mcp_bundle: Option<Arc<runtime_mcp::RuntimeMcpBundle>>,
     ) -> ServerSubRunExecutor {
         let mut executor = ServerSubRunExecutor::new(
             self.matrixone.clone(),
             Arc::clone(&self.encryptor),
             Arc::clone(&self.edge_callback_ledger),
         );
+        executor.mcp_bundle = mcp_bundle;
         executor = executor.with_workspace_capacity(
             self.workspace_provider.clone(),
             self.workspace_record_store.clone(),
@@ -22463,6 +22454,7 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
             admitted_model_execution: Some(execution.clone()),
             interaction_mode: config.interaction_mode,
             edge_tools: Arc::new(Vec::new()),
+            mcp_bundle: None,
             request_constraints: config.request_constraints.clone(),
             execution_contract: config.execution_contract.clone(),
             execution_metadata: config.execution_metadata.clone(),
@@ -23251,6 +23243,7 @@ impl ServerSpawnAgentExecutor {
                 config.client_tool_delivery_tx.clone(),
                 admitted_model_execution.as_ref(),
                 child_runtime_context.edge_tools.clone(),
+                child_runtime_context.mcp_bundle.clone(),
             )
             .with_provider_scope_bound(context.provider_run_owner.is_some())
             .with_tool_executor_publication(Arc::clone(&child_runtime_context.tool_executor))
@@ -23420,6 +23413,7 @@ pub struct ServerSubRunExecutor {
     /// Parent-admitted request-scoped schemas. The child's request constraints
     /// narrow this catalog before it reaches the model.
     edge_tools: Arc<Vec<Value>>,
+    mcp_bundle: Option<Arc<runtime_mcp::RuntimeMcpBundle>>,
     /// Shared ToolExecutionService so executors share the same disabled_tool_offers set.
     pub tool_execution_service: Option<ToolExecutionService>,
 }
@@ -23512,6 +23506,7 @@ impl ServerSubRunExecutor {
             inherited_permissions: InheritedPermissions::auto_approve(),
             client_tool_delivery_tx: None,
             edge_tools: Arc::new(Vec::new()),
+            mcp_bundle: None,
             tool_execution_service: None,
         }
     }
@@ -26086,6 +26081,19 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 .with_provider_allowed_tools(shared_tes.provider_allowed_tools_handle());
         }
         let mut host = builder.build();
+        // A child has its own tool catalog. Limit discovery as well as execution:
+        // tool_search reads the executor's schema pool independently of the host.
+        let child_mcp = self.mcp_bundle.as_ref()
+            .filter(|_| self.native_execution.is_none())
+            .map(|bundle| {
+                let allowed = config.request_constraints.allowed_tools.as_ref();
+                let schemas: Vec<_> = bundle.schemas.iter().filter(|schema| {
+                    astra_turn_core::tool::schema::tool_schema_name(schema)
+                        .is_some_and(|name| allowed.is_none_or(|names| names.contains(name)))
+                }).cloned().collect();
+                bundle.install_on_host(&mut host, &schemas);
+                (bundle, schemas)
+            });
         // Parent turn payloads intentionally carry only that boundary's
         // cache-pruned edge schema surface. A child can validly request a
         // different deferred builtin (for example `web_fetch`). An explicitly
@@ -26420,6 +26428,12 @@ impl SubRunExecutor for ServerSubRunExecutor {
             }
             if let Some(snapshot) = execution_bindings {
                 executor.set_execution_binding_snapshot(snapshot);
+            }
+            if let Some((bundle, schemas)) = child_mcp {
+                let source = bundle.new_capability_source(engine.store().clone());
+                bundle.install_on_executor(&mut executor, schemas, source);
+                executor.set_provider_policy_index(bundle.provider_policy_index.clone());
+                configure_runtime_semantic_read_cache(&mut executor, Some(bundle));
             }
             executor.set_provider_run_owner(inherited_provider_run_owner(&config.context)?);
             if let Some(spawner) = dynamic_agent_spawner.clone() {

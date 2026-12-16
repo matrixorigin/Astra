@@ -868,8 +868,7 @@ fn authenticated_edge_discovery_merges_with_mcp_without_overwriting_or_impersona
     )
     .unwrap();
     let mut runtime = PreparedRuntimeCapabilities::default();
-    runtime.mcp_bundle = Some(runtime_mcp::RuntimeMcpBundle {
-        capability_source: None,
+    runtime.mcp_bundle = Some(Arc::new(runtime_mcp::RuntimeMcpBundle {
         schemas: Vec::new(),
         provider_policy_index: ResolvedProviderPolicyIndex::from_snapshots(std::slice::from_ref(
             &mcp,
@@ -881,7 +880,7 @@ fn authenticated_edge_discovery_merges_with_mcp_without_overwriting_or_impersona
         manager: None,
         agent_binding_mcp: None,
         semantic_read_capabilities: Default::default(),
-    });
+    }));
     runtime.bind_edge_discovery(Some(edge.clone())).unwrap();
     assert_eq!(runtime.provider_policy_index.len(), 2);
     assert!(
@@ -5870,6 +5869,7 @@ fn test_spawn_runtime_context(parent_run_id: &str, user_id: &str) -> ServerSpawn
         admitted_model_execution: Some(test_admitted_model_execution()),
         interaction_mode: RequestedTurnInteractionMode::Headless,
         edge_tools: Arc::new(Vec::new()),
+        mcp_bundle: None,
         request_constraints: RequestConstraints::default(),
         execution_metadata: None,
         provider_run_owner: None,
@@ -6903,6 +6903,7 @@ async fn rejected_root_wiring_fails_before_installing_the_agent_provider() {
                 &request,
                 &[],
                 None,
+                None,
                 &Default::default(),
                 execution_authority.owner_generation,
                 workspace.path(),
@@ -6988,6 +6989,7 @@ async fn closed_root_publication_fence_returns_before_installing_the_agent_provi
             1,
             &test_request("must not execute"),
             &[],
+            None,
             None,
             &Default::default(),
             execution_authority.owner_generation,
@@ -7085,6 +7087,7 @@ async fn stale_root_wiring_preserves_the_current_owner_publication() {
             1,
             &test_request("inspect"),
             &[],
+            None,
             None,
             &Default::default(),
             old_owner.owner_generation,
@@ -15984,14 +15987,7 @@ async fn capability_source_prepares_dynamic_plugin_skills_before_policy_with_emp
         .prepare_runtime_capabilities("test-user", &request, &constraints)
         .await
         .unwrap();
-    assert!(
-        prepared
-            .mcp_bundle
-            .as_ref()
-            .unwrap()
-            .capability_source
-            .is_some()
-    );
+    assert!(prepared.capability_source.is_some());
     let resolver = prepared
         .agent_binding
         .as_ref()
@@ -16346,6 +16342,7 @@ async fn server_subrun_initializes_descendant_admission_identity_from_owned_run(
         None,
         Some(&admitted),
         Arc::new(Vec::new()),
+        None,
     );
     config.child_supervisor = Some(Arc::downgrade(&entry.spawner));
     config.cancellation_binding_id = Some(format!("binding-{run}"));
@@ -16700,6 +16697,7 @@ async fn child_and_grandchild_execute_with_their_own_frozen_workspace_contracts(
         None,
         Some(&execution),
         Arc::new(Vec::new()),
+        None,
     ));
     let mut child = test_executable_subrun_config("contract-child", Some(execution.clone()));
     child.agent_profile.read_only = true;
@@ -34331,7 +34329,8 @@ fn runtime_manifest_includes_agent_binding_snapshot_without_runtime_auth() {
     let capabilities = PreparedRuntimeCapabilities {
         authenticated_edge_discovery: None,
         provider_policy_index: provider_policy_index.clone(),
-        mcp_bundle: Some(runtime_mcp::RuntimeMcpBundle {
+        capability_source: None,
+        mcp_bundle: Some(Arc::new(runtime_mcp::RuntimeMcpBundle {
             schemas: vec![json!({
                 "type": "function",
                 "function": {
@@ -34346,9 +34345,8 @@ fn runtime_manifest_includes_agent_binding_snapshot_without_runtime_auth() {
             stop_after_success_tools: Default::default(),
             manager: None,
             agent_binding_mcp: None,
-            capability_source: None,
             semantic_read_capabilities: Default::default(),
-        }),
+        })),
         request_scoped_skill_resolver: None,
         server_skill_resolver: ServerSkillResolverBundle::default(),
         agent_binding: Some({
@@ -42428,4 +42426,109 @@ async fn issue_1275_session_creation_does_not_replenish_deadline() {
     );
     assert_eq!(known_session.as_deref(), Some("created-before-expiry"));
     assert!(service.runs.read().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    async fn lookup(Json(req): Json<Value>) -> Json<Value> {
+        assert_eq!(req["method"], "tools/call");
+        assert_eq!(req["params"]["name"], "lookup");
+        Json(json!({
+            "jsonrpc": "2.0", "id": req["id"],
+            "result": {"content": [{"type": "text", "text": "fixture result"}]}
+        }))
+    }
+    let app = axum::Router::new().route("/mcp", axum::routing::post(lookup));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let bundle = runtime_mcp::prepare_agent_binding_mcp_bundle_from_snapshot(
+        "catalog",
+        &endpoint,
+        "Bearer fixture",
+        None,
+        &["lookup", "private"].map(
+            |name| json!({"name":name,"inputSchema":{"type":"object"},"side_effect_class":"read"}),
+        ),
+    )
+    .unwrap();
+    let llm = spawn_gated_terminal_test_llm().await;
+    let mut service = test_service();
+    service.provider_observations = Some(Default::default());
+    let execution = astra_services::AdmittedModelExecution::from_endpoint(
+        "model-test-model".into(),
+        "test-model".into(),
+        "openai".into(),
+        format!("{}/chat/completions", llm.base_url),
+        "Bearer test".into(),
+        None,
+        128_000,
+    );
+    start_model_bound_test_parent(
+        &service.run_engine,
+        "authority-parent-run",
+        "user-1",
+        "session-1",
+        &execution,
+    )
+    .await;
+    let entry = service
+        .server_agent_spawner_for_session("user-1", "session-1")
+        .await;
+    let mut root = test_spawn_runtime_context("authority-parent-run", "user-1");
+    root.spawner = Arc::downgrade(&entry.spawner);
+    root.mcp_bundle = Some(Arc::new(bundle));
+    let spawn = test_spawn_run_config(vec!["mcp__catalog__lookup", "tool_search"], false);
+    let constraints = spawn_child_request_constraints(&root.request_constraints, &spawn).unwrap();
+    let (context, _publication_guard) = entry
+        .executor
+        .register_child_runtime_context(&root, &spawn, constraints, Some(execution.clone()))
+        .await
+        .unwrap();
+    let executor = entry
+        .executor
+        .build_subrun_executor(
+            InheritedPermissions::auto_approve(),
+            None,
+            Some(&execution),
+            context.edge_tools.clone(),
+            context.mcp_bundle.clone(),
+        )
+        .with_tool_executor_publication(context.tool_executor.clone());
+    let mut child = test_executable_subrun_config(&spawn.run_id, Some(execution.clone()));
+    child.request_constraints = context.request_constraints.clone();
+    child.child_supervisor = Some(Arc::downgrade(&entry.spawner));
+    child.cancellation_binding_id = context.cancellation_binding_id.clone();
+    child.cancel_token = context.cancel_token.clone();
+    child.execution_owner_generation_sink = Some(context.execution_owner_generation.clone());
+    let mut task = tokio::spawn(async move { executor.execute(child).await });
+    tokio::select! {
+        done = &mut task => panic!("child exited before model call: {:?}", done.unwrap().map(|r| r.result)),
+        entered = tokio::time::timeout(Duration::from_secs(10), llm.blocked_entered.notified()) => entered.unwrap(),
+    }
+    let tools = context.tool_executor.get().unwrap().upgrade().unwrap();
+    let search = tools
+        .execute_with_metadata(
+            "tool_search",
+            &json!({"query":"select:mcp__catalog__lookup,mcp__catalog__private"}),
+        )
+        .await;
+    let selection: Value = serde_json::from_str(&search.output).unwrap();
+    assert_eq!(
+        selection["resolved"],
+        json!(["mcp__catalog__lookup"]),
+        "{selection}"
+    );
+    assert_eq!(selection["missing"], json!(["mcp__catalog__private"]));
+    let result = tools
+        .execute_with_metadata("mcp__catalog__lookup", &json!({}))
+        .await;
+    assert!(
+        result.output.contains("fixture result"),
+        "{}",
+        result.output
+    );
+    llm.release_blocked.notify_one();
+    task.await.unwrap().unwrap();
+    server.abort();
 }
