@@ -103,11 +103,15 @@ the recovery decision and available delivery evidence. A successful HTTP
 handshake can precede a stream error. The event status is recorded separately
 when numeric statuses agree. Each code and error type is either a recognized
 label or marked missing, malformed, unrecognized or filtered. The envelope
-type `error` is never a diagnosis.
+type `error` is never a diagnosis. Recognized cybersecurity and content policy
+labels give the CLI and run inspection a specific reason for the refusal.
+Provider prose never determines that classification or triggers a retry.
 
 Responses startup frames can include configuration and zero-valued tool
 usage counters before any output. These fields do not obscure subsequent
-text or tool selection. Nonzero or malformed tool usage, unknown response
+text or tool selection. When supplied, tool usage must include both image
+generation and web search. Output token details and cache counters are optional.
+Nonzero or malformed tool usage, unknown response
 fields and contradictory lifecycle data still prevent automatic recovery.
 
 The CLI and run record show the first evidence that prevents proving an

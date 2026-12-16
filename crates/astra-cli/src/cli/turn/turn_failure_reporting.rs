@@ -321,16 +321,26 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     }
     use astra_core::ErrorKind;
     use astra_core::error_kind::ProviderRecoveryBlock;
+    let policy = partial
+        .error_metadata
+        .as_ref()
+        .and_then(|m| {
+            astra_core::error_kind::ProviderStreamDiagnostic::from_value(&m["provider_diagnostic"])
+        })
+        .and_then(|d| d.policy_message())
+        .filter(|_| terminal.error_kind == Some(ErrorKind::ProviderFailure));
     let mut message = match terminal.error_kind? {
-        ErrorKind::ProviderFailure
+        ErrorKind::ProviderFailure => policy.unwrap_or_else(|| {
             if partial
                 .error_metadata
                 .as_ref()
-                .is_some_and(|m| m["stream_failure_reason"] == "provider_error_event") =>
-        {
-            "The provider opened the stream, then returned an error."
-        }
-        ErrorKind::ProviderFailure => "The provider stopped the response.",
+                .is_some_and(|m| m["stream_failure_reason"] == "provider_error_event")
+            {
+                "The provider opened the stream, then returned an error."
+            } else {
+                "The provider stopped the response."
+            }
+        }),
         ErrorKind::StreamTransport | ErrorKind::StreamIdle => {
             "The model response was interrupted and this run stopped."
         }
@@ -387,6 +397,7 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     }
     message.push('\n');
     message.push_str(match terminal.recovery_block {
+        _ if policy.is_some() => "Astra did not retry this policy refusal. If you think this was a mistake, ask the provider to review it.",
         Some(ProviderRecoveryBlock::MissingRecoveryEvidence) | None if terminal.error_kind == Some(ErrorKind::ProviderFailure) => {
             "Astra could not confirm a temporary failure and did not retry automatically.\nAsk why it stopped, continue in this session, or switch with /model. See /session status details."
         }
@@ -734,6 +745,12 @@ mod tests {
         let with_status = super::stopped_model_request(&failure).unwrap();
         assert!(with_status.contains("status 503 (provider or gateway failure)"));
         assert!(!with_status.contains("Give the request ID"));
+        failure.partial.error_metadata.as_mut().unwrap()["provider_diagnostic"] = serde_json::json!({
+            "code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"}
+        });
+        let policy = super::stopped_model_request(&failure).unwrap();
+        assert!(policy.contains("cybersecurity policy") && !policy.contains("switch with /model"));
+        assert!(!policy.contains("private upstream text"));
         assert!(!message.contains("private upstream text"));
         assert!(message.contains("did not retry automatically"));
         assert!(message.contains("continue in this session"));

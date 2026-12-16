@@ -524,7 +524,15 @@ fn stream_rejection_diagnostics(
             _ => Filtered,
         }
     };
-    let code = field(0, &["/response/error/code", "/error/code", "/code"]);
+    let mut code = field(0, &["/response/error/code", "/error/code", "/code"]);
+    if code == ProviderFieldState::Missing
+        && event["type"] == "response.incomplete"
+        && event
+            .pointer("/response/incomplete_details/reason")
+            .is_some_and(|v| v == "content_filter")
+    {
+        code = field(0, &["/response/incomplete_details/reason"]);
+    }
     // The top-level type describes the event, never the provider error.
     let error_type = field(1, &["/response/error/type", "/error/type"]);
     let event_status = stream_error_status(event);
@@ -636,26 +644,42 @@ fn response_item_before_output(item: &Value) -> bool {
     }
 }
 
-// A zero only proves inactivity at a known counter position.
+// Both tool families are required when usage is supplied. Only the
+// output breakdown and cache counters can be omitted or null.
 fn zero_tool_usage(value: &Value) -> bool {
     let zero = |v: &Value| v.as_u64() == Some(0);
-    let token_details = |v: &Value| {
-        only_fields(v, &["text_tokens", "image_tokens"])
-            && zero(&v["text_tokens"])
-            && zero(&v["image_tokens"])
-    };
+    let details =
+        |v: &Value, keys: [&str; 2]| only_fields(v, &keys) && keys.iter().all(|key| zero(&v[*key]));
+    let web = &value["web_search"];
+    let image = &value["image_gen"];
+    let tokens = ["image_tokens", "text_tokens"];
     only_fields(value, &["web_search", "image_gen"])
-        && value
-            .get("web_search")
-            .is_none_or(|web| only_fields(web, &["num_requests"]) && zero(&web["num_requests"]))
-        && value.get("image_gen").is_none_or(|image| {
-            image.as_object().is_some_and(|fields| fields.len() == 5)
-                && zero(&image["input_tokens"])
-                && zero(&image["output_tokens"])
-                && zero(&image["total_tokens"])
-                && token_details(&image["input_tokens_details"])
-                && token_details(&image["output_tokens_details"])
-        })
+        && only_fields(web, &["num_requests"])
+        && zero(&web["num_requests"])
+        && only_fields(
+            image,
+            &[
+                "input_tokens",
+                "output_tokens",
+                "total_tokens",
+                "input_tokens_details",
+                "output_tokens_details",
+                "cached_tokens",
+                "cached_tokens_details",
+            ],
+        )
+        && zero(&image["input_tokens"])
+        && zero(&image["output_tokens"])
+        && zero(&image["total_tokens"])
+        && details(&image["input_tokens_details"], tokens)
+        && (image["output_tokens_details"].is_null()
+            || details(&image["output_tokens_details"], tokens))
+        && (image["cached_tokens"].is_null() || zero(&image["cached_tokens"]))
+        && (image["cached_tokens_details"].is_null()
+            || details(
+                &image["cached_tokens_details"],
+                ["cached_image_tokens", "cached_text_tokens"],
+            ))
 }
 
 fn response_object_before_output(event: &Value) -> bool {
@@ -1295,16 +1319,22 @@ pub(super) async fn collect_stream(
             details["stream_delivery"] = json!(delivery);
             if let Some(evidence) = diagnostics {
                 details["provider_diagnostic"] = json!(evidence);
+                if failure.kind == astra_core::ErrorKind::ProviderFailure {
+                    if let Some(message) = evidence.policy_message() {
+                        failure.message = message.into();
+                    } else if details["code"] == "provider_failed"
+                        && [evidence.code.label(), evidence.error_type.label()]
+                            .contains(&Some("invalid_request_error"))
+                    {
+                        failure.message = "The model provider reported an invalid request. Check the selected model and its settings before retrying.".into();
+                    }
+                }
                 for (key, field) in [
                     ("upstream_code", evidence.code),
                     ("upstream_type", evidence.error_type),
                 ] {
                     if let Some(label) = field.label() {
                         details[key] = label.into();
-                        if details["code"] == "provider_failed" && label == "invalid_request_error"
-                        {
-                            failure.message = "The model provider reported an invalid request. Check the selected model and its settings before retrying.".into();
-                        }
                     }
                 }
             }

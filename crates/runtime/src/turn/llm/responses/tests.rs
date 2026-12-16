@@ -68,6 +68,17 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
         ),
         json!({"code":"filtered","error_type":"malformed"})
     );
+    let refusal = inspect(
+        json!({"type":"error","error":{"code":"cyber_policy","type":"invalid_request","message":"private"}}),
+    );
+    assert_eq!(
+        refusal,
+        json!({"code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"}})
+    );
+    let filtered = inspect(
+        json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}),
+    );
+    assert_eq!(filtered["code"]["recognized"], "content_filter");
     let nested =
         inspect(json!({"type":"response.failed","response":{"error":{"status_code":503}}}));
     assert_eq!(nested["event_status"], 503);
@@ -403,19 +414,41 @@ async fn interrupted_responses_report_transport_and_in_flight_output_without_rep
             "output_tokens_details":{"image_tokens":0,"text_tokens":0}
         },"web_search":{"num_requests":0}}
     }});
+    let usage = &created["response"]["tool_usage"];
+    let mut minimal = usage.clone();
+    minimal["image_gen"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output_tokens_details");
+    let mut cached = usage.clone();
+    cached["image_gen"]["cached_tokens"] = json!(0);
+    cached["image_gen"]["cached_tokens_details"] =
+        json!({"cached_image_tokens":0,"cached_text_tokens":0});
+    let with_usage = |value: Value| {
+        json!({"type":"response.in_progress","sequence_number":1,
+        "response":{"id":"resp-1","status":"in_progress","output":[],"tool_usage":value}})
+    };
     let invalid_usage = |path: &str, value: Value| {
-        let mut event = created.clone();
-        event["type"] = json!("response.in_progress");
-        event["sequence_number"] = json!(1);
-        *event["response"]["tool_usage"].pointer_mut(path).unwrap() = value;
-        (event, false)
+        let mut event = cached.clone();
+        *event.pointer_mut(path).unwrap() = value;
+        (with_usage(event), false)
     };
     for (event, before_output) in [
+        (with_usage(minimal.clone()), true),
+        (with_usage(cached.clone()), true),
+        (with_usage(json!({})), false),
+        (with_usage(json!({"web_search":usage["web_search"]})), false),
+        (with_usage(json!({"image_gen":usage["image_gen"]})), false),
         invalid_usage("/web_search/num_requests", json!(1)),
         invalid_usage("/web_search/num_requests", json!({"not_a_counter":0})),
         invalid_usage("/image_gen/input_tokens", json!("0")),
         invalid_usage("/image_gen/output_tokens_details", json!({"unknown":0})),
         invalid_usage("/image_gen/input_tokens_details/text_tokens", json!(1)),
+        invalid_usage("/image_gen/cached_tokens", json!(1)),
+        invalid_usage(
+            "/image_gen/cached_tokens_details/cached_text_tokens",
+            json!(1),
+        ),
         invalid_usage("", json!({"unknown_tool":{"num_requests":0}})),
         (
             json!({"type":"response.reasoning_text.delta","delta":"private"}),
@@ -770,6 +803,7 @@ fn conflicting_stream_error_facts_never_become_temporary_recovery() {
 async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
     use std::collections::HashSet;
     for (code, expected) in [
+        ("cyber_policy", astra_core::ErrorKind::ProviderFailure),
         ("rate_limit_exceeded", astra_core::ErrorKind::RateLimit),
         (
             "insufficient_quota",
@@ -899,7 +933,15 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
                         _ => "provider_error_event",
                     }
                 );
-                if expected == astra_core::ErrorKind::ProviderFailure {
+                if code == "cyber_policy" {
+                    assert!(error.message.contains("cybersecurity policy"), "{error:?}");
+                    assert_eq!(
+                        ProviderStreamDiagnostic::from_value(&details["provider_diagnostic"])
+                            .unwrap()
+                            .policy_message(),
+                        Some(error.message.as_str())
+                    );
+                } else if expected == astra_core::ErrorKind::ProviderFailure {
                     assert!(error.message.contains(if shape == "incomplete-code" {
                         "incomplete response"
                     } else {
@@ -923,6 +965,7 @@ async fn provider_terminal_errors_reach_the_runtime_with_the_right_kind() {
 #[test]
 fn stream_diagnostics_only_include_recognized_machine_values() {
     for (upstream, expected) in [
+        ("invalid_request", Some("invalid_request_error")),
         ("server_error", Some("server_error")),
         ("internal_server_error", Some("internal_server_error")),
         ("upstream_error", Some("upstream_error")),

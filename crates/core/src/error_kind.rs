@@ -1178,6 +1178,22 @@ pub struct ProviderStreamDiagnostic {
 }
 
 impl ProviderStreamDiagnostic {
+    /// Only validated machine labels can explain a policy refusal. Provider
+    /// prose is untrusted and must never become model or user guidance.
+    pub fn policy_message(&self) -> Option<&'static str> {
+        let labels = [self.code.label(), self.error_type.label()];
+        if labels.contains(&Some("cyber_policy")) {
+            Some("The provider blocked this request under its cybersecurity policy.")
+        } else if labels
+            .iter()
+            .any(|label| matches!(label, Some("content_filter" | "content_policy_violation")))
+        {
+            Some("The provider blocked this request under its content policy.")
+        } else {
+            None
+        }
+    }
+
     pub fn from_value(value: &serde_json::Value) -> Option<Self> {
         Self::deserialize(value).ok().filter(Self::is_valid)
     }
