@@ -23146,6 +23146,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             "error_kind": reason.as_str(),
             "attempt": 1,
             "message": match reason {
+                astra_core::ErrorKind::ProviderFailure =>
+                    "The provider flagged this request under its cybersecurity policy. Waiting 3 seconds before one retry.",
                 astra_core::ErrorKind::StreamTransport | astra_core::ErrorKind::StreamIdle =>
                     "The model stream was interrupted before delivery. Retrying once with the conversation and tool results.",
                 _ => "The model returned no usable response. Retrying once with the conversation and tool results.",

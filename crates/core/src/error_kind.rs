@@ -1213,6 +1213,7 @@ impl ProviderStreamDiagnostic {
 #[serde(rename_all = "snake_case")]
 pub enum ProviderRecoveryBlock {
     NoTurnsRemaining,
+    InsufficientCooldownTime,
     RecoveryExhausted,
     MissingStreamEvidence,
     DoneBeforeTerminal,

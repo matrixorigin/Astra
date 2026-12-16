@@ -107,6 +107,13 @@ type `error` is never a diagnosis. Recognized cybersecurity and content policy
 labels give the CLI and run inspection a specific reason for the refusal.
 Provider prose never determines that classification or triggers a retry.
 
+A direct HTTP 200 Responses `error` with an explicit `cyber_policy` code and
+no conflicting details may use the existing single recovery allowance after
+a cancellable three-second delay. This requires a verified empty delivery,
+clean EOF and remaining work budget. Keep the original model, reasoning
+settings and conversation without adding a retry prompt. Repeated refusals
+stop with the policy diagnosis. Other policy labels do not qualify.
+
 Responses startup frames can include configuration and zero-valued tool
 usage counters before any output. These fields do not obscure subsequent
 text or tool selection. When supplied, tool usage must include both image

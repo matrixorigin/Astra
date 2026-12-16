@@ -581,6 +581,7 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         release_before_chunk: None,
     };
     let temporary = json!({"type":"error","error":{"code":"upstream_error"}});
+    let refusal = json!({"type":"error","error":{"code":"cyber_policy","type":"invalid_request"}});
     let complete = json!({"type":"response.completed","response":{
         "id":"resp-ok","status":"completed","usage":{"input_tokens":50,"output_tokens":3},
         "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]
@@ -597,6 +598,12 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             false,
             false,
         ),
+        ("cooldown", vec![refusal.clone()], Some(vec![complete.clone()]), false, true),
+        ("cooldown-exhausted", vec![refusal.clone()], Some(vec![refusal.clone()]), false, false),
+        ("policy-after-text", vec![json!({"type":"response.output_text.delta","delta":"answer"}),refusal.clone()], None, false, false),
+        ("policy-extra-data", vec![refusal.clone(), json!("[DONE]")], None, false, false),
+        ("policy-gateway", vec![refusal.clone()], None, true, false),
+        ("policy-conflict", vec![json!({"type":"error","status":403,"error":{"code":"cyber_policy"}})], None, false, false),
         ("first-frame", vec![temporary.clone()], Some(vec![complete.clone()]), false, true),
         (
             "echoed-request-schemas",
@@ -768,10 +775,21 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         state.message = "answer from available evidence".into();
         state.user_intent = state.message.clone();
         state.messages.push(json!({"role":"user","content":state.message}));
+        let started = tokio::time::Instant::now();
         let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
         assert_eq!(outcome.is_ok(), succeeds, "{name}: {outcome:?}");
         let requests = provider.requests.lock().await;
         assert_eq!(requests.len(), expected_attempts, "{name}");
+        if name.starts_with("cooldown") {
+            assert!(started.elapsed() >= std::time::Duration::from_secs(3));
+            assert_eq!(requests[0].body["input"], requests[1].body["input"]);
+            if !succeeds {
+                let error = outcome.as_ref().unwrap_err();
+                let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
+                assert_eq!(terminal["recovery_block"], "recovery_exhausted");
+                assert_eq!(terminal["provider_diagnostic"]["code"]["recognized"], "cyber_policy");
+            }
+        }
         if name == "opaque-provider-rejection" {
             let error = outcome.as_ref().unwrap_err();
             assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);

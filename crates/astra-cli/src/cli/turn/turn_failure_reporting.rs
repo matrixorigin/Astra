@@ -397,7 +397,11 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     }
     message.push('\n');
     message.push_str(match terminal.recovery_block {
-        _ if policy.is_some() => "Astra did not retry this policy refusal. If you think this was a mistake, ask the provider to review it.",
+        Some(ProviderRecoveryBlock::InsufficientCooldownTime) =>
+            "Too little time remained for the retry delay. Astra stopped without retrying.",
+        Some(ProviderRecoveryBlock::RecoveryExhausted) if policy.is_some() =>
+            "The retry has been used. If you think this was a mistake, ask the provider to review it.",
+        _ if policy.is_some() => "Astra stopped without another attempt. If you think this was a mistake, ask the provider to review it.",
         Some(ProviderRecoveryBlock::MissingRecoveryEvidence) | None if terminal.error_kind == Some(ErrorKind::ProviderFailure) => {
             "Astra could not confirm a temporary failure and did not retry automatically.\nAsk why it stopped, continue in this session, or switch with /model. See /session status details."
         }
@@ -751,6 +755,18 @@ mod tests {
         let policy = super::stopped_model_request(&failure).unwrap();
         assert!(policy.contains("cybersecurity policy") && !policy.contains("switch with /model"));
         assert!(!policy.contains("private upstream text"));
+        failure
+            .partial
+            .observed_run_terminal
+            .as_mut()
+            .unwrap()
+            .recovery_block =
+            Some(astra_core::error_kind::ProviderRecoveryBlock::InsufficientCooldownTime);
+        assert!(
+            super::stopped_model_request(&failure)
+                .unwrap()
+                .contains("Too little time")
+        );
         assert!(!message.contains("private upstream text"));
         assert!(message.contains("did not retry automatically"));
         assert!(message.contains("continue in this session"));

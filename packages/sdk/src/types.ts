@@ -151,6 +151,7 @@ export type ProviderStreamDiagnostic = {
 
 export type ProviderRecoveryBlock =
   | "no_turns_remaining"
+  | "insufficient_cooldown_time"
   | "recovery_exhausted"
   | "missing_stream_evidence"
   | "done_before_terminal"
