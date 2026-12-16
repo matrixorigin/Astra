@@ -602,6 +602,22 @@ fn conflicting_stream_error_facts_never_become_temporary_recovery() {
             "{event}"
         );
     }
+    for event in [
+        json!({"type":"error","message":"503 unavailable"}),
+        json!({"type":"error","status":501}),
+        json!({"type":"error","status":"503"}),
+        json!({"type":"error","status":503,"error":{"status":401}}),
+        json!({"type":"error","status":503,"status_code":501}),
+        json!({"type":"error","status":503,"error":{"type":"unrecognized"}}),
+        json!({"type":"response.failed","status":503}),
+    ] {
+        let failure = ResponsesStreamError::Provider(None);
+        assert_eq!(
+            classify_stream_failure(&event, &failure, true).kind,
+            astra_core::ErrorKind::ProviderFailure,
+            "{event}"
+        );
+    }
     let consistent = json!({"type":"error","code":"server_error","status_code":503,"error":{"code":"upstream_error"}});
     assert_eq!(
         classify_stream_failure(&consistent, &failure, true).kind,
@@ -789,6 +805,15 @@ fn stream_diagnostics_only_include_recognized_machine_values() {
 async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
     let error = json!({"type":"error","error":{"code":"server_error"}});
     for (events, before_output, expected_text) in [
+        (vec![json!({"type":"error","status":503})], true, ""),
+        (
+            vec![
+                json!({"type":"response.output_text.delta","delta":"answer"}),
+                json!({"type":"error","error":{"status_code":502}}),
+            ],
+            false,
+            "answer",
+        ),
         (
             vec![
                 json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[]}}),

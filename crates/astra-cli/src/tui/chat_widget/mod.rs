@@ -588,7 +588,7 @@ impl AgentRunProjection {
         true
     }
 
-    fn mark_unconfirmed_if_active(&mut self) {
+    fn mark_unconfirmed_if_active(&mut self) -> bool {
         if matches!(
             self.state.source,
             AgentProjectionSource::LiveStream | AgentProjectionSource::LocalIntent
@@ -596,7 +596,9 @@ impl AgentRunProjection {
         {
             // Losing confidence does not produce a new lifecycle observation.
             self.sync_detail_status();
+            return true;
         }
+        false
     }
 
     fn mark_stale_if_active(&mut self) {
@@ -1171,10 +1173,12 @@ impl AgentRunRegistry {
             .retain(|_, binding| binding.run_key != id);
     }
 
-    fn mark_active_unconfirmed(&mut self) {
+    fn mark_active_unconfirmed(&mut self) -> bool {
+        let mut changed = false;
         for projection in self.runs.values_mut() {
-            projection.mark_unconfirmed_if_active();
+            changed |= projection.mark_unconfirmed_if_active();
         }
+        changed
     }
 
     fn signature(
@@ -3403,12 +3407,12 @@ impl ChatWidget {
         debug_assert!(self.parked_tools.is_empty());
     }
 
-    fn end_turn_agent_observation(&mut self) {
+    fn end_turn_agent_observation(&mut self) -> bool {
         // A parent turn boundary says nothing about a child Agent's terminal
         // outcome. Keep the run projection, degrade only active live-stream
         // observations. Terminal history remains available to the Workbench;
         // the durable server snapshot is the only bounded authority.
-        self.agent_runs.mark_active_unconfirmed();
+        self.agent_runs.mark_active_unconfirmed()
     }
 
     fn on_recovered_answer(&mut self, text: &str, id: Option<&str>) {
@@ -4684,9 +4688,12 @@ impl ChatWidget {
     fn on_turn_error(&mut self, msg: String) {
         self.commit_transcript_boundary();
         self.drain_all_live_tasks();
-        self.end_turn_agent_observation();
+        let unconfirmed_agents = self.end_turn_agent_observation();
         self.commit_explain_analyze_projection();
         self.commit_cell(Box::new(SystemCell::error(msg)));
+        if unconfirmed_agents {
+            self.on_system_info("Some agent results are unconfirmed. Use /agent to check their status and output before restarting work.".into());
+        }
     }
 
     fn on_run_interrupted(&mut self, msg: String) {
@@ -8231,6 +8238,45 @@ mod tests {
             w.history().is_empty(),
             "a transport gap must not become a synthetic conversation message"
         );
+    }
+
+    #[test]
+    fn turn_error_points_to_agent_output_only_when_observation_is_lost() {
+        use astra_turn_core::agent_live_event::{AgentLiveEvent, AgentLiveEventKind};
+        let mut w = fresh();
+        for id in ["a", "b"] {
+            w.handle_event(AppEvent::wire(WireEvent::AgentLive(AgentLiveEvent {
+                run_id: id.into(),
+                agent_id: id.into(),
+                kind: AgentLiveEventKind::OutputDelta {
+                    model_item_id: None,
+                    text: "partial findings".into(),
+                },
+            })));
+        }
+        w.handle_event(AppEvent::wire(WireEvent::TurnError("stopped".into())));
+        let last_message = |widget: &ChatWidget| {
+            widget
+                .history
+                .last()
+                .unwrap()
+                .as_any_ref()
+                .downcast_ref::<SystemCell>()
+                .unwrap()
+                .message()
+                .to_owned()
+        };
+        assert!(last_message(&w).contains("/agent"));
+        for id in ["a", "b"] {
+            assert_eq!(
+                w.agent_run_state(id).unwrap().confidence,
+                AgentProjectionConfidence::Unconfirmed
+            );
+        }
+        w.handle_event(AppEvent::wire(WireEvent::TurnError(
+            "second failure".into(),
+        )));
+        assert_eq!(last_message(&w), "second failure");
     }
 
     #[test]

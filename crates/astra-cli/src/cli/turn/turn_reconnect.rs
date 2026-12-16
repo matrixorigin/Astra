@@ -43,7 +43,6 @@ struct RecoveredRun {
     terminal: DurableRunTerminal,
     answer: Option<String>,
     model_item_id: Option<String>,
-    ledger: Option<astra_turn_types::tool_ledger_receipt::ToolLedgerReceipt>,
     usage: Option<ReplayedUsage>,
     request_usage: Option<astra_turn_types::RequestTokenUsage>,
 }
@@ -1088,7 +1087,6 @@ async fn observe(
                     if outcome.owner_generation.is_none() {
                         return Err("The Server did not confirm the task owner.".into());
                     }
-                    let ledger = serde_json::from_value(event["tool_ledger_receipt"].clone()).ok();
                     // The observed endpoint emits these projections only for
                     // its root, immediately before the durable terminal.
                     projection.accum.usage_is_run_total = true;
@@ -1100,7 +1098,6 @@ async fn observe(
                         terminal: outcome,
                         answer: answer.take(),
                         model_item_id: model_item_id.take(),
-                        ledger,
                         usage: usage.take(),
                         request_usage,
                     };
@@ -1319,12 +1316,7 @@ pub(super) async fn recover_interactive_attempt(
             usage: recovered.request_usage,
         })
         .await;
-    let aggregate = if let Some(receipt) = recovered.ledger.filter(|receipt| {
-        Some(receipt.owner_generation) == terminal.owner_generation
-            && receipt.run_id == terminal.run_id
-            && receipt.validate().is_ok()
-    }) {
-        let aggregate = receipt.canonical_aggregate();
+    let aggregate = if let Some(aggregate) = terminal.tool_ledger {
         partial.tool_calls_count = aggregate.attempted;
         partial.tool_outcomes = crate::cli::stream::streaming_types::canonical_tool_outcomes(
             aggregate,

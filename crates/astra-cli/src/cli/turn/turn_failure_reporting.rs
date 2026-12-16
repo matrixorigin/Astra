@@ -225,7 +225,7 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     use astra_core::ErrorKind;
     let mut message = match terminal.error_kind? {
         ErrorKind::ProviderFailure => {
-            "The provider stopped the model response. Astra did not retry automatically."
+            "The provider stopped the response. Astra could not confirm a temporary error and did not retry automatically."
         }
         ErrorKind::StreamTransport | ErrorKind::StreamIdle => {
             "The model response was interrupted and this run stopped."
@@ -252,7 +252,7 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
             tools.requested, partial.tool_calls_count
         ));
     }
-    if tools.executed > 0 || unknown > 0 || tools.rejected > 0 {
+    if tools.requested > 0 {
         let label = if ledger.is_some() {
             "Tool calls"
         } else {
@@ -262,8 +262,15 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
             "\n{label} · {} succeeded · {} failed",
             tools.succeeded, tools.failed
         ));
-        if tools.rejected > 0 {
-            message.push_str(&format!(" · {} rejected", tools.rejected));
+        for (count, label) in [
+            (tools.rejected, "rejected"),
+            (tools.reused, "reused"),
+            (tools.suppressed, "suppressed"),
+            (tools.deferred, "deferred"),
+        ] {
+            if count > 0 {
+                message.push_str(&format!(" · {count} {label}"));
+            }
         }
         if ledger.is_some() || unknown > 0 {
             message.push_str(&format!(" · {unknown} unconfirmed"));
@@ -294,6 +301,16 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     });
     message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
     message.push_str(&failure.error);
+    if let Some(metadata) = &partial.error_metadata
+        && let Some(reason) = metadata["stream_failure_reason"]
+            .as_str()
+            .and_then(astra_core::error_kind::validated_stream_failure_reason)
+    {
+        message.push_str(&format!("\nStream · {reason}"));
+        if let Some(status @ 100..=599) = metadata["provider_http_status"].as_u64() {
+            message.push_str(&format!(" · HTTP {status}"));
+        }
+    }
     Some(message)
 }
 
@@ -585,7 +602,13 @@ mod tests {
             .as_mut()
             .unwrap()
             .error_kind = Some(astra_core::ErrorKind::ProviderFailure);
+        failure.partial.error_metadata = Some(serde_json::json!({
+            "stream_failure_reason":"provider_error_event", "provider_http_status":200,
+            "message":"private upstream text"
+        }));
         let message = super::stopped_model_request(&failure).unwrap();
+        assert!(message.contains("Stream · provider_error_event · HTTP 200"));
+        assert!(!message.contains("private upstream text"));
         assert!(message.contains("did not retry automatically"));
         assert!(message.contains("continue in this session"));
         assert!(message.contains("effects of unconfirmed calls"));

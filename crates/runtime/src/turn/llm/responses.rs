@@ -432,8 +432,18 @@ fn classify_stream_failure(
         if let Some(kind) = failure.access_error_kind() {
             return error(kind, kind.as_str());
         }
+        // Some gateways report only an embedded HTTP status on a
+        // successful SSE connection. Never infer transience from prose or
+        // the outer HTTP 200. The recovery owner still requires clean EOF
+        // before output and a remaining recovery attempt.
+        let temporary_status = code.is_none() && event["type"] == "error" && {
+            let mut statuses = stream_error_statuses(event);
+            statuses.next().is_some_and(|first| {
+                matches!(first.as_u64(), Some(502..=504)) && statuses.all(|status| status == first)
+            })
+        };
         if !incomplete
-            && code.and_then(temporary_server_error_code).is_some()
+            && (code.and_then(temporary_server_error_code).is_some() || temporary_status)
             && consistent_temporary_stream_error(event)
         {
             return error(ErrorKind::ServerError, "server_error");
@@ -485,6 +495,10 @@ fn stream_rejection_diagnostics(
         target: "astra_runtime::llm_client",
         provider_request_id = safe_request_id.as_deref().unwrap_or(""),
         event_type,
+        upstream_status = stream_error_statuses(event)
+            .find_map(serde_json::Value::as_u64).filter(|status| (400..=599).contains(status)),
+        upstream_code_present = ["/code", "/error/code", "/response/error/code"]
+            .iter().any(|path| event.pointer(path).is_some_and(serde_json::Value::is_string)),
         upstream_code = code.as_deref().unwrap_or("<unavailable>"),
         upstream_type = kind.as_deref().unwrap_or("<unavailable>"),
         "Responses stream reported a provider error"

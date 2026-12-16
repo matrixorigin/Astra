@@ -617,6 +617,25 @@ pub(crate) fn basic_chat_context<'a>(
 async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
     let temp = tempfile::tempdir().unwrap();
     let _journal_guard = ProcessJournalDirGuard::new(temp.path());
+    use astra_turn_core::tool_ledger_receipt::{
+        EMPTY_TOOL_LEDGER_ROOT, ToolLedgerReceipt, ToolLedgerResultClassCounts,
+    };
+    let receipt = ToolLedgerReceipt::new(
+        "failure-run",
+        1,
+        4,
+        4,
+        0,
+        ToolLedgerResultClassCounts {
+            succeeded: 2,
+            failed: 1,
+            rejected: 1,
+            ..Default::default()
+        },
+        4,
+        EMPTY_TOOL_LEDGER_ROOT,
+        true,
+    );
     for replay_only in [false, true] {
         let mut events = vec![serde_json::json!({
             "type":"session_info", "session_id":"failure-session", "run_id":"failure-run"
@@ -628,12 +647,14 @@ async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
                 "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
             }));
         }
-        events.push(serde_json::json!({
-            "type":"run_finished", "run_id":"failure-run", "owner_generation":1,
-            "status":"failed", "error":"provider failure", "error_kind":"server_error",
-            "source":"provider_response", "provider_http_status":200,
-            "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
-        }));
+        events.push(astra_services::runs::transform_run_event_for_client(serde_json::json!({
+            "event_type":"run_finished", "data":{
+                "run_id":"failure-run", "owner_generation":1, "tool_ledger_receipt":receipt,
+                "status":"failed", "error":"provider failure", "error_kind":"server_error",
+                "source":"provider_response", "provider_http_status":200,
+                "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
+            }
+        })));
         let body = events
             .iter()
             .map(|event| format!("data: {event}\n\n"))
@@ -658,6 +679,15 @@ async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
         ))
         .await
         .expect_err("the remote run failed");
+        let outcomes = failure
+            .partial
+            .canonical_tool_outcomes()
+            .expect("failed root ledger");
+        assert_eq!(outcomes.requested, 4);
+        assert_eq!(
+            (outcomes.succeeded, outcomes.failed, outcomes.rejected),
+            (2, 1, 1)
+        );
         let metadata = failure.partial.error_metadata.expect("provider evidence");
         assert_eq!(metadata["provider_http_status"], 200);
         assert_eq!(metadata["provider_request_id"], "req_0123456789abcdef");

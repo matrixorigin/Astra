@@ -93,8 +93,11 @@ Different model item IDs can carry identical text.
 Responses stream rejections settle the physical attempt without replaying it.
 For direct Responses streams, a typed temporary server failure in an `error`
 event can use the existing single logical recovery round when the decoder
-confirms that no text or tool selection has been delivered. This includes an
-error in the first frame or after empty assistant-message metadata, provided the
+confirms that no text or tool selection has been delivered. When no error
+code or type is provided, an explicit numeric 502, 503 or 504 on the error
+event also qualifies if all supplied statuses agree. The outer HTTP 200 and
+provider prose alone never establish a temporary failure. An eligible error
+can occur in the first frame or after empty assistant-message metadata if the
 stream reaches EOF without more data. Only eligible errors wait for EOF, for at
 most 200 ms within the remaining provider budget. Expiry blocks recovery and
 preserves the provider rejection, trace reason and failed attempt. Response

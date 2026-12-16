@@ -54,7 +54,13 @@ including billing and authentication errors, ends only the foreground work.
 An explicit provider error without a more specific classification is recorded
 as `provider_failure`. It preserves partial progress for continuation and
 does not authorize automatic replay. The request ID and sanitized stream
-reason remain available for diagnosis.
+reason remain available for diagnosis. Live and reconnected clients use the
+same validated root-run tool receipt on failure. A receipt must match the
+run and its execution generation. Without a complete receipt, local tool
+observations remain a lower bound. A successful child launch counts as a
+tool result and does not imply that the child completed. When a failed turn
+loses live confirmation of agent status, the TUI points to `/agent` for
+the retained output and latest status.
 
 Retaining output for a completed foreground command does not turn it into a
 background task or create a second completion notification. The task panel
