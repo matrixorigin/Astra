@@ -224,7 +224,7 @@ impl ReviewFixture {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "需要独立 MatrixOne 服务及 ASTRA_TEST_DB_IT=1"]
-async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
+async fn signed_moi_trace_tenant_is_inherited_by_runs_events_and_forks() {
     use astra_services::events::{
         DatabaseEventService, EventCreateRequestData, EventIngestionSource, EventService,
     };
@@ -240,12 +240,16 @@ async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
     let a = Uuid::new_v4().to_string();
     let b = Uuid::new_v4().to_string();
     let mut sessions = Vec::new();
-    for workspace in [&a, &b] {
-        let create = json!({"client_session_ref":"same-ref", "metadata":{"workspace_id":"forged"}})
-            .to_string();
+    for (workspace, other) in [(&a, &b), (&b, &a)] {
+        let create = json!({
+            "client_session_ref": "same-ref",
+            "metadata": {"tenant_id": other, "workspace_id": other}
+        })
+        .to_string();
         let mut req = signed_in_scope("POST", "/sessions", "/sessions", &create, workspace);
-        req.headers_mut()
-            .insert("x-workspace-id", "forged".parse().unwrap());
+        for name in ["x-tenant-id", "x-workspace-id"] {
+            req.headers_mut().insert(name, other.parse().unwrap());
+        }
         let (status, value) = response(&fixture.app, req).await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
         let session = value["session_id"].as_str().unwrap();
@@ -258,7 +262,7 @@ async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
         assert_eq!(replay["session_id"], session);
         sessions.push(session.to_owned());
 
-        let mut payload = fixture.moi.payload("TRACE-WORKSPACE");
+        let mut payload = fixture.moi.payload("TRACE-TENANT");
         payload["session_id"] = json!(session);
         let reply = fixture
             .app
@@ -280,9 +284,15 @@ async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
             .unwrap();
         let owner: String = sqlx::query_scalar(
             "SELECT s.user_id FROM agent_sessions s JOIN agent_runs r
-             ON r.user_id=s.user_id AND r.session_id=s.session_id AND r.workspace_id=s.workspace_id
-             WHERE s.session_id=? AND r.run_id=? AND s.workspace_id=? AND r.terminal_at IS NOT NULL",
-        ).bind(session).bind(run).bind(workspace).fetch_one(pool).await.unwrap();
+             ON r.user_id=s.user_id AND r.session_id=s.session_id AND r.tenant_id=s.tenant_id
+             WHERE s.session_id=? AND r.run_id=? AND s.tenant_id=? AND r.terminal_at IS NOT NULL",
+        )
+        .bind(session)
+        .bind(run)
+        .bind(workspace)
+        .fetch_one(pool)
+        .await
+        .unwrap();
         assert_eq!(owner, "provider_authorized:moi:moi-contract-user");
         // 简单对话不保证产生可选 Trace。Run 结束后通过实际事件服务写入无 Run 的点事件。
         let event = EventCreateRequestData {
@@ -296,7 +306,7 @@ async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
             parent_event_id: None,
             parent_event_ids: None,
             causal_chain_id: None,
-            metadata: Some(json!({"workspace_id":"forged"})),
+            metadata: Some(json!({"tenant_id": other, "workspace_id": other})),
         };
         for replay in [false, true] {
             let result = event_service
@@ -306,7 +316,7 @@ async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
             assert_eq!(result.idempotent_replay, replay);
         }
         let stored: String = sqlx::query_scalar(
-            "SELECT workspace_id FROM agent_events WHERE user_id=? AND session_id=? AND event_id=? AND run_id IS NULL",
+            "SELECT tenant_id FROM agent_events WHERE user_id=? AND session_id=? AND event_id=? AND run_id IS NULL",
         ).bind(&owner).bind(session).bind(&event.event_id).fetch_one(pool).await.unwrap();
         assert_eq!(&stored, workspace);
 
@@ -327,7 +337,7 @@ async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
         trace_writer.write(late.clone()).await.unwrap();
         trace_writer.write(late.clone()).await.unwrap();
         let saved: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT session_id, run_id, workspace_id FROM agent_events WHERE user_id=? AND event_id=?",
+            "SELECT session_id, run_id, tenant_id FROM agent_events WHERE user_id=? AND event_id=?",
         )
         .bind(&owner)
         .bind(&late.event_id)
@@ -361,7 +371,6 @@ async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
                 scope,
             )
         };
-        let other = if workspace == &a { &b } else { &a };
         assert_eq!(
             response(&fixture.app, request(other)).await.0,
             StatusCode::FORBIDDEN
@@ -370,7 +379,7 @@ async fn signed_moi_trace_workspace_is_inherited_by_runs_events_and_forks() {
         assert_eq!(status, StatusCode::OK, "{manifest}");
         let child = manifest["child_key"]["session_id"].as_str().unwrap();
         let inherited: String = sqlx::query_scalar(
-            "SELECT workspace_id FROM agent_sessions WHERE user_id=? AND session_id=?",
+            "SELECT tenant_id FROM agent_sessions WHERE user_id=? AND session_id=?",
         )
         .bind(&owner)
         .bind(child)

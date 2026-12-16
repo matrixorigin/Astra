@@ -186,7 +186,7 @@ impl DatabaseTraceEventWriter {
         )
         .await
         .map_err(TraceWriteError::Persist)?;
-        let runs = astra_services::storage::EventRunWorkspaces::load(
+        let runs = astra_services::storage::EventRunTenants::load(
             tx,
             events.iter().filter_map(|event| event.run_id.as_deref()),
         )
@@ -211,7 +211,7 @@ impl DatabaseTraceEventWriter {
                 ));
             }
             let (user_id, session_id) = key;
-            let outcome = insert_trace_events(tx, &events, session.workspace_id())
+            let outcome = insert_trace_events(tx, &events, session.tenant_id())
                 .await
                 .map_err(|error| TraceWriteError::Persist(error.to_string()))?;
             let mut session_outcome = TraceEventPersistOutcome {
@@ -277,15 +277,15 @@ impl TurnAuxiliaryEventWriter for DatabaseTurnAuxiliaryEventWriter {
             );
             let ingestion_write_id = Uuid::new_v4().to_string();
             let metadata_json = event.metadata.as_ref().map(|metadata| metadata.to_string());
-            let workspace_id =
-                admitted[&(event.user_id.clone(), event.session_id.clone())].workspace_id();
+            let tenant_id =
+                admitted[&(event.user_id.clone(), event.session_id.clone())].tenant_id();
             let result = query(astra_core::matrixone_statement_with_null_shape(
                 "INSERT IGNORE INTO agent_events \
                  (event_id, session_id, user_id, agent_id, agent_version, event_type, content, \
                   parent_event_id, causal_chain_id, `metadata`, reasoning_content, \
-                  meta_tool_name, meta_duration_ms, payload_hash, ingestion_write_id, workspace_id, created_at) \
+                  meta_tool_name, meta_duration_ms, payload_hash, ingestion_write_id, tenant_id, created_at) \
                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())",
-                [workspace_id.is_some()],
+                [tenant_id.is_some()],
             ))
             .bind(&event.event_id)
             .bind(&event.session_id)
@@ -302,7 +302,7 @@ impl TurnAuxiliaryEventWriter for DatabaseTurnAuxiliaryEventWriter {
             .bind(meta_duration_ms)
             .bind(&payload_hash)
             .bind(&ingestion_write_id)
-            .bind(workspace_id)
+            .bind(tenant_id)
             .execute(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;

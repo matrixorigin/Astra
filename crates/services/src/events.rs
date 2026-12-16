@@ -999,7 +999,7 @@ impl DatabaseEventService {
              (event_id, session_id, user_id, agent_id, agent_version, event_type, content, \
               parent_event_id, causal_chain_id, `metadata`, tool_call_id, meta_tool_name, \
               meta_duration_ms, payload_hash, ingestion_write_id, run_id, parent_run_id, turn_seq, \
-              token_usage, llm_model_used, token_input, token_output, token_total, workspace_id, created_at) ",
+              token_usage, llm_model_used, token_input, token_output, token_total, tenant_id, created_at) ",
         );
         sql.push_values(events.iter().enumerate(), |mut row, (ordinal, event)| {
             let record = &event.record;
@@ -1027,7 +1027,7 @@ impl DatabaseEventService {
                 .push_bind(token_fields.token_input)
                 .push_bind(token_fields.token_output)
                 .push_bind(token_fields.token_total)
-                .push_bind(state.admitted[&record.session_id].workspace_id());
+                .push_bind(state.admitted[&record.session_id].tenant_id());
             // NOW(6) is constant within a statement. Preserve input order for
             // session keyset pagination even when event IDs sort differently.
             row.push("TIMESTAMPADD(MICROSECOND, ")
@@ -1062,7 +1062,7 @@ impl DatabaseEventService {
                     fields.token_output.is_some(),
                     fields.token_total.is_some(),
                     state.admitted[&event.record.session_id]
-                        .workspace_id()
+                        .tenant_id()
                         .is_some(),
                 ]
             },
@@ -1263,7 +1263,7 @@ impl DatabaseEventService {
             .next()
             .and_then(|facts| facts.last_event_id.as_ref());
         let candidates = prepared.iter().filter_map(|entry| entry.as_ref().ok());
-        let runs = crate::storage::EventRunWorkspaces::load(
+        let runs = crate::storage::EventRunTenants::load(
             &mut tx,
             candidates
                 .clone()

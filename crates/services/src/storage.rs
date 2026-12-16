@@ -174,7 +174,7 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
     run_id VARCHAR(64) NOT NULL,
     user_id VARCHAR(128) NOT NULL,
     session_id VARCHAR(64) NOT NULL,
-    workspace_id VARCHAR(36) NULL,
+    tenant_id VARCHAR(36) NULL,
     parent_run_id VARCHAR(64) NULL,
     root_run_id VARCHAR(64) NOT NULL,
     ancestor_path VARCHAR(2048) NOT NULL,
@@ -260,7 +260,7 @@ const AGENT_RUNS_CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS agent_runs (
         user_id, work_id, work_branch_id, work_item_id, work_item_revision,
         parent_run_id, created_at, run_id
     )
-) CLUSTER BY (workspace_id, created_at)";
+) CLUSTER BY (tenant_id, created_at)";
 const AGENT_RUNS_RUNTIME_AUTHORITY_COLUMNS: &[&str] = &[
     "model_offering_id",
     "resolved_model_name",
@@ -281,7 +281,7 @@ const AGENT_RUNS_PRESERVED_COLUMNS: &[&str] = &[
     "run_id",
     "user_id",
     "session_id",
-    "workspace_id",
+    "tenant_id",
     "parent_run_id",
     "root_run_id",
     "ancestor_path",
@@ -471,7 +471,7 @@ fn agent_events_create_sql() -> String {
             event_id VARCHAR({AGENT_EVENT_ID_LEN}) NOT NULL,
             session_id VARCHAR(64) NOT NULL,
             user_id VARCHAR(128) NOT NULL,
-            workspace_id VARCHAR(36) NULL,
+            tenant_id VARCHAR(36) NULL,
             agent_id VARCHAR(255) NULL,
             agent_version VARCHAR(32) NULL,
             event_type VARCHAR(64) NOT NULL,
@@ -518,7 +518,7 @@ fn agent_events_create_sql() -> String {
             INDEX idx_agent_events_run (user_id, session_id, run_id, created_at),
             INDEX idx_agent_events_parent_run (user_id, session_id, parent_run_id, created_at),
             INDEX idx_agent_events_tool_call (user_id, session_id, tool_call_id)
-        ) CLUSTER BY (workspace_id, created_at)"
+        ) CLUSTER BY (tenant_id, created_at)"
     )
 }
 
@@ -956,22 +956,22 @@ pub struct SessionWriteAdmissionFacts {
     pub(crate) user_id: String,
     pub(crate) session_id: String,
     pub(crate) last_event_id: Option<String>,
-    workspace_id: Option<String>,
+    tenant_id: Option<String>,
 }
 
 impl SessionWriteAdmissionFacts {
-    pub fn workspace_id(&self) -> Option<&str> {
-        self.workspace_id.as_deref()
+    pub fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
     }
 }
 
 /// 一批事件共用一次 Run 归属读取。Run ID 全局唯一，不能用事件提供的 ID
-/// 给会话分配工作区，只能用它核对已经锁定的会话。
-pub struct EventRunWorkspaces {
+/// 给会话分配租户，只能用它核对已经锁定的会话。
+pub struct EventRunTenants {
     runs: HashMap<String, (String, String, Option<String>)>,
 }
 
-impl EventRunWorkspaces {
+impl EventRunTenants {
     pub async fn load<'a>(
         tx: &mut sqlx::Transaction<'_, MySql>,
         run_ids: impl IntoIterator<Item = &'a str>,
@@ -980,7 +980,7 @@ impl EventRunWorkspaces {
         let mut runs = HashMap::with_capacity(ids.len());
         if !ids.is_empty() {
             let mut query = QueryBuilder::<MySql>::new(
-                "SELECT run_id, user_id, session_id, workspace_id FROM agent_runs WHERE run_id IN (",
+                "SELECT run_id, user_id, session_id, tenant_id FROM agent_runs WHERE run_id IN (",
             );
             let mut values = query.separated(", ");
             for id in ids {
@@ -993,7 +993,7 @@ impl EventRunWorkspaces {
                     (
                         row.try_get("user_id")?,
                         row.try_get("session_id")?,
-                        row.try_get("workspace_id")?,
+                        row.try_get("tenant_id")?,
                     ),
                 );
             }
@@ -1003,13 +1003,13 @@ impl EventRunWorkspaces {
 
     pub fn matches(&self, session: &SessionWriteAdmissionFacts, run_id: Option<&str>) -> bool {
         let Some(id) = run_id else { return true };
-        let Some((user, session_id, workspace)) = self.runs.get(id) else {
+        let Some((user, session_id, tenant)) = self.runs.get(id) else {
             // 原生 CLI 日志可携带仅本地存在的 Run ID，这类事件始终没有分享归属。
-            return session.workspace_id.is_none();
+            return session.tenant_id.is_none();
         };
         user == &session.user_id
             && session_id == &session.session_id
-            && workspace == &session.workspace_id
+            && tenant == &session.tenant_id
     }
 }
 
@@ -1075,7 +1075,7 @@ async fn lock_session_write_row<T: TransactionConnection>(
             &mut query, user_id, session_id,
         );
     } else {
-        query.push(", workspace_id");
+        query.push(", tenant_id");
     }
     query
         .push(" FROM agent_sessions WHERE user_id = ")
@@ -1111,7 +1111,7 @@ where
             user_id: row.try_get("user_id")?,
             session_id: row.try_get("session_id")?,
             last_event_id: row.try_get("last_event_id")?,
-            workspace_id: row.try_get("workspace_id")?,
+            tenant_id: row.try_get("tenant_id")?,
         });
     }
     if !allow_lazy_create {
@@ -1122,7 +1122,7 @@ where
         Err(error) => return Err(error),
     }
     let created = sqlx::query(
-        "SELECT user_id, session_id, last_event_id, workspace_id FROM agent_sessions
+        "SELECT user_id, session_id, last_event_id, tenant_id FROM agent_sessions
          WHERE user_id = ? AND session_id = ? AND status <> 'deleting'
          LIMIT 1 FOR UPDATE",
     )
@@ -1135,7 +1135,7 @@ where
             user_id: row.try_get("user_id")?,
             session_id: row.try_get("session_id")?,
             last_event_id: row.try_get("last_event_id")?,
-            workspace_id: row.try_get("workspace_id")?,
+            tenant_id: row.try_get("tenant_id")?,
         })
     } else {
         Err(sqlx::Error::RowNotFound)
@@ -3191,7 +3191,7 @@ async fn ensure_core_schema_while_leased(
         "CREATE TABLE IF NOT EXISTS agent_sessions (
             session_id VARCHAR(64) NOT NULL,
             user_id VARCHAR(128) NOT NULL,
-            workspace_id VARCHAR(36) NULL,
+            tenant_id VARCHAR(36) NULL,
             agent_id VARCHAR(255) NULL,
             title VARCHAR(255) NULL,
             status VARCHAR(20) NOT NULL DEFAULT 'active',
@@ -4503,9 +4503,9 @@ fn verify_trace_clustering(table: &str, ddl: &str) -> Result<(), sqlx::Error> {
         .trim_end()
         .replace(['`', ' ', '\n', '\t', '\r'], "")
         .to_ascii_lowercase();
-    if !normalized.ends_with("clusterby(workspace_id,created_at)") {
+    if !normalized.ends_with("clusterby(tenant_id,created_at)") {
         return Err(sqlx::Error::Protocol(format!(
-            "{table} requires CLUSTER BY (workspace_id, created_at); recreate the database"
+            "{table} requires CLUSTER BY (tenant_id, created_at); recreate the database"
         )));
     }
     Ok(())
@@ -4533,7 +4533,7 @@ async fn verify_core_schema_shape(
             table.as_str(),
             "agent_sessions" | "agent_runs" | "agent_events"
         ) {
-            if column == "workspace_id"
+            if column == "tenant_id"
                 && (!row
                     .try_get::<String, _>("DATA_TYPE")?
                     .eq_ignore_ascii_case("varchar")
@@ -4541,7 +4541,7 @@ async fn verify_core_schema_shape(
                     || row.try_get::<Option<i64>, _>("CHARACTER_MAXIMUM_LENGTH")? != Some(36))
             {
                 return Err(sqlx::Error::Protocol(format!(
-                    "{table}.workspace_id must be nullable VARCHAR(36)"
+                    "{table}.tenant_id must be nullable VARCHAR(36)"
                 )));
             }
             if (matches!(column.as_str(), "user_id" | "session_id")
@@ -4649,15 +4649,15 @@ async fn verify_core_schema_shape(
         (
             "agent_sessions",
             &[
-                "workspace_id",
+                "tenant_id",
                 "delete_requested_at",
                 "provider_creation_hash",
                 "project_id",
                 "project_retention_policy",
             ][..],
         ),
-        ("agent_events", &["workspace_id", "session_id"][..]),
-        ("agent_runs", &["workspace_id"][..]),
+        ("agent_events", &["tenant_id", "session_id"][..]),
+        ("agent_runs", &["tenant_id"][..]),
         ("session_context_heads", &["fork_base_json"][..]),
         (
             "conversation_manifest_nodes",
@@ -6350,20 +6350,17 @@ mod tests {
     }
 
     #[test]
-    fn trace_clustering_requires_the_exact_workspace_time_order() {
+    fn trace_clustering_requires_the_exact_tenant_time_order() {
         for ddl in [AGENT_RUNS_CREATE_SQL, &agent_events_create_sql()] {
             verify_trace_clustering("trace", ddl).unwrap();
             for wrong in [
-                "created_at, workspace_id",
-                "workspace_id",
-                "workspace_id, created_at, user_id",
+                "created_at, tenant_id",
+                "tenant_id",
+                "tenant_id, created_at, user_id",
             ] {
                 assert!(
-                    verify_trace_clustering(
-                        "trace",
-                        &ddl.replace("workspace_id, created_at", wrong)
-                    )
-                    .is_err()
+                    verify_trace_clustering("trace", &ddl.replace("tenant_id, created_at", wrong))
+                        .is_err()
                 );
             }
         }

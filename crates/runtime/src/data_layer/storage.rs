@@ -304,7 +304,7 @@ fn unique_trace_event_indices(events: &[TraceEvent]) -> Vec<usize> {
 pub(crate) async fn insert_trace_events(
     tx: &mut sqlx::Transaction<'_, MySql>,
     events: &[TraceEvent],
-    workspace_id: Option<&str>,
+    tenant_id: Option<&str>,
 ) -> Result<AgentEventInsertBatchOutcome, sqlx::Error> {
     let Some(first) = events.first() else {
         return Ok(AgentEventInsertBatchOutcome::default());
@@ -330,7 +330,7 @@ pub(crate) async fn insert_trace_events(
           parent_event_id, causal_chain_id, run_id, parent_run_id, turn_id, turn_seq, \
           round_index, tool_call_id, parent_agent_id, trace_kind, token_usage, \
           llm_model_used, reasoning_content, token_input, token_output, token_total, \
-          meta_tool_name, meta_duration_ms, metadata, payload_hash, ingestion_write_id, workspace_id, created_at) ",
+          meta_tool_name, meta_duration_ms, metadata, payload_hash, ingestion_write_id, tenant_id, created_at) ",
     );
     insert.push_values(unique_indices.iter(), |mut row, index| {
         let event = &events[*index];
@@ -363,14 +363,14 @@ pub(crate) async fn insert_trace_events(
             .push_bind(&values.metadata_json)
             .push_bind(&values.payload_hash)
             .push_bind(&ingestion_write_id)
-            .push_bind(workspace_id)
+            .push_bind(tenant_id)
             .push_bind(&values.created_at);
     });
     insert.push(matrixone_null_shape_comment(
         unique_indices
             .iter()
             .flat_map(|index| values[*index].nullable_shape(&events[*index]))
-            .chain([workspace_id.is_some()]),
+            .chain([tenant_id.is_some()]),
     ));
     let inserted_rows = insert.build().execute(&mut **tx).await?.rows_affected();
 

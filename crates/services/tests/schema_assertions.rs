@@ -81,11 +81,11 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     }
     for table in ["agent_sessions", "agent_runs", "agent_events"] {
         assert_eq!(
-            column_nullable(&pool, &schema, table, "workspace_id").await,
+            column_nullable(&pool, &schema, table, "tenant_id").await,
             Some(true)
         );
         assert_eq!(
-            column_character_maximum_length(&pool, &schema, table, "workspace_id").await,
+            column_character_maximum_length(&pool, &schema, table, "tenant_id").await,
             Some(36)
         );
     }

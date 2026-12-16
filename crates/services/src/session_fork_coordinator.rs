@@ -1265,7 +1265,7 @@ pub(crate) fn push_provider_session_scope(
     user_id: &str,
     session_id: &str,
 ) {
-    query.push("workspace_id, JSON_EXTRACT(`metadata`, '$.__astra_provider_scope_proof_v1') IS NOT NULL AS has_scope_binding,
+    query.push("tenant_id, JSON_EXTRACT(`metadata`, '$.__astra_provider_scope_proof_v1') IS NOT NULL AS has_scope_binding,
                 JSON_EXTRACT(`metadata`, '$.__astra_provider_memory_scope_proof_v1') IS NOT NULL AS has_memory_scope_binding,
                 JSON_EXTRACT(`metadata`, '$.fork_id') IS NOT NULL AS has_fork_metadata,
                 CASE WHEN OCTET_LENGTH(JSON_UNQUOTE(JSON_EXTRACT(`metadata`, '$.__astra_provider_scope_proof_v1'))) = 43
@@ -1294,7 +1294,7 @@ pub(crate) fn push_provider_session_scope(
 pub(crate) struct ProviderSessionScopeFacts {
     user_id: String,
     session_id: String,
-    pub(crate) workspace_id: Option<String>,
+    pub(crate) tenant_id: Option<String>,
     has_memory_scope_binding: bool,
     has_scope_binding: bool,
     has_fork_metadata: bool,
@@ -1311,7 +1311,7 @@ impl ProviderSessionScopeFacts {
         Ok(Self {
             user_id: user_id.to_owned(),
             session_id: session_id.to_owned(),
-            workspace_id: row.try_get("workspace_id")?,
+            tenant_id: row.try_get("tenant_id")?,
             has_memory_scope_binding: row.try_get("has_memory_scope_binding")?,
             has_scope_binding: row.try_get("has_scope_binding")?,
             has_fork_metadata: row.try_get("has_fork_metadata")?,
@@ -1332,16 +1332,15 @@ impl ProviderSessionScopeFacts {
     ) -> Result<(), SessionForkCoordinatorError> {
         let user_id = self.user_id.as_str();
         let session_id = self.session_id.as_str();
-        if (self.workspace_id.is_some() || self.has_scope_binding || self.scope_manifest.is_some())
-            && self.workspace_id.as_deref()
-                != required
-                    .and_then(|owner| crate::auth::session::trace_workspace_id(user_id, owner))
+        if (self.tenant_id.is_some() || self.has_scope_binding || self.scope_manifest.is_some())
+            && self.tenant_id.as_deref()
+                != required.and_then(|owner| crate::auth::session::trace_tenant_id(user_id, owner))
         {
             return Err(SessionForkCoordinatorError::Forbidden);
         }
         if legacy_moi_session_namespace(user_id)
             && !self.has_memory_scope_binding
-            && self.workspace_id.is_none()
+            && self.tenant_id.is_none()
         {
             return Ok(());
         }
@@ -1353,7 +1352,7 @@ impl ProviderSessionScopeFacts {
                     Ok(())
                 };
             };
-            if self.workspace_id.is_none()
+            if self.tenant_id.is_none()
                 && !self.has_scope_binding
                 && !self.has_fork_metadata
                 && !self.has_memory_scope_binding
@@ -1408,8 +1407,8 @@ async fn insert_fork_child_session(
         "fork_parent_branch_id": manifest.parent_key.branch_id,
         "fork_parent_manifest_root": manifest.parent_head.latest_manifest_root,
     });
-    let workspace_id = manifest.provider_owner.as_ref().and_then(|owner| {
-        crate::auth::session::trace_workspace_id(&manifest.parent_key.owner_user_id, owner)
+    let tenant_id = manifest.provider_owner.as_ref().and_then(|owner| {
+        crate::auth::session::trace_tenant_id(&manifest.parent_key.owner_user_id, owner)
     });
     if let (Some(required), Some(encryptor)) = (manifest.provider_owner.as_ref(), encryptor)
         && let Some(owner) = retained_provider_session_owner(
@@ -1441,26 +1440,26 @@ async fn insert_fork_child_session(
                 &owner.provider_id,
                 &owner.provider_scope_id,
             ));
-    } else if workspace_id.is_some() {
+    } else if tenant_id.is_some() {
         return Err(SessionForkCoordinatorError::Forbidden);
     }
     let result = sqlx::query(astra_core::matrixone_statement_with_null_shape(
         "INSERT IGNORE INTO agent_sessions
          (session_id, user_id, agent_id, title, status, event_count, metadata,
           project_id, project_retention_policy, config_version_id,
-          created_at, updated_at, last_active_at, workspace_id)
+          created_at, updated_at, last_active_at, tenant_id)
          SELECT ?, user_id, agent_id, CONCAT(COALESCE(title, 'Session'), ' (fork)'),
                 'active', 0, ?, project_id, project_retention_policy, config_version_id,
-                NOW(6), NOW(6), NOW(6), workspace_id
+                NOW(6), NOW(6), NOW(6), tenant_id
          FROM agent_sessions
-         WHERE user_id = ? AND session_id = ? AND workspace_id <=> ?",
-        [workspace_id.is_some()],
+         WHERE user_id = ? AND session_id = ? AND tenant_id <=> ?",
+        [tenant_id.is_some()],
     ))
     .bind(&manifest.child_key.session_id)
     .bind(to_json("fork_session_metadata", &metadata)?)
     .bind(&manifest.parent_key.owner_user_id)
     .bind(&manifest.parent_key.session_id)
-    .bind(workspace_id)
+    .bind(tenant_id)
     .execute(&mut **tx)
     .await
     .map_err(|source| database_error("insert_fork_child_session", source))?;
@@ -1786,7 +1785,7 @@ mod tests {
         let mut facts = ProviderSessionScopeFacts {
             user_id: "external_authorized:moi:example".into(),
             session_id: "session".into(),
-            workspace_id: None,
+            tenant_id: None,
             has_memory_scope_binding: false,
             has_scope_binding: false,
             has_fork_metadata: false,

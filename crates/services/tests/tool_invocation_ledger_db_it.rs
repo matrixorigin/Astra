@@ -282,8 +282,8 @@ async fn terminal_run_compaction_atomically_preserves_replay_and_blocks_new_disp
         .map(|index| identity(&prefix, &format!("archive-call-{index}")))
         .collect::<Vec<_>>();
     cleanup(&pool, &identities[0]).await;
-    let workspace = Uuid::new_v4().to_string();
-    insert_active_run_with_workspace(&pool, &identities[0], Some(&workspace)).await;
+    let tenant = Uuid::new_v4().to_string();
+    insert_active_run_with_tenant(&pool, &identities[0], Some(&tenant)).await;
     let ledger = DatabaseToolInvocationLedger::new(shared);
     let invocation_fingerprint = fingerprint("archive-result");
     let invocation_decision = decision();
@@ -529,19 +529,19 @@ async fn terminal_run_compaction_atomically_preserves_replay_and_blocks_new_disp
     .await
     .unwrap();
     assert_eq!(deferred_events, 1, "active lease deferral is recorded once");
-    let workspace_events: i64 = sqlx::query_scalar(
+    let tenant_events: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM agent_events
-         WHERE user_id = ? AND session_id = ? AND run_id = ? AND workspace_id = ?
+         WHERE user_id = ? AND session_id = ? AND run_id = ? AND tenant_id = ?
            AND event_type IN ('tool_invocation_run_reconciled', 'tool_invocation_compaction_deferred')",
     )
     .bind(&identities[0].user_id)
     .bind(&identities[0].session_id)
     .bind(&identities[0].run_id)
-    .bind(&workspace)
+    .bind(&tenant)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(workspace_events, reconciliation_events + deferred_events);
+    assert_eq!(tenant_events, reconciliation_events + deferred_events);
     let diagnostics = ledger
         .lifecycle_diagnostics(
             &identities[0].user_id,
@@ -830,29 +830,29 @@ async fn dispatch_fails_closed_when_the_work_provider_generation_is_stale() {
 }
 
 async fn insert_active_run(pool: &sqlx::Pool<sqlx::MySql>, identity: &ToolInvocationIdentity) {
-    insert_active_run_with_workspace(pool, identity, None).await;
+    insert_active_run_with_tenant(pool, identity, None).await;
 }
 
-async fn insert_active_run_with_workspace(
+async fn insert_active_run_with_tenant(
     pool: &sqlx::Pool<sqlx::MySql>,
     identity: &ToolInvocationIdentity,
-    workspace: Option<&str>,
+    tenant: Option<&str>,
 ) {
     sqlx::query(
         "INSERT INTO agent_sessions
-         (session_id, user_id, title, status, event_count, workspace_id)
+         (session_id, user_id, title, status, event_count, tenant_id)
          VALUES (?, ?, 'tool invocation ledger test', 'active', 0, ?)",
     )
     .bind(&identity.session_id)
     .bind(&identity.user_id)
-    .bind(workspace)
+    .bind(tenant)
     .execute(pool)
     .await
     .unwrap();
     sqlx::query(
         "INSERT INTO agent_runs
          (run_id, user_id, session_id, root_run_id, ancestor_path, status,
-          owner_pod_id, owner_lease_expires_at, run_generation, workspace_id)
+          owner_pod_id, owner_lease_expires_at, run_generation, tenant_id)
          VALUES (?, ?, ?, ?, ?, 'running', 'tool-invocation-ledger-test-owner',
                  TIMESTAMPADD(MINUTE, 10, NOW(6)), 0, ?)",
     )
@@ -864,7 +864,7 @@ async fn insert_active_run_with_workspace(
     // leading separator describes no valid root→child chain and production
     // execution authority correctly rejects it.
     .bind(&identity.run_id)
-    .bind(workspace)
+    .bind(tenant)
     .execute(pool)
     .await
     .unwrap();

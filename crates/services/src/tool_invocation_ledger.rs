@@ -540,11 +540,11 @@ impl DatabaseToolInvocationLedger {
             &mut tx, session_id, user_id, false,
         )
         .await?;
-        let (run_status, workspace_id) =
+        let (run_status, tenant_id) =
             lock_terminal_run(&mut tx, user_id, session_id, run_id).await?;
-        if session.workspace_id() != workspace_id.as_deref() {
+        if session.tenant_id() != tenant_id.as_deref() {
             return Err(sqlx::Error::Protocol(
-                "terminal Run workspace differs from its session".into(),
+                "terminal Run tenant differs from its session".into(),
             )
             .into());
         }
@@ -671,11 +671,11 @@ impl DatabaseToolInvocationLedger {
             );
             let insert = sqlx::query(astra_core::matrixone_statement_with_null_shape(
                 "INSERT INTO agent_events
-                 (workspace_id, event_id, session_id, user_id, run_id, event_type, content, metadata, payload_hash, ingestion_write_id, created_at)
+                 (tenant_id, event_id, session_id, user_id, run_id, event_type, content, metadata, payload_hash, ingestion_write_id, created_at)
                  VALUES (?, ?, ?, ?, ?, 'tool_invocation_run_reconciled', ?, ?, ?, ?, NOW(6))",
-                [workspace_id.is_some()],
+                [tenant_id.is_some()],
             ))
-            .bind(&workspace_id)
+            .bind(&tenant_id)
             .bind(&event_id)
             .bind(session_id)
             .bind(user_id)
@@ -734,11 +734,11 @@ impl DatabaseToolInvocationLedger {
                 );
                 sqlx::query(astra_core::matrixone_statement_with_null_shape(
                     "INSERT INTO agent_events
-                     (workspace_id, event_id, session_id, user_id, run_id, event_type, content, metadata, payload_hash, ingestion_write_id, created_at)
+                     (tenant_id, event_id, session_id, user_id, run_id, event_type, content, metadata, payload_hash, ingestion_write_id, created_at)
                      VALUES (?, ?, ?, ?, ?, 'tool_invocation_compaction_deferred', ?, ?, ?, ?, NOW(6))",
-                    [workspace_id.is_some()],
+                    [tenant_id.is_some()],
                 ))
-                .bind(&workspace_id)
+                .bind(&tenant_id)
                 .bind(&event_id)
                 .bind(session_id)
                 .bind(user_id)
@@ -1998,7 +1998,7 @@ async fn lock_terminal_run(
     run_id: &str,
 ) -> Result<(String, Option<String>), ToolInvocationLedgerStoreError> {
     let row = sqlx::query(
-        "SELECT session_id, status, workspace_id FROM agent_runs
+        "SELECT session_id, status, tenant_id FROM agent_runs
          WHERE user_id = ? AND run_id = ? FOR UPDATE",
     )
     .bind(user_id)
@@ -2026,7 +2026,7 @@ async fn lock_terminal_run(
             status,
         });
     }
-    Ok((status, row.try_get("workspace_id")?))
+    Ok((status, row.try_get("tenant_id")?))
 }
 
 fn select_record_query(

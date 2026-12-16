@@ -14975,7 +14975,7 @@ impl DatabaseRunStateStore {
         tx: &mut Transaction<'_, MySql>,
         record: &DurableRunRecord,
         retry_scope: &str,
-        workspace_id: Option<&str>,
+        tenant_id: Option<&str>,
         null_shape: &[bool],
         encoded_opening: Option<&EncodedRunOpening>,
     ) -> Result<sqlx::mysql::MySqlQueryResult, sqlx::Error> {
@@ -15003,7 +15003,7 @@ impl DatabaseRunStateStore {
             .map(|bytes| bytes as i64);
         let insert_sql = matrixone_statement_with_null_shape(
             "INSERT INTO agent_runs
-             (run_id, user_id, session_id, workspace_id, parent_run_id, root_run_id, ancestor_path, depth,
+             (run_id, user_id, session_id, tenant_id, parent_run_id, root_run_id, ancestor_path, depth,
               delegation_id, agent_id, retry_of, retry_scope, status, waiting_for,
               owner_pod_id, owner_lease_expires_at, run_generation, last_event_idx, last_guidance_event_idx,
               checkpoint_version, current_checkpoint_id, current_checkpoint_hash, error_code, error_message,
@@ -15021,7 +15021,7 @@ impl DatabaseRunStateStore {
             .bind(&record.run_id)
             .bind(&record.user_id)
             .bind(&record.session_id)
-            .bind(workspace_id)
+            .bind(tenant_id)
             .bind(&record.parent_run_id)
             .bind(record.root_run_id.as_deref().unwrap_or(&record.run_id))
             .bind(record.ancestor_path.as_deref().unwrap_or(&record.run_id))
@@ -16354,9 +16354,9 @@ impl DatabaseRunStateStore {
             .map_err(|error| RunAdmissionError::Persistence(error.to_string()))?;
         let requirement =
             crate::session_fork_coordinator::ProviderSessionScopeRequirement::ExistingConversation;
-        let workspace_id = provider_scope
+        let tenant_id = provider_scope
             .as_ref()
-            .and_then(|scope| scope.workspace_id.as_deref());
+            .and_then(|scope| scope.tenant_id.as_deref());
         if let Some(scope) = &provider_scope {
             scope.authorize(
                 provider_owner.as_ref(),
@@ -16471,7 +16471,7 @@ impl DatabaseRunStateStore {
             .and_then(DurableWorkRunBinding::item)
             .is_some();
         let run_insert_null_shape = [
-            workspace_id.is_some(),
+            tenant_id.is_some(),
             record.parent_run_id.is_some(),
             record.delegation_id.is_some(),
             record.agent_id.is_some(),
@@ -16513,7 +16513,7 @@ impl DatabaseRunStateStore {
                 &mut tx,
                 &record,
                 &retry_scope,
-                workspace_id,
+                tenant_id,
                 &run_insert_null_shape,
                 encoded_opening.as_ref(),
             )
@@ -33947,21 +33947,21 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "需要独立 MatrixOne 服务及 ASTRA_TEST_DB_IT=1"]
-    async fn database_trace_workspace_survives_child_retry_lease_and_cancel_ack_loss() {
+    async fn database_trace_tenant_survives_child_retry_lease_and_cancel_ack_loss() {
         let (store, pool) = setup_database_run_state_store_it().await;
-        let key = Arc::new(crate::auth::FernetTokenEncryptor::new("trace-workspace-test").unwrap());
+        let key = Arc::new(crate::auth::FernetTokenEncryptor::new("trace-tenant-test").unwrap());
         let store = store.with_scope_encryptor(key.clone());
         let user = format!("provider_authorized:moi:{}", Uuid::new_v4());
         let session = Uuid::new_v4().to_string();
-        let workspace = Uuid::new_v4().to_string();
-        let proof = key.sign_provider_session_scope(&user, &session, "moi", &workspace);
+        let tenant = Uuid::new_v4().to_string();
+        let proof = key.sign_provider_session_scope(&user, &session, "moi", &tenant);
         sqlx::query(
-            "INSERT INTO agent_sessions (user_id, session_id, workspace_id, metadata)
+            "INSERT INTO agent_sessions (user_id, session_id, tenant_id, metadata)
                      VALUES (?, ?, ?, ?)",
         )
         .bind(&user)
         .bind(&session)
-        .bind(&workspace)
+        .bind(&tenant)
         .bind(json!({(crate::auth::session::PROVIDER_SCOPE_PROOF_KEY):proof}).to_string())
         .execute(pool.get())
         .await
@@ -33983,16 +33983,16 @@ mod tests {
         };
         let wrong = scoped(durable_run_record(&root_id), &Uuid::new_v4().to_string());
         assert!(store.insert_run(wrong).await.is_err());
-        let root = scoped(durable_run_record(&root_id), &workspace);
+        let root = scoped(durable_run_record(&root_id), &tenant);
         store.insert_run(root).await.unwrap();
-        let child = scoped(durable_child_run_record(&child_id, &root_id), &workspace);
+        let child = scoped(durable_child_run_record(&child_id, &root_id), &tenant);
         store.insert_run(child).await.unwrap();
-        let mut retry = scoped(durable_child_run_record(&retry_id, &root_id), &workspace);
+        let mut retry = scoped(durable_child_run_record(&retry_id, &root_id), &tenant);
         retry.retry_of = Some(child_id.clone());
         store.insert_run(retry).await.unwrap();
         let rows = || async {
             sqlx::query_as::<_, (String, String, String)>(
-                "SELECT run_id, workspace_id, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f')
+                "SELECT run_id, tenant_id, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f')
                  FROM agent_runs WHERE user_id=? AND session_id=? ORDER BY run_id",
             )
             .bind(&user)
@@ -34003,7 +34003,7 @@ mod tests {
         };
         let original = rows().await;
         assert_eq!(original.len(), 3);
-        assert!(original.iter().all(|(_, id, _)| id == &workspace));
+        assert!(original.iter().all(|(_, id, _)| id == &tenant));
         assert!(
             store
                 .renew_owner_lease(&user, &session, &root_id, 0, &[STATUS_RUNNING], None)

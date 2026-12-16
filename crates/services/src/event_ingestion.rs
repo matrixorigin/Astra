@@ -1690,7 +1690,7 @@ pub fn canonical_token_usage_from_journal_event(
 #[derive(Debug)]
 struct IngestionEventInsertValues<'a> {
     event: &'a IngestionEvent,
-    workspace_id: Option<&'a str>,
+    tenant_id: Option<&'a str>,
     payload_hash: String,
     token_usage_json: Option<String>,
     metadata_json: Option<String>,
@@ -1748,7 +1748,7 @@ impl<'a> IngestionEventInsertValues<'a> {
         let meta_duration_ms = metadata_duration_ms(metadata);
         Ok(Self {
             event,
-            workspace_id: None,
+            tenant_id: None,
             payload_hash,
             token_usage_json: token_fields.token_usage_json,
             metadata_json: metadata.map(Value::to_string),
@@ -1781,7 +1781,7 @@ impl<'a> IngestionEventInsertValues<'a> {
             self.event.run_id.is_some(),
             self.event.parent_run_id.is_some(),
             self.event.turn_seq.is_some(),
-            self.workspace_id.is_some(),
+            self.tenant_id.is_some(),
         ]
     }
 }
@@ -1897,7 +1897,7 @@ const INGESTION_EVENT_INSERT_PREFIX: &str = "INSERT IGNORE INTO agent_events \
       created_at, parent_event_id, causal_chain_id, \
       tool_call_id, meta_tool_name, meta_duration_ms, \
       token_input, token_output, token_total, payload_hash, \
-      ingestion_write_id, run_id, parent_run_id, turn_seq, workspace_id) ";
+      ingestion_write_id, run_id, parent_run_id, turn_seq, tenant_id) ";
 
 async fn insert_ingestion_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
@@ -1935,7 +1935,7 @@ async fn insert_ingestion_rows(
             .push_bind(&event.run_id)
             .push_bind(&event.parent_run_id)
             .push_bind(event.turn_seq.map(i64::from))
-            .push_bind(values.workspace_id);
+            .push_bind(values.tenant_id);
     });
     builder.push(matrixone_null_shape_comment(
         values
@@ -2741,12 +2741,12 @@ impl EventIngestionWorker {
         }
 
         let ingestion_write_id = uuid::Uuid::new_v4().to_string();
-        let runs = crate::storage::EventRunWorkspaces::load(
+        let runs = crate::storage::EventRunTenants::load(
             &mut tx,
             events.iter().filter_map(|event| event.run_id.as_deref()),
         )
         .await
-        .map_err(|error| format!("read event Run workspaces: {error}"))?;
+        .map_err(|error| format!("read event Run tenants: {error}"))?;
         let mut terminals =
             vec![
                 IngestionDeliveryTerminal::Rejected(IngestionRejectionReason::SessionAdmission);
@@ -2760,7 +2760,7 @@ impl EventIngestionWorker {
                 continue;
             }
             let mut row = IngestionEventInsertValues::from_event(event)?;
-            row.workspace_id = session.workspace_id();
+            row.tenant_id = session.tenant_id();
             accepted.push(index);
             event_rows.push(row);
         }
@@ -3010,7 +3010,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "需要独立 MatrixOne 服务及 ASTRA_TEST_DB_IT=1"]
-    async fn trace_workspace_batch_isolates_unverified_runs_and_replays() {
+    async fn trace_tenant_batch_isolates_unverified_runs_and_replays() {
         assert_eq!(std::env::var("ASTRA_TEST_DB_IT").as_deref(), Ok("1"));
         let settings = astra_core::MatrixOneSettings::from_env();
         crate::storage::ensure_core_schema(&settings, "mysql")
@@ -3022,7 +3022,7 @@ mod tests {
         let b = uuid::Uuid::new_v4().to_string();
         let run = uuid::Uuid::new_v4().to_string();
         sqlx::query(
-            "INSERT INTO agent_sessions (user_id,session_id,workspace_id)
+            "INSERT INTO agent_sessions (user_id,session_id,tenant_id)
                      VALUES (?, 'a', ?), (?, 'b', ?), (?, 'native', NULL)",
         )
         .bind(&user)
@@ -3033,7 +3033,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO agent_runs (user_id, session_id, workspace_id, run_id, root_run_id, ancestor_path, status)
+        sqlx::query("INSERT INTO agent_runs (user_id, session_id, tenant_id, run_id, root_run_id, ancestor_path, status)
                      VALUES (?, 'a', ?, ?, ?, ?, 'completed')")
             .bind(&user).bind(&a).bind(&run).bind(&run).bind(&run).execute(&pool).await.unwrap();
         let event = |id, session, run_id: Option<&str>| {
@@ -3070,7 +3070,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.events_dropped_permanent, 1);
         let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-            "SELECT event_id, workspace_id FROM agent_events WHERE user_id=? ORDER BY event_id",
+            "SELECT event_id, tenant_id FROM agent_events WHERE user_id=? ORDER BY event_id",
         )
         .bind(&user)
         .fetch_all(&pool)
