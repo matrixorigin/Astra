@@ -194,6 +194,23 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
     let Some(sub) = argv.get(idx) else { return };
     let sub = sub.risk_text().to_ascii_lowercase();
     let tail = &argv[idx + 1..];
+    if sub == "push" {
+        let push = parse_git_push_arguments(tail.iter().map(CommandWord::risk_text));
+        if push.skip_hook {
+            violations.push(V::HookSkipFlag {
+                flag: "--no-verify",
+            });
+        }
+        if push.force {
+            violations.push(V::ForcePush);
+            if let Some(branch) = protected_push_target(&push.refspecs) {
+                violations.push(V::ForcePushProtectedBranch {
+                    branch: branch.to_owned(),
+                });
+            }
+        }
+        return;
+    }
     let mut args = Vec::new();
     let mut words = tail.iter();
     while let Some(word) = words.next() {
@@ -244,14 +261,6 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
     let has_exec = option("--exec") || args.iter().any(|a| a.starts_with("-x"));
     let worktree = |operation| V::WorktreeDestructive { operation };
     match sub.as_str() {
-        "push" if has("-f") || has("--force") || option("--force-with-lease") => {
-            violations.push(V::ForcePush);
-            if let Some(branch) = protected_push_target(&args, words.as_slice()) {
-                violations.push(V::ForcePushProtectedBranch {
-                    branch: branch.to_owned(),
-                });
-            }
-        }
         "commit" if has("--amend") => violations.push(V::CommitAmend),
         "rebase" if has_exec => violations.push(V::RebaseExec),
         "pull" if has_exec && (has("-r") || option("--rebase")) => violations.push(V::RebaseExec),
@@ -285,16 +294,66 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
     }
 }
 
-fn protected_push_target<'a>(
-    options_and_operands: &'a [String],
-    trailing_operands: &'a [CommandWord],
-) -> Option<&'a str> {
-    // The option terminator leaves the rest of argv available as operands.
-    options_and_operands
+#[derive(Default)]
+struct GitPushArguments<'a> {
+    force: bool,
+    skip_hook: bool,
+    refspecs: Vec<&'a str>,
+}
+
+fn parse_git_push_arguments<'a>(mut args: impl Iterator<Item = &'a str>) -> GitPushArguments<'a> {
+    let mut push = GitPushArguments::default();
+    let mut options = true;
+    let mut has_repository_operand = false;
+    while let Some(arg) = args.next() {
+        if options && arg == "--" {
+            options = false;
+            continue;
+        }
+        if options && arg.starts_with('-') && arg != "-" {
+            match arg {
+                "-f" | "--force" | "--force-with-lease" => push.force = true,
+                "--no-verify" => push.skip_hook = true,
+                "--repo"
+                | "--receive-pack"
+                | "--exec"
+                | "--recurse-submodules"
+                | "--push-option"
+                | "-o" => {
+                    args.next();
+                }
+                arg if arg.starts_with("--force-with-lease=") => push.force = true,
+                arg if arg
+                    .strip_prefix('-')
+                    .and_then(|flags| flags.strip_suffix('o'))
+                    .is_some_and(|prefix| {
+                        !prefix.is_empty() && prefix.chars().all(|flag| "vqdnfu46".contains(flag))
+                    }) =>
+                {
+                    args.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if has_repository_operand {
+            push.refspecs.push(arg);
+        } else {
+            has_repository_operand = true;
+        }
+    }
+    push
+}
+
+fn protected_push_target<'a>(refspecs: &[&'a str]) -> Option<&'a str> {
+    refspecs
         .iter()
-        .map(String::as_str)
-        .filter(|value| !value.starts_with('-'))
-        .chain(trailing_operands.iter().map(CommandWord::risk_text))
+        .copied()
+        .map(|spec| spec.trim_start_matches('+'))
+        .map(|spec| {
+            spec.split_once(':')
+                .map_or(spec, |(_, destination)| destination)
+        })
         .find(|branch| {
             matches!(
                 branch.rsplit('/').next(),
@@ -485,15 +544,31 @@ EOF
     }
 
     #[test]
-    fn protected_push_targets_include_operands_after_options() {
-        let origin = CommandWord::Literal("origin".into());
-        let feature = CommandWord::Literal("refs/heads/feature/docs".into());
-        let protected = CommandWord::Literal("refs/heads/main".into());
-        assert_eq!(
-            protected_push_target(&[], &[origin.clone(), protected]),
-            Some("refs/heads/main"),
+    fn push_options_do_not_become_targets() {
+        for option in ["-o", "--push-option", "-vo"] {
+            let push = parse_git_push_arguments(
+                [option, "staging", "--", "origin", "refs/heads/feature/docs"].into_iter(),
+            );
+            assert_eq!(push.refspecs, ["refs/heads/feature/docs"]);
+            assert_eq!(protected_push_target(&push.refspecs), None);
+        }
+        let push = parse_git_push_arguments(
+            ["--push-option", "--no-verify", "origin", "feature"].into_iter(),
         );
-        assert_eq!(protected_push_target(&[], &[origin, feature]), None);
+        assert!(!push.skip_hook);
+        assert_eq!(push.refspecs, ["feature"]);
+    }
+
+    #[test]
+    fn protected_push_targets_use_the_refspec_destination() {
+        for (refspec, expected) in [
+            ("topic:main", Some("main")),
+            ("topic:refs/heads/main", Some("refs/heads/main")),
+            ("main:feature/docs", None),
+            ("refs/heads/main", Some("refs/heads/main")),
+        ] {
+            assert_eq!(protected_push_target(&[refspec]), expected);
+        }
     }
 
     #[test]
