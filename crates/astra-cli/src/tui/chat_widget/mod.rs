@@ -4711,6 +4711,9 @@ impl ChatWidget {
         self.end_turn_agent_observation();
         self.commit_explain_analyze_projection();
         self.commit_cell(Box::new(SystemCell::error(msg)));
+    }
+
+    pub(super) fn notify_unconfirmed_agents(&mut self) {
         if self.agent_runs.take_unconfirmed_notice() {
             self.on_system_info("Some agent results are unconfirmed. Use /agent to check their status and output before restarting work.".into());
         }
@@ -8268,6 +8271,7 @@ mod tests {
                 .count()
         };
         w.handle_event(AppEvent::wire(WireEvent::TurnError("stopped".into())));
+        w.notify_unconfirmed_agents();
         assert_eq!(notices(&w), 1);
 
         // Reconciling two identities for this run must preserve the notice.
@@ -8280,6 +8284,7 @@ mod tests {
         w.agent_runs.rename("reviewer", "run-reviewer".into());
         assert_eq!(w.agent_run_ids(), ["run-reviewer"]);
         w.handle_event(AppEvent::wire(WireEvent::TurnError("stopped again".into())));
+        w.notify_unconfirmed_agents();
         assert_eq!(notices(&w), 1);
     }
 
@@ -8309,6 +8314,7 @@ mod tests {
                 .message()
                 .to_owned()
         };
+        w.notify_unconfirmed_agents();
         assert!(last_message(&w).contains("/agent"));
         for id in ["a", "b"] {
             assert_eq!(
@@ -8319,6 +8325,7 @@ mod tests {
         w.handle_event(AppEvent::wire(WireEvent::TurnError(
             "second failure".into(),
         )));
+        w.notify_unconfirmed_agents();
         assert_eq!(last_message(&w), "second failure");
     }
 
