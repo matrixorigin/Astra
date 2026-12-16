@@ -304,6 +304,7 @@ fn unique_trace_event_indices(events: &[TraceEvent]) -> Vec<usize> {
 pub(crate) async fn insert_trace_events(
     tx: &mut sqlx::Transaction<'_, MySql>,
     events: &[TraceEvent],
+    workspace_id: Option<&str>,
 ) -> Result<AgentEventInsertBatchOutcome, sqlx::Error> {
     let Some(first) = events.first() else {
         return Ok(AgentEventInsertBatchOutcome::default());
@@ -329,7 +330,7 @@ pub(crate) async fn insert_trace_events(
           parent_event_id, causal_chain_id, run_id, parent_run_id, turn_id, turn_seq, \
           round_index, tool_call_id, parent_agent_id, trace_kind, token_usage, \
           llm_model_used, reasoning_content, token_input, token_output, token_total, \
-          meta_tool_name, meta_duration_ms, metadata, payload_hash, ingestion_write_id, created_at) ",
+          meta_tool_name, meta_duration_ms, metadata, payload_hash, ingestion_write_id, workspace_id, created_at) ",
     );
     insert.push_values(unique_indices.iter(), |mut row, index| {
         let event = &events[*index];
@@ -362,12 +363,14 @@ pub(crate) async fn insert_trace_events(
             .push_bind(&values.metadata_json)
             .push_bind(&values.payload_hash)
             .push_bind(&ingestion_write_id)
+            .push_bind(workspace_id)
             .push_bind(&values.created_at);
     });
     insert.push(matrixone_null_shape_comment(
         unique_indices
             .iter()
-            .flat_map(|index| values[*index].nullable_shape(&events[*index])),
+            .flat_map(|index| values[*index].nullable_shape(&events[*index]))
+            .chain([workspace_id.is_some()]),
     ));
     let inserted_rows = insert.build().execute(&mut **tx).await?.rows_affected();
 
@@ -470,7 +473,7 @@ mod tests {
         let session = uuid::Uuid::new_v4().to_string();
         let first = TraceEvent::new("first", &session, &owner, "trace_span", "runtime");
         let mut tx = pool.begin().await.unwrap();
-        let seeded = insert_trace_events(&mut tx, std::slice::from_ref(&first))
+        let seeded = insert_trace_events(&mut tx, std::slice::from_ref(&first), None)
             .await
             .unwrap();
         assert_eq!(seeded.inserted, 1);
@@ -482,7 +485,7 @@ mod tests {
             collision.parent_event_id = Some("rejected-parent".into());
             events.push(collision);
         }
-        let outcome = insert_trace_events(&mut tx, &events).await.unwrap();
+        let outcome = insert_trace_events(&mut tx, &events, None).await.unwrap();
         assert_eq!(outcome.inserted, 1);
         assert_eq!(outcome.last_inserted_event_id.as_deref(), Some("sibling"));
         assert_eq!(
@@ -514,7 +517,9 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(edges, 0, "rejected parents must not create causal edges");
-        let replay = insert_trace_events(&mut tx, &events[..3]).await.unwrap();
+        let replay = insert_trace_events(&mut tx, &events[..3], None)
+            .await
+            .unwrap();
         assert_eq!(replay.inserted, 0);
         assert!(
             replay

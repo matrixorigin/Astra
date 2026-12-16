@@ -79,6 +79,23 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
             Some(true)
         );
     }
+    for table in ["agent_sessions", "agent_runs", "agent_events"] {
+        assert_eq!(
+            column_nullable(&pool, &schema, table, "workspace_id").await,
+            Some(true)
+        );
+        assert_eq!(
+            column_character_maximum_length(&pool, &schema, table, "workspace_id").await,
+            Some(36)
+        );
+    }
+    for table in ["agent_runs", "agent_events"] {
+        assert!(primary_key_columns(&pool, &schema, table).await.is_empty());
+    }
+    assert_eq!(
+        unique_key_columns(&pool, &schema, "agent_runs", "uq_agent_runs_run_id").await,
+        ["run_id"]
+    );
     let run_columns = column_names(&pool, &schema, "agent_runs").await;
     assert!(run_columns.iter().any(|column| column == "terminal_at"));
     assert_eq!(
@@ -895,9 +912,9 @@ async fn schema_rationalization_runtime_contract() {
     );
 
     assert_eq!(
-        primary_key_columns(&pool, &schema, "agent_runs").await,
+        unique_key_columns(&pool, &schema, "agent_runs", "uq_agent_runs_owner_run").await,
         ["user_id", "run_id"],
-        "agent_runs primary key must carry the owner boundary"
+        "agent_runs unique key must carry the owner boundary"
     );
     assert_eq!(
         primary_key_columns(&pool, &schema, "edge_agent_registry").await,
@@ -1271,7 +1288,13 @@ async fn phase1_run_durability_schema_contract() {
         );
     }
     assert_eq!(
-        primary_key_columns(&pool, &schema, "agent_events").await,
+        unique_key_columns(
+            &pool,
+            &schema,
+            "agent_events",
+            "uq_agent_events_owner_event"
+        )
+        .await,
         ["user_id", "event_id"],
         "agent_events identity must be owner-bound so cross-tenant event ids do not collide"
     );

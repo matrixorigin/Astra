@@ -28,7 +28,7 @@ async fn recovery_scan_rows(
     pool: &astra_core::SharedPool,
     sql: &str,
     arguments: &[&str],
-) -> (u64, u64) {
+) -> (u64, u64, u64) {
     let mut explain = format!("EXPLAIN ANALYZE {sql}");
     for argument in arguments {
         if !explain.contains('?') {
@@ -44,15 +44,13 @@ async fn recovery_scan_rows(
         .unwrap();
     let plan: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
     let table = format!("Table Scan on {}.agent_runs", pool.settings().database);
-    let scan_rows = |index: bool| {
+    let scan_rows = |scan: &str| {
+        assert!(
+            plan.iter().any(|line| line.contains(scan)),
+            "missing {scan} counters: {plan:?}"
+        );
         plan.windows(2)
-            .filter(|lines| {
-                if index {
-                    lines[0].contains("Index Table Scan on agent_runs.")
-                } else {
-                    lines[0].contains(&table)
-                }
-            })
+            .filter(|lines| lines[0].contains(scan))
             .map(|lines| {
                 lines[1]
                     .split("inputRows=")
@@ -66,12 +64,12 @@ async fn recovery_scan_rows(
             })
             .sum::<u64>()
     };
-    assert!(
-        plan.iter().any(|line| line.contains(&table)),
-        "missing Run scan counters: {plan:?}"
-    );
     eprintln!("recovery scan plan:\n{}", plan.join("\n"));
-    (scan_rows(false), scan_rows(true))
+    (
+        scan_rows(&table),
+        scan_rows("Index Table Scan on agent_runs.idx_agent_runs_context_recovery"),
+        scan_rows("Index Table Scan on agent_runs.uq_agent_runs_owner_run"),
+    )
 }
 
 async fn capturing_history_provider() -> (TerminalTestLlm, Arc<TokioMutex<Vec<Value>>>) {
@@ -853,21 +851,19 @@ async fn db_healthy_long_session_does_not_admit_old_opening_recovery() {
             .find(|sql| sql.contains("AS stored_bytes"))
             .expect("capture the actual recovery metadata read")
             .clone();
-        let (base_rows, index_rows) = recovery_scan_rows(
+        let (base_rows, recovery_rows, current_rows) = recovery_scan_rows(
             &pool,
             &sql,
             &[&owner, &probe, &session, &owner, &session, &scope],
         )
         .await;
-        // Only this admitted Run can match the unfinished-turn scope: one index
-        // entry, its base row and the exact current-Run point lookup. Retired Run
-        // bodies and their index entries must not feed this query at either size.
+        // 恢复范围和当前 Run 的唯一键各允许一次定位。两侧均不应扫描已完成的历史。
         assert!(
-            base_rows <= 2 && index_rows <= 1,
-            "history={history}: recovery scanned base={base_rows}, index={index_rows}"
+            base_rows <= 2 && recovery_rows <= 1 && current_rows <= 1,
+            "history={history}: base={base_rows}, recovery={recovery_rows}, current={current_rows}"
         );
         eprintln!(
-            "retired={history} recovery_base_rows={base_rows} recovery_index_rows={index_rows}"
+            "retired={history} recovery_base_rows={base_rows} recovery_index_rows={recovery_rows} current_index_rows={current_rows}"
         );
         let captured = requests.lock().await;
         let messages = captured.last().unwrap()["messages"].as_array().unwrap();

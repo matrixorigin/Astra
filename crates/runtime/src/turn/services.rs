@@ -89,16 +89,29 @@ impl TraceEventPersistOutcome {
 async fn admit_event_owners_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     owners: impl IntoIterator<Item = (String, String)>,
-) -> Result<(), String> {
+) -> Result<
+    std::collections::BTreeMap<
+        (String, String),
+        astra_services::storage::SessionWriteAdmissionFacts,
+    >,
+    String,
+> {
     let owners = owners
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
+    let mut admitted = std::collections::BTreeMap::new();
     for (user_id, session_id) in owners {
-        astra_services::storage::admit_session_event_write(tx, &session_id, &user_id, true)
-            .await
-            .map_err(|error| format!("admit session event write for {session_id}: {error}"))?;
+        let facts = astra_services::storage::admit_session_event_write_with_facts(
+            tx,
+            &session_id,
+            &user_id,
+            true,
+        )
+        .await
+        .map_err(|error| format!("admit session event write for {session_id}: {error}"))?;
+        admitted.insert((user_id, session_id), facts);
     }
-    Ok(())
+    Ok(admitted)
 }
 
 async fn apply_touched_session_deltas_in_tx(
@@ -165,7 +178,7 @@ impl DatabaseTraceEventWriter {
         if events.is_empty() {
             return Ok(TraceEventPersistOutcome::default());
         }
-        admit_event_owners_in_tx(
+        let admitted = admit_event_owners_in_tx(
             tx,
             events
                 .iter()
@@ -173,6 +186,12 @@ impl DatabaseTraceEventWriter {
         )
         .await
         .map_err(TraceWriteError::Persist)?;
+        let runs = astra_services::storage::EventRunWorkspaces::load(
+            tx,
+            events.iter().filter_map(|event| event.run_id.as_deref()),
+        )
+        .await
+        .map_err(|error| TraceWriteError::Persist(error.to_string()))?;
         let mut by_session = std::collections::BTreeMap::<(String, String), Vec<TraceEvent>>::new();
         for event in events {
             by_session
@@ -181,8 +200,18 @@ impl DatabaseTraceEventWriter {
                 .push(event);
         }
         let mut persist_outcome = TraceEventPersistOutcome::default();
-        for ((user_id, session_id), events) in by_session {
-            let outcome = insert_trace_events(tx, &events)
+        for (key, events) in by_session {
+            let session = &admitted[&key];
+            if events
+                .iter()
+                .any(|event| !runs.matches(session, event.run_id.as_deref()))
+            {
+                return Err(TraceWriteError::Persist(
+                    "Run does not match the admitted session".into(),
+                ));
+            }
+            let (user_id, session_id) = key;
+            let outcome = insert_trace_events(tx, &events, session.workspace_id())
                 .await
                 .map_err(|error| TraceWriteError::Persist(error.to_string()))?;
             let mut session_outcome = TraceEventPersistOutcome {
@@ -225,7 +254,7 @@ impl TurnAuxiliaryEventWriter for DatabaseTurnAuxiliaryEventWriter {
             .begin()
             .await
             .map_err(|error| error.to_string())?;
-        admit_event_owners_in_tx(
+        let admitted = admit_event_owners_in_tx(
             &mut tx,
             events
                 .iter()
@@ -248,13 +277,16 @@ impl TurnAuxiliaryEventWriter for DatabaseTurnAuxiliaryEventWriter {
             );
             let ingestion_write_id = Uuid::new_v4().to_string();
             let metadata_json = event.metadata.as_ref().map(|metadata| metadata.to_string());
-            let result = query(
+            let workspace_id =
+                admitted[&(event.user_id.clone(), event.session_id.clone())].workspace_id();
+            let result = query(astra_core::matrixone_statement_with_null_shape(
                 "INSERT IGNORE INTO agent_events \
                  (event_id, session_id, user_id, agent_id, agent_version, event_type, content, \
                   parent_event_id, causal_chain_id, `metadata`, reasoning_content, \
-                  meta_tool_name, meta_duration_ms, payload_hash, ingestion_write_id, created_at) \
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())",
-            )
+                  meta_tool_name, meta_duration_ms, payload_hash, ingestion_write_id, workspace_id, created_at) \
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())",
+                [workspace_id.is_some()],
+            ))
             .bind(&event.event_id)
             .bind(&event.session_id)
             .bind(&event.user_id)
@@ -270,6 +302,7 @@ impl TurnAuxiliaryEventWriter for DatabaseTurnAuxiliaryEventWriter {
             .bind(meta_duration_ms)
             .bind(&payload_hash)
             .bind(&ingestion_write_id)
+            .bind(workspace_id)
             .execute(&mut *tx)
             .await
             .map_err(|error| error.to_string())?;
