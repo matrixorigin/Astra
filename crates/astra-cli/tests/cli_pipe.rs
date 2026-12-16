@@ -106,6 +106,7 @@ async fn memory_list_shows_records_and_can_continue() {
     use wiremock::matchers::{method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    const FIRST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const CURSOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let server = MockServer::start().await;
     let home = tempfile::tempdir().unwrap();
@@ -113,14 +114,14 @@ async fn memory_list_shows_records_and_can_continue() {
         (
             None,
             serde_json::json!([
-                {"memory_id":"working-1","memory_type":"working","content":"first note"},
-                {"memory_id":"working-2","memory_type":"working","content":"second note"}
+                {"memory_id":FIRST,"memory_type":"working","content":"first note"},
+                {"memory_id":CURSOR,"memory_type":"working","content":"second note"}
             ]),
             Some(CURSOR),
         ),
         (
             Some(CURSOR),
-            serde_json::json!([{"memory_id":"older-memory","memory_type":"working","content":"older user memory"}]),
+            serde_json::json!([{"memory_id":"99999999999999999999999999999999","memory_type":"working","content":"older user memory"}]),
             None,
         ),
     ] {
@@ -157,13 +158,17 @@ async fn memory_list_shows_records_and_can_continue() {
             .await
             .expect("memory list timed out")
             .unwrap();
-        assert!(output.status.success());
         let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
         if cursor.is_none() {
             assert!(text.contains("[working] first note"), "{text}");
-            assert!(text.contains("working-1"), "{text}");
-            assert!(text.contains("working-2"), "{text}");
-            assert!(text.contains(CURSOR), "{text}");
+            assert!(text.contains(FIRST), "{text}");
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("second note") && line.ends_with(CURSOR)),
+                "{text}"
+            );
+            assert!(text.contains(&format!("--cursor {CURSOR}")), "{text}");
         } else {
             assert!(text.contains("older user memory"), "{text}");
             assert!(!text.contains("More memories"), "{text}");

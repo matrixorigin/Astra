@@ -5067,6 +5067,7 @@ impl LoopExecutionFacts {
                     ),
                 pending_context: Vec::new(),
                 context_compression_triggered: false,
+                manual_compaction_requested: false,
                 skill_execution: Default::default(),
                 runtime_policy_evaluation: Default::default(),
                 turn_guard: astra_turn_core::turn_guard::TurnGuard::with_profile(task_profile),
@@ -9051,20 +9052,6 @@ impl AgenticRunLifecycleService {
             None,
             Map::new(),
         ));
-    }
-
-    fn stamp_run_finished_owner_generation(events: &mut [Value], owner_generation: u64) {
-        for data in events.iter_mut().filter_map(|event| {
-            (event.get("event_type").and_then(Value::as_str) == Some("run_finished"))
-                .then(|| event.get_mut("data"))
-                .flatten()
-                .and_then(Value::as_object_mut)
-        }) {
-            data.insert(
-                "owner_generation".to_string(),
-                Value::from(owner_generation),
-            );
-        }
     }
 
     async fn converge_primary_work_attempt_with_run<H: AgenticLoopHost>(
@@ -13081,6 +13068,7 @@ impl AgenticRunLifecycleService {
             max_turn_input_tokens: facts.original.max_turn_input_tokens,
             budget_wrapup_injected: facts.budget_wrapup_injected,
             context_compression_triggered: facts.original.context_compression_triggered,
+            manual_compaction_requested: facts.original.manual_compaction_requested,
             budget_wrapup_ignored_rounds: facts.budget_wrapup_ignored_rounds,
             skill_produced_output: facts.original.skill_produced_output,
             thinking,
@@ -15131,7 +15119,7 @@ impl AgenticRunLifecycleService {
                     terminal_recovery_explain_events,
                     terminal_recovery_gap_event,
                 );
-                Self::stamp_run_finished_owner_generation(
+                super::stamp_run_finished_owner_generation(
                     &mut final_events,
                     execution_owner_generation,
                 );
@@ -17532,7 +17520,7 @@ impl AgenticRunLifecycleService {
                             },
                             empty_pre_admission_terminal(),
                         );
-                        Self::stamp_run_finished_owner_generation(&mut events, generation);
+                        super::stamp_run_finished_owner_generation(&mut events, generation);
                         matches!(
                             self.run_engine
                                 .commit_terminal_status_with_events_if_current_owner(

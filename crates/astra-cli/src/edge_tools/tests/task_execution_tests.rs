@@ -54,6 +54,19 @@ fn output_chunk(outcome: &astra_tools::execution_outcome::ToolExecutionOutcome) 
         .unwrap_or_default()
 }
 
+// A flushed capture file can lead the live snapshot. Wait for publication
+// of the fixture's output across both streams before sampling task_output.
+async fn wait_for_live_bytes(executor: &ToolExecutor, id: &str, bytes: usize) {
+    let mut activity = executor.background_tasks.output_activity(id).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        activity.wait_for(|revision| *revision >= bytes as u64),
+    )
+    .await
+    .expect("live output did not reach the expected size")
+    .expect("output closed before publication");
+}
+
 async fn observe_challenge(
     executor: &ToolExecutor,
     id: &str,
@@ -951,23 +964,13 @@ async fn interactive_unfinished_sensitive_value_has_actionable_feedback() {
     let (_root, executor) = fixture();
     let id = launch(
         &executor,
-        "printf 'Open http://127.0.0.1:%s' \"$$\"; IFS= read -r answer; test \"$answer\" = \"$$\" && printf '\\nMATCHED\\n'",
+        "port=$((10000 + $$ % 50000)); printf 'Open http://127.0.0.1:%s' \"$port\"; IFS= read -r answer; test \"$answer\" = \"$port\" && printf '\\nMATCHED\\n'",
         true,
         10.0,
     )
     .await;
     stdin_ready(&executor, &id).await;
-    let path = executor.background_tasks.get(&id).unwrap().stdout_path;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !std::fs::read_to_string(&path).is_ok_and(|text| {
-            text.strip_prefix("Open http://127.0.0.1:")
-                .is_some_and(|port| port.parse::<u32>().is_ok())
-        }) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_live_bytes(&executor, &id, "Open http://127.0.0.1:10000".len()).await;
     let live = call(&executor, "task_output", json!({"task_id":id})).await;
     let live: Value = serde_json::from_str(&live.output).unwrap();
     assert!(
@@ -1064,26 +1067,9 @@ async fn task_output_reads_the_original_capture_after_path_replacement() {
     .await;
     stdin_ready(&executor, &id).await;
     let capture = executor.background_tasks.get(&id).unwrap().stdout_path;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !std::fs::read_to_string(&capture).is_ok_and(|s| s.contains("owned output")) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    // The file flush can complete just before the live projection publishes
-    // its revision, so wait on the public observation rather than the path.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let first = call(&executor, "task_output", json!({"task_id": id})).await;
-            if output_chunk(&first).contains("owned output") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_live_bytes(&executor, &id, "owned output\n".len()).await;
+    let first = call(&executor, "task_output", json!({"task_id": id})).await;
+    assert!(output_chunk(&first).contains("owned output"), "{first:?}");
 
     let original = capture.with_extension("saved");
     let substituted = root.path().join("unrelated-output");
@@ -1625,31 +1611,19 @@ async fn live_output_keeps_both_streams_visible_after_a_noisy_stream() {
     ] {
         let id = launch(&executor, command, true, 10.0).await;
         stdin_ready(&executor, &id).await;
-        let handle = executor.background_tasks.get(&id).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let out = std::fs::read(&handle.stdout_path).unwrap_or_default();
-                let err = std::fs::read(&handle.stderr_path).unwrap_or_default();
-                if out.windows(6).any(|w| w == b"READY:") || err.windows(6).any(|w| w == b"READY:")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_live_bytes(&executor, &id, 12_000 * "warning\n".len() + "READY:".len()).await;
         let output = call(
             &executor,
             "task_output",
             json!({"task_id":id,"max_bytes":65536}),
         )
         .await;
+        assert!(!output.is_error, "{output:?}");
+        let chunk = output_chunk(&output);
+        assert!(chunk.contains("READY:"), "missing prompt after {command}");
         assert!(
-            !output.is_error
-                && output_chunk(&output).contains("READY:")
-                && output_chunk(&output).contains("warning"),
-            "{output:?}"
+            chunk.contains("warning"),
+            "missing noisy stream after {command}"
         );
         let input = call(
             &executor,
@@ -1672,18 +1646,12 @@ async fn a_removed_capture_path_does_not_hide_either_live_stream() {
         let id = launch(&executor, command, true, 10.0).await;
         stdin_ready(&executor, &id).await;
         let handle = executor.background_tasks.get(&id).unwrap();
-        let (working, broken) = if broken_stdout {
-            (handle.stderr_path, handle.stdout_path)
+        let broken = if broken_stdout {
+            handle.stdout_path
         } else {
-            (handle.stdout_path, handle.stderr_path)
+            handle.stderr_path
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !std::fs::read_to_string(&working).is_ok_and(|s| s.contains("READY:")) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        wait_for_live_bytes(&executor, &id, "READY:".len()).await;
         std::fs::remove_file(broken).unwrap();
         let output = call(&executor, "task_output", json!({"task_id":id})).await;
         assert!(
@@ -3001,6 +2969,48 @@ async fn task_execution_plan_authoring_denies_writes_and_child_input_at_public_e
     )
     .await;
     assert!(!terminal(&executor, &id).await.is_error);
+}
+
+#[tokio::test]
+async fn detached_shell_finishes_after_provider_failure_without_relaunch() {
+    use astra_turn_core::sse_stream_host::{NoopSseStreamHost, consume_sse_stream_cancellable};
+    let (workspace, executor) = fixture();
+    let token = tokio_util::sync::CancellationToken::new();
+    let launch = executor.execute_with_invocation_metadata_cancelable(
+        "bash",
+        &json!({"command":"printf ready; while [ ! -f release ]; do sleep 0.05; done; printf finished",
+            "yield_time_ms":0,"timeout":10}),
+        ToolInvocationMetadata::default(),
+        Some(&token),
+    ).await;
+    let fields = launch.tool_result_fields.unwrap();
+    let id = fields["task_id"].as_str().unwrap();
+    wait_for_live_bytes(&executor, id, 5).await;
+    let wire = concat!(
+        "data: {\"type\":\"session_info\",\"session_id\":\"s\",\"run_id\":\"r\"}\n\n",
+        "data: {\"type\":\"run_finished\",\"run_id\":\"r\",\"owner_generation\":1,\"status\":\"failed\",\"error_kind\":\"provider_failure\"}\n\n"
+    );
+    let (_, abort) = consume_sse_stream_cancellable(
+        &mut futures_util::stream::iter([Ok(wire.as_bytes().to_vec())]),
+        &mut NoopSseStreamHost::default(),
+        Duration::from_secs(2),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(abort, Some(astra_core::ErrorKind::ProviderFailure));
+    std::fs::write(workspace.path().join("release"), b"").unwrap();
+    let result = call(
+        &executor,
+        "task_output",
+        json!({"task_id":id,"block":true,"timeout_ms":5000}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    assert!(
+        output_chunk(&result).contains("readyfinished"),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]

@@ -2642,6 +2642,11 @@ impl BottomPane {
         })
     }
 
+    pub(crate) fn dismiss_memory_views(&mut self, id: &str) {
+        // A detail may cover a retained list. Both snapshots can predate the receipt.
+        self.view_stack.retain(|view| !view.references_memory(id));
+    }
+
     pub fn close_active_view(&mut self) -> bool {
         self.pop_active_view().is_some()
     }
@@ -3589,7 +3594,10 @@ impl BottomPane {
                 // A detail already has a live parent. Esc reveals it without
                 // reloading. A committed Work action leaves both panels.
                 outcome.reopen = None;
-                if matches!(outcome.result, Some(view::ViewResult::WorkAction { .. })) {
+                if matches!(
+                    outcome.result,
+                    Some(view::ViewResult::WorkAction { .. } | view::ViewResult::InsertCommand(_))
+                ) {
                     self.pop_active_view_at(now);
                 }
             }

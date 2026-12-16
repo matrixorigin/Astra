@@ -2508,6 +2508,7 @@ pub fn session_state_from_journal(session_id: &str) -> Result<RestoredSessionSta
 /// than a user turn.
 pub(crate) fn latest_context_assembly_trace_from_journal(
     session_id: &str,
+    restore_compressed_turns: Option<&mut Vec<u32>>,
 ) -> Result<
     Option<(
         u32,
@@ -2522,6 +2523,9 @@ pub(crate) fn latest_context_assembly_trace_from_journal(
     }
     let events = session_journal::read_journal(session_id)
         .map_err(|error| format!("failed to read session journal for {session_id}: {error}"))?;
+    if let Some(turns) = restore_compressed_turns {
+        *turns = session_journal::compressed_turns(&events);
+    }
     for event in events.into_iter().rev() {
         let Some(turn) = event.turn else {
             continue;

@@ -635,7 +635,12 @@ async fn consume_remote_turn_inner(
             &mut state.step_recorder,
             state.pipeline_session.as_mut(),
         ) {
-            state.telemetry.context_compression_triggered = true;
+            state.telemetry.context_compression_triggered |=
+                astra_runtime::observability::record_context_savings(
+                    state.telemetry.observability_session.as_deref(),
+                    state.session_turn.max(1),
+                    event.tokens_freed,
+                );
             host.on_compaction(event);
         }
     }

@@ -90,7 +90,7 @@ use crate::server::tool_route_runtime::{
 use crate::server::tool_route_selection::{
     ToolExecutionClass, ToolExecutionRouteKind, tool_execution_class,
 };
-use crate::server::tool_session_config::{execute_adjust_config, execute_compress_context};
+use crate::server::tool_session_config::execute_adjust_config;
 use crate::server::tool_session_state_rollback::{
     self, RollbackSessionStateContext, SessionStateRestoreContext, SessionStateRollbackAction,
     SessionStateRollbackJournal,
@@ -112,7 +112,6 @@ use astra_turn_core::file_edit_journal::FileEditJournal;
 
 mod tool_handlers;
 
-pub(super) const DEFAULT_MEMORY_PRODUCER_ID: &str = "server-run";
 pub(crate) const PRE_DISPATCH_REJECTION_FIELD: &str = "astra_pre_dispatch_rejection";
 const PROVIDER_SCHEMA_VALIDATION_REJECTION: &str = "provider_schema_validation";
 
@@ -141,13 +140,6 @@ impl WorkRuntimeBinding {
             branch_id,
         }
     }
-}
-
-pub(super) fn memory_producer_id(run_id: Option<&str>) -> &str {
-    run_id
-        .map(str::trim)
-        .filter(|run_id| !run_id.is_empty())
-        .unwrap_or(DEFAULT_MEMORY_PRODUCER_ID)
 }
 
 #[cfg(test)]
@@ -1571,17 +1563,6 @@ impl RuntimeToolExecutor {
             self.journal_turn_index.load(Ordering::Relaxed),
         )
         .await
-    }
-
-    pub(super) fn compress_context(&self, args: &Value) -> String {
-        crate::server::tool_session_config::execute_compress_context(
-            &self.user_id,
-            &self.session_id,
-            self.observability_session.as_ref(),
-            args,
-            &self.session_state_journal,
-            self.journal_turn_index.load(Ordering::Relaxed),
-        )
     }
 
     // ── Introspect snapshot update ──────────────────────────────────────────
@@ -9551,19 +9532,18 @@ pub(crate) mod tests {
         let compress = exec
             .execute_with_metadata("compress_context", &json!({}))
             .await;
-        assert!(compress.is_error, "{compress:?}");
-        assert!(
-            compress
-                .output
-                .contains("No observability session available"),
-            "{compress:?}"
+        assert!(!compress.is_error, "{compress:?}");
+        let receipt: Value = serde_json::from_str(&compress.output).expect("compaction receipt");
+        assert_eq!(
+            receipt,
+            json!({"status": "requested", "when": "before_next_model_call"})
         );
         assert!(
             compress
                 .metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.contains_key("runtime_environment")),
-            "ToolEngine session-state errors should still receive execution metadata"
+            "The compaction request should carry execution metadata"
         );
 
         let rollback = exec

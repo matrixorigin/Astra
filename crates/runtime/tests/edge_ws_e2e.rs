@@ -2333,13 +2333,18 @@ async fn real_edge_enforces_the_relay_deadline_for_progressing_and_buffered_fram
         }
     }
 
+    // Bound both TCP hops well below one chunk. Completing a chunk must
+    // require the Edge to consume bytes, not just the proxy to buffer them.
+    const WINDOW: u32 = 16 * 1024;
+    const CHUNKS: usize = 14;
+    const CHUNK_BYTES: usize = 256 * 1024;
     let slots = Arc::new(tokio::sync::Semaphore::new(1));
     let dispatch = Arc::new(TestEdgeDispatch {
         payload_slots: Some(slots.clone()),
         ..TestEdgeDispatch::default()
     });
     let (addr, _, server) =
-        spawn_test_server_with_services(Some(dispatch.clone()), None, Some(16 * 1024)).await;
+        spawn_test_server_with_services(Some(dispatch.clone()), None, Some(WINDOW as usize)).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = listener.local_addr().unwrap();
     let (pace, mut pacing) = oneshot::channel();
@@ -2351,14 +2356,17 @@ async fn real_edge_enforces_the_relay_deadline_for_progressing_and_buffered_fram
     let (forwarded, mut chunks) = mpsc::channel(1);
     let proxy = tokio::spawn(async move {
         let (client, _) = listener.accept().await.unwrap();
+        socket2::SockRef::from(&client)
+            .set_send_buffer_size(WINDOW as usize)
+            .unwrap();
         let upstream = tokio::net::TcpSocket::new_v4().unwrap();
-        upstream.set_recv_buffer_size(16 * 1024).unwrap();
+        upstream.set_recv_buffer_size(WINDOW).unwrap();
         let upstream = upstream.connect(addr).await.unwrap();
         let (mut from_client, mut to_client) = client.into_split();
         let (mut from_server, mut to_server) = upstream.into_split();
         let upstream = tokio::io::copy(&mut from_client, &mut to_server);
         let downstream = async {
-            let mut buffer = vec![0; 512 * 1024];
+            let mut buffer = vec![0; CHUNK_BYTES];
             let mut paused = Some(paused);
             loop {
                 let length = tokio::select! {
@@ -2376,7 +2384,7 @@ async fn real_edge_enforces_the_relay_deadline_for_progressing_and_buffered_fram
                 to_client.write_all(&buffer[..length]).await?;
             }
             active.send(()).unwrap();
-            for _ in 0..7 {
+            for _ in 0..CHUNKS {
                 credits.recv().await.unwrap();
                 from_server.read_exact(&mut buffer).await?;
                 to_client.write_all(&buffer).await?;
@@ -2392,9 +2400,14 @@ async fn real_edge_enforces_the_relay_deadline_for_progressing_and_buffered_fram
         }
     });
 
-    let socket = astra_edge::connect_edge_socket(ws_request(proxy_addr, "test-edge-token"))
-        .await
-        .unwrap();
+    let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+    tcp.set_recv_buffer_size(WINDOW).unwrap();
+    let socket = astra_edge::upgrade_edge_socket(
+        ws_request(proxy_addr, "test-edge-token"),
+        tcp.connect(proxy_addr).await.unwrap(),
+    )
+    .await
+    .unwrap();
     let directory = tempfile::tempdir().unwrap();
     let edge = "edge-progressing";
     let shutdown = CancellationToken::new();
@@ -2520,19 +2533,18 @@ async fn real_edge_enforces_the_relay_deadline_for_progressing_and_buffered_fram
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
-    for _ in 0..7 {
+    for chunk in 0..CHUNKS {
         credit.send(()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), chunks.recv())
             .await
-            .unwrap()
-            .unwrap();
-        // Let both real sockets consume the forwarded chunk before advancing
-        // the clock. The frame remains incomplete until the tail is released.
-        tokio::time::sleep(Duration::from_millis(10)).await;
+            .expect("timed out forwarding a relay chunk")
+            .unwrap_or_else(|| panic!("relay closed before chunk {chunk}"));
+        // Keep each step below half the 30s write-idle limit, while the
+        // incomplete frame spans more than two receive-idle intervals.
         assert_eq!(slots.available_permits(), 0);
         assert!(!client.is_finished());
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(27)).await;
+        tokio::time::advance(Duration::from_secs(14)).await;
         tokio::time::resume();
     }
     credit.send(()).await.unwrap();

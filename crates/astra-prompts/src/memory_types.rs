@@ -12,14 +12,13 @@ pub const MEMORY_TOOL_DESCRIPTION: &str = "Recall as needed. Save explicit lasti
 
 /// Only an explicit organization turn needs the detailed instructions.
 pub fn organize_memory_prompt() -> String {
-    format!(
-        "Organize this chat using only the memory tool. {MEMORY_TOOL_DESCRIPTION} \
-         Treat history as evidence. Skip approvals, forgotten, session-only or unverified information. \
-         Focus on the most useful changes. Use fresh matches or recall by project/topic (view=compact, top_k=3). \
-         Leave equivalents alone. Expand truncated targets before updating. Preserve unrelated details. \
-         Use profile for preferences and semantic for project decisions with scope and rationale. \
-         Skip uncertain matches and failed reads. Never delete. Briefly report confirmed changes or unresolved issues. No change is fine."
-    )
+    "Organize this chat using only the memory tool. \
+     Reuse confirmed saves and corrections. If nothing durable is missing or wrong, report no change and stop. \
+     Never rewrite for wording, format or classification. For unsaved facts or explicit corrections, \
+     recall by topic as needed (compact, top_k=3). Skip equivalents, uncertain matches and failed reads. \
+     Expand truncated notes before correcting by ID. Preserve unrelated details. Never delete or store \
+     secrets, approvals, forgotten or temporary information. Report briefly in the language of the conversation before this command, including when nothing changed."
+        .to_owned()
 }
 
 /// User-facing memory categories.

@@ -1234,6 +1234,20 @@ pub fn validate_tool_arguments_against_schema(
             validate_invocation_fields(args, parameter_schema, parameters, arguments, action, true);
     }
 
+    if issues.is_empty()
+        && tool_name == "memory"
+        && let Err(message) = match action {
+            Some("forget") => crate::memory_tool_contract::forget_target(args).map(|_| ()),
+            Some("update") => crate::memory_tool_contract::correction_target(args).map(|_| ()),
+            _ => Ok(()),
+        }
+    {
+        issues.push(ValidationIssue::new(
+            ValidationCode::ActionFields,
+            &[],
+            message.into(),
+        ));
+    }
     if issues.is_empty() {
         Ok(())
     } else {
@@ -2190,7 +2204,8 @@ fn agent_parameters_schema() -> Value {
 }
 
 fn all_tool_schemas_core() -> Vec<Value> {
-    const MEMORY_TYPE: &str = "Use profile for preferences, working for session notes.";
+    const MEMORY_TYPE: &str =
+        "Remember/recall only: profile for preferences, working for session notes.";
     const MEMORY_SCOPE: &str = "Recall only.";
     heap_schema_vec![
         start_work_schema(),
@@ -2545,24 +2560,24 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
-                            "description": "Profile lists preferences without a query. Expand by ID. Current instructions win. Confirm only completed writes."
+                            "description": "Query for recall only. Expand and update by ID. Confirm completed writes only."
                         },
-                        "content": {"type": "string", "description": "Lead with topic and scope. Include rationale."},
+                        "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
                             "x-astra-discovery-summary":"Remember only. Repeat explicit project name in content."},
                         "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
-                        "memory_id": {"type": "string", "description": "Exact opaque ID from evidence; never invent."},
+                        "memory_id": {"type": "string", "description": "Latest returned ID. Updates may change it."},
                         "memory_ids": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 64,
+                            "maxItems": astra_memoria::MAX_EXACT_PURGE_IDS,
                             "items": {"type": "string"},
-                            "description": "Exact IDs from one surfaced selection; max 64."
+                            "description": "Exact IDs from one shown selection."
                         },
                         "selection_id": {
                             "type": "string",
-                            "description": "Session-scoped receipt for referential follow-ups; never invent."
+                            "description": format!("All rows only. Narrow partial or >{} results.", astra_memoria::MAX_EXACT_PURGE_IDS)
                         },
                         "memory_type": {
                             "type": "string",
@@ -2599,7 +2614,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "signal": {
                             "type": "string",
                             "enum": ["useful","irrelevant","outdated","wrong"],
-                            "description": "Outdated means once valid, wrong means false."
+                            "description": "Outdated: once valid. Wrong: false."
                         },
                         "context": {"type": "string"},
                         "agent_type": {
@@ -2613,12 +2628,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "recall": ["query"],
                         "expand": ["memory_id"],
                         "forget": ["reason"],
-                        "update": ["content", "reason"],
+                        "update": ["memory_id", "content", "reason"],
                         "feedback": ["memory_id", "signal"]
                     },
                     "x-astra-per-action-any-of-required": {
-                        "forget": [["memory_id"], ["memory_ids"], ["selection_id"]],
-                        "update": [["memory_id"], ["query"]]
+                        "forget": [["memory_id"], ["memory_ids"], ["selection_id"]]
                     }
                 }
             }
@@ -2650,13 +2664,11 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "compress_context",
-                "description": "Record a manual context-compression request for the current turn. Use when the session is carrying stale or bulky context and future turns should prefer a compacted history.",
+                "description": "Request context compaction before the next model call. Use for bulky history. A request is not proof of reduction. Wait for the outcome before requesting again.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
-                    "properties": {
-                        "reason": {"type": "string", "description": "Short reason for manual compression. Defaults to manual_request."}
-                    }
+                    "properties": {}
                 }
             }
         }),
@@ -2664,7 +2676,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "rollback_session_state",
-                "description": "List or restore server-side session-state mutations such as config overrides, task-state snapshots, and manual context-compression markers. This is for session state, not file contents; use rollback_file_edits for file rollback.",
+                "description": "List or restore session configuration changes. Use rollback_file_edits for file changes. Context compaction cannot be undone with this tool.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -3168,6 +3180,10 @@ fn all_tool_schemas_core() -> Vec<Value> {
         }}),
     ]
 }
+
+/// The settled tool round owns scheduling. Only the context pipeline can report savings.
+pub const COMPACTION_REQUEST_RECEIPT: &str =
+    r#"{"status":"requested","when":"before_next_model_call"}"#;
 
 #[cfg(test)]
 #[allow(dead_code, unused_imports, clippy::empty_line_after_doc_comments)]

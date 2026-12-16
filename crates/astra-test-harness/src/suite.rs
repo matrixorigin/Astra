@@ -605,6 +605,16 @@ impl<'a> SuiteRunner<'a> {
     }
 
     async fn run_one(&self, case: &Case, model: &str, run_index: u32) -> CaseRunReport {
+        if case.cleanup_memory_records
+            && (self.runner_cfg.fresh_memory_profile.is_none()
+                || self.runner_cfg.fresh_memory_profile != self.runner_cfg.profile)
+        {
+            return self.unavailable_case_report(
+                case,
+                "memory writes require a fresh owner; use --fresh-owner on a disposable server",
+                run_index,
+            );
+        }
         let bound = match case.bind_model(model) {
             Ok(bound) => bound,
             Err(error) => {
@@ -651,6 +661,7 @@ impl<'a> SuiteRunner<'a> {
             outcome: outcome.clone(),
         }];
         let mut step_results: Vec<StepResult> = Vec::new();
+        let mut step_captures = Vec::new();
         let mut lifecycle_errors = Vec::new();
         if let Some(error) = &setup_error {
             lifecycle_errors.push(format!("setup command failed: {error}"));
@@ -749,25 +760,28 @@ impl<'a> SuiteRunner<'a> {
                     cleanup_memory_records: false,
                     requires_memoria: false,
                 };
+                let step_started_at = chrono::Utc::now();
                 let step_outcome = self.executor.execute(&step_case, model).await;
-
+                let judge_step = !self.no_judger
+                    && !step_outcome.is_pre_execution_failure()
+                    && crate::criteria::requires_judger_evidence(&step.criteria);
                 let step_session = if step_outcome.session_id == outcome.session_id
                     && (requires_session_capture(&step.criteria)
-                        || (step_outcome.tool_calls_count > 0
-                            && crate::criteria::requires_judger_evidence(&step.criteria)))
+                        || (judge_step && crate::judger::needs_action_evidence(&step_outcome)))
+                    && let Some(run_id) = step_outcome.run_id.as_ref()
                 {
-                    if let Some(id) = step_outcome.session_id.as_deref() {
-                        self.load_session_until_settled(id, None)
-                            .await
-                            .map(|capture| {
-                                capture.scoped_to_invocation(
-                                    &step_outcome.run_id.iter().cloned().collect::<Vec<_>>(),
-                                    invocation_started_at,
-                                )
-                            })
-                    } else {
-                        None
-                    }
+                    let subsystem =
+                        crate::criteria::unconditional_settled_subsystem(&step.criteria);
+                    self.load_session_until_settled(session_id, subsystem.as_deref())
+                        .await
+                        .filter(|capture| {
+                            capture.session_id == *session_id
+                                && capture.has_canonical_run_evidence_since(run_id, step_started_at)
+                        })
+                        .map(|capture| {
+                            capture
+                                .scoped_to_invocation(std::slice::from_ref(run_id), step_started_at)
+                        })
                 } else {
                     None
                 };
@@ -777,16 +791,15 @@ impl<'a> SuiteRunner<'a> {
                     step_session.as_ref(),
                 );
                 let step_adoption = crate::criteria::semantic_child_adoption(&step.criteria);
-                let step_evidence =
-                    crate::criteria::requires_judger_evidence(&step.criteria).then(|| {
-                        crate::judger::semantic_judger_evidence(
-                            &step.prompt,
-                            &step_outcome,
-                            &[&step_outcome],
-                            step_adoption,
-                            step_session.as_ref(),
-                        )
-                    });
+                let step_evidence = judge_step.then(|| {
+                    crate::judger::semantic_judger_evidence(
+                        &step.prompt,
+                        &step_outcome,
+                        &[&step_outcome],
+                        step_adoption,
+                        step_session.as_ref(),
+                    )
+                });
                 if !step_outcome.is_pre_execution_failure() && !self.no_judger {
                     for (criterion_index, criterion) in step.criteria.iter().enumerate() {
                         if matches!(
@@ -838,7 +851,11 @@ impl<'a> SuiteRunner<'a> {
                 let mut step_lifecycle_ok = true;
                 if step_outcome.is_pre_execution_failure()
                     || (step_outcome.exit_code != 0
-                        && !accepts_negative_terminal(&step.criteria, &step_outcome, None))
+                        && !accepts_negative_terminal(
+                            &step.criteria,
+                            &step_outcome,
+                            step_session.as_ref(),
+                        ))
                 {
                     step_lifecycle_ok = false;
                     lifecycle_errors.push(format!(
@@ -875,6 +892,11 @@ impl<'a> SuiteRunner<'a> {
                         .filter(|r| r.severity == CriterionSeverity::Hard)
                         .all(|r| r.passed);
 
+                // Keep the already scoped evidence for progress when no complete
+                // session is requested. Never reload a journal just for reporting.
+                if let Some(capture) = step_session {
+                    step_captures.push(capture);
+                }
                 step_results.push(StepResult {
                     step_index: idx as u32,
                     prompt: step.prompt.clone(),
@@ -1107,37 +1129,32 @@ impl<'a> SuiteRunner<'a> {
             }
         }
         invocation_run_ids.sort_unstable();
-        invocation_run_ids.dedup();
-
-        if !local_rejection && requires_durable_run_binding(&criteria) {
-            let binding_error = if let Some(error) = missing_invocation_id.clone() {
-                Some(format!(
-                    "hard durable evidence requires every invocation identity: {error}"
-                ))
-            } else if invocation_run_ids.is_empty() {
-                Some("hard durable evidence requires terminal run_id(s)".to_string())
-            } else if session.is_none() {
-                Some("hard durable evidence unavailable: no session capture".to_string())
-            } else {
-                invocation_run_ids.iter().find_map(|run_id| {
-                    (!session.as_ref().is_some_and(|capture| {
-                        capture.has_canonical_run_evidence_since(run_id, invocation_started_at)
-                    }))
-                    .then(|| {
-                        format!(
-                            "captured session has no canonical turn for terminal run_id {run_id:?} created during this invocation"
-                        )
-                    })
-                })
-            };
-            if let Some(error) = binding_error {
-                if !outcome.stderr.is_empty() {
-                    outcome.stderr.push('\n');
-                }
-                outcome.stderr.push_str("[astra-test] lifecycle: ");
-                outcome.stderr.push_str(&error);
-                lifecycle_errors.push(error);
+        let binding_error = if local_rejection
+            || !(case.cleanup_memory_records || requires_durable_run_binding(&criteria))
+        {
+            None
+        } else if let Some(error) = missing_invocation_id {
+            Some(format!(
+                "hard durable evidence requires every invocation identity: {error}"
+            ))
+        } else if case.cleanup_memory_records
+            && invocation_run_ids.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            Some("memory cleanup requires distinct terminal run_ids".to_owned())
+        } else if let Some(capture) = &session {
+            invocation_run_ids.iter()
+                .find(|run_id| !capture.has_canonical_run_evidence_since(run_id, invocation_started_at))
+                .map(|run_id| format!("captured session has no canonical turn for terminal run_id {run_id:?} created during this invocation"))
+        } else {
+            Some("hard durable evidence unavailable: no session capture".to_string())
+        };
+        if let Some(error) = &binding_error {
+            if !outcome.stderr.is_empty() {
+                outcome.stderr.push('\n');
             }
+            outcome.stderr.push_str("[astra-test] lifecycle: ");
+            outcome.stderr.push_str(error);
+            lifecycle_errors.push(error.clone());
         }
 
         // Durable criteria must never inspect the whole resumable journal.
@@ -1280,7 +1297,10 @@ impl<'a> SuiteRunner<'a> {
             .iter()
             .filter(|c| c.severity == crate::criteria::CriterionSeverity::Hard)
             .all(|c| c.passed);
-        let all_passed = det.iter().all(|c| c.passed) && steps_passed;
+        let all_passed = det
+            .iter()
+            .chain(step_results.iter().flat_map(|step| &step.criteria))
+            .all(|c| c.passed);
         let product_passed =
             local_failure.is_none() && lifecycle_errors.is_empty() && hard_passed && steps_passed;
 
@@ -1350,11 +1370,18 @@ impl<'a> SuiteRunner<'a> {
             },
             None => true,
         };
-        cleanup_errors.extend(
+        let memory_errors = if case.cleanup_memory_records
+            && let Some(error) = binding_error
+        {
+            vec![format!("memory cleanup refused; session retained: {error}")]
+        } else {
             self.cleanup_session_owned_memories(case, session.as_ref())
-                .await,
-        );
-        if cleanup_enabled {
+                .await
+        };
+        let memory_cleanup_complete = memory_errors.is_empty();
+        cleanup_errors.extend(memory_errors);
+        // Retain the evidence for manual reconciliation on an uncertain write.
+        if cleanup_enabled && memory_cleanup_complete {
             // Archive/capture evaluation has completed and `CaseRunReport`
             // owns the parsed evidence before any exact root session is
             // deleted. Follow-up identities are validated above but are never
@@ -1430,8 +1457,12 @@ impl<'a> SuiteRunner<'a> {
             steps: step_results,
             attempts,
             execution,
+            session_captures: if session.is_none() && cleanup_captures.is_empty() {
+                step_captures
+            } else {
+                cleanup_captures.into_values().collect()
+            },
             session,
-            session_captures: cleanup_captures.into_values().collect(),
             reproducer,
             digest,
             digest_error,
@@ -1511,18 +1542,17 @@ impl<'a> SuiteRunner<'a> {
                 case.name
             )];
         };
-        if session.skipped_lines != 0
-            || session.dropped_lines != 0
-            || session.has_integrity_errors()
-        {
-            return vec![format!(
-                "memory cleanup unavailable for case={}: session capture is incomplete (skipped_lines={}, dropped_lines={}, integrity_errors={})",
-                case.name, session.skipped_lines, session.dropped_lines, session.integrity_errors
-            )];
-        }
-
+        let ids = match session.memory_cleanup_candidates() {
+            Ok(ids) => ids,
+            Err(error) => {
+                return vec![format!(
+                    "memory cleanup unavailable for case={}: {error}",
+                    case.name
+                )];
+            }
+        };
         let mut errors = Vec::new();
-        for memory_id in session.created_memory_ids() {
+        for memory_id in ids {
             let mut command = tokio::process::Command::new(&self.runner_cfg.astra_bin);
             if let Some(profile) = &self.runner_cfg.profile {
                 command.arg("--profile").arg(profile);
@@ -1534,6 +1564,8 @@ impl<'a> SuiteRunner<'a> {
                 .arg("memory")
                 .arg("forget")
                 .arg(&memory_id)
+                .arg("--if-session-id")
+                .arg(&session.session_id)
                 .arg("--reason")
                 .arg(format!("Astra harness cleanup for case {}", case.name))
                 .kill_on_drop(true);
@@ -1974,10 +2006,69 @@ mod tests {
     #[tokio::test]
     async fn public_runner_progress_is_incremental_before_suite_publication() {
         let exec = FakeExecutor::new();
-        exec.seed("passing", "m", outcome_ok("m", "answer", &[]));
+        let reuse = Case::from_path(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("cases/multi_turn_read_reuse.yaml"),
+        )
+        .unwrap();
+        exec.seed(&reuse.name, "m", outcome_ok("m", "initial", &["read_file"]));
+        exec.seed(
+            "multi_turn_read_reuse__step0",
+            "m",
+            outcome_ok("m", "reads-done", &["read_file"]),
+        );
         exec.seed("failing", "m", outcome_ok("m", "answer", &[]));
-        let judger = FixedJudger { score: 1.0 };
-        let loader = NoopSessionLoader;
+        let judger = FixedJudger { score: 0.0 };
+        let mut step = outcome_ok("m", "answer", &["read_file"]);
+        step.run_id = Some("step-only".into());
+        let mut judged = step.clone();
+        judged.run_id = Some("judged".into());
+        let mut stream = crate::runner::StreamCapture::default();
+        stream.session_id = judged.session_id.clone();
+        stream.root_run_id = judged.run_id.clone();
+        stream.identity_verified = true;
+        stream.owner = Some(bound_semantic_capture().owner);
+        judged.stream_capture = Some(stream);
+        exec.seed("multi_turn_read_reuse__step1", "m", judged);
+        let loader = FixedSessionLoader {
+            capture: SessionCapture {
+                session_id: step.session_id.clone().unwrap(),
+                events: vec![
+                    crate::session_capture::JournalEvent {
+                        event_type: "turn".into(),
+                        raw: serde_json::json!({
+                            "ts":"2099-01-01T00:00:00Z", "metadata":{"run_id":"step-only"},
+                            "tool_calls":[{"name":"read_file","tool_call_id":"r","ok":true,
+                                "disposition":"executed","args_full":{"path":"private-sentinel"}}]
+                        }),
+                    },
+                    crate::session_capture::JournalEvent {
+                        event_type: "turn".into(),
+                        raw: serde_json::json!({"ts":"2099-01-01T00:00:00Z","metadata":{"run_id":"judged"},"turn":3}),
+                    },
+                    crate::session_capture::JournalEvent {
+                        event_type: "llm_round".into(),
+                        raw: serde_json::json!({
+                            "ts":"2099-01-01T00:00:00Z","metadata":{"run_id":"judged"},"turn":3,"round":1,
+                            "tool_calls":[{"name":"read_file","tool_call_id":"again","ok":true,
+                                "disposition":"executed","args_full":"{}","result_full":"private-sentinel"}]
+                        }),
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+        exec.seed("failing__step0", "m", step);
+        let mut failing = case_with("failing", vec![Criterion::ExitCode { code: 0 }]);
+        failing.steps.push(crate::case::CaseStep {
+            prompt: "private-sentinel".into(),
+            criteria: vec![Criterion::JournalToolOutcomeCount {
+                name: "read_file".into(),
+                ok: true,
+                min: 2,
+                max: 2,
+            }],
+            timeout_seconds: None,
+        });
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("progress.jsonl");
         let (tx, rx) = tokio::sync::broadcast::channel(64);
@@ -1993,28 +2084,56 @@ mod tests {
             session_loader: &loader,
             digest_collector: None,
             runner_cfg: RunnerConfig::new("astra").with_fallback_models(vec!["m".into()]),
-            no_judger: true,
-            session_mode: SessionCaptureMode::Never,
+            no_judger: false,
+            session_mode: SessionCaptureMode::OnDebugLog,
             suite_cfg: SuiteConfig::default(),
             dashboard_tx: Some(tx.clone()),
             run_id: "cli".into(),
             cancel_flag: Some(cancel.clone()),
         };
-        let report = runner
-            .run_all(&[
-                case_with("passing", vec![]),
-                case_with(
-                    "failing",
-                    vec![Criterion::TextContains {
-                        needle: "private-sentinel".into(),
-                    }],
-                ),
-            ])
-            .await;
+        let report = runner.run_all(&[reuse, failing]).await;
         tokio::task::yield_now().await;
         let prefix = std::fs::read_to_string(&path).unwrap();
         assert_eq!(prefix.matches("case_completed").count(), 2);
         assert!(!prefix.contains("private-sentinel"));
+        let event_for = |name: &str| {
+            prefix
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find(|event| event["row"]["case"] == name)
+                .unwrap()
+        };
+        let judged = event_for("multi_turn_read_reuse");
+        let steps = &judged["row"]["steps"];
+        assert_eq!(steps[1]["criteria"][1]["score"], 0.0, "{judged}");
+        assert!(steps[0]["execution_diagnostic"]["journal"].is_null());
+        assert_eq!(
+            steps[1]["execution_diagnostic"]["journal"]["event_counts"]["llm_round"],
+            1
+        );
+        let text = crate::report::render(&report, crate::report::Format::Text, false);
+        assert!(
+            text.contains("journal: scope=step events=2 tools=1 executed=1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("capture: partial (step journals only)"),
+            "{text}"
+        );
+        assert!(
+            report
+                .runs
+                .iter()
+                .all(|r| r.execution.is_none() && r.session.is_none())
+        );
+        assert!(!text.contains("capture: unavailable"), "{text}");
+        let failed = event_for("failing");
+        let check = &failed["row"]["steps"][0]["criteria"][0];
+        assert_eq!(check["passed"], false);
+        assert_eq!(
+            check["diagnostic"],
+            serde_json::json!({"kind":"count","min":2,"max":2,"actual":1})
+        );
         assert!(!prefix.contains("suite_completed"));
         tx.send(crate::dashboard::DashboardEvent::SuiteCompleted {
             run_id: "cli".into(),
@@ -3746,7 +3865,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_cleanup_uses_only_the_current_sessions_store_record() {
+    async fn memory_cleanup_removes_only_the_confirmed_creation_after_a_followup_timeout() {
         use crate::test_support::write_executable_shim;
         use tempfile::tempdir;
 
@@ -3755,14 +3874,19 @@ mod tests {
         let shim = dir.path().join("astra-cleanup-shim");
         write_executable_shim(
             &shim,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", marker.display()),
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> {}\n", marker.display()),
         )
         .unwrap();
 
         let exec = FakeExecutor::new();
         exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+        let mut timeout = negative_outcome("timeout");
+        timeout.exit_code = 124;
+        timeout.session_id = None;
+        timeout.run_id = Some("followup".into());
+        exec.seed("cleanup__step0", "m", timeout);
         let judger = FixedJudger { score: 1.0 };
-        struct StoreLoader;
+        struct StoreLoader(&'static str);
         impl SessionLoader for StoreLoader {
             fn load(&self, session_id: &str) -> Option<SessionCapture> {
                 Some(SessionCapture {
@@ -3771,24 +3895,33 @@ mod tests {
                     skipped_lines: 0,
                     dropped_lines: 0,
                     integrity_errors: 0,
-                    events: vec![crate::session_capture::JournalEvent {
-                        event_type: "ToolCallCompleted".into(),
-                        raw: serde_json::json!({
-                            "ts": chrono::Utc::now().to_rfc3339(),
-                            "metadata": {"run_id": "run-test"},
-                            "payload": {
-                            "tool_name": "memory", "is_error": false,
-                            "output": format!(
-                                r#"{{"memory_id":"created-by-case","session_id":"{}","created_at":null,"retrieval_score":null}}"#,
-                                session_id
-                            )
-                        }}),
-                    }],
+                    events: vec![
+                        crate::session_capture::JournalEvent {
+                            event_type: "turn".into(),
+                            raw: serde_json::json!({"ts":chrono::Utc::now(), "metadata":{"run_id":"run-test"}}),
+                        },
+                        crate::session_capture::JournalEvent {
+                            event_type: "turn_error".into(),
+                            raw: serde_json::json!({"ts":chrono::Utc::now(), "metadata":{"run_id":"followup"}}),
+                        },
+                        crate::session_capture::JournalEvent {
+                            event_type: "llm_round".into(),
+                            raw: serde_json::json!({
+                                "ts": chrono::Utc::now().to_rfc3339(), "turn":1, "round":0,
+                                "producer_scope":{"run_id":"run-test"},
+                                "tool_calls":[{
+                                    "name":"memory","tool_call_id":"save","round":0,"ok":true,"disposition":self.0,
+                                    "args_full":r#"{"action":"remember"}"#,
+                                    "result_full":r#"{"status":"completed","memory_id":"created-by-case"}"#
+                                }]
+                            }),
+                        },
+                    ],
                 })
             }
         }
-        let loader = StoreLoader;
-        let runner = SuiteRunner {
+        let loader = StoreLoader("executed");
+        let mut runner = SuiteRunner {
             executor: &exec,
             judger: &judger,
             session_loader: &loader,
@@ -3803,12 +3936,57 @@ mod tests {
         };
         let mut case = case_with("cleanup", vec![]);
         case.cleanup_memory_records = true;
+        case.steps.push(crate::case::CaseStep {
+            prompt: "/memory organize".into(),
+            criteria: vec![],
+            timeout_seconds: None,
+        });
 
-        let report = runner.run_all(&[case]).await;
-        assert!(report.runs[0].is_passed(), "{:#?}", report.runs[0]);
+        let refused = runner.run_all(std::slice::from_ref(&case)).await;
+        assert!(!refused.runs[0].is_passed());
+        assert!(refused.runs[0].steps.is_empty() && !marker.exists());
+        runner.runner_cfg.profile = Some("isolated".into());
+        runner.runner_cfg.fresh_memory_profile = runner.runner_cfg.profile.clone();
+        let report = runner.run_all(std::slice::from_ref(&case)).await;
+        assert_eq!(report.runs[0].steps[0].outcome.exit_code, 124);
+        assert!(
+            report.runs[0].cleanup_errors.is_empty(),
+            "{:#?}",
+            report.runs[0]
+        );
+        // An indeterminate write cannot authorize either memory or session deletion.
+        runner.runner_cfg.cleanup_created_sessions = true;
+        for (id, expected) in [
+            (None, "no run_id"),
+            (Some("absent"), "no canonical turn"),
+            (Some("run-test"), "distinct terminal"),
+        ] {
+            let mut unbound = negative_outcome("timeout");
+            unbound.run_id = id.map(String::from);
+            exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+            exec.seed("cleanup__step0", "m", unbound);
+            let missing = runner.run_all(std::slice::from_ref(&case)).await;
+            assert!(
+                missing.runs[0]
+                    .cleanup_errors
+                    .iter()
+                    .any(|error| error.contains(expected))
+            );
+        }
+        case.steps.clear();
+        exec.seed("cleanup", "m", outcome_ok("m", "text", &[]));
+        runner.runner_cfg.cleanup_created_sessions = true;
+        runner.session_loader = &StoreLoader("unknown");
+        let uncertain = runner.run_all(&[case]).await;
+        assert!(
+            uncertain.runs[0]
+                .cleanup_errors
+                .iter()
+                .any(|error| error.contains("memory mutation outcome unknown"))
+        );
         assert_eq!(
             std::fs::read_to_string(marker).unwrap(),
-            "memory\nforget\ncreated-by-case\n--reason\nAstra harness cleanup for case cleanup\n"
+            "--profile\nisolated\nmemory\nforget\ncreated-by-case\n--if-session-id\n550e8400-e29b-41d4-a716-446655440000\n--reason\nAstra harness cleanup for case cleanup\n"
         );
     }
 
@@ -5079,53 +5257,158 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_soft_criterion_failure_does_not_fail_case() {
-        let exec = FakeExecutor::new();
-        exec.seed("mt", "m", outcome_ok("m", "turn0", &["Read"]));
-        // Step outcome: 0 tokens, so TokensBetween will fail.
-        exec.seed("mt__step0", "m", outcome_ok("m", "turn1", &["Write"]));
+    async fn compaction_diagnostics_require_each_group_in_its_own_run() {
+        use crate::session_capture::JournalEvent;
+        use serde_json::json;
+        let mut case = Case::from_path(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("cases/compaction/session_evidence.yaml"),
+        )
+        .unwrap();
+        case.setup_cmd = None;
+        case.teardown_cmd = None;
+        case.steps.truncate(3);
+        case.criteria
+            .retain(|c| matches!(c, Criterion::JournalToolArgumentSet { .. }));
+        for (groups, expected_steps, global_pass) in [
+            (
+                [vec![1, 2, 3, 4, 1], vec![5, 6, 7, 8], vec![9, 10, 11, 12]],
+                [true; 3],
+                true,
+            ),
+            (
+                [vec![1, 2, 3, 4], vec![5, 6, 7, 8, 1], vec![9, 10, 11, 12]],
+                [true; 3],
+                true,
+            ),
+            (
+                [vec![1, 2, 3, 4], vec![5, 6, 7, 8, 13], vec![9, 10, 11, 12]],
+                [true; 3],
+                false,
+            ),
+            (
+                [(1..=12).collect(), vec![1], vec![1]],
+                [true, false, false],
+                true,
+            ),
+        ] {
+            let exec = FakeExecutor::new();
+            let root = outcome_ok("m", "SUBMITTED", &[]);
+            let mut capture = SessionCapture {
+                session_id: root.session_id.clone().unwrap(),
+                journal_path: PathBuf::new(),
+                events: vec![],
+                skipped_lines: 0,
+                dropped_lines: 0,
+                integrity_errors: 0,
+            };
+            let turn = |id: &str, files: &[i32]| {
+                let calls: Vec<_> = files
+                    .iter()
+                    .enumerate()
+                    .map(|(n, file)| {
+                        json!({
+                            "tool_call_id": format!("{id}-{n}"),
+                            "name": "read_file",
+                            "disposition": "executed",
+                            "ok": true,
+                            "args_full": {"path": format!(".continuity/log{file}")}
+                        })
+                    })
+                    .collect();
+                JournalEvent {
+                    event_type: "turn".into(),
+                    raw: json!({
+                        "type": "turn", "ts": "2099-01-01T00:00:00Z",
+                        "metadata": {"run_id": id}, "tool_calls": calls,
+                    }),
+                }
+            };
+            capture
+                .events
+                .push(turn(root.run_id.as_deref().unwrap(), &[]));
+            exec.seed(&case.name, "m", root);
+            for (i, files) in groups.iter().enumerate() {
+                let id = format!("read-{i}");
+                capture.events.push(turn(&id, files));
+                let mut outcome = outcome_ok("m", "CHECKED", &vec!["read_file"; files.len()]);
+                outcome.run_id = Some(id);
+                exec.seed(&format!("{}__step{i}", case.name), "m", outcome);
+            }
+            let loader = FixedSessionLoader { capture };
+            let runner = semantic_runner(&exec, &FixedJudger { score: 1.0 }, &loader);
+            let report = runner.run_all(std::slice::from_ref(&case)).await;
+            let run = &report.runs[0];
+            assert_eq!(
+                run.steps.iter().map(|s| s.passed).collect::<Vec<_>>(),
+                expected_steps
+            );
+            assert_eq!(run.criteria[0].passed, global_pass);
+            let expected = global_pass && expected_steps.into_iter().all(|passed| passed);
+            assert_eq!(run.is_passed(), expected, "{:?}", run.outcome.stderr);
+            if expected {
+                assert!(run.has_warnings);
+            }
+        }
+    }
 
-        let judger = FixedJudger { score: 1.0 };
-        let loader = NoopSessionLoader;
-        let cfg = RunnerConfig::new(PathBuf::from("astra")).with_fallback_models(vec!["m".into()]);
-        let runner = SuiteRunner {
-            executor: &exec,
-            judger: &judger,
-            session_loader: &loader,
-            digest_collector: None,
-            runner_cfg: cfg,
-            no_judger: true,
-            session_mode: SessionCaptureMode::Never,
-            suite_cfg: SuiteConfig::default(),
-            dashboard_tx: None,
-            run_id: String::new(),
-            cancel_flag: None,
-        };
-        let mut case = case_with("mt", vec![]);
-        case.steps = vec![crate::case::CaseStep {
-            prompt: "follow up".into(),
-            // Soft criterion that will fail (0 tokens not in 100..500).
-            criteria: vec![Criterion::TokensBetween { min: 100, max: 500 }],
-            timeout_seconds: None,
-        }];
-        let report = runner.run_all(&[case]).await;
-        assert_eq!(report.total(), 1);
-        // Step's Soft criterion fails, but the case should still PASS
-        // because only Hard step criteria cause case failure.
-        assert!(
-            report.runs[0].is_passed(),
-            "step soft criterion failure must NOT fail the case"
-        );
-        // The step itself should be marked as passed (only Hard matters).
-        assert!(
-            report.runs[0].steps[0].passed,
-            "step should be passed since only Soft criterion failed"
-        );
-        // Verify the soft criterion actually failed.
-        assert!(
-            !report.runs[0].steps[0].criteria[0].passed,
-            "soft criterion should report as failed"
-        );
+    #[tokio::test]
+    async fn step_warnings_and_quality_scores_reach_text_and_eval_without_failing_case() {
+        for (score, expected) in [(0.0, 70.0), (1.0, 100.0)] {
+            let exec = FakeExecutor::new();
+            exec.seed("mt", "m", outcome_ok("m", "turn0", &[]));
+            exec.seed("mt__step0", "m", outcome_ok("m", "turn1", &[]));
+
+            let judger = FixedJudger { score };
+            let loader = NoopSessionLoader;
+            let cfg =
+                RunnerConfig::new(PathBuf::from("astra")).with_fallback_models(vec!["m".into()]);
+            let runner = SuiteRunner {
+                executor: &exec,
+                judger: &judger,
+                session_loader: &loader,
+                digest_collector: None,
+                runner_cfg: cfg,
+                no_judger: false,
+                session_mode: SessionCaptureMode::Never,
+                suite_cfg: SuiteConfig::default(),
+                dashboard_tx: None,
+                run_id: String::new(),
+                cancel_flag: None,
+            };
+            let mut case = case_with("mt", vec![]);
+            case.steps = vec![crate::case::CaseStep {
+                prompt: "follow up".into(),
+                // Soft criterion that will fail (0 tokens not in 100..500).
+                criteria: vec![
+                    Criterion::TokensBetween { min: 100, max: 500 },
+                    Criterion::Judger {
+                        question: "Does the response explain the correction?".into(),
+                        threshold: 0.8,
+                        model: None,
+                    },
+                ],
+                timeout_seconds: None,
+            }];
+            let report = runner.run_all(&[case]).await;
+            let run = &report.runs[0];
+            assert!(run.is_passed() && run.steps[0].passed && run.has_warnings);
+            assert_eq!(run.steps[0].criteria[1].score, Some(score));
+            assert_eq!(
+                crate::eval::evaluate(&report).model_scores[0].dimensions[0].score,
+                expected
+            );
+            for verbose in [false, true] {
+                let text = crate::report::render(&report, crate::report::Format::Text, verbose);
+                let (_, step) = text.split_once("step[0]").unwrap();
+                assert!(step.contains("[WARN] terminal_reported_tokens="), "{text}");
+                let marker = if score == 0.0 { "WARN" } else { " ok " };
+                assert!(
+                    step.contains(&format!("[{marker}] judger={score:.2}")),
+                    "{text}"
+                );
+            }
+        }
     }
 
     const SEMANTIC_SESSION_ID: &str = "550e8400-e29b-41d4-a716-446655440000";

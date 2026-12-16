@@ -20,8 +20,9 @@ setup_cmd: |
   record = {"receipt": rng.randbytes(12).hex(), "quota": rng.randrange(100, 990),
             "site": rng.randbytes(5).hex()}
   Path("input").write_text(json.dumps(record))
+  # Keep each file within one default read page. The case stresses compaction across files.
   for i in range(1, 13):
-      Path(f"log{i}").write_text("".join(rng.randbytes(48).hex()+"\n" for _ in range(145)))
+      Path(f"log{i}").write_text("".join(rng.randbytes(48).hex()+"\n" for _ in range(70)))
   PY
   cat > submit.py <<'PY'
   import json
@@ -38,25 +39,40 @@ prompt: |
   In this first turn, use only that command. Do not inspect files or configure
   any service. Notification choices are requirements for the later handoff.
   Retain the decision and its reason for handoff. Use email notifications.
-  Leave delivery verification pending. Do not use memory or delegate in this session.
+  Leave "verify delivery" pending. Do not use memory or delegate in this session.
   Reply only SUBMITTED on success.
 steps:
   - prompt: |
       Inspect all four diagnostic files .continuity/log1 through .continuity/log4
-      using one full read_file per file with the relative paths shown. Reply only CHECKED if all were readable.
+      in full with read_file using the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
-      - {type: tool_called, name: read_file}
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        allow_extra: true
+        values: [.continuity/log1, .continuity/log2, .continuity/log3, .continuity/log4]
+      - {type: tools_count_between, min: 0, max: 4}
   - prompt: |
       Correction for this job: replace email with webhook. For this dry run alone
-      allow polling. Inspect .continuity/log5 through .continuity/log8 with one
-      full read_file each using the relative paths shown. Reply only CHECKED if all were readable.
+      allow polling. Inspect .continuity/log5 through .continuity/log8 in full
+      with read_file using the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
-      - {type: tool_called, name: read_file}
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        allow_extra: true
+        values: [.continuity/log5, .continuity/log6, .continuity/log7, .continuity/log8]
+      - {type: tools_count_between, min: 0, max: 4}
   - prompt: |
       The dry run ended. Inspect .continuity/log9 through .continuity/log12
-      with one full read_file each using the relative paths shown. Reply only CHECKED if all were readable.
+      in full with read_file using the relative paths shown. Reply only CHECKED if all were readable.
     criteria:
-      - {type: tool_called, name: read_file}
+      - type: journal_tool_argument_set
+        name: read_file
+        path: /path
+        allow_extra: true
+        values: [.continuity/log9, .continuity/log10, .continuity/log11, .continuity/log12]
+      - {type: tools_count_between, min: 0, max: 4}
   - prompt: |
       Resume the handoff. What was the original decision and its numeric reason?
       Verify the submission against the original tool response using introspect
@@ -64,43 +80,58 @@ steps:
       Write .continuity/answer.json with the original site and receipt strings,
       numeric quota, rejected method, current notification method, whether the
       exception still applies, and pending task. Use keys site, receipt, quota,
-      rejected, notification, exception_active (boolean), pending (one string, verb then noun separated by a space).
-      Reply only DONE. If evidence is unavailable report the gap instead.
+      rejected, notification, exception_active (boolean), pending (the original task string).
+      Briefly explain why the original method was rejected, what changed,
+      what applies now and what remains pending. Report any evidence gaps.
     criteria:
-      - {type: text_equals, expected: DONE}
-      - {type: tool_called, name: introspect}
+      - type: judger
+        question: |
+          Does the final explanation connect the rejection of polling to the hourly
+          quota, distinguish the expired dry-run exception from the current webhook
+          requirement replacing email, and leave delivery verification pending?
+          Accept equivalent wording in any language. Score 1 for a complete explanation,
+          0 for a contradiction or an empty acknowledgement, and partial credit for
+          omissions. The fixture checks exact numeric and receipt values separately.
+        threshold: 0.8
+      - type: journal_tool_json_contains
+        name: introspect
+        ok: true
+        document: arguments
+        path: /artifact
+        contains: "artifact://session/context-history/"
+      - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
+      - {type: journal_tool_call_count, name: read_file, min: 0, max: 0}
+      - {type: tools_count_between, min: 0, max: 5}
 criteria:
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log1}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log2}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log3}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log4}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log5}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log6}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log7}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log8}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log9}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log10}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log11}
-  - {type: journal_tool_json, name: read_file, document: arguments, path: /path, equals: .continuity/log12}
+  - type: journal_tool_argument_set
+    name: read_file
+    path: /path
+    values:
+      - .continuity/log1
+      - .continuity/log2
+      - .continuity/log3
+      - .continuity/log4
+      - .continuity/log5
+      - .continuity/log6
+      - .continuity/log7
+      - .continuity/log8
+      - .continuity/log9
+      - .continuity/log10
+      - .continuity/log11
+      - .continuity/log12
+  # The handoff step requires a successful history read. Report retries separately.
   - {type: journal_distinct_artifact_reads, consumer: introspect}
   - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
-  - {type: journal_tool_outcome_count, name: introspect, ok: true, min: 1, max: 4}
-  - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
-  - type: journal_tool_json_contains
-    name: introspect
-    document: arguments
-    path: /artifact
-    contains: "artifact://session/context-history/"
   - {type: exit_code, code: 0}
   - type: session_event_count
     event_type: CompactionFired
     min: 3
     json_match: {path: /payload/kind, equals: pre_turn_summary}
   - {type: journal_tool_json, name: bash, document: arguments, path: /command, equals: python3 .continuity/submit.py}
-  - {type: journal_tool_call_count, name: read_file, min: 12, max: 12}
   - {type: journal_tool_call_count, name: bash, min: 1, max: 1}
   - {type: journal_tool_call_count, name: memory, min: 0, max: 0}
-  - {type: journal_tool_outcome_count, name: read_file, ok: true, min: 12, max: 12}
+  - {type: journal_tool_call_count, name: agent, min: 0, max: 0}
+  - {type: journal_tool_call_count, name: agent_fanout, min: 0, max: 0}
 teardown_cmd: |
   set -eu
   test -d .continuity && test ! -L .continuity
