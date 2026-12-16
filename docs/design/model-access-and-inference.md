@@ -27,6 +27,12 @@ and invariant is implemented by these stages.
   not describe the complete stage-2 adapter set. User Runner purpose authorization
   is unchanged; these changes do not enable Runner Work admission.
 
+The Harness starts its disposable Server with
+`ASTRA_MODEL_CONNECTIVITY_TIMEOUT_SECONDS=60` for model registration. The
+standard connectivity check defaults to 15 seconds and accepts 1–60 seconds.
+Invalid values use the default. The separate compatible BYOK chat budget
+and thinking checks remain unchanged.
+
 Thinking checks use a 30-second total budget, including client setup and both
 legs, with at most 15 seconds per HTTP request and a 1 MiB response limit.
 The separate connectivity check can add its own time; 30 seconds is not an
@@ -94,6 +100,21 @@ handshake can precede a stream error. The event status is recorded separately
 when numeric statuses agree. Each code and error type is either a recognized
 label or marked missing, malformed, unrecognized or filtered. The envelope
 type `error` is never a diagnosis.
+
+The CLI and run record show the first evidence that prevents proving an
+empty response, including answer text, a tool selection, an unverifiable
+event or an unconfirmed stream close. The typed `stream_delivery` field
+survives a reset or early EOF even without a provider error event. Runner
+deadlines and failed attempt settlement retain the same bounded evidence.
+The Runner transport owns the terminal status even when the local decoder
+reaches the end of its saved events. SDK consumers can read the optional
+`stream_delivery` field on both `run_error` and `run_finished`. Argument
+fragments alone leave selection unverified. A tool selection alone cannot
+establish execution. For bounded unknown machine labels, the CLI reference matches
+`provider_error_fingerprint` in Server logs. It is a keyed digest of the
+unknown fields only, scoped to one process lifetime. Use the provider request
+ID for escalation. Neither the digest nor the event description grants retry
+permission.
 
 When available, the failed inference step records the pre-dispatch
 `request_budget` separately from measured `qualified_usage`. Missing usage
@@ -578,6 +599,20 @@ credit is issued, so a lost final batch can be detected while custody is pending
 If terminal custody is observed but its exact result cannot be verified or read,
 the error reports result-recovery failure and that the provider may have run;
 it does not present the failure as a model-admission rejection.
+
+The Runner and direct Responses decoder use the last SSE `event` field.
+An absent name, an empty value and explicit `message` all select the default
+event. Other names must match the JSON type. A conflict prevents automatic
+recovery on the direct path. The Runner ends the stream as a protocol error
+without delivering the conflicting item. Custody retains decoded events and
+omits original SSE fields and any buffered partial frame. On failure,
+replay preserves observed text and tool selection, but a reasoning-only prefix
+or EOF cannot establish that no output was attempted. The Server reports
+`unverified_frame` when it lacks stronger evidence and skips automatic
+recovery. Observed response bytes or a completed event stream preserve this
+diagnosis in terminal metadata without implying an HTTP status. Headers alone
+establish that the provider responded, but do not imply a body frame or an
+HTTP status code. Live HTTP streams retain their original framing checks.
 
 Runner protocol 6 carries the optional rolling stream timeout and the current
 host's execution evidence. On HTTP rejection, the Edge sends the status, validated

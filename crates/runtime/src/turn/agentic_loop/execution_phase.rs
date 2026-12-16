@@ -2593,6 +2593,10 @@ fn partial_allows_provider_recovery(details: &serde_json::Value) -> bool {
         && details
             .get("stream_before_output")
             .is_none_or(|v| v == true)
+        && details.get("stream_delivery").is_none_or(|v| {
+            astra_core::error_kind::StreamDeliveryEvidence::from_value(v)
+                .is_some_and(|delivery| delivery.before_output())
+        })
         && details.get("partial_full_text").is_none_or(|v| {
             v.as_str()
                 .is_some_and(|text| !crate::turn::llm::client::text_has_actionable_content(text))
@@ -4275,6 +4279,8 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     upstream_code = diagnostic.as_ref().map(|d| d.code.description()),
                     upstream_type = diagnostic.as_ref().map(|d| d.error_type.description()),
                     upstream_status = diagnostic.as_ref().and_then(|d| d.event_status),
+                    provider_error_fingerprint = diagnostic.as_ref().and_then(|d| d.fingerprint),
+                    stream_delivery = ?astra_core::error_kind::StreamDeliveryEvidence::from_value(&details["stream_delivery"]),
                     error_kind = error.kind.as_str(),
                     recovery_already_attempted = state.provider_adaptation.safe_recovery_attempted,
                     round = state.current_round_index, reason = ?block,
@@ -13699,6 +13705,11 @@ mod tests {
     #[test]
     fn transient_provider_event_recovers_only_before_visible_or_tool_delivery() {
         for (details, kind, expected) in [
+            (
+                serde_json::json!({"stream_delivery":"tool_selection","partial_reasoning":"thinking","partial_full_text":"","tool_calls":[]}),
+                astra_core::ErrorKind::ProviderDeadline,
+                false,
+            ),
             (
                 serde_json::json!({"source":"responses", "code":"server_error", "provider_response_observed":true, "stream_failure_reason":"provider_error_event", "stream_before_output":true}),
                 astra_core::ErrorKind::ServerError,

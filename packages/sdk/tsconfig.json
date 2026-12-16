@@ -15,6 +15,7 @@
     "rootDir": "./src",
     "jsx": "react-jsx"
   },
+  "files": ["src/__tests__/public-types.test.ts"],
   "include": ["src/**/*.ts", "src/**/*.tsx"],
   "exclude": ["node_modules", "dist", "**/*.test.ts"]
 }

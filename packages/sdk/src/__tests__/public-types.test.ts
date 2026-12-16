@@ -1,7 +1,9 @@
+import { describe, expect, expectTypeOf, test } from 'vitest';
 import type {
   AgentCancelledEvent,
   AgentFailedEvent,
   AgentInterruptedEvent,
+  ProviderStreamDiagnostic,
   RunErrorEvent,
   RunFinishedEvent,
   RunInterruptedEvent,
@@ -14,6 +16,29 @@ import type {
 } from '../react';
 
 describe('public SDK types', () => {
+  test('both terminal events expose bounded provider diagnostics', () => {
+    const diagnostic: ProviderStreamDiagnostic = {
+      code: 'unrecognized',
+      error_type: { recognized: 'server_error' },
+      event_status: 503,
+      fingerprint: 2 ** 52 - 1,
+    };
+    const error: RunErrorEvent = {
+      type: 'run_error',
+      message: 'failed',
+      provider_diagnostic: diagnostic,
+      recovery_block: 'recovery_exhausted',
+    };
+    const finished: RunFinishedEvent = {
+      type: 'run_finished',
+      provider_diagnostic: diagnostic,
+      recovery_block: error.recovery_block,
+    };
+    expectTypeOf(error.provider_diagnostic?.fingerprint).toEqualTypeOf<number | undefined>();
+    expectTypeOf(finished.provider_diagnostic?.fingerprint).toEqualTypeOf<number | undefined>();
+    expect(finished.provider_diagnostic?.fingerprint).toBe(2 ** 52 - 1);
+  });
+
   test('export execution-boundary run, tool, agent, and workspace state types', () => {
     const workspace: WorkspaceBinding = {
       kind: 'edge_workspace',
@@ -66,6 +91,7 @@ describe('public SDK types', () => {
       provider_http_status: 200,
       provider_request_id: 'req_0123456789abcdef',
       stream_failure_reason: 'provider_incomplete_event',
+      stream_delivery: 'tool_selection',
     };
     const runFinished: RunFinishedEvent = {
       type: 'run_finished',
@@ -73,6 +99,7 @@ describe('public SDK types', () => {
       error_kind: 'unknown',
       provider_http_status: 200,
       stream_failure_reason: 'provider_incomplete_event',
+      stream_delivery: 'tool_selection',
     };
     const interrupted: RunInterruptedEvent = {
       type: 'run_interrupted',
@@ -105,6 +132,8 @@ describe('public SDK types', () => {
       state.workspace?.kind,
       toolCall.workspace?.kind,
       runError.message,
+      runError.stream_delivery,
+      runFinished.stream_delivery,
       runFinished.provider_http_status,
       interrupted.waiting_for,
       failedAgent.error,
@@ -114,6 +143,8 @@ describe('public SDK types', () => {
       'edge_workspace',
       'edge_workspace',
       'failed',
+      'tool_selection',
+      'tool_selection',
       200,
       'user_resume',
       'failed',

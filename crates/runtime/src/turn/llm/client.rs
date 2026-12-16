@@ -462,45 +462,69 @@ pub(crate) fn provider_response_evidence(
         .unwrap_or_default()
 }
 
+/// Copy only typed observations. The replacement error owns classification
+/// and the transport terminal, including any deadline or settlement failure.
+fn copy_stream_evidence(details: &mut Value, observed: &Value) {
+    use astra_core::error_kind::{ProviderStreamDiagnostic, StreamDeliveryEvidence};
+    if let Some(delivery) = StreamDeliveryEvidence::from_value(&observed["stream_delivery"]) {
+        details["stream_delivery"] = json!(delivery);
+        details["stream_before_output"] = json!(
+            delivery.before_output()
+                && observed["stream_before_output"] == true
+                && details["stream_before_output"] != false
+        );
+    }
+    if let Some(diagnostic) = ProviderStreamDiagnostic::from_value(&observed["provider_diagnostic"])
+    {
+        details["provider_diagnostic"] = json!(diagnostic);
+    }
+}
+
 pub(super) fn preserve_provider_response_evidence(
-    mut error: astra_core::ClassifiedError,
+    error: astra_core::ClassifiedError,
     observed: &astra_core::ClassifiedError,
 ) -> astra_core::ClassifiedError {
-    let (status, request_id) = provider_response_evidence(observed);
-    if let Some(status) = status {
-        error = attach_provider_response_details(error, status, request_id.as_deref());
-    }
-    let observed_reason = observed
+    use astra_core::error_kind::validated_stream_failure_reason;
+    let Some(observed) = observed
         .details_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|details| {
-            details
-                .get("stream_failure_reason")?
-                .as_str()
-                .map(str::to_owned)
-        })
-        .and_then(|reason| {
-            astra_core::error_kind::validated_stream_failure_reason(&reason).map(str::to_owned)
-        });
-    if let Some(reason) = observed_reason {
-        let mut details = error
-            .details_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
-        if details
-            .get("stream_failure_reason")
-            .and_then(Value::as_str)
-            .and_then(astra_core::error_kind::validated_stream_failure_reason)
-            .is_none()
-        {
-            details["stream_failure_reason"] = json!(reason);
-            error = error.with_details_json(details.to_string());
+        .filter(Value::is_object)
+    else {
+        return error;
+    };
+    let mut details = error
+        .details_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let (status, request_id) = astra_core::error_kind::llm_provider_response_evidence(&observed);
+    if let Some(status) = status {
+        details["http_status"] = status.into();
+        if let Some(id) = request_id {
+            details["request_id"] = id.into();
         }
     }
-    error
+    if status.is_some() || observed["provider_response_observed"] == true {
+        details["provider_response_observed"] = true.into();
+    }
+    if details["stream_failure_reason"]
+        .as_str()
+        .and_then(validated_stream_failure_reason)
+        .is_none()
+        && let Some(reason) = observed["stream_failure_reason"]
+            .as_str()
+            .and_then(validated_stream_failure_reason)
+    {
+        details["stream_failure_reason"] = reason.into();
+    }
+    copy_stream_evidence(&mut details, &observed);
+    if details.as_object().is_some_and(|fields| !fields.is_empty()) {
+        error.with_details_json(details.to_string())
+    } else {
+        error
+    }
 }
 
 /// Attach bounded stream evidence before adding potentially large partial output.
@@ -15003,7 +15027,7 @@ mod tests {
         let untrusted =
             astra_core::ClassifiedError::new(astra_core::ErrorKind::Unknown, "provider")
                 .with_details_json(
-                    json!({"stream_failure_reason":"private provider detail"}).to_string(),
+                    json!({"stream_failure_reason":"private provider detail","stream_delivery":"private","provider_diagnostic":{"code":"missing","error_type":"private"}}).to_string(),
                 );
         let settlement =
             astra_core::ClassifiedError::new(astra_core::ErrorKind::DatabaseError, "settlement");
@@ -15101,10 +15125,11 @@ mod tests {
         assert_eq!(details["stream_before_output"], true);
         assert_eq!(details["provider_response_observed"], true);
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
-        assert_eq!(
-            details["provider_diagnostic"],
-            json!({"code":{"recognized":"upstream_error"},"error_type":"unrecognized"})
-        );
+        let evidence = &details["provider_diagnostic"];
+        assert_eq!(evidence["code"]["recognized"], "upstream_error");
+        assert_eq!(evidence["error_type"], "unrecognized");
+        assert_eq!(details["stream_delivery"], "no_output_observed");
+        assert!(evidence["fingerprint"].is_u64());
         assert_eq!(details["upstream_code"], "upstream_error");
         assert!(details.get("upstream_type").is_none());
         assert_eq!(details["request_composition"]["conversation_items"], 1);
@@ -15515,7 +15540,8 @@ mod tests {
                     .header("content-type", "text/event-stream")
                     .header("x-request-id", "req_0123456789abcdef")
                     .body(Body::from(
-                        "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"private-provider-detail\"}}}\n\n",
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n\
+                         data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"private-provider-detail\"}}}\n\n",
                     ))
                     .unwrap()
             }),
@@ -15534,6 +15560,8 @@ mod tests {
         let facts = astra_services::models::ModelErrorMetadata::from_error(&error)
             .unwrap()
             .wire_fields();
+        assert_eq!(facts["stream_delivery"], "assistant_text");
+        assert_eq!(facts["provider_diagnostic"]["code"], "missing");
         assert_eq!(facts["provider_http_status"], 200);
         assert_eq!(facts["provider_request_id"], "req_0123456789abcdef");
         assert_eq!(facts["stream_failure_reason"], "provider_incomplete_event");
@@ -15549,6 +15577,12 @@ mod tests {
         assert_eq!(settlement.kind, astra_core::ErrorKind::DatabaseError);
         let details: Value =
             serde_json::from_str(settlement.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["stream_before_output"], false);
+        let replay = astra_services::models::ModelErrorMetadata::from_error(&settlement)
+            .unwrap()
+            .wire_fields();
+        assert_eq!(replay["stream_delivery"], facts["stream_delivery"]);
+        assert_eq!(replay["provider_diagnostic"], facts["provider_diagnostic"]);
         assert_eq!(details["existing"], "retained");
         assert_eq!(
             details["stream_failure_reason"],

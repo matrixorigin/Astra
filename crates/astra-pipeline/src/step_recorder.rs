@@ -931,6 +931,11 @@ impl StepRecorder {
         if let Some(budget) = budget.filter(|b| b.is_valid()) {
             payload["request_budget"] = serde_json::json!(budget);
         }
+        if let Some(delivery) = details.as_ref().and_then(|d| {
+            astra_core::error_kind::StreamDeliveryEvidence::from_value(&d["stream_delivery"])
+        }) {
+            payload["stream_delivery"] = serde_json::json!(delivery);
+        }
         if let Some(diagnostic) = details.as_ref().and_then(|d| {
             astra_core::error_kind::ProviderStreamDiagnostic::from_value(&d["provider_diagnostic"])
         }) {
@@ -2191,6 +2196,7 @@ mod tests {
             serde_json::json!({
                 "deadline": {"phase": "semantic_progress"},
                 "source": "responses",
+                "stream_delivery":"assistant_text",
                 "provider_diagnostic":{"code":"unrecognized", "error_type":"missing"},
                 "request_composition": {"conversation_items": 13, "system_bytes": "SECRET", "extra": "SECRET"},
                 "http_status": 200,
@@ -2244,6 +2250,7 @@ mod tests {
         assert_eq!(payload["latency_ms"], 41);
         assert_eq!(payload["request_budget"]["estimated_input_tokens"], 1200);
         assert_eq!(payload["request_budget"]["requested_output_tokens"], 500);
+        assert_eq!(payload["stream_delivery"], "assistant_text");
         assert_eq!(payload["provider_diagnostic"]["code"], "unrecognized");
         assert!(payload["qualified_usage"].is_null());
         assert!(payload.get("input_tokens").is_none());

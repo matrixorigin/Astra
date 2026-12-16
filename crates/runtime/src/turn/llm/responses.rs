@@ -1,6 +1,8 @@
 //! Responses execution under the ordinary inference-attempt owner.
 use super::*;
-use astra_core::error_kind::{ProviderFieldState, ProviderStreamDiagnostic};
+use astra_core::error_kind::{
+    ProviderFieldState, ProviderStreamDiagnostic, StreamDeliveryEvidence as Delivery,
+};
 use astra_core::model_wire::responses::{
     ResponseAccumulator, ResponseOutput, ResponsesStreamError, recognized_stream_diagnostic,
     temporary_server_error_code,
@@ -464,6 +466,24 @@ fn classify_stream_failure(
     )
 }
 
+// Correlate opaque machine labels within one process without persisting the
+// labels or a reusable dictionary hash. Never include provider messages.
+fn label_fingerprint(labels: &[(u8, &str)]) -> Option<u64> {
+    use hmac::{Hmac, Mac};
+    static KEY: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+    if labels.is_empty() {
+        return None;
+    }
+    let key = KEY.get_or_init(uuid::Uuid::new_v4);
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).expect("valid HMAC key");
+    for (field, label) in labels {
+        mac.update(&[*field]);
+        mac.update(label.as_bytes());
+    }
+    // Exact even through JSON clients using doubles.
+    Some(u64::from_be_bytes(mac.finalize().into_bytes()[..8].try_into().unwrap()) >> 12)
+}
+
 fn stream_rejection_diagnostics(
     route: &LlmExecutionRoute<'_>,
     lease: Option<&astra_services::chatgpt::CredentialLease>,
@@ -471,7 +491,8 @@ fn stream_rejection_diagnostics(
     event: &Value,
 ) -> ProviderStreamDiagnostic {
     let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()), false);
-    let field = |paths: &[&str]| {
+    let mut opaque = Vec::new();
+    let mut field = |index, paths: &[&str]| {
         use ProviderFieldState::*;
         let Some(raw) = paths
             .iter()
@@ -484,6 +505,16 @@ fn stream_rejection_diagnostics(
             return Malformed;
         };
         let Some(label) = recognized_stream_diagnostic(text) else {
+            if text.len() <= 128
+                && text
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            {
+                if project(text, 128).as_deref() != Some(text) {
+                    return Filtered;
+                }
+                opaque.push((index, text));
+            }
             return Unrecognized;
         };
         match project(label, 128) {
@@ -491,14 +522,15 @@ fn stream_rejection_diagnostics(
             _ => Filtered,
         }
     };
-    let code = field(&["/response/error/code", "/error/code", "/code"]);
+    let code = field(0, &["/response/error/code", "/error/code", "/code"]);
     // The top-level type describes the event, never the provider error.
-    let error_type = field(&["/response/error/type", "/error/type"]);
+    let error_type = field(1, &["/response/error/type", "/error/type"]);
     let event_status = stream_error_status(event);
     let diagnostics = ProviderStreamDiagnostic {
         code,
         error_type,
         event_status,
+        fingerprint: label_fingerprint(&opaque),
     };
     if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
         return diagnostics;
@@ -516,6 +548,7 @@ fn stream_rejection_diagnostics(
         provider_request_id = safe_request_id.as_deref().unwrap_or(""),
         event_type,
         upstream_status = event_status,
+        provider_error_fingerprint = diagnostics.fingerprint,
         upstream_code = diagnostics.code.description(),
         upstream_type = diagnostics.error_type.description(),
         "Responses stream reported a provider error"
@@ -776,10 +809,52 @@ fn before_response_output(event: &Value) -> bool {
     }
 }
 
+fn observe_delivery(previous: Delivery, event: &Value, response_id: Option<&str>) -> Delivery {
+    if !previous.before_output() {
+        return previous;
+    }
+    let kind = event["type"].as_str().unwrap_or_default();
+    if !before_response_output(event) {
+        return match kind {
+            "response.output_text.delta"
+                if event["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                Delivery::AssistantText
+            }
+            "response.output_text.done"
+                if event["text"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                Delivery::AssistantText
+            }
+            // Argument fragments alone cannot prove a selection. An earlier
+            // function item has already latched ToolSelection above.
+            "response.output_item.added" | "response.output_item.done"
+                if event["item"]["type"] == "function_call"
+                    && event["item"]["name"]
+                        .as_str()
+                        .is_some_and(|name| !name.trim().is_empty()) =>
+            {
+                Delivery::ToolSelection
+            }
+            _ => Delivery::UnverifiedEvent,
+        };
+    }
+    if response_id
+        .zip(event["response"]["id"].as_str())
+        .is_some_and(|(a, b)| a != b)
+    {
+        Delivery::ResponseIdChanged
+    } else if kind.starts_with("response.reasoning_") || event["item"]["type"] == "reasoning" {
+        Delivery::ReasoningOnly
+    } else {
+        previous
+    }
+}
+
 /// Treat comment-only frames as heartbeats, but do not infer safety from
 /// ignored fields, empty data, or a named event contradicting its JSON type.
 fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
-    let mut event_name = None;
+    let mut named = false;
     let mut saw_data = false;
     let mut saw_field = false;
     for line in block.split(['\r', '\n']) {
@@ -791,7 +866,7 @@ fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
             "data" => saw_data = true,
-            "event" if !value.is_empty() && event_name.is_none() => event_name = Some(value),
+            "event" => named = true,
             "id" if !value.contains('\0') => {}
             "retry" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {}
             _ => return false,
@@ -802,7 +877,7 @@ fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
     }
     saw_data
         && events.len() == 1
-        && event_name.is_none_or(|name| events[0]["type"].as_str() == Some(name))
+        && (!named || astra_core::sse_blocks::event_type_matches(block, &events[0]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -818,14 +893,19 @@ pub(super) async fn collect(
     lease: Option<&astra_services::chatgpt::CredentialLease>,
     usage_observer: Option<(&dyn super::ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, StreamCollectError> {
-    let gateway_error_contract = response
+    let source = if response
         .headers()
-        .contains_key(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER);
+        .contains_key(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER)
+    {
+        StreamSource::GatewayHttp
+    } else {
+        StreamSource::Http
+    };
     collect_stream(
         response.bytes_stream(),
         request_id,
         route,
-        gateway_error_contract,
+        source,
         names,
         cancel,
         callback,
@@ -837,6 +917,12 @@ pub(super) async fn collect(
     .await
 }
 
+pub(super) enum StreamSource {
+    Http,
+    GatewayHttp,
+    RunnerEvents,
+}
+
 /// Both a live Server response and authenticated device custody use this
 /// codec and the same tool admission, continuation and usage rules.
 #[allow(clippy::too_many_arguments)]
@@ -844,7 +930,7 @@ pub(super) async fn collect_stream(
     stream: impl futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Unpin,
     request_id: Option<&str>,
     route: &LlmExecutionRoute<'_>,
-    gateway_error_contract: bool,
+    source: StreamSource,
     names: &HashSet<String>,
     cancel: LlmCancel<'_>,
     mut callback: Option<&mut LlmStreamCallback<'_>>,
@@ -856,7 +942,7 @@ pub(super) async fn collect_stream(
     let binding = route.subscription;
     let direct_provider = binding.is_none()
         && !uses_moi_model_gateway_error_contract(route.header_overrides)
-        && !gateway_error_contract;
+        && !matches!(source, StreamSource::GatewayHttp);
     let scope = binding
         .map(|credential| credential.connection_id())
         .or(route.response_scope)
@@ -873,7 +959,7 @@ pub(super) async fn collect_stream(
     let mut latest_usage = None;
     let mut rejected = false;
     let mut diagnostics = None;
-    let mut before_output = true;
+    let mut delivery = Delivery::NoOutputObserved;
     let mut frames = SseBlankLineUtf8Buf::new();
     let mut stream = stream.fuse();
     let deadline = budget.map(|budget| TokioInstant::from_std(started + budget));
@@ -935,23 +1021,24 @@ pub(super) async fn collect_stream(
                 })?;
                 let events = match parsed.as_ref() {
                     Some(ParsedSseEvent::Done) => {
-                        before_output = false;
+                        if delivery.before_output() {
+                            delivery = Delivery::UnverifiedFrame;
+                        }
                         return Err(interrupted_stream("done_before_terminal"));
                     }
                     Some(ParsedSseEvent::Data(event)) => std::slice::from_ref(event),
                     None => &[],
                 };
-                before_output = before_output && sse_frame_before_output(&block, events);
+                if delivery.before_output() && !sse_frame_before_output(&block, events) {
+                    delivery = Delivery::UnverifiedFrame;
+                }
                 if let Some(ParsedSseEvent::Data(event)) = parsed {
                     // Check continuity before observe_with_usage updates the stored ID.
-                    before_output = before_output
-                        && before_response_output(&event)
-                        && accumulator
-                            .output
-                            .response_id
-                            .as_deref()
-                            .zip(event["response"]["id"].as_str())
-                            .is_none_or(|(previous, current)| previous == current);
+                    delivery = observe_delivery(
+                        delivery,
+                        &event,
+                        accumulator.output.response_id.as_deref(),
+                    );
                     if event["type"] == "response.output_item.added"
                         && event["item"]["type"] == "function_call"
                     {
@@ -988,8 +1075,10 @@ pub(super) async fn collect_stream(
                         Err(failure) => {
                             // The decoder may leave later or torn frames in
                             // the same chunk. Bare line endings carry no data.
-                            if input.iter().any(|byte| !matches!(byte, b'\r' | b'\n')) {
-                                before_output = false;
+                            if delivery.before_output()
+                                && input.iter().any(|byte| !matches!(byte, b'\r' | b'\n'))
+                            {
+                                delivery = Delivery::ExtraData;
                             }
                             let stream_reason = match event["type"].as_str() {
                                 Some("response.incomplete") => Some("provider_incomplete_event"),
@@ -1099,38 +1188,52 @@ pub(super) async fn collect_stream(
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .filter(Value::is_object)
     {
-        // A torn frame or a codec failure cannot prove absence of output.
-        before_output &= frames.buffered_bytes() == 0
-            && (failure.kind != astra_core::ErrorKind::StreamTransport
-                || matches!(
-                    details["code"].as_str(),
-                    Some("response_interrupted" | "response_completion_missing")
-                ));
-        if before_output && is_temporary_responses_error(&details) {
+        // Runner custody retains JSON events, not SSE fields or a buffered
+        // partial frame. Even a genuine EOF cannot verify the original framing.
+        // Keep positive observations (e.g. tool selection) on either path.
+        if delivery.before_output()
+            && (matches!(source, StreamSource::RunnerEvents)
+                || frames.buffered_bytes() != 0
+                || (failure.kind == astra_core::ErrorKind::StreamTransport
+                    && !matches!(
+                        details["code"].as_str(),
+                        Some("response_interrupted" | "response_completion_missing")
+                    )))
+        {
+            delivery = Delivery::UnverifiedFrame;
+        }
+        if delivery.before_output() && is_temporary_responses_error(&details) {
             // The provider rejection is already known. The remaining budget
             // only bounds how long we can wait for proof that no output follows.
             let grace = TokioInstant::now() + Duration::from_millis(200);
             let timeout = tokio::time::sleep_until(deadline.map_or(grace, |end| end.min(grace)));
             tokio::pin!(timeout);
-            before_output = loop {
+            delivery = loop {
                 let tail = tokio::select! {
                     biased;
                     cancelled = &mut cancellation => {
                         failure = cancelled;
-                        break false;
+                        break Delivery::TailInterrupted;
                     }
-                    _ = &mut timeout => break false,
+                    _ = &mut timeout => break Delivery::TailTimeout,
                     tail = stream.next() => tail,
                 };
                 match tail {
-                    None => break true,
+                    None => break delivery,
                     Some(Ok(bytes)) if bytes.iter().all(|byte| matches!(byte, b'\r' | b'\n')) => {}
-                    _ => break false,
+                    Some(Ok(_)) => break Delivery::ExtraData,
+                    Some(Err(_)) => break Delivery::TailInterrupted,
                 }
             };
         }
         if failure.kind != astra_core::ErrorKind::Cancelled {
-            details["stream_before_output"] = json!(before_output);
+            // Runner replay requires retained events or a transport EOF.
+            // It proves a response, but carries no successful HTTP status.
+            if matches!(source, StreamSource::RunnerEvents) {
+                details["provider_response_observed"] = true.into();
+            }
+            details["stream_before_output"] = json!(delivery.before_output());
+            details["stream_delivery"] = json!(delivery);
             if let Some(evidence) = diagnostics {
                 details["provider_diagnostic"] = json!(evidence);
                 for (key, field) in [

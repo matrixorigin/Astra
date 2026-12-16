@@ -8070,23 +8070,17 @@ impl ServerAgenticLoopHost {
             if !decision.visible {
                 changed.push("availability");
             }
-            if selected
-                .descriptor
-                .as_ref()
-                .map(|descriptor| &descriptor.identity)
-                != current.as_ref().map(|descriptor| &descriptor.identity)
-            {
-                changed.push("execution_owner");
-            }
-            if selected
-                .descriptor
-                .as_ref()
-                .map(|descriptor| &descriptor.descriptor_version)
-                != current
-                    .as_ref()
-                    .map(|descriptor| &descriptor.descriptor_version)
-            {
-                changed.push("executable_contract");
+            if let Some(bound) = &selected.descriptor {
+                if Some(&bound.identity) != current.as_ref().map(|d| &d.identity) {
+                    changed.push("execution_owner");
+                }
+                if Some(&bound.descriptor_version)
+                    != current.as_ref().map(|d| &d.descriptor_version)
+                {
+                    changed.push("executable_contract");
+                }
+            } else {
+                changed.push("missing_descriptor");
             }
             if Some(selected.schema_digest.as_str()) != current_schema.as_deref() {
                 changed.push("input_schema");
@@ -17581,9 +17575,6 @@ impl ServerAgenticLoopHost {
         let admission_schemas = self.current_admission_schemas();
         let snapshot = self.admission_snapshot(&admission_schemas, &registry);
         for activation in &mut state.deferred_tool_activations {
-            let Some(selected) = activation.descriptor.as_mut() else {
-                continue;
-            };
             let digest = discovery
                 .iter()
                 .find(|schema| tool_schema_name(schema) == Some(activation.name.as_str()))
@@ -17601,6 +17592,16 @@ impl ServerAgenticLoopHost {
                 .filter(|_| decision.visible)
                 .and_then(crate::server::tool_admission::ToolOffer::descriptor_ref)
             else {
+                continue;
+            };
+            // Paired search history preserves the public contract but loses
+            // the binding. Only canonical built-ins have a known native name.
+            let Some(selected) = activation.descriptor.as_mut() else {
+                if registry.get(&activation.name).is_some()
+                    && current.identity.native_tool_id.as_str() == activation.name
+                {
+                    activation.descriptor = Some(current);
+                }
                 continue;
             };
             if selected.identity.native_tool_id == current.identity.native_tool_id
@@ -32842,6 +32843,14 @@ mod tests {
         );
         let selected_activations = state.deferred_tool_activations.clone();
         host.bind_deferred_tool_activations(&mut state, &selected_activations);
+        let bound = std::mem::take(&mut state.deferred_tool_activations);
+        assert!(bound[0].descriptor.is_some());
+        state.messages.extend([
+            json!({"role":"assistant","tool_calls":[{"id":"search","function":{"name":"tool_search","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"search","content":selected}),
+        ]);
+        host.visible_turn_tools(&mut state);
+        assert_eq!(state.deferred_tool_activations, bound);
         let carrier = json!({
             "id": "advanced-bash",
             "type": "function",
@@ -33392,6 +33401,13 @@ mod tests {
             );
             assert!(denied.admitted.is_empty());
             assert_eq!(denied.rejected.len(), 1);
+            if state.deferred_tool_activations[0].descriptor.is_none() {
+                let result: Value = serde_json::from_str(&denied.rejected[0].result).unwrap();
+                assert_eq!(
+                    result["contract_difference"]["changed_components"],
+                    json!(["missing_descriptor"])
+                );
+            }
         }
     }
 

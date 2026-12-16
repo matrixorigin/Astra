@@ -1139,6 +1139,8 @@ pub struct ModelErrorMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_failure_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    stream_delivery: Option<astra_core::error_kind::StreamDeliveryEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     provider_diagnostic: Option<astra_core::error_kind::ProviderStreamDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery_block: Option<astra_core::error_kind::ProviderRecoveryBlock>,
@@ -1176,6 +1178,7 @@ impl ModelErrorMetadata {
             provider_http_status: None,
             provider_request_id: None,
             stream_failure_reason: None,
+            stream_delivery: None,
             provider_diagnostic: None,
         })
     }
@@ -1230,6 +1233,9 @@ impl ModelErrorMetadata {
                 .and_then(Value::as_str)
                 .and_then(astra_core::validated_llm_provider_request_id),
             recovery_block: astra_core::error_kind::ProviderRecoveryBlock::from_details(details),
+            stream_delivery: details
+                .get("stream_delivery")
+                .and_then(astra_core::error_kind::StreamDeliveryEvidence::from_value),
             provider_diagnostic: details
                 .get("provider_diagnostic")
                 .and_then(astra_core::error_kind::ProviderStreamDiagnostic::from_value),
@@ -1251,6 +1257,7 @@ impl ModelErrorMetadata {
                 || self.provider_http_status.is_some()
                 || self.provider_request_id.is_some()
                 || self.stream_failure_reason.is_some()
+                || self.stream_delivery.is_some()
                 || self.provider_diagnostic.is_some()))
             || self
                 .provider_diagnostic
@@ -1303,6 +1310,9 @@ impl ModelErrorMetadata {
         }
         if let Some(block) = self.recovery_block {
             fields.insert("recovery_block".into(), serde_json::json!(block));
+        }
+        if let Some(delivery) = self.stream_delivery {
+            fields.insert("stream_delivery".into(), serde_json::json!(delivery));
         }
         if let Some(diagnostic) = &self.provider_diagnostic {
             fields.insert("provider_diagnostic".into(), serde_json::json!(diagnostic));
@@ -6562,7 +6572,9 @@ impl ModelProbeError {
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "model_probe_timeout"),
             Self::Response(_) => (StatusCode::BAD_GATEWAY, "model_probe_response"),
             Self::Authentication => (StatusCode::BAD_REQUEST, "model_probe_credentials_or_access"),
-            Self::ProviderQuota => (StatusCode::BAD_REQUEST, "model_probe_quota_exhausted"),
+            Self::ProviderQuota | Self::Http(StatusCode::PAYMENT_REQUIRED) => {
+                (StatusCode::BAD_REQUEST, "model_probe_quota_exhausted")
+            }
             Self::Http(status) | Self::Provider(status)
                 if *status == StatusCode::TOO_MANY_REQUESTS =>
             {
@@ -6628,6 +6640,9 @@ impl std::fmt::Display for ModelProbeError {
                     "HTTP {status}: provider rejected credentials or model access"
                 )
             }
+            Self::Http(StatusCode::PAYMENT_REQUIRED) => {
+                f.write_str("HTTP 402: check the provider account balance and billing limits")
+            }
             Self::Http(status) if *status == StatusCode::NOT_FOUND => {
                 write!(
                     f,
@@ -6642,7 +6657,18 @@ impl std::fmt::Display for ModelProbeError {
     }
 }
 
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn connectivity_timeout(seconds: Option<&str>) -> Duration {
+    seconds
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|seconds| (1..=60).contains(seconds))
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_PROBE_TIMEOUT)
+}
+
 async fn probe_responses(
+    timeout: Duration,
     client: &reqwest::Client,
     url: &str,
     model: &str,
@@ -6651,7 +6677,7 @@ async fn probe_responses(
     effort: Option<&str>,
 ) -> Result<astra_core::model_wire::responses::ResponseOutput, ModelProbeError> {
     use futures_util::StreamExt;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(timeout, async {
         let mut body = astra_core::model_wire::responses::request(
             model,
             &[serde_json::json!({"role":"user","content":"Calculate 17 * 23 and reply briefly."})],
@@ -6779,6 +6805,11 @@ async fn validate_connectivity_for_protocol(
         return Ok(());
     }
 
+    let timeout = connectivity_timeout(
+        std::env::var("ASTRA_MODEL_CONNECTIVITY_TIMEOUT_SECONDS")
+            .ok()
+            .as_deref(),
+    );
     // Connectivity probes reach external provider endpoints (Anthropic, Bedrock,
     // OpenAI-compatible base_urls) — same class of traffic as the LLM client.
     // Native providers share the LLM client's ambient proxy policy. User-owned
@@ -6790,12 +6821,10 @@ async fn validate_connectivity_for_protocol(
                 .await
                 .map_err(|error| error.message)
         } else {
-            astra_core::net::apply_env_proxy(
-                reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)),
-            )
-            .build()
-            .map(crate::byok_endpoint::EndpointClient::from)
-            .map_err(|_| "Unable to create model HTTP client".to_string())
+            astra_core::net::apply_env_proxy(reqwest::Client::builder().timeout(timeout))
+                .build()
+                .map(crate::byok_endpoint::EndpointClient::from)
+                .map_err(|_| "Unable to create model HTTP client".to_string())
         };
         result.map_err(ModelProbeError::Network)
     };
@@ -6807,6 +6836,7 @@ async fn validate_connectivity_for_protocol(
             .unwrap_or("https://api.openai.com/v1");
         let endpoint = probe_endpoint.unwrap_or("/responses");
         return probe_responses(
+            timeout,
             &client,
             &astra_core::model_wire::endpoint_url(base, endpoint),
             model_name,
@@ -6956,7 +6986,7 @@ async fn validate_connectivity_for_protocol(
     let timeout = if provider == crate::byok_endpoint::COMPATIBLE_PROVIDER {
         Duration::from_secs(360)
     } else {
-        Duration::from_secs(15)
+        timeout
     };
     tokio::time::timeout(timeout, probe)
         .await
@@ -7200,6 +7230,7 @@ async fn probe_thinking_behavior_with_protocol_inner(
         protocol_override.unwrap_or_else(|| canonical_thinking_protocol(provider, url, model_name));
     if protocol == ThinkingProtocol::ResponsesReasoning {
         return match probe_responses(
+            DEFAULT_PROBE_TIMEOUT,
             &client,
             &astra_core::model_wire::responses::endpoint_url(url),
             model_name,
@@ -8539,6 +8570,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn connectivity_timeout_defaults_and_bounds() {
+        for input in [None, Some(""), Some("0"), Some("61"), Some("bad")] {
+            assert_eq!(connectivity_timeout(input), Duration::from_secs(15));
+        }
+        assert_eq!(connectivity_timeout(Some("60")), Duration::from_secs(60));
+    }
+
     #[tokio::test]
     async fn responses_connectivity_and_thinking_use_distinct_evidence() {
         use axum::{
@@ -8587,6 +8626,7 @@ mod tests {
             tokio::time::timeout(
                 Duration::from_secs(2),
                 probe_responses(
+                    DEFAULT_PROBE_TIMEOUT,
                     &client,
                     &format!("{base}/responses"),
                     "model",
@@ -8601,6 +8641,7 @@ mod tests {
         );
         assert!(
             probe_responses(
+                DEFAULT_PROBE_TIMEOUT,
                 &client,
                 &format!("{base}/incomplete"),
                 "model",
@@ -8612,6 +8653,7 @@ mod tests {
             .is_err()
         );
         let failure = probe_responses(
+            DEFAULT_PROBE_TIMEOUT,
             &client,
             &format!("{base}/rate-limit"),
             "model",
@@ -8634,6 +8676,7 @@ mod tests {
         assert!(!error.detail.contains("HTTP 429"));
         assert!(
             probe_responses(
+                DEFAULT_PROBE_TIMEOUT,
                 &client,
                 &format!("{base}/terminal-eof"),
                 "model",
@@ -8648,6 +8691,7 @@ mod tests {
             tokio::time::timeout(
                 Duration::from_secs(2),
                 probe_responses(
+                    DEFAULT_PROBE_TIMEOUT,
                     &client,
                     &format!("{base}/responses"),
                     "done-first",
@@ -8661,6 +8705,7 @@ mod tests {
             .is_err()
         );
         let truncated = probe_responses(
+            DEFAULT_PROBE_TIMEOUT,
             &client,
             &format!("{base}/responses"),
             "truncated",
@@ -8673,6 +8718,7 @@ mod tests {
         assert_eq!(truncated.finish_reason.as_deref(), Some("length"));
         assert!(
             probe_responses(
+                DEFAULT_PROBE_TIMEOUT,
                 &client,
                 &format!("{base}/responses"),
                 "empty",
@@ -8697,6 +8743,7 @@ mod tests {
         assert!(incomplete_observation.error.is_some());
         assert!(
             probe_responses(
+                DEFAULT_PROBE_TIMEOUT,
                 &client,
                 &format!("{base}/refusal"),
                 "model",
@@ -8917,6 +8964,7 @@ mod tests {
             Value::String(MOI_MODEL_GATEWAY_ERROR_CONTRACT_V1.into()),
         )]);
         let failure = probe_responses(
+            DEFAULT_PROBE_TIMEOUT,
             &reqwest::Client::new(),
             &format!("http://{address}/insufficient_quota/responses"),
             "model",
@@ -9002,6 +9050,7 @@ mod tests {
                     StatusCode::BAD_REQUEST,
                     "model_probe_credentials_or_access",
                 ),
+                (402, StatusCode::BAD_REQUEST, "model_probe_quota_exhausted"),
                 (404, StatusCode::BAD_REQUEST, "model_probe_request_rejected"),
                 (408, StatusCode::GATEWAY_TIMEOUT, "model_probe_timeout"),
                 (
@@ -9055,6 +9104,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let error = probe_responses(
+            DEFAULT_PROBE_TIMEOUT,
             &reqwest::Client::builder().no_proxy().build().unwrap(),
             &format!("http://{address}/responses?token=url-secret"),
             "model",
@@ -9090,6 +9140,7 @@ mod tests {
                 .await;
         });
         let error = probe_responses(
+            DEFAULT_PROBE_TIMEOUT,
             &reqwest::Client::builder().no_proxy().build().unwrap(),
             &format!("https://{address}/responses"),
             "model",

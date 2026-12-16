@@ -42,7 +42,8 @@ METRICS = ("duration_ms", "ttft_ms", "turn_rounds", "tool_calls_count", "prompt_
 OUTCOME_STATUSES = {"completed", "failed", "rejected", "blocked", "started", "unknown",
                     "waiting", "paused", "cancelled", "interrupted", "timed_out", "incomplete",
                     "completed_with_issues", "timeout", "still_running", "launched", "other", "not_reported"}
-ERROR_KINDS = {"rate_limit", "payment_required", "server_error", "auth", "context_window",
+ERROR_KINDS = {"rate_limit", "payment_required", "provider_quota_exhausted", "provider_forbidden",
+               "server_error", "provider_failure", "auth", "context_window",
                "invalid_request", "contract_violation", "stream_idle", "provider_deadline",
                "stream_transport", "connection_pool_exhausted", "budget_exhausted",
                "tool_rounds_exhausted", "network", "tool_not_found", "tool_invalid_args",
