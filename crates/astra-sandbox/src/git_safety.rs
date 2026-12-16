@@ -19,6 +19,8 @@ pub enum GitSafetyViolation {
     ForcePush,
     /// Force push to a protected branch (main, master, develop).
     ForcePushProtectedBranch { branch: String },
+    /// A force push whose branch destinations cannot be bounded from argv.
+    ForcePushUnresolvedBranches,
     /// `git -c` used (arbitrary config = code execution via core.fsmonitor, diff.external, etc.).
     GitConfigFlag,
     /// `git --exec-path` or `--config-env` used (execution path manipulation).
@@ -65,6 +67,12 @@ impl std::fmt::Display for GitSafetyViolation {
             Self::ForcePush => write!(f, "force push requires explicit user approval"),
             Self::ForcePushProtectedBranch { branch } => {
                 write!(f, "force push to protected branch '{branch}' blocked")
+            }
+            Self::ForcePushUnresolvedBranches => {
+                write!(
+                    f,
+                    "force push may update protected branches and requires explicit approval"
+                )
             }
             Self::GitConfigFlag => {
                 write!(f, "git -c flag blocked (arbitrary config = code execution)")
@@ -201,14 +209,7 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
                 flag: "--no-verify",
             });
         }
-        if push.force {
-            violations.push(V::ForcePush);
-            if let Some(branch) = protected_push_target(&push.refspecs) {
-                violations.push(V::ForcePushProtectedBranch {
-                    branch: branch.to_owned(),
-                });
-            }
-        }
+        classify_forced_push(&push, violations);
         return;
     }
     let mut args = Vec::new();
@@ -298,6 +299,9 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
 struct GitPushArguments<'a> {
     force: bool,
     skip_hook: bool,
+    all_branches: bool,
+    mirror: bool,
+    tags: bool,
     refspecs: Vec<&'a str>,
 }
 
@@ -312,25 +316,33 @@ fn parse_git_push_arguments<'a>(mut args: impl Iterator<Item = &'a str>) -> GitP
         }
         if options && arg.starts_with('-') && arg != "-" {
             match arg {
-                "-f" | "--force" | "--force-with-lease" => push.force = true,
+                "--force" | "--force-with-lease" => push.force = true,
                 "--no-verify" => push.skip_hook = true,
+                "--all" | "--branches" => push.all_branches = true,
+                "--no-all" | "--no-branches" => push.all_branches = false,
+                "--mirror" => push.mirror = true,
+                "--no-mirror" => push.mirror = false,
+                "--tags" => push.tags = true,
+                "--no-tags" => push.tags = false,
                 "--repo"
                 | "--receive-pack"
                 | "--exec"
                 | "--recurse-submodules"
-                | "--push-option"
-                | "-o" => {
+                | "--push-option" => {
                     args.next();
                 }
                 arg if arg.starts_with("--force-with-lease=") => push.force = true,
-                arg if arg
-                    .strip_prefix('-')
-                    .and_then(|flags| flags.strip_suffix('o'))
-                    .is_some_and(|prefix| {
-                        !prefix.is_empty() && prefix.chars().all(|flag| "vqdnfu46".contains(flag))
-                    }) =>
-                {
-                    args.next();
+                arg if !arg.starts_with("--") => {
+                    let flags = &arg[1..];
+                    let (switches, value) = flags
+                        .split_once('o')
+                        .map_or((flags, None), |(prefix, value)| (prefix, Some(value)));
+                    if switches.bytes().all(|flag| b"vqdnfu46".contains(&flag)) {
+                        push.force |= switches.contains('f');
+                        if value == Some("") {
+                            args.next();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -345,21 +357,49 @@ fn parse_git_push_arguments<'a>(mut args: impl Iterator<Item = &'a str>) -> GitP
     push
 }
 
-fn protected_push_target<'a>(refspecs: &[&'a str]) -> Option<&'a str> {
-    refspecs
+fn push_destination(refspec: &str) -> &str {
+    let refspec = refspec.strip_prefix('+').unwrap_or(refspec);
+    refspec
+        .split_once(':')
+        .map_or(refspec, |(_, destination)| destination)
+}
+
+fn is_protected_push_target(branch: &str) -> bool {
+    matches!(
+        branch.rsplit('/').next(),
+        Some("main" | "master" | "develop" | "production" | "staging")
+    )
+}
+
+fn classify_forced_push(push: &GitPushArguments<'_>, violations: &mut Vec<GitSafetyViolation>) {
+    use GitSafetyViolation as V;
+
+    let global_force = push.force || push.mirror;
+    let mut forced_destinations = push
+        .refspecs
         .iter()
         .copied()
-        .map(|spec| spec.trim_start_matches('+'))
-        .map(|spec| {
-            spec.split_once(':')
-                .map_or(spec, |(_, destination)| destination)
-        })
-        .find(|branch| {
-            matches!(
-                branch.rsplit('/').next(),
-                Some("main" | "master" | "develop" | "production" | "staging")
-            )
-        })
+        .filter(|spec| global_force || spec.starts_with('+'))
+        .map(push_destination)
+        .peekable();
+    if !global_force && forced_destinations.peek().is_none() {
+        return;
+    }
+    violations.push(V::ForcePush);
+    let mut unresolved_branches = global_force
+        && (push.all_branches || push.mirror || (push.refspecs.is_empty() && !push.tags));
+    for branch in forced_destinations {
+        if is_protected_push_target(branch) {
+            violations.push(V::ForcePushProtectedBranch {
+                branch: branch.to_owned(),
+            });
+            return;
+        }
+        unresolved_branches |= branch.is_empty() || branch.contains('*');
+    }
+    if unresolved_branches {
+        violations.push(V::ForcePushUnresolvedBranches);
+    }
 }
 
 fn short_git_flag_contains(word: &str, flag: char) -> bool {
@@ -550,7 +590,9 @@ EOF
                 [option, "staging", "--", "origin", "refs/heads/feature/docs"].into_iter(),
             );
             assert_eq!(push.refspecs, ["refs/heads/feature/docs"]);
-            assert_eq!(protected_push_target(&push.refspecs), None);
+            assert!(!is_protected_push_target(push_destination(
+                push.refspecs[0]
+            )));
         }
         let push = parse_git_push_arguments(
             ["--push-option", "--no-verify", "origin", "feature"].into_iter(),
@@ -567,8 +609,58 @@ EOF
             ("main:feature/docs", None),
             ("refs/heads/main", Some("refs/heads/main")),
         ] {
-            assert_eq!(protected_push_target(&[refspec]), expected);
+            let destination = push_destination(refspec);
+            assert_eq!(
+                is_protected_push_target(destination).then_some(destination),
+                expected
+            );
         }
+    }
+
+    #[test]
+    fn grouped_push_flags_distinguish_switches_and_option_values() {
+        let push = parse_git_push_arguments(["-nfu", "origin", "feature"].into_iter());
+        assert!(push.force);
+        assert_eq!(push.refspecs, ["feature"]);
+        let push = parse_git_push_arguments(["-vocomment-f", "origin", "feature"].into_iter());
+        assert!(!push.force);
+        assert_eq!(push.refspecs, ["feature"]);
+    }
+
+    #[test]
+    fn forced_push_classifies_only_forced_refspecs() {
+        let mut violations = Vec::new();
+        classify_forced_push(
+            &GitPushArguments {
+                refspecs: vec!["+feature/docs", "main"],
+                ..Default::default()
+            },
+            &mut violations,
+        );
+        assert_eq!(violations, [GitSafetyViolation::ForcePush]);
+    }
+
+    #[test]
+    fn broad_forced_push_requires_approval() {
+        let mut violations = Vec::new();
+        classify_forced_push(
+            &GitPushArguments {
+                force: true,
+                all_branches: true,
+                ..Default::default()
+            },
+            &mut violations,
+        );
+        assert_eq!(
+            violations,
+            [
+                GitSafetyViolation::ForcePush,
+                GitSafetyViolation::ForcePushUnresolvedBranches
+            ]
+        );
+        assert!(!is_soft_violation(
+            &GitSafetyViolation::ForcePushUnresolvedBranches
+        ));
     }
 
     #[test]
@@ -628,7 +720,7 @@ EOF
         // Non-force flags are NOT force push
         for cmd in [
             "git push --follow-tags origin my-branch",
-            "git push -ff origin my-branch",
+            "git push -nq origin my-branch",
         ] {
             let v = validate_git_command(cmd);
             assert!(
