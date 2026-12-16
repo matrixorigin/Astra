@@ -1715,6 +1715,8 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         terminal["source"] = json!("provider_response");
         terminal["provider_http_status"] = json!(200);
         terminal["stream_failure_reason"] = json!("provider_error_event");
+        terminal["provider_diagnostic"] = json!({"code":"unrecognized","error_type":"missing"});
+        terminal["recovery_block"] = json!("missing_recovery_evidence");
         terminal["upstream_message"] = json!("private provider payload");
     }
     if explain {
@@ -1966,6 +1968,15 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
             );
             assert_eq!(metadata["provider"]["provider_http_status"], 200);
             assert!(!metadata.to_string().contains("private provider payload"));
+            let details =
+                crate::cli::turn::turn_failure_reporting::last_provider_details(&state).unwrap();
+            assert!(
+                details.contains("provider_error_event · HTTP 200"),
+                "{details}"
+            );
+            assert!(details.contains("code unrecognized · type missing"));
+            assert!(details.contains("missing_recovery_evidence"));
+            assert!(!details.contains("private provider payload"));
             assert!(
                 ui.errors
                     .iter()

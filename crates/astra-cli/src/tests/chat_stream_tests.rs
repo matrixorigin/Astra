@@ -643,15 +643,19 @@ async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
         if !replay_only {
             events.push(serde_json::json!({
                 "type":"run_error", "run_id":"failure-run", "error":"provider failure",
-                "error_kind":"server_error", "source":"provider_response", "provider_http_status":200,
+                "error_kind":"provider_failure", "source":"provider_response", "provider_http_status":200,
+                "provider_diagnostic":{"code":"missing","error_type":"unrecognized"},
+                "recovery_block":"missing_recovery_evidence",
                 "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
             }));
         }
         events.push(astra_services::runs::transform_run_event_for_client(serde_json::json!({
             "event_type":"run_finished", "data":{
                 "run_id":"failure-run", "owner_generation":1, "tool_ledger_receipt":receipt,
-                "status":"failed", "error":"provider failure", "error_kind":"server_error",
+                "status":"failed", "error":"provider failure", "error_kind":"provider_failure",
                 "source":"provider_response", "provider_http_status":200,
+                "provider_diagnostic":{"code":"missing","error_type":"unrecognized"},
+                "recovery_block":"missing_recovery_evidence",
                 "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
             }
         })));
@@ -690,6 +694,19 @@ async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
         );
         let metadata = failure.partial.error_metadata.expect("provider evidence");
         assert_eq!(metadata["provider_http_status"], 200);
+        assert_eq!(
+            metadata["provider_diagnostic"]["error_type"],
+            "unrecognized"
+        );
+        assert_eq!(metadata["recovery_block"], "missing_recovery_evidence");
+        assert_eq!(
+            failure
+                .partial
+                .observed_run_terminal
+                .unwrap()
+                .recovery_block,
+            Some(astra_core::error_kind::ProviderRecoveryBlock::MissingRecoveryEvidence)
+        );
         assert_eq!(metadata["provider_request_id"], "req_0123456789abcdef");
         assert_eq!(metadata["stream_failure_reason"], "provider_error_event");
     }

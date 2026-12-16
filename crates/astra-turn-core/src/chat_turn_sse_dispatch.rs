@@ -783,7 +783,8 @@ pub fn durable_run_terminal_from_event(
             .map(ToString::to_string),
         error_kind,
         recovery_block: if status == DurableRunTerminalStatus::Failed
-            && error_kind.is_some_and(astra_core::ErrorKind::allows_provider_recovery)
+            && (error_kind.is_some_and(astra_core::ErrorKind::allows_provider_recovery)
+                || error_kind == Some(astra_core::ErrorKind::ProviderFailure))
         {
             event
                 .as_object()
@@ -1226,6 +1227,7 @@ fn event_error_metadata(event: &Value) -> Option<Value> {
         "provider_http_status",
         "provider_request_id",
         "stream_failure_reason",
+        "provider_diagnostic",
         "recovery_block",
     ] {
         fields.remove(key);

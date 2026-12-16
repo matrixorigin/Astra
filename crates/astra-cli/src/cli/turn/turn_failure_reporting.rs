@@ -213,6 +213,64 @@ fn admission_rejection_message(draft_restored: bool) -> String {
     message
 }
 
+fn append_provider_details(message: &mut String, metadata: &serde_json::Value) {
+    use astra_core::error_kind::{ProviderStreamDiagnostic, validated_stream_failure_reason};
+    if let Some(reason) = metadata["stream_failure_reason"]
+        .as_str()
+        .and_then(validated_stream_failure_reason)
+    {
+        message.push_str(&format!("\nStream · {reason}"));
+    }
+    if let Some(status @ 100..=599) = metadata["provider_http_status"].as_u64() {
+        message.push_str(&format!(" · HTTP {status}"));
+    }
+    if let Some(d) = ProviderStreamDiagnostic::from_value(&metadata["provider_diagnostic"]) {
+        if d.code.label().is_none() && d.error_type.label().is_none() && d.event_status.is_none() {
+            message.push_str("\nNo specific cause could be verified from the provider event.");
+        }
+        message.push_str(&format!(
+            "\nProvider event · code {} · type {}",
+            d.code.description(),
+            d.error_type.description()
+        ));
+        if let Some(status) = d.event_status {
+            message.push_str(&format!(" · status {status}"));
+        }
+    }
+}
+
+// Revalidate the local journal before displaying any provider fields.
+pub(crate) fn last_provider_details(state: &SessionState) -> Option<String> {
+    let event = state.last_turn_event.as_ref()?;
+    if event.event_type != session_journal::JournalEventType::TurnError
+        || event.session_id.as_ref()? != state.session_id.as_ref()?
+        || event.turn != Some(state.turn)
+    {
+        return None;
+    }
+    let metadata = event.metadata.as_ref()?;
+    let kind = astra_core::ErrorKind::parse_tag(metadata["error_kind"].as_str()?)?;
+    let provider = astra_services::models::ModelErrorMetadata::from_details(
+        metadata["provider"].as_object()?,
+    )?
+    .wire_fields();
+    let mut message = format!("Last model request · {}", kind.as_str());
+    if let Some(block) = provider
+        .get("recovery_block")
+        .and_then(serde_json::Value::as_str)
+    {
+        message.push_str(&format!(" · recovery blocked ({block})"));
+    }
+    if let Some(id) = provider
+        .get("provider_request_id")
+        .and_then(serde_json::Value::as_str)
+    {
+        message.push_str(&format!("\nRequest · {id}"));
+    }
+    append_provider_details(&mut message, &provider.into());
+    Some(message)
+}
+
 fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     use astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus;
     let partial = &failure.partial;
@@ -223,10 +281,17 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
         return None;
     }
     use astra_core::ErrorKind;
+    use astra_core::error_kind::ProviderRecoveryBlock;
     let mut message = match terminal.error_kind? {
-        ErrorKind::ProviderFailure => {
-            "The provider stopped the response. Astra could not confirm a temporary error and did not retry automatically."
+        ErrorKind::ProviderFailure
+            if partial
+                .error_metadata
+                .as_ref()
+                .is_some_and(|m| m["stream_failure_reason"] == "provider_error_event") =>
+        {
+            "The provider sent an error during streaming."
         }
+        ErrorKind::ProviderFailure => "The provider stopped the response.",
         ErrorKind::StreamTransport | ErrorKind::StreamIdle => {
             "The model response was interrupted and this run stopped."
         }
@@ -282,8 +347,10 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
         message.push_str("\nCheck prior tool results before repeating any actions.");
     }
     message.push('\n');
-    use astra_core::error_kind::ProviderRecoveryBlock;
     message.push_str(match terminal.recovery_block {
+        Some(ProviderRecoveryBlock::MissingRecoveryEvidence) | None if terminal.error_kind == Some(ErrorKind::ProviderFailure) => {
+            "Astra could not confirm a temporary failure and did not retry automatically.\nAsk why it stopped, continue in this session, or switch with /model. See /session status details."
+        }
         Some(ProviderRecoveryBlock::RecoveryExhausted) => {
             "Astra already tried to recover once. Continue in this session or try another model."
         }
@@ -301,15 +368,8 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     });
     message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
     message.push_str(&failure.error);
-    if let Some(metadata) = &partial.error_metadata
-        && let Some(reason) = metadata["stream_failure_reason"]
-            .as_str()
-            .and_then(astra_core::error_kind::validated_stream_failure_reason)
-    {
-        message.push_str(&format!("\nStream · {reason}"));
-        if let Some(status @ 100..=599) = metadata["provider_http_status"].as_u64() {
-            message.push_str(&format!(" · HTTP {status}"));
-        }
+    if let Some(metadata) = &partial.error_metadata {
+        append_provider_details(&mut message, metadata);
     }
     Some(message)
 }

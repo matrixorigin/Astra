@@ -48,6 +48,31 @@ fn test_responses_route() -> LlmExecutionRoute<'static> {
 }
 
 #[test]
+fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_them() {
+    let route = LlmExecutionRoute {
+        api_key: "server_error",
+        ..test_responses_route()
+    };
+    let inspect = |event| json!(stream_rejection_diagnostics(&route, None, None, &event));
+    assert_eq!(
+        inspect(json!({"type":"error","message":"private"})),
+        json!({"code":"missing","error_type":"missing"})
+    );
+    assert_eq!(
+        inspect(
+            json!({"type":"error","status":503,"error":{"status":502,"code":"server_error","type":42}})
+        ),
+        json!({"code":"filtered","error_type":"malformed"})
+    );
+    assert_eq!(
+        inspect(
+            json!({"type":"error","error":{"status_code":503,"code":"private","type":"invalid_request_error"}})
+        ),
+        json!({"code":"unrecognized","error_type":{"recognized":"invalid_request_error"},"event_status":503})
+    );
+}
+
+#[test]
 fn output_observation_fails_closed_for_contradictory_or_malformed_metadata() {
     for event in [
         json!({"type":"response.output_item.done","item":{"type":"reasoning","status":"in_progress"}}),

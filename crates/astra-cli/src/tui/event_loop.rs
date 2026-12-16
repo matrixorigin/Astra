@@ -13612,7 +13612,7 @@ pub(crate) async fn run_tui_session(
                                                                             frame_requester.schedule_frame();
                                                                             continue;
                                                                         }
-                                                                        if slash_dispatch::requests_tool_delivery_details(&queued_text) {
+                                                                        if slash_dispatch::requests_last_turn_details(&queued_text) {
                                                                             if !delivery_details_requested {
                                                                                 delivery_details_requested = true;
                                                                                 commit_submission_projection(&mut chat_widget, &queued_text, 0);
@@ -14830,7 +14830,7 @@ pub(crate) async fn run_tui_session(
                                         }
                                     }
                                     if delivery_details_requested && same_turn_scope {
-                                        chat_widget.commit_concurrent_system(slash_dispatch::tool_delivery_details_cell(&state));
+                                        chat_widget.commit_concurrent_system(slash_dispatch::last_turn_details_cell(&state));
                                     }
                                     if same_turn_scope && let Some(Ok(mode)) = permission_control.reconcile(&perm_mode_mirror) {
                                         bottom_pane.clear_staged_permission_mode();

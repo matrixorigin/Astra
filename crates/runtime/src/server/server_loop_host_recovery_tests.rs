@@ -780,6 +780,13 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             let failure = state.step_recorder.events().iter()
                 .find(|event| event.event_type == astra_pipeline::step_protocol::StepEventType::LlmRoundFailed)
                 .unwrap().payload.as_ref().unwrap();
+            let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
+            assert_eq!(terminal["recovery_block"], "missing_recovery_evidence");
+            assert_eq!(terminal["provider_http_status"], 200);
+            assert_eq!(terminal["provider_diagnostic"], failure["provider_diagnostic"]);
+            assert_eq!(failure["provider_diagnostic"]["code"], "unrecognized");
+            assert_eq!(failure["provider_diagnostic"]["error_type"]["recognized"], "invalid_request_error");
+            assert!(failure["request_budget"]["estimated_input_tokens"].as_u64().is_some_and(|n| n > 0));
             assert_eq!(failure["upstream_type"], "invalid_request_error");
             assert!(failure.get("upstream_code").is_none());
             assert_eq!(failure["stream_failure_reason"], "provider_error_event");

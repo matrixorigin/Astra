@@ -86,6 +86,20 @@ Failed Responses stream steps reuse the serialized request's byte and item
 counts. They record recognized, filtered upstream error labels when available.
 Raw error prose, unknown labels, request contents and credentials stay out of
 these diagnostics. A diagnostic label never authorizes another attempt.
+
+For a stopped request, search the server's `astra::provider_recovery` warning
+by session or run ID. It links the round and filtered provider request ID to
+the recovery decision and available delivery evidence. A successful HTTP
+handshake can precede a stream error. The event status is recorded separately
+when numeric statuses agree. Each code and error type is either a recognized
+label or marked missing, malformed, unrecognized or filtered. The envelope
+type `error` is never a diagnosis.
+
+When available, the failed inference step records the pre-dispatch
+`request_budget` separately from measured `qualified_usage`. Missing usage
+stays unknown. A large estimate alone cannot establish context overflow.
+If the upstream diagnosis is unavailable, use the request ID for provider
+investigation rather than guessing a cause from the request size.
 When finalizing a turn after tool calls, an assistant item already in the
 current turn is not appended again, even if later tool-only items followed it.
 Different model item IDs can carry identical text.

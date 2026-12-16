@@ -67,6 +67,15 @@ with the confirmed terminal cause. The error journal retains only the bounded
 provider metadata projection. The CLI offers `/model` as an option and
 never infers retry intent from consecutive user messages.
 
+After a failure, `/session status details` shows the last turn's local
+model and tool diagnostics without another model call. In a server-backed
+session, a user can also ask why the last run stopped. The model can query
+`introspect` with `explain.target=previous` for the preceding root run, or
+select a specific run by ID. Ordinary runs expose the safe terminal fields
+without requiring an Explain capture. This query is on demand. No failure
+summary is added to the system prompt. If the provider remains unavailable,
+the local command still works with the retained last-turn record.
+
 Retaining output for a completed foreground command does not turn it into a
 background task or create a second completion notification. The task panel
 orders its bounded retained history by active work, actionable results and

@@ -14811,6 +14811,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 &error,
                 12,
                 true,
+                None,
             );
             state.step_recorder.end_turn(false);
         }
@@ -14839,6 +14840,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
             &settlement_error,
             8,
             true,
+            None,
         );
         state.step_recorder.end_turn(false);
         state.step_recorder.begin_turn(4);

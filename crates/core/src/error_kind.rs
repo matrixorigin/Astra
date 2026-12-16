@@ -1096,6 +1096,64 @@ pub fn llm_provider_response_evidence(
     (status, request_id)
 }
 
+/// Availability of a structured provider field. No provider text crosses this boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFieldState {
+    Missing,
+    Malformed,
+    Unrecognized,
+    Filtered,
+    Recognized(#[serde(deserialize_with = "deserialize_provider_label")] String),
+}
+
+fn deserialize_provider_label<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let label = String::deserialize(d)?;
+    crate::model_wire::responses::recognized_stream_diagnostic(&label)
+        .filter(|canonical| *canonical == label)
+        .map(str::to_owned)
+        .ok_or_else(|| serde::de::Error::custom("invalid provider label"))
+}
+
+impl ProviderFieldState {
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Recognized(label) => Some(label),
+            _ => None,
+        }
+    }
+
+    pub fn description(&self) -> &str {
+        match self {
+            Self::Missing => "missing",
+            Self::Malformed => "malformed",
+            Self::Unrecognized => "unrecognized",
+            Self::Filtered => "filtered",
+            Self::Recognized(label) => label,
+        }
+    }
+}
+
+/// The status inside an error event is independent of the HTTP handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderStreamDiagnostic {
+    pub code: ProviderFieldState,
+    pub error_type: ProviderFieldState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_status: Option<u16>,
+}
+
+impl ProviderStreamDiagnostic {
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        Self::deserialize(value).ok().filter(Self::is_valid)
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.event_status.is_none_or(|s| (400..=599).contains(&s))
+    }
+}
+
 /// Why a failed inference stopped instead of scheduling another model call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

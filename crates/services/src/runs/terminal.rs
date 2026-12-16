@@ -1458,6 +1458,14 @@ mod tests {
         for (field, value) in [
             ("recovery_block", serde_json::json!("private upstream text")),
             ("provider_http_status", serde_json::json!(600)),
+            (
+                "provider_diagnostic",
+                serde_json::json!({"code":{"recognized":"private upstream text"},"error_type":"missing"}),
+            ),
+            (
+                "provider_diagnostic",
+                serde_json::json!({"code":"missing","error_type":"missing","event_status":200}),
+            ),
             ("provider_request_id", serde_json::json!("sk-private")),
             (
                 "stream_failure_reason",
