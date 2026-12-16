@@ -854,7 +854,7 @@ fn observe_delivery(previous: Delivery, event: &Value, response_id: Option<&str>
 /// Treat comment-only frames as heartbeats, but do not infer safety from
 /// ignored fields, empty data, or a named event contradicting its JSON type.
 fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
-    let mut event_name = None;
+    let mut named = false;
     let mut saw_data = false;
     let mut saw_field = false;
     for line in block.split(['\r', '\n']) {
@@ -866,7 +866,7 @@ fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
             "data" => saw_data = true,
-            "event" if !value.is_empty() && event_name.is_none() => event_name = Some(value),
+            "event" => named = true,
             "id" if !value.contains('\0') => {}
             "retry" if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) => {}
             _ => return false,
@@ -877,7 +877,7 @@ fn sse_frame_before_output(block: &str, events: &[Value]) -> bool {
     }
     saw_data
         && events.len() == 1
-        && event_name.is_none_or(|name| events[0]["type"].as_str() == Some(name))
+        && (!named || astra_core::sse_blocks::event_type_matches(block, &events[0]))
 }
 
 #[allow(clippy::too_many_arguments)]

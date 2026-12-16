@@ -131,6 +131,9 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
     let error = "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\n\n";
     let cases = [
         (format!(": ping\n\n{error}"), true),
+        (format!("event: message\n{error}"), true),
+        (format!("event: other\nevent: message\n{error}"), true),
+        (format!("event: message\nevent: other\n{error}"), false),
         (
             format!("event: response.function_call_arguments.delta\ndata:\n\n{error}"),
             false,

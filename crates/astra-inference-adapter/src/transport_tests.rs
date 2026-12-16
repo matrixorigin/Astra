@@ -430,6 +430,12 @@ async fn typed_stream_checks_effective_event_name_before_runner_delivery() {
             ExecutionStatus::Protocol,
         ),
         ("event: other\nevent", &completed, ExecutionStatus::Complete),
+        ("event: message", &completed, ExecutionStatus::Complete),
+        (
+            "event: message\nevent: other",
+            &completed,
+            ExecutionStatus::Protocol,
+        ),
     ] {
         let body = format!("{fields}\ndata: {event}\n\n");
         let provider = Provider::start(Router::new().route(

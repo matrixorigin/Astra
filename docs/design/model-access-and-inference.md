@@ -600,9 +600,10 @@ If terminal custody is observed but its exact result cannot be verified or read,
 the error reports result-recovery failure and that the provider may have run;
 it does not present the failure as a model-admission rejection.
 
-For Responses, the Runner checks the effective SSE event name against its
-JSON type before preview or custody. The last `event` field wins and an empty
-value clears the name. A conflict ends the stream as a protocol error
+The Runner and direct Responses decoder use the last SSE `event` field.
+An absent name, an empty value and explicit `message` all select the default
+event. Other names must match the JSON type. A conflict prevents automatic
+recovery on the direct path. The Runner ends the stream as a protocol error
 without delivering the conflicting item. Custody retains decoded events and
 omits original SSE fields and any buffered partial frame. On failure,
 replay preserves observed text and tool selection, but a reasoning-only prefix
