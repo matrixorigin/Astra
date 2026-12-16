@@ -855,6 +855,14 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
     } else {
         None
     };
+    let answer = if let MessagePayload::Response { request_id, .. } = &message.payload {
+        match question_correlations.reserve_answer(run_id, &message, request_id) {
+            Ok(attempt) => Some(attempt),
+            Err(reason) => return rejected_agent_message(reason).into(),
+        }
+    } else {
+        None
+    };
     // Bound the evidence from the original envelope before transport takes
     // ownership, but grant accepted-send custody only after explicit success.
     let event = astra_messaging::agent_communication_event(
@@ -872,8 +880,12 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
                 | astra_messaging::types::MailboxError::Protocol(_)
                 | astra_messaging::types::MailboxError::DeliveryRejected(_)
         );
-        if message_type == "question" && definitely_rejected {
-            question_correlations.reject(run_id, &message_id);
+        if definitely_rejected {
+            if let Some(attempt) = &answer {
+                question_correlations.reject_answer(attempt);
+            } else if message_type == "question" {
+                question_correlations.reject(run_id, &message_id);
+            }
         }
         return (if definitely_rejected {
             rejected_delivery_message(error.to_string())
@@ -915,7 +927,7 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
     } else if message_type == "answer" {
         result["request_id"] = json!(request_id);
         result["instruction"] = json!(concat!(
-            "Answer queued for this request_id. Do not resend it. ",
+            "Answer queued for this request_id. Do not resend it. For corrections, send a text follow-up with the same request_id. ",
             "Delivery and completion are unconfirmed. ",
             astra_tools::agent_parent_scope_guidance!(),
             " If blocked, use agent(action='wait') for new messages or results. Report only observed results."
