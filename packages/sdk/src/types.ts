@@ -120,6 +120,19 @@ export type RunResumedEvent = {
   reason?: string;
 };
 
+/** First observed stream delivery fact. Tool selection alone does not confirm execution. */
+export type StreamDeliveryEvidence =
+  | "no_output_observed"
+  | "reasoning_only"
+  | "assistant_text"
+  | "tool_selection"
+  | "unverified_frame"
+  | "unverified_event"
+  | "response_id_changed"
+  | "extra_data"
+  | "tail_timeout"
+  | "tail_interrupted";
+
 /** Bounded model-error facts; absent values are unknown. */
 export type ModelErrorEvidence = {
   source?: string;
@@ -130,6 +143,7 @@ export type ModelErrorEvidence = {
   provider_http_status?: number;
   provider_request_id?: string;
   stream_failure_reason?: string;
+  stream_delivery?: StreamDeliveryEvidence;
 };
 
 export type RunFinishedEvent = {

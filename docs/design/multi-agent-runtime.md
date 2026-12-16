@@ -40,7 +40,8 @@ receipt identifies the original question by `request_id` and the outgoing
 answer by `message_id`. The sender should wait for new evidence before
 assuming delivery or completion and avoid resending the answer.
 
-Each structured answer addresses one question. During a live run the sender keeps
+Questions and answers require one resolved direct recipient. Broadcast remains
+available for ordinary messages. During a live run the sender keeps
 a bounded window of recent attempts keyed by run, resolved sender, recipient
 and request ID. Repeating an answer returns an unexecuted rejection referencing
 the prior message ID. A definite transport rejection permits retry. An unknown

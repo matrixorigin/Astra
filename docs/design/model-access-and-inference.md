@@ -104,7 +104,11 @@ type `error` is never a diagnosis.
 The CLI and run record show the first evidence that prevents proving an
 empty response, including answer text, a tool selection, an unverifiable
 event or an unconfirmed stream close. The typed `stream_delivery` field
-survives a reset or early EOF even without a provider error event. Argument
+survives a reset or early EOF even without a provider error event. Runner
+deadlines and failed attempt settlement retain the same bounded evidence.
+The Runner transport owns the terminal status even when the local decoder
+reaches the end of its saved events. SDK consumers can read the optional
+`stream_delivery` field on both `run_error` and `run_finished`. Argument
 fragments alone leave selection unverified. A tool selection alone cannot
 establish execution. For bounded unknown machine labels, the CLI reference matches
 `provider_error_fingerprint` in Server logs. It is a keyed digest of the

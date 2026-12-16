@@ -897,6 +897,7 @@ pub(super) async fn collect_response(
             "Runner response is missing its provider terminal or EOF evidence",
         ));
     }
+    let mut stream_evidence = None;
     let collected = if chunks.is_empty()
         && response.transport.status != RunnerInferenceTransportStatus::Complete
     {
@@ -947,6 +948,20 @@ pub(super) async fn collect_response(
                 // classification. The OpenAI-compatible decoder may reject a
                 // truncated event sequence, but its partial result remains
                 // useful evidence and must survive into the classified error.
+                if let StreamCollectError::Provider { error, .. } = &error
+                    && let Some(observed) = error
+                        .details_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                {
+                    // The finite custody buffer ending does not prove upstream EOF.
+                    let mut evidence = json!({});
+                    copy_stream_evidence(&mut evidence, &observed);
+                    if evidence.get("stream_delivery").is_some() {
+                        evidence["provider_response_observed"] = true.into();
+                        stream_evidence = Some(evidence);
+                    }
+                }
                 partial(error)
             }
             Err(error) => {
@@ -1054,6 +1069,9 @@ pub(super) async fn collect_response(
                 response.transport.status
             ),
         );
+        if let Some(evidence) = stream_evidence {
+            error = error.with_details_json(evidence.to_string());
+        }
         if let Some(evidence) = response.transport.http_error {
             error =
                 attach_provider_request_id(error, evidence.status, evidence.request_id.as_deref());
@@ -2361,6 +2379,43 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind, astra_core::ErrorKind::ContractViolation);
     }
+    #[tokio::test]
+    async fn runner_deadline_preserves_unfinished_tool_selection_after_reasoning() {
+        let input = response(
+            vec![
+                RunnerInferenceProviderEvent::Json(
+                    json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+                ),
+                RunnerInferenceProviderEvent::Json(
+                    json!({"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","id":"item"}}),
+                ),
+            ],
+            RunnerInferenceTransportStatus::Deadline,
+        );
+        let error = collect_response(
+            input,
+            route(),
+            Instant::now(),
+            &HashSet::from(["lookup".into()]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, astra_core::ErrorKind::ProviderDeadline);
+        let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+        assert_eq!(details["partial_reasoning"], "thinking");
+        assert_eq!(details["tool_calls"], json!([]));
+        assert_eq!(details["stream_before_output"], false);
+        let fields = astra_services::models::ModelErrorMetadata::from_error(&error)
+            .unwrap()
+            .wire_fields();
+        assert_eq!(fields["stream_delivery"], "tool_selection");
+        assert!(!fields.contains_key("stream_failure_reason"));
+        assert!(!fields.contains_key("provider_http_status"));
+    }
+
     #[tokio::test]
     async fn provider_eof_without_response_completed_is_not_success() {
         let input = response(

@@ -811,6 +811,15 @@ pub(crate) async fn handle_agent_send_message_with_router_observed(
             Err(error) => return rejected_delivery_message(error.to_string()).into(),
         };
 
+    if matches!(&payload, MessagePayload::Response { .. })
+        && !matches!(&target, MessageTarget::Direct { .. })
+    {
+        return rejected_agent_message(
+            "an answer needs one direct recipient; broadcast is unsupported",
+        )
+        .into();
+    }
+
     if matches!(&payload, MessagePayload::Request { .. })
         && capabilities.is_none_or(|capabilities| !capabilities.accepts_structured_requests)
     {
@@ -3851,6 +3860,28 @@ pub(crate) mod tests {
             assert_eq!(receipt["status"], "rejected", "{receipt}");
             assert_eq!(receipt["executed"], false, "{receipt}");
             assert!(receiver.try_recv().is_none(), "{receipt}");
+        }
+        let mut answer =
+            json!({"to":"member","message_type":"answer","request_id":"q","message":"reply"});
+        for target in ["member", "*", "broadcast"] {
+            answer["to"] = json!(target);
+            let outcome = handle_agent_send_message_with_router_observed(
+                &answer,
+                &router,
+                "parent-run",
+                "lead",
+                &obligations,
+            )
+            .await;
+            let receipt: Value = serde_json::from_str(&outcome.output).unwrap();
+            if target == "member" {
+                assert_eq!(receipt["status"], "queued");
+                assert_eq!(receiver.try_recv().unwrap().id, receipt["message_id"]);
+            } else {
+                assert_eq!(receipt["executed"], false);
+                assert!(outcome.accepted_send.is_none());
+                assert!(receiver.try_recv().is_none());
+            }
         }
         let content = "界".repeat(3_000);
         let output = handle_agent_send_message_with_router(
