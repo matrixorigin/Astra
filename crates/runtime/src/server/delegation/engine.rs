@@ -1258,9 +1258,9 @@ impl Drop for ExecutionOwnerGenerationGuard {
     }
 }
 
-/// Process-local MCP admission frozen from the exact live parent generation.
-pub struct AdmittedParentMcp {
-    pub(crate) bundle: Arc<RuntimeMcpBundle>,
+/// Process-local capability admission from the exact live parent generation.
+pub struct AdmittedParentCapabilities {
+    pub(crate) request_mcp: Option<Arc<RuntimeMcpBundle>>,
     pub(crate) constraints: RequestConstraints,
 }
 
@@ -2994,18 +2994,18 @@ impl DelegationEngine {
             )?;
         parent_delegation_authority.require_delegation()?;
         self.validate(&request, source_agent_id).await?;
-        let admitted_mcp = match spawner.executor_for_admitted_child() {
-            Some(executor) => executor.admitted_parent_mcp(&parent_run).await,
+        let parent_capabilities = match spawner.executor_for_admitted_child() {
+            Some(executor) => executor.admitted_parent_capabilities(&parent_run).await?,
             None => None,
         };
-        let request_mcp = admitted_mcp.map(|admitted| {
+        let request_mcp = parent_capabilities.and_then(|admitted| {
             // Model and HTTP delegation requests can narrow these lanes.
             // The live parent's admission is their upper bound.
             let mut ceiling = admitted.constraints;
             ceiling.delegated_model_requirements =
                 request_constraints.delegated_model_requirements.clone();
             request_constraints.restrict_to(ceiling);
-            admitted.bundle
+            admitted.request_mcp
         });
         // The parent lookup is already required for delegation admission. Use
         // its immutable start event as the provider-scope authority and pass

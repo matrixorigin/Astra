@@ -19920,7 +19920,7 @@ impl AgenticRunLifecycleService {
 // ─── Sub-Run Executor ───────────────────────────────────────────────────────
 
 use crate::server::delegation::engine::{
-    AdmittedParentMcp, ExecutionOwnerGenerationGuard, ExecutionOwnerGenerationPublication,
+    AdmittedParentCapabilities, ExecutionOwnerGenerationGuard, ExecutionOwnerGenerationPublication,
     ExecutionOwnerGenerationSink, SubRunConfig, SubRunExecutor,
 };
 
@@ -22406,18 +22406,20 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
         Ok(())
     }
 
-    async fn admitted_parent_mcp(
+    async fn admitted_parent_capabilities(
         &self,
         parent: &astra_services::runs::DurableRunRecord,
-    ) -> Option<AdmittedParentMcp> {
+    ) -> Result<Option<AdmittedParentCapabilities>, String> {
         if astra_services::runs::durable_run_status_is_terminal(&parent.status) {
-            return None;
+            return Err("pattern delegation requires an active parent run".into());
         }
+        let unavailable = "parent run has no current capability admission for pattern delegation";
         let registry = self.runtime_context_registry.read().await;
         let context = registry
             .current_context_id_by_run
             .get(&parent.run_id)
-            .and_then(|id| registry.contexts_by_id.get(id))?;
+            .and_then(|id| registry.contexts_by_id.get(id))
+            .ok_or(unavailable)?;
         if context.user_id != parent.user_id
             || context.session_id != parent.session_id
             || !context
@@ -22429,12 +22431,12 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
                 .as_ref()
                 .is_some_and(|token| token.is_cancelled())
         {
-            return None;
+            return Err(unavailable.into());
         }
-        Some(AdmittedParentMcp {
-            bundle: context.mcp_bundle.clone()?,
+        Ok(Some(AdmittedParentCapabilities {
+            request_mcp: context.mcp_bundle.clone(),
             constraints: context.request_constraints.clone(),
-        })
+        }))
     }
 
     async fn bind_admitted_child_runtime(

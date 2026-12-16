@@ -218,6 +218,9 @@ MCP is a provider type, not a separate tool universe.
   admitted parent execution. The binding stays in process while each child
   owns its own discovery selections. The child's Skill resolver uses those
   selections and applies its Skill policy before loading selected content.
+  Server pattern delegation requires the live parent's capability admission
+  and applies its tool and Skill ceilings even when the parent has no MCP
+  binding.
 - MCP discovery failures should be observable degraded states.
 - Lock contention or transient discovery should not silently look like permanent tool absence.
 - MCP write tools obey plan and permission policy.

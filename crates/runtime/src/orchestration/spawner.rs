@@ -3002,13 +3002,14 @@ pub trait SpawnAgentExecutor: Send + Sync {
         Err("execution must consume a prepared spawn".into())
     }
 
-    /// Read the available MCP admission from the exact live server parent.
-    /// Executors without server-side runtime contexts have no such binding.
-    async fn admitted_parent_mcp(
+    /// Read the capability admission for the exact live parent generation.
+    /// In-process executors outside the Server admission boundary have no
+    /// such snapshot. Server executors must reject unavailable admission.
+    async fn admitted_parent_capabilities(
         &self,
         _parent: &astra_services::runs::DurableRunRecord,
-    ) -> Option<crate::server::delegation::engine::AdmittedParentMcp> {
-        None
+    ) -> Result<Option<crate::server::delegation::engine::AdmittedParentCapabilities>, String> {
+        Ok(None)
     }
 
     /// Attach an already-admitted delegated child to the same executor control
