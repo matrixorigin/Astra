@@ -1227,6 +1227,7 @@ fn event_error_metadata(event: &Value) -> Option<Value> {
         "provider_http_status",
         "provider_request_id",
         "stream_failure_reason",
+        "stream_delivery",
         "provider_diagnostic",
         "recovery_block",
     ] {

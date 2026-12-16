@@ -284,7 +284,7 @@ async fn malformed_sse_frames_and_unread_error_tail_forbid_recovery() {
         assert_eq!(details["code"], code);
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
         assert_eq!(
-            details["provider_diagnostic"]["delivery"],
+            details["stream_delivery"],
             if wait_ms > 0 {
                 "tail_timeout"
             } else {
@@ -478,6 +478,21 @@ async fn interrupted_responses_report_transport_and_in_flight_output_without_rep
             let raw = error.details_json.unwrap();
             assert!(!raw.contains("private"));
             let details: Value = serde_json::from_str(&raw).unwrap();
+            assert!(details.get("provider_diagnostic").is_none());
+            match event["type"].as_str() {
+                Some("response.output_text.delta") => {
+                    assert_eq!(details["stream_delivery"], "assistant_text")
+                }
+                Some("response.output_item.added" | "response.output_item.done")
+                    if event["item"]["type"] == "function_call" =>
+                {
+                    assert_eq!(details["stream_delivery"], "tool_selection")
+                }
+                Some("response.function_call_arguments.delta") => {
+                    assert_eq!(details["stream_delivery"], "unverified_event")
+                }
+                _ => {}
+            }
             assert_eq!(details["provider_response_id"], "resp-1");
             assert_eq!(
                 details["stream_before_output"],
@@ -908,6 +923,24 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
             "",
             "unverified_event",
         ),
+        (
+            vec![
+                json!({"type":"response.function_call_arguments.delta","item_id":null,"delta":null}),
+                error.clone(),
+            ],
+            false,
+            "",
+            "unverified_event",
+        ),
+        (
+            vec![
+                json!({"type":"response.function_call_arguments.done","item_id":"orphan","arguments":"{}"}),
+                error.clone(),
+            ],
+            false,
+            "",
+            "unverified_event",
+        ),
     ] {
         let body = events
             .iter()
@@ -949,7 +982,7 @@ async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
         assert_eq!(details["stream_before_output"], before_output);
-        assert_eq!(details["provider_diagnostic"]["delivery"], delivery);
+        assert_eq!(details["stream_delivery"], delivery);
     }
 }
 

@@ -239,24 +239,26 @@ fn append_provider_details(message: &mut String, metadata: &serde_json::Value) {
         if let Some(id) = d.fingerprint {
             message.push_str(&format!(" · reference {id}"));
         }
-        if let Some(delivery) = d.delivery {
-            use astra_core::error_kind::StreamDeliveryEvidence::*;
-            message.push_str("\nStream evidence · ");
-            message.push_str(match delivery {
-                NoOutputObserved => "No answer or tool call observed before the error.",
-                ReasoningOnly => "Only reasoning observed before the error.",
-                AssistantText => "Answer text had already started.",
-                ToolSelection => {
-                    "The model had started a tool call. Execution is not confirmed by this event."
-                }
-                UnverifiedFrame => "A stream frame could not be verified.",
-                UnverifiedEvent => "A stream event could not rule out output.",
-                ResponseIdChanged => "The response ID changed during streaming.",
-                ExtraData => "Additional data followed the error.",
-                TailTimeout => "Timed out waiting for the stream to close.",
-                TailInterrupted => "The stream was interrupted before closure could be verified.",
-            });
-        }
+    }
+    if let Some(delivery) =
+        astra_core::error_kind::StreamDeliveryEvidence::from_value(&metadata["stream_delivery"])
+    {
+        use astra_core::error_kind::StreamDeliveryEvidence::*;
+        message.push_str("\nStream evidence · ");
+        message.push_str(match delivery {
+            NoOutputObserved => "No answer or tool call observed before the error.",
+            ReasoningOnly => "Only reasoning observed before the error.",
+            AssistantText => "Answer text had already started.",
+            ToolSelection => {
+                "The model had started a tool call. Execution is not confirmed by this event."
+            }
+            UnverifiedFrame => "A stream frame could not be verified.",
+            UnverifiedEvent => "A stream event could not rule out output.",
+            ResponseIdChanged => "The response ID changed during streaming.",
+            ExtraData => "Additional data followed the error.",
+            TailTimeout => "Timed out waiting for the stream to close.",
+            TailInterrupted => "The stream was interrupted before closure could be verified.",
+        });
     }
 }
 
@@ -660,6 +662,14 @@ mod tests {
                 ..Default::default()
             },
         };
+        failure.partial.error_metadata = Some(serde_json::json!({
+            "source":"provider_response", "stream_failure_reason":"connection_reset",
+            "stream_delivery":"tool_selection"
+        }));
+        let message = super::stopped_model_request(&failure).unwrap();
+        assert!(message.contains("The model had started a tool call"));
+        assert!(!message.contains("Provider event"));
+        failure.partial.error_metadata = None;
         let message = super::stopped_model_request(&failure).unwrap();
         assert!(message.contains("run stopped"));
         assert!(message.contains("64 succeeded · 4 failed · 0 unconfirmed"));

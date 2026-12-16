@@ -1139,6 +1139,8 @@ pub struct ModelErrorMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_failure_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    stream_delivery: Option<astra_core::error_kind::StreamDeliveryEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     provider_diagnostic: Option<astra_core::error_kind::ProviderStreamDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recovery_block: Option<astra_core::error_kind::ProviderRecoveryBlock>,
@@ -1176,6 +1178,7 @@ impl ModelErrorMetadata {
             provider_http_status: None,
             provider_request_id: None,
             stream_failure_reason: None,
+            stream_delivery: None,
             provider_diagnostic: None,
         })
     }
@@ -1230,6 +1233,9 @@ impl ModelErrorMetadata {
                 .and_then(Value::as_str)
                 .and_then(astra_core::validated_llm_provider_request_id),
             recovery_block: astra_core::error_kind::ProviderRecoveryBlock::from_details(details),
+            stream_delivery: details
+                .get("stream_delivery")
+                .and_then(astra_core::error_kind::StreamDeliveryEvidence::from_value),
             provider_diagnostic: details
                 .get("provider_diagnostic")
                 .and_then(astra_core::error_kind::ProviderStreamDiagnostic::from_value),
@@ -1251,6 +1257,7 @@ impl ModelErrorMetadata {
                 || self.provider_http_status.is_some()
                 || self.provider_request_id.is_some()
                 || self.stream_failure_reason.is_some()
+                || self.stream_delivery.is_some()
                 || self.provider_diagnostic.is_some()))
             || self
                 .provider_diagnostic
@@ -1303,6 +1310,9 @@ impl ModelErrorMetadata {
         }
         if let Some(block) = self.recovery_block {
             fields.insert("recovery_block".into(), serde_json::json!(block));
+        }
+        if let Some(delivery) = self.stream_delivery {
+            fields.insert("stream_delivery".into(), serde_json::json!(delivery));
         }
         if let Some(diagnostic) = &self.provider_diagnostic {
             fields.insert("provider_diagnostic".into(), serde_json::json!(diagnostic));

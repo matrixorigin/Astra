@@ -15104,7 +15104,7 @@ mod tests {
         let evidence = &details["provider_diagnostic"];
         assert_eq!(evidence["code"]["recognized"], "upstream_error");
         assert_eq!(evidence["error_type"], "unrecognized");
-        assert_eq!(evidence["delivery"], "no_output_observed");
+        assert_eq!(details["stream_delivery"], "no_output_observed");
         assert!(evidence["fingerprint"].is_u64());
         assert_eq!(details["upstream_code"], "upstream_error");
         assert!(details.get("upstream_type").is_none());

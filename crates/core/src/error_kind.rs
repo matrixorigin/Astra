@@ -1152,6 +1152,13 @@ pub enum StreamDeliveryEvidence {
 }
 
 impl StreamDeliveryEvidence {
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        Self::deserialize(
+            serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value.as_str()?),
+        )
+        .ok()
+    }
+
     pub fn before_output(self) -> bool {
         matches!(self, Self::NoOutputObserved | Self::ReasoningOnly)
     }
@@ -1165,8 +1172,6 @@ pub struct ProviderStreamDiagnostic {
     pub error_type: ProviderFieldState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_status: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<StreamDeliveryEvidence>,
     /// Process-local correlation for opaque machine labels, never retry evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<u64>,

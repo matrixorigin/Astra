@@ -1421,6 +1421,7 @@ mod tests {
             serde_json::json!({
                 "source":"responses", "provider_response_observed":true,
                 "http_status":200, "request_id":"req_0123456789abcdef",
+                "stream_delivery":"tool_selection",
                 "stream_failure_reason":"eof_before_terminal","recovery_block":"recovery_exhausted",
                 "partial_reasoning":"private reasoning", "provider_body":"private body"
             })
@@ -1443,6 +1444,8 @@ mod tests {
         assert_eq!(public["provider_http_status"], 200);
         assert_eq!(public["provider_request_id"], "req_0123456789abcdef");
         assert_eq!(public["stream_failure_reason"], "eof_before_terminal");
+        assert_eq!(public["stream_delivery"], "tool_selection");
+        assert!(public.get("provider_diagnostic").is_none());
         assert_eq!(public["error"], error.to_string());
         let replay_after_error = restored
             .receipt
@@ -1452,6 +1455,7 @@ mod tests {
         assert_eq!(finished["type"], "run_finished");
         assert_eq!(finished["provider_http_status"], 200);
         assert_eq!(finished["stream_failure_reason"], "eof_before_terminal");
+        assert_eq!(finished["stream_delivery"], "tool_selection");
 
         assert_eq!(public["recovery_block"], "recovery_exhausted");
         assert_eq!(finished["recovery_block"], "recovery_exhausted");
@@ -1471,8 +1475,8 @@ mod tests {
                 serde_json::json!({"code":"unrecognized","error_type":"missing","fingerprint":1_u64 << 52}),
             ),
             (
-                "provider_diagnostic",
-                serde_json::json!({"code":"missing","error_type":"missing","delivery":"private upstream text"}),
+                "stream_delivery",
+                serde_json::json!("private upstream text"),
             ),
             ("provider_request_id", serde_json::json!("sk-private")),
             (

@@ -103,8 +103,10 @@ type `error` is never a diagnosis.
 
 The CLI and run record show the first evidence that prevents proving an
 empty response, including answer text, a tool selection, an unverifiable
-event or an unconfirmed stream close. A tool selection alone cannot establish
-execution. For bounded unknown machine labels, the CLI reference matches
+event or an unconfirmed stream close. The typed `stream_delivery` field
+survives a reset or early EOF even without a provider error event. Argument
+fragments alone leave selection unverified. A tool selection alone cannot
+establish execution. For bounded unknown machine labels, the CLI reference matches
 `provider_error_fingerprint` in Server logs. It is a keyed digest of the
 unknown fields only, scoped to one process lifetime. Use the provider request
 ID for escalation. Neither the digest nor the event description grants retry

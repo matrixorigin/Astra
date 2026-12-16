@@ -530,7 +530,6 @@ fn stream_rejection_diagnostics(
         code,
         error_type,
         event_status,
-        delivery: None,
         fingerprint: label_fingerprint(&opaque),
     };
     if !tracing::enabled!(target: "astra_runtime::llm_client", tracing::Level::WARN) {
@@ -817,18 +816,23 @@ fn observe_delivery(previous: Delivery, event: &Value, response_id: Option<&str>
     let kind = event["type"].as_str().unwrap_or_default();
     if !before_response_output(event) {
         return match kind {
-            "response.output_text.delta" | "response.output_text.done"
-                if ["delta", "text"]
-                    .iter()
-                    .any(|key| event[*key].as_str().is_some_and(|s| !s.is_empty())) =>
+            "response.output_text.delta"
+                if event["delta"].as_str().is_some_and(|s| !s.is_empty()) =>
             {
                 Delivery::AssistantText
             }
-            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                Delivery::ToolSelection
+            "response.output_text.done"
+                if event["text"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                Delivery::AssistantText
             }
+            // Argument fragments alone cannot prove a selection. An earlier
+            // function item has already latched ToolSelection above.
             "response.output_item.added" | "response.output_item.done"
-                if event["item"]["type"] == "function_call" =>
+                if event["item"]["type"] == "function_call"
+                    && event["item"]["name"]
+                        .as_str()
+                        .is_some_and(|name| !name.trim().is_empty()) =>
             {
                 Delivery::ToolSelection
             }
@@ -1210,8 +1214,8 @@ pub(super) async fn collect_stream(
         }
         if failure.kind != astra_core::ErrorKind::Cancelled {
             details["stream_before_output"] = json!(delivery.before_output());
-            if let Some(mut evidence) = diagnostics {
-                evidence.delivery = Some(delivery);
+            details["stream_delivery"] = json!(delivery);
+            if let Some(evidence) = diagnostics {
                 details["provider_diagnostic"] = json!(evidence);
                 for (key, field) in [
                     ("upstream_code", evidence.code),
