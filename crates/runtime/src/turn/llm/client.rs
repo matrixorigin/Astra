@@ -13525,7 +13525,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct ProviderLogCapture(Arc<Mutex<Vec<HashMap<String, String>>>>);
+    pub(super) struct ProviderLogCapture(pub(super) Arc<Mutex<Vec<HashMap<String, String>>>>);
 
     impl<S: tracing::Subscriber> Layer<S> for ProviderLogCapture {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
@@ -15098,7 +15098,7 @@ mod tests {
             "/responses",
             post(|| async {
                 let event = json!({"type":"error","error":{
-                    "code":"upstream_error","type":"opaqueSessionValueQ9","message":"private output"
+                    "code":"upstream_error","type":"backend_capacity","message":"No capacity available"
                 }});
                 Response::builder()
                     .header("content-type", "text/event-stream")
@@ -15118,8 +15118,7 @@ mod tests {
             .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
             .await
             .unwrap_err();
-        // The opaque type is deliberately logged as unavailable and makes
-        // the otherwise transient code ineligible for safe recovery.
+        // An unknown type still blocks recovery even when the log explains it.
         assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
         assert_eq!(details["stream_before_output"], true);
@@ -15145,10 +15144,11 @@ mod tests {
         assert!(events.next().is_none(), "no transport replay");
         assert_eq!(log["provider_request_id"], "req_0123456789abcdef");
         assert_eq!(log["upstream_code"], "upstream_error");
-        assert_eq!(log["upstream_type"], "unrecognized");
-        let diagnostic = format!("{error:?}{logs:?}");
-        assert!(!diagnostic.contains("private"));
-        assert!(!diagnostic.contains("opaqueSessionValueQ9"));
+        assert_eq!(log["upstream_type"], "backend_capacity");
+        assert_eq!(log["upstream_message"], "No capacity available");
+        let diagnostic = format!("{error:?}");
+        assert!(!diagnostic.contains("No capacity available"));
+        assert!(!diagnostic.contains("backend_capacity"));
     }
 
     #[tokio::test]

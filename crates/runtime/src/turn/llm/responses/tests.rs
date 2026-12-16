@@ -53,7 +53,11 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
         api_key: "server_error",
         ..test_responses_route()
     };
-    let inspect = |event| json!(stream_rejection_diagnostics(&route, None, None, &event));
+    let inspect = |event| {
+        json!(stream_rejection_diagnostics(
+            &route, None, None, &event, false
+        ))
+    };
     assert_eq!(
         inspect(json!({"type":"error","message":"private"})),
         json!({"code":"missing","error_type":"missing"})
@@ -64,6 +68,9 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
         ),
         json!({"code":"filtered","error_type":"malformed"})
     );
+    let nested =
+        inspect(json!({"type":"response.failed","response":{"error":{"status_code":503}}}));
+    assert_eq!(nested["event_status"], 503);
     let opaque = |code, message| {
         inspect(json!({"type":"error","error":{
             "status_code":503,"code":code,"type":"invalid_request_error","message":message
@@ -86,6 +93,45 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
     for code in ["private text", "server_error", &"x".repeat(129)] {
         assert!(opaque(code, "one").get("fingerprint").is_none());
     }
+}
+
+#[test]
+fn stream_logs_limit_provider_fields_to_direct_http_and_filter_credentials() {
+    use tracing_subscriber::prelude::*;
+    let capture = super::super::tests::ProviderLogCapture::default();
+    let route = LlmExecutionRoute {
+        api_key: "private-credential-canary",
+        ..test_responses_route()
+    };
+    let event = json!({"type":"response.failed","response":{
+        "output":"private output",
+        "error":{"code":"unknown_code","type":"private-credential-canary",
+                 "message":format!("diagnostic line\n{}", "x".repeat(600))}
+    }});
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(capture.clone()), || {
+        for direct_http in [false, true] {
+            let diagnostic = stream_rejection_diagnostics(
+                &route,
+                None,
+                Some("req_0123456789abcdef"),
+                &event,
+                direct_http,
+            );
+            let public = json!(diagnostic).to_string();
+            assert!(!public.contains("diagnostic line") && !public.contains("unknown_code"));
+        }
+    });
+    let logs = capture.0.lock().unwrap();
+    let details: Vec<_> = logs
+        .iter()
+        .filter(|e| e.contains_key("upstream_message"))
+        .collect();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0]["upstream_code"], "unknown_code");
+    assert_eq!(details[0]["provider_request_id"], "req_0123456789abcdef");
+    assert!(details[0]["upstream_message"].starts_with("diagnostic line "));
+    assert!(details[0]["upstream_message"].len() <= 512);
+    assert!(!format!("{logs:?}").contains("private"));
 }
 
 #[test]
@@ -347,8 +393,22 @@ async fn caller_cancellation_interrupts_the_eof_check() {
 #[tokio::test]
 async fn interrupted_responses_report_transport_and_in_flight_output_without_replay() {
     use std::io::{Error, ErrorKind};
-    let created = json!({"type":"response.created","response":{"id":"resp-1","output":[]}});
+    let created = json!({"type":"response.created","sequence_number":0,"response":{
+        "id":"resp-1","status":"in_progress","output":[],
+        "access_programs":{"cyber":"default"},"image":{"context_compression":"auto"},
+        "input_transformations":[],"moderation":null,
+        "tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"text_tokens":0}},
+                      "web_search":{"num_requests":0}}
+    }});
     for (event, before_output) in [
+        (
+            json!({"type":"response.in_progress","response":{"id":"resp-1","output":[],"tool_usage":{"web_search":{"num_requests":1}}}}),
+            false,
+        ),
+        (
+            json!({"type":"response.in_progress","response":{"id":"resp-1","output":[],"tool_usage":{"image_gen":{"input_tokens":"0"}}}}),
+            false,
+        ),
         (
             json!({"type":"response.reasoning_text.delta","delta":"private"}),
             true,
@@ -660,6 +720,7 @@ fn conflicting_stream_error_facts_never_become_temporary_recovery() {
     for event in [
         json!({"type":"error","code":"invalid_api_key","status_code":401,"error":{"code":"server_error"}}),
         json!({"type":"error","code":"server_error","status_code":403}),
+        json!({"type":"error","code":"server_error","response":{"error":{"status":403}}}),
         json!({"type":"error","code":"server_error","error":{"type":"authentication_error"}}),
         json!({"type":"error","code":"server_error","error":{"code":"unknown_code"}}),
     ] {

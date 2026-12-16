@@ -93,6 +93,10 @@ counts. They record recognized, filtered upstream error labels when available.
 Raw error prose, unknown labels, request contents and credentials stay out of
 these diagnostics. A diagnostic label never authorizes another attempt.
 
+Current-run introspection includes the same validated stream delivery and
+provider diagnostic in its errors facet. For a previous run use the durable
+run projection. Neither path includes private log details.
+
 For a stopped request, search the server's `astra::provider_recovery` warning
 by session or run ID. It links the round and filtered provider request ID to
 the recovery decision and available delivery evidence. A successful HTTP
@@ -100,6 +104,11 @@ handshake can precede a stream error. The event status is recorded separately
 when numeric statuses agree. Each code and error type is either a recognized
 label or marked missing, malformed, unrecognized or filtered. The envelope
 type `error` is never a diagnosis.
+
+Responses startup frames can include configuration and zero-valued tool
+usage counters before any output. These fields do not obscure subsequent
+text or tool selection. Nonzero or malformed tool usage, unknown response
+fields and contradictory lifecycle data still prevent automatic recovery.
 
 The CLI and run record show the first evidence that prevents proving an
 empty response, including answer text, a tool selection, an unverifiable
@@ -115,6 +124,14 @@ establish execution. For bounded unknown machine labels, the CLI reference match
 unknown fields only, scoped to one process lifetime. Use the provider request
 ID for escalation. Neither the digest nor the event description grants retry
 permission.
+
+For direct Responses requests the existing Server warning on
+`astra_runtime::llm_client` includes credential-filtered upstream code, type
+(128 bytes each) and message (512 bytes) when available. Correlate it with
+`astra::provider_recovery` by request ID or fingerprint. Treat logs as sensitive
+because providers may echo business data. Subscription, gateway-contract and
+Runner replay paths retain structured diagnostics only. Provider prose never
+enters the run record, model context or recovery decision.
 
 When available, the failed inference step records the pre-dispatch
 `request_budget` separately from measured `qualified_usage`. Missing usage

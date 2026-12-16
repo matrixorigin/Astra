@@ -226,7 +226,14 @@ fn append_provider_details(message: &mut String, metadata: &serde_json::Value) {
     }
     if let Some(d) = ProviderStreamDiagnostic::from_value(&metadata["provider_diagnostic"]) {
         if d.code.label().is_none() && d.error_type.label().is_none() && d.event_status.is_none() {
-            message.push_str("\nNo specific cause could be verified from the provider event.");
+            message.push_str("\nThe provider gave no reason Astra could verify.");
+            if metadata["provider_request_id"]
+                .as_str()
+                .and_then(astra_core::validated_llm_provider_request_id)
+                .is_some()
+            {
+                message.push_str(" Give the request ID to the provider for investigation.");
+            }
         }
         message.push_str(&format!(
             "\nProvider event · code {} · type {}",
@@ -234,7 +241,16 @@ fn append_provider_details(message: &mut String, metadata: &serde_json::Value) {
             d.error_type.description()
         ));
         if let Some(status) = d.event_status {
-            message.push_str(&format!(" · status {status}"));
+            let meaning = match status {
+                401 | 403 => "access denied",
+                402 => "payment required",
+                408 | 504 => "request timed out",
+                413 => "request too large",
+                429 => "request rate or quota limit",
+                500..=599 => "provider or gateway failure",
+                _ => "request rejected",
+            };
+            message.push_str(&format!(" · status {status} ({meaning})"));
         }
         if let Some(id) = d.fingerprint {
             message.push_str(&format!(" · reference {id}"));
@@ -312,7 +328,7 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
                 .as_ref()
                 .is_some_and(|m| m["stream_failure_reason"] == "provider_error_event") =>
         {
-            "The provider sent an error during streaming."
+            "The provider opened the stream, then returned an error."
         }
         ErrorKind::ProviderFailure => "The provider stopped the response.",
         ErrorKind::StreamTransport | ErrorKind::StreamIdle => {
@@ -705,10 +721,19 @@ mod tests {
             .error_kind = Some(astra_core::ErrorKind::ProviderFailure);
         failure.partial.error_metadata = Some(serde_json::json!({
             "stream_failure_reason":"provider_error_event", "provider_http_status":200,
+            "provider_request_id":"req_0123456789abcdef",
+            "provider_diagnostic":{"code":"unrecognized","error_type":"unrecognized","fingerprint":123},
             "message":"private upstream text"
         }));
         let message = super::stopped_model_request(&failure).unwrap();
         assert!(message.contains("Stream · provider_error_event · HTTP 200"));
+        assert!(message.contains("Give the request ID to the provider"));
+        assert!(message.contains("reference 123"));
+        failure.partial.error_metadata.as_mut().unwrap()["provider_diagnostic"]["event_status"] =
+            503.into();
+        let with_status = super::stopped_model_request(&failure).unwrap();
+        assert!(with_status.contains("status 503 (provider or gateway failure)"));
+        assert!(!with_status.contains("Give the request ID"));
         assert!(!message.contains("private upstream text"));
         assert!(message.contains("did not retry automatically"));
         assert!(message.contains("continue in this session"));

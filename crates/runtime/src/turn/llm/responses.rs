@@ -382,7 +382,7 @@ fn interrupted_stream(reason: &'static str) -> astra_core::ClassifiedError {
 }
 
 fn stream_error_statuses(event: &Value) -> impl Iterator<Item = &Value> {
-    [event, &event["error"]]
+    [event, &event["error"], &event["response"]["error"]]
         .into_iter()
         .flat_map(|source| [&source["status"], &source["status_code"]])
         .filter(|status| !status.is_null())
@@ -448,6 +448,7 @@ fn classify_stream_failure(
         // before output and a remaining recovery attempt.
         let temporary_status = code.is_none()
             && event["type"] == "error"
+            && event.pointer("/response/error").is_none()
             && matches!(stream_error_status(event), Some(502..=504));
         if !incomplete
             && (code.and_then(temporary_server_error_code).is_some() || temporary_status)
@@ -489,6 +490,7 @@ fn stream_rejection_diagnostics(
     lease: Option<&astra_services::chatgpt::CredentialLease>,
     request_id: Option<&str>,
     event: &Value,
+    direct_http: bool,
 ) -> ProviderStreamDiagnostic {
     let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()), false);
     let mut opaque = Vec::new();
@@ -543,14 +545,33 @@ fn stream_rejection_diagnostics(
     };
     let safe_request_id =
         request_id.and_then(|id| safe_provider_request_id(id, route, lease.map(|l| l.bearer())));
+    // Only the direct HTTP owner has the original route for credential filtering.
+    // Keep provider prose out of the durable diagnostic and all recovery decisions.
+    let error = event
+        .pointer("/response/error")
+        .filter(|v| v.is_object())
+        .or_else(|| event.get("error").filter(|v| v.is_object()));
+    let field = |key: &str, limit| {
+        if !direct_http {
+            return None;
+        }
+        error
+            .and_then(|v| v.get(key))
+            .filter(|v| !v.is_null())
+            .or_else(|| if key == "type" { None } else { event.get(key) })
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim_start().starts_with(['<', '{', '[']))
+            .and_then(|text| project(text, limit))
+    };
     tracing::warn!(
         target: "astra_runtime::llm_client",
         provider_request_id = safe_request_id.as_deref().unwrap_or(""),
         event_type,
         upstream_status = event_status,
         provider_error_fingerprint = diagnostics.fingerprint,
-        upstream_code = diagnostics.code.description(),
-        upstream_type = diagnostics.error_type.description(),
+        upstream_code = field("code", 128).as_deref().unwrap_or(diagnostics.code.description()),
+        upstream_type = field("type", 128).as_deref().unwrap_or(diagnostics.error_type.description()),
+        upstream_message = field("message", 512),
         "Responses stream reported a provider error"
     );
     diagnostics
@@ -615,6 +636,17 @@ fn response_item_before_output(item: &Value) -> bool {
     }
 }
 
+// Tool usage groups counters by tool and token category. Any activity or
+// unexpected value leaves delivery unverified.
+fn zero_tool_usage(value: &Value, depth: u8) -> bool {
+    depth > 0
+        && value.as_object().is_some_and(|fields| {
+            fields
+                .values()
+                .all(|v| v.as_u64() == Some(0) || zero_tool_usage(v, depth - 1))
+        })
+}
+
 fn response_object_before_output(event: &Value) -> bool {
     let response = &event["response"];
     let status = &response["status"];
@@ -637,7 +669,17 @@ fn response_object_before_output(event: &Value) -> bool {
             fields.iter().all(|(key, value)| match key.as_str() {
                 "id" | "status" | "output" => true, // checked above
                 "object" => value.is_null() || value == "response",
-                "completed_at" | "error" | "incomplete_details" => value.is_null(),
+                "completed_at" | "error" | "incomplete_details" | "moderation" => value.is_null(),
+                "input_transformations" => {
+                    value.is_null() || value.as_array().is_some_and(Vec::is_empty)
+                }
+                "tool_usage" => value.is_null() || zero_tool_usage(value, 3),
+                "access_programs" | "image" => {
+                    value.is_null()
+                        || value
+                            .as_object()
+                            .is_some_and(|fields| fields.values().all(Value::is_string))
+                }
                 "model"
                 | "previous_response_id"
                 | "prompt_cache_key"
@@ -1094,7 +1136,13 @@ pub(super) async fn collect_stream(
                             }
                             if matches!(failure, ResponsesStreamError::Provider(_)) {
                                 diagnostics = Some(stream_rejection_diagnostics(
-                                    route, lease, request_id, &event,
+                                    route,
+                                    lease,
+                                    request_id,
+                                    &event,
+                                    matches!(source, StreamSource::Http)
+                                        && direct_provider
+                                        && lease.is_none(),
                                 ));
                             }
                             let classified =
