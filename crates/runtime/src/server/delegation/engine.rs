@@ -185,31 +185,21 @@ fn apply_model_slot_constraint(
 fn inherited_model_slot_constraint(
     request_constraints: &RequestConstraints,
 ) -> Result<Option<astra_turn_types::DelegationModelSlotConstraint>, String> {
-    let astra_turn_types::DelegationIntentRequirements::Requirements {
-        source,
+    use astra_turn_types::DelegationIntentRequirements;
+
+    let requirements = &request_constraints.delegated_model_requirements;
+    if matches!(
         requirements,
-    } = &request_constraints.delegated_model_requirements
-    else {
+        DelegationIntentRequirements::Unassessed
+            | DelegationIntentRequirements::Unconstrained { .. }
+    ) {
         return Ok(None);
-    };
-    if requirements
-        .iter()
-        .any(|requirement| requirement.task_scope_quote.is_some())
-    {
-        return Err(
-            "scoped delegated model requirements require canonical slot admission before child execution"
-                .into(),
-        );
     }
-    let projected = astra_turn_types::DelegationIntentRequirements::Requirements {
-        source: source.clone(),
-        requirements: requirements.clone(),
-    };
     let slot_briefs =
         [astra_services::delegation_model_requirement::DelegationSlotBrief::default()];
     let (slots, _) =
         astra_services::delegation_model_requirement::bind_delegation_requirements_to_slots(
-            &projected,
+            requirements,
             None,
             &slot_briefs,
         )?;
@@ -2509,6 +2499,7 @@ impl DelegationEngine {
         execution_metadata: Option<&serde_json::Value>,
         delegation_authority: &DelegationAuthority,
         thinking: &astra_turn_core::thinking_config::ThinkingConfig,
+        requested_model_policy: Option<&astra_turn_types::RequestedModelPolicy>,
         prepared_model: Option<&PreparedSubRunModel>,
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         execution_deadline: Option<tokio::time::Instant>,
@@ -2543,6 +2534,7 @@ impl DelegationEngine {
                         .cloned(),
                     delegation_authority: *delegation_authority,
                     child_runtime_id: Some(child_runtime_id(agent_id, run_id)),
+                    requested_model_policy: requested_model_policy.cloned(),
                     generation_controls: Some(crate::server::run::engine::RunGenerationControls {
                         thinking: thinking.clone(),
                         first_output_max_tokens: None,
@@ -2859,6 +2851,12 @@ impl DelegationEngine {
         request: &DelegationRequest,
         source_agent_id: &str,
     ) -> Result<(), String> {
+        if request
+            .context
+            .contains_key(astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY)
+        {
+            return Err("delegated model requirements are owned by the parent run".into());
+        }
         let reg = self.registry.read().await;
         reg.validate_delegation(request, source_agent_id)
     }
@@ -2955,18 +2953,6 @@ impl DelegationEngine {
                 crate::server::delegation::REQUEST_ALLOWED_SKILL_SOURCES_CONTEXT_KEY,
             )?,
         );
-        if let Some(value) = request
-            .context
-            .remove(astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY)
-        {
-            request_constraints.delegated_model_requirements = serde_json::from_value(value)
-                .map_err(|_| "delegated model handoff is malformed".to_string())?;
-            request_constraints
-                .delegated_model_requirements
-                .validate()
-                .map_err(str::to_string)?;
-        }
-
         let child_recursion_depth =
             astra_turn_core::agentic_recursion_guard::checked_child_recursion_depth_u32(
                 request.depth,
@@ -2999,12 +2985,9 @@ impl DelegationEngine {
             None => None,
         };
         let request_mcp = parent_capabilities.and_then(|admitted| {
-            // Model and HTTP delegation requests can narrow these lanes.
-            // The live parent's admission is their upper bound.
-            let mut ceiling = admitted.constraints;
-            ceiling.delegated_model_requirements =
-                request_constraints.delegated_model_requirements.clone();
-            request_constraints.restrict_to(ceiling);
+            // The request can narrow tool and Skill access. The live parent
+            // also owns the authenticated model requirements.
+            request_constraints.restrict_to(admitted.constraints);
             admitted.request_mcp
         });
         // The parent lookup is already required for delegation admission. Use
@@ -3708,6 +3691,7 @@ impl DelegationEngine {
                     execution_metadata.as_ref(),
                     &delegation_authority,
                     &thinking,
+                    requested_model_policy.as_ref(),
                     prepared_model.as_ref(),
                     cancel_token,
                     execution_deadline,
@@ -4102,6 +4086,7 @@ impl DelegationEngine {
                     execution_metadata.as_ref(),
                     &delegation_authority,
                     &thinking,
+                    requested_model_policy.as_ref(),
                     prepared_model.as_ref(),
                     cancel_token,
                     stage_deadline,
@@ -4375,12 +4360,13 @@ impl DelegationEngine {
             .get(agent_id)
             .cloned()
             .ok_or_else(|| Self::missing_agent_profile_error("fork spawn", agent_id, &reg))?;
-        let (profile, thinking, request_constraints, execution_metadata) = profile_child_execution(
-            &profile,
-            parent_model_reasoning,
-            request_constraints,
-            request.execution_metadata.as_ref(),
-        )?;
+        let (profile, thinking, request_constraints, requested_model_policy, execution_metadata) =
+            planned_child_execution(
+                &profile,
+                parent_model_reasoning,
+                request_constraints,
+                request.execution_metadata.as_ref(),
+            )?;
         let fork_delegation_chain = Self::delegation_chain_for_child(request, agent_id)?;
         let delegation_authority = DelegationAuthority::Forbidden;
         drop(reg);
@@ -4472,6 +4458,7 @@ impl DelegationEngine {
                     execution_metadata.as_ref(),
                     &delegation_authority,
                     &thinking,
+                    requested_model_policy.as_ref(),
                     prepared_model.as_ref(),
                     cancel_token,
                     execution_deadline,
@@ -4650,7 +4637,7 @@ impl DelegationEngine {
                 admitted_model_execution: admitted_model_execution.cloned(),
                 request_mcp: request_mcp.cloned(),
                 prepared_model,
-                requested_model_policy: None,
+                requested_model_policy: requested_model_policy.clone(),
                 thinking: thinking.clone(),
                 interaction_mode,
                 request_constraints: request_constraints.clone(),
@@ -5445,6 +5432,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -5818,6 +5806,7 @@ mod tests {
                 None,
                 &DelegationAuthority::Allowed,
                 &astra_turn_core::thinking_config::ThinkingConfig::Off,
+                None,
                 None,
                 None,
                 None,

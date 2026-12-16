@@ -157,6 +157,12 @@ summary
 
 ## Safety
 
+Server pattern delegation applies the live parent's authenticated model and
+reasoning requirements to each child. Requirements explicitly scoped to
+descendants remain in the child's admitted state. HTTP requests can narrow
+tool and Skill access. The reserved CLI model-requirement handoff is rejected
+on the HTTP delegation route.
+
 Delegated agents do not inherit unlimited authority. Capabilities are bounded
 by the delegation request, parent authorization, provider availability, and
 runtime policy. A wildcard `read_only` delegation inherits the parent's tool

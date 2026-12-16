@@ -4064,6 +4064,7 @@ impl UserIntentProvider for StaticRunControlProvider {
 
 struct ActiveTestModelService {
     base_url: String,
+    thinking_protocol: Option<astra_core::model_wire::thinking::ThinkingProtocol>,
     offering_requests: StdMutex<Vec<String>>,
     batch_requests: StdMutex<Vec<Vec<String>>>,
     catalog_requests: StdMutex<usize>,
@@ -4073,10 +4074,21 @@ impl ActiveTestModelService {
     fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into(),
+            thinking_protocol: None,
             offering_requests: StdMutex::new(Vec::new()),
             batch_requests: StdMutex::new(Vec::new()),
             catalog_requests: StdMutex::new(0),
         }
+    }
+
+    fn resolved_offering(&self) -> astra_services::ResolvedModelOffering {
+        let mut offering = test_resolved_model_offering_at(&self.base_url);
+        if let Some(protocol) = self.thinking_protocol {
+            offering.model.thinking_protocol = Some(protocol);
+            offering.model.thinking_capability =
+                Some(astra_services::models::ThinkingCapability::Both);
+        }
+        offering
     }
 }
 
@@ -4229,7 +4241,7 @@ impl astra_services::ModelService for ActiveTestModelService {
                         "model_offering_not_found",
                     ));
                 }
-                let mut offering = test_resolved_model_offering_at(&self.base_url);
+                let mut offering = self.resolved_offering();
                 offering.offering_id = offering_id.clone();
                 offering.model.model_name = if offering_id == "model-test-model" {
                     "test-model".to_string()
@@ -4311,7 +4323,7 @@ impl astra_services::ModelService for ActiveTestModelService {
                 "offering_not_found",
             ));
         }
-        Ok(test_resolved_model_offering_at(&self.base_url))
+        Ok(self.resolved_offering())
     }
 
     async fn update_model(
@@ -42652,7 +42664,7 @@ async fn exercise_pattern_delegation_mcp_skill() {
     .await;
     let parent_id = "pattern-mcp-parent";
     let (service, router) = test_pattern_delegation_server(
-        &format!("{}/v1", llm.base_url),
+        ActiveTestModelService::new(format!("{}/v1", llm.base_url)),
         parent_id,
         ExecutorBinding::request_scoped_mcp(),
     )
@@ -42718,7 +42730,7 @@ async fn exercise_pattern_delegation_without_mcp() {
     let llm = spawn_terminal_test_llm().await;
     let parent_id = "pattern-parent-without-mcp";
     let (service, router) = test_pattern_delegation_server(
-        &llm.base_url,
+        ActiveTestModelService::new(&llm.base_url),
         parent_id,
         ExecutorBinding::server_control_plane(),
     )
@@ -42776,8 +42788,149 @@ async fn exercise_pattern_delegation_without_mcp() {
     assert_eq!(allow_skill_sources, Some(vec![]));
 }
 
+#[test]
+fn http_pattern_delegation_preserves_parent_model_requirements() {
+    let runtime =
+        astra_core::process_runtime::build_process_runtime().expect("production process runtime");
+    runtime
+        .block_on(runtime.spawn(exercise_pattern_delegation_parent_model_requirements()))
+        .expect("delegated child test task must not panic");
+}
+
+async fn exercise_pattern_delegation_parent_model_requirements() {
+    use astra_services::coordination::{AggregationStrategy, CoordinationPattern};
+    use astra_turn_types::{
+        DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY, DelegationIntentRequirement,
+        DelegationIntentRequirements, DelegationRequirementPropagation,
+        DelegationRequirementStrength, DelegationUserRequirementSource, ModelSelector,
+        ReasoningRequirement, RequestedModelPolicy,
+    };
+
+    let llm = spawn_terminal_test_llm().await;
+    let parent_id = "pattern-parent-model-requirement";
+    let (service, router) = test_pattern_delegation_server(
+        ActiveTestModelService {
+            thinking_protocol: Some(
+                astra_core::model_wire::thinking::ThinkingProtocol::EnableThinking,
+            ),
+            ..ActiveTestModelService::new(&llm.base_url)
+        },
+        parent_id,
+        ExecutorBinding::server_control_plane(),
+    )
+    .await;
+    let source = DelegationUserRequirementSource {
+        user_id: "test-user".into(),
+        session_id: "session-1".into(),
+        session_turn: 1,
+        applied_intent_id: None,
+        command_intent_id: None,
+        user_intent_digest: "parent-intent".into(),
+    };
+    let policy = RequestedModelPolicy::Fixed {
+        selector: ModelSelector::OfferingId {
+            offering_id: "model-test-model".into(),
+        },
+    };
+    let requirements = DelegationIntentRequirements::Requirements {
+        source: source.clone(),
+        requirements: vec![DelegationIntentRequirement {
+            requirement_id: "descendant-model-controls".into(),
+            model_selection: Some(ModelSelection {
+                offering_id: "model-test-model".into(),
+            }),
+            requested_model_policy: Some(policy.clone()),
+            reasoning: Some(ReasoningRequirement::Off),
+            task_scope_quote: None,
+            propagation: DelegationRequirementPropagation::Descendants,
+            strength: DelegationRequirementStrength::Hard,
+        }],
+    };
+    publish_test_pattern_parent(
+        &service,
+        parent_id,
+        RequestConstraints {
+            delegated_model_requirements: requirements.clone(),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+
+    let fan_out = CoordinationPattern::FanOut {
+        agent_ids: vec!["writer".into()],
+        aggregation: AggregationStrategy::AllResults,
+        timeout_sec: 0,
+    };
+    for (delegation_id, pattern) in [
+        ("model-requirement-fan-out", fan_out.clone()),
+        (
+            "model-requirement-sequential",
+            CoordinationPattern::Sequential {
+                agent_ids: vec!["writer".into()],
+                stop_on_success: false,
+                timeout_sec: 0,
+            },
+        ),
+        (
+            "model-requirement-fork",
+            CoordinationPattern::Fork {
+                tasks: vec!["Return a short result.".into()],
+                agent_id: "writer".into(),
+                aggregation: AggregationStrategy::AllResults,
+                timeout_sec: 0,
+            },
+        ),
+    ] {
+        let (status, result) =
+            post_test_delegation(&router, parent_id, delegation_id, pattern, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{delegation_id}: {result}");
+        assert_eq!(result["status"], "completed", "{delegation_id}: {result}");
+        let child = test_delegation_child(&service, delegation_id).await;
+        assert_eq!(
+            crate::server::run::engine::durable_run_generation_controls(&child)
+                .unwrap()
+                .thinking,
+            astra_turn_core::thinking_config::ThinkingConfig::Off,
+        );
+        assert_eq!(
+            crate::server::run::engine::durable_run_requested_model_policy(&child).unwrap(),
+            Some(policy.clone()),
+        );
+        assert_eq!(
+            crate::server::run::engine::durable_run_delegated_model_requirements(&child).unwrap(),
+            Some(requirements.clone()),
+        );
+    }
+
+    let rejected_delegation_id = "model-requirement-conflict";
+    let (status, result) = post_test_delegation(
+        &router,
+        parent_id,
+        rejected_delegation_id,
+        fan_out,
+        json!({
+            DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY: DelegationIntentRequirements::Unconstrained { source },
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert_eq!(
+        result["detail"],
+        "delegated model requirements are owned by the parent run",
+    );
+    assert!(
+        service
+            .run_engine
+            .find_sub_runs("test-user", rejected_delegation_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 async fn test_pattern_delegation_server(
-    model_base_url: &str,
+    model_service: ActiveTestModelService,
     parent_id: &str,
     executor_binding: ExecutorBinding,
 ) -> (Arc<AgenticRunLifecycleService>, axum::Router) {
@@ -42786,8 +42939,7 @@ async fn test_pattern_delegation_server(
     use crate::server::state_builder::default_agent_profile_registry;
     use astra_services::auth::StubAuthService;
 
-    let mut service =
-        test_service().with_model_service(Arc::new(ActiveTestModelService::new(model_base_url)));
+    let mut service = test_service().with_model_service(Arc::new(model_service));
     service.provider_observations = Some(Default::default());
     service
         .run_engine
@@ -42875,19 +43027,36 @@ async fn post_test_pattern_delegation(
     context: Value,
 ) -> (StatusCode, Value) {
     use astra_services::coordination::{AggregationStrategy, CoordinationPattern};
+    post_test_delegation(
+        router,
+        parent_id,
+        "test-pattern-delegation",
+        CoordinationPattern::FanOut {
+            agent_ids: vec!["writer".into()],
+            aggregation: AggregationStrategy::AllResults,
+            timeout_sec: 0,
+        },
+        context,
+    )
+    .await
+}
+
+async fn post_test_delegation(
+    router: &axum::Router,
+    parent_id: &str,
+    delegation_id: &str,
+    pattern: astra_services::CoordinationPattern,
+    context: Value,
+) -> (StatusCode, Value) {
     use tower::ServiceExt;
     let request = axum::http::Request::post(format!("/chat/runs/{parent_id}/delegate"))
         .header("authorization", "Bearer test")
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
             json!({
-                "delegation_id": "test-pattern-delegation",
+                "delegation_id": delegation_id,
                 "task": "Return a short result using the admitted capabilities.",
-                "pattern": CoordinationPattern::FanOut {
-                    agent_ids: vec!["writer".into()],
-                    aggregation: AggregationStrategy::AllResults,
-                    timeout_sec: 0,
-                },
+                "pattern": pattern,
                 "depth": 0,
                 "context": context,
             })
@@ -42908,9 +43077,16 @@ async fn post_test_pattern_delegation(
 async fn test_pattern_delegation_child(
     service: &AgenticRunLifecycleService,
 ) -> astra_services::runs::DurableRunRecord {
+    test_delegation_child(service, "test-pattern-delegation").await
+}
+
+async fn test_delegation_child(
+    service: &AgenticRunLifecycleService,
+    delegation_id: &str,
+) -> astra_services::runs::DurableRunRecord {
     let mut children = service
         .run_engine
-        .find_sub_runs("test-user", "test-pattern-delegation")
+        .find_sub_runs("test-user", delegation_id)
         .await
         .unwrap()
         .into_iter();
