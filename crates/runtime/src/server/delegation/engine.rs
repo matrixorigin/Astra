@@ -168,18 +168,41 @@ fn apply_model_slot_constraint(
     thinking: &mut astra_turn_core::thinking_config::ThinkingConfig,
     parent: Option<&astra_turn_core::orchestration_spawn_tool::ParentModelReasoning>,
     slot: &astra_turn_types::DelegationModelSlotConstraint,
-) {
-    if let Some(selection) = &slot.model_selection {
-        execution_profile.model_selection = Some(selection.clone());
+) -> Result<(), String> {
+    use astra_turn_types::{ModelSelection, ModelSelector, RequestedModelPolicy};
+
+    let selection = match &slot.requested_model_policy {
+        Some(RequestedModelPolicy::Fixed {
+            selector: ModelSelector::OfferingId { offering_id },
+        }) => {
+            if slot
+                .model_selection
+                .as_ref()
+                .is_some_and(|selection| selection.offering_id != *offering_id)
+            {
+                return Err("fixed delegated model policy disagrees with its Offering".into());
+            }
+            Some(ModelSelection {
+                offering_id: offering_id.clone(),
+            })
+        }
+        Some(RequestedModelPolicy::Fixed { .. }) if slot.model_selection.is_none() => {
+            return Err("fixed delegated model policy needs an authorized Offering".into());
+        }
+        _ => slot.model_selection.clone(),
+    };
+    if let Some(selection) = selection {
         *thinking = astra_turn_core::orchestration_spawn_tool::resolve_child_thinking(
             None,
-            Some(selection),
+            Some(&selection),
             parent,
         );
+        execution_profile.model_selection = Some(selection);
     }
     if let Some(reasoning) = &slot.reasoning {
         *thinking = reasoning.into();
     }
+    Ok(())
 }
 
 fn inherited_model_slot_constraint(
@@ -233,7 +256,7 @@ fn planned_child_execution(
         .as_ref()
         .and_then(|slot| slot.requested_model_policy.clone());
     if let Some(slot) = slot.as_ref() {
-        apply_model_slot_constraint(&mut execution_profile, &mut thinking, parent, slot);
+        apply_model_slot_constraint(&mut execution_profile, &mut thinking, parent, slot)?;
     }
     request_constraints.delegated_model_requirements = child_requirements;
     Ok((

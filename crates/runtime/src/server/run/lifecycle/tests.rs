@@ -42827,18 +42827,17 @@ async fn exercise_pattern_delegation_parent_model_requirements() {
         command_intent_id: None,
         user_intent_digest: "parent-intent".into(),
     };
+    const CHILD_OFFERING: &str = "model-child-offering";
     let policy = RequestedModelPolicy::Fixed {
         selector: ModelSelector::OfferingId {
-            offering_id: "model-test-model".into(),
+            offering_id: CHILD_OFFERING.into(),
         },
     };
     let requirements = DelegationIntentRequirements::Requirements {
         source: source.clone(),
         requirements: vec![DelegationIntentRequirement {
             requirement_id: "descendant-model-controls".into(),
-            model_selection: Some(ModelSelection {
-                offering_id: "model-test-model".into(),
-            }),
+            model_selection: None,
             requested_model_policy: Some(policy.clone()),
             reasoning: Some(ReasoningRequirement::Off),
             task_scope_quote: None,
@@ -42887,6 +42886,7 @@ async fn exercise_pattern_delegation_parent_model_requirements() {
         assert_eq!(status, StatusCode::OK, "{delegation_id}: {result}");
         assert_eq!(result["status"], "completed", "{delegation_id}: {result}");
         let child = test_delegation_child(&service, delegation_id).await;
+        assert_eq!(child.model_offering_id.as_deref(), Some(CHILD_OFFERING));
         assert_eq!(
             crate::server::run::engine::durable_run_generation_controls(&child)
                 .unwrap()

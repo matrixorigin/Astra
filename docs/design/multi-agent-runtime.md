@@ -163,6 +163,12 @@ descendants remain in the child's admitted state. HTTP requests can narrow
 tool and Skill access. The reserved CLI model-requirement handoff is rejected
 on the HTTP delegation route.
 
+A fixed Offering is admitted by exact ID before a pattern child starts. A
+fixed name requires an authorized Offering resolved during model admission.
+Task-scoped requirements need a validated scope binding from agent or fanout
+tool admission. The HTTP pattern route rejects unbound scopes before creating
+children.
+
 Delegated agents do not inherit unlimited authority. Capabilities are bounded
 by the delegation request, parent authorization, provider availability, and
 runtime policy. A wildcard `read_only` delegation inherits the parent's tool
