@@ -1127,13 +1127,25 @@ impl TranscriptView {
                 let clean = crate::tui::render::line_utils::sanitize_terminal_text(text);
                 lines.extend(clean.split('\n').map(str::to_owned));
             } else if let TranscriptContent::AssistantPreview(preview) = &item.content {
-                lines.extend(
-                    sanitize_lines_for_buffer(
+                // Export only the bounded live preview, but preserve readable
+                // destinations that exist solely in structured terminal markers.
+                let preview_lines =
+                    crate::tui::render::line_utils::sanitize_lines_for_buffer_with_links(
                         preview.body.iter().map(|row| row.line.clone()).collect(),
-                    )
+                    );
+                let visible = preview_lines
                     .iter()
-                    .map(line_plain_text),
-                );
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let readable =
+                    crate::cli::terminal_hyperlinks::text_with_link_destinations(&visible);
+                lines.extend(readable.split('\n').map(str::to_owned));
             } else {
                 lines.extend(item.render(self.width, true).iter().map(line_plain_text));
             }
@@ -3244,6 +3256,39 @@ mod tests {
                 if text == "  Read Astra."
                     && !text.contains('\u{034f}')
                     && !text.contains('\u{fe00}')
+        ));
+    }
+
+    #[test]
+    fn copying_long_autolink_preserves_one_unbroken_url() {
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let url = "https://example.com/long/path/to/file/that/needs/copying";
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta(&format!("<{url}>"));
+        let item =
+            TranscriptItem::assistant_preview(TranscriptItemId::from_widget_id(1), &cell, 24, 0);
+        let mut view = TranscriptView::from_snapshot(TranscriptSnapshot::new(vec![item]), 24, 24);
+        let matching = view
+            .lines
+            .iter()
+            .filter(|line| line_plain_text(line).contains(url))
+            .count();
+        assert_eq!(matching, 1, "the full URL must occupy one logical row");
+        let row = view
+            .lines
+            .iter()
+            .position(|line| line_plain_text(line).contains(url))
+            .expect("autolink row");
+        view.move_cursor_to(row);
+        view.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        let request = view.take_action_request().expect("clipboard action");
+        assert!(matches!(
+            request.action,
+            BottomPaneViewAction::CopyToClipboard { text, .. }
+                if text.trim() == url && !text.contains('\n')
         ));
     }
 

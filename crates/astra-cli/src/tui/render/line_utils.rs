@@ -59,6 +59,33 @@ pub(crate) fn sanitize_terminal_text(text: &str) -> Cow<'_, str> {
     )
 }
 
+/// Sanitize only a bounded tail of an untrusted, potentially large stream.
+/// The lookbehind covers the string-escape scanner's maximum Unicode lookback
+/// plus an encoded link marker, so a sequence crossing the visible tail start
+/// is still removed instead of leaking its printable payload.
+pub(crate) fn sanitize_terminal_text_tail(text: &str, maximum_bytes: usize) -> (String, bool) {
+    const LOOKBEHIND_BYTES: usize = MAX_STRING_ESCAPE_SCAN_CHARS * 4 + 64;
+
+    if maximum_bytes == 0 {
+        return (String::new(), !text.is_empty());
+    }
+    if text.len() <= maximum_bytes {
+        return (sanitize_terminal_text(text).into_owned(), false);
+    }
+    let mut scan_start = text
+        .len()
+        .saturating_sub(maximum_bytes.saturating_add(LOOKBEHIND_BYTES));
+    while !text.is_char_boundary(scan_start) {
+        scan_start += 1;
+    }
+    let sanitized = sanitize_terminal_text(&text[scan_start..]);
+    let mut visible_start = sanitized.len().saturating_sub(maximum_bytes);
+    while !sanitized.is_char_boundary(visible_start) {
+        visible_start += 1;
+    }
+    (sanitized[visible_start..].to_string(), true)
+}
+
 fn sanitize_terminal_controls(text: &str) -> Cow<'_, str> {
     if !text.chars().any(|ch| {
         is_unsafe_terminal_control(ch)
@@ -511,6 +538,25 @@ mod tests {
             .collect::<String>();
         assert_eq!(visible, "  Astra  Astra");
         assert!(!visible.contains("https://example.com"));
+    }
+
+    #[test]
+    fn bounded_terminal_text_tail_handles_large_input_and_cross_window_controls() {
+        let maximum = 8192;
+        let mut source = "x".repeat(1024 * 1024);
+        source.push_str(&"y".repeat(maximum - 10));
+        source.push_str("\x1b]52;c;dGVzdA==\x07");
+        let lease = register_link("file:///tmp/thought.md").expect("test link should fit registry");
+        source.push_str(&mark_link_label(lease.token(), "Astra"));
+        source.push_str("tail");
+
+        let (tail, truncated) = super::sanitize_terminal_text_tail(&source, maximum);
+        assert!(truncated);
+        assert_eq!(tail.len(), maximum);
+        assert!(tail.ends_with("Astratail"), "{tail:?}");
+        assert!(!tail.contains("]52;") && !tail.contains("dGVzdA=="));
+        assert!(!tail.contains('\x1b'));
+        assert!(!tail.contains('\u{034f}') && !tail.contains('\u{fe00}'));
     }
 
     #[test]

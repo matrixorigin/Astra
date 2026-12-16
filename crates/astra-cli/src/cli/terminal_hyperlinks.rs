@@ -316,6 +316,66 @@ pub(crate) fn render_link_markers(text: &str) -> String {
     out
 }
 
+/// Convert structured markers to portable text while keeping their registered
+/// destinations readable. Unlike OSC 8 rendering, this is for exports and
+/// other text artifacts. Autolinks whose visible label is the URI stay bare.
+pub(crate) fn text_with_link_destinations(text: &str) -> String {
+    if !contains_link_marker(text) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    // (token, registered URI, visible label accumulated across lines/spans)
+    let mut active: Option<(u64, Option<String>, String)> = None;
+    while cursor < text.len() {
+        let tail = &text[cursor..];
+        let Some((range, marker)) = parse_link_marker_payload(tail) else {
+            let visible = strip_link_markers(tail);
+            if let Some((_, _, label)) = active.as_mut() {
+                label.push_str(visible.as_ref());
+            }
+            out.push_str(visible.as_ref());
+            break;
+        };
+        let before = strip_link_markers(&tail[..range.start]);
+        if active
+            .as_ref()
+            .is_some_and(|(token, _, _)| *token != marker.token)
+        {
+            append_link_destination(&mut out, &mut active);
+        }
+        if let Some((_, _, label)) = active.as_mut() {
+            label.push_str(before.as_ref());
+        } else {
+            let grapheme =
+                unicode_segmentation::UnicodeSegmentation::graphemes(before.as_ref(), true)
+                    .next_back()
+                    .unwrap_or("");
+            active = Some((marker.token, link_uri(marker.token), grapheme.to_string()));
+        }
+        out.push_str(before.as_ref());
+        cursor += range.end;
+        if marker.close {
+            append_link_destination(&mut out, &mut active);
+        }
+    }
+    // A bounded live preview can end before the closing marker. Export the
+    // destination once rather than silently losing it with the private marker.
+    append_link_destination(&mut out, &mut active);
+    out
+}
+
+fn append_link_destination(out: &mut String, active: &mut Option<(u64, Option<String>, String)>) {
+    let Some((_, Some(uri), label)) = active.take() else {
+        return;
+    };
+    if label != uri {
+        out.push_str(" (");
+        out.push_str(&uri);
+        out.push(')');
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TERMINAL_HYPERLINKS_OVERRIDE: std::cell::Cell<Option<bool>> =
@@ -593,6 +653,22 @@ mod tests {
         assert_eq!(
             rendered,
             "Explain Analyze report ready · \x1b]8;;file:///tmp/report.md\x1b\\Open report\x1b]8;;\x1b\\"
+        );
+    }
+
+    #[test]
+    fn portable_text_restores_destinations_without_duplicating_autolinks() {
+        let lease = register_link("https://example.com").expect("test link should fit registry");
+        let short = format!("Read {}.", mark_link_label(lease.token(), "Astra"));
+        assert_eq!(
+            super::text_with_link_destinations(&short),
+            "Read Astra (https://example.com)."
+        );
+
+        let autolink = mark_link_label(lease.token(), "https://example.com");
+        assert_eq!(
+            super::text_with_link_destinations(&autolink),
+            "https://example.com"
         );
     }
 

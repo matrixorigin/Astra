@@ -927,11 +927,14 @@ fn render_live_thinking(think_partial: &str, width: u16) -> Vec<Line<'static>> {
     // Body preview text: fg dim only — readable but visually subordinate.
     let preview_text = Style::default().fg(theme.dim);
 
-    // Inline thinking is raw model text, not structured Markdown output. Strip
-    // terminal controls and private markers before wrapping so a live preview
-    // cannot borrow a link registered by this or another assistant cell.
-    let think_partial = crate::tui::render::line_utils::sanitize_terminal_text(think_partial);
-    let (preview, truncated) = utf8_tail_window(think_partial.as_ref(), MAX_LIVE_THINK_BYTES);
+    // Inline thinking is raw model text, not structured Markdown output. Clean
+    // only a bounded tail with enough lookbehind for control sequences, avoiding
+    // a full-history rescan on every streaming frame.
+    let (preview, truncated) = crate::tui::render::line_utils::sanitize_terminal_text_tail(
+        think_partial,
+        MAX_LIVE_THINK_BYTES,
+    );
+    let preview = preview.as_str();
 
     // The outer live gutter owns the activity marker. Keeping the inner
     // header marker-free makes its title align with `● Thought` after the

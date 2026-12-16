@@ -1398,6 +1398,22 @@ mod polish_tests {
     }
 
     #[test]
+    fn long_markdown_autolink_is_not_split_by_wrapping() {
+        let url = "https://example.com/long/path/to/file/that/needs/copying";
+        let rows = linked_rows(&format!("<{url}>"), Some(24));
+        assert_eq!(rows.len(), 1, "URL-preserving wrap must keep one row");
+        let visible = rows[0]
+            .line
+            .spans
+            .iter()
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        assert_eq!(visible, url);
+    }
+
+    #[test]
     fn long_markdown_link_keeps_its_label_linked_across_wrapping() {
         let rows = linked_rows(
             "Read [a fairly long Astra documentation link](https://example.com) after wrapping.",
