@@ -352,7 +352,10 @@ impl LegacyFixture {
     }
 
     async fn cleanup(mut self) {
-        self.state.close_database_pools().await;
+        self.state
+            .close_database_pools()
+            .await
+            .expect("drain application database pools");
         self.revocation_task.abort();
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE `{}`",
