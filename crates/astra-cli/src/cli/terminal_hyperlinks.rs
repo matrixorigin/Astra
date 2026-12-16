@@ -93,11 +93,33 @@ pub(crate) fn register_link(uri: &str) -> Option<LinkLease> {
     Some(LinkLease(Arc::new(LinkLeaseInner { token })))
 }
 
+#[cfg(test)]
+thread_local! {
+    static LINK_URI_CLONE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn link_uri_clone_calls_for_test() -> usize {
+    LINK_URI_CLONE_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn link_uri(token: u64) -> Option<String> {
+    #[cfg(test)]
+    LINK_URI_CLONE_CALLS.with(|calls| calls.set(calls.get() + 1));
     link_registry()
         .lock()
         .ok()
         .and_then(|registry| registry.entries.get(&token).cloned())
+}
+
+/// Check lease liveness without cloning the destination. Marker-heavy labels
+/// can perform this check once per grapheme, so cloning a long URI here would
+/// turn one sanitization pass into quadratic allocation.
+fn link_is_registered(token: u64) -> bool {
+    link_registry()
+        .lock()
+        .ok()
+        .is_some_and(|registry| registry.entries.contains_key(&token))
 }
 
 pub(crate) fn osc8_open(uri: &str) -> String {
@@ -172,7 +194,9 @@ pub(crate) fn mark_link_label(token: u64, label: &str) -> String {
 /// Returns the marker and the byte range occupied by its zero-width payload.
 pub(crate) fn parse_link_marker(text: &str) -> Option<(std::ops::Range<usize>, LinkMarker)> {
     let (range, marker) = parse_link_marker_payload(text)?;
-    link_uri(marker.token)?;
+    if !link_is_registered(marker.token) {
+        return None;
+    }
     Some((range, marker))
 }
 
@@ -246,7 +270,7 @@ fn strip_marker_payloads(text: &str, preserve_registered: bool) -> Cow<'_, str> 
             cursor += prefix_offset + LINK_MARKER_PREFIX.len_utf8();
             continue;
         };
-        if preserve_registered && link_uri(marker.token).is_some() {
+        if preserve_registered && link_is_registered(marker.token) {
             out.push_str(&marker_tail[..range.end]);
         }
         cursor += prefix_offset + range.end;
@@ -323,6 +347,20 @@ pub(crate) fn text_with_link_destinations(text: &str) -> String {
     if !contains_link_marker(text) {
         return text.to_string();
     }
+    // Markdown inline styles produce several spans for one logical link, each
+    // with its own open/close flags. Only the final marker for a token ends that
+    // link; adjacent independent links still have different tokens even when
+    // their URI is identical.
+    let mut last_marker_starts = HashMap::new();
+    let mut scan = 0;
+    while scan < text.len() {
+        let Some((range, marker)) = parse_link_marker_payload(&text[scan..]) else {
+            break;
+        };
+        last_marker_starts.insert(marker.token, scan + range.start);
+        scan += range.end;
+    }
+
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     // (token, registered URI, visible label accumulated across lines/spans)
@@ -337,6 +375,7 @@ pub(crate) fn text_with_link_destinations(text: &str) -> String {
             out.push_str(visible.as_ref());
             break;
         };
+        let marker_start = cursor + range.start;
         let before = strip_link_markers(&tail[..range.start]);
         if active
             .as_ref()
@@ -355,7 +394,7 @@ pub(crate) fn text_with_link_destinations(text: &str) -> String {
         }
         out.push_str(before.as_ref());
         cursor += range.end;
-        if marker.close {
+        if marker.close && last_marker_starts.get(&marker.token) == Some(&marker_start) {
             append_link_destination(&mut out, &mut active);
         }
     }
@@ -670,6 +709,17 @@ mod tests {
             super::text_with_link_destinations(&autolink),
             "https://example.com"
         );
+    }
+
+    #[test]
+    fn registered_marker_sanitization_does_not_clone_uri_per_grapheme() {
+        let uri = format!("https://example.com/{}", "x".repeat(4096));
+        let lease = register_link(&uri).expect("test link should fit registry");
+        let marked = mark_link_label(lease.token(), &uri);
+        let before = super::link_uri_clone_calls_for_test();
+        let sanitized = super::strip_unregistered_link_markers(&marked);
+        assert_eq!(super::link_uri_clone_calls_for_test(), before);
+        assert!(super::parse_link_marker(sanitized.as_ref()).is_some());
     }
 
     #[test]

@@ -541,22 +541,45 @@ mod tests {
     }
 
     #[test]
-    fn bounded_terminal_text_tail_handles_large_input_and_cross_window_controls() {
-        let maximum = 8192;
-        let mut source = "x".repeat(1024 * 1024);
-        source.push_str(&"y".repeat(maximum - 10));
-        source.push_str("\x1b]52;c;dGVzdA==\x07");
-        let lease = register_link("file:///tmp/thought.md").expect("test link should fit registry");
-        source.push_str(&mark_link_label(lease.token(), "Astra"));
-        source.push_str("tail");
+    fn bounded_terminal_text_tail_cleans_payloads_crossing_the_visible_start() {
+        const LOOKBEHIND: usize = 256 * 4 + 64;
 
-        let (tail, truncated) = super::sanitize_terminal_text_tail(&source, maximum);
-        assert!(truncated);
-        assert_eq!(tail.len(), maximum);
-        assert!(tail.ends_with("Astratail"), "{tail:?}");
-        assert!(!tail.contains("]52;") && !tail.contains("dGVzdA=="));
-        assert!(!tail.contains('\x1b'));
-        assert!(!tail.contains('\u{034f}') && !tail.contains('\u{fe00}'));
+        let maximum = 8192;
+        let lease = register_link("file:///tmp/thought.md").expect("test link should fit registry");
+        let marked = mark_link_label(lease.token(), "Astra");
+        for (payload, expected_visible) in
+            [("\x1b]52;c;dGVzdA==\x07", ""), (marked.as_str(), "Astra")]
+        {
+            // The payload ends ten bytes after the visible 8192-byte cut. A
+            // wrong implementation that clipped before sanitizing would start
+            // inside its control/marker payload and leak printable bytes.
+            let mut suffix = "界".repeat((maximum - 10) / 3);
+            while suffix.len() < maximum - 10 {
+                suffix.push('x');
+            }
+            let mut source = format!("{}{}", "x".repeat(1024 * 1024), "界".repeat(2048));
+            let payload_start = source.len();
+            source.push_str(payload);
+            source.push_str(&suffix);
+            let visible_start = source.len() - maximum;
+            assert!(visible_start > payload_start);
+            assert!(visible_start < payload_start + payload.len());
+            let scan_start = source.len() - maximum - LOOKBEHIND;
+            assert!(scan_start < payload_start);
+            if expected_visible.is_empty() {
+                assert!(!source.is_char_boundary(scan_start));
+            }
+
+            let (tail, truncated) = super::sanitize_terminal_text_tail(&source, maximum);
+            assert!(truncated);
+            assert!(tail.ends_with(&suffix));
+            assert!(tail.len() <= maximum && maximum - tail.len() < 3);
+            assert!(tail.contains(expected_visible));
+            assert!(!tail.contains("]52;") && !tail.contains("dGVzdA=="));
+            assert!(!tail.contains('\x1b'));
+            assert!(!tail.contains('\u{034f}') && !tail.contains('\u{fe00}'));
+            assert!(!tail.contains('\u{fffd}'));
+        }
     }
 
     #[test]
