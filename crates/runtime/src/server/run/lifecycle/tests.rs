@@ -42521,7 +42521,15 @@ async fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
     );
     assert_eq!(selection["missing"], json!(["mcp__catalog__private"]));
     let result = tools
-        .execute_with_metadata("mcp__catalog__lookup", &json!({}))
+        .execute_invocation_with_metadata(
+            &spawn.run_id,
+            "child-turn",
+            "lookup-call",
+            "mcp__catalog__lookup",
+            &json!({}),
+            None,
+            None,
+        )
         .await;
     assert!(
         result.output.contains("fixture result"),
