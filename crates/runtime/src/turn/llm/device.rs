@@ -848,7 +848,8 @@ pub(super) async fn collect_response(
     usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
     use astra_turn_types::runner_inference::{
-        RunnerInferenceProviderEvent, RunnerInferenceTransportStatus,
+        RunnerInferenceDeliveryEvidence, RunnerInferenceProviderEvent,
+        RunnerInferenceTransportStatus,
     };
 
     let model_name = route.model_name;
@@ -898,7 +899,7 @@ pub(super) async fn collect_response(
         ));
     }
     let has_stream_data = !chunks.is_empty() || response.transport.provider_bytes > 0;
-    let mut stream_evidence = None;
+    let mut stream_evidence = json!({});
     let collected = if chunks.is_empty()
         && response.transport.status != RunnerInferenceTransportStatus::Complete
     {
@@ -956,12 +957,7 @@ pub(super) async fn collect_response(
                         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                 {
                     // The finite custody buffer ending does not prove upstream EOF.
-                    let mut evidence = json!({});
-                    copy_stream_evidence(&mut evidence, &observed);
-                    if evidence.get("stream_delivery").is_some() {
-                        evidence["provider_response_observed"] = true.into();
-                        stream_evidence = Some(evidence);
-                    }
+                    copy_stream_evidence(&mut stream_evidence, &observed);
                 }
                 partial(error)
             }
@@ -1070,16 +1066,20 @@ pub(super) async fn collect_response(
                 response.transport.status
             ),
         );
-        if let Some(evidence) = stream_evidence {
-            error = error.with_details_json(evidence.to_string());
-        } else if is_responses && has_stream_data && response.transport.http_error.is_none() {
-            // A deadline can interrupt the first frame or race a decoded
-            // terminal. Neither case produces a decoder error to copy.
-            error = error.with_details_json(json!({
-                "provider_response_observed": true,
-                "stream_delivery": astra_core::error_kind::StreamDeliveryEvidence::UnverifiedFrame,
-                "stream_before_output": false,
-            }).to_string());
+        // Headers prove a response even if the first byte never arrived.
+        // Only body evidence can imply a buffered or interrupted frame.
+        if response.transport.http_error.is_none()
+            && (response.transport.delivery == RunnerInferenceDeliveryEvidence::ResponseHeaders
+                || has_stream_data
+                || saw_eof)
+        {
+            stream_evidence["provider_response_observed"] = true.into();
+            if is_responses && has_stream_data && stream_evidence.get("stream_delivery").is_none() {
+                stream_evidence["stream_delivery"] =
+                    json!(astra_core::error_kind::StreamDeliveryEvidence::UnverifiedFrame);
+                stream_evidence["stream_before_output"] = false.into();
+            }
+            error = error.with_details_json(stream_evidence.to_string());
         }
         if let Some(evidence) = response.transport.http_error {
             error =
@@ -2390,13 +2390,23 @@ mod tests {
     }
     #[tokio::test]
     async fn runner_stream_evidence_survives_terminal_projection_without_http_status() {
+        use RunnerInferenceDeliveryEvidence::{MayHaveDispatched, ResponseHeaders};
         use RunnerInferenceTransportStatus::{Complete, Deadline, Protocol};
-        for (events, status) in [
-            (vec![], Deadline),
-            (vec![], Protocol),
-            (vec![RunnerInferenceProviderEvent::Eof], Complete),
+        for (events, status, delivery, bytes) in [
+            (vec![], Deadline, MayHaveDispatched, 0),
+            (vec![], Deadline, ResponseHeaders, 0),
+            (vec![], Deadline, ResponseHeaders, 32),
+            (vec![], Protocol, ResponseHeaders, 32),
+            (
+                vec![RunnerInferenceProviderEvent::Eof],
+                Complete,
+                ResponseHeaders,
+                0,
+            ),
         ] {
             let mut input = response(events, status);
+            input.transport.provider_bytes = bytes;
+            input.transport.delivery = delivery;
             input.transport.events_delivered = input.events.len() as u64;
             let error = collect_response(
                 input,
@@ -2410,19 +2420,37 @@ mod tests {
             .await
             .unwrap_err();
             let mut details: Value =
-                serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
-            assert_eq!(details["provider_response_observed"], true);
+                serde_json::from_str(error.details_json.as_deref().unwrap_or("{}")).unwrap();
+            let observed = delivery == ResponseHeaders;
+            assert_eq!(details["provider_response_observed"] == true, observed);
+            let block = if bytes == 0 {
+                "missing_recovery_evidence"
+            } else {
+                "output_or_uncertain_delivery"
+            };
             if error.kind.allows_provider_recovery() {
-                details["recovery_block"] = json!("output_or_uncertain_delivery");
+                details["recovery_block"] = json!(block);
             }
             let error = error.with_details_json(details.to_string());
             let metadata = astra_services::models::ModelErrorMetadata::from_error(&error).unwrap();
             metadata.validate().unwrap();
             let fields = metadata.wire_fields();
-            assert_eq!(fields["stream_delivery"], "unverified_frame");
+            assert_eq!(
+                fields["source"],
+                if observed {
+                    "provider_response"
+                } else {
+                    "provider_recovery"
+                }
+            );
+            if bytes == 0 && status == Deadline {
+                assert!(!fields.contains_key("stream_delivery"));
+            } else {
+                assert_eq!(fields["stream_delivery"], "unverified_frame");
+            }
             assert!(!fields.contains_key("provider_http_status"));
             if status == Deadline {
-                assert_eq!(fields["recovery_block"], "output_or_uncertain_delivery");
+                assert_eq!(fields["recovery_block"], block);
             }
         }
     }

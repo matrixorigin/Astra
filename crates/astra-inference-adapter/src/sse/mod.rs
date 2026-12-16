@@ -42,12 +42,14 @@ fn decode_event(
     // Runner custody retains only the JSON. Check named events before either
     // preview or durable replay can interpret a contradictory tool selection.
     if typed_events && let Some(ParsedSseEvent::Data(value)) = &event {
-        let mut names = block.split(['\r', '\n']).filter_map(|line| {
+        // Each event field replaces the previous name. An empty final
+        // field resets the frame to the default, unnamed event.
+        let name = block.rsplit(['\r', '\n']).find_map(|line| {
             let (field, name) = line.split_once(':').unwrap_or((line, ""));
             (field == "event").then(|| name.strip_prefix(' ').unwrap_or(name))
         });
-        if let Some(name) = names.next()
-            && (name.is_empty() || value["type"].as_str() != Some(name) || names.next().is_some())
+        if let Some(name) = name.filter(|name| !name.is_empty())
+            && value["type"].as_str() != Some(name)
         {
             return Err(SseDecodeError::ConflictingEventName);
         }

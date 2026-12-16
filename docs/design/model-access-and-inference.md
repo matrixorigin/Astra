@@ -600,16 +600,18 @@ If terminal custody is observed but its exact result cannot be verified or read,
 the error reports result-recovery failure and that the provider may have run;
 it does not present the failure as a model-admission rejection.
 
-For Responses, the Runner checks a named SSE event against its JSON type
-before preview or custody. A conflict ends the stream as a protocol error
+For Responses, the Runner checks the effective SSE event name against its
+JSON type before preview or custody. The last `event` field wins and an empty
+value clears the name. A conflict ends the stream as a protocol error
 without delivering the conflicting item. Custody retains decoded events and
 omits original SSE fields and any buffered partial frame. On failure,
 replay preserves observed text and tool selection, but a reasoning-only prefix
 or EOF cannot establish that no output was attempted. The Server reports
 `unverified_frame` when it lacks stronger evidence and skips automatic
 recovery. Observed response bytes or a completed event stream preserve this
-diagnosis in terminal metadata without implying an HTTP status. Live HTTP
-streams retain their original framing checks.
+diagnosis in terminal metadata without implying an HTTP status. Headers alone
+establish that the provider responded, but do not imply a body frame or an
+HTTP status code. Live HTTP streams retain their original framing checks.
 
 Runner protocol 6 carries the optional rolling stream timeout and the current
 host's execution evidence. On HTTP rejection, the Edge sends the status, validated

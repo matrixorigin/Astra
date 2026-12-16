@@ -400,16 +400,38 @@ async fn preflight_cancel_and_expiry_open_no_request() {
 }
 
 #[tokio::test]
-async fn typed_stream_checks_tool_event_names_before_runner_delivery() {
+async fn typed_stream_checks_effective_event_name_before_runner_delivery() {
     let tool = json!({"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","id":"item"}});
-    for (name, expected) in [
+    let completed = json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}});
+    for (fields, event, expected) in [
         (
-            "response.reasoning_summary_text.delta",
+            "event: response.reasoning_summary_text.delta",
+            &tool,
             ExecutionStatus::Protocol,
         ),
-        ("response.output_item.added", ExecutionStatus::Complete),
+        (
+            "event: response.output_item.added",
+            &tool,
+            ExecutionStatus::Complete,
+        ),
+        (
+            "event: response.completed\nevent: response.completed",
+            &completed,
+            ExecutionStatus::Complete,
+        ),
+        (
+            "event: other\r\nevent:response.completed",
+            &completed,
+            ExecutionStatus::Complete,
+        ),
+        (
+            "event: response.completed\nevent: other",
+            &completed,
+            ExecutionStatus::Protocol,
+        ),
+        ("event: other\nevent", &completed, ExecutionStatus::Complete),
     ] {
-        let body = format!("event: {name}\ndata: {tool}\n\n");
+        let body = format!("{fields}\ndata: {event}\n\n");
         let provider = Provider::start(Router::new().route(
             "/",
             post(move || {
@@ -433,8 +455,13 @@ async fn typed_stream_checks_tool_event_names_before_runner_delivery() {
         assert_eq!(terminal.status, expected);
         assert!(terminal.provider_bytes > 0);
         if expected == ExecutionStatus::Complete {
-            assert!(matches!(receiver.try_recv(), Ok(ProviderEvent::Json(value)) if value == tool));
-            assert!(matches!(receiver.try_recv(), Ok(ProviderEvent::Eof)));
+            assert!(
+                matches!(receiver.try_recv(), Ok(ProviderEvent::Json(value)) if &value == event)
+            );
+            if event == &tool {
+                assert!(matches!(receiver.try_recv(), Ok(ProviderEvent::Eof)));
+            }
+            assert!(receiver.try_recv().is_err());
         } else {
             assert_eq!(terminal.events_delivered, 0);
             assert!(receiver.try_recv().is_err());
