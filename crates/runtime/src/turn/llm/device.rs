@@ -852,8 +852,8 @@ pub(super) async fn collect_response(
     };
 
     let model_name = route.model_name;
-    let has_responses_terminal = route.inference_protocol
-        == Some(LlmProviderProtocol::OpenAiResponses)
+    let is_responses = route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses);
+    let has_responses_terminal = is_responses
         && matches!(
             response.events.last(),
             Some(RunnerInferenceProviderEvent::Json(event))
@@ -897,6 +897,7 @@ pub(super) async fn collect_response(
             "Runner response is missing its provider terminal or EOF evidence",
         ));
     }
+    let has_stream_data = !chunks.is_empty() || response.transport.provider_bytes > 0;
     let mut stream_evidence = None;
     let collected = if chunks.is_empty()
         && response.transport.status != RunnerInferenceTransportStatus::Complete
@@ -911,12 +912,12 @@ pub(super) async fn collect_response(
         // bounded local budget so an expired invocation clock or late user
         // cancellation cannot erase provider facts that already exist.
         let decode_started = Instant::now();
-        let decoded = if route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses) {
+        let decoded = if is_responses {
             responses::collect_stream(
                 futures_util::stream::iter(chunks),
                 None,
                 &route,
-                false,
+                responses::StreamSource::RunnerEvents,
                 authorized_tool_names,
                 LlmCancel::None,
                 stream_callback,
@@ -1071,6 +1072,13 @@ pub(super) async fn collect_response(
         );
         if let Some(evidence) = stream_evidence {
             error = error.with_details_json(evidence.to_string());
+        } else if is_responses && has_stream_data {
+            // A deadline can interrupt the first frame or race a decoded
+            // terminal. Neither case produces a decoder error to copy.
+            error = error.with_details_json(json!({
+                "stream_delivery": astra_core::error_kind::StreamDeliveryEvidence::UnverifiedFrame,
+                "stream_before_output": false,
+            }).to_string());
         }
         if let Some(evidence) = response.transport.http_error {
             error =
@@ -2379,6 +2387,59 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind, astra_core::ErrorKind::ContractViolation);
     }
+    #[tokio::test]
+    async fn runner_replay_cannot_prove_original_frame_boundaries() {
+        use RunnerInferenceTransportStatus::{Complete, Deadline};
+        use astra_core::sse_blocks::{SseBlankLineUtf8Buf, SseJsonEvent, validated_sse_event};
+
+        let reasoning =
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\n";
+        for (raw, status, kind) in [
+            (
+                format!("{reasoning}data: {{\"type\":\"response.output_item.added\""),
+                Deadline,
+                astra_core::ErrorKind::ProviderDeadline,
+            ),
+            (
+                format!("event: response.output_text.delta\n{reasoning}"),
+                Complete,
+                astra_core::ErrorKind::StreamTransport,
+            ),
+        ] {
+            // Use the Runner's framing primitives. Both inputs retain exactly
+            // the same JSON, even though one also has a transport EOF.
+            let mut frames = SseBlankLineUtf8Buf::new();
+            let mut bytes = raw.as_bytes();
+            let block = frames.next_frame(&mut bytes, None).unwrap().unwrap();
+            let Some(SseJsonEvent::Data(event)) = validated_sse_event(&block).unwrap() else {
+                panic!("expected reasoning event");
+            };
+            assert!(frames.next_frame(&mut bytes, None).unwrap().is_none());
+            assert_eq!(frames.buffered_bytes() > 0, status == Deadline);
+            let mut events = vec![RunnerInferenceProviderEvent::Json(event)];
+            if status == Complete {
+                events.push(RunnerInferenceProviderEvent::Eof);
+            }
+            let error = collect_response(
+                response(events, status),
+                route(),
+                Instant::now(),
+                &HashSet::new(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind, kind);
+            let details: Value =
+                serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["partial_reasoning"], "thinking");
+            assert_eq!(details["stream_before_output"], false);
+            assert_eq!(details["stream_delivery"], "unverified_frame");
+        }
+    }
+
     #[tokio::test]
     async fn runner_deadline_preserves_unfinished_tool_selection_after_reasoning() {
         let input = response(

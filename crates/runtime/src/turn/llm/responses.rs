@@ -893,14 +893,19 @@ pub(super) async fn collect(
     lease: Option<&astra_services::chatgpt::CredentialLease>,
     usage_observer: Option<(&dyn super::ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, StreamCollectError> {
-    let gateway_error_contract = response
+    let source = if response
         .headers()
-        .contains_key(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER);
+        .contains_key(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER)
+    {
+        StreamSource::GatewayHttp
+    } else {
+        StreamSource::Http
+    };
     collect_stream(
         response.bytes_stream(),
         request_id,
         route,
-        gateway_error_contract,
+        source,
         names,
         cancel,
         callback,
@@ -912,6 +917,12 @@ pub(super) async fn collect(
     .await
 }
 
+pub(super) enum StreamSource {
+    Http,
+    GatewayHttp,
+    RunnerEvents,
+}
+
 /// Both a live Server response and authenticated device custody use this
 /// codec and the same tool admission, continuation and usage rules.
 #[allow(clippy::too_many_arguments)]
@@ -919,7 +930,7 @@ pub(super) async fn collect_stream(
     stream: impl futures_util::Stream<Item = Result<axum::body::Bytes, reqwest::Error>> + Unpin,
     request_id: Option<&str>,
     route: &LlmExecutionRoute<'_>,
-    gateway_error_contract: bool,
+    source: StreamSource,
     names: &HashSet<String>,
     cancel: LlmCancel<'_>,
     mut callback: Option<&mut LlmStreamCallback<'_>>,
@@ -931,7 +942,7 @@ pub(super) async fn collect_stream(
     let binding = route.subscription;
     let direct_provider = binding.is_none()
         && !uses_moi_model_gateway_error_contract(route.header_overrides)
-        && !gateway_error_contract;
+        && !matches!(source, StreamSource::GatewayHttp);
     let scope = binding
         .map(|credential| credential.connection_id())
         .or(route.response_scope)
@@ -1177,9 +1188,12 @@ pub(super) async fn collect_stream(
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
         .filter(Value::is_object)
     {
-        // A torn frame or a codec failure cannot prove absence of output.
+        // Runner custody retains JSON events, not SSE fields or a buffered
+        // partial frame. Even a genuine EOF cannot verify the original framing.
+        // Keep positive observations (e.g. tool selection) on either path.
         if delivery.before_output()
-            && (frames.buffered_bytes() != 0
+            && (matches!(source, StreamSource::RunnerEvents)
+                || frames.buffered_bytes() != 0
                 || (failure.kind == astra_core::ErrorKind::StreamTransport
                     && !matches!(
                         details["code"].as_str(),
