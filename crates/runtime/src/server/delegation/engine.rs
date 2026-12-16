@@ -65,6 +65,7 @@ use crate::orchestration::spawner::{
     SpawnRunResult, SpawnedAgentState, project_subrun_status_to_spawn,
 };
 use crate::server::run::engine::{RunEngine, RunExecutionAuthority};
+use crate::server::runtime_mcp::RuntimeMcpBundle;
 use astra_messaging::router::AgentMailboxRouter;
 use astra_messaging::router::MailboxLifetime;
 use astra_prompts::coordination_prompts;
@@ -1198,6 +1199,10 @@ impl ExecutionOwnerGenerationSink {
             .send_replace(ExecutionOwnerGenerationPublication::Acquired(generation));
     }
 
+    pub(crate) fn owns_generation(&self, generation: u64) -> bool {
+        *self.state.borrow() == ExecutionOwnerGenerationPublication::Acquired(generation)
+    }
+
     pub fn guard(self: &Arc<Self>) -> ExecutionOwnerGenerationGuard {
         ExecutionOwnerGenerationGuard {
             sink: Arc::clone(self),
@@ -1253,6 +1258,12 @@ impl Drop for ExecutionOwnerGenerationGuard {
     }
 }
 
+/// Process-local MCP admission frozen from the exact live parent generation.
+pub struct AdmittedParentMcp {
+    pub(crate) bundle: Arc<RuntimeMcpBundle>,
+    pub(crate) constraints: RequestConstraints,
+}
+
 /// Configuration for a sub-run spawned by delegation.
 pub struct SubRunConfig {
     /// Execution-owned delegation restriction retained through admission and recovery.
@@ -1295,6 +1306,9 @@ pub struct SubRunConfig {
     /// Short-lived execution material inherited from the admitted parent run.
     /// It is sideband state and is never serialized into delegation context.
     pub admitted_model_execution: Option<AdmittedModelExecution>,
+    /// Parent-admitted request MCP binding, including private transport state.
+    /// It travels with this invocation and never enters durable or prompt context.
+    pub(crate) request_mcp: Option<Arc<RuntimeMcpBundle>>,
     /// Exact child route prepared before the durable run was created.
     pub prepared_model: Option<PreparedSubRunModel>,
     /// Original requested policy, separate from the resolved Offering.
@@ -2909,9 +2923,10 @@ impl DelegationEngine {
         >,
         live_event_sink: Option<astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
-        if self.spawner.is_none() {
-            return Err("delegation execution requires its session-owned child supervisor".into());
-        }
+        let spawner = self
+            .spawner
+            .as_ref()
+            .ok_or("delegation execution requires its session-owned child supervisor")?;
         request
             .context
             .remove(crate::server::delegation::FORWARD_HEADERS_CONTEXT_KEY);
@@ -2979,6 +2994,19 @@ impl DelegationEngine {
             )?;
         parent_delegation_authority.require_delegation()?;
         self.validate(&request, source_agent_id).await?;
+        let admitted_mcp = match spawner.executor_for_admitted_child() {
+            Some(executor) => executor.admitted_parent_mcp(&parent_run).await,
+            None => None,
+        };
+        let request_mcp = admitted_mcp.map(|admitted| {
+            // Model and HTTP delegation requests can narrow these lanes.
+            // The live parent's admission is their upper bound.
+            let mut ceiling = admitted.constraints;
+            ceiling.delegated_model_requirements =
+                request_constraints.delegated_model_requirements.clone();
+            request_constraints.restrict_to(ceiling);
+            admitted.bundle
+        });
         // The parent lookup is already required for delegation admission. Use
         // its immutable start event as the provider-scope authority and pass
         // the result through the existing typed child context. This keeps
@@ -3077,6 +3105,7 @@ impl DelegationEngine {
                     admitted_model_execution.as_ref(),
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
+                    request_mcp.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
@@ -3099,6 +3128,7 @@ impl DelegationEngine {
                     admitted_model_execution.as_ref(),
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
+                    request_mcp.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
@@ -3123,6 +3153,7 @@ impl DelegationEngine {
                     admitted_model_execution.as_ref(),
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
+                    request_mcp.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
@@ -3517,6 +3548,7 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
+        request_mcp: Option<&Arc<RuntimeMcpBundle>>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
@@ -3806,6 +3838,7 @@ impl DelegationEngine {
                 context: Self::child_task_context(request),
                 forward_headers: forward_headers.clone(),
                 admitted_model_execution: admitted_model_execution.cloned(),
+                request_mcp: request_mcp.cloned(),
                 prepared_model: prepared_model.clone(),
                 requested_model_policy,
                 thinking: thinking.clone(),
@@ -3929,6 +3962,7 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
+        request_mcp: Option<&Arc<RuntimeMcpBundle>>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
@@ -4232,6 +4266,7 @@ impl DelegationEngine {
                 context: Self::child_task_context(request),
                 forward_headers: forward_headers.clone(),
                 admitted_model_execution: admitted_model_execution.cloned(),
+                request_mcp: request_mcp.cloned(),
                 prepared_model: prepared_model.clone(),
                 requested_model_policy: requested_model_policy.clone(),
                 thinking: thinking.clone(),
@@ -4308,6 +4343,7 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
+        request_mcp: Option<&Arc<RuntimeMcpBundle>>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
@@ -4612,6 +4648,7 @@ impl DelegationEngine {
                 context: fork_context,
                 forward_headers: forward_headers.clone(),
                 admitted_model_execution: admitted_model_execution.cloned(),
+                request_mcp: request_mcp.cloned(),
                 prepared_model,
                 requested_model_policy: None,
                 thinking: thinking.clone(),

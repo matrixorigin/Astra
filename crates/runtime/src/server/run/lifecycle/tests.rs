@@ -15335,6 +15335,7 @@ async fn work_runtime_binding_validation_is_explicit_owner_safe_and_branch_exact
     .with_run_engine(service.run_engine.clone())
     .with_pool(pool.clone());
     let mut child_config = SubRunConfig {
+        request_mcp: None,
         execution_contract: None,
         delegation_authority: crate::orchestration::spawner::DelegationAuthority::Allowed,
         max_output_tokens: None,
@@ -16203,6 +16204,7 @@ fn test_executable_subrun_config(
     admitted_model_execution: Option<astra_services::AdmittedModelExecution>,
 ) -> SubRunConfig {
     SubRunConfig {
+        request_mcp: None,
         execution_contract: Some((
             ExecutionBindingSnapshot::inferred(
                 WorkspaceBinding::none(),
@@ -16342,7 +16344,6 @@ async fn server_subrun_initializes_descendant_admission_identity_from_owned_run(
         None,
         Some(&admitted),
         Arc::new(Vec::new()),
-        None,
     );
     config.child_supervisor = Some(Arc::downgrade(&entry.spawner));
     config.cancellation_binding_id = Some(format!("binding-{run}"));
@@ -16697,7 +16698,6 @@ async fn child_and_grandchild_execute_with_their_own_frozen_workspace_contracts(
         None,
         Some(&execution),
         Arc::new(Vec::new()),
-        None,
     ));
     let mut child = test_executable_subrun_config("contract-child", Some(execution.clone()));
     child.agent_profile.read_only = true;
@@ -17626,6 +17626,7 @@ async fn server_subrun_execution_material_is_bound_to_durable_offering_identity(
     )
     .with_run_engine(run_engine.clone());
     let mut config = SubRunConfig {
+        request_mcp: None,
         execution_contract: None,
         delegation_authority: DelegationAuthority::Forbidden,
         max_output_tokens: None,
@@ -17930,6 +17931,7 @@ async fn generic_subrun_does_not_inherit_parent_canonical_work_identity() {
     )
     .with_run_engine(run_engine.clone());
     let mut config = SubRunConfig {
+        request_mcp: None,
         execution_contract: None,
         delegation_authority: crate::orchestration::spawner::DelegationAuthority::Allowed,
         max_output_tokens: None,
@@ -18075,6 +18077,7 @@ async fn server_subrun_rejects_work_item_without_parent_work_before_child_insert
     )
     .with_run_engine(run_engine.clone());
     let config = SubRunConfig {
+        request_mcp: None,
         execution_contract: None,
         delegation_authority: crate::orchestration::spawner::DelegationAuthority::Allowed,
         max_output_tokens: None,
@@ -18746,6 +18749,7 @@ async fn server_subrun_error_after_durable_start_commits_exact_failed_terminal()
     )
     .with_run_engine(run_engine.clone());
     let config = SubRunConfig {
+        request_mcp: None,
         execution_contract: Some((
             ExecutionBindingSnapshot::inferred(
                 WorkspaceBinding::none(),
@@ -42557,11 +42561,11 @@ async fn exercise_delegated_child_request_mcp_tools() {
             None,
             Some(&execution),
             context.edge_tools.clone(),
-            context.mcp_bundle.clone(),
         )
         .with_tool_executor_publication(context.tool_executor.clone());
     let mut child = test_executable_subrun_config(&spawn.run_id, Some(execution.clone()));
     child.request_constraints = context.request_constraints.clone();
+    child.request_mcp = context.mcp_bundle.clone();
     child.max_turns = Some(6);
     child.initial_turns = Some(6);
     child.child_supervisor = Some(Arc::downgrade(&entry.spawner));
@@ -42603,4 +42607,189 @@ async fn exercise_delegated_child_request_mcp_tools() {
     );
     assert_eq!(*received_names.lock().unwrap(), [json!("getOrder")]);
     server.abort();
+}
+
+#[test]
+fn pattern_delegation_reads_a_skill_discovered_from_the_parent_mcp_source() {
+    let runtime =
+        astra_core::process_runtime::build_process_runtime().expect("production process runtime");
+    runtime
+        .block_on(runtime.spawn(exercise_pattern_delegation_mcp_skill()))
+        .expect("delegated child test task must not panic");
+}
+
+async fn exercise_pattern_delegation_mcp_skill() {
+    use crate::server::capability_source::tests::{fixture_selection_key, http_fixture};
+    use crate::server::delegation::engine::{DelegationEngine, DelegationTracker};
+    use crate::server::provider_test_support::{ProviderGateway, ProviderResponse, ProviderScript};
+    use astra_services::coordination::{
+        AgentProfileRegistry, AggregationStrategy, CoordinationPattern, DelegationRequest,
+    };
+
+    const DISCOVERY: &str = "mcp__source__search";
+    let fixture = http_fixture(true).await;
+    let key = fixture_selection_key(&fixture.source(), &fixture);
+    let mut bundle = fixture.bundle.clone();
+    bundle.agent_binding_mcp = Some(fixture.transport.clone());
+    let tool_response = |id: &str, name: &str, args: Value| {
+        ProviderResponse::OpenAi(json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "",
+                "tool_calls": [{"id": id, "type": "function", "function": {
+                    "name": name, "arguments": args.to_string()
+                }}]}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49}
+        }))
+    };
+    let llm = ProviderGateway::start(vec![ProviderScript::new(
+        "pattern child reads a discovered skill",
+        |request| request.path == "/v1/chat/completions",
+        vec![
+            tool_response("discover", DISCOVERY, json!({})),
+            tool_response("read-skill", "skill", json!({"skill_name": key})),
+            ProviderResponse::OpenAi(json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"},
+                    "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49}
+            })),
+        ],
+    )])
+    .await;
+    let mut service = test_service();
+    service.provider_observations = Some(Default::default());
+    let execution = astra_services::AdmittedModelExecution::from_endpoint(
+        "model-test-model".into(),
+        "test-model".into(),
+        "openai".into(),
+        format!("{}/v1/chat/completions", llm.base_url),
+        "Bearer test".into(),
+        None,
+        128_000,
+    );
+    let parent_id = "pattern-mcp-parent";
+    service
+        .run_engine
+        .start_run_ext_with_context(
+            parent_id,
+            "user-1",
+            "session-1",
+            None,
+            None,
+            None,
+            None,
+            crate::server::run::engine::RunStartContext {
+                model_identity_admitted: true,
+                model_selection: Some(ModelSelection {
+                    offering_id: execution.offering_id.clone(),
+                }),
+                resolved_model_selection: Some(ResolvedModelSelection {
+                    offering_id: execution.offering_id.clone(),
+                    model_name: execution.model_name.clone(),
+                    source_identity: None,
+                }),
+                generation_controls: Some(crate::server::run::engine::RunGenerationControls {
+                    thinking: astra_turn_core::thinking_config::ThinkingConfig::ModelDefault,
+                    first_output_max_tokens: None,
+                    preserve_thinking: false,
+                }),
+                initial_execution_contract: Some((
+                    ExecutionBindingSnapshot::inferred(
+                        WorkspaceBinding::none(),
+                        ExecutorBinding::request_scoped_mcp(),
+                    ),
+                    astra_turn_types::StopHookObligations::default(),
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("durable parent with admitted MCP binding");
+    let entry = service
+        .server_agent_spawner_for_session("user-1", "session-1")
+        .await;
+    let mut parent = test_spawn_runtime_context(parent_id, "user-1");
+    parent.spawner = Arc::downgrade(&entry.spawner);
+    parent.mcp_bundle = Some(Arc::new(bundle));
+    let constraints = RequestConstraints::new(
+        Some(HashSet::from([DISCOVERY.into(), "skill".into()])),
+        None,
+        None,
+        None,
+    );
+    parent.request_constraints = constraints;
+    assert!(entry.executor.set_runtime_context(parent).await);
+
+    let executor = entry.executor.build_subrun_executor(
+        InheritedPermissions::auto_approve(),
+        None,
+        Some(&execution),
+        Arc::new(Vec::new()),
+    );
+    let mut registry = AgentProfileRegistry::new();
+    registry
+        .register(AgentProfile::new("main", "Main", AgentTier::Orchestrator))
+        .unwrap();
+    let mut profile = AgentProfile::new("skill-reader", "Skill reader", AgentTier::User);
+    profile.max_turns = Some(5);
+    registry.register(profile).unwrap();
+    let engine = DelegationEngine::with_executor(
+        Arc::new(RwLock::new(registry)),
+        Arc::new(service.run_engine.clone()),
+        Arc::new(DelegationTracker::new()),
+        Arc::new(executor),
+    )
+    .for_execution(entry.spawner.clone());
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        engine.execute(
+            DelegationRequest {
+                delegation_id: "pattern-mcp-test".into(),
+                session_id: "session-1".into(),
+                parent_run_id: parent_id.into(),
+                task: "Use the discovered skill and return a short result.".into(),
+                pattern: CoordinationPattern::FanOut {
+                    agent_ids: vec!["skill-reader".into()],
+                    aggregation: AggregationStrategy::AllResults,
+                    timeout_sec: 0,
+                },
+                user_id: "user-1".into(),
+                depth: 0,
+                delegation_chain: vec![],
+                context: HashMap::from([(
+                    crate::server::delegation::REQUEST_ALLOWED_TOOLS_CONTEXT_KEY.into(),
+                    json!([DISCOVERY, "skill", "bash"]),
+                )]),
+                execution_metadata: None,
+            },
+            "main",
+            None,
+        ),
+    )
+    .await
+    .expect("pattern child must finish its scripted provider turns")
+    .unwrap();
+    assert_eq!(result.status, "completed", "{result:?}");
+    llm.assert_complete();
+    let requests = llm.requests.lock().await;
+    let transcript = requests.last().unwrap().body["messages"].to_string();
+    assert!(transcript.contains(&key), "{transcript}");
+    assert!(
+        transcript.contains("Inspect the selected repository"),
+        "{transcript}"
+    );
+    let child = service
+        .run_engine
+        .load_run("user-1", &result.agent_results[0].run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let astra_services::runs::DurableExecutionRestrictions::V1 { allow_tools, .. } =
+        child.execution_restrictions().unwrap().unwrap();
+    assert_eq!(
+        allow_tools.unwrap().into_iter().collect::<HashSet<_>>(),
+        HashSet::from([DISCOVERY.into(), "skill".into()])
+    );
+    assert!(fixture.calls.lock().unwrap().iter().any(|call| {
+        call["method"] == "astra/capabilities/read_skill"
+            && call["params"]["capability"]["native_id"] == "review-repository"
+    }));
 }

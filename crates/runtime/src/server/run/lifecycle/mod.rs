@@ -4139,6 +4139,24 @@ fn apply_normalized_skill_allowlist(
     )
 }
 
+fn apply_capability_source_skill_policy(
+    base: Option<Arc<dyn crate::turn::skill_tool::SkillResolver>>,
+    source: Option<Arc<super::super::capability_source::CapabilitySourceRuntime>>,
+    request_constraints: &RequestConstraints,
+) -> Result<Option<Arc<dyn crate::turn::skill_tool::SkillResolver>>, String> {
+    let resolver: Option<Arc<dyn crate::turn::skill_tool::SkillResolver>> = match source {
+        Some(source) => Some(Arc::new(
+            super::super::capability_source::CapabilitySourceSkillResolver {
+                source,
+                base,
+                policy: request_constraints.skill_surfacing_policy(),
+            },
+        )),
+        None => base,
+    };
+    apply_normalized_skill_allowlist(resolver, request_constraints)
+}
+
 /// Build a server-side skill executor that supports both Inline and Fork
 /// execution contexts via [`SkillExecutionRouter`].
 fn build_server_skill_executor(
@@ -11427,19 +11445,12 @@ impl AgenticRunLifecycleService {
             ));
         }
         let capability_source = bundle.new_capability_source(self.run_engine.store().clone());
-        let resolver: Option<Arc<dyn crate::turn::skill_tool::SkillResolver>> =
-            match capability_source.clone() {
-                Some(source) => Some(Arc::new(
-                    super::super::capability_source::CapabilitySourceSkillResolver {
-                        source,
-                        base: prepared_skills.resolver,
-                        policy: request_constraints.skill_surfacing_policy(),
-                    },
-                )),
-                None => prepared_skills.resolver,
-            };
-        let skill_resolver = apply_normalized_skill_allowlist(resolver, request_constraints)
-            .map_err(|detail| error_response(StatusCode::BAD_REQUEST, detail))?;
+        let skill_resolver = apply_capability_source_skill_policy(
+            prepared_skills.resolver,
+            capability_source.clone(),
+            request_constraints,
+        )
+        .map_err(|detail| error_response(StatusCode::BAD_REQUEST, detail))?;
         let visible_skill_names = skill_resolver
             .as_ref()
             .map(|resolver| {
@@ -19909,7 +19920,7 @@ impl AgenticRunLifecycleService {
 // ─── Sub-Run Executor ───────────────────────────────────────────────────────
 
 use crate::server::delegation::engine::{
-    ExecutionOwnerGenerationGuard, ExecutionOwnerGenerationPublication,
+    AdmittedParentMcp, ExecutionOwnerGenerationGuard, ExecutionOwnerGenerationPublication,
     ExecutionOwnerGenerationSink, SubRunConfig, SubRunExecutor,
 };
 
@@ -20861,14 +20872,12 @@ impl ServerSpawnAgentExecutor {
         client_tool_delivery_tx: Option<ClientToolDeliverySender>,
         admitted_model_execution: Option<&astra_services::AdmittedModelExecution>,
         edge_tools: Arc<Vec<Value>>,
-        mcp_bundle: Option<Arc<runtime_mcp::RuntimeMcpBundle>>,
     ) -> ServerSubRunExecutor {
         let mut executor = ServerSubRunExecutor::new(
             self.matrixone.clone(),
             Arc::clone(&self.encryptor),
             Arc::clone(&self.edge_callback_ledger),
         );
-        executor.mcp_bundle = mcp_bundle;
         executor = executor.with_workspace_capacity(
             self.workspace_provider.clone(),
             self.workspace_record_store.clone(),
@@ -22397,6 +22406,37 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
         Ok(())
     }
 
+    async fn admitted_parent_mcp(
+        &self,
+        parent: &astra_services::runs::DurableRunRecord,
+    ) -> Option<AdmittedParentMcp> {
+        if astra_services::runs::durable_run_status_is_terminal(&parent.status) {
+            return None;
+        }
+        let registry = self.runtime_context_registry.read().await;
+        let context = registry
+            .current_context_id_by_run
+            .get(&parent.run_id)
+            .and_then(|id| registry.contexts_by_id.get(id))?;
+        if context.user_id != parent.user_id
+            || context.session_id != parent.session_id
+            || !context
+                .execution_owner_generation
+                .owns_generation(parent.run_generation)
+            || context.publication_capability.is_closed()
+            || context
+                .cancel_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+        {
+            return None;
+        }
+        Some(AdmittedParentMcp {
+            bundle: context.mcp_bundle.clone()?,
+            constraints: context.request_constraints.clone(),
+        })
+    }
+
     async fn bind_admitted_child_runtime(
         &self,
         config: &SubRunConfig,
@@ -22449,7 +22489,7 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
             admitted_model_execution: Some(execution.clone()),
             interaction_mode: config.interaction_mode,
             edge_tools: Arc::new(Vec::new()),
-            mcp_bundle: None,
+            mcp_bundle: config.request_mcp.clone(),
             request_constraints: config.request_constraints.clone(),
             execution_contract: config.execution_contract.clone(),
             execution_metadata: config.execution_metadata.clone(),
@@ -23207,6 +23247,7 @@ impl ServerSpawnAgentExecutor {
             context: subrun_context,
             forward_headers: context.forward_headers.clone(),
             admitted_model_execution: admitted_model_execution.clone(),
+            request_mcp: child_runtime_context.mcp_bundle.clone(),
             prepared_model: None,
             requested_model_policy: config.requested_model_policy.clone(),
             thinking: config.thinking.clone(),
@@ -23238,7 +23279,6 @@ impl ServerSpawnAgentExecutor {
                 config.client_tool_delivery_tx.clone(),
                 admitted_model_execution.as_ref(),
                 child_runtime_context.edge_tools.clone(),
-                child_runtime_context.mcp_bundle.clone(),
             )
             .with_provider_scope_bound(context.provider_run_owner.is_some())
             .with_tool_executor_publication(Arc::clone(&child_runtime_context.tool_executor))
@@ -23408,7 +23448,6 @@ pub struct ServerSubRunExecutor {
     /// Parent-admitted request-scoped schemas. The child's request constraints
     /// narrow this catalog before it reaches the model.
     edge_tools: Arc<Vec<Value>>,
-    mcp_bundle: Option<Arc<runtime_mcp::RuntimeMcpBundle>>,
     /// Shared ToolExecutionService so executors share the same disabled_tool_offers set.
     pub tool_execution_service: Option<ToolExecutionService>,
 }
@@ -23501,7 +23540,6 @@ impl ServerSubRunExecutor {
             inherited_permissions: InheritedPermissions::auto_approve(),
             client_tool_delivery_tx: None,
             edge_tools: Arc::new(Vec::new()),
-            mcp_bundle: None,
             tool_execution_service: None,
         }
     }
@@ -26078,7 +26116,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
         let mut host = builder.build();
         // A child has its own tool catalog. Limit discovery as well as execution:
         // tool_search reads the executor's schema pool independently of the host.
-        let child_mcp = self.mcp_bundle.as_ref()
+        let child_mcp = config.request_mcp.as_ref()
             .filter(|_| self.native_execution.is_none())
             .map(|bundle| {
                 let allowed = config.request_constraints.allowed_tools.as_ref();
@@ -26169,9 +26207,15 @@ impl SubRunExecutor for ServerSubRunExecutor {
         let server_skill_resolver =
             build_server_skill_resolver(self.skill_service.clone(), &config.user_id, config.request_constraints.allowed_skills.as_ref()).await;
         let skill_registry = server_skill_resolver.registry;
-        let raw_skill_resolver = server_skill_resolver.resolver;
-        let skill_resolver =
-            apply_normalized_skill_allowlist(raw_skill_resolver, &config.request_constraints)?;
+        let child_capability_source =
+            child_mcp.as_ref().zip(self.run_engine.as_ref()).and_then(|((bundle, _), engine)| {
+                bundle.new_capability_source(engine.store().clone())
+            });
+        let skill_resolver = apply_capability_source_skill_policy(
+            server_skill_resolver.resolver,
+            child_capability_source.clone(),
+            &config.request_constraints,
+        )?;
 
         // Sub-agent / delegation path: model comes from the agent profile
         // override, not a request field.
@@ -26425,8 +26469,7 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 executor.set_execution_binding_snapshot(snapshot);
             }
             if let Some((bundle, schemas)) = child_mcp {
-                let source = bundle.new_capability_source(engine.store().clone());
-                bundle.install_on_executor(&mut executor, schemas, source);
+                bundle.install_on_executor(&mut executor, schemas, child_capability_source);
                 executor.set_provider_policy_index(bundle.provider_policy_index.clone());
                 configure_runtime_semantic_read_cache(&mut executor, Some(bundle));
             }

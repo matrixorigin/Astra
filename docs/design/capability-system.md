@@ -214,6 +214,10 @@ MCP is a provider type, not a separate tool universe.
 - Canonical namespaced MCP aliases are case-sensitive in selection, allowlist
   intersection, and dispatch. Each delegated run can use only aliases admitted
   by both the parent and the child tool scopes.
+- Server spawn and pattern delegation inherit the request MCP binding from the
+  admitted parent execution. The binding stays in process while each child
+  owns its own discovery selections. The child's Skill resolver uses those
+  selections and applies its Skill policy before loading selected content.
 - MCP discovery failures should be observable degraded states.
 - Lock contention or transient discovery should not silently look like permanent tool absence.
 - MCP write tools obey plan and permission policy.
