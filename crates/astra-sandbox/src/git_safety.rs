@@ -246,16 +246,10 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
     match sub.as_str() {
         "push" if has("-f") || has("--force") || option("--force-with-lease") => {
             violations.push(V::ForcePush);
-            for branch in args.iter().filter(|a| !a.starts_with('-')) {
-                if matches!(
-                    branch.rsplit('/').next(),
-                    Some("main" | "master" | "develop" | "production" | "staging")
-                ) {
-                    violations.push(V::ForcePushProtectedBranch {
-                        branch: branch.clone(),
-                    });
-                    break;
-                }
+            if let Some(branch) = protected_push_target(&args, words.as_slice()) {
+                violations.push(V::ForcePushProtectedBranch {
+                    branch: branch.to_owned(),
+                });
             }
         }
         "commit" if has("--amend") => violations.push(V::CommitAmend),
@@ -289,6 +283,24 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
         "bisect" if has("run") => violations.push(V::BisectRun),
         _ => {}
     }
+}
+
+fn protected_push_target<'a>(
+    options_and_operands: &'a [String],
+    trailing_operands: &'a [CommandWord],
+) -> Option<&'a str> {
+    // The option terminator leaves the rest of argv available as operands.
+    options_and_operands
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.starts_with('-'))
+        .chain(trailing_operands.iter().map(CommandWord::risk_text))
+        .find(|branch| {
+            matches!(
+                branch.rsplit('/').next(),
+                Some("main" | "master" | "develop" | "production" | "staging")
+            )
+        })
 }
 
 fn short_git_flag_contains(word: &str, flag: char) -> bool {
@@ -470,6 +482,18 @@ EOF
                 "false positive for {cmd}: {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn protected_push_targets_include_operands_after_options() {
+        let origin = CommandWord::Literal("origin".into());
+        let feature = CommandWord::Literal("refs/heads/feature/docs".into());
+        let protected = CommandWord::Literal("refs/heads/main".into());
+        assert_eq!(
+            protected_push_target(&[], &[origin.clone(), protected]),
+            Some("refs/heads/main"),
+        );
+        assert_eq!(protected_push_target(&[], &[origin, feature]), None);
     }
 
     #[test]
