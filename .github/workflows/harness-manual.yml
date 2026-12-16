@@ -216,7 +216,11 @@ jobs:
               fi
             fi
             printf 'failure_stage=model-load\nexit_code=%s\nerror_code=%s\n' "$code" "$failure" >> "$GITHUB_OUTPUT"
-            echo "::error::Harness model setup failed at model-load ($failure, exit $code)."
+            if [[ "$failure" == model_probe_quota_exhausted ]]; then
+              echo "::error::Harness model setup failed at model-load ($failure, exit $code). Check the CI provider account's balance and billing limits before rerunning."
+            else
+              echo "::error::Harness model setup failed at model-load ($failure, exit $code)."
+            fi
             exit "$code"
           fi
 

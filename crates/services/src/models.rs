@@ -6572,7 +6572,9 @@ impl ModelProbeError {
             Self::Timeout => (StatusCode::GATEWAY_TIMEOUT, "model_probe_timeout"),
             Self::Response(_) => (StatusCode::BAD_GATEWAY, "model_probe_response"),
             Self::Authentication => (StatusCode::BAD_REQUEST, "model_probe_credentials_or_access"),
-            Self::ProviderQuota => (StatusCode::BAD_REQUEST, "model_probe_quota_exhausted"),
+            Self::ProviderQuota | Self::Http(StatusCode::PAYMENT_REQUIRED) => {
+                (StatusCode::BAD_REQUEST, "model_probe_quota_exhausted")
+            }
             Self::Http(status) | Self::Provider(status)
                 if *status == StatusCode::TOO_MANY_REQUESTS =>
             {
@@ -6637,6 +6639,9 @@ impl std::fmt::Display for ModelProbeError {
                     f,
                     "HTTP {status}: provider rejected credentials or model access"
                 )
+            }
+            Self::Http(StatusCode::PAYMENT_REQUIRED) => {
+                f.write_str("HTTP 402: check the provider account balance and billing limits")
             }
             Self::Http(status) if *status == StatusCode::NOT_FOUND => {
                 write!(
@@ -9045,6 +9050,7 @@ mod tests {
                     StatusCode::BAD_REQUEST,
                     "model_probe_credentials_or_access",
                 ),
+                (402, StatusCode::BAD_REQUEST, "model_probe_quota_exhausted"),
                 (404, StatusCode::BAD_REQUEST, "model_probe_request_rejected"),
                 (408, StatusCode::GATEWAY_TIMEOUT, "model_probe_timeout"),
                 (
