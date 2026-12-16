@@ -63,16 +63,14 @@ pub(crate) fn classify_shell_passthrough(line: &str) -> Option<ShellPassthroughD
     if cmd.is_empty() {
         return Some(ShellPassthroughDecision::Empty);
     }
-    let mut risks = astra_runtime::tool_sandbox::analyze_command_risks(cmd);
-
-    // `rm -r{,f,fr,rf}` is the canonical CLI footgun and is NOT in the
-    // sandbox's DESTRUCTIVE_COMMANDS list (which targets disk-formatting
-    // tools). The chat shell pass-through is exactly the surface where a
-    // pasted `! rm -rf ~` is most dangerous — close that gap explicitly.
-    if looks_like_recursive_rm(cmd) {
-        risks.push(
-            astra_runtime::tool_sandbox::CommandRisk::DestructiveCommand("rm -rf".to_string()),
-        );
+    use astra_runtime::tool_sandbox::{
+        BashSafetyFinding, CommandRisk, analyze_command_risks_and_findings,
+    };
+    let (mut risks, findings) = analyze_command_risks_and_findings(cmd);
+    if findings.contains(&BashSafetyFinding::RecursiveRemoval) {
+        risks.push(CommandRisk::DestructiveCommand(
+            "recursive rm or --no-preserve-root".into(),
+        ));
     }
 
     let sensitive_path =
@@ -97,36 +95,6 @@ pub(crate) fn classify_shell_passthrough(line: &str) -> Option<ShellPassthroughD
             risks: risk_descriptions,
         })
     }
-}
-
-/// Detect `rm` invocations that recurse (-r/-R/-fr/-rf/--recursive) at the
-/// command boundary. Only fires when the command word is literally `rm`
-/// (not `rmdir`, not `rm-something`), and only when a recursive flag is
-/// present — `rm foo.txt` stays low-risk.
-fn looks_like_recursive_rm(cmd: &str) -> bool {
-    let mut tokens = cmd.split_whitespace();
-    let head = match tokens.next() {
-        Some(h) => h,
-        None => return false,
-    };
-    // Strip leading path: a user may type `/bin/rm` or `./rm`.
-    let bin = head.rsplit(['/', '\\']).next().unwrap_or(head);
-    if bin != "rm" && bin != "rm.exe" {
-        return false;
-    }
-    tokens.any(|tok| {
-        if tok == "--recursive" || tok == "--no-preserve-root" {
-            return true;
-        }
-        if let Some(flags) = tok.strip_prefix('-') {
-            // -r / -R / -rf / -fr / -Rf / etc.
-            !flags.is_empty()
-                && !flags.starts_with('-')
-                && (flags.contains('r') || flags.contains('R'))
-        } else {
-            false
-        }
-    })
 }
 
 /// Risks the policy treats as requiring an explicit `!!` opt-in. The set is
@@ -2694,6 +2662,23 @@ mod tests {
     }
 
     #[test]
+    fn shell_passthrough_rm_only_uses_its_own_flags() {
+        for line in [
+            "! rm note.txt # -r",
+            "! rm -- -rf",
+            "! rm note.txt && echo -r",
+        ] {
+            assert!(
+                matches!(
+                    classify_shell_passthrough(line),
+                    Some(ShellPassthroughDecision::Allow { .. })
+                ),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
     fn shell_passthrough_recursive_rm_variants_all_rejected() {
         // The recursive-flag detection must catch every spelling.
         for variant in [
@@ -2703,6 +2688,10 @@ mod tests {
             "! rm -fr /tmp/x",
             "! rm -Rf /tmp/x",
             "! rm --recursive /tmp/x",
+            "! env /bin/rm -r build",
+            "! echo ok && rm -r build",
+            "! rm.exe -R build",
+            "! rm --no-preserve-root build",
         ] {
             let decision = classify_shell_passthrough(variant).expect("decision");
             assert!(

@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use super::bash_ast::CommandWord;
+
 /// Result of a git safety check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitSafetyViolation {
@@ -141,29 +143,7 @@ pub fn is_soft_violation(v: &GitSafetyViolation) -> bool {
 ///
 /// Returns all detected violations (may be multiple per command).
 pub fn validate_git_command(command: &str) -> Vec<GitSafetyViolation> {
-    let mut violations = Vec::new();
-    let lower = command.to_lowercase();
-
-    // Only check commands that involve git (as a standalone word).
-    if !contains_git_invocation(&lower) {
-        return violations;
-    }
-
-    check_commit_message(command, &mut violations);
-    check_hook_skip_flags(&lower, &mut violations);
-    check_force_push(&lower, &mut violations);
-    check_git_config_flags(command, &mut violations);
-    check_rebase_exec(command, &lower, &mut violations);
-    check_clone_recurse_submodules(&lower, &mut violations);
-    check_submodule_update_init(&lower, &mut violations);
-    check_commit_amend(&lower, &mut violations);
-    check_worktree_destructive(&lower, &mut violations);
-    check_branch_force_delete(command, &mut violations);
-    check_stash_destructive(&lower, &mut violations);
-    check_tag_delete(&lower, &mut violations);
-    check_bisect_run(&lower, &mut violations);
-
-    violations
+    super::bash_ast::analyze_shell(command).git
 }
 
 /// Check if a directory looks like a bare git repo (attack vector for hook execution).
@@ -178,585 +158,137 @@ pub fn is_bare_git_repo(dir: &Path) -> bool {
     head.is_file() && objects.is_dir() && refs.is_dir() && !dot_git_head.is_file()
 }
 
-// --- Internal helpers ---
-
-fn check_commit_message(command: &str, violations: &mut Vec<GitSafetyViolation>) {
-    let mut scan_from = 0;
-    while let Some((flag_pos, value_pos)) = next_commit_message_flag(command, scan_from) {
-        scan_from = value_pos.saturating_add(1);
-        if !git_commit_appears_before(command, flag_pos) {
-            continue;
-        }
-
-        let msg = scan_commit_message_value(command, value_pos);
-
-        // Block shell expansion in any non-single-quoted span of the message
-        // token. Shell tokens can concatenate quote modes, e.g. `'safe'$(id)`.
-        if let Some(pattern) = msg.expansion_pattern {
-            violations.push(GitSafetyViolation::CommitMessageInjection { pattern });
-            return;
-        }
-
-        // Block messages starting with `-` (argument injection).
-        if msg.starts_with_dash {
-            violations.push(GitSafetyViolation::CommitMessageDash);
-            return;
-        }
-    }
-}
-
-struct CommitMessageScan {
-    expansion_pattern: Option<&'static str>,
-    starts_with_dash: bool,
-}
-
-fn scan_commit_message_value(command: &str, start: usize) -> CommitMessageScan {
-    let mut idx = start.min(command.len());
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut first_content = None;
-
-    while idx < command.len() {
-        let rest = &command[idx..];
-        let Some(ch) = rest.chars().next() else {
-            break;
-        };
-        if !in_single && !in_double && (ch.is_ascii_whitespace() || matches!(ch, ';' | '&' | '|')) {
+/// Inspect each resolved Git invocation separately. Pathspecs, search terms
+/// and commit messages are not switches for other Git subcommands.
+pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSafetyViolation>) {
+    use GitSafetyViolation as V;
+    let mut idx = 0;
+    while let Some(word) = argv.get(idx) {
+        let flag = word.risk_text();
+        if !flag.starts_with('-') {
             break;
         }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            idx += ch.len_utf8();
-            continue;
+        idx += 1;
+        match flag.split('=').next().unwrap_or_default() {
+            "-c" | "--config" => violations.push(V::GitConfigFlag),
+            "--exec-path" | "--config-env" => violations.push(V::GitExecPathFlag),
+            "--git-dir" => violations.push(V::GitBoundaryEscape { flag: "--git-dir" }),
+            "--work-tree" => violations.push(V::GitBoundaryEscape {
+                flag: "--work-tree",
+            }),
+            opt if opt.starts_with("-C") => violations.push(V::GitBoundaryEscape { flag: "-C" }),
+            _ => {}
         }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            idx += ch.len_utf8();
-            continue;
+        if matches!(
+            flag,
+            "-c" | "-C"
+                | "--config-env"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+        ) {
+            idx += 1;
         }
-        if first_content.is_none() {
-            first_content = Some(ch);
-        }
-        if !in_single {
-            if rest.starts_with("$(") {
-                return CommitMessageScan {
-                    expansion_pattern: Some("$(...)"),
-                    starts_with_dash: first_content == Some('-'),
-                };
-            }
-            if rest.starts_with("${") {
-                return CommitMessageScan {
-                    expansion_pattern: Some("${...}"),
-                    starts_with_dash: first_content == Some('-'),
-                };
-            }
-            if ch == '`' {
-                return CommitMessageScan {
-                    expansion_pattern: Some("backtick"),
-                    starts_with_dash: first_content == Some('-'),
-                };
-            }
-        }
-        idx += ch.len_utf8();
     }
-
-    CommitMessageScan {
-        expansion_pattern: None,
-        starts_with_dash: first_content == Some('-'),
-    }
-}
-
-fn next_commit_message_flag(command: &str, start: usize) -> Option<(usize, usize)> {
-    let mut idx = start.min(command.len());
-    while idx < command.len() {
-        let rest = &command[idx..];
-        if !is_shell_arg_start(command, idx) {
-            idx += rest.chars().next().map(char::len_utf8).unwrap_or(1);
-            continue;
+    let Some(sub) = argv.get(idx) else { return };
+    let sub = sub.risk_text().to_ascii_lowercase();
+    let tail = &argv[idx + 1..];
+    let mut args = Vec::new();
+    let mut words = tail.iter();
+    while let Some(word) = words.next() {
+        let value = word.risk_text();
+        if value == "--" {
+            break;
         }
-
-        if rest.starts_with("--message=") {
-            return Some((idx, idx + "--message=".len()));
-        }
-        if let Some(after_flag) = rest.strip_prefix("--message")
-            && after_flag
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_whitespace())
-        {
-            return Some((idx, skip_ascii_whitespace(command, idx + "--message".len())));
-        }
-        if rest.starts_with("-m") && !rest.starts_with("--") {
-            let after_flag = idx + 2;
-            let next = command[after_flag..].chars().next();
-            if next.is_none() {
-                return Some((idx, after_flag));
+        if sub == "commit" {
+            let message = match value {
+                "-m" | "--message" => words.next().map(|arg| (arg, arg.risk_text())),
+                _ => value
+                    .strip_prefix("--message=")
+                    .or_else(|| value.strip_prefix("-m"))
+                    .map(|text| (word, text)),
+            };
+            if let Some((arg, text)) = message {
+                if arg.literal().is_none() {
+                    for (marker, pattern) in [("$(", "$(...)"), ("${", "${...}"), ("`", "backtick")]
+                    {
+                        if text.contains(marker) {
+                            violations.push(V::CommitMessageInjection { pattern });
+                            break;
+                        }
+                    }
+                }
+                if text.trim_start_matches(['\'', '"']).starts_with('-') {
+                    violations.push(V::CommitMessageDash);
+                }
+                continue;
             }
-            if next.is_some_and(|ch| ch.is_ascii_whitespace()) {
-                return Some((idx, skip_ascii_whitespace(command, after_flag)));
-            }
-            return Some((idx, after_flag));
         }
-
-        idx += rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        args.push(value.to_owned());
     }
-    None
-}
-
-fn git_commit_appears_before(command: &str, end: usize) -> bool {
-    let lower = command[..end].to_lowercase();
-    shell_words(&lower).any(|word| word == "commit")
-}
-
-fn skip_ascii_whitespace(command: &str, mut idx: usize) -> usize {
-    while idx < command.len()
-        && command[idx..]
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_whitespace())
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let option = |flag: &str| {
+        args.iter()
+            .any(|a| a == flag || a.strip_prefix(flag).is_some_and(|v| v.starts_with('=')))
+    };
+    if !matches!(
+        sub.as_str(),
+        "grep" | "log" | "show" | "diff" | "status" | "ls-files"
+    ) && has("--no-verify")
     {
-        idx += command[idx..]
-            .chars()
-            .next()
-            .map(char::len_utf8)
-            .unwrap_or(1);
-    }
-    idx
-}
-
-fn is_shell_arg_start(command: &str, idx: usize) -> bool {
-    idx == 0
-        || command[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|ch| ch.is_ascii_whitespace() || is_shell_operator_char(ch))
-}
-
-fn is_shell_operator_char(ch: char) -> bool {
-    matches!(ch, ';' | '&' | '|' | '(' | ')' | '{' | '}')
-}
-
-fn shell_words(command: &str) -> impl Iterator<Item = &str> {
-    command
-        .split(|ch: char| ch.is_ascii_whitespace() || is_shell_operator_char(ch))
-        .filter(|word| !word.is_empty())
-}
-
-fn shell_word_vec(command: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-
-    for ch in command.chars() {
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double && (ch.is_ascii_whitespace() || is_shell_operator_char(ch)) {
-            if !current.is_empty() {
-                words.push(current.trim_matches([',', ':']).to_string());
-                current.clear();
-            }
-            continue;
-        }
-        current.push(ch);
-    }
-    if !current.is_empty() {
-        words.push(current.trim_matches([',', ':']).to_string());
-    }
-    words.retain(|word| !word.is_empty());
-    words
-}
-
-/// Split top-level shell commands while preserving quoted content. Git global
-/// options apply only to their own simple command; scanning through a pipe or
-/// `&&` makes an unrelated `awk -c` / `python -c` look like `git -c`.
-fn shell_command_segments(command: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut start = 0;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    for (idx, ch) in command.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && !in_single {
-            escaped = true;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            continue;
-        }
-        if !in_single && !in_double && (is_shell_operator_char(ch) || ch == '\n') {
-            let segment = command[start..idx].trim();
-            if !segment.is_empty() {
-                segments.push(segment);
-            }
-            start = idx + ch.len_utf8();
-        }
-    }
-    let segment = command[start..].trim();
-    if !segment.is_empty() {
-        segments.push(segment);
-    }
-    segments
-}
-
-fn contains_git_invocation(command: &str) -> bool {
-    shell_word_vec(command).iter().any(|word| word_is_git(word))
-}
-
-fn check_hook_skip_flags(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    // Only --no-verify is a safety concern (skips pre-commit/pre-push hooks).
-    // --no-gpg-sign and --no-signoff are not safety hooks.
-    if lower.contains("--no-verify") {
-        violations.push(GitSafetyViolation::HookSkipFlag {
+        violations.push(V::HookSkipFlag {
             flag: "--no-verify",
         });
     }
-}
-
-fn check_force_push(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if !lower.contains("push") {
-        return;
-    }
-
-    let words = shell_word_vec(lower);
-
-    // Detect force push flags precisely: --force, --force-with-lease, or bare -f
-    let is_force = words
-        .iter()
-        .any(|w| w == "--force" || w == "--force-with-lease" || w == "-f");
-    if !is_force {
-        return;
-    }
-    violations.push(GitSafetyViolation::ForcePush);
-
-    // Check for protected branches (main, master, develop, production, staging).
-    // Match whole branch name or the final component after '/' to avoid
-    // false positives on branches like "feature/main-refactor".
-    let protected_branches = ["main", "master", "develop", "production", "staging"];
-
-    for (i, word) in words.iter().enumerate() {
-        if (word == "origin" || word == "push")
-            && let Some(next) = words.get(i + 1)
-        {
-            if next.starts_with('-') {
-                continue;
-            }
-            // Extract the final path component (e.g. "main" from "origin/main")
-            let branch_leaf = next.rsplit('/').next().unwrap_or(next);
-            for protected in &protected_branches {
-                if branch_leaf == *protected {
-                    violations.push(GitSafetyViolation::ForcePushProtectedBranch {
-                        branch: next.to_string(),
+    let has_exec = option("--exec") || args.iter().any(|a| a.starts_with("-x"));
+    let worktree = |operation| V::WorktreeDestructive { operation };
+    match sub.as_str() {
+        "push" if has("-f") || has("--force") || option("--force-with-lease") => {
+            violations.push(V::ForcePush);
+            for branch in args.iter().filter(|a| !a.starts_with('-')) {
+                if matches!(
+                    branch.rsplit('/').next(),
+                    Some("main" | "master" | "develop" | "production" | "staging")
+                ) {
+                    violations.push(V::ForcePushProtectedBranch {
+                        branch: branch.clone(),
                     });
-                    return;
+                    break;
                 }
             }
         }
-    }
-}
-
-fn check_git_config_flags(command: &str, violations: &mut Vec<GitSafetyViolation>) {
-    // Git's config/working-tree flags are global options: they occur after the
-    // git executable and before its subcommand. Keep both boundaries explicit
-    // so flags belonging to `git grep` or a later pipeline command cannot be
-    // misclassified as process-wide Git configuration.
-    for segment in shell_command_segments(command) {
-        let words = shell_word_vec(segment);
-        for (i, word) in words.iter().enumerate() {
-            if word_is_git(word) {
-                for next in words
-                    .iter()
-                    .skip(i + 1)
-                    .take_while(|word| word.starts_with('-'))
-                {
-                    if next == "-c" || next.starts_with("-c=") || next.starts_with("--config=") {
-                        violations.push(GitSafetyViolation::GitConfigFlag);
-                        return;
-                    }
-                    if next == "--exec-path" || next.starts_with("--exec-path=") {
-                        violations.push(GitSafetyViolation::GitExecPathFlag);
-                        return;
-                    }
-                    if next == "--config-env" || next.starts_with("--config-env=") {
-                        violations.push(GitSafetyViolation::GitExecPathFlag);
-                        return;
-                    }
-                    if next == "-C"
-                        || next.starts_with("-C=")
-                        || (next.starts_with("-C") && next.len() > 2)
-                    {
-                        violations.push(GitSafetyViolation::GitBoundaryEscape { flag: "-C" });
-                        return;
-                    }
-                    if next == "--git-dir" || next.starts_with("--git-dir=") {
-                        violations
-                            .push(GitSafetyViolation::GitBoundaryEscape { flag: "--git-dir" });
-                        return;
-                    }
-                    if next == "--work-tree" || next.starts_with("--work-tree=") {
-                        violations.push(GitSafetyViolation::GitBoundaryEscape {
-                            flag: "--work-tree",
-                        });
-                        return;
-                    }
-                }
-            }
+        "commit" if has("--amend") => violations.push(V::CommitAmend),
+        "rebase" if has_exec => violations.push(V::RebaseExec),
+        "pull" if has_exec && (has("-r") || option("--rebase")) => violations.push(V::RebaseExec),
+        "clone" if has("--recursive") || option("--recurse-submodules") => {
+            violations.push(V::CloneRecurseSubmodules)
         }
-    }
-}
-
-fn check_rebase_exec(command: &str, lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if !lower.contains("rebase") {
-        return;
-    }
-    // Check for --exec flag with a non-empty argument anywhere after "rebase".
-    // git rebase --exec 'rm -rf /' branch   → "exec" can be abbreviated to 3+ chars.
-    // git rebase -x 'rm -rf /' branch       → short form.
-    // git pull --rebase --exec 'rm -rf /'   → --exec forwarded to rebase.
-    let words = shell_word_vec(command);
-    for (i, word) in words.iter().enumerate() {
-        if word != "git" && !word.ends_with("/git") {
-            continue;
+        "submodule" if has("update") && (has("--init") || has("--recursive")) => {
+            violations.push(V::SubmoduleUpdateInit)
         }
-        // Direct: git rebase --exec ...
-        if let Some(next) = words.get(i + 1)
-            && next == "rebase"
+        "reset" if has("--hard") => violations.push(worktree("git reset --hard")),
+        "restore" if git_restore_touches_worktree(&args) => {
+            violations.push(worktree("git restore"))
+        }
+        "checkout"
+            if git_checkout_discards_worktree(&args)
+                || tail.windows(2).any(|w| w[0].literal() == Some("--")) =>
         {
-            for arg in words.iter().skip(i + 2) {
-                if arg == "--exec"
-                    || arg.starts_with("--exec=")
-                    || (arg == "-x" || arg.starts_with("-x"))
-                {
-                    violations.push(GitSafetyViolation::RebaseExec);
-                    return;
-                }
-                // Stop scanning at subcommand boundaries
-                if arg.starts_with('-') && !arg.starts_with("--exec") && arg != "-x" {
-                    continue;
-                }
-            }
-            return;
+            violations.push(worktree("git checkout"))
         }
-        // Indirect: git pull --rebase --exec ...
-        if let Some(next) = words.get(i + 1)
-            && next == "pull"
+        "clean" if git_clean_deletes_worktree(&args) => violations.push(worktree("git clean")),
+        "branch"
+            if has("-D") || ((has("-d") || has("--delete")) && (has("-f") || has("--force"))) =>
         {
-            let has_rebase_flag = words
-                .iter()
-                .skip(i + 2)
-                .any(|w| w == "--rebase" || w == "-r" || w.starts_with("--rebase="));
-            if has_rebase_flag {
-                for arg in words.iter().skip(i + 2) {
-                    if arg == "--exec"
-                        || arg.starts_with("--exec=")
-                        || (arg == "-x" || arg.starts_with("-x"))
-                    {
-                        violations.push(GitSafetyViolation::RebaseExec);
-                        return;
-                    }
-                }
-            }
-            return;
+            violations.push(V::BranchForceDelete)
         }
+        "stash" if has("drop") => violations.push(V::StashDestructive { operation: "drop" }),
+        "stash" if has("clear") => violations.push(V::StashDestructive { operation: "clear" }),
+        "tag" if has("-d") || has("--delete") => violations.push(V::TagDelete),
+        "bisect" if has("run") => violations.push(V::BisectRun),
+        _ => {}
     }
-}
-
-fn check_clone_recurse_submodules(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if !lower.contains("clone") {
-        return;
-    }
-    if lower.contains("--recurse-submodules") || lower.contains("--recursive") {
-        violations.push(GitSafetyViolation::CloneRecurseSubmodules);
-    }
-}
-
-fn check_submodule_update_init(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if !lower.contains("submodule") {
-        return;
-    }
-    // git submodule update --init [--recursive] executes submodule hooks
-    let has_update = lower.contains("update");
-    let has_init = lower.contains("--init") || lower.contains("--recursive");
-    if has_update && has_init {
-        violations.push(GitSafetyViolation::SubmoduleUpdateInit);
-    }
-}
-
-fn check_commit_amend(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if lower.contains("commit") && lower.contains("--amend") {
-        violations.push(GitSafetyViolation::CommitAmend);
-    }
-}
-
-fn check_worktree_destructive(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    let words = shell_word_vec(lower);
-
-    for (idx, word) in words.iter().enumerate() {
-        if !word_is_git(word) {
-            continue;
-        }
-        let Some(subcommand_idx) = first_git_subcommand(&words, idx + 1) else {
-            continue;
-        };
-        let args_end = command_segment_end(&words, subcommand_idx + 1);
-        let args = &words[subcommand_idx + 1..args_end];
-        match words[subcommand_idx].as_str() {
-            "reset" if args.iter().any(|word| word == "--hard") => {
-                violations.push(GitSafetyViolation::WorktreeDestructive {
-                    operation: "git reset --hard",
-                })
-            }
-            "restore" if git_restore_touches_worktree(args) => {
-                violations.push(GitSafetyViolation::WorktreeDestructive {
-                    operation: "git restore",
-                })
-            }
-            "checkout" if git_checkout_discards_worktree(args) => {
-                violations.push(GitSafetyViolation::WorktreeDestructive {
-                    operation: "git checkout",
-                })
-            }
-            "clean" if git_clean_deletes_worktree(args) => {
-                violations.push(GitSafetyViolation::WorktreeDestructive {
-                    operation: "git clean",
-                })
-            }
-            _ => {}
-        }
-    }
-}
-
-fn check_branch_force_delete(command: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if !command.to_lowercase().contains("branch") {
-        return;
-    }
-    let words = shell_word_vec(command);
-    for (i, word) in words.iter().enumerate() {
-        if !word_is_git(&word.to_lowercase()) {
-            continue;
-        }
-        let Some(sub) = words.get(i + 1) else {
-            continue;
-        };
-        if sub != "branch" {
-            continue;
-        }
-
-        let args_end = command_segment_end(&words, i + 2);
-        let args = &words[i + 2..args_end];
-        if args.iter().any(|arg| arg == "-D") {
-            violations.push(GitSafetyViolation::BranchForceDelete);
-            return;
-        }
-        let has_delete = args.iter().any(|arg| arg == "-d" || arg == "--delete");
-        let has_force = args.iter().any(|arg| arg == "-f" || arg == "--force");
-        if has_delete && has_force {
-            violations.push(GitSafetyViolation::BranchForceDelete);
-            return;
-        }
-    }
-}
-
-fn check_stash_destructive(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if !lower.contains("stash") {
-        return;
-    }
-    if lower.contains("stash drop") {
-        violations.push(GitSafetyViolation::StashDestructive { operation: "drop" });
-        return;
-    }
-    if lower.contains("stash clear") {
-        violations.push(GitSafetyViolation::StashDestructive { operation: "clear" });
-    }
-}
-
-fn check_tag_delete(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if !lower.contains("tag") {
-        return;
-    }
-    let words = shell_word_vec(lower);
-    for (i, word) in words.iter().enumerate() {
-        if !word_is_git(word) {
-            continue;
-        }
-        if let Some(sub) = words.get(i + 1)
-            && sub == "tag"
-        {
-            for arg in words.iter().skip(i + 2) {
-                if arg == "-d" || arg == "--delete" {
-                    violations.push(GitSafetyViolation::TagDelete);
-                    return;
-                }
-            }
-        }
-    }
-}
-
-fn check_bisect_run(lower: &str, violations: &mut Vec<GitSafetyViolation>) {
-    if !lower.contains("bisect") {
-        return;
-    }
-    if lower.contains("bisect run") {
-        violations.push(GitSafetyViolation::BisectRun);
-    }
-}
-
-fn word_is_git(word: &str) -> bool {
-    word.eq_ignore_ascii_case("git") || word.to_ascii_lowercase().ends_with("/git")
-}
-
-fn is_shell_boundary(word: &str) -> bool {
-    matches!(word, "&&" | "||" | "|" | ";")
-}
-
-fn command_segment_end(words: &[String], start: usize) -> usize {
-    words[start..]
-        .iter()
-        .position(|word| is_shell_boundary(word))
-        .map(|offset| start + offset)
-        .unwrap_or(words.len())
-}
-
-fn first_git_subcommand(words: &[String], mut idx: usize) -> Option<usize> {
-    while idx < words.len() {
-        let word = words[idx].as_str();
-        if is_shell_boundary(word) {
-            return None;
-        }
-        if matches!(word, "-c" | "--git-dir" | "--work-tree") {
-            idx += 2;
-            continue;
-        }
-        if word.starts_with("-c=")
-            || word.starts_with("--git-dir=")
-            || word.starts_with("--work-tree=")
-        {
-            idx += 1;
-            continue;
-        }
-        if word.starts_with('-') {
-            idx += 1;
-            continue;
-        }
-        return Some(idx);
-    }
-    None
 }
 
 fn short_git_flag_contains(word: &str, flag: char) -> bool {
@@ -785,16 +317,12 @@ fn git_checkout_discards_worktree(args: &[String]) -> bool {
     if args_request_help(args) {
         return false;
     }
-    if args.iter().any(|word| {
+    args.iter().any(|word| {
         word == "--force"
             || word == "-f"
             || short_git_flag_contains(word, 'f')
             || short_git_flag_contains(word, 'F')
-    }) {
-        return true;
-    }
-    args.windows(2)
-        .any(|window| window[0] == "--" && !window[1].is_empty())
+    })
 }
 
 fn git_clean_deletes_worktree(args: &[String]) -> bool {
@@ -856,6 +384,31 @@ EOF
     }
 
     // --- Blocked operations ---
+
+    #[test]
+    fn git_search_patterns_are_data_not_options() {
+        for cmd in [
+            "git grep -F -- '--no-verify'",
+            "git log --grep='--no-verify'",
+            "git grep -e push -f patterns",
+            "git grep -F 'stash clear'",
+            "git grep -e commit -- --amend",
+            "echo git commit --no-verify",
+        ] {
+            assert!(validate_git_command(cmd).is_empty(), "{cmd}");
+        }
+        for cmd in [
+            "git grep word && git commit --no-verify",
+            "git push --no-verify origin main",
+        ] {
+            assert!(
+                validate_git_command(cmd)
+                    .iter()
+                    .any(|v| matches!(v, GitSafetyViolation::HookSkipFlag { .. })),
+                "{cmd}"
+            );
+        }
+    }
 
     #[test]
     fn blocked_git_operations() {

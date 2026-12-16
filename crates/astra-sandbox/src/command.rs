@@ -108,106 +108,26 @@ pub fn filter_environment(policy: &SandboxPolicy) -> HashMap<String, String> {
 /// Detects all common recursive+force variant pairs:
 ///   `rm -rf`, `rm -fr`, `rm -r -f`, `rm --recursive --force`, `rm -Rf`, etc.
 ///
-/// Uses `find()` to locate `rm` as a standalone word, then scans subsequent tokens
-/// for recursive + force flags before extracting the first non-flag argument as the target.
-///
-/// Skips command-line flags (e.g. `--no-preserve-root`) to find the actual target.
+/// Inspects every target of each invocation, including nested shell commands.
 /// Treats bare `rm -rf` (no arguments) as dangerous.
-pub fn is_rm_catastrophic_rm_path(lower: &str) -> bool {
-    // Find standalone "rm" word.
-    let rm_pos = match find_standalone_word(lower, "rm") {
-        Some(pos) => pos,
-        None => return false,
-    };
-    let after_rm = &lower[rm_pos + 2..].trim_start();
-
-    // Tokenize the remaining string into arguments.
-    let tokens: Vec<&str> = after_rm.split_whitespace().collect();
-    if tokens.is_empty() {
-        return false;
-    }
-
-    // Check that both recursive and force flags are present.
-    let has_recursive = tokens.iter().any(|t| {
-        *t == "-r"
-            || *t == "--recursive"
-            || *t == "-R"
-            || short_flag_contains(t, 'r')
-            || short_flag_contains(t, 'R')
-    });
-    let has_force = tokens
-        .iter()
-        .any(|t| *t == "-f" || *t == "--force" || short_flag_contains(t, 'f'));
-    if !has_recursive || !has_force {
-        return false;
-    }
-
-    // Find the first non-flag argument (the target path).
-    let target = tokens
-        .iter()
-        .find(|t| !t.starts_with('-'))
-        .copied()
-        .unwrap_or("");
-    let target = normalize_rm_target_token(target);
-
-    if target.is_empty() {
-        return true;
-    }
-    if matches!(target, "/" | "/*" | "~" | "~/") {
-        return true;
-    }
-    if target.starts_with("$home") {
-        return true;
-    }
-    const SYSTEM_DIRS: &[&str] = &[
-        "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/boot", "/dev", "/proc", "/sys", "/opt",
-        "/root", "/tmp", "/home",
-    ];
-    for d in SYSTEM_DIRS {
-        if target == *d || target.starts_with(&format!("{d}/")) {
-            return true;
-        }
-    }
-    false
-}
-
-fn normalize_rm_target_token(token: &str) -> &str {
-    let token = token.trim_matches(['"', '\'', '(', ')', ',']);
-    let end = token.find([';', '&', '|']).unwrap_or(token.len());
-    token[..end].trim_matches(['"', '\'', '(', ')', ',', ';'])
-}
-
-/// Find a word that appears standalone (not part of a larger word).
-fn find_standalone_word(haystack: &str, word: &str) -> Option<usize> {
-    let mut start = 0;
-    let bytes = haystack.as_bytes();
-    while let Some(pos) = haystack[start..].find(word) {
-        let idx = start + pos;
-        let before_ok = idx == 0 || bytes.get(idx - 1).is_some_and(|b| b.is_ascii_whitespace());
-        let after_idx = idx + word.len();
-        let after_ok = after_idx == bytes.len()
-            || bytes
-                .get(after_idx)
-                .is_some_and(|b| b.is_ascii_whitespace());
-        if before_ok && after_ok {
-            return Some(idx);
-        }
-        start = idx + word.len();
-    }
-    None
-}
-
-fn short_flag_contains(flag: &str, c: char) -> bool {
-    flag.starts_with('-') && !flag.starts_with("--") && flag.chars().skip(1).any(|ch| ch == c)
+pub fn is_rm_catastrophic_rm_path(command: &str) -> bool {
+    super::bash_ast::analyze_shell(command).catastrophic_rm
 }
 
 /// Analyze a command string for potentially dangerous patterns.
 ///
-/// Parsing uses tree-sitter-bash only (no legacy substring scanner). Unparseable input
-/// yields an empty risk list.
+/// Classify shell syntax with tree-sitter-bash and resolve write operands separately.
 ///
 /// This is advisory — the permission manager handles the actual allow/deny decision.
 pub fn analyze_command_risks(command: &str) -> Vec<CommandRisk> {
+    analyze_command_risks_and_findings(command).0
+}
+
+/// Return invocation-level observations alongside workspace-aware risks in
+/// one parse, so callers with stricter removal policies need no second lexer.
+pub fn analyze_command_risks_and_findings(
+    command: &str,
+) -> (Vec<CommandRisk>, Vec<super::bash_ast::BashSafetyFinding>) {
     analyze_command_risks_with_workspace(command, None)
 }
 
@@ -247,6 +167,7 @@ pub fn analyze_command_risks_in_workspace_from(
             target_is_inside: None,
         }),
     )
+    .0
 }
 
 /// Analyze a prepared invocation using its handle-relative target resolver.
@@ -262,134 +183,52 @@ pub fn analyze_command_risks_with_resolver(
             target_is_inside: Some(target_is_inside),
         }),
     )
+    .0
 }
 
 fn analyze_command_risks_with_workspace(
     command: &str,
     workspace: Option<WorkspaceResolution<'_>>,
-) -> Vec<CommandRisk> {
-    let mut risks = Vec::new();
-
-    // AST owns command-invocation risks, including destructive executables. The
-    // remaining checks below are limited to path and shell-feature diagnostics.
-    let ast_risks = super::bash_ast::analyze_bash_risks_ast(command);
-    let ast_parsed = super::bash_ast::parse_bash(command).is_some();
-    risks.extend(ast_risks);
-
-    // Shell-feature diagnostics that are independent of path policy.
-    let lower = command.to_lowercase();
-
-    // Path traversal in commands
-    if lower.contains("../") || lower.contains("..\\") {
-        push_unique(&mut risks, CommandRisk::PathTraversal);
-    }
-
-    if let Some(target) = workspace_out_write_target(command, workspace) {
+) -> (Vec<CommandRisk>, Vec<super::bash_ast::BashSafetyFinding>) {
+    let analysis = super::bash_ast::analyze_shell(command);
+    let mut risks = analysis.risks;
+    if let Some(target) = analysis
+        .writes
+        .into_iter()
+        .find(|path| is_workspace_out_path(path, workspace))
+        .or_else(|| workspace_out_write_target(command, workspace))
+    {
         push_unique(&mut risks, CommandRisk::WorkspaceOutWrite(target));
     }
-
-    // Environment variable manipulation
-    if lower.contains("export ") && (lower.contains("path=") || lower.contains("ld_")) {
-        push_unique(&mut risks, CommandRisk::EnvManipulation);
-    }
-
-    // Network access — skip legacy check if AST parsed (AST handles string literals correctly)
-    if !ast_parsed && (lower.contains("curl ") || lower.contains("wget ") || lower.contains("nc "))
-    {
-        push_unique(&mut risks, CommandRisk::NetworkAccess);
-    }
-
-    // Process control
-    if lower.contains("kill ") || lower.contains("pkill") || lower.contains("killall") {
-        push_unique(&mut risks, CommandRisk::ProcessControl);
-    }
-
-    // Privilege escalation
-    if lower.contains("sudo ") || lower.contains("su -") || lower.contains("chmod +s") {
-        push_unique(&mut risks, CommandRisk::PrivilegeEscalation);
-    }
-
-    // Pipe to shell (code injection vector) — skip legacy check if AST parsed
-    if !ast_parsed
-        && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("| /bin/"))
-        && (lower.contains("curl") || lower.contains("wget"))
-    {
-        push_unique(&mut risks, CommandRisk::RemoteCodeExecution);
-    }
-
-    // Zsh-specific dangerous patterns (not covered by tree-sitter-bash)
-    // $=cmd: word-splitting command substitution (zsh-only)
-    if lower.contains("$=") {
-        push_unique(
-            &mut risks,
-            CommandRisk::ZshDangerous("$=cmd word-splitting".into()),
-        );
-    }
-    // zmodload: loads zsh modules that expose raw sockets, file descriptors, etc.
-    if lower.contains("zmodload") {
-        push_unique(
-            &mut risks,
-            CommandRisk::ZshDangerous("zmodload module loading".into()),
-        );
-    }
-    // sysopen/ztcp: zsh builtins for raw FD/socket access
-    for builtin in &["sysopen", "ztcp", "zsocket", "zselect"] {
-        if lower.contains(builtin) {
-            push_unique(
-                &mut risks,
-                CommandRisk::ZshDangerous(format!("{builtin} builtin")),
-            );
-        }
-    }
-
-    risks
-}
-
-fn normalize_shell_token(token: &str) -> &str {
-    token.trim_matches(['"', '\'', '(', ')', ',', ';'])
+    (risks, analysis.findings)
 }
 
 fn workspace_out_write_target(
     command: &str,
     workspace: Option<WorkspaceResolution<'_>>,
 ) -> Option<String> {
-    if let Some(target) = redirected_write_target(command, workspace) {
-        return Some(target);
-    }
-
-    if let Some(target) = download_output_target(command, workspace) {
-        return Some(target);
-    }
-
-    let Some((commands, redirect_targets)) =
-        super::bash_ast::parse_bash_commands_for_write_analysis(command)
+    let Some((commands, _)) = super::bash_ast::parse_bash_commands_for_write_analysis(command)
     else {
-        if super::bash_ast::contains_command_named(
+        if super::bash_ast::first_bash_command_named(
             command,
             &["cp", "mv", "touch", "mkdir", "install", "tee", "rsync"],
-        ) {
+        )
+        .is_some()
+        {
             return Some("dynamic write target".to_string());
         }
         return None;
     };
-    for target in redirect_targets {
-        if is_workspace_out_path(&target, workspace) {
-            return Some(target);
-        }
-    }
     for words in commands {
-        let Some((executable, arguments)) = effective_mutation_command(&words) else {
+        use super::bash_ast::{LauncherResolution, literal_dispatch};
+        let index = match literal_dispatch(&words) {
+            LauncherResolution::Dispatch(index) => index,
+            LauncherResolution::NoDispatch => continue,
+            LauncherResolution::Ambiguous => return Some("dynamic write target".to_owned()),
+        };
+        let Some((executable, arguments)) = mutation_operands(&words[index..]) else {
             continue;
         };
-        if executable == "__astra_unsupported_env_split_string" {
-            return Some(
-                arguments
-                    .first()
-                    .copied()
-                    .unwrap_or("env --split-string")
-                    .to_string(),
-            );
-        }
         if let Some(option) = unsupported_abbreviated_write_option(executable, &arguments) {
             return Some(option.to_string());
         }
@@ -424,137 +263,50 @@ fn workspace_out_write_target(
     None
 }
 
-/// Find a supported mutating command even when an unrecognized launcher
-/// precedes it. This improves diagnostics for known filesystem mutations; it
-/// does not replace the managed runtime's mount-namespace write boundary.
-fn effective_mutation_command(words: &[String]) -> Option<(&str, Vec<&str>)> {
-    for index in 0..words.len() {
-        let Some((executable, arguments)) = effective_write_command(&words[index..]) else {
-            continue;
-        };
-        if executable == "__astra_unsupported_env_split_string"
-            || (index == 0 && executable == "sed")
-            || is_supported_write_command(executable)
-        {
-            return Some((executable, arguments));
-        }
-    }
-    None
-}
-
-fn is_supported_write_command(executable: &str) -> bool {
-    matches!(
-        executable.to_ascii_lowercase().as_str(),
-        "cp" | "mv" | "touch" | "mkdir" | "install" | "tee" | "rsync"
-    )
-}
-
-/// Resolve the executable that a simple shell command will actually launch.
-///
-/// `command`, `env`, and `exec` are transparent launchers for the write-boundary
-/// analysis. Their supported options and `NAME=value` operands are skipped so
-/// they cannot hide an external write from the effective command matcher.
-fn effective_write_command(words: &[String]) -> Option<(&str, Vec<&str>)> {
-    let mut index = 0;
-    loop {
-        let executable = normalize_shell_token(words.get(index)?);
-        let executable_name = Path::new(executable)
+/// Launcher options have already been consumed. A tool's file operands,
+/// search patterns and interpreter arguments do not dispatch commands.
+/// Keep the conservative mutation check for opaque project launchers.
+fn mutation_operands(words: &[String]) -> Option<(&str, Vec<&str>)> {
+    fn basename(word: &str) -> &str {
+        Path::new(word)
             .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(executable);
-        index += 1;
-        match executable_name {
-            "command" => {
-                while let Some(argument) =
-                    words.get(index).map(|value| normalize_shell_token(value))
-                {
-                    if argument == "--" {
-                        index += 1;
-                        break;
-                    }
-                    if matches!(argument, "-p" | "-v" | "-V") {
-                        index += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            "env" => {
-                while let Some(argument) =
-                    words.get(index).map(|value| normalize_shell_token(value))
-                {
-                    if argument == "--" {
-                        index += 1;
-                        break;
-                    }
-                    if matches!(argument, "-u" | "--unset" | "-C" | "--chdir") {
-                        index = index.saturating_add(2);
-                        continue;
-                    }
-                    if matches!(argument, "-S" | "--split-string") {
-                        let split_string = words
-                            .get(index + 1)
-                            .map(|value| normalize_shell_token(value))
-                            .into_iter()
-                            .collect();
-                        return Some(("__astra_unsupported_env_split_string", split_string));
-                    }
-                    if argument == "-i"
-                        || argument == "--ignore-environment"
-                        || (argument.starts_with("-u") && argument.len() > 2)
-                        || (argument.starts_with("-C") && argument.len() > 2)
-                        || argument.starts_with("--unset=")
-                        || argument.starts_with("--chdir=")
-                        || is_shell_assignment(argument)
-                    {
-                        index += 1;
-                        continue;
-                    }
-                    if argument.starts_with("-S") || argument.starts_with("--split-string=") {
-                        return Some(("__astra_unsupported_env_split_string", vec![argument]));
-                    }
-                    break;
-                }
-            }
-            "exec" => {
-                while let Some(argument) =
-                    words.get(index).map(|value| normalize_shell_token(value))
-                {
-                    if argument == "--" {
-                        index += 1;
-                        break;
-                    }
-                    if argument == "-a" {
-                        index = index.saturating_add(2);
-                        continue;
-                    }
-                    if matches!(argument, "-c" | "-l" | "-cl" | "-lc") {
-                        index += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            _ => {
-                let arguments = words[index..]
-                    .iter()
-                    .map(|argument| argument.as_str())
-                    .collect();
-                return Some((executable_name, arguments));
-            }
-        }
+            .and_then(|s| s.to_str())
+            .unwrap_or(word)
     }
-}
+    fn mutator(name: &str) -> bool {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "cp" | "mv" | "touch" | "mkdir" | "install" | "tee" | "rsync"
+        )
+    }
 
-fn is_shell_assignment(value: &str) -> bool {
-    let Some((name, _)) = value.split_once('=') else {
-        return false;
+    let head = basename(words.first()?);
+    let index = match head {
+        "sed" => 0,
+        name if mutator(name) => 0,
+        // These programs own their argv. Redirects and command substitutions
+        // are independently visited even for an otherwise read-only command.
+        "echo" | "printf" | "test" | "[" | "true" | "false" | "pwd" | "cat" | "head" | "tail"
+        | "ls" | "wc" | "stat" | "file" | "du" | "basename" | "dirname" | "realpath"
+        | "readlink" | "diff" | "cmp" | "cut" | "tr" | "uniq" | "sort" | "nl" | "strings"
+        | "od" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "awk" | "gawk" | "mawk"
+        | "python" | "python3" | "node" | "perl" | "ruby" => return None,
+        "git"
+            if words.get(1).is_some_and(|sub| {
+                matches!(
+                    sub.as_str(),
+                    "grep" | "log" | "show" | "diff" | "status" | "ls-files"
+                )
+            }) =>
+        {
+            return None;
+        }
+        _ => 1 + words[1..].iter().position(|word| mutator(basename(word)))?,
     };
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    Some((
+        basename(&words[index]),
+        words[index + 1..].iter().map(String::as_str).collect(),
+    ))
 }
 
 /// GNU coreutils accepts unambiguous long-option prefixes. The write-target
@@ -1562,111 +1314,6 @@ fn rsync_short_option_takes_separate_value(option: &str) -> bool {
     false
 }
 
-fn download_output_target(
-    command: &str,
-    workspace: Option<WorkspaceResolution<'_>>,
-) -> Option<String> {
-    let tokens: Vec<&str> = command.split_whitespace().collect();
-    let mut iter = tokens.iter();
-    while let Some(token) = iter.next() {
-        let command = token.trim_matches([';', '|', '&']);
-        if !command.eq_ignore_ascii_case("curl") && !command.eq_ignore_ascii_case("wget") {
-            continue;
-        }
-        while let Some(arg) = iter.next() {
-            let arg = normalize_shell_token(arg);
-            let target = if matches!(arg, "-o" | "-O" | "--output") {
-                iter.next().copied()
-            } else {
-                None
-            };
-            if let Some(target) = target {
-                let target = normalize_shell_token(target);
-                if is_workspace_out_path(target, workspace) {
-                    return Some(target.to_string());
-                }
-            }
-        }
-        break;
-    }
-    None
-}
-
-fn redirected_write_target(
-    command: &str,
-    workspace: Option<WorkspaceResolution<'_>>,
-) -> Option<String> {
-    let mut scan_from = 0;
-    while let Some(op_index) = next_redirect_operator(command, scan_from) {
-        let bytes = command.as_bytes();
-        let mut target_index = op_index + 1;
-        if bytes.get(target_index) == Some(&b'>') {
-            target_index += 1;
-        }
-        while let Some(b' ' | b'\t') = bytes.get(target_index).copied() {
-            target_index += 1;
-        }
-        // `>&N` and `N>&M` duplicate a file descriptor; the digits after `&`
-        // are not a pathname. Treat non-numeric destinations such as
-        // `>&../outside` as file paths, since Bash also permits that form.
-        if bytes.get(target_index) == Some(&b'&') {
-            target_index += 1;
-            while let Some(b' ' | b'\t') = bytes.get(target_index).copied() {
-                target_index += 1;
-            }
-            let rest = &command[target_index..];
-            let target_end = rest
-                .find(|ch: char| ch.is_whitespace() || [';', '&', '|'].contains(&ch))
-                .unwrap_or(rest.len());
-            let target = rest[..target_end].trim_matches(['"', '\'']);
-            if target == "-"
-                || (!target.is_empty() && target.bytes().all(|byte| byte.is_ascii_digit()))
-            {
-                scan_from = target_index;
-                continue;
-            }
-        }
-        if target_index >= bytes.len() {
-            break;
-        }
-        let rest = &command[target_index..];
-        let target_end = rest
-            .find(|ch: char| ch.is_whitespace() || [';', '&', '|'].contains(&ch))
-            .unwrap_or(rest.len());
-        let target = rest[..target_end].trim_matches(['"', '\'']);
-        if is_workspace_out_path(target, workspace) {
-            return Some(target.to_string());
-        }
-        scan_from = target_index;
-    }
-    None
-}
-
-fn next_redirect_operator(command: &str, scan_from: usize) -> Option<usize> {
-    let bytes = command.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut idx = scan_from;
-    while idx < bytes.len() {
-        match bytes[idx] {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'>' if !in_single && !in_double => {
-                let previous = idx.checked_sub(1).and_then(|i| bytes.get(i)).copied();
-                let next = bytes.get(idx + 1).copied();
-                if matches!(previous, Some(b'=' | b'-')) || matches!(next, Some(b'=')) {
-                    idx += 1;
-                    continue;
-                }
-                return Some(idx);
-            }
-            _ => {}
-        }
-        idx += 1;
-    }
-    None
-}
-
 fn is_workspace_out_path(path: &str, workspace: Option<WorkspaceResolution<'_>>) -> bool {
     // Standard device sinks are part of the sandbox contract, not host-file
     // writes. Classifying `2>/dev/null` as an external mutation made harmless
@@ -1757,6 +1404,8 @@ pub enum CommandRisk {
     EnvManipulation,
     /// Command performs network access (curl/wget/nc).
     NetworkAccess,
+    /// A network utility whose execution is restricted by the shared Bash executor.
+    RestrictedNetworkCommand(String),
     /// Command controls other processes (kill/pkill).
     ProcessControl,
     /// Command attempts privilege escalation.
@@ -1785,6 +1434,9 @@ impl std::fmt::Display for CommandRisk {
             Self::PathTraversal => write!(f, "path traversal (../)"),
             Self::EnvManipulation => write!(f, "environment manipulation"),
             Self::NetworkAccess => write!(f, "network access"),
+            Self::RestrictedNetworkCommand(name) => {
+                write!(f, "restricted network command ({name})")
+            }
             Self::ProcessControl => write!(f, "process control"),
             Self::PrivilegeEscalation => write!(f, "privilege escalation"),
             Self::RemoteCodeExecution => write!(f, "remote code execution"),
@@ -2142,6 +1794,13 @@ mod tests {
             target_is_inside: None,
         });
 
+        let redirected_write_target = |command: &str, context| {
+            let (risks, _) = analyze_command_risks_with_workspace(command, context);
+            risks.into_iter().find_map(|r| match r {
+                CommandRisk::WorkspaceOutWrite(target) => Some(target),
+                _ => None,
+            })
+        };
         for command in ["echo diagnostic >&2", "printf diagnostic 2>&1", "exec 3>&1"] {
             assert_eq!(
                 redirected_write_target(command, context),
@@ -2787,14 +2446,19 @@ mod tests {
     }
 
     #[test]
-    fn zsh_heuristic_false_positive_in_string() {
-        // Heuristic scanner WILL flag zmodload in echo strings (conservative, false positives OK)
-        let risks = analyze_command_risks("echo 'use zmodload to load modules'");
-        assert!(
-            risks
-                .iter()
-                .any(|r| matches!(r, CommandRisk::ZshDangerous(_)))
-        );
+    fn zsh_builtin_is_only_dangerous_when_invoked() {
+        for (command, blocked) in [
+            ("echo 'use zmodload to load modules'", false),
+            ("command zmodload zsh/net/tcp", true),
+        ] {
+            assert_eq!(
+                analyze_command_risks(command)
+                    .iter()
+                    .any(|r| matches!(r, CommandRisk::ZshDangerous(_))),
+                blocked,
+                "{command}"
+            );
+        }
     }
 
     // --- edge cases ---
@@ -2840,7 +2504,13 @@ mod tests {
 
     #[test]
     fn rm_catastrophic_compound_commands() {
-        // Compound commands: find_standalone_word() locates rm anywhere in the string
+        assert!(!is_rm_catastrophic_rm_path("echo 'example rm -rf /'"));
+        assert!(!is_rm_catastrophic_rm_path("echo ok # rm -rf /"));
+        assert!(!is_rm_catastrophic_rm_path("rm -r ./build && echo -f /"));
+        assert!(!is_rm_catastrophic_rm_path("rm -- -rf /tmp"));
+        assert!(is_rm_catastrophic_rm_path("rm -rf ./build /etc"));
+        assert!(is_rm_catastrophic_rm_path("sh -c '/bin/rm -rf /'"));
+        assert!(is_rm_catastrophic_rm_path("rm -rf"));
         assert!(is_rm_catastrophic_rm_path("sudo rm -rf /"));
         assert!(is_rm_catastrophic_rm_path("sudo rm -rf /; echo done"));
         assert!(is_rm_catastrophic_rm_path("sudo rm -rf /etc&&echo done"));

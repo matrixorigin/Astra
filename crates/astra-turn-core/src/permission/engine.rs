@@ -1642,49 +1642,31 @@ fn execute_hard_deny_reason(tool_name: &str, args: &Value) -> Option<String> {
         return None;
     }
     let command = command_hint_from_args(args)?;
-    let lower = command.to_ascii_lowercase();
-    if crate::safety_middleware::absolute_dangerous_command_reason(command).is_some() {
+    let astra_sandbox::BashSafetyReport {
+        findings, risks, ..
+    } = astra_sandbox::bash_safety_findings(command);
+    if crate::safety_middleware::circuit_breaker(command, &findings, true).is_some() {
         return Some("Dangerous command refused".to_string());
     }
-    if lower.contains("shred ") || lower.contains("wipefs") {
-        return Some("Dangerous command refused: destructive disk/file wiping".to_string());
+    for risk in risks {
+        if let astra_sandbox::CommandRisk::DestructiveCommand(name) = risk {
+            match name.as_str() {
+                "shred" | "wipefs" => {
+                    return Some(
+                        "Dangerous command refused: destructive disk/file wiping".to_string(),
+                    );
+                }
+                "fdisk" | "sfdisk" | "parted" => {
+                    return Some("Dangerous command refused: low-level disk mutation".to_string());
+                }
+                _ => {}
+            }
+        }
     }
-    if ["fdisk", "parted "].iter().any(|p| lower.contains(p)) {
-        return Some("Dangerous command refused: low-level disk mutation".to_string());
-    }
-    if contains_pipe_to(&lower, "sh")
-        || contains_pipe_to(&lower, "bash")
-        || contains_pipe_to(&lower, "/bin/sh")
-        || contains_pipe_to(&lower, "/bin/bash")
-    {
+    if findings.contains(&astra_sandbox::BashSafetyFinding::ShellPipeline) {
         return Some("Dangerous command refused: shell interpreter pipeline".to_string());
     }
     None
-}
-
-fn contains_pipe_to(command: &str, target: &str) -> bool {
-    let bytes = command.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'|' || (i > 0 && bytes[i - 1] == b'\\') {
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let rest = &command[j..];
-        if rest == target
-            || rest
-                .strip_prefix(target)
-                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 fn fingerprinted_override(
@@ -2668,6 +2650,31 @@ mod tests {
             HardDecision::NeedExternal { .. }
         ));
         assert!(matches!(envelope.source, DecisionSource::AskRule { .. }));
+    }
+
+    #[test]
+    fn shell_deny_rules_distinguish_operands_from_invocations() {
+        let ctx = crate::permission::types::PermissionSyncContext::root(
+            crate::permission::types::PermissionMode::Auto,
+        );
+        for (cmd, deny) in [
+            ("echo 'wipefs documentation'", false),
+            ("echo 'example: cat file | bash -s'", false),
+            ("printf '%s' 'departed yesterday'", false),
+            ("echo ok # fdisk", false),
+            ("echo ok && wipefs /dev/sda", true),
+            ("cat file | bash -s", true),
+            ("cat file | /bin/sh", true),
+            ("sh -c 'fdisk /dev/sda'", true),
+        ] {
+            let result = evaluate_permission("bash", &serde_json::json!({"command": cmd}), &ctx);
+            assert_eq!(
+                matches!(result.decision, HardDecision::Deny { .. }),
+                deny,
+                "{cmd}: {:?}",
+                result.decision
+            );
+        }
     }
 
     #[test]

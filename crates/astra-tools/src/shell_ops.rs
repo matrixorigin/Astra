@@ -25,22 +25,14 @@ use crate::{ToolResult, per_tool_output_limit, truncate_output};
 const GREP_TIMEOUT: Duration = Duration::from_secs(20);
 const GREP_MAX_RENDERED_LINE_CHARS: usize = 1_200;
 
-fn is_background_task_tool_shell_invocation(command: &str, tool: &str) -> bool {
-    let lower = command.trim().to_ascii_lowercase();
-    lower.match_indices(tool).any(|(idx, _)| {
-        let before = lower[..idx].chars().rev().find(|c| !c.is_whitespace());
-        let after = lower[idx + tool.len()..].chars().next();
-        let command_position = before.is_none_or(|c| matches!(c, ';' | '|' | '&' | '('));
-        let command_end = after
-            .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | ';' | '|' | '&' | '<' | '>'));
-        command_position && command_end
-    })
-}
-
 pub fn background_task_tool_pseudo_call_error(command: &str) -> Option<String> {
-    let tool = ["task_output", "task_list", "task_input", "task_stop"]
-        .into_iter()
-        .find(|tool| is_background_task_tool_shell_invocation(command, tool))?;
+    if !command.to_ascii_lowercase().contains("task_") {
+        return None;
+    }
+    let tool = astra_sandbox::first_bash_command_named(
+        command,
+        &["task_output", "task_list", "task_input", "task_stop"],
+    )?;
     Some(format!(
         "Error: `{tool}` is a background-task tool, not a bash command. \
          Call the `{tool}` tool directly through the tool interface. \
@@ -457,175 +449,6 @@ struct SearchIgnoreRule {
     negated: bool,
 }
 
-/// Policy validation for `execute_bash` (and server-side `bash` when routed through the same path).
-/// Managed Edge execution additionally applies a mount-namespace filesystem
-/// boundary because command parsing cannot enumerate arbitrary writers.
-///
-/// Layering:
-/// 1. Local rules for shell syntax with no ordinary executable (`rm -rf`, fork bombs, etc.).
-/// 2. [`analyze_command_risks`] (tree-sitter command analysis): any reported risk **blocks** except
-///    [`CommandRisk::PathTraversal`] and [`CommandRisk::NetworkAccess`], which are allowed here
-///    so normal `cd ../..` and `curl`/`wget` workflows remain usable (network still subject to
-///    sandbox/permissions elsewhere). All other sandbox risks (e.g. [`CommandRisk::Eval`],
-///    [`CommandRisk::ProcessSubstitution`]) fail closed so we never return Ok when the sandbox
-///    flags a higher-severity pattern only in AST.
-///
-/// Returns true if any of `tokens` appears in `lower_cmd` as a standalone
-/// shell command token (not as a substring of another identifier).
-///
-/// A token match means the candidate is preceded by start-of-string or a
-/// shell separator (space, tab, `;`, `|`, `&`, `(`, newline) and followed
-/// by the same set OR end-of-string. This catches `socat\tTCP:…`,
-/// `;socat …`, `| telnet …`, and bare `socat`, while leaving
-/// `socatenated` / `mytelnetlog` untouched.
-/// Detect `rm` with both recursive and force flags in any order/spacing.
-/// Catches: rm -rf, rm -r -f, rm -rfv, rm -R -f, rm --recursive --force, rm -r --force, etc.
-///
-/// The input is split into individual commands by shell operators (`;`, `|`,
-/// `&&`, `||`, newlines). Each command is checked independently so that flags
-/// on a later command (e.g. `echo -r -f`) are never attributed to an earlier
-/// `rm`. Within a single command, all flag-bearing arguments are scanned
-/// regardless of interleaved path arguments, because `rm` accepts flags and
-/// paths in any order.
-fn is_rm_recursive_force(lower: &str) -> bool {
-    use std::path::Path;
-
-    // Split into individual commands by shell operators.
-    for segment in lower.split(&[';', '\n']) {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            continue;
-        }
-        // Further split by pipe and background operators
-        for script in segment.split(&['|', '&']) {
-            let script = script.trim();
-            if script.is_empty() {
-                continue;
-            }
-            let tokens: Vec<&str> = script.split_whitespace().collect();
-            if tokens.is_empty() {
-                continue;
-            }
-            // Recursively check `bash -c "<script>"`, `sh -c "<script>"`, etc.
-            // This closes the simplest bypass where a user wraps `rm -rf` in a
-            // quoted -c argument that the tokenizer can't see inside.
-            if let Some(inner_script) = extract_c_argument(&tokens) {
-                if is_rm_recursive_force(inner_script) {
-                    return true;
-                }
-                continue;
-            }
-            // Check the basename of token[0] — a path like /usr/bin/rm
-            // or busybox alias should still be recognized as rm.
-            let first = tokens[0];
-            let basename = Path::new(first)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(first);
-            // Multi-call binaries: busybox rm, toybox rm, etc.
-            let is_rm_cmd = if basename == "rm" {
-                true
-            } else if (basename == "busybox" || basename == "toybox") && tokens.len() >= 2 {
-                let second = Path::new(tokens[1])
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(tokens[1]);
-                second == "rm"
-            } else {
-                false
-            };
-            if !is_rm_cmd {
-                continue;
-            }
-
-            // tokens[0] is the rm command (verified via basename above).
-            // Check all subsequent tokens for recursive + force flags.
-            let mut has_recursive = false;
-            let mut has_force = false;
-            for &arg in &tokens[1..] {
-                if arg == "--recursive" {
-                    has_recursive = true;
-                } else if arg == "--force" {
-                    has_force = true;
-                } else if arg.starts_with("--") {
-                } else if arg.starts_with('-') {
-                    for c in arg.chars().skip(1) {
-                        match c {
-                            'r' | 'R' => has_recursive = true,
-                            'f' => has_force = true,
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            if has_recursive && has_force {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// When args looks like `["bash", "-c", "\"rm -rf /\""]` (or `sh`, `zsh`),
-/// extract the script argument with outer quotes stripped and return it
-/// for recursive scanning. Returns `None` if the command is not a
-/// `*-c <script>` invocation.
-fn extract_c_argument<'a>(args: &[&'a str]) -> Option<&'a str> {
-    // Match `bash -c <script>`, `sh -c <script>`, `zsh -c <script>`.
-    if args.len() < 3 {
-        return None;
-    }
-    if !matches!(
-        args[0],
-        "bash"
-            | "sh"
-            | "zsh"
-            | "/bin/bash"
-            | "/bin/sh"
-            | "/bin/zsh"
-            | "/usr/bin/bash"
-            | "/usr/bin/sh"
-            | "/usr/bin/zsh"
-    ) {
-        return None;
-    }
-    if args[1] != "-c" {
-        return None;
-    }
-    let script = args[2];
-    // Strip one layer of matching outer quotes (single or double).
-    let stripped = if (script.starts_with('"') && script.ends_with('"'))
-        || (script.starts_with('\'') && script.ends_with('\''))
-    {
-        &script[1..script.len().saturating_sub(1)]
-    } else {
-        script
-    };
-    Some(stripped)
-}
-
-fn has_blocked_command_token(lower_cmd: &str, tokens: &[&str]) -> bool {
-    fn is_sep(c: char) -> bool {
-        matches!(c, ' ' | '\t' | ';' | '|' | '&' | '(' | '\n' | '\r')
-    }
-    for tok in tokens {
-        let tlen = tok.len();
-        let mut start = 0;
-        while let Some(off) = lower_cmd[start..].find(tok) {
-            let idx = start + off;
-            let before_ok = idx == 0 || lower_cmd[..idx].chars().next_back().is_some_and(is_sep);
-            let after_idx = idx + tlen;
-            let after_ok = after_idx == lower_cmd.len()
-                || lower_cmd[after_idx..].chars().next().is_some_and(is_sep);
-            if before_ok && after_ok {
-                return true;
-            }
-            start = idx + tlen;
-        }
-    }
-    false
-}
-
 pub enum BashPreflightRequest<'a> {
     Command {
         command: &'a str,
@@ -780,54 +603,20 @@ fn validate_execute_bash_command_with_risks(
         return Err(ToolResult::error("Error: empty bash command".into()));
     }
     validate_bash_background_task_contract(cmd).map_err(ToolResult::error)?;
-    let lower = cmd.to_ascii_lowercase();
-    // Fork bombs are shell syntax rather than an executable invocation, so
-    // they remain an explicit syntax check. Executable risks are owned by the
-    // AST analyzer below and must not scan heredoc/interpreter source text.
-    for pat in [" :(){", ":(){ :"] {
-        if lower.contains(pat) {
-            return Err(ToolResult::error(format!(
-                "Error: bash command matches a blocked destructive pattern ({pat:?})"
-            )));
-        }
-    }
-    // **rm -rf hard block**: detect recursive+force deletion semantically,
-    // not just string patterns. Block: rm -rf, rm -r -f, rm --recursive --force,
-    // and indirect invocation via find/xargs. From first principles: the
-    // semantic intent is "delete recursively without confirmation", which
-    // must be blocked regardless of flag ordering or invocation method.
-    if is_rm_recursive_force(&lower) {
-        return Err(ToolResult::error(
-            "Error: recursive force deletion (rm -rf) requires explicit confirmation (use rm -r without -f, or confirm via permission layer)".into(),
-        ));
-    }
-    if (lower.contains("curl ") || lower.contains("wget "))
-        && (lower.contains("| bash")
-            || lower.contains("| sh")
-            || lower.contains("| zsh")
-            || lower.contains("> bash")
-            || lower.contains("> sh"))
-    {
-        return Err(ToolResult::error(
-            "Error: piping download output into a shell is blocked in execute_bash".into(),
-        ));
-    }
-    if lower.contains("nc ") || lower.contains("netcat") || lower.contains("ncat ") {
-        return Err(ToolResult::error(
-            "Error: netcat-style networking in bash is blocked".into(),
-        ));
-    }
-    // Word-boundary match for socat/telnet so `socat\tTCP:…`, `;socat …`,
-    // `| telnet …`, and bare `socat` are all blocked, while substrings inside
-    // other identifiers (e.g. `socatenated`, `mytelnetlog`) are not.
-    if has_blocked_command_token(&lower, &["socat", "telnet"]) {
-        return Err(ToolResult::error(
-            "Error: socat/telnet networking in bash is blocked".into(),
-        ));
-    }
-
     for risk in risks {
         match &risk {
+            CommandRisk::DestructiveCommand(name) if name == "rm -rf" => {
+                return Err(ToolResult::error(
+                    "Error: recursive force deletion (rm -rf) requires explicit confirmation (use rm -r without -f, or confirm via permission layer)".into(),
+                ));
+            }
+            CommandRisk::RestrictedNetworkCommand(name) => {
+                let message = match name.as_str() {
+                    "socat" | "telnet" => "Error: socat/telnet networking in bash is blocked",
+                    _ => "Error: netcat-style networking in bash is blocked",
+                };
+                return Err(ToolResult::error(message.into()));
+            }
             // Allowed here only — still constrained by local rules + permission layer.
             CommandRisk::PathTraversal | CommandRisk::NetworkAccess => {}
             // Intentionally still allowed: benign redirects are common in build scripts;
@@ -1214,7 +1003,6 @@ pub fn attach_bash_workdir_evidence(
         );
 }
 
-/// Returns `true` if an `rm -rf` / `rm -fr` command targets a catastrophic path
 struct GrepRequest<'a> {
     projection: grep_capture::Projection,
     deadline: tokio::time::Instant,
@@ -8114,6 +7902,47 @@ exec sleep 15
         // All kill usage is ProcessControl — correctly blocked
         assert!(validate_execute_bash_command("kill -15 1234").is_err());
         assert!(validate_execute_bash_command("kill 1234").is_err());
+    }
+
+    #[tokio::test]
+    async fn bash_network_policy_preserves_program_text() {
+        let workspace = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(workspace.path());
+        let result = execute_bash(
+            &ctx,
+            &serde_json::json!({"command": "cat > drawing.lsp <<'LISP'\n(princ \"OK\")\nLISP"}),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.output);
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("drawing.lsp"))
+                .unwrap()
+                .trim(),
+            r#"(princ "OK")"#
+        );
+        assert!(validate_execute_bash_command("bash -c 'printf netcat'").is_ok());
+        assert!(validate_execute_bash_command("python3 - <<'PY'\nprint('nc test')\nPY").is_ok());
+        assert!(
+            validate_execute_bash_command("printf '%s' 'nc netcat ncat socat telnet tools'")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn bash_network_policy_blocks_executables() {
+        for command in [
+            "nc",
+            "/usr/bin/netcat",
+            "env ncat",
+            "bash <<'SCRIPT'\nnc -h\nSCRIPT",
+            "sh <<< 'netcat -h'",
+            "bash -c 'nc -h'",
+            "echo ok | xargs telnet",
+            "find . -exec socat {} +",
+            "cat <<'EOF'\nhello\nEOF\nnc -h",
+        ] {
+            assert!(validate_execute_bash_command(command).is_err(), "{command}");
+        }
     }
 
     // --- Bug #7: socat/telnet bypass ---

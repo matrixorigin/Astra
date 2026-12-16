@@ -613,6 +613,7 @@ dependencies = [
  "tracing",
  "tree-sitter",
  "tree-sitter-bash",
+ "tree-sitter-python",
  "uuid",
 ]
 
