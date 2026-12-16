@@ -246,6 +246,22 @@ async fn doctor_output(
 }
 
 #[cfg(unix)]
+async fn mock_refresh_keys(server: &wiremock::MockServer) {
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path},
+    };
+    Mock::given(method("GET"))
+        .and(path("/realms/moi/protocol/openid-connect/certs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "keys": [{"kty":"RSA", "kid":"test", "n":"AQAB", "e":"AQAB"}]
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[cfg(unix)]
 async fn mock_doctor_health(server: &wiremock::MockServer, calls: u64) {
     use wiremock::{
         Mock, ResponseTemplate,
@@ -449,13 +465,14 @@ async fn doctor_distinguishes_native_refresh_failure_outcomes() {
     };
 
     let server = MockServer::start().await;
-    mock_doctor_health(&server, 3).await;
+    mock_doctor_health(&server, 4).await;
     Mock::given(path("/auth/me"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
         .mount(&server)
         .await;
     let issuer = MockServer::start().await;
+    mock_refresh_keys(&issuer).await;
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
         .respond_with(
@@ -465,11 +482,24 @@ async fn doctor_distinguishes_native_refresh_failure_outcomes() {
         .mount(&issuer)
         .await;
     let gateway = MockServer::start().await;
+    mock_refresh_keys(&gateway).await;
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
         .respond_with(ResponseTemplate::new(503))
         .expect(1)
         .mount(&gateway)
+        .await;
+    let unavailable_keys = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/realms/moi/protocol/openid-connect/certs"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&unavailable_keys)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&unavailable_keys)
         .await;
     // Port zero cannot name a listening service and fails without a timeout.
     for (origin, hint, expected) in [
@@ -485,6 +515,14 @@ async fn doctor_distinguishes_native_refresh_failure_outcomes() {
             gateway.uri(),
             "Astra could not confirm the sign-in refresh.".to_string(),
             SignInStatus::ReauthenticationRequired,
+        ),
+        (
+            unavailable_keys.uri(),
+            format!(
+                "Could not reach the sign-in service. Retry `astra --api-url={} doctor`",
+                server.uri()
+            ),
+            SignInStatus::SignedIn,
         ),
         (
             "http://127.0.0.1:0".to_string(),
@@ -1251,6 +1289,7 @@ async fn doctor_native_recovery_keeps_the_selected_server_when_environment_diffe
         unix_now().unwrap() - 1,
     );
     mock_doctor_health(&server, 1).await;
+    mock_refresh_keys(&server).await;
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
         .respond_with(

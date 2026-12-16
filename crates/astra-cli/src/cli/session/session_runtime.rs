@@ -2885,6 +2885,8 @@ mod tests {
         let native_auth = match std::env::var("ASTRA_TEST_BANNER_AUTH").as_deref() {
             Ok("refreshing") => Some(Err(super::AccessMiss::RefreshInProgress)),
             Ok("renewal") => Some(Err(super::AccessMiss::ReauthenticationRequired)),
+            Ok("unknown") => Some(Err(super::AccessMiss::RefreshOutcomeUnknown)),
+            Ok("offline") => Some(Err(super::AccessMiss::NetworkUnavailable)),
             Ok("signed_in") => Some(Ok(())),
             _ => None,
         };
@@ -2923,6 +2925,8 @@ mod tests {
         for (auth, expected) in [
             ("refreshing", "sign-in refreshing"),
             ("renewal", "sign-in needs renewal"),
+            ("unknown", "sign-in refresh unconfirmed"),
+            ("offline", "sign-in temporarily unavailable"),
             ("signed_in", "A S T R A"),
         ] {
             let home = tempfile::tempdir().unwrap();
@@ -2945,6 +2949,9 @@ mod tests {
             assert!(!visible.contains("not logged in"), "{auth}: {visible}");
             for obsolete in ["Welcome", "Tips", "Status", "skills", "deepseek"] {
                 assert!(!visible.contains(obsolete), "{auth}: {visible}");
+            }
+            if matches!(auth, "unknown" | "offline") {
+                assert!(!visible.contains("/login"), "{auth}: {visible}");
             }
             if auth == "signed_in" {
                 assert!(!visible.contains("logged in"), "{visible}");

@@ -1225,7 +1225,7 @@ async fn clear_unsent_rotation(
             diagnostic
                 .record("pending_clear", "storage_failed", None, None, Some(&error))
                 .await;
-            Err(CredentialFailure::Unavailable(error))
+            Err(rotation_owner_change(&error).unwrap_or(CredentialFailure::Unavailable(error)))
         }
     }
 }
@@ -1242,6 +1242,9 @@ async fn settle_token_rotation<S>(
 where
     S: Fn(&Path) -> std::io::Result<()> + Clone + Send + 'static,
 {
+    // Resolve the read-only dependency before consuming a one-time grant.
+    // The pending write below rechecks the account after this network wait.
+    let keys = fetch_rotation_keys(&client, &expected.environment.jwks_uri, &diagnostic).await?;
     diagnostic
         .record("pending_write", "started", None, None, None)
         .await;
@@ -1253,10 +1256,15 @@ where
             // spawn_blocking outlives cancellation of its awaiting task.
             // Retain rotation ownership until the durable write finishes.
             let _write_guard = write_guard;
-            store.update_with_sync(&pending_expected, None, pending_sync, |session| {
-                session.refresh_pending = true;
-                Ok(())
-            })
+            store.update_with_sync(
+                &pending_expected,
+                Some(&PublicationControl::new(std::time::Duration::from_secs(5))),
+                pending_sync,
+                |session| {
+                    session.refresh_pending = true;
+                    Ok(())
+                },
+            )
         })
         .await;
     match pending {
@@ -1264,7 +1272,9 @@ where
             diagnostic
                 .record("pending_write", "storage_failed", None, None, Some(&error))
                 .await;
-            return Err(CredentialFailure::Unavailable(error));
+            return Err(
+                rotation_owner_change(&error).unwrap_or(CredentialFailure::Unavailable(error))
+            );
         }
         Ok(committed) if !committed.directory_synced => {
             let error = "refresh intent is visible but its durability is unconfirmed";
@@ -1406,7 +1416,7 @@ where
         .await;
     let expires_at = unix_now().map_err(CredentialFailure::Unavailable)? + token.expires_in;
     if let Err(error) =
-        verify_rotated_identity(&client, &expected, &token.access_token, &diagnostic).await
+        verify_rotated_identity(&client, &expected, &token.access_token, keys, &diagnostic).await
     {
         diagnostic
             .record(
@@ -1418,11 +1428,11 @@ where
             )
             .await;
         tracing::warn!(%error, "rotated token identity check failed");
+        // The replacement has never been published, even if a signing-key
+        // rollover required a second lookup and that lookup failed.
+        let _ = revoke(&expected.environment, &token.refresh_token).await;
         let failure = match error {
-            RotationVerificationError::Invalid(_) => {
-                let _ = revoke(&expected.environment, &token.refresh_token).await;
-                CredentialFailure::RotationRejected
-            }
+            RotationVerificationError::Invalid(_) => CredentialFailure::RotationRejected,
             RotationVerificationError::KeysUnavailable => CredentialFailure::RotationUnconfirmed,
         };
         return Err(log_rotation_failure(failure));
@@ -1437,13 +1447,18 @@ where
     let writer_store = store.clone();
     let write_result = tokio::task::spawn_blocking(move || {
         let _write_guard = write_guard;
-        writer_store.update_with_sync(&saved, None, sync_directory, |session| {
-            session.access_token = access_token;
-            session.refresh_token = refresh_token;
-            session.expires_at = expires_at;
-            session.refresh_pending = false;
-            Ok(())
-        })
+        writer_store.update_with_sync(
+            &saved,
+            Some(&PublicationControl::new(std::time::Duration::from_secs(5))),
+            sync_directory,
+            |session| {
+                session.access_token = access_token;
+                session.refresh_token = refresh_token;
+                session.expires_at = expires_at;
+                session.refresh_pending = false;
+                Ok(())
+            },
+        )
     })
     .await;
     let durable = match write_result {
@@ -1459,7 +1474,9 @@ where
                 .await;
             let _ = revoke(&expected.environment, &token.refresh_token).await;
             tracing::warn!(cause = %error, "rotated token could not be saved");
-            return Err(log_rotation_failure(classify_post_rotation_save(error)));
+            return Err(log_rotation_failure(
+                rotation_owner_change(&error).unwrap_or(CredentialFailure::RotationUnconfirmed),
+            ));
         }
         Err(_) => {
             // A worker panic does not establish whether rename committed.
@@ -1491,13 +1508,13 @@ where
         .map_err(CredentialFailure::from_session_read)
 }
 
-fn classify_post_rotation_save(error: String) -> CredentialFailure {
-    match error.as_str() {
-        "MOI session logged out during operation" => CredentialFailure::LoggedOut,
+fn rotation_owner_change(error: &str) -> Option<CredentialFailure> {
+    match error {
+        "MOI session logged out during operation" => Some(CredentialFailure::LoggedOut),
         "MOI environment changed during operation" | "MOI account changed during operation" => {
-            CredentialFailure::AccountChanged
+            Some(CredentialFailure::AccountChanged)
         }
-        _ => CredentialFailure::RotationUnconfirmed,
+        _ => None,
     }
 }
 
@@ -1514,54 +1531,112 @@ enum RotationVerificationError {
     KeysUnavailable,
 }
 
+fn usable_rotation_key(key: &jsonwebtoken::jwk::Jwk) -> bool {
+    use jsonwebtoken::jwk::{AlgorithmParameters, KeyAlgorithm, KeyOperations, PublicKeyUse};
+    let common = &key.common;
+    matches!(key.algorithm, AlgorithmParameters::RSA(_))
+        && matches!(common.key_algorithm, None | Some(KeyAlgorithm::RS256))
+        && matches!(common.public_key_use, None | Some(PublicKeyUse::Signature))
+        && common
+            .key_operations
+            .as_ref()
+            .is_none_or(|ops| ops.contains(&KeyOperations::Verify))
+        && common.key_id.as_ref().is_some_and(|kid| !kid.is_empty())
+        && jsonwebtoken::DecodingKey::from_jwk(key).is_ok()
+}
+
 async fn fetch_rotation_keys(
     client: &reqwest::Client,
     uri: &str,
     diagnostic: &RotationDiagnostic,
-) -> Result<jsonwebtoken::jwk::JwkSet, RotationVerificationError> {
-    use RotationVerificationError::KeysUnavailable;
+) -> Result<jsonwebtoken::jwk::JwkSet, CredentialFailure> {
     use std::time::Duration;
+    use tokio::time::Instant;
 
-    // This is a read, so retries reuse the same token response. The budget
-    // leaves time for publication and cleanup within the CLI helper deadline.
+    // Allow a slow successful GET the normal UC timeout. Retries share it.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut failure = CredentialFailure::NetworkUnavailable;
     for attempt in 0..3 {
-        let fetch = async {
-            let response = client.get(uri).send().await.map_err(|error| {
-                tracing::debug!(cause = %transport_cause(error), "cannot fetch UC signing keys");
-                KeysUnavailable
-            })?;
-            let status = response.status();
-            diagnostic
-                .record(
-                    "signing_keys",
-                    "received",
-                    Some(status.as_u16()),
-                    response_request_id(&response).as_deref(),
-                    None,
-                )
-                .await;
-            if !status.is_success() {
-                return Ok(None);
+        if attempt > 0 {
+            let delay = Duration::from_millis(200 << (attempt - 1));
+            if Instant::now() + delay >= deadline {
+                break;
             }
-            bounded_json(response)
-                .await
-                .map(Some)
-                .map_err(|_| KeysUnavailable)
+            tokio::time::sleep(delay).await;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        failure = CredentialFailure::NetworkUnavailable;
+        let response = match client.get(uri).timeout(remaining).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let reason = if error.is_timeout() {
+                    "request_timeout"
+                } else {
+                    "transport_failed"
+                };
+                diagnostic
+                    .record(
+                        "signing_keys",
+                        reason,
+                        None,
+                        None,
+                        Some(&transport_cause(error)),
+                    )
+                    .await;
+                continue;
+            }
         };
-        if let Ok(Ok(Some(keys))) = tokio::time::timeout(Duration::from_secs(4), fetch).await {
-            return Ok(keys);
+        let status = response.status();
+        let id = response_request_id(&response);
+        diagnostic
+            .record(
+                "signing_keys",
+                "received",
+                Some(status.as_u16()),
+                id.as_deref(),
+                None,
+            )
+            .await;
+        if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+            continue;
         }
-        if attempt < 2 {
-            tokio::time::sleep(Duration::from_millis(200 << attempt)).await;
+        if !status.is_success() {
+            return Err(CredentialFailure::Unavailable(
+                "UC signing key request rejected".into(),
+            ));
         }
+        let error = match bounded_json::<jsonwebtoken::jwk::JwkSet>(response).await {
+            Ok(mut keys) => {
+                keys.keys.retain(usable_rotation_key);
+                if !keys.keys.is_empty() {
+                    return Ok(keys);
+                }
+                "no usable UC signing keys".to_string()
+            }
+            Err(error) => error,
+        };
+        diagnostic
+            .record(
+                "signing_keys",
+                "invalid_response",
+                Some(status.as_u16()),
+                id.as_deref(),
+                Some(&error),
+            )
+            .await;
+        failure = CredentialFailure::Unavailable(error);
     }
-    Err(KeysUnavailable)
+    Err(failure)
 }
 
 async fn verify_rotated_identity(
     client: &reqwest::Client,
     current: &NativeSession,
     token: &str,
+    mut keys: jsonwebtoken::jwk::JwkSet,
     diagnostic: &RotationDiagnostic,
 ) -> Result<(), RotationVerificationError> {
     use RotationVerificationError::{Invalid, KeysUnavailable};
@@ -1576,7 +1651,12 @@ async fn verify_rotated_identity(
     let kid = header
         .kid
         .ok_or(Invalid("missing rotated UC token signing key"))?;
-    let keys = fetch_rotation_keys(client, &current.environment.jwks_uri, diagnostic).await?;
+    if keys.find(&kid).is_none() {
+        // The issuer can change its signing key between the GET and POST.
+        keys = fetch_rotation_keys(client, &current.environment.jwks_uri, diagnostic)
+            .await
+            .map_err(|_| KeysUnavailable)?;
+    }
     let key = DecodingKey::from_jwk(keys.find(&kid).ok_or(KeysUnavailable)?)
         .map_err(|_| KeysUnavailable)?;
     #[derive(Clone, Deserialize)]
@@ -1702,12 +1782,13 @@ mod tests {
     }
 
     async fn rotation_fixture(subject: &'static str) -> RotationFixture {
-        rotation_fixture_with_jwks_failures(subject, 0).await
+        rotation_fixture_with_keys(subject, 0, false).await
     }
 
-    async fn rotation_fixture_with_jwks_failures(
+    async fn rotation_fixture_with_keys(
         subject: &'static str,
         failures: usize,
+        rollover: bool,
     ) -> RotationFixture {
         use axum::{
             Form, Json, Router,
@@ -1747,9 +1828,15 @@ mod tests {
         );
         let app = Router::new()
             .route("/realms/moi/protocol/openid-connect/certs", get({
+                let posted = rotations.clone();
                 let remaining = Arc::new(AtomicUsize::new(failures));
                 move || {
-                    let failed = remaining.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+                    let mut jwks = jwks.clone();
+                    let before_rollover = rollover && posted.load(Ordering::SeqCst) == 0;
+                    if before_rollover {
+                        jwks["keys"][0]["kid"] = "old-key".into();
+                    }
+                    let failed = !before_rollover && remaining.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
                     async move {
                         if failed { Err(axum::http::StatusCode::SERVICE_UNAVAILABLE) } else { Ok(Json(jwks)) }
                     }
@@ -2415,7 +2502,7 @@ mod tests {
     #[tokio::test]
     async fn signing_key_retry_uses_the_same_token_exchange() {
         use std::sync::atomic::Ordering;
-        let fixture = rotation_fixture_with_jwks_failures("A", 1).await;
+        let fixture = rotation_fixture_with_keys("A", 1, false).await;
         let (_directory, store) = store();
         let mut expired = session("A");
         expired.environment = fixture.environment.clone();
@@ -2466,9 +2553,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signing_key_outage_does_not_revoke_or_replay_refresh() {
+    async fn signing_key_rollover_refetches_keys_without_replaying_the_grant() {
         use std::sync::atomic::Ordering;
-        let fixture = rotation_fixture_with_jwks_failures("A", usize::MAX).await;
+        for failures in [0, 3] {
+            let fixture = rotation_fixture_with_keys("A", failures, true).await;
+            let (_directory, store) = store();
+            let mut expired = session("A");
+            expired.environment = fixture.environment.clone();
+            expired.expires_at = unix_now().unwrap();
+            store.publish(expired).unwrap();
+            fixture.release.notify_one();
+            let result = store.credential("astra", None).await;
+            if failures == 0 {
+                result.unwrap();
+                assert_eq!(store.current().unwrap().refresh_token, "synthetic-rotated");
+                assert_eq!(fixture.revocations.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(result.unwrap_err(), CredentialFailure::RotationUnconfirmed);
+                assert_eq!(fixture.revocations.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    store.credential("moi", None).await.unwrap_err(),
+                    CredentialFailure::RotationInterrupted
+                );
+            }
+            assert_eq!(fixture.rotations.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn signing_key_outage_preserves_refresh_for_the_next_request() {
+        use std::sync::atomic::Ordering;
+        let fixture = rotation_fixture_with_keys("A", 3, false).await;
         let (_directory, store) = store();
         let mut expired = session("A");
         expired.environment = fixture.environment.clone();
@@ -2477,11 +2592,11 @@ mod tests {
         fixture.release.notify_one();
 
         let error = store.credential("astra", None).await.unwrap_err();
-        assert_eq!(error.access_miss(), AccessMiss::RefreshOutcomeUnknown);
-        assert_eq!(
-            store.credential("moi", None).await.unwrap_err(),
-            CredentialFailure::RotationInterrupted
-        );
+        assert_eq!(error, CredentialFailure::NetworkUnavailable);
+        assert!(!store.current().unwrap().refresh_pending);
+        assert_eq!(fixture.rotations.load(Ordering::SeqCst), 0);
+        store.credential("moi", None).await.unwrap();
+        assert_eq!(store.current().unwrap().refresh_token, "synthetic-rotated");
         assert_eq!(fixture.rotations.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.revocations.load(Ordering::SeqCst), 0);
     }
@@ -2635,6 +2750,83 @@ mod tests {
         }
     }
 
+    fn expired_store_at(origin: &str) -> (tempfile::TempDir, NativeStore) {
+        let (directory, store) = store();
+        let mut expiring = session("A");
+        expiring.environment = Environment {
+            issuer: format!("{origin}/realms/moi"),
+            authorization_endpoint: format!("{origin}/api/v1/uc/oauth2/authorize"),
+            token_endpoint: format!("{origin}/realms/moi/protocol/openid-connect/token"),
+            revocation_endpoint: format!("{origin}/realms/moi/protocol/openid-connect/revoke"),
+            jwks_uri: format!("{origin}/realms/moi/protocol/openid-connect/certs"),
+            ..expiring.environment
+        };
+        expiring.expires_at = unix_now().unwrap();
+        store.publish(expiring).unwrap();
+        (directory, store)
+    }
+
+    #[tokio::test]
+    async fn refused_token_connection_after_preflight_clears_pending_intent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_directory, store) =
+            expired_store_at(&format!("http://{}", listener.local_addr().unwrap()));
+        let request = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            serve_preflight_keys(stream).await;
+        });
+        assert_eq!(
+            store.credential("moi", None).await.unwrap_err(),
+            CredentialFailure::NetworkUnavailable
+        );
+        request.await.unwrap();
+        let current = store.current().unwrap();
+        assert!(!current.refresh_pending);
+        assert_eq!(current.refresh_token, "synthetic-refresh");
+        wait_for_diagnostics(&store, &[("http", "connect_failed")]).await;
+    }
+
+    #[tokio::test]
+    async fn account_switch_during_key_lookup_stops_before_consuming_the_grant() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_directory, store) =
+            expired_store_at(&format!("http://{}", listener.local_addr().unwrap()));
+        let clone = store.clone();
+        let helper = tokio::spawn(async move { clone.credential("astra", None).await });
+        let (stream, _) = listener.accept().await.unwrap();
+        let (replacement, _) = store.publish(session("B")).unwrap();
+        drop(listener);
+        serve_preflight_keys(stream).await;
+        assert_eq!(
+            helper.await.unwrap().unwrap_err(),
+            CredentialFailure::AccountChanged
+        );
+        let current = store.current().unwrap();
+        assert!(!current.refresh_pending);
+        assert_eq!(current.generation, replacement.generation);
+    }
+
+    async fn serve_preflight_keys(mut stream: tokio::net::TcpStream) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut lines = BufReader::new(&mut stream).lines();
+        assert!(
+            lines
+                .next_line()
+                .await
+                .unwrap()
+                .unwrap()
+                .starts_with("GET /realms/moi/protocol/openid-connect/certs ")
+        );
+        while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+        let body = r#"{"keys":[{"kty":"RSA","kid":"test","n":"AQAB","e":"AQAB"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
     #[tokio::test]
     async fn unreadable_rotation_response_reports_unknown_outcome() {
         for body in ["{}", ""] {
@@ -2648,6 +2840,7 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let payload = body.to_string();
         let request = tokio::spawn(async move {
+            serve_preflight_keys(listener.accept().await.unwrap().0).await;
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut input = [0; 8192];
             let len = stream.read(&mut input).await.unwrap();
@@ -2661,18 +2854,7 @@ mod tests {
             );
             stream.write_all(response.as_bytes()).await.unwrap();
         });
-        let (_directory, store) = store();
-        let mut expiring = session("A");
-        expiring.environment = Environment {
-            issuer: format!("{origin}/realms/moi"),
-            authorization_endpoint: format!("{origin}/api/v1/uc/oauth2/authorize"),
-            token_endpoint: format!("{origin}/realms/moi/protocol/openid-connect/token"),
-            revocation_endpoint: format!("{origin}/realms/moi/protocol/openid-connect/revoke"),
-            jwks_uri: format!("{origin}/realms/moi/protocol/openid-connect/certs"),
-            ..expiring.environment
-        };
-        expiring.expires_at = unix_now().unwrap();
-        store.publish(expiring).unwrap();
+        let (_directory, store) = expired_store_at(&origin);
         let error = store.credential("moi", None).await.unwrap_err();
         assert_eq!(error, CredentialFailure::RotationUnconfirmed);
         assert_eq!(error.access_miss(), AccessMiss::RefreshOutcomeUnknown);
@@ -2688,23 +2870,13 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let request = tokio::spawn(async move {
+            serve_preflight_keys(listener.accept().await.unwrap().0).await;
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut input = [0; 8192];
             let _ = stream.read(&mut input).await.unwrap();
             drop(stream);
         });
-        let (_directory, store) = store();
-        let mut expiring = session("A");
-        expiring.environment = Environment {
-            issuer: format!("{origin}/realms/moi"),
-            authorization_endpoint: format!("{origin}/api/v1/uc/oauth2/authorize"),
-            token_endpoint: format!("{origin}/realms/moi/protocol/openid-connect/token"),
-            revocation_endpoint: format!("{origin}/realms/moi/protocol/openid-connect/revoke"),
-            jwks_uri: format!("{origin}/realms/moi/protocol/openid-connect/certs"),
-            ..expiring.environment
-        };
-        expiring.expires_at = unix_now().unwrap();
-        store.publish(expiring).unwrap();
+        let (_directory, store) = expired_store_at(&origin);
         let error = store.credential("astra", None).await.unwrap_err();
         assert_eq!(error, CredentialFailure::RotationUnconfirmed);
         assert_eq!(error.access_miss(), AccessMiss::RefreshOutcomeUnknown);
@@ -2743,6 +2915,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let request = tokio::spawn(async move {
+            serve_preflight_keys(listener.accept().await.unwrap().0).await;
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut input = [0; 8192];
             let len = stream.read(&mut input).await.unwrap();
@@ -2752,18 +2925,7 @@ mod tests {
             );
             stream.write_all(format!("HTTP/1.1 {status}\r\nX-Request-ID: test-request-1\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{{\"error\":\"invalid_grant\"}}").as_bytes()).await.unwrap();
         });
-        let (_directory, store) = store();
-        let mut expiring = session("A");
-        expiring.environment = Environment {
-            issuer: format!("{origin}/realms/moi"),
-            authorization_endpoint: format!("{origin}/api/v1/uc/oauth2/authorize"),
-            token_endpoint: format!("{origin}/realms/moi/protocol/openid-connect/token"),
-            revocation_endpoint: format!("{origin}/realms/moi/protocol/openid-connect/revoke"),
-            jwks_uri: format!("{origin}/realms/moi/protocol/openid-connect/certs"),
-            ..expiring.environment
-        };
-        expiring.expires_at = unix_now().unwrap();
-        store.publish(expiring).unwrap();
+        let (_directory, store) = expired_store_at(&origin);
         assert_eq!(store.credential("moi", None).await.unwrap_err(), failure);
         request.await.unwrap();
         let log = wait_for_diagnostics(&store, &[("http", reason)]).await;

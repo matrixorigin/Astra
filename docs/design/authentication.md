@@ -536,12 +536,14 @@ An HTTP error or an interrupted response can leave the outcome unknown. The CLI
 reports that separately from an OAuth grant rejection and does not replay the
 old refresh token in either case.
 
-Signing-key reads have a bounded retry budget and reuse the same token response.
-A key-service outage does not trigger token revocation. The CLI cannot publish
-the new credentials until verification succeeds. If verification cannot finish
-within that budget, the saved refresh intent remains unresolved. A visible
-replacement with unconfirmed directory durability is never revoked. Polling an
-unresolved refresh does not append to the private refresh diagnostic file.
+Before recording pending intent, the refresh owner obtains usable RS256
+verification keys. A failed lookup leaves the saved grant untouched. Up to
+three GET attempts share a 15-second budget. If the returned token references
+a new key ID, the owner looks up the keys again without repeating the token
+exchange. It never publishes an unverified replacement and attempts to revoke
+it if verification fails. A visible replacement with unconfirmed directory
+durability is never revoked. Polling an unresolved refresh does not append to
+the private refresh diagnostic file.
 
 ## CLI in-flight credential ownership
 
