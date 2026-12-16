@@ -1227,6 +1227,9 @@ fn trim_sandbox_reason_for_ui(raw: &str) -> String {
 
 pub(crate) struct PermissionManager {
     mode: PermissionMode,
+    /// Process-lifetime authority granted only by the dangerous CLI flag.
+    /// This is separate from the currently selected or persisted mode.
+    danger_full_access_opt_in: bool,
     /// Atomic mirror of `mode` for read-only consumers that hold no
     /// borrow of the `PermissionManager`. The TUI's inner-tick path
     /// uses this to refresh the status-line chip while the agentic
@@ -1296,6 +1299,16 @@ impl PermissionManager {
     /// Return the current permission mode (for propagation to sub-runs).
     pub(crate) fn mode(&self) -> PermissionMode {
         self.mode
+    }
+
+    /// Whether this CLI process explicitly opted into danger-full-access.
+    pub(crate) fn danger_full_access_opt_in(&self) -> bool {
+        self.danger_full_access_opt_in
+    }
+
+    /// Record process-launch authority. Call only from CLI initialization.
+    pub(crate) fn set_danger_full_access_opt_in(&mut self, opt_in: bool) {
+        self.danger_full_access_opt_in = opt_in;
     }
 
     /// Whether project-level allow rules are active for this manager.
@@ -1532,6 +1545,7 @@ impl PermissionManager {
         };
         Self {
             mode,
+            danger_full_access_opt_in: false,
             mode_mirror: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
                 encode_mode_for_mirror(mode),
             )),
@@ -1669,6 +1683,7 @@ impl PermissionManager {
         let cached_user_deny = user_settings.parsed_deny_rules();
         Self {
             mode,
+            danger_full_access_opt_in: false,
             mode_mirror: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
                 encode_mode_for_mirror(mode),
             )),

@@ -609,6 +609,7 @@ pub fn sse_maps_through_tool_request(
     execution_timeout_ms: u64,
     execution_deadline_unix_ms: u64,
     read_only_execution: bool,
+    executor_permission_mode: astra_turn_types::PermissionMode,
 ) -> Vec<Map<String, Value>> {
     let Some(tc_map) = tc.as_object() else {
         return vec![];
@@ -621,6 +622,7 @@ pub fn sse_maps_through_tool_request(
             execution_timeout_ms,
             execution_deadline_unix_ms,
             read_only_execution,
+            executor_permission_mode,
         ),
     ]
 }
@@ -929,6 +931,7 @@ mod tests {
             300_000,
             1_700_000_300_000,
             false,
+            astra_turn_types::PermissionMode::Auto,
         )
     }
 

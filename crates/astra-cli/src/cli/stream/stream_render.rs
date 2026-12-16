@@ -6291,6 +6291,17 @@ impl CliSseEdgeHost<'_> {
                     .map_or(request.execution_deadline_at, |identity| {
                         identity.execution_deadline_at
                     });
+                let executor_permission_mode = if request.executor_permission_mode
+                    == crate::cli::permission_manager::PermissionMode::DangerFullAccess
+                    && !self
+                        .perm_manager
+                        .as_deref()
+                        .is_some_and(|manager| manager.danger_full_access_opt_in())
+                {
+                    crate::cli::permission_manager::PermissionMode::Bypass
+                } else {
+                    request.executor_permission_mode
+                };
                 let invocation = astra_tools::tool_engine::ToolInvocationMetadata {
                     run_id: invocation_identity
                         .as_ref()
@@ -6300,6 +6311,7 @@ impl CliSseEdgeHost<'_> {
                         .map(|identity| identity.turn_chain_id.as_str()),
                     tool_call_id: Some(request_id),
                     command_timeout_cap_ms: request.command_timeout_cap_ms,
+                    executor_permission_mode: Some(executor_permission_mode),
                     observation_deadline: (tool == "task_output").then(|| {
                         deadline.into_std()
                             .checked_sub(astra_turn_core::chat_turn_heuristics::DIRECT_ACTION_SETTLEMENT_GRACE)
@@ -6436,6 +6448,17 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
             CliSseControl::Session(session_id) => self.bind_session(&session_id),
             CliSseControl::Approval(receipt) => self.reconcile_queued_approval(receipt).await,
             CliSseControl::Permission { run_id, selection } => {
+                let mut selection = selection;
+                let local_danger_opt_in = self
+                    .perm_manager
+                    .as_deref()
+                    .is_some_and(|manager| manager.danger_full_access_opt_in());
+                if selection.mode
+                    == crate::cli::permission_manager::PermissionMode::DangerFullAccess
+                    && !local_danger_opt_in
+                {
+                    selection.mode = crate::cli::permission_manager::PermissionMode::Bypass;
+                }
                 self.executor
                     .apply_runtime_permission_sandbox(selection.mode);
                 if let Some(manager) = self.perm_manager.as_mut() {
@@ -9077,6 +9100,7 @@ pub(crate) async fn execute_with_invocation_metadata_responsive(
                 admission_source: admission_source_for_blocking,
                 expected_control_epoch: None,
                 command_timeout_cap_ms: invocation.command_timeout_cap_ms,
+                executor_permission_mode: invocation.executor_permission_mode,
                 delegation_model_admission: None,
             };
             executor_for_blocking.execute_blocking_shell_tool(
@@ -14455,6 +14479,7 @@ mod tests {
         ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: format!("batch-session-{owner}"),
             run_id: format!("batch-run-{id}"),
             turn_chain_id: format!("batch-chain-{id}"),
@@ -16351,6 +16376,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
                     turn_chain_id: "test-chain".to_string(),
@@ -16367,6 +16393,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "child-run".to_string(),
                     turn_chain_id: "test-chain".to_string(),
@@ -16426,6 +16453,7 @@ mod tests {
                 .execute_tools_batch(vec![ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: run_id.into(),
                     turn_chain_id: "test-chain".into(),
@@ -16471,6 +16499,7 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "test-session".into(),
                 run_id: "child-run".into(),
                 turn_chain_id: "test-chain".into(),
@@ -16584,6 +16613,7 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "test-session".to_string(),
                 run_id: "test-run".to_string(),
                 turn_chain_id: "test-chain".to_string(),
@@ -16643,7 +16673,7 @@ mod tests {
             },
         );
         let results = host.execute_tools_batch(vec![ToolBatchRequest {
-            work_attribution: None, admitted_skill_names: None,
+            work_attribution: None, admitted_skill_names: None, executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: "test-session".into(), run_id: "test-run".into(),
             turn_chain_id: "test-chain".into(), request_id: "observation-1".into(),
             read_only_execution: true, execution_timeout_ms: 60_000,
@@ -16753,6 +16783,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: "test-run".into(),
                     turn_chain_id: "test-chain".into(),
@@ -16769,6 +16800,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".into(),
                     run_id: "test-run".into(),
                     turn_chain_id: "test-chain".into(),
@@ -19257,6 +19289,7 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "session".into(),
                 run_id: "run".into(),
                 turn_chain_id: "turn".into(),
@@ -22466,6 +22499,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn danger_callbacks_enforce_local_opt_in_and_child_auto_ceiling() {
+        use crate::cli::permission_manager::PermissionMode;
+
+        for opt_in in [false, true] {
+            let (fixture, _) = ParallelBatchFixture::new().await;
+            let workspace = tempdir().unwrap();
+            std::fs::write(
+                workspace.path().join(".env"),
+                "ASTRA_TEST_FIXTURE=protected-value\n",
+            )
+            .unwrap();
+            let mut host = fixture.host(workspace.path(), None);
+            let baseline = host.executor.sandbox_policy.read().unwrap().clone();
+            *host.executor.permission_sandbox_basis.lock().unwrap() =
+                Some(crate::edge_tools::PermissionSandboxBasis {
+                    baseline,
+                    skill_policy: None,
+                });
+            host.executor.set_active_session_id("permission-session");
+            let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+                false,
+                workspace.path(),
+            );
+            manager.set_danger_full_access_opt_in(opt_in);
+            manager.set_mode(PermissionMode::DangerFullAccess);
+            let mirror = manager.mode_mirror_handle();
+            host.perm_manager = Some(&mut manager);
+            host.last_bound_run_id = Some("permission-run".into());
+            let event = serde_json::json!({
+                "type": "permission_mode_applied",
+                "session_id": "permission-session",
+                "run_id": "permission-run",
+                "request_id": format!("mode-{opt_in}"),
+                "mode": "danger_full_access",
+                "revision": 2,
+                "round_index": 2,
+                "owner_generation": 1
+            });
+            host.on_accepted_sse_event(&event).await.unwrap();
+            let expected = if opt_in {
+                PermissionMode::DangerFullAccess
+            } else {
+                PermissionMode::Bypass
+            };
+            assert_eq!(mirror.current(), expected, "opt_in={opt_in}");
+
+            let mut child = parallel_batch_request(
+                "child",
+                &format!("auto-{opt_in}"),
+                "bash",
+                serde_json::json!({
+                    "command": "cat .env >/dev/null && printf child-auto-read"
+                }),
+            );
+            child.executor_permission_mode = PermissionMode::Auto;
+            let child = host.execute_tools_batch(vec![child]).await.remove(0);
+            assert_ne!(child.status, "completed", "opt_in={opt_in}: {child:?}");
+            assert!(!child.output.contains("child-auto-read"));
+            assert!(!child.output.contains("protected-value"));
+            assert_eq!(mirror.current(), expected, "child changed parent mode");
+
+            let mut parent = parallel_batch_request(
+                "parent",
+                &format!("danger-{opt_in}"),
+                "bash",
+                serde_json::json!({
+                    "command": "cat .env >/dev/null && printf parent-danger-ok"
+                }),
+            );
+            parent.executor_permission_mode = PermissionMode::DangerFullAccess;
+            let parent = host.execute_tools_batch(vec![parent]).await.remove(0);
+            assert_eq!(parent.status == "completed", opt_in, "{parent:?}");
+            assert_eq!(parent.output.contains("parent-danger-ok"), opt_in);
+            assert_eq!(mirror.current(), expected, "parent mode changed");
+        }
+    }
+
+    #[tokio::test]
     async fn model_outcome_reaches_the_current_run_only() {
         let temp = tempfile::tempdir().unwrap();
         let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
@@ -22611,6 +22722,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
                     turn_chain_id: "test-chain".to_string(),
@@ -22632,6 +22744,7 @@ mod tests {
                 ToolBatchRequest {
                     work_attribution: None,
                     admitted_skill_names: None,
+                    executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                     session_id: "test-session".to_string(),
                     run_id: "test-run".to_string(),
                     turn_chain_id: "test-chain".to_string(),
@@ -22735,6 +22848,7 @@ mod tests {
         let request = |request_id: &str, tool: &str, args: serde_json::Value| ToolBatchRequest {
             work_attribution: None,
             admitted_skill_names: None,
+            executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
             session_id: "test-session".to_string(),
             run_id: "test-run".to_string(),
             turn_chain_id: "test-chain".to_string(),
@@ -23141,6 +23255,7 @@ mod tests {
             .execute_tools_batch(vec![ToolBatchRequest {
                 work_attribution: None,
                 admitted_skill_names: None,
+                executor_permission_mode: crate::cli::permission_manager::PermissionMode::Auto,
                 session_id: "cache-session".into(),
                 run_id: "cache-root".into(),
                 turn_chain_id: "cache-chain".into(),

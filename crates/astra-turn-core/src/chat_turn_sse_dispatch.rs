@@ -899,6 +899,9 @@ pub enum ChatTurnEdgePending {
         /// because a later exchange can otherwise clear or replace it before
         /// this request executes.
         read_only_execution: bool,
+        /// Server-issued executor policy for this exact invocation. Unlike the
+        /// foreground mode, a delegated child may only tighten this ceiling.
+        executor_permission_mode: astra_turn_types::PermissionMode,
         /// Absolute UTC deadline issued by the server.  This remains stable
         /// across batching, local queueing, and SSE replay.
         execution_deadline_unix_ms: u64,
@@ -1664,6 +1667,13 @@ fn apply_one_event(
                         .get("read_only_execution")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    // Legacy events carry no invocation policy. Fail closed to
+                    // Auto rather than inheriting a Danger foreground executor.
+                    executor_permission_mode: event
+                        .get("executor_permission_mode")
+                        .cloned()
+                        .and_then(|value| serde_json::from_value(value).ok())
+                        .unwrap_or(astra_turn_types::PermissionMode::Auto),
                     execution_deadline_unix_ms,
                     execution_timeout_ms,
                     execution_deadline_at: tool_request_execution_deadline(

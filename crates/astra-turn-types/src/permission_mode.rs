@@ -223,3 +223,59 @@ impl std::str::FromStr for PermissionMode {
         }
     }
 }
+
+impl PermissionMode {
+    /// Decode a persisted session mode separately from user-facing CLI input.
+    ///
+    /// Danger requires a renewed process-local opt-in. Without that opt-in it
+    /// recovers as Auto rather than failing the resume or silently escalating.
+    /// A renewed opt-in is an explicit current selection and therefore wins
+    /// over the persisted mode.
+    pub fn from_persisted_str(
+        value: &str,
+        renewed_danger_full_access_opt_in: bool,
+    ) -> Result<Self, String> {
+        let persisted = match value {
+            "danger_full_access" => Self::DangerFullAccess,
+            _ => value.parse()?,
+        };
+        Ok(if renewed_danger_full_access_opt_in {
+            Self::DangerFullAccess
+        } else if persisted == Self::DangerFullAccess {
+            Self::Auto
+        } else {
+            persisted
+        })
+    }
+}
+
+#[cfg(test)]
+mod persisted_mode_tests {
+    use super::PermissionMode;
+
+    #[test]
+    fn persisted_danger_requires_renewed_opt_in() {
+        assert_eq!(
+            PermissionMode::from_persisted_str("danger_full_access", false).unwrap(),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            PermissionMode::from_persisted_str("danger_full_access", true).unwrap(),
+            PermissionMode::DangerFullAccess
+        );
+        assert!("danger_full_access".parse::<PermissionMode>().is_err());
+    }
+
+    #[test]
+    fn renewed_danger_opt_in_precedes_other_persisted_modes() {
+        assert_eq!(
+            PermissionMode::from_persisted_str("plan", true).unwrap(),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            PermissionMode::from_persisted_str("plan", false).unwrap(),
+            PermissionMode::Plan
+        );
+        assert!(PermissionMode::from_persisted_str("invalid", true).is_err());
+    }
+}

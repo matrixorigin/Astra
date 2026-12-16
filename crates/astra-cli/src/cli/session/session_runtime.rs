@@ -2324,6 +2324,9 @@ pub(crate) fn initialize_session_state(
             }
         }
     };
+    state
+        .perm_manager
+        .set_danger_full_access_opt_in(cli_context.danger_full_access);
     if let Some(session_id) = &cli_context.session_id {
         state.set_session_id(session_id.clone());
     }

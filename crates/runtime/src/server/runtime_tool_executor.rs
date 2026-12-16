@@ -5833,6 +5833,7 @@ impl RuntimeToolExecutor {
                             ),
                             expected_control_epoch: request.policy.expected_control_epoch,
                             command_timeout_cap_ms: None,
+                            executor_permission_mode: None,
                             delegation_model_admission: request.policy.delegation_model_admission.as_ref(),
                         },
                         cancel_token,
