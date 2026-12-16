@@ -320,6 +320,8 @@ pub(crate) enum ServerDefaultModel {
 pub(crate) enum ModelCatalogError {
     #[error("not logged in")]
     NotAuthenticated,
+    #[error("{}", .0.user_warning().trim())]
+    Credential(AccessMiss),
     #[error(transparent)]
     Request(#[from] astra_thin_client::ThinClientError),
     #[error("Model catalog response is not valid JSON. Check the model service and try again.")]
@@ -417,7 +419,11 @@ async fn fetch_owner_chat_catalog(
         fetch_model_catalog_with_retry(
             &api,
             &token,
-            owner_access_token(&api, owner, Some(&token)),
+            async {
+                owner_access_token(&api, owner, Some(&token))
+                    .await
+                    .ok_or(ModelCatalogError::NotAuthenticated)
+            },
             true,
             exact_device,
         )
@@ -433,13 +439,17 @@ pub(crate) async fn fetch_admitted_model_catalog(
 ) -> Result<Vec<ModelListItemResponse>, ModelCatalogError> {
     let api = api.clone().without_bearer_provider();
     let token = auth
-        .access_token(&api, None)
+        .access_token_with_rotation_wait(&api, None, true)
         .await
-        .ok_or(ModelCatalogError::NotAuthenticated)?;
+        .map_err(ModelCatalogError::Credential)?;
     fetch_model_catalog_with_retry(
         &api,
         &token,
-        auth.access_token(&api, Some(&token)),
+        async {
+            auth.access_token_with_rotation_wait(&api, Some(&token), true)
+                .await
+                .map_err(ModelCatalogError::Credential)
+        },
         matches!(auth, AdmittedAuth::Owner(_)),
         None,
     )
@@ -450,7 +460,7 @@ pub(crate) async fn fetch_admitted_model_catalog(
 async fn fetch_model_catalog_with_retry(
     api: &astra_thin_client::ThinClient,
     token: &str,
-    refresh: impl std::future::Future<Output = Option<String>>,
+    refresh: impl std::future::Future<Output = Result<String, ModelCatalogError>>,
     owner_bound: bool,
     exact_device: Option<&str>,
 ) -> Result<Vec<ModelListItemResponse>, ModelCatalogError> {
@@ -461,13 +471,10 @@ async fn fetch_model_catalog_with_retry(
                 ..
             }),
         ) => {
-            let Some(refreshed) = refresh.await else {
-                return Err(if owner_bound {
-                    ModelCatalogError::NotAuthenticated
-                } else {
-                    error
-                });
-            };
+            if !owner_bound {
+                return Err(error);
+            }
+            let refreshed = refresh.await?;
             chat_catalog_for_selection(api, &refreshed, exact_device).await
         }
         result => result,

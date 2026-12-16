@@ -6,7 +6,9 @@ Current Rust CLI reference for the single `astra` CLI, including `astra admin`.
 
 With an image-capable model selected, press Ctrl+V in the idle composer to attach
 a PNG, JPEG, WebP, or GIF from the clipboard. A terminal that forwards Cmd+V as
-a key event supports that shortcut as well.
+a key event supports that shortcut as well. Astra checks image support
+automatically using the current sign-in. If the check is temporarily
+unavailable, retry the paste once the sign-in service is reachable.
 
 When the terminal delivers a bracketed paste, Astra also accepts a single
 absolute image path such as `/tmp/my screenshot.png` or a local file URI such
