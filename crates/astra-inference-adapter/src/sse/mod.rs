@@ -13,6 +13,7 @@ pub enum SseDecodeError {
     Transport,
     InvalidUtf8,
     InvalidJson,
+    ConflictingEventName,
     EventTooLarge { limit: usize },
 }
 
@@ -21,6 +22,7 @@ impl fmt::Display for SseDecodeError {
         match self {
             Self::Transport => f.write_str("provider SSE transport failed"),
             Self::InvalidUtf8 => f.write_str("invalid UTF-8 in model SSE response"),
+            Self::ConflictingEventName => f.write_str("SSE event name conflicts with JSON type"),
             Self::InvalidJson => f.write_str("invalid JSON in SSE event"),
             Self::EventTooLarge { limit } => {
                 write!(f, "provider SSE event exceeds {limit} byte limit")
@@ -31,8 +33,25 @@ impl fmt::Display for SseDecodeError {
 
 impl std::error::Error for SseDecodeError {}
 
-fn decode_event(block: &str, done: &mut bool) -> Result<Option<ParsedSseEvent>, SseDecodeError> {
+fn decode_event(
+    block: &str,
+    done: &mut bool,
+    typed_events: bool,
+) -> Result<Option<ParsedSseEvent>, SseDecodeError> {
     let event = validated_sse_event(block).map_err(|_| SseDecodeError::InvalidJson)?;
+    // Runner custody retains only the JSON. Check named events before either
+    // preview or durable replay can interpret a contradictory tool selection.
+    if typed_events && let Some(ParsedSseEvent::Data(value)) = &event {
+        let mut names = block.split(['\r', '\n']).filter_map(|line| {
+            let (field, name) = line.split_once(':').unwrap_or((line, ""));
+            (field == "event").then(|| name.strip_prefix(' ').unwrap_or(name))
+        });
+        if let Some(name) = names.next()
+            && (name.is_empty() || value["type"].as_str() != Some(name) || names.next().is_some())
+        {
+            return Err(SseDecodeError::ConflictingEventName);
+        }
+    }
     if event.is_some() && *done {
         return Err(SseDecodeError::InvalidJson);
     }
@@ -47,6 +66,14 @@ fn decode_event(block: &str, done: &mut bool) -> Result<Option<ParsedSseEvent>, 
 pub fn decode_provider_sse<E: Send + 'static>(
     stream: impl Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
     limit: usize,
+) -> impl Stream<Item = Result<ParsedSseEvent, SseDecodeError>> + Send + 'static {
+    decode_sse(stream, limit, false)
+}
+
+pub(crate) fn decode_sse<E: Send + 'static>(
+    stream: impl Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+    limit: usize,
+    typed_events: bool,
 ) -> impl Stream<Item = Result<ParsedSseEvent, SseDecodeError>> + Send + 'static {
     async_stream::stream! {
         let mut frames = SseBlankLineUtf8Buf::new();
@@ -65,7 +92,7 @@ pub fn decode_provider_sse<E: Send + 'static>(
                     Err(SseFrameError::TooLarge { .. }) => { yield Err(SseDecodeError::EventTooLarge { limit }); return; }
                     Err(SseFrameError::InvalidUtf8(_)) => { yield Err(SseDecodeError::InvalidUtf8); return; }
                 };
-                match decode_event(&block, &mut done) {
+                match decode_event(&block, &mut done, typed_events) {
                     Ok(Some(event)) => yield Ok(event),
                     Ok(None) => {}
                     Err(error) => { yield Err(error); return; }
@@ -78,7 +105,7 @@ pub fn decode_provider_sse<E: Send + 'static>(
         };
         if let Some(block) = tail {
             if block.len() > limit { yield Err(SseDecodeError::EventTooLarge { limit }); return; }
-            match decode_event(&block, &mut done) {
+            match decode_event(&block, &mut done, typed_events) {
                 Ok(Some(event)) => yield Ok(event),
                 Ok(None) => {}
                 Err(error) => yield Err(error),

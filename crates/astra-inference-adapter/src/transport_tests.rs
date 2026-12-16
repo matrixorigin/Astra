@@ -400,6 +400,49 @@ async fn preflight_cancel_and_expiry_open_no_request() {
 }
 
 #[tokio::test]
+async fn typed_stream_checks_tool_event_names_before_runner_delivery() {
+    let tool = json!({"type":"response.output_item.added","item":{"type":"function_call","name":"lookup","id":"item"}});
+    for (name, expected) in [
+        (
+            "response.reasoning_summary_text.delta",
+            ExecutionStatus::Protocol,
+        ),
+        ("response.output_item.added", ExecutionStatus::Complete),
+    ] {
+        let body = format!("event: {name}\ndata: {tool}\n\n");
+        let provider = Provider::start(Router::new().route(
+            "/",
+            post(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        ))
+        .await;
+        let transport = transport();
+        let (events, mut receiver) = mpsc::channel(4);
+        let terminal = transport
+            .execute(
+                request(&transport, &provider.endpoint),
+                ResponseMode::SseUntil(astra_core::model_wire::responses::is_terminal_event),
+                ExecutionLimits::default(),
+                Instant::now() + Duration::from_secs(5),
+                &CancellationToken::new(),
+                &events,
+            )
+            .await;
+        assert_eq!(terminal.status, expected);
+        assert!(terminal.provider_bytes > 0);
+        if expected == ExecutionStatus::Complete {
+            assert!(matches!(receiver.try_recv(), Ok(ProviderEvent::Json(value)) if value == tool));
+            assert!(matches!(receiver.try_recv(), Ok(ProviderEvent::Eof)));
+        } else {
+            assert_eq!(terminal.events_delivered, 0);
+            assert!(receiver.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn malformed_tail_and_total_limit_keep_prior_events() {
     for (body, limits, expected) in [
         (

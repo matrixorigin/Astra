@@ -1227,6 +1227,11 @@ pub(super) async fn collect_stream(
             };
         }
         if failure.kind != astra_core::ErrorKind::Cancelled {
+            // Runner replay requires retained events or a transport EOF.
+            // It proves a response, but carries no successful HTTP status.
+            if matches!(source, StreamSource::RunnerEvents) {
+                details["provider_response_observed"] = true.into();
+            }
             details["stream_before_output"] = json!(delivery.before_output());
             details["stream_delivery"] = json!(delivery);
             if let Some(evidence) = diagnostics {

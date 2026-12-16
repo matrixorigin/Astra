@@ -1072,10 +1072,11 @@ pub(super) async fn collect_response(
         );
         if let Some(evidence) = stream_evidence {
             error = error.with_details_json(evidence.to_string());
-        } else if is_responses && has_stream_data {
+        } else if is_responses && has_stream_data && response.transport.http_error.is_none() {
             // A deadline can interrupt the first frame or race a decoded
             // terminal. Neither case produces a decoder error to copy.
             error = error.with_details_json(json!({
+                "provider_response_observed": true,
                 "stream_delivery": astra_core::error_kind::StreamDeliveryEvidence::UnverifiedFrame,
                 "stream_before_output": false,
             }).to_string());
@@ -2387,6 +2388,45 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind, astra_core::ErrorKind::ContractViolation);
     }
+    #[tokio::test]
+    async fn runner_stream_evidence_survives_terminal_projection_without_http_status() {
+        use RunnerInferenceTransportStatus::{Complete, Deadline, Protocol};
+        for (events, status) in [
+            (vec![], Deadline),
+            (vec![], Protocol),
+            (vec![RunnerInferenceProviderEvent::Eof], Complete),
+        ] {
+            let mut input = response(events, status);
+            input.transport.events_delivered = input.events.len() as u64;
+            let error = collect_response(
+                input,
+                route(),
+                Instant::now(),
+                &HashSet::new(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+            let mut details: Value =
+                serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(details["provider_response_observed"], true);
+            if error.kind.allows_provider_recovery() {
+                details["recovery_block"] = json!("output_or_uncertain_delivery");
+            }
+            let error = error.with_details_json(details.to_string());
+            let metadata = astra_services::models::ModelErrorMetadata::from_error(&error).unwrap();
+            metadata.validate().unwrap();
+            let fields = metadata.wire_fields();
+            assert_eq!(fields["stream_delivery"], "unverified_frame");
+            assert!(!fields.contains_key("provider_http_status"));
+            if status == Deadline {
+                assert_eq!(fields["recovery_block"], "output_or_uncertain_delivery");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn runner_replay_cannot_prove_original_frame_boundaries() {
         use RunnerInferenceTransportStatus::{Complete, Deadline};
