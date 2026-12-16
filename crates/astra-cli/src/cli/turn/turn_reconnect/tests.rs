@@ -1709,6 +1709,16 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
                 })),
                 "tool_ledger_receipt":if has_ledger {Some(&ledger)} else {None}}),
     ]);
+    if failed {
+        let terminal = rest.last_mut().unwrap();
+        terminal["error_kind"] = json!("provider_failure");
+        terminal["source"] = json!("provider_response");
+        terminal["provider_http_status"] = json!(200);
+        terminal["stream_failure_reason"] = json!("provider_error_event");
+        terminal["provider_diagnostic"] = json!({"code":"unrecognized","error_type":"missing"});
+        terminal["recovery_block"] = json!("missing_recovery_evidence");
+        terminal["upstream_message"] = json!("private provider payload");
+    }
     if explain {
         rest.push(explain_publication(run_id).to_wire());
     }
@@ -1833,6 +1843,9 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
             run_id: Some(run_id.into()),
             remote_cancel_required: true,
             failure_kind: Some(failure_kind),
+            error_metadata: Some(
+                json!({"source":"provider_response","stream_failure_reason":"connection_reset"}),
+            ),
             interruption: Some(json!({"kind":failure_kind.as_str()})),
             ..Default::default()
         },
@@ -1947,6 +1960,29 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
             })
             .expect("the failed run was journaled");
         assert!(error.error.as_deref().unwrap().contains(expected_error));
+        if failed {
+            let metadata = error.metadata.as_ref().unwrap();
+            assert_eq!(
+                metadata["provider"]["stream_failure_reason"],
+                "provider_error_event"
+            );
+            assert_eq!(metadata["provider"]["provider_http_status"], 200);
+            assert!(!metadata.to_string().contains("private provider payload"));
+            let details =
+                crate::cli::turn::turn_failure_reporting::last_provider_details(&state).unwrap();
+            assert!(
+                details.contains("provider_error_event · HTTP 200"),
+                "{details}"
+            );
+            assert!(details.contains("code unrecognized · type missing"));
+            assert!(details.contains("missing_recovery_evidence"));
+            assert!(!details.contains("private provider payload"));
+            assert!(
+                ui.errors
+                    .iter()
+                    .any(|msg| msg.contains("provider_error_event"))
+            );
+        }
         assert_eq!(error.tool_outcomes.as_ref().unwrap().started_unknown, 1);
         assert_eq!(error.tokens_in, usage.input_tokens());
         assert_eq!(error.tokens_out, usage.output_tokens());

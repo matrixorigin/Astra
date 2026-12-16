@@ -4975,6 +4975,28 @@ fn take_ready_result_if_all_closure_barriers_clear<T>(
         .flatten()
 }
 
+fn finish_turn_projection(
+    widget: &mut chat_widget::ChatWidget,
+    ctx: chat_widget::TurnContext,
+    result: &Result<crate::cli::turn::turn_entry::InteractiveTurnOutcome, String>,
+) {
+    use crate::cli::turn::turn_entry::InteractiveTurnOutcome;
+    if let Err(error) = result
+        && let Some(event) =
+            chat_widget::translate(TuiAppEvent::TurnError(error.clone()), Default::default())
+    {
+        widget.handle_event(event);
+    }
+    if let Some(event) = chat_widget::translate(TuiAppEvent::TurnComplete, ctx) {
+        widget.handle_event(event);
+    }
+    // Direct UI errors can overtake accepted child events. Only the drained
+    // projection and the settled outcome together can justify a notice.
+    if matches!(result, Err(_) | Ok(InteractiveTurnOutcome::Failed(_))) {
+        widget.notify_unconfirmed_agents();
+    }
+}
+
 fn begin_turn_result_closure<T>(
     bridge: &stream_bridge::PerTurnStreamBridgeControl,
     turn_result_ready: &mut Option<Result<T, String>>,
@@ -13612,12 +13634,12 @@ pub(crate) async fn run_tui_session(
                                                                             frame_requester.schedule_frame();
                                                                             continue;
                                                                         }
-                                                                        if slash_dispatch::requests_tool_delivery_details(&queued_text) {
+                                                                        if slash_dispatch::requests_last_turn_details(&queued_text) {
                                                                             if !delivery_details_requested {
                                                                                 delivery_details_requested = true;
                                                                                 commit_submission_projection(&mut chat_widget, &queued_text, 0);
                                                                                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                                                                                    "Delivery details will appear here when this turn finishes.",
+                                                                                    "Model and tool details will appear here when this turn finishes.",
                                                                                 ));
                                                                                 flush_chat_widget(&mut guard, &mut chat_widget, w);
                                                                                 frame_requester.schedule_frame();
@@ -14830,7 +14852,7 @@ pub(crate) async fn run_tui_session(
                                         }
                                     }
                                     if delivery_details_requested && same_turn_scope {
-                                        chat_widget.commit_concurrent_system(slash_dispatch::tool_delivery_details_cell(&state));
+                                        chat_widget.commit_concurrent_system(slash_dispatch::last_turn_details_cell(&state));
                                     }
                                     if same_turn_scope && let Some(Ok(mode)) = permission_control.reconcile(&perm_mode_mirror) {
                                         bottom_pane.clear_staged_permission_mode();
@@ -15018,15 +15040,6 @@ pub(crate) async fn run_tui_session(
                                             &mut board_user_pin,
                                         );
                                     }
-                                    if let Err(ref e) = turn_result {
-                                        if let Some(ev) = chat_widget::translate(
-                                            TuiAppEvent::TurnError(e.clone()),
-                                            chat_widget::TurnContext::default(),
-                                        ) {
-                                            chat_widget.handle_event(ev);
-                                        }
-                                    }
-
                                     // Update footer
                                     if let Some(ref m) = state.model { bottom_pane.footer.model = Some(m.to_string()); }
                                     bottom_pane.footer.permission_mode = Some(state.perm_manager.mode());
@@ -15124,12 +15137,7 @@ pub(crate) async fn run_tui_session(
                                             cumulative_cost_usd: turn_usage
                                                 .and(state.total_session_cost),
                                         };
-                                        if let Some(ev) = chat_widget::translate(
-                                            TuiAppEvent::TurnComplete,
-                                            ctx,
-                                        ) {
-                                            chat_widget.handle_event(ev);
-                                        }
+                                        finish_turn_projection(&mut chat_widget, ctx, &turn_result);
                                     }
                                     // Flush everything new from the widget
                                     // (assistant cell + tool cells +
@@ -19727,6 +19735,61 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_turn_notifies_after_direct_error_overtakes_queued_agent_gap() {
+        use crate::cli::turn::turn_entry::InteractiveTurnOutcome;
+        use ui_adapter::ReplUiAdapter;
+        for (outcome, expected) in [
+            (Ok(InteractiveTurnOutcome::Failed(None)), 1),
+            (Ok(InteractiveTurnOutcome::Completed(None)), 0),
+        ] {
+            let (tx, mut rx) = stream_bridge::create_channels();
+            let mut ui =
+                ui_adapter::TuiUiAdapter::new(tx.clone(), Default::default(), "turn", None, None);
+            let (stream, bridge) = stream_bridge::create_controlled_per_turn_bridge(tx);
+            let mut widget = chat_widget::ChatWidget::new("session");
+            // Do not yield between sends. The direct error reaches the reducer
+            // before the bridge can forward the already accepted gap.
+            stream
+                .try_send(crate::cli::chat_stream::StreamEvent::AgentLiveGap(
+                    astra_turn_core::agent_live_event::AgentLiveGap {
+                        agent_id: "reviewer".into(),
+                        run_id: "child".into(),
+                        dropped_event_count: 1,
+                    },
+                ))
+                .unwrap();
+            ui.show_error("stopped");
+            let mut ready = None;
+            begin_turn_result_closure(&bridge, &mut ready, outcome);
+            let first = rx.try_recv().unwrap();
+            assert!(matches!(first, TuiAppEvent::TurnError(_)));
+            widget.handle_event(chat_widget::translate(first, Default::default()).unwrap());
+            loop {
+                let event = rx.recv().await.unwrap();
+                if matches!(event, TuiAppEvent::TurnProjectionDrained) {
+                    break;
+                }
+                if let Some(event) = chat_widget::translate(event, Default::default()) {
+                    widget.handle_event(event);
+                }
+            }
+            assert_eq!(widget.agent_run_ids(), ["reviewer"]);
+            finish_turn_projection(&mut widget, Default::default(), &ready.unwrap());
+            assert_eq!(
+                widget
+                    .history()
+                    .iter()
+                    .filter_map(|cell| cell
+                        .as_any_ref()
+                        .downcast_ref::<history_cell::system::SystemCell>())
+                    .filter(|cell| cell.message().contains("/agent"))
+                    .count(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

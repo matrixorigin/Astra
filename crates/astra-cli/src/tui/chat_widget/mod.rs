@@ -236,6 +236,7 @@ struct AgentRunProjection {
     detail: Box<TaskCell>,
     label_kind: AgentRunLabelKind,
     state: AgentRunState,
+    unconfirmed_notice_shown: bool,
     state_observed_at: std::time::Instant,
     terminal_at: Option<std::time::Instant>,
     reported_tool_calls: usize,
@@ -294,6 +295,7 @@ impl AgentRunProjection {
             detail: Box::new(TaskCell::new_running(id, fallback)),
             label_kind: AgentRunLabelKind::RoutingFallback,
             state,
+            unconfirmed_notice_shown: false,
             state_observed_at: std::time::Instant::now(),
             terminal_at: None,
             reported_tool_calls: 0,
@@ -595,6 +597,7 @@ impl AgentRunProjection {
         ) && self.state.mark_unconfirmed_if_active()
         {
             // Losing confidence does not produce a new lifecycle observation.
+            self.unconfirmed_notice_shown = false;
             self.sync_detail_status();
         }
     }
@@ -1177,6 +1180,26 @@ impl AgentRunRegistry {
         }
     }
 
+    // A gap can be the first observation of a run. One notice covers every
+    // uncertain live child, including those already unconfirmed at failure.
+    fn take_unconfirmed_notice(&mut self) -> bool {
+        let mut needed = false;
+        for run in self.runs.values_mut() {
+            if !run.unconfirmed_notice_shown
+                && run.state.status.is_active()
+                && run.state.confidence == AgentProjectionConfidence::Unconfirmed
+                && matches!(
+                    run.state.source,
+                    AgentProjectionSource::LiveStream | AgentProjectionSource::LocalIntent
+                )
+            {
+                run.unconfirmed_notice_shown = true;
+                needed = true;
+            }
+        }
+        needed
+    }
+
     fn signature(
         &self,
     ) -> (
@@ -1222,6 +1245,7 @@ impl AgentRunRegistry {
 }
 
 fn merge_agent_projections(target: &mut AgentRunProjection, source: AgentRunProjection) {
+    target.unconfirmed_notice_shown |= source.unconfirmed_notice_shown;
     target.set_label(source.detail.description.clone(), source.label_kind);
     let source_state = source.state;
     let source_state_observed_at = source.state_observed_at;
@@ -4687,6 +4711,12 @@ impl ChatWidget {
         self.end_turn_agent_observation();
         self.commit_explain_analyze_projection();
         self.commit_cell(Box::new(SystemCell::error(msg)));
+    }
+
+    pub(super) fn notify_unconfirmed_agents(&mut self) {
+        if self.agent_runs.take_unconfirmed_notice() {
+            self.on_system_info("Some agent results are unconfirmed. Use /agent to check their status and output before restarting work.".into());
+        }
     }
 
     fn on_run_interrupted(&mut self, msg: String) {
@@ -8231,6 +8261,72 @@ mod tests {
             w.history().is_empty(),
             "a transport gap must not become a synthetic conversation message"
         );
+
+        let notices = |widget: &ChatWidget| {
+            widget
+                .history()
+                .iter()
+                .filter_map(|cell| cell.as_any_ref().downcast_ref::<SystemCell>())
+                .filter(|cell| cell.message().contains("/agent"))
+                .count()
+        };
+        w.handle_event(AppEvent::wire(WireEvent::TurnError("stopped".into())));
+        w.notify_unconfirmed_agents();
+        assert_eq!(notices(&w), 1);
+
+        // Reconciling two identities for this run must preserve the notice.
+        w.agent_runs.ensure_labeled(
+            "run-reviewer".into(),
+            "reviewer".into(),
+            AgentRunLabelKind::RoutingFallback,
+            AgentRunState::unconfirmed(AgentRunStatus::Running),
+        );
+        w.agent_runs.rename("reviewer", "run-reviewer".into());
+        assert_eq!(w.agent_run_ids(), ["run-reviewer"]);
+        w.handle_event(AppEvent::wire(WireEvent::TurnError("stopped again".into())));
+        w.notify_unconfirmed_agents();
+        assert_eq!(notices(&w), 1);
+    }
+
+    #[test]
+    fn turn_error_points_to_agent_output_only_when_observation_is_lost() {
+        use astra_turn_core::agent_live_event::{AgentLiveEvent, AgentLiveEventKind};
+        let mut w = fresh();
+        for id in ["a", "b"] {
+            w.handle_event(AppEvent::wire(WireEvent::AgentLive(AgentLiveEvent {
+                run_id: id.into(),
+                agent_id: id.into(),
+                kind: AgentLiveEventKind::OutputDelta {
+                    model_item_id: None,
+                    text: "partial findings".into(),
+                },
+            })));
+        }
+        w.handle_event(AppEvent::wire(WireEvent::TurnError("stopped".into())));
+        let last_message = |widget: &ChatWidget| {
+            widget
+                .history
+                .last()
+                .unwrap()
+                .as_any_ref()
+                .downcast_ref::<SystemCell>()
+                .unwrap()
+                .message()
+                .to_owned()
+        };
+        w.notify_unconfirmed_agents();
+        assert!(last_message(&w).contains("/agent"));
+        for id in ["a", "b"] {
+            assert_eq!(
+                w.agent_run_state(id).unwrap().confidence,
+                AgentProjectionConfidence::Unconfirmed
+            );
+        }
+        w.handle_event(AppEvent::wire(WireEvent::TurnError(
+            "second failure".into(),
+        )));
+        w.notify_unconfirmed_agents();
+        assert_eq!(last_message(&w), "second failure");
     }
 
     #[test]

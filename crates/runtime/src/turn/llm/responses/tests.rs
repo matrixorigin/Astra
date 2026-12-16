@@ -48,6 +48,31 @@ fn test_responses_route() -> LlmExecutionRoute<'static> {
 }
 
 #[test]
+fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_them() {
+    let route = LlmExecutionRoute {
+        api_key: "server_error",
+        ..test_responses_route()
+    };
+    let inspect = |event| json!(stream_rejection_diagnostics(&route, None, None, &event));
+    assert_eq!(
+        inspect(json!({"type":"error","message":"private"})),
+        json!({"code":"missing","error_type":"missing"})
+    );
+    assert_eq!(
+        inspect(
+            json!({"type":"error","status":503,"error":{"status":502,"code":"server_error","type":42}})
+        ),
+        json!({"code":"filtered","error_type":"malformed"})
+    );
+    assert_eq!(
+        inspect(
+            json!({"type":"error","error":{"status_code":503,"code":"private","type":"invalid_request_error"}})
+        ),
+        json!({"code":"unrecognized","error_type":{"recognized":"invalid_request_error"},"event_status":503})
+    );
+}
+
+#[test]
 fn output_observation_fails_closed_for_contradictory_or_malformed_metadata() {
     for event in [
         json!({"type":"response.output_item.done","item":{"type":"reasoning","status":"in_progress"}}),
@@ -602,6 +627,22 @@ fn conflicting_stream_error_facts_never_become_temporary_recovery() {
             "{event}"
         );
     }
+    for event in [
+        json!({"type":"error","message":"503 unavailable"}),
+        json!({"type":"error","status":501}),
+        json!({"type":"error","status":"503"}),
+        json!({"type":"error","status":503,"error":{"status":401}}),
+        json!({"type":"error","status":503,"status_code":501}),
+        json!({"type":"error","status":503,"error":{"type":"unrecognized"}}),
+        json!({"type":"response.failed","status":503}),
+    ] {
+        let failure = ResponsesStreamError::Provider(None);
+        assert_eq!(
+            classify_stream_failure(&event, &failure, true).kind,
+            astra_core::ErrorKind::ProviderFailure,
+            "{event}"
+        );
+    }
     let consistent = json!({"type":"error","code":"server_error","status_code":503,"error":{"code":"upstream_error"}});
     assert_eq!(
         classify_stream_failure(&consistent, &failure, true).kind,
@@ -789,6 +830,15 @@ fn stream_diagnostics_only_include_recognized_machine_values() {
 async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
     let error = json!({"type":"error","error":{"code":"server_error"}});
     for (events, before_output, expected_text) in [
+        (vec![json!({"type":"error","status":503})], true, ""),
+        (
+            vec![
+                json!({"type":"response.output_text.delta","delta":"answer"}),
+                json!({"type":"error","error":{"status_code":502}}),
+            ],
+            false,
+            "answer",
+        ),
         (
             vec![
                 json!({"type":"response.output_item.added","item":{"type":"message","role":"assistant","content":[]}}),

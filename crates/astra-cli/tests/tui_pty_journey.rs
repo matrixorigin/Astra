@@ -3937,7 +3937,7 @@ async fn session_status_shortcut_keeps_the_draft_until_the_user_sends_it() {
     astra.wait_for("when this turn finishes", UI_TRANSITION_TIMEOUT);
     mock.release_held_response();
     astra.wait_for(
-        "no tool delivery details on this device",
+        "No model or tool diagnostics for the last turn on this device.",
         UI_TRANSITION_TIMEOUT,
     );
     assert_eq!(checks.load(Ordering::SeqCst), 0);

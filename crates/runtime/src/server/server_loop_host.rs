@@ -21674,7 +21674,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 attempt_in_round,
                 &mut request_preparation_recorded_attempts,
                 TurnPhaseOutcome::Succeeded,
-                attempt_context_metrics,
+                attempt_context_metrics.clone(),
             );
             if state.messaging.progress_emitter.is_none() {
                 self.emit_progress_event(json!({
@@ -21917,6 +21917,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     &llm_cfg.model_name, state.inference_purpose, error,
                     llm_round_latency_ms,
                     provider_observer.dispatched(),
+                    attempt_context_metrics.as_ref().and_then(|metrics| metrics.budget.as_ref()),
                 ),
             }
             if state.messaging.progress_emitter.is_none() {

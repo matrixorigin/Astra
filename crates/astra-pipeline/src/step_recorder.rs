@@ -864,6 +864,7 @@ impl StepRecorder {
         error: &astra_core::ClassifiedError,
         latency_ms: u64,
         dispatch_started: bool,
+        budget: Option<&astra_turn_types::ExplainAnalyzeContextBudgetV1>,
     ) {
         if !self.llm_round_is_open() {
             return;
@@ -927,6 +928,14 @@ impl StepRecorder {
             "qualified_usage": usage,
             "latency_ms": latency_ms,
         });
+        if let Some(budget) = budget.filter(|b| b.is_valid()) {
+            payload["request_budget"] = serde_json::json!(budget);
+        }
+        if let Some(diagnostic) = details.as_ref().and_then(|d| {
+            astra_core::error_kind::ProviderStreamDiagnostic::from_value(&d["provider_diagnostic"])
+        }) {
+            payload["provider_diagnostic"] = serde_json::json!(diagnostic);
+        }
         if let Some(details) = details.as_ref().filter(|d| d["source"] == "responses") {
             for key in ["upstream_code", "upstream_type"] {
                 if let Some(label) = details[key]
@@ -2182,14 +2191,40 @@ mod tests {
             serde_json::json!({
                 "deadline": {"phase": "semantic_progress"},
                 "source": "responses",
+                "provider_diagnostic":{"code":"unrecognized", "error_type":"missing"},
                 "request_composition": {"conversation_items": 13, "system_bytes": "SECRET", "extra": "SECRET"},
                 "http_status": 200,
                 "partial_reasoning": "SECRET reasoning",
             })
             .to_string(),
         );
-        recorder.fail_llm_round("fixture", InferencePurpose::PrimaryAgent, &error, 41, true);
-        recorder.fail_llm_round("fixture", InferencePurpose::PrimaryAgent, &error, 42, true);
+        let budget = astra_turn_types::ExplainAnalyzeContextBudgetV1 {
+            basis: astra_turn_types::ExplainAnalyzeContextBudgetBasisV1::PreProviderEstimate,
+            estimated_input_tokens: 1200,
+            estimated_system_tokens: 50,
+            tool_schema_tokens: 100,
+            requested_output_tokens: 500,
+            reserved_protocol_tokens: 10,
+            effective_input_limit_tokens: 3490,
+            model_context_limit_tokens: 4000,
+            visible_tool_count: 1,
+        };
+        recorder.fail_llm_round(
+            "fixture",
+            InferencePurpose::PrimaryAgent,
+            &error,
+            41,
+            true,
+            Some(&budget),
+        );
+        recorder.fail_llm_round(
+            "fixture",
+            InferencePurpose::PrimaryAgent,
+            &error,
+            42,
+            true,
+            None,
+        );
         let failures: Vec<_> = recorder
             .events()
             .iter()
@@ -2207,6 +2242,9 @@ mod tests {
         assert_eq!(payload["provider_http_status"], 200);
         assert!(payload["provider_completed"].is_null());
         assert_eq!(payload["latency_ms"], 41);
+        assert_eq!(payload["request_budget"]["estimated_input_tokens"], 1200);
+        assert_eq!(payload["request_budget"]["requested_output_tokens"], 500);
+        assert_eq!(payload["provider_diagnostic"]["code"], "unrecognized");
         assert!(payload["qualified_usage"].is_null());
         assert!(payload.get("input_tokens").is_none());
         assert!(!serde_json::to_string(payload).unwrap().contains("SECRET"));
@@ -2237,6 +2275,7 @@ mod tests {
             ),
             9,
             true,
+            None,
         );
         assert_eq!(
             recorder

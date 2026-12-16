@@ -4200,6 +4200,9 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                         return Ok(TurnExecutionControl::ContinueLoop);
                     }
                 }
+            } else if error.kind == astra_core::ErrorKind::ProviderFailure {
+                // A prior recovery cannot make an opaque error eligible for retry.
+                Some(astra_core::error_kind::ProviderRecoveryBlock::MissingRecoveryEvidence)
             } else {
                 None
             };
@@ -4257,7 +4260,23 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 {
                     record.reason = details["recovery_block"].as_str().map(str::to_owned);
                 }
+                let (status, request_id) =
+                    astra_core::error_kind::llm_provider_response_evidence(&details);
+                let diagnostic = astra_core::error_kind::ProviderStreamDiagnostic::from_value(
+                    &details["provider_diagnostic"],
+                );
                 tracing::warn!(target: "astra::provider_recovery",
+                    session_id = %recovery_log_identity(state.current_session_id.as_deref()),
+                    run_id = %recovery_log_identity(state.current_run_id.as_deref()),
+                    provider_request_id = request_id.as_deref().unwrap_or(""),
+                    provider_http_status = status,
+                    stream_failure_reason = details["stream_failure_reason"].as_str().and_then(astra_core::error_kind::validated_stream_failure_reason),
+                    stream_before_output = details["stream_before_output"].as_bool(),
+                    upstream_code = diagnostic.as_ref().map(|d| d.code.description()),
+                    upstream_type = diagnostic.as_ref().map(|d| d.error_type.description()),
+                    upstream_status = diagnostic.as_ref().and_then(|d| d.event_status),
+                    error_kind = error.kind.as_str(),
+                    recovery_already_attempted = state.provider_adaptation.safe_recovery_attempted,
                     round = state.current_round_index, reason = ?block,
                     "provider failure without automatic recovery");
                 return Err(error.with_details_json(details.to_string()));
@@ -11576,51 +11595,58 @@ mod tests {
 
     #[tokio::test]
     async fn opaque_provider_failure_preserves_progress_without_automatic_replay() {
-        let mut state = make_state();
-        state.remaining_turns = 5;
-        let error = astra_core::ClassifiedError::new(
-            astra_core::ErrorKind::ProviderFailure,
-            "Provider stopped the response.",
-        )
-        .with_details_json(
-            serde_json::json!({"stream_failure_reason":"provider_error_event",
+        for prior_recovery in [false, true] {
+            let mut state = make_state();
+            state.remaining_turns = 5;
+            state.provider_adaptation.safe_recovery_attempted = prior_recovery;
+            let error = astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ProviderFailure,
+                "Provider stopped the response.",
+            )
+            .with_details_json(
+                serde_json::json!({"stream_failure_reason":"provider_error_event",
             "partial_full_text":"Already checked the build."})
-            .to_string(),
-        );
-        let mut host = DirectErrorHost::new(error);
-        let result = execute_turn_and_ingest_phase(
-            &mut host,
-            &mut state,
-            0,
-            TurnIterationPrep {
-                quiet: true,
-                turn_start_time: Instant::now(),
-            },
-        )
-        .await;
-        assert!(
-            matches!(result, Err(error) if error.kind == astra_core::ErrorKind::ProviderFailure)
-        );
-        assert_eq!(state.llm_rounds_completed, 1);
-        assert!(!state.provider_adaptation.safe_recovery_attempted);
-        let record = state
-            .interruption
-            .as_ref()
-            .expect("recoverable session progress");
-        assert_eq!(record.kind, InterruptionKind::ProviderFailure);
-        assert!(
-            record
-                .public_projection()
-                .user_message
-                .starts_with("The model provider reported an error")
-        );
-        assert_eq!(record.resume_action, ResumeAction::ContinueImmediately);
-        assert!(
-            state
-                .messages
-                .iter()
-                .any(|m| m["content"] == "Already checked the build.")
-        );
+                .to_string(),
+            );
+            let mut host = DirectErrorHost::new(error);
+            let result = execute_turn_and_ingest_phase(
+                &mut host,
+                &mut state,
+                0,
+                TurnIterationPrep {
+                    quiet: true,
+                    turn_start_time: Instant::now(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(result, Err(error) if error.kind == astra_core::ErrorKind::ProviderFailure)
+            );
+            assert_eq!(state.llm_rounds_completed, 1);
+            assert_eq!(
+                state.provider_adaptation.safe_recovery_attempted,
+                prior_recovery
+            );
+            let record = state
+                .interruption
+                .as_ref()
+                .expect("recoverable session progress");
+            assert_eq!(record.kind, InterruptionKind::ProviderFailure);
+            assert_eq!(record.reason.as_deref(), Some("missing_recovery_evidence"));
+            assert!(
+                record
+                    .public_projection()
+                    .user_message
+                    .starts_with("The model provider reported an error")
+            );
+            assert_eq!(record.resume_action, ResumeAction::ContinueImmediately);
+            assert!(
+                state
+                    .messages
+                    .iter()
+                    .any(|m| m["content"] == "Already checked the build.")
+            );
+        }
     }
 
     #[tokio::test]

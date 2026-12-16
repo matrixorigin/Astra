@@ -15101,6 +15101,10 @@ mod tests {
         assert_eq!(details["stream_before_output"], true);
         assert_eq!(details["provider_response_observed"], true);
         assert_eq!(details["stream_failure_reason"], "provider_error_event");
+        assert_eq!(
+            details["provider_diagnostic"],
+            json!({"code":{"recognized":"upstream_error"},"error_type":"unrecognized"})
+        );
         assert_eq!(details["upstream_code"], "upstream_error");
         assert!(details.get("upstream_type").is_none());
         assert_eq!(details["request_composition"]["conversation_items"], 1);
@@ -15116,7 +15120,7 @@ mod tests {
         assert!(events.next().is_none(), "no transport replay");
         assert_eq!(log["provider_request_id"], "req_0123456789abcdef");
         assert_eq!(log["upstream_code"], "upstream_error");
-        assert_eq!(log["upstream_type"], "<unavailable>");
+        assert_eq!(log["upstream_type"], "unrecognized");
         let diagnostic = format!("{error:?}{logs:?}");
         assert!(!diagnostic.contains("private"));
         assert!(!diagnostic.contains("opaqueSessionValueQ9"));
