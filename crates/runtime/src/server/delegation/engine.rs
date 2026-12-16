@@ -49,8 +49,8 @@ use astra_services::coordination::{
     agent_result_status_to_subrun_state, aggregate_results, delegation_result_status_kind,
 };
 use astra_services::runs::{
-    DurableRunStatusKind, RequestedTurnInteractionMode, durable_run_status_is_terminal,
-    durable_run_status_kind, durable_run_status_to_subrun_state,
+    DurableRunStatusKind, ExecutionDeadlineAuthority, RequestedTurnInteractionMode,
+    durable_run_status_is_terminal, durable_run_status_kind, durable_run_status_to_subrun_state,
 };
 
 pub use astra_core::SubRunState;
@@ -308,7 +308,7 @@ fn child_runtime_id(profile_id: &str, run_id: &str) -> String {
 }
 
 #[derive(Debug)]
-enum SubRunModelPreparationError {
+pub(crate) enum SubRunModelPreparationError {
     Executor(String),
     Cancelled,
     TimedOut,
@@ -359,27 +359,11 @@ const FANOUT_CANCELLATION_DRAIN_TIMEOUT: std::time::Duration =
 const SUBRUN_MODEL_ADMISSION_TIMEOUT: std::time::Duration =
     astra_thin_client::MODEL_CATALOG_REQUEST_TIMEOUT;
 
-fn delegation_deadline(timeout_sec: u64) -> Result<Option<tokio::time::Instant>, String> {
-    if timeout_sec == 0 {
-        return Ok(None);
-    }
-    // The real ExecutionDeadlineAuthority is admitted first by each caller.
-    // This paired Tokio guard intentionally follows Tokio's clock so paused
-    // orchestration tests remain deterministic; checked_add prevents a large
-    // duration from turning the scheduler guard into an overflow panic.
-    tokio::time::Instant::now()
-        .checked_add(std::time::Duration::from_secs(timeout_sec))
-        .map(Some)
-        .ok_or_else(|| "execution deadline exceeds Tokio clock range".to_string())
-}
-
-/// Admit the child execution budget once, using the real monotonic clock that
-/// backs [`astra_services::runs::ExecutionDeadlineAuthority`]. Tokio's deadline
-/// scheduler's virtual-time-friendly orchestration guard; it is not a source
-/// from which a child authority may be reconstructed after admission waits.
+/// Admit the child execution budget once. The scheduler and durable child use
+/// that same cutoff after admission waits.
 fn execution_deadline_authority(
     timeout_sec: u64,
-) -> Result<Option<astra_services::runs::ExecutionDeadlineAuthority>, String> {
+) -> Result<Option<ExecutionDeadlineAuthority>, String> {
     if timeout_sec == 0 {
         return Ok(None);
     }
@@ -389,7 +373,7 @@ fn execution_deadline_authority(
         .as_millis();
     let now_unix_ms = u64::try_from(now_unix_ms)
         .map_err(|_| "execution deadline clock exceeds supported range".to_string())?;
-    astra_services::runs::ExecutionDeadlineAuthority::from_budget_at(
+    ExecutionDeadlineAuthority::from_budget_at(
         astra_services::runs::ExecutionTimeBudget {
             remaining_seconds: timeout_sec,
         },
@@ -398,16 +382,10 @@ fn execution_deadline_authority(
     .map(Some)
 }
 
-pub(crate) fn model_admission_timeout(
-    deadline: Option<tokio::time::Instant>,
-) -> std::time::Duration {
-    deadline
-        .map(|deadline| {
-            deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .min(SUBRUN_MODEL_ADMISSION_TIMEOUT)
-        })
-        .unwrap_or(SUBRUN_MODEL_ADMISSION_TIMEOUT)
+fn orchestration_deadline(
+    authority: Option<ExecutionDeadlineAuthority>,
+) -> Option<tokio::time::Instant> {
+    authority.map(|authority| tokio::time::Instant::from_std(authority.monotonic_deadline()))
 }
 
 /// Bound the total time spent reconciling missing children through the
@@ -420,6 +398,31 @@ const DELEGATION_RECONCILIATION_TIMEOUT: std::time::Duration = std::time::Durati
 enum SubRunOperationStop {
     Cancelled,
     DeadlineExceeded,
+}
+
+impl From<SubRunOperationStop> for SubRunModelPreparationError {
+    fn from(stop: SubRunOperationStop) -> Self {
+        match stop {
+            SubRunOperationStop::Cancelled => Self::Cancelled,
+            SubRunOperationStop::DeadlineExceeded => Self::TimedOut,
+        }
+    }
+}
+
+pub(crate) async fn await_subrun_model_admission<T>(
+    future: impl std::future::Future<Output = Result<T, String>>,
+    deadline: Option<tokio::time::Instant>,
+    cancel_token: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<T, SubRunModelPreparationError> {
+    let now = tokio::time::Instant::now();
+    let catalog_deadline = now + SUBRUN_MODEL_ADMISSION_TIMEOUT;
+    let deadline = deadline.map_or(catalog_deadline, |cutoff| cutoff.min(catalog_deadline));
+    if deadline <= now {
+        return Err(SubRunModelPreparationError::TimedOut);
+    }
+    await_subrun_operation(future, Some(deadline), cancel_token)
+        .await?
+        .map_err(SubRunModelPreparationError::from)
 }
 
 /// Bound a child-owned operation by the parent's absolute deadline and
@@ -2419,25 +2422,14 @@ impl DelegationEngine {
         &self,
         requests: &[SubRunModelRequest],
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
-        timeout: std::time::Duration,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Vec<Option<PreparedSubRunModel>>, SubRunModelPreparationError> {
-        if timeout.is_zero() {
-            return Err(SubRunModelPreparationError::TimedOut);
-        }
-        let admission = self.executor.prepare_model_batch(requests);
-        let prepared = tokio::select! {
-            biased;
-            _ = async {
-                if let Some(token) = cancel_token {
-                    token.cancelled().await;
-                }
-            }, if cancel_token.is_some() => {
-                return Err(SubRunModelPreparationError::Cancelled);
-            }
-            result = tokio::time::timeout(timeout, admission) => {
-                result.map_err(|_| SubRunModelPreparationError::TimedOut)??
-            }
-        };
+        let prepared = await_subrun_model_admission(
+            self.executor.prepare_model_batch(requests),
+            deadline,
+            cancel_token.map(Arc::as_ref),
+        )
+        .await?;
         if prepared.len() != requests.len() {
             return Err(format!(
                 "sub-run executor prepared {} model identities for {} child slots",
@@ -3005,8 +2997,21 @@ impl DelegationEngine {
             )?;
         parent_delegation_authority.require_delegation()?;
         self.validate(&request, source_agent_id).await?;
+        let timeout_sec = match &request.pattern {
+            CoordinationPattern::FanOut { timeout_sec, .. }
+            | CoordinationPattern::Sequential { timeout_sec, .. }
+            | CoordinationPattern::Fork { timeout_sec, .. } => *timeout_sec,
+        };
+        let first_execution_deadline = execution_deadline_authority(timeout_sec)?;
+        let deadline = orchestration_deadline(first_execution_deadline);
         let parent_capabilities = match spawner.executor_for_admitted_child() {
-            Some(executor) => executor.admitted_parent_capabilities(&parent_run).await?,
+            Some(executor) => await_subrun_operation(
+                executor.admitted_parent_capabilities(&parent_run, deadline),
+                deadline,
+                cancel_token.as_deref(),
+            )
+            .await
+            .map_err(SubRunModelPreparationError::from)??,
             None => None,
         };
         let (request_mcp, model_slot, named_model) = if let Some(admitted) = parent_capabilities {
@@ -3110,7 +3115,7 @@ impl DelegationEngine {
             CoordinationPattern::FanOut {
                 agent_ids,
                 aggregation,
-                timeout_sec,
+                ..
             } => {
                 self.execute_fan_out(
                     &request,
@@ -3125,7 +3130,7 @@ impl DelegationEngine {
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
-                    *timeout_sec,
+                    first_execution_deadline,
                     cancel_token.as_ref(),
                     live_event_sink.as_ref(),
                 )
@@ -3134,7 +3139,7 @@ impl DelegationEngine {
             CoordinationPattern::Sequential {
                 agent_ids,
                 stop_on_success,
-                timeout_sec,
+                ..
             } => {
                 self.execute_sequential(
                     &request,
@@ -3149,7 +3154,8 @@ impl DelegationEngine {
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
-                    *timeout_sec,
+                    timeout_sec,
+                    first_execution_deadline,
                     cancel_token.as_ref(),
                     live_event_sink.as_ref(),
                 )
@@ -3159,7 +3165,7 @@ impl DelegationEngine {
                 tasks,
                 agent_id,
                 aggregation,
-                timeout_sec,
+                ..
             } => {
                 self.execute_fork(
                     &request,
@@ -3175,7 +3181,7 @@ impl DelegationEngine {
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
-                    *timeout_sec,
+                    first_execution_deadline,
                     cancel_token.as_ref(),
                     live_event_sink.as_ref(),
                 )
@@ -3574,7 +3580,7 @@ impl DelegationEngine {
         ),
         child_recursion_depth: u8,
         interaction_mode: RequestedTurnInteractionMode,
-        timeout_sec: u64,
+        admitted_execution_deadline: Option<ExecutionDeadlineAuthority>,
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         live_event_sink: Option<&astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
@@ -3596,8 +3602,7 @@ impl DelegationEngine {
         );
         let cancel_on_drop = batch_cancel.as_ref().clone().drop_guard();
         let cancel_token = Some(&batch_cancel);
-        let admitted_execution_deadline = execution_deadline_authority(timeout_sec)?;
-        let execution_deadline = delegation_deadline(timeout_sec)?;
+        let execution_deadline = orchestration_deadline(admitted_execution_deadline);
         let reg = self.registry.read().await;
 
         // Compute aggregation strategy name for coordination prompts.
@@ -3659,11 +3664,7 @@ impl DelegationEngine {
             })
             .collect::<Vec<_>>();
         let prepared_models = self
-            .prepare_subrun_models(
-                &model_requests,
-                cancel_token,
-                model_admission_timeout(execution_deadline),
-            )
+            .prepare_subrun_models(&model_requests, cancel_token, execution_deadline)
             .await?;
 
         // Build configs + create runs only after the whole fixed fanout passed
@@ -3992,6 +3993,7 @@ impl DelegationEngine {
         child_recursion_depth: u8,
         interaction_mode: RequestedTurnInteractionMode,
         timeout_sec: u64,
+        first_execution_deadline: Option<ExecutionDeadlineAuthority>,
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         live_event_sink: Option<&astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
@@ -4021,8 +4023,12 @@ impl DelegationEngine {
                     break;
                 }
             }
-            let stage_execution_deadline = execution_deadline_authority(timeout_sec)?;
-            let stage_deadline = delegation_deadline(timeout_sec)?;
+            let stage_execution_deadline = if stage_index == 0 {
+                first_execution_deadline
+            } else {
+                execution_deadline_authority(timeout_sec)?
+            };
+            let stage_deadline = orchestration_deadline(stage_execution_deadline);
 
             let sub_run_id = uuid::Uuid::new_v4().to_string();
             let session_id = Self::session_id_for(request);
@@ -4052,11 +4058,7 @@ impl DelegationEngine {
                 max_output_tokens: None,
             };
             let prepared = self
-                .prepare_subrun_models(
-                    &[model_request],
-                    cancel_token,
-                    model_admission_timeout(stage_deadline),
-                )
+                .prepare_subrun_models(&[model_request], cancel_token, stage_deadline)
                 .await;
             let prepared_model = match prepared {
                 Ok(mut prepared) => prepared.pop().flatten(),
@@ -4375,7 +4377,7 @@ impl DelegationEngine {
         ),
         child_recursion_depth: u8,
         interaction_mode: RequestedTurnInteractionMode,
-        timeout_sec: u64,
+        admitted_execution_deadline: Option<ExecutionDeadlineAuthority>,
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         live_event_sink: Option<&astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
@@ -4431,8 +4433,7 @@ impl DelegationEngine {
             Vec::new();
         let mut launch_failure = None;
         let mut unlaunched_fork_child: Option<(AgentResult, u64)> = None;
-        let admitted_execution_deadline = execution_deadline_authority(timeout_sec)?;
-        let execution_deadline = delegation_deadline(timeout_sec)?;
+        let execution_deadline = orchestration_deadline(admitted_execution_deadline);
         let fork_model_requests = (0..tasks.len())
             .map(|_| SubRunModelRequest {
                 user_id: request.user_id.clone(),
@@ -4447,11 +4448,7 @@ impl DelegationEngine {
             })
             .collect::<Vec<_>>();
         let prepared_models = self
-            .prepare_subrun_models(
-                &fork_model_requests,
-                cancel_token,
-                model_admission_timeout(execution_deadline),
-            )
+            .prepare_subrun_models(&fork_model_requests, cancel_token, execution_deadline)
             .await?;
 
         for (i, (task, prepared_model)) in tasks.iter().zip(prepared_models).enumerate() {

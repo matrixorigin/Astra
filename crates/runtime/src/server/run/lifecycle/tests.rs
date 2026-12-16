@@ -4066,6 +4066,7 @@ struct ActiveTestModelService {
     base_url: String,
     thinking_protocol: Option<astra_core::model_wire::thinking::ThinkingProtocol>,
     additional_catalog_offering: Option<&'static str>,
+    stalled_catalog_entered: Option<Arc<tokio::sync::Notify>>,
     offering_requests: StdMutex<Vec<String>>,
     batch_requests: StdMutex<Vec<Vec<String>>>,
     catalog_requests: StdMutex<usize>,
@@ -4077,6 +4078,7 @@ impl ActiveTestModelService {
             base_url: base_url.into(),
             thinking_protocol: None,
             additional_catalog_offering: None,
+            stalled_catalog_entered: None,
             offering_requests: StdMutex::new(Vec::new()),
             batch_requests: StdMutex::new(Vec::new()),
             catalog_requests: StdMutex::new(0),
@@ -4275,6 +4277,10 @@ impl astra_services::ModelService for ActiveTestModelService {
         _is_admin: bool,
     ) -> Result<Vec<astra_services::ModelListItem>, (StatusCode, Json<ErrorResponse>)> {
         *self.catalog_requests.lock().unwrap() += 1;
+        if let Some(entered) = self.stalled_catalog_entered.as_ref() {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+        }
         let parent = astra_services::ModelListItem {
             supports_image_input: false,
             supported_reasoning_efforts: None,
@@ -42821,6 +42827,103 @@ fn http_pattern_delegation_preserves_parent_model_requirements() {
 }
 
 const PATTERN_CHILD_OFFERING: &str = "model-child-offering";
+
+#[tokio::test(start_paused = true)]
+async fn http_pattern_delegation_stops_stalled_named_model_admission() {
+    use astra_services::coordination::{AggregationStrategy, CoordinationPattern};
+    use astra_turn_types::{
+        DelegationIntentRequirement, DelegationIntentRequirements,
+        DelegationRequirementPropagation, DelegationRequirementStrength,
+        DelegationUserRequirementSource, ModelSelector, RequestedModelPolicy,
+    };
+
+    for (timeout_sec, cancel_parent, expected) in [(1, false, "timed out"), (0, true, "cancelled")]
+    {
+        let catalog_entered = Arc::new(tokio::sync::Notify::new());
+        let parent_cancel = Arc::new(CancellationToken::new());
+        let parent_id = "pattern-stalled-named-model-parent";
+        let (service, router) = test_pattern_delegation_server(
+            ActiveTestModelService {
+                stalled_catalog_entered: Some(Arc::clone(&catalog_entered)),
+                ..ActiveTestModelService::default()
+            },
+            parent_id,
+            ExecutorBinding::server_control_plane(),
+        )
+        .await;
+        let entry = service
+            .server_agent_spawner_for_session("test-user", "session-1")
+            .await;
+        let mut parent = test_spawn_runtime_context(parent_id, "test-user");
+        parent.spawner = Arc::downgrade(&entry.spawner);
+        parent.cancel_token = Some(Arc::clone(&parent_cancel));
+        parent.request_constraints.delegated_model_requirements =
+            DelegationIntentRequirements::Requirements {
+                source: DelegationUserRequirementSource {
+                    user_id: "test-user".into(),
+                    session_id: "session-1".into(),
+                    session_turn: 1,
+                    applied_intent_id: None,
+                    command_intent_id: None,
+                    user_intent_digest: "stalled-model-intent".into(),
+                },
+                requirements: vec![DelegationIntentRequirement {
+                    requirement_id: "stalled-fixed-name".into(),
+                    model_selection: None,
+                    requested_model_policy: Some(RequestedModelPolicy::Fixed {
+                        selector: ModelSelector::ConfiguredName {
+                            model_name: PATTERN_CHILD_OFFERING.into(),
+                            source: None,
+                        },
+                    }),
+                    reasoning: None,
+                    task_scope_quote: None,
+                    propagation: DelegationRequirementPropagation::DirectChildren,
+                    strength: DelegationRequirementStrength::Hard,
+                }],
+            };
+        assert!(entry.executor.set_runtime_context(parent).await);
+        let delegation_id = "stalled-pattern-model";
+        let response = post_test_delegation(
+            &router,
+            parent_id,
+            delegation_id,
+            CoordinationPattern::FanOut {
+                agent_ids: vec!["writer".into()],
+                aggregation: AggregationStrategy::AllResults,
+                timeout_sec,
+            },
+            json!({}),
+        );
+        tokio::pin!(response);
+        tokio::select! {
+            _ = catalog_entered.notified() => {}
+            outcome = &mut response => panic!("catalog should be in flight: {outcome:?}"),
+        }
+        if cancel_parent {
+            parent_cancel.cancel();
+        } else {
+            tokio::time::advance(Duration::from_secs(timeout_sec)).await;
+        }
+        let (status, result) = tokio::time::timeout(Duration::ZERO, &mut response)
+            .await
+            .expect("admission must stop when its deadline or cancellation is reached");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{result}");
+        assert!(
+            result["detail"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+        assert!(
+            service
+                .run_engine
+                .find_sub_runs("test-user", delegation_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "stopped model admission must create no child"
+        );
+    }
+}
 
 async fn exercise_pattern_delegation_parent_model_requirements(
     selector: astra_turn_types::ModelSelector,

@@ -22409,6 +22409,7 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
     async fn admitted_parent_capabilities(
         &self,
         parent: &astra_services::runs::DurableRunRecord,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<AdmittedParentCapabilities>, String> {
         if astra_services::runs::durable_run_status_is_terminal(&parent.status) {
             return Err("pattern delegation requires an active parent run".into());
@@ -22434,7 +22435,7 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
             return Err(unavailable.into());
         }
         use crate::server::delegation::engine::{
-            inherited_model_slot_constraint, model_admission_timeout,
+            await_subrun_model_admission, inherited_model_slot_constraint,
         };
         use astra_turn_types::{ModelSelector, RequestedModelPolicy};
 
@@ -22449,13 +22450,16 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
         {
             let context = context.clone();
             drop(registry);
-            let admitted = tokio::time::timeout(
-                model_admission_timeout(None),
-                self.admit_model_selectors(&context, std::slice::from_ref(selector)),
+            let admitted = await_subrun_model_admission(
+                async {
+                    self.admit_model_selectors(&context, std::slice::from_ref(selector))
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                deadline,
+                context.cancel_token.as_deref(),
             )
-            .await
-            .map_err(|_| "pattern model admission timed out".to_string())?
-            .map_err(|error| error.to_string())?;
+            .await?;
             let [execution]: [_; 1] = admitted.try_into().map_err(|_| {
                 "pattern model admission did not return exactly one Offering".to_string()
             })?;

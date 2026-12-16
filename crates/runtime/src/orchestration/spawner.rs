@@ -3008,6 +3008,7 @@ pub trait SpawnAgentExecutor: Send + Sync {
     async fn admitted_parent_capabilities(
         &self,
         _parent: &astra_services::runs::DurableRunRecord,
+        _deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<crate::server::delegation::engine::AdmittedParentCapabilities>, String> {
         Ok(None)
     }
