@@ -1636,6 +1636,7 @@ mod tests {
 
     #[test]
     fn assistant_markdown_link_survives_lazy_history_as_osc8() {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
         let mut pending = queued_assistant("Read [Astra](https://example.com).", 80);
         let mut terminal = recording_terminal(80, 12);
         let mut batches = 0;
@@ -1663,6 +1664,54 @@ mod tests {
         assert!(
             !raw.contains("Astra (https://example.com)"),
             "the readable destination must not be duplicated when OSC 8 is active: {raw:?}"
+        );
+    }
+
+    #[test]
+    fn long_assistant_markdown_link_emits_osc8_on_every_wrapped_row() {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let mut pending = queued_assistant(
+            "Read [a fairly long Astra documentation link](https://example.com) after wrapping.",
+            20,
+        );
+        let mut terminal = recording_terminal(24, 12);
+        while !pending.is_empty() {
+            let (rows, trusted_links) = take_pending_history_batch(&mut pending);
+            if rows.is_empty() {
+                break;
+            }
+            assert!(trusted_links);
+            crate::tui::insert_history::insert_history_lines_with_terminal(
+                &mut terminal,
+                &rows,
+                trusted_links,
+                false,
+            )
+            .unwrap();
+        }
+        let raw = String::from_utf8(terminal.backend().bytes.clone()).unwrap();
+        for segment in [
+            "a fairly long",
+            "Astra documentation",
+            "link after wrapping.",
+        ] {
+            let matching = raw
+                .lines()
+                .filter(|row| crate::cli::terminal_region::strip_ansi_codes(row).contains(segment))
+                .collect::<Vec<_>>();
+            assert_eq!(matching.len(), 1, "row containing {segment:?}: {raw:?}");
+            assert!(
+                matching[0].contains("\x1b]8;;https://example.com\x1b\\"),
+                "wrapped row {segment:?} lost its OSC 8 target: {matching:?}"
+            );
+            assert!(
+                matching[0].contains("\x1b]8;;\x1b\\"),
+                "wrapped row {segment:?} did not close OSC 8: {matching:?}"
+            );
+        }
+        assert!(
+            !raw.contains('\u{034f}') && !raw.contains('\u{fe00}'),
+            "scrollback must not expose private marker syntax: {raw:?}"
         );
     }
 

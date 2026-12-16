@@ -719,7 +719,18 @@ where
             DrawCommand::Put { x, y, .. } => (x, y),
             DrawCommand::ClearToEnd { x, y, .. } => (x, y),
         };
-        if active_link.is_some() && !matches!(last_pos, Some(p) if x == p.x + 1 && y == p.y) {
+        let contiguous = matches!(last_pos, Some(p) if x == p.x + 1 && y == p.y);
+        // A diff may skip unchanged interior spaces. Keep OSC 8 active only
+        // when the next painted cell on the same row carries the same token;
+        // every other cursor jump terminates the link before moving.
+        let continues_link = match (&command, active_link, last_pos) {
+            (DrawCommand::Put { cell, .. }, Some(token), Some(p)) if y == p.y && x > p.x => {
+                terminal_hyperlinks::parse_link_marker(cell.symbol())
+                    .is_some_and(|(_, marker)| marker.token == token)
+            }
+            _ => false,
+        };
+        if active_link.is_some() && !contiguous && !continues_link {
             queue!(writer, Print(terminal_hyperlinks::osc8_close()))?;
             active_link = None;
         }
@@ -769,7 +780,12 @@ where
                         active_link = None;
                     }
                 } else {
-                    if active_link.is_some() {
+                    // Interior label whitespace carries no marker so wrapping
+                    // cannot orphan it. Keep the active link across that space;
+                    // the final non-whitespace grapheme carries the close flag.
+                    let continues_link =
+                        active_link.is_some() && symbol.chars().all(char::is_whitespace);
+                    if active_link.is_some() && !continues_link {
                         queue!(writer, Print(terminal_hyperlinks::osc8_close()))?;
                         active_link = None;
                     }
@@ -995,12 +1011,76 @@ mod tests {
         )
         .expect("draw registered link");
         let output = String::from_utf8(output).expect("terminal output is utf8");
+        let open = "\x1b]8;;file:///tmp/report.md\x1b\\";
+        let close = "\x1b]8;;\x1b\\";
+        assert_eq!(
+            output.matches(open).count(),
+            1,
+            "interior whitespace must not reopen the link: {output:?}"
+        );
+        assert_eq!(
+            output.matches(close).count(),
+            1,
+            "the label must close its link exactly once: {output:?}"
+        );
+        let start = output.find(open).expect("link opening") + open.len();
+        let end = output.rfind(close).expect("link closing");
+        assert!(start <= end, "link closed before it opened: {output:?}");
+        let label = &output[start..end];
         assert!(
-            output.contains("\x1b]8;;file:///tmp/report.md\x1b\\Open report\x1b]8;;\x1b\\"),
-            "registered link should be emitted at the terminal boundary: {output:?}"
+            label.starts_with("Open") && label.ends_with("report"),
+            "both words must stay inside one OSC 8 region, allowing cursor moves: {output:?}"
         );
         assert!(!output.contains('\u{034f}'));
         assert!(!output.contains('\u{fe00}'));
+    }
+
+    #[test]
+    fn live_assistant_markdown_link_survives_active_viewport_terminal_write() {
+        use crate::tui::{chat_widget, draw::ActiveView, status_indicator};
+
+        let _osc8 = terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let mut widget = chat_widget::ChatWidget::new(String::new());
+        widget.handle_event(chat_widget::AppEvent::wire(
+            chat_widget::WireEvent::AnswerDelta {
+                model_item_id: None,
+                text: "Live [Astra](https://example.com)\x1b]52;c;dGVzdA==\x07".into(),
+            },
+        ));
+        let frame = crate::tui::draw::active_viewport(
+            &widget,
+            &status_indicator::StatusIndicator::new(),
+            None,
+            false,
+            None,
+            80,
+            12,
+        );
+        let ActiveView::Active { lines, .. } = frame.active else {
+            panic!("live assistant reply must occupy the active viewport");
+        };
+        let area = Rect::new(0, 0, 80, lines.len().max(1) as u16);
+        let mut next = Buffer::empty(area);
+        for (row, line) in lines.iter().enumerate() {
+            next.set_line(0, row as u16, line, area.width);
+        }
+        let mut output = Vec::new();
+        draw_with_colors(
+            &mut output,
+            diff_buffers(&Buffer::empty(area), &next).into_iter(),
+            false,
+        )
+        .expect("draw live assistant link");
+        let output = String::from_utf8(output).expect("terminal output is utf8");
+        assert!(
+            output.contains("\x1b]8;;https://example.com\x1b\\Astra\x1b]8;;\x1b\\"),
+            "the final live terminal write must contain the clickable label: {output:?}"
+        );
+        assert!(
+            !output.contains("]52;") && !output.contains("dGVzdA==") && !output.contains('\x07'),
+            "model OSC 52 sequence and payload must be stripped: {output:?}"
+        );
+        assert!(!output.contains('\u{034f}') && !output.contains('\u{fe00}'));
     }
 
     #[test]

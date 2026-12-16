@@ -522,14 +522,16 @@ impl TranscriptItem {
             }
             TranscriptContent::Tool(cell) => cell.transcript_lines(width, expanded),
         };
-        if matches!(
-            &self.content,
-            TranscriptContent::Committed(cell)
-                if cell
-                    .as_any_ref()
+        let structured_links = match &self.content {
+            TranscriptContent::Committed(cell) => {
+                cell.as_any_ref()
                     .is::<crate::tui::history_cell::system::SystemCell>()
-        ) || matches!(&self.content, TranscriptContent::RenderedTrusted(_))
-        {
+                    || cell.as_any_ref().is::<AssistantCell>()
+            }
+            TranscriptContent::RenderedTrusted(_) | TranscriptContent::LiveAssistant(_) => true,
+            _ => false,
+        };
+        if structured_links {
             crate::tui::render::line_utils::sanitize_lines_for_buffer_with_links(lines)
         } else {
             sanitize_lines_for_buffer(lines)
@@ -3138,6 +3140,47 @@ mod tests {
         pane.render(area, &mut buffer);
         let text = crate::tui::testing::render::buffer_to_string(&buffer);
         assert!(text.contains("Search cancelled"), "{text}");
+    }
+
+    #[test]
+    fn assistant_markdown_links_survive_transcript_rendering() {
+        use crate::tui::history_cell::assistant::AssistantCell;
+        use std::sync::{Arc, Mutex};
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let source = "[Astra](https://example.com)\x1b]52;c;dGVzdA==\x07";
+        let settled = Arc::new(Mutex::new(AssistantCell::from_markdown(source)));
+        let streaming = Arc::new(Mutex::new(AssistantCell::new_streaming()));
+        streaming.lock().unwrap().push_delta(source);
+        let items = vec![
+            TranscriptItem::committed(
+                TranscriptItemId::from_widget_id(1),
+                Arc::new(AssistantCell::from_markdown(source)),
+                0,
+            ),
+            TranscriptItem::live_assistant(TranscriptItemId::from_widget_id(2), settled, 0),
+            TranscriptItem::live_assistant(TranscriptItemId::from_widget_id(3), streaming, 0),
+        ];
+
+        for item in items {
+            let linked = item
+                .render(80, false)
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+                .collect::<String>();
+            assert!(
+                linked.contains("\x1b]8;;https://example.com\x1b\\Astra\x1b]8;;\x1b\\"),
+                "transcript must retain the assistant's structured link: {linked:?}"
+            );
+            assert!(
+                !linked.contains("]52;")
+                    && !linked.contains("dGVzdA==")
+                    && !linked.contains('\x07'),
+                "transcript must strip the model OSC 52 sequence and payload: {linked:?}"
+            );
+            assert!(!linked.contains('\u{034f}') && !linked.contains('\u{fe00}'));
+        }
     }
 
     #[test]

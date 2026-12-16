@@ -490,6 +490,7 @@ mod tests {
 
     #[test]
     fn assistant_markdown_link_survives_viewport_sanitization() {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
         let cell = crate::tui::history_cell::assistant::AssistantCell::from_markdown(
             "[Astra](https://example.com)",
         );

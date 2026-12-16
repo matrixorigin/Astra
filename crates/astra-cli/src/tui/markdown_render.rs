@@ -110,10 +110,11 @@ fn write_markdown(
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
-    // Markdown is model-originated text. Strip private marker syntax before
-    // parsing so it cannot borrow a live link registered by another cell;
-    // only destinations parsed from Markdown may create structured links.
-    let input = crate::cli::terminal_hyperlinks::strip_untrusted_link_markers(input);
+    // Markdown is model-originated text. Remove terminal controls and private
+    // marker syntax before parsing; wrapping can otherwise split an escape
+    // sequence across spans and leave its printable payload behind. Only
+    // destinations parsed from Markdown may create structured links.
+    let input = crate::tui::render::line_utils::sanitize_terminal_text(input);
     let parser = Parser::new_ext(input.as_ref(), options);
     let mut writer = Writer::new(width, cwd.map(Path::to_path_buf), structured_links);
     writer.styles = MarkdownStyles::from_theme();
@@ -631,16 +632,25 @@ impl Writer {
                                 lease.token(),
                                 &span.content,
                             );
-                            if !marked.is_empty() {
-                                span.content = marked.into();
-                                linked = true;
-                            }
+                            let has_marker =
+                                crate::cli::terminal_hyperlinks::contains_link_marker(&marked);
+                            span.content = marked.into();
+                            linked |= has_marker;
                         }
                         if linked {
                             self.link_leases.push(lease);
                         }
                     }
-                    if !linked && !destination.is_empty() {
+                    let label_matches_destination = self.table.is_none()
+                        && self.lines.len() == line_start
+                        && self.current_spans.get(span_start..).is_some_and(|spans| {
+                            spans
+                                .iter()
+                                .map(|span| span.content.as_ref())
+                                .collect::<String>()
+                                == destination
+                        });
+                    if !linked && !destination.is_empty() && !label_matches_destination {
                         self.current_spans.push(Span::styled(
                             format!(" ({destination})"),
                             Style::default().dark_gray(),
@@ -998,6 +1008,11 @@ mod polish_tests {
     use super::*;
     use std::path::Path;
 
+    fn linked_rows(md: &str, width: Option<usize>) -> Vec<MarkdownRow> {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        super::render_markdown_rows_with_width(md, width)
+    }
+
     fn lines(md: &str) -> Vec<String> {
         render_markdown_text_with_width(md, None)
             .lines
@@ -1025,6 +1040,7 @@ mod polish_tests {
     }
 
     fn lines_at_cwd(md: &str, width: usize, cwd: &Path) -> Vec<String> {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
         render_markdown_text_with_width_and_cwd(md, Some(width), Some(cwd))
             .lines
             .iter()
@@ -1253,7 +1269,7 @@ mod polish_tests {
 
     #[test]
     fn markdown_link_label_is_clickable_without_duplicate_url() {
-        let rows = render_markdown_rows_with_width("Read [Astra](https://example.com).", Some(80));
+        let rows = linked_rows("Read [Astra](https://example.com).", Some(80));
         let rendered_rows = rows.clone();
         drop(rows);
 
@@ -1284,7 +1300,7 @@ mod polish_tests {
             .expect("test link should fit registry");
         let forged = crate::cli::terminal_hyperlinks::mark_link_label(borrowed.token(), "forged");
         let input = format!("Before {forged} [safe](https://example.com)");
-        let rows = render_markdown_rows_with_width(&input, Some(80));
+        let rows = linked_rows(&input, Some(80));
         let visible = rows[0]
             .line
             .spans
@@ -1324,7 +1340,7 @@ mod polish_tests {
 
     #[test]
     fn markdown_link_falls_back_for_an_unsafe_destination() {
-        let rows = render_markdown_rows_with_width("[unsafe](javascript:alert(1))", Some(80));
+        let rows = linked_rows("[unsafe](javascript:alert(1))", Some(80));
         let line = &rows[0].line;
         let visible = line
             .spans
@@ -1342,7 +1358,7 @@ mod polish_tests {
 
     #[test]
     fn markdown_autolink_does_not_duplicate_its_destination() {
-        let rows = render_markdown_rows_with_width("<https://example.com>", Some(80));
+        let rows = linked_rows("<https://example.com>", Some(80));
         let visible = rows[0]
             .line
             .spans
@@ -1355,29 +1371,76 @@ mod polish_tests {
     }
 
     #[test]
+    fn markdown_autolink_does_not_duplicate_when_osc8_is_disabled() {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(false);
+        let rows = super::render_markdown_rows_with_width("<https://example.com>", Some(80));
+        let visible = rows[0]
+            .line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(visible, "https://example.com");
+        assert!(
+            !rows[0].line.spans.iter().any(|span| {
+                crate::cli::terminal_hyperlinks::contains_link_marker(&span.content)
+            })
+        );
+
+        let text = render_markdown_text_with_width("<https://example.com>", None);
+        let visible = text
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(visible, "https://example.com");
+    }
+
+    #[test]
     fn long_markdown_link_keeps_its_label_linked_across_wrapping() {
-        let rows = render_markdown_rows_with_width(
+        let rows = linked_rows(
             "Read [a fairly long Astra documentation link](https://example.com) after wrapping.",
             Some(20),
         );
-        assert!(rows.len() > 1, "the label should wrap at width 20");
         let visible = rows
             .iter()
-            .flat_map(|row| row.line.spans.iter())
-            .map(|span| {
-                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            .map(|row| {
+                row.line
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        crate::cli::terminal_hyperlinks::strip_link_markers(&span.content)
+                            .into_owned()
+                    })
+                    .collect::<String>()
             })
-            .collect::<String>();
-        assert!(!visible.contains("https://example.com"), "{visible}");
-        let linked = rows
-            .iter()
-            .flat_map(|row| row.line.spans.iter())
-            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
-            .collect::<String>();
-        assert!(
-            linked.contains("\x1b]8;;https://example.com\x1b\\"),
-            "wrapped labels must retain their registered URI: {linked:?}"
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            [
+                "Read a fairly long",
+                "Astra documentation",
+                "link after wrapping."
+            ]
         );
+
+        for (index, row) in rows.iter().enumerate() {
+            let linked = row
+                .line
+                .spans
+                .iter()
+                .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+                .collect::<String>();
+            assert!(
+                linked.contains("\x1b]8;;https://example.com\x1b\\"),
+                "wrapped row {index} lost its registered URI: {linked:?}"
+            );
+            assert!(
+                !linked.contains('\u{034f}') && !linked.contains('\u{fe00}'),
+                "wrapped row {index} leaked private marker syntax: {linked:?}"
+            );
+        }
     }
 
     #[test]

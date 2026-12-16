@@ -1170,6 +1170,7 @@ mod tests {
 
     #[test]
     fn live_markdown_link_keeps_its_registered_osc8_target() {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
         let mut cell = AssistantCell::new_streaming();
         cell.push_delta("[Astra](https://example.com)");
         let lines = cell.live_viewport_lines(80, 3);

@@ -132,9 +132,11 @@ pub(crate) fn link_marker(token: u64, open: bool, close: bool) -> String {
     marker
 }
 
-/// Attach a registered token to every visible grapheme in a short action
-/// label. Keeping the marker on the grapheme it describes means a diff that
-/// redraws only the middle of a label can still reopen the correct hyperlink.
+/// Attach a registered token to every non-whitespace grapheme in a short
+/// action label. Keeping the marker on the grapheme it describes means a diff
+/// that redraws only the middle of a label can still reopen the hyperlink.
+/// Whitespace stays unmarked so wrapping cannot orphan a marker when it trims
+/// a boundary space; the active OSC 8 sequence still spans interior spaces.
 pub(crate) fn mark_link_label(token: u64, label: &str) -> String {
     let label = sanitize_osc8_component(label);
     // Structured renderers may pass model-originated labels. Never allow a
@@ -142,18 +144,26 @@ pub(crate) fn mark_link_label(token: u64, label: &str) -> String {
     let label = strip_link_markers(&label);
     let graphemes = unicode_segmentation::UnicodeSegmentation::graphemes(label.as_ref(), true)
         .collect::<Vec<_>>();
-    if graphemes.is_empty() {
-        return String::new();
+    let linked_count = graphemes
+        .iter()
+        .filter(|grapheme| grapheme.chars().any(|ch| !ch.is_whitespace()))
+        .count();
+    if linked_count == 0 {
+        return label.into_owned();
     }
-    let mut marked =
-        String::with_capacity(label.len() + graphemes.len() * (2 + LINK_MARKER_DIGITS));
-    for (index, grapheme) in graphemes.iter().enumerate() {
+    let mut marked = String::with_capacity(label.len() + linked_count * (2 + LINK_MARKER_DIGITS));
+    let mut linked_index = 0;
+    for grapheme in graphemes {
         marked.push_str(grapheme);
+        if grapheme.chars().all(char::is_whitespace) {
+            continue;
+        }
         marked.push_str(&link_marker(
             token,
-            index == 0,
-            index + 1 == graphemes.len(),
+            linked_index == 0,
+            linked_index + 1 == linked_count,
         ));
+        linked_index += 1;
     }
     marked
 }
@@ -306,7 +316,36 @@ pub(crate) fn render_link_markers(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    static TERMINAL_HYPERLINKS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Pin the OSC 8 policy on the current test thread without mutating the
+/// process environment shared by parallel tests. The guard restores nested
+/// overrides during unwinding as well as normal returns.
+#[cfg(test)]
+pub(crate) struct TerminalHyperlinksOverrideGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for TerminalHyperlinksOverrideGuard {
+    fn drop(&mut self) {
+        TERMINAL_HYPERLINKS_OVERRIDE.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn terminal_hyperlinks_for_test(enabled: bool) -> TerminalHyperlinksOverrideGuard {
+    let previous = TERMINAL_HYPERLINKS_OVERRIDE.with(|slot| slot.replace(Some(enabled)));
+    TerminalHyperlinksOverrideGuard(previous)
+}
+
 pub(crate) fn terminal_hyperlinks_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TERMINAL_HYPERLINKS_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
     std::env::var("ASTRA_OSC8")
         .map(|v| !matches!(v.as_str(), "0" | "false" | "off" | "no"))
         .unwrap_or(true)
