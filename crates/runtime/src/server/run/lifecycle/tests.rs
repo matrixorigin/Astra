@@ -4065,6 +4065,7 @@ impl UserIntentProvider for StaticRunControlProvider {
 struct ActiveTestModelService {
     base_url: String,
     thinking_protocol: Option<astra_core::model_wire::thinking::ThinkingProtocol>,
+    additional_catalog_offering: Option<&'static str>,
     offering_requests: StdMutex<Vec<String>>,
     batch_requests: StdMutex<Vec<Vec<String>>>,
     catalog_requests: StdMutex<usize>,
@@ -4075,6 +4076,7 @@ impl ActiveTestModelService {
         Self {
             base_url: base_url.into(),
             thinking_protocol: None,
+            additional_catalog_offering: None,
             offering_requests: StdMutex::new(Vec::new()),
             batch_requests: StdMutex::new(Vec::new()),
             catalog_requests: StdMutex::new(0),
@@ -4273,7 +4275,7 @@ impl astra_services::ModelService for ActiveTestModelService {
         _is_admin: bool,
     ) -> Result<Vec<astra_services::ModelListItem>, (StatusCode, Json<ErrorResponse>)> {
         *self.catalog_requests.lock().unwrap() += 1;
-        Ok(vec![astra_services::ModelListItem {
+        let parent = astra_services::ModelListItem {
             supports_image_input: false,
             supported_reasoning_efforts: None,
             thinking_protocol: None,
@@ -4291,7 +4293,15 @@ impl astra_services::ModelService for ActiveTestModelService {
             architecture: None,
             thinking_capability: None,
             pricing: None,
-        }])
+        };
+        let additional =
+            self.additional_catalog_offering
+                .map(|offering_id| astra_services::ModelListItem {
+                    offering_id: offering_id.into(),
+                    name: offering_id.into(),
+                    ..parent.clone()
+                });
+        Ok(std::iter::once(parent).chain(additional).collect())
     }
 
     async fn get_model(
@@ -42793,17 +42803,34 @@ fn http_pattern_delegation_preserves_parent_model_requirements() {
     let runtime =
         astra_core::process_runtime::build_process_runtime().expect("production process runtime");
     runtime
-        .block_on(runtime.spawn(exercise_pattern_delegation_parent_model_requirements()))
+        .block_on(runtime.spawn(async {
+            use astra_turn_types::ModelSelector;
+            for selector in [
+                ModelSelector::OfferingId {
+                    offering_id: PATTERN_CHILD_OFFERING.into(),
+                },
+                ModelSelector::ConfiguredName {
+                    model_name: PATTERN_CHILD_OFFERING.into(),
+                    source: Some("self-hosted".into()),
+                },
+            ] {
+                exercise_pattern_delegation_parent_model_requirements(selector).await;
+            }
+        }))
         .expect("delegated child test task must not panic");
 }
 
-async fn exercise_pattern_delegation_parent_model_requirements() {
+const PATTERN_CHILD_OFFERING: &str = "model-child-offering";
+
+async fn exercise_pattern_delegation_parent_model_requirements(
+    selector: astra_turn_types::ModelSelector,
+) {
     use astra_services::coordination::{AggregationStrategy, CoordinationPattern};
     use astra_turn_types::{
         DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY, DelegationIntentRequirement,
         DelegationIntentRequirements, DelegationRequirementPropagation,
-        DelegationRequirementStrength, DelegationUserRequirementSource, ModelSelector,
-        ReasoningRequirement, RequestedModelPolicy,
+        DelegationRequirementStrength, DelegationUserRequirementSource, ReasoningRequirement,
+        RequestedModelPolicy,
     };
 
     let llm = spawn_terminal_test_llm().await;
@@ -42813,6 +42840,7 @@ async fn exercise_pattern_delegation_parent_model_requirements() {
             thinking_protocol: Some(
                 astra_core::model_wire::thinking::ThinkingProtocol::EnableThinking,
             ),
+            additional_catalog_offering: Some(PATTERN_CHILD_OFFERING),
             ..ActiveTestModelService::new(&llm.base_url)
         },
         parent_id,
@@ -42827,12 +42855,7 @@ async fn exercise_pattern_delegation_parent_model_requirements() {
         command_intent_id: None,
         user_intent_digest: "parent-intent".into(),
     };
-    const CHILD_OFFERING: &str = "model-child-offering";
-    let policy = RequestedModelPolicy::Fixed {
-        selector: ModelSelector::OfferingId {
-            offering_id: CHILD_OFFERING.into(),
-        },
-    };
+    let policy = RequestedModelPolicy::Fixed { selector };
     let requirements = DelegationIntentRequirements::Requirements {
         source: source.clone(),
         requirements: vec![DelegationIntentRequirement {
@@ -42886,7 +42909,10 @@ async fn exercise_pattern_delegation_parent_model_requirements() {
         assert_eq!(status, StatusCode::OK, "{delegation_id}: {result}");
         assert_eq!(result["status"], "completed", "{delegation_id}: {result}");
         let child = test_delegation_child(&service, delegation_id).await;
-        assert_eq!(child.model_offering_id.as_deref(), Some(CHILD_OFFERING));
+        assert_eq!(
+            child.model_offering_id.as_deref(),
+            Some(PATTERN_CHILD_OFFERING)
+        );
         assert_eq!(
             crate::server::run::engine::durable_run_generation_controls(&child)
                 .unwrap()

@@ -22433,9 +22433,55 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
         {
             return Err(unavailable.into());
         }
+        use crate::server::delegation::engine::{
+            inherited_model_slot_constraint, model_admission_timeout,
+        };
+        use astra_turn_types::{ModelSelector, RequestedModelPolicy};
+
+        let request_mcp = context.mcp_bundle.clone();
+        let constraints = context.request_constraints.clone();
+        let mut model_slot = inherited_model_slot_constraint(&constraints)?;
+        let named_model = if let Some(slot) = model_slot.as_mut()
+            && slot.model_selection.is_none()
+            && let Some(RequestedModelPolicy::Fixed {
+                selector: selector @ ModelSelector::ConfiguredName { .. },
+            }) = slot.requested_model_policy.as_ref()
+        {
+            let context = context.clone();
+            drop(registry);
+            let admitted = tokio::time::timeout(
+                model_admission_timeout(None),
+                self.admit_model_selectors(&context, std::slice::from_ref(selector)),
+            )
+            .await
+            .map_err(|_| "pattern model admission timed out".to_string())?
+            .map_err(|error| error.to_string())?;
+            let [execution]: [_; 1] = admitted.try_into().map_err(|_| {
+                "pattern model admission did not return exactly one Offering".to_string()
+            })?;
+            if context.publication_capability.is_closed()
+                || !context
+                    .execution_owner_generation
+                    .owns_generation(parent.run_generation)
+                || context
+                    .cancel_token
+                    .as_ref()
+                    .is_some_and(|token| token.is_cancelled())
+            {
+                return Err(unavailable.into());
+            }
+            slot.model_selection = Some(ModelSelection {
+                offering_id: execution.offering_id.clone(),
+            });
+            Some(execution)
+        } else {
+            None
+        };
         Ok(Some(AdmittedParentCapabilities {
-            request_mcp: context.mcp_bundle.clone(),
-            constraints: context.request_constraints.clone(),
+            request_mcp,
+            constraints,
+            model_slot,
+            named_model,
         }))
     }
 
