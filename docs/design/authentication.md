@@ -539,9 +539,10 @@ old refresh token in either case.
 Before recording pending intent, the refresh owner obtains usable RS256
 verification keys. A failed lookup leaves the saved grant untouched. Up to
 three GET attempts share a 15-second budget. If the returned token references
-a new key ID, the owner looks up the keys again without repeating the token
-exchange. It never publishes an unverified replacement and attempts to revoke
-it if verification fails. A visible replacement with unconfirmed directory
+a new key ID, the owner retries the read-only lookup for that specific key
+within the same per-lookup budget. It never repeats the token exchange or
+publishes an unverified replacement, and attempts to revoke the replacement
+if verification fails. A visible replacement with unconfirmed directory
 durability is never revoked. Polling an unresolved refresh does not append to
 the private refresh diagnostic file.
 

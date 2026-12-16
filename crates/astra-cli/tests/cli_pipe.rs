@@ -253,9 +253,10 @@ async fn mock_refresh_keys(server: &wiremock::MockServer) {
     };
     Mock::given(method("GET"))
         .and(path("/realms/moi/protocol/openid-connect/certs"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "keys": [{"kty":"RSA", "kid":"test", "n":"AQAB", "e":"AQAB"}]
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            include_str!("fixtures/native_refresh_jwks.json"),
+            "application/json",
+        ))
         .expect(1)
         .mount(server)
         .await;

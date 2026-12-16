@@ -1244,7 +1244,8 @@ where
 {
     // Resolve the read-only dependency before consuming a one-time grant.
     // The pending write below rechecks the account after this network wait.
-    let keys = fetch_rotation_keys(&client, &expected.environment.jwks_uri, &diagnostic).await?;
+    let keys =
+        fetch_rotation_keys(&client, &expected.environment.jwks_uri, None, &diagnostic).await?;
     diagnostic
         .record("pending_write", "started", None, None, None)
         .await;
@@ -1532,22 +1533,43 @@ enum RotationVerificationError {
 }
 
 fn usable_rotation_key(key: &jsonwebtoken::jwk::Jwk) -> bool {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use jsonwebtoken::jwk::{AlgorithmParameters, KeyAlgorithm, KeyOperations, PublicKeyUse};
+    let AlgorithmParameters::RSA(rsa) = &key.algorithm else {
+        return false;
+    };
     let common = &key.common;
-    matches!(key.algorithm, AlgorithmParameters::RSA(_))
-        && matches!(common.key_algorithm, None | Some(KeyAlgorithm::RS256))
-        && matches!(common.public_key_use, None | Some(PublicKeyUse::Signature))
-        && common
+    if !matches!(common.key_algorithm, None | Some(KeyAlgorithm::RS256))
+        || !matches!(common.public_key_use, None | Some(PublicKeyUse::Signature))
+        || common
             .key_operations
             .as_ref()
-            .is_none_or(|ops| ops.contains(&KeyOperations::Verify))
-        && common.key_id.as_ref().is_some_and(|kid| !kid.is_empty())
-        && jsonwebtoken::DecodingKey::from_jwk(key).is_ok()
+            .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
+        || common.key_id.as_ref().is_none_or(|kid| kid.is_empty())
+    {
+        return false;
+    }
+
+    let (Ok(n), Ok(e)) = (
+        URL_SAFE_NO_PAD.decode(&rsa.n),
+        URL_SAFE_NO_PAD.decode(&rsa.e),
+    ) else {
+        return false;
+    };
+    // jsonwebtoken's AWS-LC RS256 verifier accepts 2048–8192 bit moduli
+    // and expects unsigned components without leading zeros.
+    if n.first().is_none_or(|&byte| byte == 0) || e.first().is_none_or(|&byte| byte == 0) {
+        return false;
+    }
+    let n = rsa::BigUint::from_bytes_be(&n);
+    n.bits() >= 2048
+        && rsa::RsaPublicKey::new_with_max_size(n, rsa::BigUint::from_bytes_be(&e), 8192).is_ok()
 }
 
 async fn fetch_rotation_keys(
     client: &reqwest::Client,
     uri: &str,
+    required_kid: Option<&str>,
     diagnostic: &RotationDiagnostic,
 ) -> Result<jsonwebtoken::jwk::JwkSet, CredentialFailure> {
     use std::time::Duration;
@@ -1611,10 +1633,16 @@ async fn fetch_rotation_keys(
         let error = match bounded_json::<jsonwebtoken::jwk::JwkSet>(response).await {
             Ok(mut keys) => {
                 keys.keys.retain(usable_rotation_key);
-                if !keys.keys.is_empty() {
+                if required_kid
+                    .map_or_else(|| !keys.keys.is_empty(), |kid| keys.find(kid).is_some())
+                {
                     return Ok(keys);
                 }
-                "no usable UC signing keys".to_string()
+                if required_kid.is_some() {
+                    "required UC signing key is not available".to_string()
+                } else {
+                    "no usable UC signing keys".to_string()
+                }
             }
             Err(error) => error,
         };
@@ -1653,9 +1681,14 @@ async fn verify_rotated_identity(
         .ok_or(Invalid("missing rotated UC token signing key"))?;
     if keys.find(&kid).is_none() {
         // The issuer can change its signing key between the GET and POST.
-        keys = fetch_rotation_keys(client, &current.environment.jwks_uri, diagnostic)
-            .await
-            .map_err(|_| KeysUnavailable)?;
+        keys = fetch_rotation_keys(
+            client,
+            &current.environment.jwks_uri,
+            Some(&kid),
+            diagnostic,
+        )
+        .await
+        .map_err(|_| KeysUnavailable)?;
     }
     let key = DecodingKey::from_jwk(keys.find(&kid).ok_or(KeysUnavailable)?)
         .map_err(|_| KeysUnavailable)?;
@@ -1782,26 +1815,47 @@ mod tests {
     }
 
     async fn rotation_fixture(subject: &'static str) -> RotationFixture {
-        rotation_fixture_with_keys(subject, 0, false).await
+        rotation_fixture_with_keys(subject, &[]).await
+    }
+
+    #[derive(Clone, Copy)]
+    enum SigningKeyReply {
+        Unavailable,
+        Invalid,
+        OldKey,
+    }
+
+    fn test_signing_key() -> &'static rsa::RsaPrivateKey {
+        static KEY: std::sync::LazyLock<rsa::RsaPrivateKey> = std::sync::LazyLock::new(|| {
+            rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap()
+        });
+        &KEY
+    }
+
+    fn test_jwks() -> serde_json::Value {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use rsa::traits::PublicKeyParts;
+        let key = test_signing_key();
+        serde_json::json!({"keys": [{
+            "kty": "RSA", "alg": "RS256", "use": "sig", "kid": "synthetic-test",
+            "n": URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
+            "e": URL_SAFE_NO_PAD.encode(key.e().to_bytes_be())
+        }]})
     }
 
     async fn rotation_fixture_with_keys(
         subject: &'static str,
-        failures: usize,
-        rollover: bool,
+        replies: &'static [SigningKeyReply],
     ) -> RotationFixture {
         use axum::{
             Form, Json, Router,
             routing::{get, post},
         };
-        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-        use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
+        use rsa::pkcs1::EncodeRsaPrivateKey;
         use std::sync::{
-            Arc, LazyLock,
+            Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        static KEY: LazyLock<rsa::RsaPrivateKey> =
-            LazyLock::new(|| rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let issuer = format!("{origin}/realms/moi");
@@ -1813,9 +1867,9 @@ mod tests {
             jwks_uri: format!("{issuer}/protocol/openid-connect/certs"),
             ..session("A").environment
         };
-        let der = KEY.to_pkcs1_der().unwrap();
+        let der = test_signing_key().to_pkcs1_der().unwrap();
         let encoding = jsonwebtoken::EncodingKey::from_rsa_der(der.as_bytes());
-        let jwks = serde_json::json!({"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"synthetic-test", "n":URL_SAFE_NO_PAD.encode(KEY.n().to_bytes_be()),"e":URL_SAFE_NO_PAD.encode(KEY.e().to_bytes_be())}]});
+        let jwks = test_jwks();
         let rotations = Arc::new(AtomicUsize::new(0));
         let revocations = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -1828,17 +1882,25 @@ mod tests {
         );
         let app = Router::new()
             .route("/realms/moi/protocol/openid-connect/certs", get({
-                let posted = rotations.clone();
-                let remaining = Arc::new(AtomicUsize::new(failures));
+                let next = Arc::new(AtomicUsize::new(0));
                 move || {
                     let mut jwks = jwks.clone();
-                    let before_rollover = rollover && posted.load(Ordering::SeqCst) == 0;
-                    if before_rollover {
-                        jwks["keys"][0]["kid"] = "old-key".into();
-                    }
-                    let failed = !before_rollover && remaining.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+                    let reply = replies.get(next.fetch_add(1, Ordering::SeqCst)).copied();
                     async move {
-                        if failed { Err(axum::http::StatusCode::SERVICE_UNAVAILABLE) } else { Ok(Json(jwks)) }
+                        match reply {
+                            Some(SigningKeyReply::Unavailable) => {
+                                return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                            }
+                            Some(SigningKeyReply::Invalid) => {
+                                // Decodable components, but the modulus is too small for RS256.
+                                jwks["keys"][0]["n"] = "AQAB".into();
+                            }
+                            Some(SigningKeyReply::OldKey) => {
+                                jwks["keys"][0]["kid"] = "old-key".into();
+                            }
+                            None => {}
+                        }
+                        Ok(Json(jwks))
                     }
                 }
             }))
@@ -2502,7 +2564,7 @@ mod tests {
     #[tokio::test]
     async fn signing_key_retry_uses_the_same_token_exchange() {
         use std::sync::atomic::Ordering;
-        let fixture = rotation_fixture_with_keys("A", 1, false).await;
+        let fixture = rotation_fixture_with_keys("A", &[SigningKeyReply::Unavailable]).await;
         let (_directory, store) = store();
         let mut expired = session("A");
         expired.environment = fixture.environment.clone();
@@ -2554,9 +2616,16 @@ mod tests {
 
     #[tokio::test]
     async fn signing_key_rollover_refetches_keys_without_replaying_the_grant() {
+        use SigningKeyReply::{OldKey, Unavailable};
         use std::sync::atomic::Ordering;
-        for failures in [0, 3] {
-            let fixture = rotation_fixture_with_keys("A", failures, true).await;
+        let cases: &[(&[SigningKeyReply], bool)] = &[
+            (&[OldKey], true),
+            (&[OldKey, OldKey], true),
+            (&[OldKey, Unavailable, Unavailable, Unavailable], false),
+            (&[OldKey, OldKey, OldKey, OldKey], false),
+        ];
+        for &(replies, should_succeed) in cases {
+            let fixture = rotation_fixture_with_keys("A", replies).await;
             let (_directory, store) = store();
             let mut expired = session("A");
             expired.environment = fixture.environment.clone();
@@ -2564,7 +2633,7 @@ mod tests {
             store.publish(expired).unwrap();
             fixture.release.notify_one();
             let result = store.credential("astra", None).await;
-            if failures == 0 {
+            if should_succeed {
                 result.unwrap();
                 assert_eq!(store.current().unwrap().refresh_token, "synthetic-rotated");
                 assert_eq!(fixture.revocations.load(Ordering::SeqCst), 0);
@@ -2583,7 +2652,7 @@ mod tests {
     #[tokio::test]
     async fn signing_key_outage_preserves_refresh_for_the_next_request() {
         use std::sync::atomic::Ordering;
-        let fixture = rotation_fixture_with_keys("A", 3, false).await;
+        let fixture = rotation_fixture_with_keys("A", &[SigningKeyReply::Unavailable; 3]).await;
         let (_directory, store) = store();
         let mut expired = session("A");
         expired.environment = fixture.environment.clone();
@@ -2595,6 +2664,30 @@ mod tests {
         assert_eq!(error, CredentialFailure::NetworkUnavailable);
         assert!(!store.current().unwrap().refresh_pending);
         assert_eq!(fixture.rotations.load(Ordering::SeqCst), 0);
+        store.credential("moi", None).await.unwrap();
+        assert_eq!(store.current().unwrap().refresh_token, "synthetic-rotated");
+        assert_eq!(fixture.rotations.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.revocations.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_signing_key_preserves_refresh_for_the_next_request() {
+        use std::sync::atomic::Ordering;
+        let fixture = rotation_fixture_with_keys("A", &[SigningKeyReply::Invalid; 3]).await;
+        let (_directory, store) = store();
+        let mut expired = session("A");
+        expired.environment = fixture.environment.clone();
+        expired.expires_at = unix_now().unwrap();
+        let (saved, _) = store.publish(expired).unwrap();
+        fixture.release.notify_one();
+
+        let error = store.credential("astra", None).await.unwrap_err();
+        assert_eq!(fixture.rotations.load(Ordering::SeqCst), 0);
+        assert!(matches!(error, CredentialFailure::Unavailable(_)));
+        let current = store.current().unwrap();
+        assert!(!current.refresh_pending);
+        assert_eq!(current.refresh_token, saved.refresh_token);
+
         store.credential("moi", None).await.unwrap();
         assert_eq!(store.current().unwrap().refresh_token, "synthetic-rotated");
         assert_eq!(fixture.rotations.load(Ordering::SeqCst), 1);
@@ -2819,7 +2912,7 @@ mod tests {
                 .starts_with("GET /realms/moi/protocol/openid-connect/certs ")
         );
         while !lines.next_line().await.unwrap().unwrap().is_empty() {}
-        let body = r#"{"keys":[{"kty":"RSA","kid":"test","n":"AQAB","e":"AQAB"}]}"#;
+        let body = test_jwks().to_string();
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
