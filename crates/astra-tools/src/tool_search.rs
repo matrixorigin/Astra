@@ -6,6 +6,7 @@
 //! from overlapping description text.
 //! Extracted from edge_tools as a standalone function.
 
+use astra_core::tool_offer::is_mcp_namespaced_tool_name;
 use astra_turn_types::STABLE_TOOL_ALIAS_SCHEMA_KEY;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -204,7 +205,7 @@ pub fn selected_tool_names(query: &str) -> Option<Vec<String>> {
     {
         if !requested
             .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+            .any(|existing: &String| selection_names_equal(existing, name))
         {
             requested.push(name.to_string());
         }
@@ -269,9 +270,17 @@ enum SelectResolution<'a> {
     Missing,
 }
 
+fn selection_names_equal(first: &str, second: &str) -> bool {
+    if is_mcp_namespaced_tool_name(first) || is_mcp_namespaced_tool_name(second) {
+        first == second
+    } else {
+        first.eq_ignore_ascii_case(second)
+    }
+}
+
 fn resolve_select_tool<'a>(schemas: &'a [&'a Value], requested: &str) -> SelectResolution<'a> {
     if let Some(schema) = schemas.iter().copied().find(|schema| {
-        tool_schema_name(schema).is_some_and(|name| name.eq_ignore_ascii_case(requested))
+        tool_schema_name(schema).is_some_and(|name| selection_names_equal(name, requested))
     }) {
         return SelectResolution::Found {
             schema,
@@ -292,7 +301,11 @@ fn resolve_select_tool<'a>(schemas: &'a [&'a Value], requested: &str) -> SelectR
         .filter_map(|schema| tool_schema_name(schema).map(|name| (schema, name)))
         .filter(|(_, name)| {
             (!name.contains("__") || requested.contains("__"))
-                && name.to_ascii_lowercase().starts_with(&requested_lower)
+                && if is_mcp_namespaced_tool_name(name) {
+                    name.starts_with(requested)
+                } else {
+                    name.to_ascii_lowercase().starts_with(&requested_lower)
+                }
         })
         .collect();
     prefix_matches.sort_by_key(|(_, name)| *name);
@@ -735,6 +748,31 @@ mod tests {
         );
         assert_eq!(parsed["matches"][0]["requested"].as_str(), Some("gitH"));
         assert!(field_strings(&parsed, "missing").is_empty());
+    }
+
+    #[test]
+    fn select_mode_preserves_case_distinct_mcp_aliases() {
+        let schemas = [
+            json!({"type": "function", "function": {"name": "mcp__catalog__getOrder"}}),
+            json!({"type": "function", "function": {"name": "mcp__catalog__getorder"}}),
+        ];
+        let query = json!({"query": "select:mcp__catalog__getorder"});
+        assert_eq!(
+            match_names(&parse_result(&tool_search(&schemas, &query))),
+            strings(&["mcp__catalog__getorder"])
+        );
+        let both = json!({"query": "select:mcp__catalog__getOrder,mcp__catalog__getorder"});
+        assert_eq!(
+            field_strings(&parse_result(&tool_search(&schemas, &both)), "resolved"),
+            strings(&["mcp__catalog__getOrder", "mcp__catalog__getorder"])
+        );
+        assert_eq!(
+            field_strings(
+                &parse_result(&tool_search(&schemas[..1], &query)),
+                "missing"
+            ),
+            strings(&["mcp__catalog__getorder"])
+        );
     }
 
     #[test]

@@ -42430,36 +42430,82 @@ async fn issue_1275_session_creation_does_not_replenish_deadline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
+    use crate::server::provider_test_support::{ProviderGateway, ProviderResponse, ProviderScript};
+
+    const ALLOWED: &str = "mcp__catalog__getOrder";
+    const EXCLUDED: &str = "mcp__catalog__getorder";
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-    async fn lookup(Json(req): Json<Value>) -> Json<Value> {
-        assert_eq!(req["method"], "tools/call");
-        assert_eq!(req["params"]["name"], "lookup");
-        Json(json!({
-            "jsonrpc": "2.0", "id": req["id"],
-            "result": {"content": [{"type": "text", "text": "fixture result"}]}
-        }))
-    }
-    let app = axum::Router::new().route("/mcp", axum::routing::post(lookup));
+    let received_names = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post({
+            let received_names = received_names.clone();
+            move |Json(req): Json<Value>| {
+                let received_names = received_names.clone();
+                async move {
+                    assert_eq!(req["method"], "tools/call");
+                    received_names
+                        .lock()
+                        .unwrap()
+                        .push(req["params"]["name"].clone());
+                    Json(json!({
+                        "jsonrpc": "2.0", "id": req["id"],
+                        "result": {"content": [{"type": "text", "text": "fixture result"}]}
+                    }))
+                }
+            }
+        }),
+    );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let bundle = runtime_mcp::prepare_agent_binding_mcp_bundle_from_snapshot(
         "catalog",
         &endpoint,
         "Bearer fixture",
         None,
-        &["lookup", "private"].map(
+        &["getOrder", "getorder"].map(
             |name| json!({"name":name,"inputSchema":{"type":"object"},"side_effect_class":"read"}),
         ),
     )
     .unwrap();
-    let llm = spawn_gated_terminal_test_llm().await;
+    let tool_response = |id: &str, name: &str, args: Value| {
+        ProviderResponse::OpenAi(json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "",
+                "tool_calls": [{"id": id, "type": "function", "function": {
+                    "name": name, "arguments": args.to_string()
+                }}]}, "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49}
+        }))
+    };
+    let invoke = |id: &str, name: &str| {
+        tool_response(id, "invoke_tool", json!({"name": name, "arguments": {}}))
+    };
+    let llm = ProviderGateway::start(vec![ProviderScript::new(
+        "child MCP discovery and admission",
+        |request| request.path == "/v1/chat/completions",
+        vec![
+            tool_response(
+                "select-tools",
+                "tool_search",
+                json!({"query": format!("select:{ALLOWED},{EXCLUDED}")}),
+            ),
+            invoke("allowed-call", ALLOWED),
+            invoke("excluded-call", EXCLUDED),
+            ProviderResponse::OpenAi(json!({
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "done"},
+                    "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 42, "completion_tokens": 7, "total_tokens": 49}
+            })),
+        ],
+    )])
+    .await;
     let mut service = test_service();
     service.provider_observations = Some(Default::default());
     let execution = astra_services::AdmittedModelExecution::from_endpoint(
         "model-test-model".into(),
         "test-model".into(),
         "openai".into(),
-        format!("{}/chat/completions", llm.base_url),
+        format!("{}/v1/chat/completions", llm.base_url),
         "Bearer test".into(),
         None,
         128_000,
@@ -42478,8 +42524,18 @@ async fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
     let mut root = test_spawn_runtime_context("authority-parent-run", "user-1");
     root.spawner = Arc::downgrade(&entry.spawner);
     root.mcp_bundle = Some(Arc::new(bundle));
-    let spawn = test_spawn_run_config(vec!["mcp__catalog__lookup", "tool_search"], false);
+    let mut parent_request = test_request("Use the request-scoped catalog.");
+    parent_request.allow_tools = Some(vec![
+        ALLOWED.to_owned(),
+        EXCLUDED.to_owned(),
+        "tool_search".to_owned(),
+    ]);
+    root.request_constraints =
+        AgenticRunLifecycleService::try_request_constraints(&parent_request).unwrap();
+    let spawn = test_spawn_run_config(vec![ALLOWED, "tool_search"], false);
     let constraints = spawn_child_request_constraints(&root.request_constraints, &spawn).unwrap();
+    let permissions = InheritedPermissions::auto_approve()
+        .constrain_allowed_tools(spawn.allowed_tools.iter().cloned());
     let (context, _publication_guard) = entry
         .executor
         .register_child_runtime_context(&root, &spawn, constraints, Some(execution.clone()))
@@ -42488,7 +42544,7 @@ async fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
     let executor = entry
         .executor
         .build_subrun_executor(
-            InheritedPermissions::auto_approve(),
+            permissions,
             None,
             Some(&execution),
             context.edge_tools.clone(),
@@ -42497,46 +42553,41 @@ async fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
         .with_tool_executor_publication(context.tool_executor.clone());
     let mut child = test_executable_subrun_config(&spawn.run_id, Some(execution.clone()));
     child.request_constraints = context.request_constraints.clone();
+    child.max_turns = Some(6);
+    child.initial_turns = Some(6);
     child.child_supervisor = Some(Arc::downgrade(&entry.spawner));
     child.cancellation_binding_id = context.cancellation_binding_id.clone();
     child.cancel_token = context.cancel_token.clone();
     child.execution_owner_generation_sink = Some(context.execution_owner_generation.clone());
-    let mut task = tokio::spawn(async move { executor.execute(child).await });
-    tokio::select! {
-        done = &mut task => panic!("child exited before model call: {:?}", done.unwrap().map(|r| r.result)),
-        entered = tokio::time::timeout(Duration::from_secs(10), llm.blocked_entered.notified()) => entered.unwrap(),
-    }
-    let tools = context.tool_executor.get().unwrap().upgrade().unwrap();
-    let search = tools
-        .execute_with_metadata(
-            "tool_search",
-            &json!({"query":"select:mcp__catalog__lookup,mcp__catalog__private"}),
-        )
-        .await;
-    let selection: Value = serde_json::from_str(&search.output).unwrap();
-    assert_eq!(
-        selection["resolved"],
-        json!(["mcp__catalog__lookup"]),
-        "{selection}"
-    );
-    assert_eq!(selection["missing"], json!(["mcp__catalog__private"]));
-    let result = tools
-        .execute_invocation_with_metadata(
-            &spawn.run_id,
-            "child-turn",
-            "lookup-call",
-            "mcp__catalog__lookup",
-            &json!({}),
-            None,
-            None,
-        )
-        .await;
+    tokio::time::timeout(Duration::from_secs(15), executor.execute(child))
+        .await
+        .expect("child must finish its scripted provider turns")
+        .unwrap();
+    llm.assert_complete();
+    let requests = llm.requests.lock().await;
+    let transcript = requests.last().unwrap().body["messages"]
+        .as_array()
+        .unwrap();
+    let receipt = |id: &str| {
+        transcript
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+            .unwrap_or_else(|| panic!("missing receipt {id}"))
+    };
+    let selection: Value =
+        serde_json::from_str(receipt("select-tools")["content"].as_str().unwrap()).unwrap();
+    assert_eq!(selection["resolved"], json!([ALLOWED]), "{selection}");
+    assert_eq!(selection["missing"], json!([EXCLUDED]), "{selection}");
+    let allowed_reply = &receipt("allowed-call")["content"];
     assert!(
-        result.output.contains("fixture result"),
-        "{}",
-        result.output
+        allowed_reply.to_string().contains("fixture result"),
+        "{allowed_reply}"
     );
-    llm.release_blocked.notify_one();
-    task.await.unwrap().unwrap();
+    let excluded_reply = &receipt("excluded-call")["content"];
+    assert!(
+        !excluded_reply.to_string().contains("fixture result"),
+        "{excluded_reply}"
+    );
+    assert_eq!(*received_names.lock().unwrap(), [json!("getOrder")]);
     server.abort();
 }

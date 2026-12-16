@@ -1110,14 +1110,18 @@ async fn reconcile_agent_result_with_durable_authority(
 }
 
 fn normalize_context_allowlist_entry(entry: &str, key: &str) -> Result<String, String> {
-    let normalized = entry.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        Err(format!(
-            "context[{key}] must not contain empty or whitespace-only strings"
-        ))
-    } else {
-        Ok(normalized)
-    }
+    use crate::server::delegation::{
+        REQUEST_ALLOWED_TOOLS_CONTEXT_KEY, REQUEST_ENABLED_TOOLS_CONTEXT_KEY,
+    };
+
+    let normalized = match key {
+        REQUEST_ALLOWED_TOOLS_CONTEXT_KEY | REQUEST_ENABLED_TOOLS_CONTEXT_KEY => {
+            astra_turn_core::tool_allowlist::normalize_tool_name(entry)
+        }
+        _ => astra_text_utils::tool_name::normalize_ascii_tool_name(entry),
+    };
+    normalized
+        .ok_or_else(|| format!("context[{key}] must not contain empty or whitespace-only strings"))
 }
 
 fn parse_request_allowlist_from_context(

@@ -1,6 +1,17 @@
 use std::collections::HashSet;
 
 pub fn normalize_tool_name(tool: &str) -> Option<String> {
+    use astra_core::tool_offer::MCP_NAMESPACED_TOOL_PREFIX;
+
+    let tool = tool.trim();
+    // A provider alias is an exact identity. Even a misspelled prefix must
+    // not be folded into the identity of a different, registered MCP tool.
+    if tool
+        .get(..MCP_NAMESPACED_TOOL_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MCP_NAMESPACED_TOOL_PREFIX))
+    {
+        return Some(tool.to_owned());
+    }
     astra_text_utils::tool_name::normalize_ascii_tool_name(tool)
 }
 
@@ -66,6 +77,22 @@ mod tests {
         assert_eq!(
             compute_effective_allowlist(Some(&request), Some(&skill)),
             Some(HashSet::from(["python".to_string()]))
+        );
+    }
+
+    #[test]
+    fn mcp_allowlist_intersection_keeps_only_the_exact_alias() {
+        let allowed = "mcp__catalog__getOrder".to_string();
+        let request = HashSet::from([allowed.clone()]);
+        let child = HashSet::from([
+            allowed.clone(),
+            "mcp__catalog__getorder".to_string(),
+            "MCP__catalog__getOrder".to_string(),
+        ]);
+
+        assert_eq!(
+            compute_effective_allowlist(Some(&request), Some(&child)),
+            Some(HashSet::from([allowed]))
         );
     }
 

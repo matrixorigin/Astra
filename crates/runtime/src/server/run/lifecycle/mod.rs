@@ -4089,12 +4089,12 @@ async fn build_server_skill_resolver(
 }
 
 pub(crate) fn normalize_allowlist_entry(entry: &str, field: &str) -> Result<String, String> {
-    let normalized = entry.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
-        Err(format!("{field} must not contain empty values"))
+    let normalized = if field == "allow_skills" {
+        astra_text_utils::tool_name::normalize_ascii_tool_name(entry)
     } else {
-        Ok(normalized)
-    }
+        astra_turn_core::tool_allowlist::normalize_tool_name(entry)
+    };
+    normalized.ok_or_else(|| format!("{field} must not contain empty values"))
 }
 
 fn normalize_request_allowlist(
@@ -21328,14 +21328,9 @@ fn spawn_child_request_constraints(
     let child_allowed = if config.allowed_tools.iter().any(|tool| tool == "*") {
         None
     } else {
-        Some(
-            config
-                .allowed_tools
-                .iter()
-                .map(|tool| tool.trim().to_ascii_lowercase())
-                .filter(|tool| !tool.is_empty())
-                .collect::<HashSet<_>>(),
-        )
+        Some(astra_turn_core::tool_allowlist::normalize_tool_names(
+            &config.allowed_tools,
+        ))
     };
 
     let mut allowed_tools = match (&parent.allowed_tools, child_allowed) {

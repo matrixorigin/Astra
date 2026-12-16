@@ -221,10 +221,8 @@ fn effective_spawn_allowed_tools(
 ) -> Result<Vec<String>, String> {
     let profile_defaults = astra_turn_core::tool_allowlist::normalize_tool_names(profile_defaults);
     let profile_is_unrestricted = profile_defaults.contains("*");
-    let execution_tool = execution_tool
-        .map(str::trim)
-        .filter(|tool| !tool.is_empty())
-        .map(str::to_ascii_lowercase);
+    let execution_tool =
+        execution_tool.and_then(astra_turn_core::tool_allowlist::normalize_tool_name);
     let requested = requested.map(astra_turn_core::tool_allowlist::normalize_tool_names);
     let mut tools: Vec<String> = match requested {
         None => profile_defaults.into_iter().collect(),
