@@ -41,6 +41,7 @@ struct ReplayedUsage {
 
 struct RecoveredRun {
     terminal: DurableRunTerminal,
+    provider_error: Option<astra_services::models::ModelErrorMetadata>,
     answer: Option<String>,
     model_item_id: Option<String>,
     usage: Option<ReplayedUsage>,
@@ -1096,6 +1097,9 @@ async fn observe(
                     });
                     let run = RecoveredRun {
                         terminal: outcome,
+                        provider_error: event
+                            .as_object()
+                            .and_then(astra_services::models::ModelErrorMetadata::from_details),
                         answer: answer.take(),
                         model_item_id: model_item_id.take(),
                         usage: usage.take(),
@@ -1381,7 +1385,10 @@ pub(super) async fn recover_interactive_attempt(
             failure.error.push(' ');
             failure.error.push_str(unknown_warning);
         }
+        // The owner terminal supersedes the disconnect that led to replay.
         partial.failure_kind = terminal.error_kind;
+        partial.error_code = terminal.error_kind.map(|kind| kind.as_str().to_owned());
+        partial.error_metadata = recovered.provider_error.map(|e| e.wire_fields().into());
         partial.interruption = terminal
             .interruption
             .as_ref()

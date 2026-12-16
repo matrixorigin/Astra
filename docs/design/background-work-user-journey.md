@@ -62,6 +62,11 @@ tool result and does not imply that the child completed. When a failed turn
 loses live confirmation of agent status, the TUI points to `/agent` for
 the retained output and latest status.
 
+When reconnecting to a failed run, the CLI replaces the disconnect diagnosis
+with the confirmed terminal cause. The error journal retains only the bounded
+provider metadata projection. The CLI offers `/model` as an option and
+never infers retry intent from consecutive user messages.
+
 Retaining output for a completed foreground command does not turn it into a
 background task or create a second completion notification. The task panel
 orders its bounded retained history by active work, actionable results and

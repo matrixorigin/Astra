@@ -297,7 +297,7 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
             "The provider ended the stream before confirming completion. Continue in this session."
         }
         Some(_) => "Astra could not confirm that retrying was safe. Continue in this session.",
-        None => "Ask Astra to continue in this session. If it keeps happening, try another model.",
+        None => "Ask Astra to continue in this session, or use /model to switch models first.",
     });
     message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
     message.push_str(&failure.error);
@@ -457,6 +457,16 @@ pub(crate) fn report_turn_failure(
             "partial_tool_calls": failure.partial.tool_calls_count,
             "tool_outcomes": failure.partial.tool_outcomes,
         });
+        // Persist the bounded diagnostic projection only, never raw provider fields.
+        if let Some(provider) = failure
+            .partial
+            .error_metadata
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .and_then(astra_services::models::ModelErrorMetadata::from_details)
+        {
+            metadata["provider"] = provider.wire_fields().into();
+        }
         if let Some((_, details)) = delivery {
             metadata["tool_delivery_details"] = details.into();
         }
