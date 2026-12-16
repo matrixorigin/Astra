@@ -27,3 +27,4 @@ axum.workspace = true
 rand = "0.8"
 rsa = "0.9"
 temp-env.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

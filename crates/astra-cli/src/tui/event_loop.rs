@@ -2379,8 +2379,8 @@ fn dispatch_slash_background_read(
             slash_dispatch::SlashBackgroundRead::SessionStatus { api, auth, session_id, attachment_epoch, profile } => {
                 let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         let auth = auth.ok_or("Sign in with /login to check this session.")?;
-                        let token = auth.access_token(&api, None).await
-                            .ok_or("The selected account is no longer available.")?;
+                        let token = auth.access_token_result(&api, None).await
+                            .map_err(|miss| miss.user_warning().trim())?;
                         crate::cli::session::session_runtime::session_execution_status(&api, &token, profile.as_deref(), &session_id, false).await
                     }).await.unwrap_or_else(|_| Err("Session status is still unknown. Press Alt+S to check again.".into()));
                 SlashBackgroundReadEffect::SessionStatus { attachment_epoch, result }

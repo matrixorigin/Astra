@@ -441,7 +441,7 @@ async fn doctor_distinguishes_service_failures_from_rejected_credentials() {
 
 #[tokio::test]
 #[cfg(unix)]
-async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_failure() {
+async fn doctor_distinguishes_native_refresh_failure_outcomes() {
     use astra_credentials::native::{NativeStore, SignInStatus, unix_now};
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
@@ -449,7 +449,7 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
     };
 
     let server = MockServer::start().await;
-    mock_doctor_health(&server, 2).await;
+    mock_doctor_health(&server, 3).await;
     Mock::given(path("/auth/me"))
         .respond_with(ResponseTemplate::new(500))
         .expect(0)
@@ -458,9 +458,18 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
     let issuer = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
-        .respond_with(ResponseTemplate::new(400))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid_grant"})),
+        )
         .expect(1)
         .mount(&issuer)
+        .await;
+    let gateway = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&gateway)
         .await;
     // Port zero cannot name a listening service and fails without a timeout.
     for (origin, hint, expected) in [
@@ -470,6 +479,11 @@ async fn doctor_distinguishes_native_refresh_rejection_from_issuer_connection_fa
                 "Sign-in needs to be renewed. Run `astra --api-url={} login`.",
                 server.uri()
             ),
+            SignInStatus::ReauthenticationRequired,
+        ),
+        (
+            gateway.uri(),
+            "Astra could not confirm the sign-in refresh.".to_string(),
             SignInStatus::ReauthenticationRequired,
         ),
         (
@@ -1239,7 +1253,9 @@ async fn doctor_native_recovery_keeps_the_selected_server_when_environment_diffe
     mock_doctor_health(&server, 1).await;
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
-        .respond_with(ResponseTemplate::new(400))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({"error": "invalid_grant"})),
+        )
         .expect(1)
         .mount(&server)
         .await;
