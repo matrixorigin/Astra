@@ -42428,8 +42428,17 @@ async fn issue_1275_session_creation_does_not_replenish_deadline() {
     assert!(service.runs.read().await.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
+#[test]
+fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
+    // Exercise the complete server loop with the same runtime as astra-server.
+    let runtime =
+        astra_core::process_runtime::build_process_runtime().expect("production process runtime");
+    runtime
+        .block_on(runtime.spawn(exercise_delegated_child_request_mcp_tools()))
+        .expect("delegated child test task must not panic");
+}
+
+async fn exercise_delegated_child_request_mcp_tools() {
     use crate::server::provider_test_support::{ProviderGateway, ProviderResponse, ProviderScript};
 
     const ALLOWED: &str = "mcp__catalog__getOrder";
@@ -42559,9 +42568,13 @@ async fn delegated_child_discovers_and_calls_only_admitted_request_mcp_tools() {
     child.cancellation_binding_id = context.cancellation_binding_id.clone();
     child.cancel_token = context.cancel_token.clone();
     child.execution_owner_generation_sink = Some(context.execution_owner_generation.clone());
-    tokio::time::timeout(Duration::from_secs(15), executor.execute(child))
+    // Match the production spawn boundary instead of nesting the run's
+    // future in the test harness's task.
+    let run = tokio::spawn(async move { executor.execute(child).await });
+    tokio::time::timeout(Duration::from_secs(15), run)
         .await
         .expect("child must finish its scripted provider turns")
+        .expect("child task must not panic")
         .unwrap();
     llm.assert_complete();
     let requests = llm.requests.lock().await;
