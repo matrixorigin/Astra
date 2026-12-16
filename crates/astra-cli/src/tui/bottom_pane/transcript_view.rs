@@ -528,7 +528,9 @@ impl TranscriptItem {
                     .is::<crate::tui::history_cell::system::SystemCell>()
                     || cell.as_any_ref().is::<AssistantCell>()
             }
-            TranscriptContent::RenderedTrusted(_) | TranscriptContent::LiveAssistant(_) => true,
+            TranscriptContent::RenderedTrusted(_)
+            | TranscriptContent::LiveAssistant(_)
+            | TranscriptContent::AssistantPreview(_) => true,
             _ => false,
         };
         if structured_links {
@@ -1126,9 +1128,11 @@ impl TranscriptView {
                 lines.extend(clean.split('\n').map(str::to_owned));
             } else if let TranscriptContent::AssistantPreview(preview) = &item.content {
                 lines.extend(
-                    sanitize_lines_for_buffer(preview.body.clone())
-                        .iter()
-                        .map(line_plain_text),
+                    sanitize_lines_for_buffer(
+                        preview.body.iter().map(|row| row.line.clone()).collect(),
+                    )
+                    .iter()
+                    .map(line_plain_text),
                 );
             } else {
                 lines.extend(item.render(self.width, true).iter().map(line_plain_text));
@@ -1834,10 +1838,11 @@ pub(super) fn notice_line(text: impl AsRef<str>) -> Line<'static> {
 }
 
 fn line_plain_text(line: &Line<'_>) -> String {
-    line.spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>()
+    line.spans.iter().fold(String::new(), |mut text, span| {
+        // Private markers are terminal metadata, never user-visible text.
+        text.push_str(crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).as_ref());
+        text
+    })
 }
 
 impl BottomPaneView for TranscriptView {
@@ -3208,6 +3213,38 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&cached, &view.lines[0]));
         assert!(rendered(&view).contains("second"));
         assert!(!view.replace_live_tail(tail("wrong width"), 40));
+    }
+
+    #[test]
+    fn copying_selected_markdown_link_excludes_private_markers() {
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let item = TranscriptItem::committed(
+            TranscriptItemId::from_widget_id(1),
+            Arc::new(AssistantCell::from_markdown(
+                "Read [Astra](https://example.com).",
+            )),
+            0,
+        );
+        let mut view = TranscriptView::from_snapshot(TranscriptSnapshot::new(vec![item]), 24, 80);
+        let row = view
+            .lines
+            .iter()
+            .position(|line| line_plain_text(line).contains("Read"))
+            .expect("link row");
+        view.move_cursor_to(row);
+        view.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        view.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        let request = view.take_action_request().expect("clipboard action");
+        assert!(matches!(
+            request.action,
+            BottomPaneViewAction::CopyToClipboard { text, .. }
+                if text == "  Read Astra."
+                    && !text.contains('\u{034f}')
+                    && !text.contains('\u{fe00}')
+        ));
     }
 
     #[test]

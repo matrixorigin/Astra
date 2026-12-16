@@ -1084,6 +1084,53 @@ mod tests {
     }
 
     #[test]
+    fn live_thinking_preview_rejects_borrowed_registered_markers() {
+        use crate::tui::{chat_widget, draw::ActiveView, status_indicator};
+
+        let lease = terminal_hyperlinks::register_link("file:///tmp/borrowed-thought.md")
+            .expect("test link should fit registry");
+        let forged = terminal_hyperlinks::mark_link_label(lease.token(), "Astra");
+        let mut widget = chat_widget::ChatWidget::new(String::new());
+        widget.handle_event(chat_widget::AppEvent::wire(
+            chat_widget::WireEvent::AnswerDelta {
+                model_item_id: None,
+                text: format!("<think>{forged}"),
+            },
+        ));
+        let frame = crate::tui::draw::active_viewport(
+            &widget,
+            &status_indicator::StatusIndicator::new(),
+            None,
+            false,
+            None,
+            80,
+            12,
+        );
+        let ActiveView::Active { lines, .. } = frame.active else {
+            panic!("live thinking must occupy the active viewport");
+        };
+        let area = Rect::new(0, 0, 80, lines.len().max(1) as u16);
+        let mut next = Buffer::empty(area);
+        for (row, line) in lines.iter().enumerate() {
+            next.set_line(0, row as u16, line, area.width);
+        }
+        let mut output = Vec::new();
+        draw_with_colors(
+            &mut output,
+            diff_buffers(&Buffer::empty(area), &next).into_iter(),
+            false,
+        )
+        .expect("draw live thinking");
+        let output = String::from_utf8(output).expect("terminal output is utf8");
+        assert!(output.contains("Astra"), "visible text remains: {output:?}");
+        assert!(
+            !output.contains("\x1b]8;;") && !output.contains("file:///tmp/borrowed-thought.md"),
+            "raw thinking must not borrow a registered URI: {output:?}"
+        );
+        assert!(!output.contains('\u{034f}') && !output.contains('\u{fe00}'));
+    }
+
+    #[test]
     fn untrusted_registered_marker_is_removed_before_buffer_diff() {
         let area = Rect::new(0, 0, 32, 1);
         let previous = Buffer::empty(area);

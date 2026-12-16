@@ -30106,6 +30106,39 @@ mod tests {
     }
 
     #[test]
+    fn streaming_root_transcript_preview_owns_markdown_link_leases() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta("Read [Astra](https://example.com).");
+        let item =
+            super::transcript_item_for_cell(TranscriptItemId::from_widget_id(1), &cell, 0, 80);
+        // The preview must own its rows' leases rather than relying on the
+        // source cell's replaceable live Markdown cache.
+        drop(cell);
+        let view = TranscriptView::from_snapshot(TranscriptSnapshot::new(vec![item]), 24, 80);
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        crate::tui::bottom_pane::view::BottomPaneView::render(&view, area, &mut buffer);
+        let uris = buffer
+            .content
+            .iter()
+            .filter_map(|cell| crate::cli::terminal_hyperlinks::split_link_marker(cell.symbol()).1)
+            .filter_map(|marker| crate::cli::terminal_hyperlinks::link_uri(marker.token))
+            .collect::<Vec<_>>();
+        assert!(
+            uris.iter().any(|uri| uri == "https://example.com"),
+            "the main-session preview must retain its own link lease: {uris:?}"
+        );
+        let visible = crate::tui::testing::render::buffer_to_string(&buffer);
+        assert!(visible.contains("Read Astra."), "{visible}");
+    }
+
+    #[test]
     fn transcript_toggle_opens_empty_and_refreshes_live_content() {
         let mut chat_widget = chat_widget::ChatWidget::new(String::new());
         let mut bottom_pane = BottomPane::new();

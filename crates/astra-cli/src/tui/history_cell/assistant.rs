@@ -53,19 +53,23 @@ use crate::tui::markdown_render::{MarkdownRow, render_markdown_rows_with_width};
 use crate::tui::turn_event::TurnEvent;
 
 /// Rows of a bounded live reply, with its display-only heading kept separate.
+/// Keeping rows instead of bare lines makes the preview own the structured-link
+/// leases even after the source cell replaces its live Markdown cache.
 #[derive(Debug, Clone)]
 pub(crate) struct AssistantReplyPreview {
     heading: Option<Line<'static>>,
-    pub(crate) body: Vec<Line<'static>>,
+    pub(crate) body: Vec<MarkdownRow>,
 }
 
 impl AssistantReplyPreview {
     pub(crate) fn into_lines(self) -> Vec<Line<'static>> {
-        let Self { heading, mut body } = self;
+        let Self { heading, body } = self;
+        let mut lines = Vec::with_capacity(body.len() + usize::from(heading.is_some()));
         if let Some(heading) = heading {
-            body.insert(0, heading);
+            lines.push(heading);
         }
-        body
+        lines.extend(body.into_iter().map(|row| row.line));
+        lines
     }
 }
 
@@ -539,6 +543,13 @@ impl AssistantCell {
     /// show its newest visible text window; the canonical final Markdown is
     /// prepared asynchronously after `finalize()`.
     pub(crate) fn live_viewport_lines(&self, width: u16, maximum: usize) -> Vec<Line<'static>> {
+        self.live_viewport_rows(width, maximum)
+            .into_iter()
+            .map(|row| row.line)
+            .collect()
+    }
+
+    fn live_viewport_rows(&self, width: u16, maximum: usize) -> Vec<MarkdownRow> {
         debug_assert!(self.live, "only mutable replies use the live projection");
         if maximum == 0 {
             return Vec::new();
@@ -550,6 +561,7 @@ impl AssistantCell {
         {
             return render_live_thinking(think, width)
                 .into_iter()
+                .map(MarkdownRow::from)
                 .rev()
                 .take(maximum)
                 .collect::<Vec<_>>()
@@ -564,12 +576,15 @@ impl AssistantCell {
                     think.trim().lines().count().max(1),
                     approx_tokens(think.chars().count() as u64),
                 )
+                .into_iter()
+                .map(MarkdownRow::from)
+                .collect()
             } else {
                 let theme = crate::tui::theme::current();
-                vec![Line::from(vec![
+                vec![MarkdownRow::from(Line::from(vec![
                     Span::styled("● ", Style::default().fg(theme.dim)),
                     thought_gradient("Thought", theme),
-                ])]
+                ]))]
             }
         } else {
             Vec::new()
@@ -580,7 +595,7 @@ impl AssistantCell {
         } else {
             self.source.as_str()
         };
-        out.extend(self.live_markdown_tail_lines(source, width as usize, body_budget));
+        out.extend(self.live_markdown_tail_rows(source, width as usize, body_budget));
         if out.len() > maximum {
             out.drain(..out.len() - maximum);
         }
@@ -593,10 +608,10 @@ impl AssistantCell {
         maximum: usize,
         timestamp: Option<&str>,
     ) -> AssistantReplyPreview {
-        let body = self.live_viewport_lines(width, maximum);
+        let body = self.live_viewport_rows(width, maximum);
         let heading = body
             .iter()
-            .any(|line| !line.spans.is_empty())
+            .any(|row| !row.line.spans.is_empty())
             .then(|| Self::speaker_line(width, timestamp));
         AssistantReplyPreview { heading, body }
     }
@@ -614,12 +629,12 @@ impl AssistantCell {
     /// refreshes at most once per short interval during token bursts, so the
     /// live view never exposes raw Markdown and never reparses an unbounded
     /// growing document on every frame.
-    fn live_markdown_tail_lines(
+    fn live_markdown_tail_rows(
         &self,
         source: &str,
         width: usize,
         maximum: usize,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<MarkdownRow> {
         const MAX_LIVE_SOURCE_BYTES: usize = 16 * 1024;
         const LIVE_MARKDOWN_REFRESH: std::time::Duration = std::time::Duration::from_millis(80);
 
@@ -679,14 +694,14 @@ impl AssistantCell {
             .into_iter()
             .find(|notice| notice.width() <= notice_width)
             .unwrap_or("");
-            out.push(Line::from(Span::styled(
+            out.push(MarkdownRow::from(Line::from(Span::styled(
                 notice,
                 Style::default().fg(crate::tui::theme::current().dim),
-            )));
+            ))));
         }
-        out.extend(rows[visible_start..].iter().map(|row| row.line.clone()));
+        out.extend(rows[visible_start..].iter().cloned());
         if out.is_empty() {
-            out.push(Line::default());
+            out.push(MarkdownRow::from(Line::default()));
         }
         out
     }
@@ -912,7 +927,11 @@ fn render_live_thinking(think_partial: &str, width: u16) -> Vec<Line<'static>> {
     // Body preview text: fg dim only — readable but visually subordinate.
     let preview_text = Style::default().fg(theme.dim);
 
-    let (preview, truncated) = utf8_tail_window(think_partial, MAX_LIVE_THINK_BYTES);
+    // Inline thinking is raw model text, not structured Markdown output. Strip
+    // terminal controls and private markers before wrapping so a live preview
+    // cannot borrow a link registered by this or another assistant cell.
+    let think_partial = crate::tui::render::line_utils::sanitize_terminal_text(think_partial);
+    let (preview, truncated) = utf8_tail_window(think_partial.as_ref(), MAX_LIVE_THINK_BYTES);
 
     // The outer live gutter owns the activity marker. Keeping the inner
     // header marker-free makes its title align with `● Thought` after the
