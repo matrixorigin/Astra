@@ -151,6 +151,9 @@ pub(crate) struct RawPage {
 // A matching reusable continuation needs only root metadata in this snapshot.
 // Keep the already-fixed owner/Session partition on SUM: it is semantically
 // identical and avoids MatrixOne prepared-window failure (matrixone#31089).
+// 最后一次关联可能遇到缺少 run_id 的导入记录。复用预编译语句时，MatrixOne 对
+// (user_id, run_id) 的复合运行时过滤可能触发 packer 容量错误。用全局唯一的
+// run_id 探测索引，仍按用户和会话核对归属。
 const CONVERSATION_SQL: &str = r#"
 WITH roots AS (
     SELECT user_id, run_id, session_id, status, waiting_for, created_at,
@@ -237,7 +240,8 @@ SELECT 'raw', t.session_id, t.run_id, r.status, CAST(NULL AS CHAR),
        t.item_seq, t.role, t.content, t.payload_json, t.source_event_id
 FROM raw_items p JOIN session_transcript_items t
  ON t.user_id = p.user_id AND t.session_id = p.session_id AND t.item_seq = p.item_seq
-LEFT JOIN agent_runs r ON r.user_id = p.user_id AND r.session_id = p.session_id AND r.run_id = t.run_id
+LEFT JOIN agent_runs r FORCE INDEX (uq_agent_runs_run_id)
+ ON r.user_id = p.user_id AND r.session_id = p.session_id AND r.run_id = t.run_id
 WHERE t.user_id = ? AND t.session_id = ?
 "#;
 
