@@ -421,6 +421,9 @@ fn attach_provider_response_details(
     error.with_details_json(details.to_string())
 }
 
+// Internal classification, independent of the redacted upstream labels.
+pub(crate) const RESPONSES_POLICY_REFUSAL: &str = "provider_policy_refusal";
+
 /// Only the direct Responses classifier normalizes a temporary failure to
 /// server_error. Use the same candidate for EOF confirmation and scheduling.
 pub(crate) fn is_temporary_responses_error(details: &Value) -> bool {

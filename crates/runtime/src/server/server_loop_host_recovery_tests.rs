@@ -647,6 +647,8 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         ),
         ("cooldown", vec![refusal.clone()], Some(vec![complete.clone()]), false, true),
         ("cooldown-exhausted", vec![refusal.clone()], Some(vec![refusal.clone()]), false, false),
+        ("policy-type-only", vec![json!({"type":"error","error":{"type":"cyber_policy"}})], None, false, false),
+        ("policy-conflicting-code", vec![json!({"type":"error","code":"other","error":{"code":"cyber_policy"}})], None, false, false),
         ("policy-after-text", vec![json!({"type":"response.output_text.delta","delta":"answer"}),refusal.clone()], None, false, false),
         ("policy-extra-data", vec![refusal.clone(), json!("[DONE]")], None, false, false),
         ("policy-gateway", vec![refusal.clone()], None, true, false),
@@ -800,6 +802,12 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         )])
         .await;
         let mut execution = recovery_responses_execution(&provider.base_url);
+        if name == "cooldown-exhausted" {
+            // Both machine labels overlap configured headers. Public diagnostics
+            // must stay filtered without changing the decoder's recovery facts.
+            execution.header_overrides.insert("x-service".into(), "policy-service".into());
+            execution.header_overrides.insert("x-channel".into(), "request-channel".into());
+        }
         if gateway {
             execution.header_overrides.insert(
                 astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER.to_string(),
@@ -828,7 +836,10 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
                 let error = outcome.as_ref().unwrap_err();
                 let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
                 assert_eq!(terminal["recovery_block"], "recovery_exhausted");
-                assert_eq!(terminal["provider_diagnostic"]["code"]["recognized"], "cyber_policy");
+                assert_eq!(terminal["provider_diagnostic"]["code"], "filtered");
+                assert_eq!(terminal["provider_diagnostic"]["error_type"], "filtered");
+                assert!(error.message.contains("cybersecurity policy"));
+                assert!(!error.details_json.as_deref().unwrap().contains("cyber_policy"));
             }
         }
         if name == "opaque-provider-rejection" {

@@ -44,6 +44,7 @@ pub(super) fn error(kind: astra_core::ErrorKind, code: &str) -> astra_core::Clas
         "provider_quota_exhausted" => {
             "The model provider account balance or quota is exhausted.".to_string()
         }
+        RESPONSES_POLICY_REFUSAL => ProviderStreamDiagnostic::CYBER_POLICY_MESSAGE.to_owned(),
         "provider_incomplete" => {
             "The model provider reported an incomplete response.".to_string()
         }
@@ -423,8 +424,9 @@ fn consistent_temporary_stream_error(event: &Value) -> bool {
 
 // A policy refusal is still a provider failure. Only the specific machine
 // code without contrary facts qualifies for a single delayed attempt.
-fn cooldown_refusal(event: &Value, diagnostic: Option<&ProviderStreamDiagnostic>) -> bool {
-    event["type"] == "error"
+fn cooldown_refusal(event: &Value, failure: &ResponsesStreamError) -> bool {
+    matches!(failure, ResponsesStreamError::Provider(Some(code)) if code == "cyber_policy")
+        && event["type"] == "error"
         && event.get("response").is_none()
         && stream_error_statuses(event).next().is_none()
         && ["/code", "/error/code"].iter().all(|path| {
@@ -432,11 +434,11 @@ fn cooldown_refusal(event: &Value, diagnostic: Option<&ProviderStreamDiagnostic>
                 .pointer(path)
                 .is_none_or(|v| v.is_null() || v == "cyber_policy")
         })
-        && diagnostic.is_some_and(|d| {
-            d.code.label() == Some("cyber_policy")
-                && (d.error_type == ProviderFieldState::Missing
-                    || d.error_type.label() == Some("invalid_request_error"))
-        })
+        && (event["error"]["type"].is_null()
+            || event["error"]["type"]
+                .as_str()
+                .and_then(recognized_stream_diagnostic)
+                == Some("invalid_request_error"))
 }
 
 fn classify_stream_failure(
@@ -1199,12 +1201,14 @@ pub(super) async fn collect_stream(
                                     direct_http,
                                 ));
                             }
-                            let classified =
-                                if direct_http && cooldown_refusal(&event, diagnostics.as_ref()) {
-                                    error(astra_core::ErrorKind::ProviderFailure, "cyber_policy")
-                                } else {
-                                    classify_stream_failure(&event, &failure, direct_provider)
-                                };
+                            let classified = if direct_http && cooldown_refusal(&event, &failure) {
+                                error(
+                                    astra_core::ErrorKind::ProviderFailure,
+                                    RESPONSES_POLICY_REFUSAL,
+                                )
+                            } else {
+                                classify_stream_failure(&event, &failure, direct_provider)
+                            };
                             return Err(match stream_reason {
                                 Some(reason) => attach_provider_stream_event(classified, reason),
                                 None => classified,
@@ -1309,7 +1313,8 @@ pub(super) async fn collect_stream(
             delivery = Delivery::UnverifiedFrame;
         }
         if delivery.before_output()
-            && (is_temporary_responses_error(&details) || details["code"] == "cyber_policy")
+            && (is_temporary_responses_error(&details)
+                || details["code"] == RESPONSES_POLICY_REFUSAL)
         {
             // The provider rejection is already known. The remaining budget
             // only bounds how long we can wait for proof that no output follows.

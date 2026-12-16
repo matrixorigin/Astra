@@ -2631,11 +2631,10 @@ fn schedule_safe_provider_recovery(
     let policy_cooldown = error.kind == astra_core::ErrorKind::ProviderFailure
         && details.as_ref().is_some_and(|d| {
             d["source"] == "responses"
-                && d["code"] == "cyber_policy"
+                && d["code"] == crate::turn::llm::client::RESPONSES_POLICY_REFUSAL
                 && d["stream_failure_reason"] == "provider_error_event"
                 && d["provider_response_observed"] == true
                 && d["http_status"] == 200
-                && d["provider_diagnostic"]["code"]["recognized"] == "cyber_policy"
         });
     if !error.kind.allows_provider_recovery() && !policy_cooldown {
         return Err(MissingRecoveryEvidence);
@@ -2746,7 +2745,7 @@ fn schedule_safe_provider_recovery(
             session_id = %recovery_log_identity(state.current_session_id.as_deref()),
             run_id = %recovery_log_identity(state.current_run_id.as_deref()),
             round = state.current_round_index,
-            upstream_code = policy_cooldown.then_some("cyber_policy"),
+            policy_refusal = policy_cooldown,
             stream_failure_reason = details["stream_failure_reason"].as_str(),
             provider_request_id = details["request_id"].as_str().and_then(astra_core::validated_llm_provider_request_id),
             cooldown_ms = PROVIDER_COOLDOWN.as_millis() as u64,
@@ -13925,7 +13924,7 @@ mod tests {
             let mut host = DirectErrorHost::new(
                 astra_core::ClassifiedError::new(astra_core::ErrorKind::ProviderFailure, "policy")
                     .with_details_json(serde_json::json!({
-                        "source":"responses","code":"cyber_policy","http_status":200,
+                        "source":"responses","code":crate::turn::llm::client::RESPONSES_POLICY_REFUSAL,"http_status":200,
                         "provider_response_observed":true,"stream_failure_reason":"provider_error_event",
                         "stream_before_output":true,"stream_delivery":"no_output_observed",
                         "provider_diagnostic":{"code":{"recognized":"cyber_policy"},"error_type":"missing"}
