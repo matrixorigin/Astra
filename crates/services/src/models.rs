@@ -1164,7 +1164,7 @@ impl ModelErrorMetadata {
         Self::from_details(details.as_object()?)
     }
 
-    // A local deadline may precede any provider response. Preserve the
+    // A local deadline or disconnect may precede any provider response. Preserve the
     // decision without inventing HTTP evidence or forwarding raw details.
     fn recovery_only(details: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
         Some(Self {
@@ -1177,7 +1177,11 @@ impl ModelErrorMetadata {
             http_status: None,
             provider_http_status: None,
             provider_request_id: None,
-            stream_failure_reason: None,
+            stream_failure_reason: details
+                .get("stream_failure_reason")
+                .and_then(serde_json::Value::as_str)
+                .filter(|reason| *reason == "eof_before_headers")
+                .map(str::to_owned),
             stream_delivery: None,
             provider_diagnostic: None,
         })
@@ -1243,6 +1247,7 @@ impl ModelErrorMetadata {
                 .get("stream_failure_reason")
                 .and_then(Value::as_str)
                 .and_then(astra_core::error_kind::validated_stream_failure_reason)
+                .filter(|reason| *reason != "eof_before_headers")
                 .map(str::to_owned),
         })
     }
@@ -1256,7 +1261,10 @@ impl ModelErrorMetadata {
             && (self.recovery_block.is_none()
                 || self.provider_http_status.is_some()
                 || self.provider_request_id.is_some()
-                || self.stream_failure_reason.is_some()
+                || self
+                    .stream_failure_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason != "eof_before_headers")
                 || self.stream_delivery.is_some()
                 || self.provider_diagnostic.is_some()))
             || self
@@ -1280,6 +1288,8 @@ impl ModelErrorMetadata {
             || self.provider_request_id.as_deref().is_some_and(|id| {
                 astra_core::validated_llm_provider_request_id(id).as_deref() != Some(id)
             })
+            || (self.source != Self::RECOVERY_SOURCE
+                && self.stream_failure_reason.as_deref() == Some("eof_before_headers"))
             || self.stream_failure_reason.as_deref().is_some_and(|reason| {
                 astra_core::error_kind::validated_stream_failure_reason(reason).is_none()
             })

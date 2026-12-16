@@ -75,6 +75,15 @@ recovery projection. Structured non-stream failures use the same bounded
 status/cause/request-ID diagnostics as streaming failures, never the raw
 provider body.
 
+If the HTTP connection closes before response headers arrive, Astra reports
+`eof_before_headers`. The provider may have received and billed the request.
+The transport records unknown delivery and does not resend the POST. For a
+direct primary Responses request with only local functions, the agent can use
+its existing single recovery round after a cancellable three-second delay.
+This requires a complete tool ledger with no unknown outcomes and sufficient
+work time. The new attempt retains prior tool results. Subscription and MOI
+gateway requests are excluded. No HTTP status or provider ID is inferred.
+
 A direct Responses HTTP 200 stream can end before a response ID or any output
 arrives. If the decoder confirms EOF before delivery, the turn can use its
 existing single recovery round with the retained conversation and tool results.

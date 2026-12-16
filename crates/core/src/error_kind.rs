@@ -1261,6 +1261,7 @@ pub fn validated_stream_failure_reason(value: &str) -> Option<&str> {
             | "connection_aborted"
             | "broken_pipe"
             | "unexpected_eof"
+            | "eof_before_headers"
             | "provider_error_event"
             | "provider_failed_event"
             | "provider_incomplete_event"

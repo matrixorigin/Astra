@@ -566,6 +566,51 @@ async fn completed_empty_response_uses_loop_settlement_once() {
     }
 }
 
+fn recovery_responses_execution(base_url: &str) -> AdmittedModelExecution {
+    let mut execution = test_gateway_execution("unused", Some(2000));
+    execution.inference_protocol = Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+    execution.response_scope = Some(format!("sha256:{}", "a".repeat(64)));
+    execution.thinking_protocol = Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
+    execution.max_completion_tokens = Some(1024);
+    execution.base_url = format!("{}/v1", base_url);
+    execution.completions_url_override = None;
+    execution
+}
+
+#[tokio::test]
+async fn eof_before_headers_consumes_one_recovery_and_keeps_both_deliveries_unknown() {
+    use crate::server::provider_test_support::{ProviderObservationsFixture, spawn_interrupted_http_server};
+    let (base, server) = spawn_interrupted_http_server(None, 2).await;
+    let ledger = ProviderObservationsFixture::default();
+    let mut host = test_host_builder("recovery-user", "send-eof")
+        .with_provider_observations(ledger.clone())
+        .with_admitted_model_execution(Some(recovery_responses_execution(&base)))
+        .build();
+    let mut state = create_durable_execution_test_state("send-eof");
+    state.thinking = ThinkingConfig::ModelDefault;
+    state.message = "answer from available evidence".into();
+    state.user_intent = state.message.clone();
+    state.messages.push(json!({"role":"user","content":state.message}));
+    let start = tokio::time::Instant::now();
+    let error = run_agentic_loop_with_host(&mut host, &mut state).await.unwrap_err();
+    assert_eq!(ledger.attempt_count(), 2, "{error:?}");
+    assert!(start.elapsed() >= std::time::Duration::from_secs(3));
+    server.await.unwrap();
+    ledger.assert_quiescent();
+    assert_eq!(ledger.dispatched_attempt_statuses(), vec![astra_services::InferenceTerminalStatus::DeliveryUnknown; 2]);
+    let metadata = astra_services::models::ModelErrorMetadata::from_error(&error).unwrap();
+    metadata.validate().unwrap();
+    let fields = metadata.wire_fields();
+    assert_eq!(fields["stream_failure_reason"], "eof_before_headers");
+    assert_eq!(fields["recovery_block"], "recovery_exhausted");
+    assert!(!fields.contains_key("provider_http_status"));
+    assert!(!fields.contains_key("stream_delivery"));
+    let events = host.take_emitted_events();
+    let mut retries = events.iter().filter(|event| event["code"] == "provider_recovery");
+    assert!(retries.next().unwrap()["message"].as_str().unwrap().contains("before response headers"));
+    assert!(retries.next().is_none());
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn responses_server_error_recovery_respects_delivery_and_route() {
@@ -752,13 +797,7 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             responses,
         )])
         .await;
-        let mut execution = test_gateway_execution("unused", Some(2000));
-        execution.inference_protocol = Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
-        execution.response_scope = Some(format!("sha256:{}", "a".repeat(64)));
-        execution.thinking_protocol = Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
-        execution.max_completion_tokens = Some(1024);
-        execution.base_url = format!("{}/v1", provider.base_url);
-        execution.completions_url_override = None;
+        let mut execution = recovery_responses_execution(&provider.base_url);
         if gateway {
             execution.header_overrides.insert(
                 astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER.to_string(),

@@ -2606,7 +2606,7 @@ fn partial_allows_provider_recovery(details: &serde_json::Value) -> bool {
             .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
 }
 
-const POLICY_COOLDOWN: Duration = Duration::from_secs(3);
+const PROVIDER_COOLDOWN: Duration = Duration::from_secs(3);
 
 /// Admit one logical recovery round after a provider attempt failed before it
 /// produced an executable or user-visible action. This is deliberately
@@ -2621,14 +2621,14 @@ fn schedule_safe_provider_recovery(
     state: &mut AgenticLoopState,
     error: &astra_core::ClassifiedError,
     work_remaining: Option<Duration>,
-) -> Result<(), astra_core::error_kind::ProviderRecoveryBlock> {
+) -> Result<Duration, astra_core::error_kind::ProviderRecoveryBlock> {
     use astra_core::error_kind::ProviderRecoveryBlock::*;
     let details = error
         .details_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
         .filter(serde_json::Value::is_object);
-    let cooldown = error.kind == astra_core::ErrorKind::ProviderFailure
+    let policy_cooldown = error.kind == astra_core::ErrorKind::ProviderFailure
         && details.as_ref().is_some_and(|d| {
             d["source"] == "responses"
                 && d["code"] == "cyber_policy"
@@ -2637,7 +2637,7 @@ fn schedule_safe_provider_recovery(
                 && d["http_status"] == 200
                 && d["provider_diagnostic"]["code"]["recognized"] == "cyber_policy"
         });
-    if !error.kind.allows_provider_recovery() && !cooldown {
+    if !error.kind.allows_provider_recovery() && !policy_cooldown {
         return Err(MissingRecoveryEvidence);
     }
     if state.remaining_turns == 0 {
@@ -2656,7 +2656,32 @@ fn schedule_safe_provider_recovery(
     let observed_provisional_reasoning = details["partial_reasoning"]
         .as_str()
         .is_some_and(|reasoning| !reasoning.is_empty());
-    let recovery_evidence = if cooldown {
+    let pre_header_eof = details["stream_failure_reason"] == "eof_before_headers";
+    let recovery_evidence = if pre_header_eof {
+        // Durable settlement can attach an empty usage object for an unknown
+        // delivery. Any measured usage or response facts contradict a send-only EOF.
+        if error.kind != astra_core::ErrorKind::StreamTransport
+            || details["source"] != "provider_send"
+            || details["direct_responses"] != true
+            || !details.as_object().is_some_and(|fields| {
+                fields.iter().all(|(key, value)| match key.as_str() {
+                    "source" | "direct_responses" | "stream_failure_reason" => true,
+                    "qualified_usage" => value.as_object().is_some_and(serde_json::Map::is_empty),
+                    _ => false,
+                })
+            })
+        {
+            return Err(MissingRecoveryEvidence);
+        }
+        let ledger = state.tool_ledger_receipt.canonical_aggregate();
+        if !ledger.is_complete_for(state.total_tool_calls)
+            || ledger.result_classes.started_unknown != 0
+            || ledger.result_classes.unknown != 0
+        {
+            return Err(OutputOrUncertainDelivery);
+        }
+        true
+    } else if policy_cooldown {
         details["stream_before_output"] == true && details.get("stream_delivery").is_some()
     } else if error.kind == astra_core::ErrorKind::ServerError {
         details["provider_response_observed"] == true
@@ -2710,7 +2735,8 @@ fn schedule_safe_provider_recovery(
         return Err(MissingRecoveryEvidence);
     }
 
-    if cooldown && work_remaining.is_some_and(|remaining| remaining <= POLICY_COOLDOWN) {
+    let cooldown = policy_cooldown || pre_header_eof;
+    if cooldown && work_remaining.is_some_and(|remaining| remaining <= PROVIDER_COOLDOWN) {
         return Err(InsufficientCooldownTime);
     }
     state.provider_adaptation.safe_recovery_attempted = true;
@@ -2719,11 +2745,13 @@ fn schedule_safe_provider_recovery(
         tracing::warn!(target: "astra::provider_recovery",
             session_id = %recovery_log_identity(state.current_session_id.as_deref()),
             run_id = %recovery_log_identity(state.current_run_id.as_deref()),
-            round = state.current_round_index, upstream_code = "cyber_policy",
+            round = state.current_round_index,
+            upstream_code = policy_cooldown.then_some("cyber_policy"),
+            stream_failure_reason = details["stream_failure_reason"].as_str(),
             provider_request_id = details["request_id"].as_str().and_then(astra_core::validated_llm_provider_request_id),
-            cooldown_ms = POLICY_COOLDOWN.as_millis() as u64,
-            "provider refusal before delivery, scheduling one cooldown retry");
-        return Ok(());
+            cooldown_ms = PROVIDER_COOLDOWN.as_millis() as u64,
+            "scheduling one provider retry after cooldown");
+        return Ok(PROVIDER_COOLDOWN);
     }
     state.provider_adaptation.safe_recovery_pending = true;
     let text_only = state.hooks.completion_settlement.text_only;
@@ -2778,7 +2806,7 @@ fn schedule_safe_provider_recovery(
         provider_request_id = provider_request_id.as_deref().unwrap_or(""),
         "provider attempt ended before executable or visible delivery; scheduling one capability-aware safe recovery round"
     );
-    Ok(())
+    Ok(Duration::ZERO)
 }
 
 /// A runtime-owned provider-work deadline may end an ordinary request just
@@ -4230,14 +4258,14 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     .map(|budget| budget.work_remaining);
                 match schedule_safe_provider_recovery(state, &error, remaining) {
                     Err(reason) => Some(reason),
-                    Ok(()) => {
-                        host.on_provider_recovery(state, error.kind);
+                    Ok(delay) => {
+                        host.on_provider_recovery(state, error.kind, delay);
                         state.step_recorder.end_turn(false);
-                        if error.kind == astra_core::ErrorKind::ProviderFailure {
+                        if !delay.is_zero() {
                             tokio::select! {
                                 biased;
                                 _ = execution_cancelled(&state.cancellation) => {},
-                                _ = tokio::time::sleep(POLICY_COOLDOWN) => {},
+                                _ = tokio::time::sleep(delay) => {},
                             }
                         }
                         return Ok(TurnExecutionControl::ContinueLoop);
@@ -13831,6 +13859,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn eof_before_headers_requires_direct_send_and_settled_tool_evidence() {
+        let details = serde_json::json!({"source":"provider_send","direct_responses":true,"stream_failure_reason":"eof_before_headers"});
+        let failure = |d: serde_json::Value| {
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::StreamTransport, "closed")
+                .with_details_json(d.to_string())
+        };
+        let mut state = make_state();
+        state.remaining_turns = 3;
+        for (key, value) in [
+            ("direct_responses", serde_json::json!(false)),
+            ("qualified_usage", serde_json::json!({"input_tokens":1})),
+            ("qualified_usage", serde_json::Value::Null),
+            ("http_status", serde_json::json!(200)),
+            ("tool_calls", serde_json::json!([])),
+            ("source", serde_json::json!("responses")),
+        ] {
+            let mut invalid = details.clone();
+            invalid[key] = value;
+            assert!(schedule_safe_provider_recovery(&mut state, &failure(invalid), None).is_err());
+        }
+        let attempts =
+            crate::turn::agentic_loop::host::ToolLedgerAttemptBatch::from_validated_provider_calls(
+                &[serde_json::json!({"id":"call"})],
+            );
+        for (error_kind, expected) in [
+            (Some(astra_core::ErrorKind::ToolOutcomeUnknown), false),
+            (Some(astra_core::ErrorKind::InvalidRequest), true),
+            (None, true),
+        ] {
+            let mut state = make_state();
+            state.remaining_turns = 3;
+            state.total_tool_calls = 1;
+            state.tool_ledger_receipt.observe_round(
+                &attempts,
+                &[ToolCallRecord {
+                    name: "bash".into(),
+                    tool_call_id: Some("call".into()),
+                    disposition: Some(
+                        astra_services::session_journal::ToolCallDisposition::Executed,
+                    ),
+                    ok: error_kind.is_none(),
+                    error_kind,
+                    ..Default::default()
+                }],
+            );
+            assert!(
+                state
+                    .tool_ledger_receipt
+                    .canonical_aggregate()
+                    .is_complete_for(1)
+            );
+            let result =
+                schedule_safe_provider_recovery(&mut state, &failure(details.clone()), None);
+            assert_eq!(result.is_ok(), expected, "{error_kind:?}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn provider_recovery_cooldown_yields_to_cancellation_and_work_deadline() {
         for cancel in [false, true] {
@@ -13869,7 +13955,7 @@ mod tests {
                 },
             )
             .await;
-            assert!(start.elapsed() < POLICY_COOLDOWN);
+            assert!(start.elapsed() < PROVIDER_COOLDOWN);
             assert_eq!(host.turn_count(), 1);
             assert_eq!(state.provider_adaptation.safe_recovery_attempted, cancel);
             assert!(!state.provider_adaptation.safe_recovery_pending);

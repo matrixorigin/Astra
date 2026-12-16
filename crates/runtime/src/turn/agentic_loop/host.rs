@@ -753,7 +753,13 @@ pub trait AgenticLoopHost: Send {
 
     /// Observe a bounded recovery reserved by the shared owner, before the
     /// next provider wait. This is progress evidence, never retry authority.
-    fn on_provider_recovery(&mut self, _state: &AgenticLoopState, _reason: astra_core::ErrorKind) {}
+    fn on_provider_recovery(
+        &mut self,
+        _state: &AgenticLoopState,
+        _reason: astra_core::ErrorKind,
+        _delay: std::time::Duration,
+    ) {
+    }
 
     /// Asynchronous hosts publish admission at the background task's boundary.
     fn owns_semantic_admission_timing(&self) -> bool {

@@ -6334,6 +6334,12 @@ fn llm_io_error_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'st
                 return reason;
             }
         }
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return Some("unexpected_eof");
+        }
         cause = error.source();
     }
     None
@@ -6439,6 +6445,10 @@ async fn call_prepared_llm_attempts(
     let attempt_observer = controlled_attempt_observer
         .as_ref()
         .map(|observer| observer as &dyn ProviderAttemptObserver);
+    let is_responses = route
+        .inference_protocol
+        .unwrap_or_else(|| llm_provider_protocol(provider))
+        == LlmProviderProtocol::OpenAiResponses;
     let subscription = route.subscription;
     let subscription_client = subscription
         .map(|binding| binding.http_client())
@@ -6717,6 +6727,20 @@ async fn call_prepared_llm_attempts(
                             request_deadline.as_millis()
                         ),
                     );
+                } else if !retry_safe && llm_transport_error_reason(&e) == "unexpected_eof" {
+                    // The POST may have arrived. Never replay it here. Direct Responses
+                    // preparation permits only local functions and no body overrides.
+                    let direct = is_responses
+                        && subscription.is_none()
+                        && !uses_moi_model_gateway_error_contract(header_overrides)
+                        && purpose == astra_turn_types::InferencePurpose::PrimaryAgent;
+                    error = astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::StreamTransport,
+                        "The connection closed before response headers arrived. The provider may have received the request.",
+                    ).with_details_json(json!({
+                        "source":"provider_send", "stream_failure_reason":"eof_before_headers",
+                        "direct_responses":direct
+                    }).to_string());
                 }
                 if retry_safe {
                     finish_observed_provider_error(attempt_observer, observed_attempt, &error)
@@ -6748,10 +6772,6 @@ async fn call_prepared_llm_attempts(
         let with_response_evidence =
             |error| attach_provider_response_details(error, status, request_id);
         if response.status().is_success() {
-            let is_responses = route
-                .inference_protocol
-                .unwrap_or_else(|| llm_provider_protocol(provider))
-                == LlmProviderProtocol::OpenAiResponses;
             if subscription.is_none() && !is_responses {
                 cooldown.with(model_key, |c| c.record_success());
             }
@@ -7127,10 +7147,6 @@ async fn call_prepared_llm_attempts(
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let remaining = total_budget.saturating_sub(started.elapsed());
-        let is_responses = route
-            .inference_protocol
-            .unwrap_or_else(|| llm_provider_protocol(provider))
-            == LlmProviderProtocol::OpenAiResponses;
         let compatible_bad_request = status == 400
             && llm_provider_protocol(provider) == LlmProviderProtocol::OpenAiCompatible
             && !uses_moi_model_gateway_error_contract(header_overrides)
@@ -14880,41 +14896,43 @@ mod tests {
         body: &'static [u8],
         request_count: usize,
     ) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for _ in 0..request_count {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut request = tokio::io::BufReader::new(socket);
-                let mut content_length = 0;
-                loop {
-                    let mut line = String::new();
-                    assert!(request.read_line(&mut line).await.unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = value.trim().parse::<usize>().unwrap();
-                    }
-                }
-                // Drain POST bodies before closing so this fixture produces
-                // HTTP premature EOF, not an OS-dependent TCP reset.
-                let mut request_body = vec![0; content_length];
-                request.read_exact(&mut request_body).await.unwrap();
-                let mut socket = request.into_inner();
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len() + 64
-                );
-                socket.write_all(headers.as_bytes()).await.unwrap();
-                socket.write_all(body).await.unwrap();
-                socket.shutdown().await.unwrap();
+        spawn_interrupted_http_server(Some(body), request_count).await
+    }
+
+    use crate::server::provider_test_support::spawn_interrupted_http_server;
+
+    #[tokio::test]
+    async fn eof_before_headers_keeps_delivery_unknown_without_transport_replay() {
+        for direct in [true, false] {
+            let (base, server) = spawn_interrupted_http_server(None, 1).await;
+            let messages = [json!({"role":"user","content":"fixture"})];
+            let mut call = trace_fixture_call(&messages, &base, "openai");
+            if direct {
+                call.route.inference_protocol = Some(LlmProviderProtocol::OpenAiResponses);
+                call.route.response_scope = Some("scope");
             }
-        });
-        (format!("http://{address}"), server)
+            call.thinking = &ThinkingConfig::ModelDefault;
+            let observer = RecordingAttemptObserver::default();
+            let error = call_trace_fixture(call, true, Some(&observer))
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert_eq!(
+                error.kind,
+                astra_core::ErrorKind::StreamTransport,
+                "{error:?}"
+            );
+            let details: Value =
+                serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                details,
+                json!({"source":"provider_send","stream_failure_reason":"eof_before_headers","direct_responses":direct})
+            );
+            assert_eq!(
+                *observer.finished.lock().unwrap(),
+                vec![(0, astra_services::InferenceTerminalStatus::DeliveryUnknown)]
+            );
+        }
     }
 
     #[tokio::test]
