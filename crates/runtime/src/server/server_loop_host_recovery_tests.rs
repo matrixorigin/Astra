@@ -647,6 +647,9 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         ),
         ("cooldown", vec![refusal.clone()], Some(vec![complete.clone()]), false, true),
         ("cooldown-exhausted", vec![refusal.clone()], Some(vec![refusal.clone()]), false, false),
+        ("filtered-content", vec![json!({"type":"response.incomplete","response":{
+            "status":"incomplete","output":[],"incomplete_details":{"reason":"content_filter"}
+        }})], None, false, false),
         ("policy-type-only", vec![json!({"type":"error","error":{"type":"cyber_policy"}})], None, false, false),
         ("policy-conflicting-code", vec![json!({"type":"error","code":"other","error":{"code":"cyber_policy"}})], None, false, false),
         ("policy-after-text", vec![json!({"type":"response.output_text.delta","delta":"answer"}),refusal.clone()], None, false, false),
@@ -807,6 +810,8 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             // must stay filtered without changing the decoder's recovery facts.
             execution.header_overrides.insert("x-service".into(), "policy-service".into());
             execution.header_overrides.insert("x-channel".into(), "request-channel".into());
+        } else if name == "filtered-content" {
+            execution.header_overrides.insert("x-service".into(), "filter-mode".into());
         }
         if gateway {
             execution.header_overrides.insert(
@@ -836,11 +841,19 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
                 let error = outcome.as_ref().unwrap_err();
                 let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
                 assert_eq!(terminal["recovery_block"], "recovery_exhausted");
+                assert_eq!(terminal["provider_diagnostic"]["policy"], "cybersecurity");
                 assert_eq!(terminal["provider_diagnostic"]["code"], "filtered");
                 assert_eq!(terminal["provider_diagnostic"]["error_type"], "filtered");
                 assert!(error.message.contains("cybersecurity policy"));
                 assert!(!error.details_json.as_deref().unwrap().contains("cyber_policy"));
             }
+        }
+        if name == "filtered-content" {
+            let error = outcome.as_ref().unwrap_err();
+            let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
+            assert_eq!(terminal["provider_diagnostic"], json!({"code":"filtered","error_type":"missing","policy":"content"}));
+            assert!(error.message.contains("content policy"));
+            assert!(!error.details_json.as_deref().unwrap().contains("content_filter"));
         }
         if name == "opaque-provider-rejection" {
             let error = outcome.as_ref().unwrap_err();

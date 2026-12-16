@@ -34,6 +34,7 @@ describe('public SDK types', () => {
       provider_diagnostic: diagnostic,
       recovery_block: error.recovery_block,
     };
+    expectTypeOf(error.provider_diagnostic?.policy).toEqualTypeOf<'cybersecurity' | 'content' | undefined>();
     expectTypeOf(error.provider_diagnostic?.fingerprint).toEqualTypeOf<number | undefined>();
     expectTypeOf(finished.provider_diagnostic?.fingerprint).toEqualTypeOf<number | undefined>();
     expect(finished.provider_diagnostic?.fingerprint).toBe(2 ** 52 - 1);

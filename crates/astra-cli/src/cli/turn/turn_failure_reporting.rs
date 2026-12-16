@@ -225,7 +225,11 @@ fn append_provider_details(message: &mut String, metadata: &serde_json::Value) {
         message.push_str(&format!(" · HTTP {status}"));
     }
     if let Some(d) = ProviderStreamDiagnostic::from_value(&metadata["provider_diagnostic"]) {
-        if d.code.label().is_none() && d.error_type.label().is_none() && d.event_status.is_none() {
+        if d.policy.is_none()
+            && d.code.label().is_none()
+            && d.error_type.label().is_none()
+            && d.event_status.is_none()
+        {
             message.push_str("\nThe provider gave no reason Astra could verify.");
             if metadata["provider_request_id"]
                 .as_str()
@@ -278,6 +282,11 @@ fn append_provider_details(message: &mut String, metadata: &serde_json::Value) {
     }
 }
 
+fn provider_policy_message(metadata: &serde_json::Value) -> Option<&'static str> {
+    astra_core::error_kind::ProviderStreamDiagnostic::from_value(&metadata["provider_diagnostic"])?
+        .policy_message()
+}
+
 // Revalidate the local journal before displaying any provider fields.
 pub(crate) fn last_provider_details(state: &SessionState) -> Option<String> {
     let event = state.last_turn_event.as_ref()?;
@@ -306,7 +315,13 @@ pub(crate) fn last_provider_details(state: &SessionState) -> Option<String> {
     {
         message.push_str(&format!("\nRequest · {id}"));
     }
-    append_provider_details(&mut message, &provider.into());
+    let provider = serde_json::Value::Object(provider);
+    if kind == astra_core::ErrorKind::ProviderFailure
+        && let Some(reason) = provider_policy_message(&provider)
+    {
+        message.push_str(&format!("\n{reason}"));
+    }
+    append_provider_details(&mut message, &provider);
     Some(message)
 }
 
@@ -324,10 +339,7 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     let policy = partial
         .error_metadata
         .as_ref()
-        .and_then(|m| {
-            astra_core::error_kind::ProviderStreamDiagnostic::from_value(&m["provider_diagnostic"])
-        })
-        .and_then(|d| d.policy_message())
+        .and_then(provider_policy_message)
         .filter(|_| terminal.error_kind == Some(ErrorKind::ProviderFailure));
     let mut message = match terminal.error_kind? {
         ErrorKind::ProviderFailure => policy.unwrap_or_else(|| {
@@ -760,7 +772,7 @@ mod tests {
         assert!(with_status.contains("status 503 (provider or gateway failure)"));
         assert!(!with_status.contains("Give the request ID"));
         failure.partial.error_metadata.as_mut().unwrap()["provider_diagnostic"] = serde_json::json!({
-            "code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"}
+            "code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"},"policy":"cybersecurity"
         });
         let policy = super::stopped_model_request(&failure).unwrap();
         assert!(policy.contains("cybersecurity policy") && !policy.contains("switch with /model"));

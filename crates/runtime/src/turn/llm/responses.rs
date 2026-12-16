@@ -1,7 +1,8 @@
 //! Responses execution under the ordinary inference-attempt owner.
 use super::*;
 use astra_core::error_kind::{
-    ProviderFieldState, ProviderStreamDiagnostic, StreamDeliveryEvidence as Delivery,
+    ProviderFieldState, ProviderPolicy, ProviderStreamDiagnostic,
+    StreamDeliveryEvidence as Delivery,
 };
 use astra_core::model_wire::responses::{
     ResponseAccumulator, ResponseOutput, ResponsesStreamError, recognized_stream_diagnostic,
@@ -44,7 +45,7 @@ pub(super) fn error(kind: astra_core::ErrorKind, code: &str) -> astra_core::Clas
         "provider_quota_exhausted" => {
             "The model provider account balance or quota is exhausted.".to_string()
         }
-        RESPONSES_POLICY_REFUSAL => ProviderStreamDiagnostic::CYBER_POLICY_MESSAGE.to_owned(),
+        RESPONSES_POLICY_REFUSAL => ProviderPolicy::Cybersecurity.message().to_owned(),
         "provider_incomplete" => {
             "The model provider reported an incomplete response.".to_string()
         }
@@ -514,6 +515,7 @@ fn stream_rejection_diagnostics(
 ) -> ProviderStreamDiagnostic {
     let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()));
     let mut opaque = Vec::new();
+    let mut policies = [None; 2];
     let mut field = |index, paths: &[&str]| {
         use ProviderFieldState::*;
         let Some(raw) = paths
@@ -539,6 +541,7 @@ fn stream_rejection_diagnostics(
             }
             return Unrecognized;
         };
+        policies[index as usize] = ProviderPolicy::from_label(label);
         match project(label, 128) {
             Some(safe) if safe == label => Recognized(safe),
             _ => Filtered,
@@ -559,6 +562,10 @@ fn stream_rejection_diagnostics(
     let diagnostics = ProviderStreamDiagnostic {
         code,
         error_type,
+        policy: match policies {
+            [Some(a), Some(b)] if a != b => None,
+            [code, kind] => code.or(kind),
+        },
         event_status,
         fingerprint: label_fingerprint(&opaque),
     };
@@ -596,6 +603,7 @@ fn stream_rejection_diagnostics(
         provider_request_id = safe_request_id.as_deref().unwrap_or(""),
         event_type,
         upstream_status = event_status,
+        policy = diagnostics.policy_message(),
         provider_error_fingerprint = diagnostics.fingerprint,
         upstream_code = field("code", 128).as_deref().unwrap_or(diagnostics.code.description()),
         upstream_type = field("type", 128).as_deref().unwrap_or(diagnostics.error_type.description()),

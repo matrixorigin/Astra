@@ -114,8 +114,10 @@ when numeric statuses agree. Each code and error type is either a recognized
 label or marked missing, malformed, unrecognized or filtered. The envelope
 type `error` is never a diagnosis. Recognized cybersecurity and content policy
 labels give the CLI and run inspection a specific reason for the refusal.
-The decoder classifies the structured event before relying on any public
-diagnostic. Credential filtering can hide a label without changing the
+The decoder records an unambiguous classification in the optional
+`provider_diagnostic.policy` field (`cybersecurity` or `content`) before
+filtering the labels. Live errors and terminal replay use the same field
+for display only. Credential filtering can hide a label without changing the
 recovery decision or the fixed refusal explanation. Provider prose never
 determines that classification or triggers a retry.
 

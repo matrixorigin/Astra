@@ -1145,12 +1145,42 @@ impl StreamDeliveryEvidence {
     }
 }
 
+/// Fixed explanation derived from structured provider fields before redaction.
+/// This is display evidence only and cannot authorize a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderPolicy {
+    Cybersecurity,
+    Content,
+}
+
+impl ProviderPolicy {
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "cyber_policy" => Some(Self::Cybersecurity),
+            "content_filter" | "content_policy_violation" => Some(Self::Content),
+            _ => None,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Cybersecurity => {
+                "The provider blocked this request under its cybersecurity policy."
+            }
+            Self::Content => "The provider blocked this request under its content policy.",
+        }
+    }
+}
+
 /// The status inside an error event is independent of the HTTP handshake.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderStreamDiagnostic {
     pub code: ProviderFieldState,
     pub error_type: ProviderFieldState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<ProviderPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_status: Option<u16>,
     /// Process-local correlation for opaque machine labels, never retry evidence.
@@ -1159,23 +1189,8 @@ pub struct ProviderStreamDiagnostic {
 }
 
 impl ProviderStreamDiagnostic {
-    pub const CYBER_POLICY_MESSAGE: &'static str =
-        "The provider blocked this request under its cybersecurity policy.";
-
-    /// Only validated machine labels can explain a policy refusal. Provider
-    /// prose is untrusted and must never become model or user guidance.
     pub fn policy_message(&self) -> Option<&'static str> {
-        let labels = [self.code.label(), self.error_type.label()];
-        if labels.contains(&Some("cyber_policy")) {
-            Some(Self::CYBER_POLICY_MESSAGE)
-        } else if labels
-            .iter()
-            .any(|label| matches!(label, Some("content_filter" | "content_policy_violation")))
-        {
-            Some("The provider blocked this request under its content policy.")
-        } else {
-            None
-        }
+        self.policy.map(ProviderPolicy::message)
     }
 
     pub fn from_value(value: &serde_json::Value) -> Option<Self> {
@@ -1183,6 +1198,22 @@ impl ProviderStreamDiagnostic {
     }
 
     pub fn is_valid(&self) -> bool {
+        if let Some(policy) = self.policy {
+            let fields = [&self.code, &self.error_type];
+            let mut supported = false;
+            for field in fields {
+                if let Some(visible) = field.label().and_then(ProviderPolicy::from_label) {
+                    if visible != policy {
+                        return false;
+                    }
+                    supported = true;
+                }
+                supported |= *field == ProviderFieldState::Filtered;
+            }
+            if !supported {
+                return false;
+            }
+        }
         self.event_status.is_none_or(|s| (400..=599).contains(&s))
             && self.fingerprint.is_none_or(|id| {
                 id < (1 << 52)

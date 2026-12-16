@@ -144,6 +144,8 @@ export type ProviderFieldState =
 export type ProviderStreamDiagnostic = {
   code: ProviderFieldState;
   error_type: ProviderFieldState;
+  /** Fixed explanation independent of filtered labels. Grants no retry authority. */
+  policy?: 'cybersecurity' | 'content';
   event_status?: number;
   /** Process-local correlation only. Never use this value to decide whether to retry. */
   fingerprint?: number;

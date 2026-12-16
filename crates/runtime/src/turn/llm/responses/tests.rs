@@ -73,12 +73,16 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
     );
     assert_eq!(
         refusal,
-        json!({"code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"}})
+        json!({"code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"},"policy":"cybersecurity"})
     );
     let filtered = inspect(
         json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}),
     );
     assert_eq!(filtered["code"]["recognized"], "content_filter");
+    assert_eq!(filtered["policy"], "content");
+    let conflicting =
+        inspect(json!({"type":"error","error":{"code":"cyber_policy","type":"content_filter"}}));
+    assert!(conflicting.get("policy").is_none());
     let nested =
         inspect(json!({"type":"response.failed","response":{"error":{"status_code":503}}}));
     assert_eq!(nested["event_status"], 503);
