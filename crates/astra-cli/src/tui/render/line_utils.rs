@@ -254,6 +254,13 @@ pub(crate) fn history_cell_lines_for_buffer(
         .downcast_ref::<crate::tui::history_cell::system::SystemCell>()
     {
         sanitize_lines_for_buffer_with_links(system.display_lines_with_links(width))
+    } else if cell
+        .as_any_ref()
+        .is::<crate::tui::history_cell::assistant::AssistantCell>()
+    {
+        // Assistant Markdown registers its own links and retains their leases
+        // in the cell's layout cache. Raw model markers still fail registration.
+        sanitize_lines_for_buffer_with_links(cell.display_lines(width))
     } else {
         sanitize_lines_for_buffer(cell.display_lines(width))
     }
@@ -278,10 +285,7 @@ pub(crate) fn history_cell_rows_for_terminal(
     };
     lines
         .into_iter()
-        .map(|line| crate::tui::markdown_render::MarkdownRow {
-            line,
-            verbatim: user.is_some(),
-        })
+        .map(|line| crate::tui::markdown_render::MarkdownRow::new(line, user.is_some()))
         .collect()
 }
 
@@ -482,6 +486,30 @@ mod tests {
             sanitize_terminal_text_for_terminal_with_links(&text),
             "Open report"
         );
+    }
+
+    #[test]
+    fn assistant_markdown_link_survives_viewport_sanitization() {
+        let cell = crate::tui::history_cell::assistant::AssistantCell::from_markdown(
+            "[Astra](https://example.com)",
+        );
+        let lines = super::history_cell_lines_for_buffer(&cell, 80);
+        let linked = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(
+            linked.contains("\x1b]8;;https://example.com\x1b\\Astra\x1b]8;;\x1b\\"),
+            "viewport sanitization must preserve the cell-owned link: {linked:?}"
+        );
+        let visible = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::strip_link_markers(&span.content))
+            .collect::<String>();
+        assert_eq!(visible, "  Astra  Astra");
+        assert!(!visible.contains("https://example.com"));
     }
 
     #[test]

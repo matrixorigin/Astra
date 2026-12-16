@@ -137,7 +137,10 @@ pub(crate) fn link_marker(token: u64, open: bool, close: bool) -> String {
 /// redraws only the middle of a label can still reopen the correct hyperlink.
 pub(crate) fn mark_link_label(token: u64, label: &str) -> String {
     let label = sanitize_osc8_component(label);
-    let graphemes = unicode_segmentation::UnicodeSegmentation::graphemes(label.as_str(), true)
+    // Structured renderers may pass model-originated labels. Never allow a
+    // nested marker from that text to replace the URI registered by the UI.
+    let label = strip_link_markers(&label);
+    let graphemes = unicode_segmentation::UnicodeSegmentation::graphemes(label.as_ref(), true)
         .collect::<Vec<_>>();
     if graphemes.is_empty() {
         return String::new();
@@ -342,6 +345,11 @@ pub(crate) fn hyperlink_line_file_paths(line: &Line<'static>, cwd: Option<&Path>
         .spans
         .iter()
         .map(|span| {
+            if contains_link_marker(&span.content) {
+                // Structured Markdown links already own their destination. A
+                // second file-path pass would interpret marker bytes as text.
+                return Span::styled(span.content.clone(), span.style);
+            }
             let content = hyperlink_text_file_paths(span.content.as_ref(), cwd);
             if content != span.content.as_ref() {
                 changed = true;

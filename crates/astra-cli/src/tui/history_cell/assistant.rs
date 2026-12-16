@@ -47,10 +47,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::HistoryCell;
-use crate::tui::markdown_render::{
-    MarkdownRow, render_markdown_rows_with_width, render_markdown_text_with_width,
-};
-use crate::tui::render::line_utils::line_to_static;
+#[cfg(test)]
+use crate::tui::markdown_render::render_markdown_text_with_width;
+use crate::tui::markdown_render::{MarkdownRow, render_markdown_rows_with_width};
 use crate::tui::turn_event::TurnEvent;
 
 /// Rows of a bounded live reply, with its display-only heading kept separate.
@@ -97,7 +96,7 @@ struct LiveMarkdownLayoutCache {
     /// Keep the omission fact with the frame it describes, even when token
     /// bursts advance the source past the byte limit before the next refresh.
     source_truncated: bool,
-    lines: Vec<Line<'static>>,
+    rows: Vec<MarkdownRow>,
 }
 
 const THINK_TAGS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thinking>", "</thinking>")];
@@ -647,26 +646,22 @@ impl AssistantCell {
                 && (layout.revision == self.render_revision
                     || now.duration_since(layout.refreshed_at) < LIVE_MARKDOWN_REFRESH)
         }) {
-            let lines = render_markdown_text_with_width(markdown_tail, Some(width))
-                .lines
-                .iter()
-                .map(line_to_static)
-                .collect();
+            let rows = render_markdown_rows_with_width(markdown_tail, Some(width));
             *cache = Some(LiveMarkdownLayoutCache {
                 revision: self.render_revision,
                 width,
                 refreshed_at: now,
                 source_truncated: truncated,
-                lines,
+                rows,
             });
         }
         let layout = cache.as_ref().expect("live layout populated above");
-        let lines = &layout.lines;
-        let omitted = layout.source_truncated || lines.len() > maximum;
+        let rows = &layout.rows;
+        let omitted = layout.source_truncated || rows.len() > maximum;
         // The notice consumes a row from the same budget. Prefixing an
         // already-full body row could wrap and hide the newest output.
         let body_budget = maximum.saturating_sub(usize::from(omitted));
-        let visible_start = lines.len().saturating_sub(body_budget);
+        let visible_start = rows.len().saturating_sub(body_budget);
         let mut out = Vec::new();
         if omitted {
             use unicode_width::UnicodeWidthStr;
@@ -689,7 +684,7 @@ impl AssistantCell {
                 Style::default().fg(crate::tui::theme::current().dim),
             )));
         }
-        out.extend_from_slice(&lines[visible_start..]);
+        out.extend(rows[visible_start..].iter().map(|row| row.line.clone()));
         if out.is_empty() {
             out.push(Line::default());
         }
@@ -1171,6 +1166,28 @@ mod tests {
             !text.contains("line-0\n"),
             "old text stays out of the live frame"
         );
+    }
+
+    #[test]
+    fn live_markdown_link_keeps_its_registered_osc8_target() {
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta("[Astra](https://example.com)");
+        let lines = cell.live_viewport_lines(80, 3);
+        let linked = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(
+            linked.contains("\x1b]8;;https://example.com\x1b\\Astra\x1b]8;;\x1b\\"),
+            "the live cache must keep the short label registered: {linked:?}"
+        );
+        let visible = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::strip_link_markers(&span.content))
+            .collect::<String>();
+        assert_eq!(visible, "Astra");
     }
 
     fn line_text(lines: &[Line<'_>]) -> String {

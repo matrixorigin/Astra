@@ -858,7 +858,9 @@ fn take_next_pending_history_line(pending: &mut VecDeque<PendingHistory>) -> Pen
                         MAX_LAZY_ASSISTANT_LINES_PER_BATCH,
                     );
                     queued.ready.extend(lines.into_iter().map(|mut row| {
-                        row.line = super::render::line_utils::sanitize_line_for_terminal(&row.line);
+                        row.line = super::render::line_utils::sanitize_line_for_terminal_with_links(
+                            &row.line,
+                        );
                         row
                     }));
                     queued.next_line = next_line;
@@ -869,7 +871,7 @@ fn take_next_pending_history_line(pending: &mut VecDeque<PendingHistory>) -> Pen
                     .pop_front()
                     .map(|line| PendingHistoryLine::Ready {
                         line,
-                        trusted_links: false,
+                        trusted_links: true,
                     })
                     .or_else(|| {
                         if queued.rendered_complete && queued.pending_separators > 0 {
@@ -1523,10 +1525,7 @@ mod tests {
         use ratatui::text::Span;
         for length in [39, 40, 41] {
             let mut terminal = recording_terminal(40, 12);
-            let rows = [MarkdownRow {
-                line: Line::raw("x".repeat(length)),
-                verbatim: true,
-            }];
+            let rows = [MarkdownRow::new(Line::raw("x".repeat(length)), true)];
             crate::tui::insert_history::insert_history_lines_with_terminal(
                 &mut terminal,
                 &rows,
@@ -1540,14 +1539,14 @@ mod tests {
             );
         }
         let mut terminal = recording_terminal(40, 12);
-        let row = MarkdownRow {
-            line: Line::from(vec![
+        let row = MarkdownRow::new(
+            Line::from(vec![
                 Span::raw(format!("{}e", "x".repeat(39))),
                 Span::raw("\u{301}"),
                 Span::raw("z"),
             ]),
-            verbatim: true,
-        };
+            true,
+        );
         crate::tui::insert_history::insert_history_lines_with_terminal(
             &mut terminal,
             &[row],
@@ -1557,10 +1556,7 @@ mod tests {
         .unwrap();
         assert_eq!(terminal.visible_history_rows(), 2);
         let mut terminal = recording_terminal(40, 12);
-        let row = MarkdownRow {
-            line: Line::raw(format!("{}\tyz", "x".repeat(38))),
-            verbatim: true,
-        };
+        let row = MarkdownRow::new(Line::raw(format!("{}\tyz", "x".repeat(38))), true);
         crate::tui::insert_history::insert_history_lines_with_terminal(
             &mut terminal,
             &[row],
@@ -1639,12 +1635,44 @@ mod tests {
     }
 
     #[test]
+    fn assistant_markdown_link_survives_lazy_history_as_osc8() {
+        let mut pending = queued_assistant("Read [Astra](https://example.com).", 80);
+        let mut terminal = recording_terminal(80, 12);
+        let mut batches = 0;
+        while !pending.is_empty() {
+            let (rows, trusted_links) = take_pending_history_batch(&mut pending);
+            if rows.is_empty() {
+                break;
+            }
+            assert!(trusted_links, "assistant rows must retain structured links");
+            crate::tui::insert_history::insert_history_lines_with_terminal(
+                &mut terminal,
+                &rows,
+                trusted_links,
+                false,
+            )
+            .unwrap();
+            batches += 1;
+        }
+        assert!(batches > 0);
+        let raw = String::from_utf8(terminal.backend().bytes.clone()).unwrap();
+        assert!(
+            raw.contains("\x1b]8;;https://example.com\x1b\\Astra\x1b]8;;\x1b\\"),
+            "scrollback must contain the clickable short label: {raw:?}"
+        );
+        assert!(
+            !raw.contains("Astra (https://example.com)"),
+            "the readable destination must not be duplicated when OSC 8 is active: {raw:?}"
+        );
+    }
+
+    #[test]
     fn verbatim_does_not_grant_control_trust_or_hide_writer_errors() {
         use crate::tui::markdown_render::MarkdownRow;
-        let rows = [MarkdownRow {
-            line: Line::raw("before\x1b]52;c;dGVzdA==\x07after"),
-            verbatim: true,
-        }];
+        let rows = [MarkdownRow::new(
+            Line::raw("before\x1b]52;c;dGVzdA==\x07after"),
+            true,
+        )];
         let mut terminal = recording_terminal(40, 12);
         crate::tui::insert_history::insert_history_lines_with_terminal(
             &mut terminal,
