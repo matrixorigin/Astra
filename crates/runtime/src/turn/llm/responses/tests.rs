@@ -397,18 +397,26 @@ async fn interrupted_responses_report_transport_and_in_flight_output_without_rep
         "id":"resp-1","status":"in_progress","output":[],
         "access_programs":{"cyber":"default"},"image":{"context_compression":"auto"},
         "input_transformations":[],"moderation":null,
-        "tool_usage":{"image_gen":{"input_tokens":0,"input_tokens_details":{"text_tokens":0}},
-                      "web_search":{"num_requests":0}}
+        "tool_usage":{"image_gen":{
+            "input_tokens":0,"output_tokens":0,"total_tokens":0,
+            "input_tokens_details":{"text_tokens":0,"image_tokens":0},
+            "output_tokens_details":{"image_tokens":0,"text_tokens":0}
+        },"web_search":{"num_requests":0}}
     }});
+    let invalid_usage = |path: &str, value: Value| {
+        let mut event = created.clone();
+        event["type"] = json!("response.in_progress");
+        event["sequence_number"] = json!(1);
+        *event["response"]["tool_usage"].pointer_mut(path).unwrap() = value;
+        (event, false)
+    };
     for (event, before_output) in [
-        (
-            json!({"type":"response.in_progress","response":{"id":"resp-1","output":[],"tool_usage":{"web_search":{"num_requests":1}}}}),
-            false,
-        ),
-        (
-            json!({"type":"response.in_progress","response":{"id":"resp-1","output":[],"tool_usage":{"image_gen":{"input_tokens":"0"}}}}),
-            false,
-        ),
+        invalid_usage("/web_search/num_requests", json!(1)),
+        invalid_usage("/web_search/num_requests", json!({"not_a_counter":0})),
+        invalid_usage("/image_gen/input_tokens", json!("0")),
+        invalid_usage("/image_gen/output_tokens_details", json!({"unknown":0})),
+        invalid_usage("/image_gen/input_tokens_details/text_tokens", json!(1)),
+        invalid_usage("", json!({"unknown_tool":{"num_requests":0}})),
         (
             json!({"type":"response.reasoning_text.delta","delta":"private"}),
             true,
@@ -550,6 +558,9 @@ async fn interrupted_responses_report_transport_and_in_flight_output_without_rep
                     if event["item"]["type"] == "function_call" =>
                 {
                     assert_eq!(details["stream_delivery"], "tool_selection")
+                }
+                Some("response.in_progress") if !before_output => {
+                    assert_eq!(details["stream_delivery"], "unverified_event")
                 }
                 Some("response.function_call_arguments.delta") => {
                     assert_eq!(details["stream_delivery"], "unverified_event")
@@ -733,6 +744,8 @@ fn conflicting_stream_error_facts_never_become_temporary_recovery() {
     for event in [
         json!({"type":"error","message":"503 unavailable"}),
         json!({"type":"error","status":501}),
+        json!({"type":"error","response":{"error":{"status":503}}}),
+        json!({"type":"error","status":503,"response":{"error":{"status":403}}}),
         json!({"type":"error","status":"503"}),
         json!({"type":"error","status":503,"error":{"status":401}}),
         json!({"type":"error","status":503,"status_code":501}),
@@ -933,6 +946,14 @@ fn stream_diagnostics_only_include_recognized_machine_values() {
 async fn transient_errors_keep_pending_tool_and_text_delivery_evidence() {
     let error = json!({"type":"error","error":{"code":"server_error"}});
     for (events, before_output, expected_text, delivery) in [
+        (
+            vec![json!({"type":"error","status":503,"response":{
+                "id":"resp-1","status":"failed","output":[],"error":null
+            }})],
+            true,
+            "",
+            "no_output_observed",
+        ),
         (
             vec![json!({"type":"error","status":503})],
             true,

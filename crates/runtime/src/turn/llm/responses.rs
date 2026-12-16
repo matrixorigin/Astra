@@ -448,7 +448,7 @@ fn classify_stream_failure(
         // before output and a remaining recovery attempt.
         let temporary_status = code.is_none()
             && event["type"] == "error"
-            && event.pointer("/response/error").is_none()
+            && event["response"]["error"].is_null()
             && matches!(stream_error_status(event), Some(502..=504));
         if !incomplete
             && (code.and_then(temporary_server_error_code).is_some() || temporary_status)
@@ -636,14 +636,25 @@ fn response_item_before_output(item: &Value) -> bool {
     }
 }
 
-// Tool usage groups counters by tool and token category. Any activity or
-// unexpected value leaves delivery unverified.
-fn zero_tool_usage(value: &Value, depth: u8) -> bool {
-    depth > 0
-        && value.as_object().is_some_and(|fields| {
-            fields
-                .values()
-                .all(|v| v.as_u64() == Some(0) || zero_tool_usage(v, depth - 1))
+// A zero only proves inactivity at a known counter position.
+fn zero_tool_usage(value: &Value) -> bool {
+    let zero = |v: &Value| v.as_u64() == Some(0);
+    let token_details = |v: &Value| {
+        only_fields(v, &["text_tokens", "image_tokens"])
+            && zero(&v["text_tokens"])
+            && zero(&v["image_tokens"])
+    };
+    only_fields(value, &["web_search", "image_gen"])
+        && value
+            .get("web_search")
+            .is_none_or(|web| only_fields(web, &["num_requests"]) && zero(&web["num_requests"]))
+        && value.get("image_gen").is_none_or(|image| {
+            image.as_object().is_some_and(|fields| fields.len() == 5)
+                && zero(&image["input_tokens"])
+                && zero(&image["output_tokens"])
+                && zero(&image["total_tokens"])
+                && token_details(&image["input_tokens_details"])
+                && token_details(&image["output_tokens_details"])
         })
 }
 
@@ -673,7 +684,7 @@ fn response_object_before_output(event: &Value) -> bool {
                 "input_transformations" => {
                     value.is_null() || value.as_array().is_some_and(Vec::is_empty)
                 }
-                "tool_usage" => value.is_null() || zero_tool_usage(value, 3),
+                "tool_usage" => value.is_null() || zero_tool_usage(value),
                 "access_programs" | "image" => {
                     value.is_null()
                         || value
