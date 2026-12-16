@@ -466,9 +466,8 @@ fn device_http_evidence(
     let mut evidence =
         astra_core::error_kind::ProviderHttpEvidence::from_response(status, body, header_id);
     evidence.request_id = evidence.request_id.filter(|id| {
-        secrets.is_some_and(|secrets| {
-            !astra_core::error_kind::overlaps_provider_secret(id, secrets, true)
-        })
+        secrets
+            .is_some_and(|secrets| !astra_core::error_kind::overlaps_provider_secret(id, secrets))
     });
     evidence
 }

@@ -19,11 +19,12 @@ use tokio::sync::Notify;
 pub(crate) async fn spawn_interrupted_http_server(
     body: Option<&'static [u8]>,
     request_count: usize,
-) -> (String, tokio::task::JoinHandle<()>) {
+) -> (String, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
         for _ in 0..request_count {
             let (socket, _) = listener.accept().await.unwrap();
             let mut request = tokio::io::BufReader::new(socket);
@@ -44,6 +45,7 @@ pub(crate) async fn spawn_interrupted_http_server(
             // HTTP premature EOF, not an OS-dependent TCP reset.
             let mut request_body = vec![0; content_length];
             request.read_exact(&mut request_body).await.unwrap();
+            requests.push(request_body);
             let mut socket = request.into_inner();
             let Some(body) = body else {
                 socket.shutdown().await.unwrap();
@@ -57,6 +59,7 @@ pub(crate) async fn spawn_interrupted_http_server(
             socket.write_all(body).await.unwrap();
             socket.shutdown().await.unwrap();
         }
+        requests
     });
     (format!("http://{address}"), server)
 }

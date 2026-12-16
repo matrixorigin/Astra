@@ -50,7 +50,7 @@ fn test_responses_route() -> LlmExecutionRoute<'static> {
 #[test]
 fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_them() {
     let route = LlmExecutionRoute {
-        api_key: "server_error",
+        api_key: "model_not_found",
         ..test_responses_route()
     };
     let inspect = |event| {
@@ -64,7 +64,7 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
     );
     assert_eq!(
         inspect(
-            json!({"type":"error","status":503,"error":{"status":502,"code":"server_error","type":42}})
+            json!({"type":"error","status":503,"error":{"status":502,"code":"model_not_found","type":42}})
         ),
         json!({"code":"filtered","error_type":"malformed"})
     );
@@ -101,7 +101,7 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
         "invalid_request_error"
     );
     assert!(!evidence.to_string().contains("private"));
-    for code in ["private text", "server_error", &"x".repeat(129)] {
+    for code in ["private text", "model_not_found", &"x".repeat(129)] {
         assert!(opaque(code, "one").get("fingerprint").is_none());
     }
 }

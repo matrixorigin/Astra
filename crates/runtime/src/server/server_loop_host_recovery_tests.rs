@@ -595,7 +595,9 @@ async fn eof_before_headers_consumes_one_recovery_and_keeps_both_deliveries_unkn
     let error = run_agentic_loop_with_host(&mut host, &mut state).await.unwrap_err();
     assert_eq!(ledger.attempt_count(), 2, "{error:?}");
     assert!(start.elapsed() >= std::time::Duration::from_secs(3));
-    server.await.unwrap();
+    let requests = server.await.unwrap();
+    assert!(!requests[0].is_empty());
+    assert!(requests[0] == requests[1], "cooldown changed the serialized provider request");
     ledger.assert_quiescent();
     assert_eq!(ledger.dispatched_attempt_statuses(), vec![astra_services::InferenceTerminalStatus::DeliveryUnknown; 2]);
     let metadata = astra_services::models::ModelErrorMetadata::from_error(&error).unwrap();
@@ -821,7 +823,7 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         assert_eq!(requests.len(), expected_attempts, "{name}");
         if name.starts_with("cooldown") {
             assert!(started.elapsed() >= std::time::Duration::from_secs(3));
-            assert_eq!(requests[0].body["input"], requests[1].body["input"]);
+            assert_eq!(requests[0].body, requests[1].body, "cooldown changed the provider request");
             if !succeeds {
                 let error = outcome.as_ref().unwrap_err();
                 let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();

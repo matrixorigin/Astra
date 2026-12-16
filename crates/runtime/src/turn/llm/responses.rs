@@ -510,7 +510,7 @@ fn stream_rejection_diagnostics(
     event: &Value,
     direct_http: bool,
 ) -> ProviderStreamDiagnostic {
-    let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()), false);
+    let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()));
     let mut opaque = Vec::new();
     let mut field = |index, paths: &[&str]| {
         use ProviderFieldState::*;

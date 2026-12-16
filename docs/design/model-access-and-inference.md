@@ -147,7 +147,10 @@ permission.
 
 For direct Responses requests the existing Server warning on
 `astra_runtime::llm_client` includes credential-filtered upstream code, type
-(128 bytes each) and message (512 bytes) when available. Correlate it with
+(128 bytes each) and message (512 bytes) when available. Both streaming and non-success
+HTTP warnings omit fields that overlap known credential fragments, even in
+the middle of a sentence. This can also suppress ordinary words shared with
+credentials. Correlate the warning with
 `astra::provider_recovery` by request ID or fingerprint. Treat logs as sensitive
 because providers may echo business data. Subscription, gateway-contract and
 Runner replay paths retain structured diagnostics only. Provider prose never
