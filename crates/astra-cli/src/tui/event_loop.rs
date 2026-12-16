@@ -13617,7 +13617,7 @@ pub(crate) async fn run_tui_session(
                                                                                 delivery_details_requested = true;
                                                                                 commit_submission_projection(&mut chat_widget, &queued_text, 0);
                                                                                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                                                                                    "Delivery details will appear here when this turn finishes.",
+                                                                                    "Model and tool details will appear here when this turn finishes.",
                                                                                 ));
                                                                                 flush_chat_widget(&mut guard, &mut chat_widget, w);
                                                                                 frame_requester.schedule_frame();
