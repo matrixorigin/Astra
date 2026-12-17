@@ -109,8 +109,9 @@ use crate::orchestration::spawner::PreparedSpawn;
 use crate::orchestration::{
     AgentProgressEvent, AgentToolContext, AgentTranscriptLocation, CancellationOrigin,
     DurableAgentReconciler, DynamicAgentSpawner, FANOUT_GROUP_CANCELLED_EVENT_TYPE,
-    InheritedPermissions, PermissionMode, PermissionSyncContext, ProgressBroadcaster, SpawnContext,
-    SpawnRunCancellationDurability, SpawnRunConfig, SpawnRunResult, SpawnedAgentState,
+    InheritedPermissions, PermissionMode, PermissionSyncContext, PermissionSyncHandle,
+    ProgressBroadcaster, SpawnContext, SpawnRunCancellationDurability, SpawnRunConfig,
+    SpawnRunResult, SpawnedAgentState,
 };
 use crate::server::run::cloud_workspace_provisioning::CloudWorkspaceProvisioner;
 use crate::server::run::workspace_provisioning::{
@@ -5460,6 +5461,8 @@ type SpawnToolExecutorPublication =
 
 #[derive(Clone)]
 struct ServerSpawnRuntimeContext {
+    /// The live permission owner for this published execution generation.
+    permission_context: PermissionSyncHandle,
     /// Non-owning access to this exact publication's canonical tool owner.
     /// This is neither a provider index nor a durable association cache.
     tool_executor: SpawnToolExecutorPublication,
@@ -7738,6 +7741,7 @@ impl AgenticRunLifecycleService {
         run_id: &str,
         turn_seq: u32,
         request: &ChatRequestData,
+        permission_context: Option<PermissionSyncHandle>,
         edge_tools: &[Value],
         mcp_bundle: Option<Arc<runtime_mcp::RuntimeMcpBundle>>,
         execution_bindings: Option<&ExecutionBindingSnapshot>,
@@ -7754,6 +7758,7 @@ impl AgenticRunLifecycleService {
         // concurrent terminal can therefore close this exact Arc even when
         // publication has not reached the registry yet.
         let runtime_context = ServerSpawnRuntimeContext {
+            permission_context: permission_context.ok_or("server run has no permission context")?,
             tool_executor: Arc::new(Default::default()),
             model_catalog_reader: request.model_catalog_reader.clone(),
             parent_run_id: run_id.to_string(),
@@ -17297,6 +17302,7 @@ impl AgenticRunLifecycleService {
                         &run_id,
                         state.session_turn,
                         &request,
+                        state.permission_context.clone(),
                         &edge_context.edge_tools,
                         runtime_capabilities.mcp_bundle.clone(),
                         execution_bindings.as_ref(),
@@ -20828,7 +20834,10 @@ impl ServerSpawnAgentExecutor {
         // remaining in Preparing forever.
         let generation_publication_guard = execution_owner_generation.guard();
         let publication_capability = self.publication_capability_for_run(&config.run_id);
+        let mut child_permissions = config.inherited_permissions.clone();
+        child_permissions.allowed_tools = request_constraints.allowed_tools.clone();
         let child_context = ServerSpawnRuntimeContext {
+            permission_context: PermissionSyncContext::shared(child_permissions),
             tool_executor: Arc::new(Default::default()),
             model_catalog_reader: parent.model_catalog_reader.clone(),
             parent_run_id: config.run_id.clone(),
@@ -20868,7 +20877,6 @@ impl ServerSpawnAgentExecutor {
 
     fn build_subrun_executor(
         &self,
-        inherited_permissions: InheritedPermissions,
         client_tool_delivery_tx: Option<ClientToolDeliverySender>,
         admitted_model_execution: Option<&astra_services::AdmittedModelExecution>,
         edge_tools: Arc<Vec<Value>>,
@@ -20892,7 +20900,6 @@ impl ServerSpawnAgentExecutor {
         {
             executor.provider_observations = self.provider_observations.clone();
         }
-        executor = executor.with_inherited_permissions(inherited_permissions);
         if let Some(pool) = self.shared_pool.clone() {
             executor = executor.with_pool(pool);
         }
@@ -22415,12 +22422,15 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
             return Err("pattern delegation requires an active parent run".into());
         }
         let unavailable = "parent run has no current capability admission for pattern delegation";
-        let registry = self.runtime_context_registry.read().await;
-        let context = registry
-            .current_context_id_by_run
-            .get(&parent.run_id)
-            .and_then(|id| registry.contexts_by_id.get(id))
-            .ok_or(unavailable)?;
+        let context = {
+            let registry = self.runtime_context_registry.read().await;
+            registry
+                .current_context_id_by_run
+                .get(&parent.run_id)
+                .and_then(|id| registry.contexts_by_id.get(id))
+                .cloned()
+                .ok_or(unavailable)?
+        };
         if context.user_id != parent.user_id
             || context.session_id != parent.session_id
             || !context
@@ -22439,17 +22449,13 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
         };
         use astra_turn_types::{ModelSelector, RequestedModelPolicy};
 
-        let request_mcp = context.mcp_bundle.clone();
-        let constraints = context.request_constraints.clone();
-        let mut model_slot = inherited_model_slot_constraint(&constraints)?;
+        let mut model_slot = inherited_model_slot_constraint(&context.request_constraints)?;
         let named_model = if let Some(slot) = model_slot.as_mut()
             && slot.model_selection.is_none()
             && let Some(RequestedModelPolicy::Fixed {
                 selector: selector @ ModelSelector::ConfiguredName { .. },
             }) = slot.requested_model_policy.as_ref()
         {
-            let context = context.clone();
-            drop(registry);
             let admitted = await_subrun_model_admission(
                 async {
                     self.admit_model_selectors(&context, std::slice::from_ref(selector))
@@ -22463,17 +22469,6 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
             let [execution]: [_; 1] = admitted.try_into().map_err(|_| {
                 "pattern model admission did not return exactly one Offering".to_string()
             })?;
-            if context.publication_capability.is_closed()
-                || !context
-                    .execution_owner_generation
-                    .owns_generation(parent.run_generation)
-                || context
-                    .cancel_token
-                    .as_ref()
-                    .is_some_and(|token| token.is_cancelled())
-            {
-                return Err(unavailable.into());
-            }
             slot.model_selection = Some(ModelSelection {
                 offering_id: execution.offering_id.clone(),
             });
@@ -22481,9 +22476,22 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
         } else {
             None
         };
+        let inherited_permissions = context.permission_context.read().await.for_child(false);
+        if context.publication_capability.is_closed()
+            || !context
+                .execution_owner_generation
+                .owns_generation(parent.run_generation)
+            || context
+                .cancel_token
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+        {
+            return Err(unavailable.into());
+        }
         Ok(Some(AdmittedParentCapabilities {
-            request_mcp,
-            constraints,
+            request_mcp: context.mcp_bundle,
+            constraints: context.request_constraints,
+            inherited_permissions,
             model_slot,
             named_model,
         }))
@@ -22512,6 +22520,10 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
         let guard = sink.guard();
         sink.publish(generation);
         let context = ServerSpawnRuntimeContext {
+            permission_context: config
+                .permission_context
+                .clone()
+                .ok_or("precreated child has no admitted permissions")?,
             tool_executor: Arc::new(Default::default()),
             model_catalog_reader: None,
             parent_run_id: config.run_id.clone(),
@@ -23271,8 +23283,6 @@ impl ServerSpawnAgentExecutor {
                 .expect("workspace mutation intent has a closed JSON representation"),
         );
 
-        let mut child_permissions = config.inherited_permissions.clone();
-        child_permissions.allowed_tools = request_constraints.allowed_tools.clone();
         let mut child_execution_contract = context
             .execution_contract
             .clone()
@@ -23280,6 +23290,7 @@ impl ServerSpawnAgentExecutor {
         // Dynamic spawn constructs this context without plan-subtask identity.
         child_execution_contract.1.phase = astra_turn_types::CompletionCheckPhase::Stop;
         let subrun = SubRunConfig {
+            permission_context: Some(Arc::clone(&child_runtime_context.permission_context)),
             execution_contract: Some(child_execution_contract),
             delegation_authority: config.delegation_authority,
             max_output_tokens: config.max_output_tokens,
@@ -23327,7 +23338,6 @@ impl ServerSpawnAgentExecutor {
 
         let executor = self
             .build_subrun_executor(
-                child_permissions,
                 config.client_tool_delivery_tx.clone(),
                 admitted_model_execution.as_ref(),
                 child_runtime_context.edge_tools.clone(),
@@ -23491,7 +23501,6 @@ pub struct ServerSubRunExecutor {
     reflect_service: Arc<dyn astra_services::ReflectService>,
     auxiliary_event_writer: Option<Arc<dyn crate::TurnAuxiliaryEventWriter>>,
     trace_ingestion: Option<astra_services::event_ingestion::IngestionSender>,
-    inherited_permissions: InheritedPermissions,
     /// Present for dynamic `agent(action='spawn')` descendants.  Delegation
     /// engine sub-runs can omit it; dynamic children must receive the same
     /// session-owned spawner so they can create governed grandchildren.
@@ -23589,7 +23598,6 @@ impl ServerSubRunExecutor {
             reflect_service: Arc::new(astra_services::UnconfiguredReflectService),
             auxiliary_event_writer: None,
             trace_ingestion: None,
-            inherited_permissions: InheritedPermissions::auto_approve(),
             client_tool_delivery_tx: None,
             edge_tools: Arc::new(Vec::new()),
             tool_execution_service: None,
@@ -23624,14 +23632,6 @@ impl ServerSubRunExecutor {
 
     pub fn with_memoria_client(mut self, svc: Arc<dyn astra_memoria::MemoriaPort>) -> Self {
         self.memoria_client = Some(svc);
-        self
-    }
-
-    pub fn with_inherited_permissions(
-        mut self,
-        inherited_permissions: InheritedPermissions,
-    ) -> Self {
-        self.inherited_permissions = inherited_permissions;
         self
     }
 
@@ -25761,6 +25761,8 @@ impl SubRunExecutor for ServerSubRunExecutor {
         // Do not embed this large lifecycle future in every caller's stack.
         Box::pin(async move {
             config.agent_profile.validate_capability_bounds()?;
+            let permission_context = config.permission_context.clone()
+                .ok_or("server sub-run has no admitted permissions")?;
             if self.native_execution.is_some() {
                 let obligations = &config
                     .execution_contract
@@ -26054,7 +26056,13 @@ impl SubRunExecutor for ServerSubRunExecutor {
         } else {
             completion_obligations
         };
-        if (self.inherited_permissions.read_only_execution || config.agent_profile.read_only)
+        let effective_inherited_permissions = {
+            let mut permissions = permission_context.write().await;
+            permissions.inherited.read_only_execution |= config.agent_profile.read_only
+                || inherited_binding.workspace.authority == WorkspaceAuthority::ReadOnly;
+            permissions.inherited.clone()
+        };
+        if effective_inherited_permissions.read_only_execution
             && inherited_binding.workspace.authority == WorkspaceAuthority::ReadWrite
         {
             inherited_binding.workspace.authority = WorkspaceAuthority::ReadOnly;
@@ -26272,16 +26280,6 @@ impl SubRunExecutor for ServerSubRunExecutor {
         // Sub-agent / delegation path: model comes from the agent profile
         // override, not a request field.
         let admitted_tool_policy = astra_config::RuntimeConfig::load().tool_policy;
-        let mut effective_inherited_permissions = self.inherited_permissions.clone();
-        if config.agent_profile.read_only
-            || execution_bindings.as_ref().is_some_and(|snapshot| {
-                snapshot.workspace.authority == astra_runtime_env::WorkspaceAuthority::ReadOnly
-            })
-        {
-            effective_inherited_permissions.read_only_execution = true;
-        }
-        let permission_context =
-            PermissionSyncContext::shared(effective_inherited_permissions.clone());
 
         let facts = LoopExecutionFacts::initial(
             full_task.clone(),

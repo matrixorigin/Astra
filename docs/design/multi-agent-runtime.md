@@ -157,6 +157,10 @@ summary
 
 ## Safety
 
+Server pattern children inherit the live parent's effective permission mode,
+rules, and tool ceiling. Each child starts with its own permission context
+and may narrow its access through the request and profile.
+
 Server pattern delegation applies the live parent's authenticated model and
 reasoning requirements to each child. Requirements explicitly scoped to
 descendants remain in the child's admitted state. HTTP requests can narrow

@@ -758,6 +758,10 @@ impl AgenticRunLifecycleService {
             .await
             .map_err(invalid_resume)?;
         let runtime_context = ServerSpawnRuntimeContext {
+            permission_context: state
+                .permission_context
+                .clone()
+                .ok_or_else(|| invalid_resume("resumed run has no permission context"))?,
             tool_executor: Arc::new(Default::default()),
             model_catalog_reader: catalog,
             parent_run_id: run.run_id.clone(),

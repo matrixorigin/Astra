@@ -1274,16 +1274,32 @@ impl Drop for ExecutionOwnerGenerationGuard {
     }
 }
 
+fn child_permission_context(
+    inherited: Option<&crate::orchestration::InheritedPermissions>,
+    constraints: &RequestConstraints,
+) -> Option<crate::orchestration::PermissionSyncHandle> {
+    let mut inherited = inherited?.clone();
+    if let Some(tools) = constraints.allowed_tools.as_ref() {
+        inherited = inherited.constrain_allowed_tools(tools.iter().cloned());
+    }
+    Some(crate::orchestration::PermissionSyncContext::shared(
+        inherited,
+    ))
+}
+
 /// Process-local capability admission from the exact live parent generation.
 pub struct AdmittedParentCapabilities {
     pub(crate) request_mcp: Option<Arc<RuntimeMcpBundle>>,
     pub(crate) constraints: RequestConstraints,
+    pub(crate) inherited_permissions: crate::orchestration::InheritedPermissions,
     pub(crate) model_slot: Option<astra_turn_types::DelegationModelSlotConstraint>,
     pub(crate) named_model: Option<AdmittedModelExecution>,
 }
 
 /// Configuration for a sub-run spawned by delegation.
 pub struct SubRunConfig {
+    /// Run-local permissions. Server execution requires this admitted context.
+    pub(crate) permission_context: Option<crate::orchestration::PermissionSyncHandle>,
     /// Execution-owned delegation restriction retained through admission and recovery.
     pub delegation_authority: DelegationAuthority,
     /// Explicit ceiling for the first model round, including retries.
@@ -3014,18 +3030,20 @@ impl DelegationEngine {
             .map_err(SubRunModelPreparationError::from)??,
             None => None,
         };
-        let (request_mcp, model_slot, named_model) = if let Some(admitted) = parent_capabilities {
-            // The request can narrow tool and Skill access. The live parent
-            // also owns the authenticated model requirements.
-            request_constraints.restrict_to(admitted.constraints);
-            (
-                admitted.request_mcp,
-                admitted.model_slot,
-                admitted.named_model,
-            )
-        } else {
-            (None, None, None)
-        };
+        let (request_mcp, model_slot, named_model, inherited_permissions) =
+            if let Some(admitted) = parent_capabilities {
+                // The request can narrow tool and Skill access. The live parent
+                // also owns the authenticated model requirements.
+                request_constraints.restrict_to(admitted.constraints);
+                (
+                    admitted.request_mcp,
+                    admitted.model_slot,
+                    admitted.named_model,
+                    Some(admitted.inherited_permissions),
+                )
+            } else {
+                (None, None, None, None)
+            };
         let admitted_model_execution = named_model.as_ref().or(admitted_model_execution.as_ref());
         // The parent lookup is already required for delegation admission. Use
         // its immutable start event as the provider-scope authority and pass
@@ -3127,6 +3145,7 @@ impl DelegationEngine {
                     &request_constraints,
                     model_slot.as_ref(),
                     request_mcp.as_ref(),
+                    inherited_permissions.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
@@ -3151,6 +3170,7 @@ impl DelegationEngine {
                     &request_constraints,
                     model_slot.as_ref(),
                     request_mcp.as_ref(),
+                    inherited_permissions.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
@@ -3178,6 +3198,7 @@ impl DelegationEngine {
                     &request_constraints,
                     model_slot.as_ref(),
                     request_mcp.as_ref(),
+                    inherited_permissions.as_ref(),
                     &execution_contract,
                     child_recursion_depth,
                     interaction_mode,
@@ -3574,6 +3595,7 @@ impl DelegationEngine {
         request_constraints: &RequestConstraints,
         model_slot: Option<&astra_turn_types::DelegationModelSlotConstraint>,
         request_mcp: Option<&Arc<RuntimeMcpBundle>>,
+        inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
@@ -3865,6 +3887,10 @@ impl DelegationEngine {
                 requested_model_policy,
                 thinking: thinking.clone(),
                 interaction_mode,
+                permission_context: child_permission_context(
+                    inherited_permissions,
+                    &slot_constraints,
+                ),
                 request_constraints: slot_constraints,
                 recursion_depth: child_recursion_depth,
                 pause_flag: Some(pause_flag),
@@ -3986,6 +4012,7 @@ impl DelegationEngine {
         request_constraints: &RequestConstraints,
         model_slot: Option<&astra_turn_types::DelegationModelSlotConstraint>,
         request_mcp: Option<&Arc<RuntimeMcpBundle>>,
+        inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
@@ -4297,6 +4324,10 @@ impl DelegationEngine {
                 requested_model_policy: requested_model_policy.clone(),
                 thinking: thinking.clone(),
                 interaction_mode,
+                permission_context: child_permission_context(
+                    inherited_permissions,
+                    &slot_constraints,
+                ),
                 request_constraints: slot_constraints.clone(),
                 recursion_depth: child_recursion_depth,
                 pause_flag: Some(pause_flag),
@@ -4371,6 +4402,7 @@ impl DelegationEngine {
         request_constraints: &RequestConstraints,
         model_slot: Option<&astra_turn_types::DelegationModelSlotConstraint>,
         request_mcp: Option<&Arc<RuntimeMcpBundle>>,
+        inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
             crate::server::tool_transport::ExecutionBindingSnapshot,
             astra_turn_types::StopHookObligations,
@@ -4678,6 +4710,10 @@ impl DelegationEngine {
                 requested_model_policy: requested_model_policy.clone(),
                 thinking: thinking.clone(),
                 interaction_mode,
+                permission_context: child_permission_context(
+                    inherited_permissions,
+                    &request_constraints,
+                ),
                 request_constraints: request_constraints.clone(),
                 recursion_depth: child_recursion_depth,
                 pause_flag: Some(pause_flag),
