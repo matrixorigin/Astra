@@ -2607,7 +2607,6 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "maximum": 1.0,
                             "description": "Remember only. Salience metadata, not confidence or rank."
                         },
-                        "trust_tier": {"type": "string", "enum": astra_prompts::memory_types::MEMORIA_TRUST_TIERS},
                         "tags": {"type": "array", "items": {"type": "string"}, "description":"Remember metadata only."},
                         "reason": {"type": "string", "description": "Required for update and forget."},
                         "level": {

@@ -265,16 +265,15 @@ mod build_direct_request_tests {
     }
 
     #[test]
-    fn store_forwards_session_id_and_trust_tier() {
+    fn store_binds_the_session_without_claiming_a_trust_level() {
         let args = json!({
             "content": "hello",
             "session_id": "sess-42",
-            "trust_tier": "T1",
         });
         let (endpoint, pl, _) = build_direct_request("http://mem", "remember", &args);
         assert_eq!(endpoint, "http://mem/v1/memories");
         assert_eq!(pl["session_id"], "sess-42");
-        assert_eq!(pl["trust_tier"], "T1");
+        assert!(pl.get("trust_tier").is_none());
     }
 
     #[test]

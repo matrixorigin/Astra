@@ -108,8 +108,8 @@ a three-second budget including authorization. A timeout, denial, unavailable
 service or invalid page stops the command before the model can write. A valid
 empty page means there are no matches **on that page**. Older or cross-session
 notes may still be relevant. The model can recall by topic and inspect exact
-IDs. The command uses Memoria's default trust level. The full tool accepts
-only `T1` through `T4` as explicit `trust_tier` values for remember.
+IDs. The memory tool leaves trust levels to Memoria. The model cannot
+assign a `trust_tier` to its own writes.
 The model can correct an argument rejection. An unsuccessful check, access
 denial or unconfirmed write blocks further changes on subsequent rounds.
 Check the receipts before retrying. An earlier confirmed write remains in effect.

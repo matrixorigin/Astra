@@ -1052,7 +1052,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     let advanced_memory = json!({
         "action": "remember",
         "content": "durable preference",
-        "trust_tier": "T2",
+        "tags": ["review"],
     });
     assert!(
         astra_tools::schemas::validate_tool_arguments_against_schema(
@@ -1078,6 +1078,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     });
     for memory in [find(&resident, "memory"), find(&full, "memory")] {
         let properties = &memory["function"]["parameters"]["properties"];
+        assert!(properties.get("trust_tier").is_none());
         assert!(properties.get("visibility").is_none());
         assert!(properties.get("project").is_some());
         assert!(properties.get("team_id").is_none());

@@ -1331,11 +1331,6 @@ impl MemoriaToolGateway {
         }
         let args = &transport_args;
 
-        // The v2→v1 translation — including business-category expansion
-        // into (content-prefix + trust_tier + tag) — now happens inside
-        // `build_direct_request` for the `remember` branch. No
-        // pre-normalization needed here.
-
         let (endpoint, mut payload, mut auth_header, method) =
             if let Some(transport) = &tool_transport {
                 let (endpoint, payload, method) =
@@ -1836,19 +1831,6 @@ impl MemoriaToolGateway {
             }
         };
         match op {
-            // ── remember → v1 store (`POST /v1/memories`) ────────────────
-            //
-            // v2 exposes an open-ended `memory_type` (any Memoria primitive
-            // OR an astra business category). The mapping layer lives in
-            // [`astra_prompts::memory_types`]:
-            //   business `user`       → v1 `profile`     + trust_tier=T1
-            //   business `feedback|project|lesson` → v1 `semantic` + T2/T3
-            //   business `ref`        → v1 `procedural`  + T2
-            //   business `episode`    → v1 `episodic`    + T3
-            // The content is prefix-encoded (`[user] …`, `[feedback] …`)
-            // so the category survives a v1 store→retrieve round-trip.
-            // Tags and salience belong to Memoria's extra_metadata.
-            // Neither is a confidence signal or a retrieval constraint.
             "remember" => {
                 let content = args.get("content").and_then(Value::as_str).unwrap_or("");
                 if content.trim().is_empty() {
@@ -1871,74 +1853,22 @@ impl MemoriaToolGateway {
                     .and_then(Value::as_str)
                     .unwrap_or("semantic");
 
-                // Protocol translation between v2 taxonomy (business
-                // categories: user/feedback/project/ref/lesson/episode) and
-                // v1 primitives (semantic/profile/procedural/episodic/
-                // working/tool_result).
-                use astra_prompts::memory_types::{MemoryCategory, encode as encode_category};
-                let (resolved_content, resolved_type, resolved_tier, category_tag) = match raw_type
-                {
-                    "user" => (
-                        encode_category(MemoryCategory::User, content),
-                        "profile",
-                        Some(MemoryCategory::User.trust_tier()),
-                        Some(MemoryCategory::User.v2_tag()),
+                use astra_prompts::memory_types::{MemoryCategory, encode};
+                // Public types never assert a trust level. Only an internal
+                // category carries a predefined origin, prefix and tag.
+                let category = MemoryCategory::from_name(raw_type);
+                let (resolved_type, mut payload) = match category {
+                    Some(category) => (
+                        category.memoria_type(),
+                        json!({"content":encode(category, content), "trust_tier":category.trust_tier()}),
                     ),
-                    "feedback" => (
-                        encode_category(MemoryCategory::Feedback, content),
-                        "semantic",
-                        Some(MemoryCategory::Feedback.trust_tier()),
-                        Some(MemoryCategory::Feedback.v2_tag()),
-                    ),
-                    "project" => (
-                        encode_category(MemoryCategory::Project, content),
-                        "semantic",
-                        Some(MemoryCategory::Project.trust_tier()),
-                        Some(MemoryCategory::Project.v2_tag()),
-                    ),
-                    "ref" | "reference" => (
-                        encode_category(MemoryCategory::Reference, content),
-                        "procedural",
-                        Some(MemoryCategory::Reference.trust_tier()),
-                        Some(MemoryCategory::Reference.v2_tag()),
-                    ),
-                    "lesson" => (
-                        encode_category(MemoryCategory::Lesson, content),
-                        "semantic",
-                        Some(MemoryCategory::Lesson.trust_tier()),
-                        Some(MemoryCategory::Lesson.v2_tag()),
-                    ),
-                    "episode" => (
-                        encode_category(MemoryCategory::Episode, content),
-                        "episodic",
-                        Some(MemoryCategory::Episode.trust_tier()),
-                        Some(MemoryCategory::Episode.v2_tag()),
-                    ),
-                    // Already a v1 primitive — pass through with no
-                    // prefix encoding and no implicit trust tier.
-                    other => (
-                        content.to_string(),
-                        astra_prompts::memory_types::normalize_memoria_type(other),
-                        None,
-                        None,
-                    ),
+                    None => (raw_type, json!({"content":content})),
                 };
-
-                let mut payload =
-                    json!({"content": resolved_content, "memory_type": resolved_type});
+                payload["memory_type"] = json!(resolved_type);
 
                 // Memoria deduplicates within a subject. This is not an access boundary.
                 if let Some(subject) = project_subject(args) {
                     payload["subject_id"] = Value::String(subject);
-                }
-
-                // Explicit `trust_tier` from the caller wins over the
-                // category default — agents occasionally need to downgrade
-                // confidence (e.g. speculative project memory).
-                if let Some(tier) = args.get("trust_tier").and_then(Value::as_str) {
-                    payload["trust_tier"] = json!(tier);
-                } else if let Some(tier) = resolved_tier {
-                    payload["trust_tier"] = json!(tier);
                 }
 
                 if let Some(imp) = args.get("importance").and_then(Value::as_f64) {
@@ -1952,7 +1882,7 @@ impl MemoriaToolGateway {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                if let Some(tag) = category_tag
+                if let Some(tag) = category.map(MemoryCategory::v2_tag)
                     && !tags.iter().any(|t| t.as_str() == Some(tag))
                 {
                     tags.push(json!(tag));
@@ -2155,13 +2085,8 @@ impl MemoriaToolGateway {
     /// Entry points with a longer-lived circuit should run this first so an
     /// open circuit cannot hide a deterministic, actionable request error.
     pub fn validate_before_side_effects(op: &str, args: &Value) -> Option<Value> {
-        if let Some(tier) = args.get("trust_tier")
-            && (op != "remember"
-                || !tier.as_str().is_some_and(|tier| {
-                    astra_prompts::memory_types::MEMORIA_TRUST_TIERS.contains(&tier)
-                }))
-        {
-            return Some(json!({"error":"Omit trust_tier or use T1, T2, T3 or T4 with remember."}));
+        if args.get("trust_tier").is_some() {
+            return Some(json!({"error":"Omit trust_tier. The memory service manages trust."}));
         }
         if let Some(project) = args.get("project")
             && (!matches!(op, "remember" | "recall")
@@ -3695,29 +3620,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn map_business_types_to_memoria_primitives() {
-        use astra_prompts::memory_types::normalize_memoria_type;
-        assert_eq!(normalize_memoria_type("user"), "profile");
-        assert_eq!(normalize_memoria_type("feedback"), "semantic");
-        assert_eq!(normalize_memoria_type("project"), "semantic");
-        assert_eq!(normalize_memoria_type("lesson"), "semantic");
-        assert_eq!(normalize_memoria_type("ref"), "procedural");
-        assert_eq!(normalize_memoria_type("reference"), "procedural");
-        assert_eq!(normalize_memoria_type("episode"), "episodic");
-        // V1 primitives pass through unchanged
-        assert_eq!(normalize_memoria_type("semantic"), "semantic");
-        assert_eq!(normalize_memoria_type("profile"), "profile");
-        assert_eq!(normalize_memoria_type("working"), "working");
-    }
-
-    #[test]
-    fn store_maps_business_type_before_sending() {
-        let args = json!({"content": "test", "memory_type": "feedback"});
-        let (_, pl, _) = MemoriaToolGateway::build_direct_request("http://mem", "remember", &args);
-        assert_eq!(
-            pl["memory_type"], "semantic",
-            "business type 'feedback' must be mapped to 'semantic' for Memoria V1"
-        );
+    fn model_memory_types_preserve_content_and_leave_trust_to_memoria() {
+        for kind in astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES {
+            let mut args =
+                json!({"action":"remember", "content":"Keep it brief.", "memory_type":kind});
+            crate::schemas::validate_tool_arguments("memory", &args).unwrap();
+            args["session_id"] = json!("current-session");
+            let (_, payload, _) =
+                MemoriaToolGateway::build_cloud_proxy_request("http://proxy", "remember", &args)
+                    .unwrap();
+            assert_eq!(payload["memory_type"], *kind);
+            assert_eq!(payload["content"], args["content"]);
+            assert!(payload.get("trust_tier").is_none());
+        }
     }
 
     #[test]
@@ -4526,25 +4441,11 @@ mod tests {
     async fn invalid_memory_requests_never_reach_the_backend_or_create_snapshots() {
         let server = MockServer::start().await;
         let client = MemoriaToolGateway::new(Some(server.uri()), Some("token".to_string()));
-        for tier in ["T1", "T2", "T3", "T4", "durable", "user-explicit", "T5"] {
+        for tier in ["T1", "user-explicit"] {
             let args =
                 json!({"action":"remember","content":"Prefer brief summaries.","trust_tier":tier});
-            let valid = matches!(tier, "T1" | "T2" | "T3" | "T4");
-            assert_eq!(
-                crate::schemas::validate_tool_arguments("memory", &args).is_ok(),
-                valid
-            );
-            if valid {
-                let (_, payload, _) = MemoriaToolGateway::build_cloud_proxy_request(
-                    "http://proxy",
-                    "remember",
-                    &args,
-                )
-                .unwrap();
-                assert_eq!(payload["trust_tier"], tier);
-            } else {
-                assert!(client.call("remember", &args).await.contains("trust_tier"));
-            }
+            assert!(crate::schemas::validate_tool_arguments("memory", &args).is_err());
+            assert!(client.call("remember", &args).await.contains("trust_tier"));
         }
         let scope_on_store = json!({"action":"remember","content":"Keep this.","scope":"session"});
         let rejection = crate::schemas::validate_tool_arguments("memory", &scope_on_store)

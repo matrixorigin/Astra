@@ -50,7 +50,6 @@ impl ServerAgenticLoopHost {
                 "signal",
                 "context",
                 "agent_type",
-                "trust_tier",
             ] {
                 props.remove(name);
             }

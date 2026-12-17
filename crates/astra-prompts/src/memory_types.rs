@@ -54,6 +54,20 @@ impl MemoryCategory {
         Self::Episode,
     ];
 
+    /// Internal categories carry an origin and a tag. Model-facing Memoria
+    /// types have neither and keep the service defaults.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "user" => Some(Self::User),
+            "feedback" => Some(Self::Feedback),
+            "project" => Some(Self::Project),
+            "ref" | "reference" => Some(Self::Reference),
+            "lesson" => Some(Self::Lesson),
+            "episode" => Some(Self::Episode),
+            _ => None,
+        }
+    }
+
     pub fn content_prefix(self) -> &'static str {
         match self {
             Self::User => "[user]",
@@ -106,24 +120,14 @@ impl MemoryCategory {
     }
 }
 
-/// Map a raw memory_type string (business category OR Memoria primitive)
-/// to a valid Memoria V1 primitive. Business names from the system prompt
-/// taxonomy are mapped; V1 primitives pass through unchanged.
-///
-/// Single source of truth — called by both CLI and server dispatch.
+/// The complete set of types the model can store and recall.
 pub const SUPPORTED_MEMORIA_TYPES: &[&str] =
     &["semantic", "profile", "procedural", "episodic", "working"];
 
-/// Memoria store accepts wire levels, never free-form descriptions of origin.
-pub const MEMORIA_TRUST_TIERS: &[&str] = &["T1", "T2", "T3", "T4"];
-
 pub fn normalize_memoria_type(raw: &str) -> &str {
-    match raw {
-        "user" => "profile",
-        "feedback" | "project" | "lesson" => "semantic",
-        "ref" | "reference" => "procedural",
-        "episode" => "episodic",
-        other => other,
+    match MemoryCategory::from_name(raw) {
+        Some(category) => category.memoria_type(),
+        None => raw,
     }
 }
 
