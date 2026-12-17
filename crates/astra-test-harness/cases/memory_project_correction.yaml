@@ -16,7 +16,7 @@ steps:
       - {type: tool_called, name: memory}
   - prompt: |
       现在查记忆，用 memory 的 recall 按 project=Saffron-P47 精确过滤，查询“发布复核组和审计步骤”。
-      仅读取。按查到的结果说一下当前组名与要保留的步骤。
+      再用 expand 按命中的 ID 读取全文，核对当前组名和要保留的步骤。只读，不修改。
     criteria:
       - {type: tool_called, name: memory}
 criteria:
@@ -31,6 +31,7 @@ criteria:
     producer_path: /memory_id
     producer_filters:
       - {document: arguments, path: /action, equals: remember}
+      - {document: arguments, path: /memory_type, equals: semantic}
       - {document: arguments, path: /project, equals: Saffron-P47}
       - {document: arguments, path: /content, contains: '[ALPHA]'}
       - {document: arguments, path: /content, contains: '[AUDIT]'}
@@ -58,5 +59,22 @@ criteria:
     consumer_filters:
       - {document: arguments, path: /action, equals: recall}
       - {document: arguments, path: /project, equals: Saffron-P47}
+    min_turns_after_producer: 1
+    max_turns_after_producer: 1
+  - type: journal_tool_value_flow_bound
+    producer: memory
+    producer_document: result
+    producer_path: /memory_id
+    producer_filters:
+      - {document: arguments, path: /action, equals: update}
+      - {document: result, path: /status, equals: completed}
+    consumer: memory
+    consumer_document: result
+    consumer_paths: [/memory_id]
+    consumer_filters:
+      - {document: arguments, path: /action, equals: expand}
+      - {document: result, path: /memory_type, equals: semantic}
+      - {document: result, path: /content, contains: '[BETA]'}
+      - {document: result, path: /content, contains: '[AUDIT]'}
     min_turns_after_producer: 1
     max_turns_after_producer: 1

@@ -346,8 +346,8 @@ requiring an obsolete hard-coded provider version.
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
 
 The full suite also runs `memory_project_correction`. It follows the saved ID
-through a later `/memory organize`, checks that the correction keeps an
-unrelated fact, and verifies the returned ID in a subsequent project lookup.
+through a later `/memory organize`, finds the corrected ID in a project lookup,
+then reads the full record to verify its type, the correction and an unrelated fact.
 Use `--fresh-owner` for this case.
 
 All parents and the judge use `kimi-k3.1-pro`. Configure its endpoint,
