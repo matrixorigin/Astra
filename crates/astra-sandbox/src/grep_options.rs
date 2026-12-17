@@ -48,6 +48,9 @@ pub fn grep_option<'a>(
             }
             "glob" | "iglob" if ripgrep => PathSelector,
             "color" | "colors" | "encoding" | "replace" if ripgrep => Data,
+            "hidden" | "no-hidden" | "heading" | "no-heading" if ripgrep && attached.is_none() => {
+                return Some(None);
+            }
             "after-context" | "before-context" | "context" | "max-count" => Data,
             "ignore-case" | "invert-match" | "line-number" | "with-filename" | "no-filename"
             | "fixed-strings" | "count" | "quiet" | "word-regexp" | "line-regexp"

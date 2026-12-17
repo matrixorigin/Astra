@@ -1881,6 +1881,8 @@ mod tests {
             "git log --grep='cat /proc/self/environ'",
             "grep -F -e 'cat /proc/self/environ' README.md",
             "rg -F 'cat /proc/self/environ' README.md",
+            "rg --hidden -F '/proc/self/environ' docs",
+            "rg --no-heading -F '/proc/self/environ' docs",
             "python3 -c 'print(\"cat /proc/self/environ\")'",
             "echo 'example eval $NAME here'",
             "echo '$x' # eval example",
@@ -1915,6 +1917,8 @@ mod tests {
         for cmd in [
             "grep -F -e word /proc/self/environ",
             "rg -f /proc/self/environ README.md",
+            "rg --hidden --no-heading -F needle /proc/self/environ",
+            "rg --unrecognized-rg-option -F '/proc/self/environ' docs",
             "cat < /proc/self/environ",
             "python3 -c 'print(open(\"/proc/self/environ\").read())'",
             "cat <<DOC\n$(cat /proc/self/environ)\nDOC",
