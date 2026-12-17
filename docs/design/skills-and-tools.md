@@ -446,8 +446,10 @@ existing identities and limits.
 The model receives up to 16 KiB of Bash or PowerShell output, measured in
 UTF-8 bytes including truncation and recovery notices. Bash budgets redacted
 streams separately from the raw capture limit. Exit status and diagnostics
-take priority over optional advice. CLI Bash can retain larger
-output for `task_output`. Other tools keep their own budgets.
+take priority over optional advice. CLI Bash labels stderr even on success
+and samples both ends of long streams whether or not task capture is available.
+When retained, larger output can be read with `task_output`. Other tools keep
+their own budgets.
 
 For a session tool-result handle, `introspect(artifact=…)` returns up to
 32 KiB by default. Use `find` for a focused literal lookup (2 KiB by default)

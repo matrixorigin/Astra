@@ -1909,6 +1909,29 @@ async fn minimum_bash_budget_keeps_evidence_and_recovery() {
 }
 
 #[tokio::test]
+async fn foreground_bash_keeps_both_ends_beyond_the_raw_preview_limit() {
+    let (workspace, executor) = fixture();
+    let standalone = ToolExecutor::new(workspace.path());
+    for (runner, recovery) in [
+        (&standalone, "additional output is unavailable"),
+        (executor.as_ref(), "task_output"),
+    ] {
+        for exit in [7, 141] {
+            let command = format!(
+                "printf 'RUN_START\\npassword=head-secret\\n%220000s\\nFATAL_END\\npassword=tail-secret'; exit {exit}"
+            );
+            let result = call(runner, "bash", json!({"command": command})).await;
+            assert!(result.is_error);
+            assert!(result.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+            for evidence in ["RUN_START", "FATAL_END", recovery] {
+                assert!(result.output.contains(evidence), "missing {evidence}");
+            }
+            assert!(!result.output.contains("secret"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn large_foreground_output_uses_existing_task_controls_without_workspace_files() {
     let (workspace, executor) = fixture();
     let result = call(

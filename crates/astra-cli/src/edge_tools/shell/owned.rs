@@ -1,6 +1,7 @@
 //! One shell invocation, independent of the foreground presentation lifetime.
 use super::*;
 use astra_sandbox::{ProcessEnd, ProcessIoLimits, ProcessOutput};
+use astra_tools::shell_output_capture::CaptureStream;
 use std::sync::Arc;
 
 // Keep this presentation projection bounded and derived from canonical facts;
@@ -163,20 +164,12 @@ impl OwnedShellInvocation {
                     })
                 })
         });
+        let tail = |stream| capture.as_ref().and_then(|c| c.preview_tail(stream));
         let (mut stdout_preview, stdout_capped, stdout_non_utf8) =
-            stdout_preview.finish(incomplete);
+            stdout_preview.finish_with_capture(incomplete, || tail(CaptureStream::Stdout));
         let (mut stderr_preview, stderr_capped, stderr_non_utf8) =
-            stderr_preview.finish(incomplete);
-        // A text result cannot represent arbitrary bytes faithfully, even
-        // when the stream is small enough to fit inline.
-        let non_utf8_output = stdout_non_utf8
-            || stderr_non_utf8
-            || std::str::from_utf8(&stdout_preview).is_err()
-            || std::str::from_utf8(&stderr_preview).is_err()
-            || (retain_tail
-                && (stdout_capped || stderr_capped)
-                && (String::from_utf8_lossy(&stdout_preview).contains('\u{fffd}')
-                    || String::from_utf8_lossy(&stderr_preview).contains('\u{fffd}')));
+            stderr_preview.finish_with_capture(incomplete, || tail(CaptureStream::Stderr));
+        let non_utf8_output = stdout_non_utf8 || stderr_non_utf8;
         let inline_limit = self.renderer.inline_limit();
         // A partial capture already needs a recovery notice. Complete streams
         // can use the whole limit if their rendered result fits.

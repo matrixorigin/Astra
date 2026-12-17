@@ -4777,10 +4777,12 @@ impl BashOutputRenderer {
         if !result.is_empty() && !stdout.is_empty() {
             result.push_str("\nstdout:\n");
         }
-        let separator = if !stderr.is_empty() && (!result.is_empty() || !stdout.is_empty()) {
-            "\nstderr:\n"
-        } else {
+        let separator = if stderr.is_empty() {
             ""
+        } else if result.is_empty() && stdout.is_empty() {
+            "stderr:\n"
+        } else {
+            "\nstderr:\n"
         };
         let mut suffix = String::new();
         if descendants_terminated {
@@ -7050,6 +7052,30 @@ mod tests {
         assert!(truncated);
         assert!(preview.contains("stdout-end") && preview.contains("stderr-end"));
         assert!(preview.len() <= renderer.preview_budget());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_stderr_only_charges_the_label_even_on_success() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let renderer = super::BashOutputRenderer {
+            output_limit: 1024,
+            read_only_execution: false,
+            task_output_available: true,
+        };
+        let mut output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: Vec::new(),
+            stderr: vec![b'w'; 1024 - "stderr:\n".len()],
+        };
+        let (text, clipped) = renderer.render_output("test", &output, 0, false);
+        assert!(!clipped && text.starts_with("stderr:\n") && text.len() == 1024);
+        output.stderr.push(b'w');
+        let (text, clipped) = renderer.render_output("test", &output, 0, false);
+        assert!(
+            clipped && text.starts_with("stderr:\n") && text.len() <= renderer.preview_budget()
+        );
     }
 
     #[cfg(unix)]
