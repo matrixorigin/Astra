@@ -309,10 +309,11 @@ impl Default for MemoryCircuitBreaker {
     }
 }
 
-/// Shared by openings on the same server. Keep the two availability signals
-/// independent. No owner, query, credential or memory data lives here.
+/// Shared by openings on the same server. A successful lookup on one path
+/// cannot hide a different outage. Holds no account or memory data.
 #[derive(Default)]
 pub struct OpeningMemoryHealth {
+    grants: MemoryCircuitBreaker,
     profile: MemoryCircuitBreaker,
     project: MemoryCircuitBreaker,
 }
@@ -2998,6 +2999,81 @@ mod tests {
         assert!(open().await.unwrap().is_empty());
         assert!(open().await.unwrap().is_empty());
         assert_eq!(*admission.lock().unwrap(), vec![false; 6]);
+    }
+
+    #[tokio::test]
+    async fn opening_index_backs_off_stalled_authorization_but_keeps_explicit_reads_available() {
+        struct Resolver(AtomicU32);
+
+        #[async_trait::async_trait]
+        impl astra_memoria::MemoriaPort for Resolver {
+            async fn resolve_tool_transport(
+                &self,
+                write: bool,
+            ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
+                assert!(!write);
+                if self.0.fetch_add(1, Ordering::Relaxed) < 2 {
+                    return Err("read denied".into());
+                }
+                std::future::pending().await
+            }
+
+            async fn retrieve_ext(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: usize,
+                _: bool,
+            ) -> Result<Vec<astra_memoria::MemoriaMemory>, astra_memoria::MemoriaOperationError>
+            {
+                unreachable!()
+            }
+        }
+
+        let health = OpeningMemoryHealth::default();
+        let resolver = Arc::new(Resolver(AtomicU32::new(0)));
+        let slow = MemoriaToolGateway::new(None, None).with_memoria_port(resolver.clone());
+        let open = || slow.opening_index(&health, Some("Juniper"), Duration::from_millis(10));
+        for expected in [
+            IndexError::Access,
+            IndexError::Access,
+            IndexError::Timeout,
+            IndexError::Timeout,
+            IndexError::Unavailable,
+        ] {
+            assert_eq!(open().await.unwrap_err(), expected);
+        }
+        assert_eq!(resolver.0.load(Ordering::Relaxed), 4);
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":null})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let healthy = index_gateway(&server, &admission);
+        let budget = Duration::from_secs(2);
+        let fresh = || healthy.opening_index(&health, None, budget);
+        assert!(healthy.session_index("s", budget).await.unwrap().is_empty());
+        // The first probe is still resolving. A concurrent opening must not
+        // perform a second grant lookup, even on another gateway.
+        health
+            .grants
+            .next_probe_at_unix_ms
+            .store(0, Ordering::Release);
+        let (stalled, skipped) = tokio::join!(biased; open(), fresh());
+        assert_eq!(stalled.unwrap_err(), IndexError::Timeout);
+        assert_eq!(skipped.unwrap_err(), IndexError::Unavailable);
+        health
+            .grants
+            .next_probe_at_unix_ms
+            .store(0, Ordering::Release);
+        assert!(fresh().await.unwrap().is_empty());
+        assert!(!health.grants.is_degraded());
+        assert_eq!(*admission.lock().unwrap(), [false, false]);
     }
 
     #[tokio::test]

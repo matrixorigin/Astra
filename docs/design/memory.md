@@ -147,13 +147,16 @@ Both pages use one current read authorization and run in parallel under a
 shared 250 ms deadline that includes authorization. A failed page does not
 discard a valid sibling. Chat continues after denial or timeout. An unavailable
 page says nothing about whether a preference exists. Each page backs off
-independently after two service failures. After 30 seconds one new opening can
-probe that page with fresh authorization. If all requested pages are cooling
-down the server skips the grant lookup too. No memory content or credentials
-are cached. Account-specific denials and rate limits do not trip the shared
-circuit. Explicit commands remain available. No retry runs on later model rounds, continuation
-turns or recovery. Headless runs, delegated agents, Work, manual compaction
-and providers that suppress optional context skip this read.
+independently after two service failures. Two consecutive authorization
+timeouts pause both optional reads. After 30 seconds one new opening can
+probe the failed step with fresh authorization. If all requested pages are
+cooling down the server skips the grant lookup too. These shared counters
+hold no memory content or credentials. Account-specific denials and rate
+limits do not trip them. Explicit commands remain available.
+
+No retry runs on later model rounds, continuation turns or recovery.
+Headless runs, delegated agents, Work, manual compaction and providers
+that suppress optional context skip this read.
 
 The context binder budgets the 96-character excerpts outside the stable
 instruction prefix. Treat them as leads. Current instructions win. The

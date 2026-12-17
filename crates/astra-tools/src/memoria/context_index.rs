@@ -35,6 +35,16 @@ pub struct ContextNote {
     pub profile_cursor: bool,
 }
 
+impl MemoryCircuitBreaker {
+    fn record_index_failure(&self, stage: &'static str, reason: IndexError) {
+        let was_degraded = self.is_degraded();
+        self.record_service_failure();
+        if !was_degraded && self.is_degraded() {
+            tracing::warn!(target: "astra::memory", stage, ?reason, "pausing memory index reads after repeated service failures");
+        }
+    }
+}
+
 impl MemoriaToolGateway {
     /// Both optional pages share one grant and deadline. During an outage
     /// skip even grant resolution if neither page can be read.
@@ -48,10 +58,21 @@ impl MemoriaToolGateway {
         if self.circuit.is_degraded()
             || (health.profile.cooling_down()
                 && (project.is_none() || health.project.cooling_down()))
+            || health.grants.is_open()
         {
             return Err(IndexError::Unavailable);
         }
-        let reader = self.index_reader(budget).await?;
+        // The resolver returns account-specific denials and opaque errors.
+        // Only a missed deadline establishes a shared availability signal.
+        let reader = self.index_reader(budget).await;
+        if matches!(reader, Err(IndexError::Timeout)) {
+            health
+                .grants
+                .record_index_failure("authorization", IndexError::Timeout);
+        } else {
+            health.grants.record_service_success();
+        }
+        let reader = reader?;
         let profiles = reader.page(
             &health.profile,
             "profile",
@@ -162,11 +183,7 @@ impl IndexReader {
         match &result {
             Ok(_) => circuit.record_service_success(),
             Err(reason @ (IndexError::Timeout | IndexError::Unavailable)) => {
-                let was_degraded = circuit.is_degraded();
-                circuit.record_service_failure();
-                if !was_degraded && circuit.is_degraded() {
-                    tracing::warn!(target: "astra::memory", page, ?reason, "pausing memory index reads after repeated service failures");
-                }
+                circuit.record_index_failure(page, *reason);
             }
             // A single account's access, throttling or data cannot suppress
             // other accounts' openings or certify successful recovery.
