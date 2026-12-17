@@ -2165,6 +2165,7 @@ mod tests {
                 score: 0.3,
             },
         }];
+        t.system_prompt.memory_admission_recorded = true;
         t.system_prompt.repository_memories = vec![MemoryInjection {
             memory_id: "repo".into(),
             memory_type: "repository".into(),
@@ -2199,6 +2200,7 @@ mod tests {
     #[test]
     fn memory_section_collapsed_distinguishes_prompt_only_injection() {
         let mut t = trace(100_000, 0, 0, 0, 0, 0);
+        t.system_prompt.memory_admission_recorded = true;
         t.system_prompt.repository_memories = vec![MemoryInjection {
             memory_id: "repo".into(),
             memory_type: "repository".into(),

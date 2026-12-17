@@ -4880,10 +4880,11 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
     astra.wait_for("Parent acknowledged", UI_TRANSITION_TIMEOUT);
     let prompt = SystemPromptBreakdown {
         memory_opening_issue: Some("Preferences · The memory check timed out.".into()),
+        memory_admission_recorded: true,
         repository_memories: vec![MemoryInjection {
             memory_id: "release-note".into(),
             memory_type: "semantic".into(),
-            content_preview: "Saved project excerpt (Juniper): Ship in pairs".into(),
+            content_preview: "Ship in pairs".into(),
             tokens: 14,
             relevance_score: 0.0,
         }],

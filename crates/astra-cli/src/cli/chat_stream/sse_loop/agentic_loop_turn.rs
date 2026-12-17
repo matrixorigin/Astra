@@ -3256,6 +3256,10 @@ mod tests {
         assert_eq!(bd.skills_injected.len(), 1);
         assert_eq!(bd.skills_injected[0].skill_name, "concise");
         assert_eq!(bd.skills_injected[0].tokens, 100);
+        assert!(
+            bd.admitted_memories().is_none(),
+            "legacy candidates are not prompt evidence"
+        );
         assert_eq!(bd.repository_memories.len(), 1);
         assert_eq!(bd.repository_memories[0].memory_id, "prefetch-0");
         assert_eq!(bd.repository_memories[0].tokens, 80);

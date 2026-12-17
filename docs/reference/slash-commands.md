@@ -280,8 +280,10 @@ see saved excerpts in the last recorded prompt of the completed turn.
 This local view makes no service or model request. Select an excerpt and
 press **Enter** to prepare `/memory show`. Submit it to check the current
 record with your current permissions. It may have changed or been deleted.
-Opening hints can disappear on later requests. An empty view does not mean
-the store is empty. Use `/memory search <topic>` to look further.
+Opening hints can disappear on later requests. “No saved excerpts included”
+applies only to that prompt. “Memory details unavailable” means the record
+cannot confirm what was included, for example with an older server.
+Use `/memory search <topic>` to look further.
 
 Use `/memory organize` after settling a lasting preference or project decision.
 The current model compares recent conversation excerpts with saved notes

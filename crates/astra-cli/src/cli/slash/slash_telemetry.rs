@@ -532,13 +532,13 @@ fn show_context_trace(
             );
         }
     }
-    if !sp.repository_memories.is_empty() {
+    if let Some(memories) = sp.admitted_memories().filter(|entries| !entries.is_empty()) {
         eprintln!(
             "    {:<22} {} memories",
             "repo_memories:".dim(),
-            sp.repository_memories.len().to_string().magenta()
+            memories.len().to_string().magenta()
         );
-        for mem in &sp.repository_memories {
+        for mem in memories {
             let preview: String = mem.content_preview.chars().take(50).collect();
             let suffix = if mem.content_preview.len() > 50 {
                 "…"
@@ -928,7 +928,12 @@ fn show_context_detail(
         if skills_total > 0 {
             items.push(("skills", skills_total));
         }
-        let mem_total: u32 = sp.repository_memories.iter().map(|m| m.tokens).sum();
+        let mem_total: u32 = sp
+            .admitted_memories()
+            .unwrap_or_default()
+            .iter()
+            .map(|m| m.tokens)
+            .sum();
         if mem_total > 0 {
             items.push(("repo_memories", mem_total));
         }
@@ -969,8 +974,8 @@ fn show_context_detail(
     }
 
     // Individual repo memories
-    if !sp.repository_memories.is_empty() {
-        for mem in &sp.repository_memories {
+    if let Some(memories) = sp.admitted_memories().filter(|entries| !entries.is_empty()) {
+        for mem in memories {
             let m_pct = mem.tokens as f64 / sp_total * 100.0;
             let preview: String = mem.content_preview.chars().take(40).collect();
             let suffix = if mem.content_preview.len() > 40 {

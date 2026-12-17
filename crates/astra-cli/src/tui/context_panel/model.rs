@@ -918,7 +918,8 @@ fn build_memory_focus(trace: &ContextAssemblyTrace) -> MemoryFocus {
         .collect();
     let prompt_injected: Vec<InjectedMemoryItem> = trace
         .system_prompt
-        .repository_memories
+        .admitted_memories()
+        .unwrap_or_default()
         .iter()
         .filter(|mi: &&MemoryInjection| mi.tokens > 0)
         .map(|mi| InjectedMemoryItem {

@@ -2189,9 +2189,8 @@ fn apply_one_event(
             if let Some(t) = event.get("system_prompt_tokens").and_then(|v| v.as_u64()) {
                 accum.system_prompt_tokens = Some(t as u32);
             }
-            if let Some(b) = event.get("system_prompt_breakdown") {
-                accum.system_prompt_breakdown = Some(b.clone());
-            }
+            // A new root prompt must not inherit excerpts from a prior request.
+            accum.system_prompt_breakdown = event.get("system_prompt_breakdown").cloned();
             if let Some(trace) = event.get("context_manifest_trace") {
                 // Progress loss may hide preparation. A changed request ID
                 // also severs the previous physical usage and cache split.
@@ -6767,7 +6766,10 @@ mod context_manifest_trace_sse_tests {
 
     #[test]
     fn context_meta_sse_parses_context_manifest_trace() {
-        let mut accum = ChatTurnSseAccum::default();
+        let mut accum = ChatTurnSseAccum {
+            system_prompt_breakdown: Some(json!({"memory_admission_recorded": true})),
+            ..Default::default()
+        };
         let mut effects = Vec::new();
         let trace = json!({
             "source": "llm_context",
@@ -6783,6 +6785,7 @@ mod context_manifest_trace_sse_tests {
         dispatch_chat_turn_sse_event_block(&block, &mut accum, &mut effects);
 
         assert_eq!(accum.system_prompt_tokens, Some(42));
+        assert!(accum.system_prompt_breakdown.is_none());
         assert_eq!(accum.context_manifest_trace, Some(trace));
     }
 

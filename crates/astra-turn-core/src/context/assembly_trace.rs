@@ -142,7 +142,10 @@ pub struct SystemPromptBreakdown {
     /// Optional opening-read diagnostics. Never includes backend text or note contents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_opening_issue: Option<String>,
-    /// Repository memories injected.
+    /// Older producers reported retrieval candidates under the same wire key.
+    #[serde(default)]
+    pub memory_admission_recorded: bool,
+    /// Use admitted_memories() for prompt evidence.
     pub repository_memories: Vec<MemoryInjection>,
     /// User preferences/settings tokens.
     pub user_preferences_tokens: u32,
@@ -154,6 +157,14 @@ pub struct SystemPromptBreakdown {
     pub guidance_signals: PromptGuidanceSignals,
     /// Total system prompt tokens.
     pub total_tokens: u32,
+}
+
+impl SystemPromptBreakdown {
+    /// None means admission was not observed. An empty slice confirms no excerpts.
+    pub fn admitted_memories(&self) -> Option<&[MemoryInjection]> {
+        self.memory_admission_recorded
+            .then_some(&self.repository_memories)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

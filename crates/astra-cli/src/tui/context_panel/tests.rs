@@ -383,6 +383,7 @@ fn memory_rejection_reasons_render_human_readable() {
 fn repository_memories_lifted_from_system_prompt() {
     let mut t = trace(100_000, 2_000, 0, 500, 0, 0);
     t.system_prompt = SystemPromptBreakdown {
+        memory_admission_recorded: true,
         repository_memories: vec![
             MemoryInjection {
                 memory_id: "repo-1".into(),

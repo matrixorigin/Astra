@@ -1566,9 +1566,15 @@ fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelection
         return memory_picker("No prompt record for this turn · Browse saved notes", None);
     };
     let prompt = &cached.trace.system_prompt;
+    let Some(notes) = prompt.admitted_memories() else {
+        return memory_picker(
+            "Memory details unavailable for this prompt · Browse saved notes",
+            None,
+        );
+    };
     let mut items = Vec::new();
     let mut results = Vec::new();
-    for note in &prompt.repository_memories {
+    for note in notes {
         if !astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES
             .contains(&note.memory_type.as_str())
             || astra_memoria::validate_memory_id(&note.memory_id).is_err()
@@ -1585,8 +1591,10 @@ fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelection
             shell_words::quote(&note.memory_id)
         )));
     }
-    let mut title = if items.is_empty() {
-        "No saved excerpts recorded for the last prompt".to_owned()
+    let mut title = if notes.is_empty() {
+        "Last prompt · No saved excerpts included".to_owned()
+    } else if items.is_empty() {
+        "Last prompt · Saved excerpts unavailable".to_owned()
     } else {
         format!(
             "Last prompt · {} saved excerpt{}",
@@ -1606,7 +1614,7 @@ fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelection
         .with_stacked_descriptions()
         .with_results(results)
         .with_tab_result(ViewResult::MemoryActions)
-        .with_footer_hint("Enter fill /memory show · Tab actions · Type to filter · Esc close")
+        .with_footer_hint("Enter prepare /memory show · Tab actions · Type to filter · Esc close")
 }
 
 pub(crate) fn memory_detail_view(
@@ -5414,8 +5422,7 @@ mod routing_tests {
         );
     }
 
-    fn info_text(view: &crate::tui::bottom_pane::info_view::InfoView) -> String {
-        use crate::tui::bottom_pane::view::BottomPaneView;
+    fn view_text(view: &dyn crate::tui::bottom_pane::view::BottomPaneView) -> String {
         let area = ratatui::layout::Rect::new(0, 0, 100, 20);
         let mut buf = ratatui::buffer::Buffer::empty(area);
         view.render(area, &mut buf);
@@ -5435,7 +5442,7 @@ mod routing_tests {
         footer.git_branch = Some("feature/workbench".into());
         for active in [false, true] {
             let mut view = super::system_info_view(&snapshot, &footer, 100, active);
-            let text = info_text(&view);
+            let text = view_text(&view);
             assert_eq!(text.contains("at turn start"), active, "{text}");
             for fact in [
                 "info-session",
@@ -5460,7 +5467,7 @@ mod routing_tests {
         turn.cache_creation_tokens = Some(5);
         let approval =
             JournalEvent::approval_required(Some(sid), Some(1), "req", "read", "tool", None);
-        let text = info_text(&super::session_analysis_view(sid, &[turn, approval]));
+        let text = view_text(&super::session_analysis_view(sid, &[turn, approval]));
         for fact in [
             "1250 ms average",
             "3 · 0 failed",
@@ -5474,7 +5481,7 @@ mod routing_tests {
             assert!(text.contains(fact), "missing {fact} in {text}");
         }
         assert!(!text.contains("analyze deep"));
-        let empty = info_text(&super::session_analysis_view("一个长的会话标识", &[]));
+        let empty = view_text(&super::session_analysis_view("一个长的会话标识", &[]));
         assert!(empty.contains("No local events"), "{empty}");
         assert!(!empty.contains("Total tokens"), "{empty}");
     }
@@ -5811,6 +5818,12 @@ mod routing_tests {
             };
             command
         };
+        let legacy = view_text(&super::memory_context_picker(&state, false));
+        assert!(legacy.contains("Memory details unavailable"));
+        assert!(!legacy.contains("Keep replies short"));
+        assert_eq!(select(&state, false), "/memory search");
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.system_prompt.memory_admission_recorded = true;
         let command = select(&state, false);
         assert!(
             matches!(memory_command_route(command.strip_prefix("/memory ").unwrap()),
@@ -5820,13 +5833,14 @@ mod routing_tests {
         state.turn += 1;
         assert_eq!(select(&state, false), "/memory search");
         state.turn -= 1;
-        state
-            .latest_context_assembly_trace
-            .as_mut()
-            .unwrap()
-            .trace
-            .session_id = "other".into();
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.session_id = "other".into();
         assert_eq!(select(&state, false), "/memory search");
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.session_id = "current".into();
+        cached.trace.system_prompt.repository_memories.clear();
+        let empty = view_text(&super::memory_context_picker(&state, false));
+        assert!(empty.contains("No saved excerpts included"));
         state.runtime_config.memory.enabled = false;
         assert_eq!(select(&state, false), "/config");
     }

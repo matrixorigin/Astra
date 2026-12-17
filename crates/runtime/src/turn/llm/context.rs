@@ -1100,6 +1100,7 @@ pub(crate) fn assemble_context_pipeline(
         .is_some_and(|text| !text.trim().is_empty());
     let mut breakdown = astra_turn_core::context_assembly_trace::SystemPromptBreakdown {
         total_tokens: 0,
+        memory_admission_recorded: true,
         context_signals: astra_turn_core::context_assembly_trace::PromptContextSignals {
             system_prompt_override,
             ..Default::default()
@@ -2865,7 +2866,7 @@ mod context_cache_contract_tests {
             let low = volatile
                 .find("lower value memory")
                 .expect("low-priority recall visible");
-            let traced = &output.breakdown.repository_memories;
+            let traced = output.breakdown.admitted_memories().unwrap();
             assert_eq!(traced.len(), 3);
             assert_eq!(traced[0].content_preview, "higher value memory");
             assert_eq!(traced[0].relevance_score, 2.0);
@@ -2893,7 +2894,7 @@ mod context_cache_contract_tests {
             capability.volatile_delivery = VolatileDeliveryPolicy::RequiredOnly;
             input.cache_capability = Some(capability);
             let suppressed = assemble_context_pipeline(input).unwrap();
-            assert!(suppressed.breakdown.repository_memories.is_empty());
+            assert_eq!(suppressed.breakdown.admitted_memories().unwrap().len(), 0);
         }
     }
 

@@ -1368,7 +1368,7 @@ impl RuntimeToolExecutor {
             let mut entry = MemoryEntry::new(text)
                 .with_memory_identity(note.memory_id, note.memory_type)
                 .with_source(source);
-            entry.preview_range.end = preview_end;
+            entry.preview_range = preview_end - note.content.len()..preview_end;
             entry
         }).collect();
         (entries, issue)

@@ -24607,6 +24607,14 @@ mod tests {
             assert_eq!(result.accum.full_text, "Done.");
             assert_eq!(port.grants.load(Ordering::Relaxed), grants);
             let breakdown = result.accum.system_prompt_breakdown.as_ref().unwrap();
+            assert_eq!(breakdown["memory_admission_recorded"], true);
+            let excerpts = breakdown["repository_memories"].as_array().unwrap();
+            assert_eq!(
+                excerpts
+                    .iter()
+                    .any(|note| note["content_preview"] == "Audit migrations in pairs."),
+                index == 0 || index >= 5
+            );
             assert_eq!(breakdown["memory_opening_issue"].is_string(), index >= 3);
             if index >= 5 {
                 assert!(

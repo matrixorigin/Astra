@@ -614,6 +614,7 @@ mod tests {
                 tokens: 500,
                 selection_reason: "user_invoked".into(),
             }],
+            memory_admission_recorded: true,
             memory_opening_issue: None,
             repository_memories: vec![MemoryInjection {
                 memory_id: "m-42".into(),
