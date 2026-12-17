@@ -130,6 +130,10 @@ async fn run_async() -> i32 {
         eprintln!("Error: {error}");
         return 2;
     }
+    if let Err(error) = cli.validate_permission_options() {
+        eprintln!("Error: {error}");
+        return 2;
+    }
     // The helper needs neither a runtime configuration nor a reachable Astra
     // server; it owns only the explicitly selected local MOI session.
     if let Some(cli::cli_config::cli_args::Command::Auth(command)) = &cli.command {

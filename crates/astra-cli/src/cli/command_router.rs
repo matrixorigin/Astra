@@ -1081,6 +1081,7 @@ fn effective_one_shot_permission_mode(
     fallback_auto: bool,
     danger_full_access: bool,
 ) -> Result<PermissionMode, String> {
+    Cli::validate_permission_mode_combination(danger_full_access, explicit_mode)?;
     if danger_full_access {
         return Ok(PermissionMode::DangerFullAccess);
     }
@@ -7601,9 +7602,18 @@ mod one_shot_effective_settings_tests {
             effective_one_shot_permission_mode(None, false, None, false, true).unwrap(),
             PermissionMode::DangerFullAccess
         );
+        let error = effective_one_shot_permission_mode(
+            Some("plan"),
+            false,
+            Some("danger_full_access"),
+            false,
+            true,
+        )
+        .expect_err("an explicit restricted mode must not be overwritten by danger full access");
+        assert!(error.contains("--permission-mode"));
         assert_eq!(
             effective_one_shot_permission_mode(
-                Some("plan"),
+                None,
                 false,
                 Some("danger_full_access"),
                 false,
