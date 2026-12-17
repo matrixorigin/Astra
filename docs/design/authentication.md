@@ -528,8 +528,23 @@ publication. Filesystem operations themselves cannot be forcibly interrupted;
 no caller timeout may leave a detached writer behind. This publication contract
 is shared by browser and device login; there is no device-only auth.json writer.
 Optional workspace selection uses the same bounded publication owner after login.
-Refresh sends the one-time token only after its pending intent is durably synced;
-a visible replacement with unconfirmed directory durability is never revoked.
+Refresh sends the one-time token only after its pending intent is durably synced.
+If saving the intent fails after it becomes visible and the request has not been
+sent, the refresh owner attempts to clear the intent under the same lock and
+login generation. A proven connection failure follows the same recovery path.
+An HTTP error or an interrupted response can leave the outcome unknown. The CLI
+reports that separately from an OAuth grant rejection and does not replay the
+old refresh token in either case.
+
+Before recording pending intent, the refresh owner obtains usable RS256
+verification keys. A failed lookup leaves the saved grant untouched. Up to
+three GET attempts share a 15-second budget. If the returned token references
+a new key ID, the owner retries the read-only lookup for that specific key
+within the same per-lookup budget. It never repeats the token exchange or
+publishes an unverified replacement, and attempts to revoke the replacement
+if verification fails. A visible replacement with unconfirmed directory
+durability is never revoked. Polling an unresolved refresh does not append to
+the private refresh diagnostic file.
 
 ## CLI in-flight credential ownership
 

@@ -5261,6 +5261,10 @@ fn doctor_auth_issue(
             "Sign-in needs to be renewed. Run {}.",
             doctor_auth_command(api, profile, "login")
         ),
+        AccessMiss::RefreshOutcomeUnknown => format!(
+            "Astra could not confirm the sign-in refresh. Check {}.",
+            doctor_auth_command(api, profile, "auth status")
+        ),
         AccessMiss::RefreshInProgress => format!(
             "Sign-in refresh is in progress. Wait a moment, then retry {}.",
             doctor_auth_command(api, profile, "doctor")

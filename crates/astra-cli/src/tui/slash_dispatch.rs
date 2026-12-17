@@ -7330,7 +7330,9 @@ mod model_catalog_loading_tests {
         // The already-bound operation below can still finish with that owner.
         assert!(matches!(
             fetch_admitted_model_catalog(&api, &AdmittedAuth::Owner(owner.clone())).await,
-            Err(ModelCatalogError::NotAuthenticated)
+            Err(ModelCatalogError::Credential(
+                astra_credentials::native::AccessMiss::AccountChanged
+            ))
         ));
         assert!(server.received_requests().await.unwrap().is_empty());
 

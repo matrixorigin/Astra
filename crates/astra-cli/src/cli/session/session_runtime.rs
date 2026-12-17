@@ -320,6 +320,8 @@ pub(crate) enum ServerDefaultModel {
 pub(crate) enum ModelCatalogError {
     #[error("not logged in")]
     NotAuthenticated,
+    #[error("{}", .0.user_warning().trim())]
+    Credential(AccessMiss),
     #[error(transparent)]
     Request(#[from] astra_thin_client::ThinClientError),
     #[error("Model catalog response is not valid JSON. Check the model service and try again.")]
@@ -417,7 +419,11 @@ async fn fetch_owner_chat_catalog(
         fetch_model_catalog_with_retry(
             &api,
             &token,
-            owner_access_token(&api, owner, Some(&token)),
+            async {
+                owner_access_token(&api, owner, Some(&token))
+                    .await
+                    .ok_or(ModelCatalogError::NotAuthenticated)
+            },
             true,
             exact_device,
         )
@@ -433,13 +439,17 @@ pub(crate) async fn fetch_admitted_model_catalog(
 ) -> Result<Vec<ModelListItemResponse>, ModelCatalogError> {
     let api = api.clone().without_bearer_provider();
     let token = auth
-        .access_token(&api, None)
+        .access_token_with_rotation_wait(&api, None, true)
         .await
-        .ok_or(ModelCatalogError::NotAuthenticated)?;
+        .map_err(ModelCatalogError::Credential)?;
     fetch_model_catalog_with_retry(
         &api,
         &token,
-        auth.access_token(&api, Some(&token)),
+        async {
+            auth.access_token_with_rotation_wait(&api, Some(&token), true)
+                .await
+                .map_err(ModelCatalogError::Credential)
+        },
         matches!(auth, AdmittedAuth::Owner(_)),
         None,
     )
@@ -450,7 +460,7 @@ pub(crate) async fn fetch_admitted_model_catalog(
 async fn fetch_model_catalog_with_retry(
     api: &astra_thin_client::ThinClient,
     token: &str,
-    refresh: impl std::future::Future<Output = Option<String>>,
+    refresh: impl std::future::Future<Output = Result<String, ModelCatalogError>>,
     owner_bound: bool,
     exact_device: Option<&str>,
 ) -> Result<Vec<ModelListItemResponse>, ModelCatalogError> {
@@ -461,13 +471,10 @@ async fn fetch_model_catalog_with_retry(
                 ..
             }),
         ) => {
-            let Some(refreshed) = refresh.await else {
-                return Err(if owner_bound {
-                    ModelCatalogError::NotAuthenticated
-                } else {
-                    error
-                });
-            };
+            if !owner_bound {
+                return Err(error);
+            }
+            let refreshed = refresh.await?;
             chat_catalog_for_selection(api, &refreshed, exact_device).await
         }
         result => result,
@@ -2755,8 +2762,9 @@ pub(crate) fn print_session_banner(
             Some("sign-in refreshing…")
         }
         Some(Err(AccessMiss::ReauthenticationRequired)) => Some("sign-in needs renewal · /login"),
+        Some(Err(AccessMiss::RefreshOutcomeUnknown)) => Some("sign-in refresh unconfirmed"),
         Some(Err(AccessMiss::NetworkUnavailable | AccessMiss::Unavailable)) => {
-            Some("sign-in unavailable · retry with /login")
+            Some("sign-in temporarily unavailable")
         }
         Some(Err(AccessMiss::AccountChanged)) => Some("sign-in changed · /login"),
         Some(Err(AccessMiss::NotLoggedIn)) => Some("not logged in · /login"),
@@ -2884,6 +2892,8 @@ mod tests {
         let native_auth = match std::env::var("ASTRA_TEST_BANNER_AUTH").as_deref() {
             Ok("refreshing") => Some(Err(super::AccessMiss::RefreshInProgress)),
             Ok("renewal") => Some(Err(super::AccessMiss::ReauthenticationRequired)),
+            Ok("unknown") => Some(Err(super::AccessMiss::RefreshOutcomeUnknown)),
+            Ok("offline") => Some(Err(super::AccessMiss::NetworkUnavailable)),
             Ok("signed_in") => Some(Ok(())),
             _ => None,
         };
@@ -2922,6 +2932,8 @@ mod tests {
         for (auth, expected) in [
             ("refreshing", "sign-in refreshing"),
             ("renewal", "sign-in needs renewal"),
+            ("unknown", "sign-in refresh unconfirmed"),
+            ("offline", "sign-in temporarily unavailable"),
             ("signed_in", "A S T R A"),
         ] {
             let home = tempfile::tempdir().unwrap();
@@ -2944,6 +2956,9 @@ mod tests {
             assert!(!visible.contains("not logged in"), "{auth}: {visible}");
             for obsolete in ["Welcome", "Tips", "Status", "skills", "deepseek"] {
                 assert!(!visible.contains(obsolete), "{auth}: {visible}");
+            }
+            if matches!(auth, "unknown" | "offline") {
+                assert!(!visible.contains("/login"), "{auth}: {visible}");
             }
             if auth == "signed_in" {
                 assert!(!visible.contains("logged in"), "{visible}");

@@ -3579,7 +3579,7 @@ mod tests {
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"keys": [{
                     "kty":"RSA", "alg":"RS256", "use":"sig", "kid":"stdio-test",
                     "n":URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()), "e":URL_SAFE_NO_PAD.encode(key.e().to_bytes_be())
-                }]}))).expect(usize::from(transition != "refresh_failure") as u64).mount(&server).await;
+                }]}))).expect(1).mount(&server).await;
             Mock::given(method("POST")).and(path("/realms/moi/protocol/openid-connect/token"))
                 .respond_with(ResponseTemplate::new(if transition == "refresh_failure" {400} else {200})
                     .set_body_json(serde_json::json!({"access_token":rotated,"refresh_token":"synthetic-rotated", "expires_in":900,"token_type":"Bearer"})))
