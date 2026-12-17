@@ -211,11 +211,11 @@ retrieval reaches its limit or a record does not fit the memory budget, a
 volatile context notice tells the model that working memories may be missing
 and can be recalled when relevant, subject to the available context budget.
 If the final prompt budget first causes an omission, the binder adds the
-same notice. It prioritizes the complete notice over saved records. If the
-notice itself cannot fit, the binder skips it. Oversized records following
-the notice are omitted so smaller complete records can still fit. The
-notice does not trigger reads beyond the existing
-retrieval bound or guarantee automatic inclusion. Session restore uses the
+same notice. The binder reserves space for the complete notice if it fits,
+then selects complete records. If none fits after the notice, the binder
+includes a prefix of the highest-ranked working note that can show saved
+text. The notice does not trigger reads beyond the existing retrieval bound
+or guarantee automatic inclusion. Session restore uses the
 canonical conversation without waiting for optional memory. A model-selected
 memory operation can add a tool round trip, and its actual work is subject to
 the configured backend's capacity. Session deletion removes local session data

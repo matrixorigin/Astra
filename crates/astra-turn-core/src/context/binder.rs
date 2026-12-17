@@ -229,21 +229,21 @@ fn render_memory<'a>(
     let mut section = String::new();
     let mut memories = Vec::new();
     let mut omitted = false;
+    let mut notice_only = false;
+    let mut fallback = None;
     for entry in entries {
         let working = entry.source.as_deref() == Some(MemoryEntry::COMPACTION_WORKING);
         let first = section.is_empty();
         let separator = if first { "" } else { "\n\n" };
         let hint = (entry.token_estimate as usize).saturating_mul(BYTES_PER_TOKEN_ESTIMATE);
-        if remaining == 0 || (!first && hint > remaining.saturating_sub(separator.len())) {
+        let can_preview = notice_only && working && fallback.is_none();
+        if remaining == 0
+            || (!first && !can_preview && hint > remaining.saturating_sub(separator.len()))
+        {
             omitted |= working;
             continue;
         }
-        let identity = entry
-            .memory_id
-            .as_deref()
-            .zip(entry.memory_type.as_deref())
-            .filter(|(id, kind)| !id.trim().is_empty() && !kind.trim().is_empty());
-        let marker = match identity {
+        let marker = match memory_identity(entry) {
             Some((id, kind)) => format!("[Memory evidence id={id} type={kind}]\n"),
             None => String::new(),
         };
@@ -254,37 +254,67 @@ fn render_memory<'a>(
         // A partial notice can lose the recall instruction.
         let clipped = admitted.len() != content.len();
         omitted |= working && clipped;
-        if admitted.is_empty() || (clipped && (!first || entry.is_inventory_notice())) {
+        if clipped && (!first || entry.is_inventory_notice()) {
+            // Keep looking for complete notes before spending the residual
+            // budget on a prefix. Never fall back to guidance without a body.
+            if can_preview && admitted.len() > entry.preview_range.start {
+                fallback = Some((entry, marker, admitted));
+            }
             continue;
         }
-        if first {
-            section.push_str(MEMORY_SECTION_HEADER);
+        if admitted.is_empty() {
+            continue;
         }
-        section.push_str(separator);
-        section.push_str(&marker);
-        section.push_str(admitted);
+        append_memory(&mut section, &mut memories, entry, &marker, admitted);
+        notice_only = first && entry.is_inventory_notice();
         remaining = if clipped {
             0
         } else {
             remaining.saturating_sub(separator.len() + hint.max(marker_units + units))
         };
-
-        let preview = &entry.preview_range;
-        if let Some((id, kind)) = identity
-            && let Some(body) = admitted
-                .get(preview.start..preview.end.min(admitted.len()))
-                .filter(|body| !body.is_empty())
-        {
-            memories.push(MemoryInjection {
-                memory_id: id.to_owned(),
-                memory_type: kind.to_owned(),
-                tokens: estimate_text_tokens(body).max(1),
-                relevance_score: entry.relevance_score,
-                content_preview: preview_snippet(body, 100),
-            });
-        }
+    }
+    if notice_only && let Some((entry, marker, admitted)) = fallback {
+        append_memory(&mut section, &mut memories, entry, &marker, admitted);
     }
     (section, memories, omitted)
+}
+
+fn append_memory(
+    section: &mut String,
+    memories: &mut Vec<MemoryInjection>,
+    entry: &MemoryEntry,
+    marker: &str,
+    admitted: &str,
+) {
+    section.push_str(if section.is_empty() {
+        MEMORY_SECTION_HEADER
+    } else {
+        "\n\n"
+    });
+    section.push_str(marker);
+    section.push_str(admitted);
+    let preview = &entry.preview_range;
+    if let Some((id, kind)) = memory_identity(entry)
+        && let Some(body) = admitted
+            .get(preview.start..preview.end.min(admitted.len()))
+            .filter(|body| !body.is_empty())
+    {
+        memories.push(MemoryInjection {
+            memory_id: id.to_owned(),
+            memory_type: kind.to_owned(),
+            tokens: estimate_text_tokens(body).max(1),
+            relevance_score: entry.relevance_score,
+            content_preview: preview_snippet(body, 100),
+        });
+    }
+}
+
+fn memory_identity(entry: &MemoryEntry) -> Option<(&str, &str)> {
+    entry
+        .memory_id
+        .as_deref()
+        .zip(entry.memory_type.as_deref())
+        .filter(|(id, kind)| !id.trim().is_empty() && !kind.trim().is_empty())
 }
 
 fn compare_score_desc(a: f64, b: f64) -> Ordering {
@@ -897,6 +927,67 @@ mod tests {
         assert!(!limited.contains("id=first"));
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].memory_id, "second");
+    }
+
+    #[test]
+    fn fallback_skips_guidance_only_prefixes_and_keeps_the_highest_ranked_excerpt() {
+        let mut fixture = test_sources();
+        let working = |id: &str, score, prefix: &str| {
+            let mut note = MemoryEntry::scored(format!("{prefix}{}", id.repeat(300)), score)
+                .with_source(MemoryEntry::COMPACTION_WORKING)
+                .with_memory_identity(id, "working");
+            note.preview_range.start = prefix.len();
+            note
+        };
+        fixture.external.memory_entries = vec![
+            MemoryEntry::inventory_notice(),
+            working("hidden", 3.0, &"guidance".repeat(40)),
+            working("best", 2.0, "Note: "),
+            working("last", 1.0, ""),
+        ];
+        let (text, notes) = bind_memory(&planned_memory(80), &fixture.context());
+        assert_eq!(text.matches("may be missing").count(), 1);
+        assert!(!text.contains("guidance"));
+        assert!(text.contains("Note: best"));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].memory_id, "best");
+    }
+
+    #[test]
+    fn a_long_working_note_can_grow_out_of_the_adaptive_budget_floor() {
+        use crate::compaction_types::CompactionTier;
+        use crate::context_budget::TokenBudget;
+
+        let mut fixture = test_sources();
+        let body = "猫".repeat(270);
+        let mut note = MemoryEntry::new(format!("Evidence: {body}"))
+            .with_source(MemoryEntry::COMPACTION_WORKING)
+            .with_memory_identity("first", "working");
+        note.preview_range.start = "Evidence: ".len();
+        fixture.external.memory_entries = vec![note];
+        let kind = SectionKind::Memory;
+        fixture.stats.record_section_usage(&[(kind, 80)].into());
+        for _ in 0..8 {
+            let budget = TokenBudget::allocate(
+                100_000,
+                CompactionTier::Normal,
+                &fixture.stats.section_token_history(),
+            )
+            .budget_for(kind);
+            let (section, notes) = bind_memory(&planned_memory(budget), &fixture.context());
+            let used = estimate_text_tokens(&section);
+            assert!(used <= budget);
+            assert_eq!(notes.len(), 1);
+            let (_, excerpt) = section.split_once("Evidence: ").unwrap();
+            assert!(body.starts_with(excerpt));
+            assert_eq!(notes[0].tokens, estimate_text_tokens(excerpt));
+            assert_eq!(section.contains("may be missing"), excerpt != body);
+            if excerpt == body {
+                return;
+            }
+            fixture.stats.record_section_usage(&[(kind, used)].into());
+        }
+        panic!("the notice starved the working note of adaptive budget");
     }
 
     #[test]
