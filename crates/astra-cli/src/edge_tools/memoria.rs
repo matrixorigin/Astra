@@ -3,7 +3,6 @@
 //! Provides HTTP client for storing, retrieving, and managing memories
 //! via the Memoria API, with circuit breaker for resilience.
 
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -11,27 +10,6 @@ use serde_json::{Value, json};
 use super::ToolExecutor;
 
 impl ToolExecutor {
-    fn memoria_record_service_failure(&self) {
-        self.memoria_circuit.record_service_failure();
-    }
-
-    fn memoria_record_service_success(&self) {
-        self.memoria_circuit.record_service_success();
-        if self.memoria_notified_down.swap(false, Ordering::AcqRel) {
-            eprintln!(
-                "  {} Memoria memory service reconnected.",
-                crossterm::style::Stylize::green("✓"),
-            );
-        }
-    }
-
-    /// Returns true while degraded. After the cooldown, one caller receives a
-    /// half-open probe lease so a transient outage cannot disable memory for
-    /// the lifetime of the CLI process.
-    fn memoria_circuit_open(&self) -> bool {
-        self.memoria_circuit.is_open()
-    }
-
     pub(super) async fn memoria_call(&self, op: &str, args: &Value) -> String {
         self.memoria_call_with_timeout(op, args, Duration::from_secs(10))
             .await
@@ -70,18 +48,11 @@ impl ToolExecutor {
             }
         };
 
-        // CLI-specific, process-lived circuit breaker with user notification.
-        if self.memoria_circuit_open() {
-            if !self.memoria_notified_down.swap(true, Ordering::AcqRel) {
-                eprintln!(
-                    "  {} Memoria memory service is temporarily unreachable — calls \
-                     will probe again after a short cooldown. Check /info if it persists.",
-                    crossterm::style::Stylize::yellow("⚠"),
-                );
-            }
+        // The tool result owns user feedback, including during cooldown.
+        if self.memoria_circuit.is_open() {
             return astra_tools::memoria::memory_unavailable(
                 op,
-                "Memory is temporarily unavailable. Please wait before retrying.",
+                "Memory is temporarily unavailable. Retry after a short cooldown. Check /info if it persists.",
             );
         }
 
@@ -97,9 +68,9 @@ impl ToolExecutor {
         // content errors remain visible to the caller without being amplified
         // into a session-wide memory outage.
         if astra_tools::memoria::memory_output_indicates_service_failure(&result) {
-            self.memoria_record_service_failure();
+            self.memoria_circuit.record_service_failure();
         } else if astra_tools::memoria::memory_output_proves_service_reachable(&result) {
-            self.memoria_record_service_success();
+            self.memoria_circuit.record_service_success();
         }
         result
     }
@@ -110,6 +81,23 @@ mod circuit_contract_tests {
     use super::*;
     use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn memory_cooldown_returns_a_failure_without_dispatch() {
+        let server = MockServer::start().await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut executor = ToolExecutor::new(temp.path()).with_cloud(server.uri(), "test-token");
+        executor.memoria_circuit =
+            astra_tools::memoria::MemoryCircuitBreaker::new(1, Duration::from_secs(60));
+        executor.memoria_circuit.record_service_failure();
+        let result = executor
+            .memoria_call("recall", &json!({"query": "summary"}))
+            .await;
+        let receipt: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(receipt["error"]["code"], "memory_service_failure");
+        assert_eq!(receipt["error"]["operation"], "recall");
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 
     #[tokio::test]
     async fn missing_memory_ids_remain_visible_without_poisoning_cli_service_health() {
