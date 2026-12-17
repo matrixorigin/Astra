@@ -257,29 +257,36 @@ fn render_memory<'a>(
         let (admitted, units) = memory_prefix(content, available, required);
         let clipped = admitted.len() < required;
         omitted |= working && clipped;
-        if clipped && (!first || entry.is_inventory_notice()) {
-            // Keep looking for complete notes before spending the residual
-            // budget on a prefix. Never fall back to guidance without a body.
-            if can_preview {
-                // Make room for the ellipsis by backing up at most four ASCII characters.
-                let mut free = available - units;
-                let mut chars = admitted.chars();
-                while free < text_token_units('…')
-                    && let Some(ch) = chars.next_back()
-                {
-                    free += text_token_units(ch);
-                }
-                let excerpt = chars.as_str();
-                if excerpt.len() > entry.preview_range.start {
-                    fallback = Some((entry, marker, excerpt));
-                }
-            }
+        if clipped && !can_preview && (!first || entry.is_inventory_notice()) {
             continue;
         }
+        // A labelled but incomplete record must not look like the full note.
+        // Reserve the ellipsis inside the same budget, outside the source text.
+        let mark_partial = clipped && (can_preview || !marker.is_empty());
+        let admitted = if mark_partial {
+            let mut free = available - units;
+            let mut chars = admitted.chars();
+            while free < text_token_units('…')
+                && let Some(ch) = chars.next_back()
+            {
+                free += text_token_units(ch);
+            }
+            chars.as_str()
+        } else {
+            admitted
+        };
         if admitted.len() <= entry.preview_range.start {
             continue;
         }
+        if clipped && can_preview {
+            // Prefer a complete working note if a later one fits.
+            fallback = Some((entry, marker, admitted));
+            continue;
+        }
         append_memory(&mut section, &mut memories, entry, &marker, admitted);
+        if mark_partial {
+            section.push('…');
+        }
         notice_only = first && entry.is_inventory_notice();
         remaining = if clipped {
             0
@@ -1094,23 +1101,23 @@ mod tests {
     fn bind_memory_truncates_single_oversized_entry_on_utf8_boundary() {
         let mut fixture = test_sources();
         fixture.external.memory_entries = vec![
-            MemoryEntry::scored("ééé", 1.0)
+            MemoryEntry::scored("éééé", 1.0)
                 .with_memory_identity("m", "profile")
                 .with_token_estimate(100),
         ];
         let sources = fixture.context();
 
         let header = "[Memory evidence id=m type=profile]\n";
-        let budget = estimate_text_tokens(&format!("{MEMORY_SECTION_HEADER}{header}éé"));
+        let budget = estimate_text_tokens(&format!("{MEMORY_SECTION_HEADER}{header}éé…"));
         let (content, trace) = bind_memory(&planned_memory(budget), &sources);
         assert_eq!(trace[0].content_preview, "éé");
         assert_eq!(trace[0].tokens, 2);
 
-        assert_eq!(content, format!("{MEMORY_SECTION_HEADER}{header}éé"));
-        fixture.external.memory_entries[0].preview_range = 2..6;
+        assert_eq!(content, format!("{MEMORY_SECTION_HEADER}{header}éé…"));
+        fixture.external.memory_entries[0].preview_range = 2..8;
         let (_, trace) = bind_memory(&planned_memory(budget), &fixture.context());
         assert_eq!(trace[0].content_preview, "é");
-        fixture.external.memory_entries[0].preview_range = 4..6;
+        fixture.external.memory_entries[0].preview_range = 4..8;
         fixture
             .external
             .memory_entries
@@ -1152,6 +1159,7 @@ mod tests {
             fixture.external.memory_entries = vec![entry];
             let (section, notes) = bind_memory(&planned_memory(budget), &fixture.context());
             let (_, admitted) = section.split_once(prefix).unwrap();
+            let admitted = admitted.strip_suffix('…').expect("visible truncation");
             assert!(body.starts_with(admitted));
             assert!(estimate_text_tokens(&section) <= budget, "{unit}");
             assert_eq!(notes[0].tokens, estimate_text_tokens(admitted));

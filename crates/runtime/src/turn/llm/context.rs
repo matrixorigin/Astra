@@ -1115,18 +1115,17 @@ pub(crate) fn assemble_context_pipeline(
     }
     let prompt_memory_count = breakdown.repository_memories.len();
 
-    let (mut system_messages, mut volatile_preamble) = match cache_cap.volatile_placement {
-        VolatilePlacement::MarkerIsolated => {
-            let stable_content: Vec<Value> = pipeline_output
-                .serialized
-                .system_blocks
-                .iter()
-                .filter(|block| block.scope != CacheScope::None)
+    // System blocks are independent sections. Preserve stable bytes and
+    // cache markers while keeping adjacent runtime sections on separate lines.
+    let blocks = &pipeline_output.serialized.system_blocks;
+    let stable = blocks
+        .iter()
+        .filter(|block| block.scope != CacheScope::None);
+    let stable_content = match cache_cap.volatile_placement {
+        VolatilePlacement::MarkerIsolated => Value::Array(
+            stable
                 .map(|block| {
-                    let mut v = json!({
-                        "type": "text",
-                        "text": block.text,
-                    });
+                    let mut v = json!({"type": "text", "text": block.text});
                     if input.cache_cfg.should_annotate()
                         && let Some(ref cc) = block.cache_control
                     {
@@ -1134,53 +1133,37 @@ pub(crate) fn assemble_context_pipeline(
                     }
                     v
                 })
-                .collect();
-            let volatile_text: String = pipeline_output
-                .serialized
-                .system_blocks
-                .iter()
-                .filter(|block| block.scope == CacheScope::None)
-                .map(|block| block.text.as_str())
-                .collect();
-            let system = vec![json!({"role": "system", "content": stable_content})];
-            let preamble = runtime_system_messages_from_text(volatile_text, inject_volatile);
-            (system, preamble)
-        }
-        VolatilePlacement::CurrentUserOnly => {
-            let mut stable_text = String::new();
-            let mut volatile_text = String::new();
-            for block in &pipeline_output.serialized.system_blocks {
-                // Scope separates stable system content from runtime context.
-                // The independent delivery policy decides which runtime classes
-                // are admitted; CurrentUserOnly only selects their wire boundary.
-                // Capability-epoch metadata is already Session-scoped by the planner.
-                if block.scope != CacheScope::None {
-                    stable_text.push_str(&block.text);
-                } else {
-                    volatile_text.push_str(&block.text);
-                }
+                .collect(),
+        ),
+        _ => Value::String(stable.map(|block| block.text.as_str()).collect()),
+    };
+    let mut system_messages = vec![json!({"role": "system", "content": stable_content})];
+    let mut volatile_text = String::new();
+    if inject_volatile {
+        for block in blocks
+            .iter()
+            .filter(|block| block.scope == CacheScope::None && !block.text.is_empty())
+        {
+            if !volatile_text.is_empty()
+                && !volatile_text.ends_with('\n')
+                && !block.text.starts_with('\n')
+            {
+                volatile_text.push('\n');
             }
-            let system = vec![json!({"role": "system", "content": stable_text})];
-            let preamble = volatile_preamble_from_text(volatile_text, inject_volatile);
-            (system, preamble)
+            volatile_text.push_str(&block.text);
         }
-        VolatilePlacement::TailSuffix
-        | VolatilePlacement::TailAfterUser
-        | VolatilePlacement::AppendOnlyUserTail
-        | VolatilePlacement::Free => {
-            let mut stable_text = String::new();
-            let mut volatile_text = String::new();
-            for block in &pipeline_output.serialized.system_blocks {
-                if block.scope == CacheScope::None {
-                    volatile_text.push_str(&block.text);
-                } else {
-                    stable_text.push_str(&block.text);
-                }
-            }
-            let system = vec![json!({"role": "system", "content": stable_text})];
-            let preamble = runtime_system_messages_from_text(volatile_text, inject_volatile);
-            (system, preamble)
-        }
+    }
+    let mut volatile_preamble = if volatile_text.is_empty() {
+        Vec::new()
+    } else if cache_cap.volatile_placement == VolatilePlacement::CurrentUserOnly {
+        vec![json!({
+            "role": "user",
+            "content": crate::turn::wire_assembly::system_reminder_wrapped_text(&volatile_text),
+        })]
+    } else {
+        crate::turn::wire_assembly::runtime_system_context_message(&volatile_text, false)
+            .into_iter()
+            .collect()
     };
     if matches!(
         cache_cap.volatile_placement,
@@ -1261,25 +1244,6 @@ pub(crate) fn assemble_context_pipeline(
             ),
         },
     })
-}
-
-fn volatile_preamble_from_text(text: String, inject: bool) -> Vec<Value> {
-    if !inject || text.is_empty() {
-        return Vec::new();
-    }
-    vec![json!({
-        "role": "user",
-        "content": crate::turn::wire_assembly::system_reminder_wrapped_text(&text),
-    })]
-}
-
-fn runtime_system_messages_from_text(text: String, inject: bool) -> Vec<Value> {
-    if !inject || text.is_empty() {
-        return Vec::new();
-    }
-    crate::turn::wire_assembly::runtime_system_context_message(&text, false)
-        .into_iter()
-        .collect()
 }
 
 fn record_pipeline_abort(
@@ -2968,6 +2932,10 @@ mod context_cache_contract_tests {
                 .map(message_text)
                 .collect::<Vec<_>>()
                 .join("\n");
+            assert!(
+                volatile.lines().any(|line| line == "## User Memories"),
+                "memory needs a separate heading for {provider}"
+            );
             let high = volatile
                 .find("higher value memory")
                 .expect("high-priority recall visible");

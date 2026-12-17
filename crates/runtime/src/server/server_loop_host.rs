@@ -24494,12 +24494,15 @@ mod tests {
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
-    async fn opening_profile_is_optional_scoped_and_read_once() {
+    async fn mock_llm_receives_scoped_opening_memory_once() {
         use crate::server::provider_test_support::{
             ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
             loop_state, server_host_builder,
         };
         use std::sync::atomic::{AtomicUsize, Ordering};
+        const PREFERENCE_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const PREFERENCE: &str = "For release announcements, start with customer impact and timing, \
+            keep background short, and finish with a link to the migration guide.";
         struct ProfilePort {
             url: String,
             grants: AtomicUsize,
@@ -24563,8 +24566,8 @@ mod tests {
                     {"user_id":"provider-fixture-user","memory_id":"pref-2","memory_type":"profile","subject_id":"project:Elsewhere","content":"Foreign preference"},
                     {"user_id":"provider-fixture-user","memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
                     {"user_id":"provider-fixture-user","memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
-                    {"user_id":"provider-fixture-user","memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
-                ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})))
+                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE}
+                ],"next_cursor":PREFERENCE_ID})))
             }
         )).with_state(profiles.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -24625,6 +24628,19 @@ mod tests {
             let breakdown = result.accum.system_prompt_breakdown.as_ref().unwrap();
             assert_eq!(breakdown["memory_admission_recorded"], true);
             let excerpts = breakdown["repository_memories"].as_array().unwrap();
+            if index == 0 {
+                let saved = excerpts
+                    .iter()
+                    .find(|note| note["memory_id"] == PREFERENCE_ID)
+                    .unwrap();
+                // The picker caps its preview. The cost covers the full
+                // delivered note and excludes the optional cursor guidance.
+                assert_eq!(
+                    saved["tokens"],
+                    astra_turn_core::section_types::estimate_text_tokens(PREFERENCE)
+                );
+                assert!(saved["content_preview"].as_str().unwrap().ends_with('…'));
+            }
             assert_eq!(
                 excerpts
                     .iter()
@@ -24648,7 +24664,7 @@ mod tests {
             );
             assert_eq!(messages.contains("More preferences available"), index == 0);
             assert_eq!(
-                messages.contains("Saved project excerpt (Juniper): Audit migrations in pairs."),
+                messages.contains("Saved project (Juniper): Audit migrations in pairs."),
                 matches!(index, 0 | 5..=7)
             );
             assert!(!messages.contains("Foreign preference"));
@@ -24667,7 +24683,7 @@ mod tests {
             );
             assert!(!requests[index].body["tools"].to_string().contains(cue));
             assert_eq!(
-                messages.contains("Astra reviews: check the rollout plan."),
+                messages.contains(&format!("Saved preference: {PREFERENCE}")),
                 index == 0
             );
             assert!(!messages.contains("private-fixture"));

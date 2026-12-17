@@ -208,10 +208,16 @@ No retry runs on later model rounds, continuation turns or recovery.
 Headless runs, delegated agents, Work, manual compaction and providers
 that suppress optional context skip this read.
 
-The context binder budgets the 96-character excerpts outside the stable
-instruction prefix. Treat them as leads. Current instructions win. The
-model can recall by topic or expand an ID when details matter. The client
-stores no copy of the pages.
+Opening notes share a budget of 768 source characters. Each selected note
+gets up to 96 characters first. Spare space can finish notes of up to 280
+characters in page order. Longer records and partial results remain
+excerpts. The context binder budgets labels, IDs, ellipses and note text
+together outside the stable instruction prefix. It marks any further cut
+to a note with an ellipsis.
+
+The model can use relevant saved guidance directly. It can expand an
+excerpt by ID or recall a missing topic if that would affect the answer.
+Current instructions win. The client stores no copy of the pages.
 
 ### Compaction and restore
 
