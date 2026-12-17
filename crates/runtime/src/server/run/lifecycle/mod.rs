@@ -6405,6 +6405,8 @@ pub struct AgenticRunLifecycleService {
     harness_observation_enabled: bool,
     /// Owner-neutral memory transport, bound to the authenticated Session on use.
     memoria_client: Option<Arc<dyn astra_memoria::MemoriaPort>>,
+    /// Only availability is shared across runs. Access is resolved on every read.
+    opening_memory_health: Arc<astra_tools::memoria::OpeningMemoryHealth>,
     /// Shared ToolExecutionService so executors share the same disabled_tool_offers set.
     tool_execution_service: Option<ToolExecutionService>,
     /// Shared persisted-reflection service used by the visible `reflect` tool.
@@ -6537,6 +6539,7 @@ impl AgenticRunLifecycleService {
             #[cfg(feature = "harness")]
             harness_observation_enabled: false,
             memoria_client: None,
+            opening_memory_health: Arc::default(),
             tool_execution_service: None,
             reflect_service: Arc::new(astra_services::UnconfiguredReflectService),
         }
@@ -7637,6 +7640,18 @@ impl AgenticRunLifecycleService {
     }
 
     fn root_permission_mode_from_request(request: &ChatRequestData) -> PermissionMode {
+        if request.edge_executor_id.is_some()
+            && request
+                .context
+                .as_ref()
+                .and_then(|context| {
+                    context.get(astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY)
+                })
+                .and_then(serde_json::Value::as_str)
+                == Some("danger_full_access")
+        {
+            return PermissionMode::DangerFullAccess;
+        }
         match request.interaction_mode {
             Some(RequestedTurnInteractionMode::Deny) => PermissionMode::Deny,
             _ => PermissionMode::Auto,
@@ -13121,9 +13136,7 @@ impl AgenticRunLifecycleService {
         .with_runtime_process_authorization(process_authorization)
         .with_runtime_edge_dispatch_authorization(edge_dispatch_authorization)
         .with_admitted_execution_deadline(execution_deadline);
-        if let Some(memoria_port) = host.memoria_port() {
-            executor = executor.with_memoria_port(memoria_port);
-        }
+        executor = host.bind_session_memory(executor);
         executor = wire_reflect_service_into_executor(executor, &self.reflect_service)
             .with_cancel_token(state.cancellation.token.clone());
         executor = executor.with_capabilities(crate::capabilities::lifecycle_server_capabilities(
@@ -17098,13 +17111,13 @@ impl AgenticRunLifecycleService {
                 false,
                 work_runtime_binding.as_ref(),
             );
-            host.opening_profile_pending = Self::should_load_opening_profile(
+            host.opening_memory = Self::should_load_opening_profile(
                 &request,
                 &request_constraints,
                 reserved_session_turn,
                 prior_context.is_some(),
                 work_runtime_binding.is_some(),
-            );
+            ).then(|| self.opening_memory_health.clone());
             if work_runtime_binding.is_none()
                 && start_identity.as_ref().is_none_or(|identity| {
                     identity.kind() == RunStartIdempotencyKind::ChatAction || identity.is_context_compaction()
@@ -26281,15 +26294,13 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 memoria_base,
                 None,
             )
-            .with_admitted_execution_deadline(config.execution_deadline);
-            executor = executor.with_model_catalog_reader(self.model_catalog_reader.clone());
+            .with_admitted_execution_deadline(config.execution_deadline)
+            .with_model_catalog_reader(self.model_catalog_reader.clone());
+            executor = host.bind_session_memory(executor);
             if let (Some(engine), Some(admission)) =
                 (durable_run_engine.as_ref(), durable_admission.as_ref())
             {
                 executor = executor.with_explain_root(engine.clone(), admission.root_run_id.clone());
-            }
-            if let Some(memoria_port) = host.memoria_port() {
-                executor = executor.with_memoria_port(memoria_port);
             }
             executor = wire_reflect_service_into_executor(executor, &self.reflect_service)
                 .with_capabilities(crate::capabilities::delegated_subrun_capabilities(

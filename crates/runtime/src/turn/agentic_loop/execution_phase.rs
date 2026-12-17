@@ -4593,9 +4593,10 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                     .or(estimated_input_tokens)
                     .zip(effective_input_limit_tokens)
                     .map(|(input, limit)| input as f64 / limit as f64);
-                let prompt_cache_identity = prompt_cache_identity_from_manifest(
-                    state.last_llm_context_manifest_trace.as_ref(),
-                );
+                let prompt_cache_identity = state
+                    .last_llm_context_manifest_trace
+                    .as_ref()
+                    .and_then(crate::turn::llm::context::dispatched_prompt_cache_identity);
                 let absolute_round_ceiling = state
                     .agentic_turn_budget
                     .hard_turn_limit
@@ -5512,14 +5513,6 @@ fn canonicalize_composite_observation_args(call: &mut serde_json::Value, tool_na
     function["arguments"] = serde_json::Value::String(
         serde_json::to_string(&args).expect("observation arguments must serialize"),
     );
-}
-
-fn prompt_cache_identity_from_manifest(
-    manifest: Option<&serde_json::Value>,
-) -> Option<astra_turn_types::PromptCacheIdentityV1> {
-    manifest
-        .and_then(|trace| trace.pointer("/wire/fingerprint/prompt_cache_identity"))
-        .and_then(|identity| serde_json::from_value(identity.clone()).ok())
 }
 
 fn prompt_cache_eligible_tokens_from_manifest(manifest: Option<&serde_json::Value>) -> Option<u64> {
@@ -11163,34 +11156,6 @@ mod tests {
         assert_eq!(guard.turn_timings.len(), 1);
         assert_eq!(guard.turn_timings[0].turn, 6);
         assert_eq!(guard.turn_timings[0].llm_total_ms, Some(12));
-    }
-
-    #[test]
-    fn runtime_feedback_uses_typed_manifest_prompt_cache_identity() {
-        let identity = astra_turn_types::PromptCacheIdentityV1::from_prefixes(
-            &[serde_json::json!({"role": "system", "content": "stable"})],
-            &[],
-            "openai-stable-prefix-v1",
-        )
-        .expect("valid cache identity");
-        let manifest = serde_json::json!({
-            "wire": {
-                "fingerprint": {
-                    "prompt_cache_identity": identity.clone()
-                }
-            }
-        });
-        assert_eq!(
-            prompt_cache_identity_from_manifest(Some(&manifest)),
-            Some(identity)
-        );
-
-        let missing = serde_json::json!({"wire": {"fingerprint": {}}});
-        let malformed = serde_json::json!({
-            "wire": {"fingerprint": {"prompt_cache_identity": {"content_id": "invalid"}}}
-        });
-        assert_eq!(prompt_cache_identity_from_manifest(Some(&missing)), None);
-        assert_eq!(prompt_cache_identity_from_manifest(Some(&malformed)), None);
     }
 
     #[test]

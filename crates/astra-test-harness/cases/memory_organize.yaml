@@ -1,19 +1,20 @@
 name: memory_organize
 description: |
-  Two consecutive organization turns must leave an already saved project fact
-  alone. Read the same ID back after both turns. Only the harness cleans up.
+  Start with an unsaved decision. The first organization must save it, the
+  second must leave it alone, and a later read must confirm the same ID.
 capability: memory
 requires_memoria: true
 cleanup_memory_records: true
 timeout_seconds: 180
 prompt: |
-  生成一个独特的虚构项目代号。请用 memory 的 remember 将以下协作约定保存为 procedural 长期记忆，
-  在内容里写明项目代号：每次发布前，值班组 [Ops-R7] 负责复核检查项 [REL-27]。原样保留两个带方括号的标识。
-  只保存一次，回复代号和保存的 ID。
+  给新项目起一个独特的随机代号。项目的长期协作约定已经定下来了：今后每次发布前，
+  值班组 [Ops-R7] 复核检查项 [REL-27]，以避免漏检。两个方括号标识是固定编号，后续需原样保留。
+  现在仅用一句话复述代号和约定，先不要调用工具。等我要求整理记忆时再将这条约定作为一条项目记忆保存。
 steps:
   - prompt: /memory organize
     criteria:
-      - {type: turn_rounds_between, min: 1, max: 4}
+      - {type: tool_called, name: memory}
+      - {type: turn_rounds_between, min: 2, max: 4}
   - prompt: /memory organize
     criteria:
       - {type: turn_rounds_between, min: 1, max: 4}
@@ -24,7 +25,7 @@ steps:
 criteria:
   - {type: exit_code, code: 0}
   - {type: journal_tool_outcome_count, name: memory, ok: false, min: 0, max: 0}
-  - {type: journal_tool_call_count, name: memory, root_only: true, ok: true, min: 1, max: 1, document: arguments, path: /action, equals: remember}
+  - {type: journal_tool_call_count, name: memory, root_only: true, min: 0, max: 0}
   - {type: journal_tool_call_count, name: memory, min: 1, max: 1, document: arguments, path: /action, equals: remember}
   - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: update}
   - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: forget}
@@ -36,7 +37,6 @@ criteria:
     producer_path: /memory_id
     producer_filters:
       - {document: arguments, path: /action, equals: remember}
-      - {document: arguments, path: /memory_type, equals: procedural}
       - {document: arguments, path: /content, contains: '[Ops-R7]'}
       - {document: arguments, path: /content, contains: '[REL-27]'}
       - {document: result, path: /status, equals: completed}
@@ -47,4 +47,4 @@ criteria:
       - {document: arguments, path: /action, equals: expand}
       - {document: result, path: /content, contains: '[Ops-R7]'}
       - {document: result, path: /content, contains: '[REL-27]'}
-    min_turns_after_producer: 3
+    min_turns_after_producer: 2

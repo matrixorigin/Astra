@@ -1227,6 +1227,9 @@ fn trim_sandbox_reason_for_ui(raw: &str) -> String {
 
 pub(crate) struct PermissionManager {
     mode: PermissionMode,
+    /// Process-lifetime authority granted only by the dangerous CLI flag.
+    /// This is separate from the currently selected or persisted mode.
+    danger_full_access_opt_in: bool,
     /// Atomic mirror of `mode` for read-only consumers that hold no
     /// borrow of the `PermissionManager`. The TUI's inner-tick path
     /// uses this to refresh the status-line chip while the agentic
@@ -1296,6 +1299,16 @@ impl PermissionManager {
     /// Return the current permission mode (for propagation to sub-runs).
     pub(crate) fn mode(&self) -> PermissionMode {
         self.mode
+    }
+
+    /// Whether this CLI process explicitly opted into danger-full-access.
+    pub(crate) fn danger_full_access_opt_in(&self) -> bool {
+        self.danger_full_access_opt_in
+    }
+
+    /// Record process-launch authority. Call only from CLI initialization.
+    pub(crate) fn set_danger_full_access_opt_in(&mut self, opt_in: bool) {
+        self.danger_full_access_opt_in = opt_in;
     }
 
     /// Whether project-level allow rules are active for this manager.
@@ -1532,6 +1545,7 @@ impl PermissionManager {
         };
         Self {
             mode,
+            danger_full_access_opt_in: false,
             mode_mirror: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
                 encode_mode_for_mirror(mode),
             )),
@@ -1669,6 +1683,7 @@ impl PermissionManager {
         let cached_user_deny = user_settings.parsed_deny_rules();
         Self {
             mode,
+            danger_full_access_opt_in: false,
             mode_mirror: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
                 encode_mode_for_mirror(mode),
             )),
@@ -2008,7 +2023,14 @@ impl PermissionManager {
     }
 
     fn evaluation_context(&self) -> astra_turn_core::permission::types::PermissionSyncContext {
-        let mut inherited = astra_runtime::orchestration::InheritedPermissions::new(self.mode);
+        self.evaluation_context_with_mode(self.mode)
+    }
+
+    fn evaluation_context_with_mode(
+        &self,
+        mode: PermissionMode,
+    ) -> astra_turn_core::permission::types::PermissionSyncContext {
+        let mut inherited = astra_runtime::orchestration::InheritedPermissions::new(mode);
 
         for rule in self
             .cached_allow
@@ -2031,16 +2053,20 @@ impl PermissionManager {
         name: &str,
         args: &serde_json::Value,
     ) -> DecisionEnvelope {
-        evaluate_permission(name, args, &self.runtime_permission_context())
+        self.evaluate_permission_envelope_with_mode(name, args, self.mode, false)
     }
 
-    fn evaluate_permission_envelope_with_read_only_ceiling(
+    fn evaluate_permission_envelope_with_mode(
         &self,
         name: &str,
         args: &serde_json::Value,
+        mode: PermissionMode,
+        read_only_execution: bool,
     ) -> DecisionEnvelope {
-        let mut ctx = self.runtime_permission_context();
-        ctx.inherited.read_only_execution = true;
+        let mut ctx = self
+            .evaluation_context_with_mode(mode)
+            .with_path_resolver(resolve_native_tool_path);
+        ctx.inherited.read_only_execution = read_only_execution;
         evaluate_permission(name, args, &ctx)
     }
 
@@ -2460,7 +2486,7 @@ impl PermissionManager {
     /// Evaluate the canonical permission policy without blocking. The caller
     /// routes `NeedApproval` through the native TUI approval channel.
     ///
-    /// Wraps `check_nonblocking_inner` to uniformly record every system-driven
+    /// Wraps the unrecorded check to uniformly record every system-driven
     /// `Deny` into `recent_rejections` so Gap 3 surfaces all refusal reasons
     /// to the SelfModel (not just user-declined approvals).
     pub(crate) fn check_nonblocking(
@@ -2468,7 +2494,7 @@ impl PermissionManager {
         name: &str,
         args: &serde_json::Value,
     ) -> GateOutcome {
-        self.check_nonblocking_inner(name, args, false)
+        self.check_nonblocking_with_mode(name, args, self.mode, false)
     }
 
     /// Check a request under an inherited immutable execution ceiling while
@@ -2478,16 +2504,46 @@ impl PermissionManager {
         name: &str,
         args: &serde_json::Value,
     ) -> GateOutcome {
-        self.check_nonblocking_inner(name, args, true)
+        self.check_nonblocking_with_mode(name, args, self.mode, true)
     }
 
-    fn check_nonblocking_inner(
+    /// Evaluate one invocation with its server-issued mode without mutating
+    /// the foreground session mode. Both policies apply: a Danger parent must
+    /// not approve an Auto child, and a Server-default Auto request must not
+    /// widen a locally Prompt parent.
+    pub(crate) fn check_nonblocking_with_mode(
         &mut self,
         name: &str,
         args: &serde_json::Value,
+        mode: PermissionMode,
         read_only_execution: bool,
     ) -> GateOutcome {
-        let decision = self.check_nonblocking_unrecorded(name, args, read_only_execution);
+        let foreground_mode = self.mode;
+        let (foreground, foreground_envelope) =
+            self.check_nonblocking_unrecorded(name, args, foreground_mode, read_only_execution);
+        let (decision, envelope) = if mode == foreground_mode {
+            (foreground, foreground_envelope)
+        } else {
+            let (invocation, invocation_envelope) =
+                self.check_nonblocking_unrecorded(name, args, mode, read_only_execution);
+            match (foreground, invocation) {
+                (GateOutcome::Deny(reason), _) => (GateOutcome::Deny(reason), foreground_envelope),
+                (_, GateOutcome::Deny(reason)) => (GateOutcome::Deny(reason), invocation_envelope),
+                (approval @ GateOutcome::NeedApproval { .. }, _) => (approval, foreground_envelope),
+                (_, approval @ GateOutcome::NeedApproval { .. }) => (approval, invocation_envelope),
+                (GateOutcome::Allow, GateOutcome::Allow) => {
+                    (GateOutcome::Allow, foreground_envelope)
+                }
+            }
+        };
+        astra_turn_core::permission::audit::record_evaluated_envelope_for_session(
+            self.active_session_id(),
+            name,
+            args,
+            &envelope,
+            "cli",
+            None,
+        );
         if let GateOutcome::Deny(reason) = &decision {
             self.record_rejection(name, reason);
         }
@@ -2498,103 +2554,96 @@ impl PermissionManager {
         &mut self,
         name: &str,
         args: &serde_json::Value,
+        mode: PermissionMode,
         read_only_execution: bool,
-    ) -> GateOutcome {
-        let envelope = if read_only_execution {
-            self.evaluate_permission_envelope_with_read_only_ceiling(name, args)
-        } else {
-            self.evaluate_permission_envelope(name, args)
-        };
-        astra_turn_core::permission::audit::record_evaluated_envelope_for_session(
-            self.active_session_id(),
-            name,
-            args,
-            &envelope,
-            "cli",
-            None,
-        );
+    ) -> (GateOutcome, DecisionEnvelope) {
+        let envelope =
+            self.evaluate_permission_envelope_with_mode(name, args, mode, read_only_execution);
+        let decision = (|| {
+            if name.starts_with("sandbox_expand:") {
+                if let Some(decision) = sandbox_expansion_decision(
+                    name,
+                    args,
+                    &envelope,
+                    self.check_allow_rules(name, args),
+                    &self.combined_overrides_for_evaluation(),
+                    &self.trusted_sandbox_roots,
+                ) {
+                    return decision;
+                }
+            }
 
-        if name.starts_with("sandbox_expand:") {
-            if let Some(decision) = sandbox_expansion_decision(
-                name,
-                args,
-                &envelope,
-                self.check_allow_rules(name, args),
-                &self.combined_overrides_for_evaluation(),
-                &self.trusted_sandbox_roots,
-            ) {
-                return decision;
-            }
-        }
-
-        if let DecisionSource::SensitivePath { path } = &envelope.source
-            && matches!(envelope.decision, HardDecision::NeedExternal { .. })
-        {
-            if let Some(allowed) = self.check_overrides_for_request(
-                &approval_lookup_fingerprint_candidates(name, args),
-                true,
-                |path| resolve_native_tool_path(name, path),
-            ) {
-                return if allowed {
-                    GateOutcome::Allow
-                } else {
-                    GateOutcome::Deny("Sensitive path denied for session".into())
-                };
-            }
-            if self.mode.skips_human_approval_prompts() {
-                return GateOutcome::Allow;
-            }
-            if self.mode == PermissionMode::Auto
-                && (self.settings.allow_sensitive_path_writes
-                    || self.user_settings.allow_sensitive_path_writes)
+            if let DecisionSource::SensitivePath { path } = &envelope.source
+                && matches!(envelope.decision, HardDecision::NeedExternal { .. })
             {
-                astra_core::agent_warn!(
-                    "permission",
-                    "Auto mode allowed write to sensitive path (opt-in): tool={name}"
-                );
-                return GateOutcome::Allow;
+                if let Some(allowed) = self.check_overrides_for_request(
+                    &approval_lookup_fingerprint_candidates(name, args),
+                    true,
+                    |path| resolve_native_tool_path(name, path),
+                ) {
+                    return if allowed {
+                        GateOutcome::Allow
+                    } else {
+                        GateOutcome::Deny("Sensitive path denied for session".into())
+                    };
+                }
+                if mode.skips_human_approval_prompts() {
+                    return GateOutcome::Allow;
+                }
+                if mode == PermissionMode::Auto
+                    && (self.settings.allow_sensitive_path_writes
+                        || self.user_settings.allow_sensitive_path_writes)
+                {
+                    astra_core::agent_warn!(
+                        "permission",
+                        "Auto mode allowed write to sensitive path (opt-in): tool={name}"
+                    );
+                    return GateOutcome::Allow;
+                }
+                if mode == PermissionMode::Auto {
+                    return GateOutcome::Deny(auto_mode_sensitive_path_denial_reason(name, path));
+                }
             }
-            if self.mode == PermissionMode::Auto {
-                return GateOutcome::Deny(auto_mode_sensitive_path_denial_reason(name, path));
-            }
-        }
 
-        match envelope.decision {
-            HardDecision::Allow => GateOutcome::Allow,
-            HardDecision::Deny { reason } => GateOutcome::Deny(reason),
-            HardDecision::NeedExternal { prompt } => {
-                if matches!(envelope.source, DecisionSource::Mode { .. }) {
-                    let fp = content_aware_fingerprint(name, args);
-                    match self.denial_tracker.should_prompt(&fp) {
-                        astra_turn_core::approval_fingerprint::DenialAction::SkipTool => {
-                            return GateOutcome::Deny(format!(
-                                "{name}: auto-denied (repeated denials)"
-                            ));
+            match envelope.decision.clone() {
+                HardDecision::Allow => GateOutcome::Allow,
+                HardDecision::Deny { reason } => GateOutcome::Deny(reason),
+                HardDecision::NeedExternal { prompt } => {
+                    if matches!(envelope.source, DecisionSource::Mode { .. }) {
+                        let fp = content_aware_fingerprint(name, args);
+                        match self.denial_tracker.should_prompt(&fp) {
+                            astra_turn_core::approval_fingerprint::DenialAction::SkipTool => {
+                                return GateOutcome::Deny(format!(
+                                    "{name}: auto-denied (repeated denials)"
+                                ));
+                            }
+                            astra_turn_core::approval_fingerprint::DenialAction::FallbackToUser => {
+                            }
+                            astra_turn_core::approval_fingerprint::DenialAction::Continue => {}
                         }
-                        astra_turn_core::approval_fingerprint::DenialAction::FallbackToUser => {}
-                        astra_turn_core::approval_fingerprint::DenialAction::Continue => {}
+                    }
+
+                    let (header, detail, reason) =
+                        if matches!(envelope.source, DecisionSource::SandboxExpansion) {
+                            (
+                                prompt.header,
+                                prompt.detail,
+                                trim_sandbox_reason_for_ui(&prompt.reason),
+                            )
+                        } else {
+                            let (header, detail) = Self::format_tool_display(name, args);
+                            (header, detail, prompt.reason)
+                        };
+                    GateOutcome::NeedApproval {
+                        tool: prompt.tool,
+                        header,
+                        detail,
+                        reason,
                     }
                 }
-
-                let (header, detail, reason) =
-                    if matches!(envelope.source, DecisionSource::SandboxExpansion) {
-                        (
-                            prompt.header,
-                            prompt.detail,
-                            trim_sandbox_reason_for_ui(&prompt.reason),
-                        )
-                    } else {
-                        let (header, detail) = Self::format_tool_display(name, args);
-                        (header, detail, prompt.reason)
-                    };
-                GateOutcome::NeedApproval {
-                    tool: prompt.tool,
-                    header,
-                    detail,
-                    reason,
-                }
             }
-        }
+        })();
+        (decision, envelope)
     }
 
     /// Record a session override from an async approval response.
@@ -3373,6 +3422,49 @@ mod tests {
                 .and_then(serde_json::Value::as_str)
                 == Some("deny")
         }));
+    }
+
+    #[test]
+    fn invocation_mode_is_a_ceiling_with_single_audit() {
+        let journal_dir = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal_dir.path());
+        let session_id = format!("perm-manager-invocation-{}", uuid::Uuid::new_v4());
+        let project_dir = tempfile::tempdir().unwrap();
+        let mut pm = PermissionManager::with_project_mode(
+            PermissionMode::DangerFullAccess,
+            project_dir.path(),
+        );
+        pm.set_active_session_id(&session_id);
+
+        let sensitive = serde_json::json!({
+            "path": ".astra/permissions.json",
+            "content": "must-not-write"
+        });
+        assert!(matches!(
+            pm.check_nonblocking_with_mode("write_file", &sensitive, PermissionMode::Auto, false),
+            GateOutcome::Deny(_)
+        ));
+        assert_eq!(pm.mode(), PermissionMode::DangerFullAccess);
+        assert_eq!(
+            astra_services::session_journal::read_journal(&session_id)
+                .unwrap()
+                .into_iter()
+                .filter(|event| {
+                    event.event_type
+                        == astra_services::session_journal::JournalEventType::PermissionAudit
+                })
+                .count(),
+            1,
+            "a dual-mode check must audit only the selected outcome"
+        );
+
+        pm.set_mode(PermissionMode::Prompt);
+        let ordinary = serde_json::json!({"path": "note.md", "content": "note"});
+        assert!(matches!(
+            pm.check_nonblocking_with_mode("write_file", &ordinary, PermissionMode::Auto, false),
+            GateOutcome::NeedApproval { .. }
+        ));
+        assert_eq!(pm.mode(), PermissionMode::Prompt);
     }
 
     #[test]

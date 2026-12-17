@@ -72,7 +72,6 @@ pub enum SandboxExpansionError {
     NoSandboxPolicy,
 }
 
-use crossterm::style::Stylize;
 use serde_json::{Value, json};
 
 #[path = "edge_tools/agent_spawning.rs"]
@@ -1396,9 +1395,6 @@ pub struct ToolExecutor {
     budget_pressure: std::sync::Mutex<f64>,
     /// Shared-state circuit breaker for process-lived Memoria availability.
     memoria_circuit: astra_tools::memoria::MemoryCircuitBreaker,
-    /// Whether the user has been notified about Memoria being down.
-    /// Prevents spamming the same warning every turn.
-    memoria_notified_down: std::sync::atomic::AtomicBool,
     /// Canonical executor identity used to attribute memory recalls and their
     /// eventual feedback. Isolated sub-runs use their host-owned identity even
     /// when they intentionally have no durable `AgenticLoopState` run id.
@@ -1419,7 +1415,7 @@ pub struct ToolExecutor {
     pub(crate) bash_progress_sink:
         std::sync::RwLock<Option<std::sync::Arc<crate::cli::chat_stream::ToolProgressSink>>>,
     /// Optional passive LSP sessions (rust-analyzer, typescript-language-server).
-    passive_lsp: passive_lsp::PassiveLspManager,
+    passive_lsp: std::sync::Arc<passive_lsp::PassiveLspManager>,
     /// MCP routing snapshot. Manager and MCP schemas are installed together so
     /// `tool_search(select:mcp__*)` sees the same discovery snapshot as
     /// execution.
@@ -1608,16 +1604,136 @@ impl ToolExecutor {
         mode: crate::cli::permission_manager::PermissionMode,
     ) {
         *astra_core::sync_poison::recover_rwlock_write(&self.permission_mode) = mode;
+        self.default_executor
+            .set_danger_full_access(mode.disables_executor_sandbox());
         let basis = astra_core::sync_poison::recover_mutex_lock(&self.permission_sandbox_basis);
         let Some(basis) = basis.as_ref() else {
             return;
         };
-        let next = basis.skill_policy.clone().or_else(|| {
-            (mode != crate::cli::permission_manager::PermissionMode::Bypass)
-                .then(|| basis.baseline.clone())
-                .flatten()
-        });
+        let next = if mode.disables_executor_sandbox() {
+            None
+        } else {
+            basis.skill_policy.clone().or_else(|| {
+                (mode != crate::cli::permission_manager::PermissionMode::Bypass)
+                    .then(|| basis.baseline.clone())
+                    .flatten()
+            })
+        };
         *astra_core::sync_poison::recover_rwlock_write(&self.sandbox_policy) = next;
+    }
+
+    /// Create an executor whose permission policy belongs to one ledger
+    /// invocation. Shared journals, providers and task ownership are retained,
+    /// while the permission mode, sandbox overlay and delegated Danger flag are
+    /// independent from both the foreground executor and sibling callbacks.
+    pub(crate) fn invocation_scoped(
+        &self,
+        mode: crate::cli::permission_manager::PermissionMode,
+    ) -> Self {
+        let basis =
+            astra_core::sync_poison::recover_mutex_lock(&self.permission_sandbox_basis).clone();
+        let current_policy =
+            astra_core::sync_poison::recover_rwlock_read(&self.sandbox_policy).clone();
+        let scoped_policy = if mode.disables_executor_sandbox() {
+            None
+        } else if let Some(basis) = basis.as_ref() {
+            basis.skill_policy.clone().or_else(|| {
+                (mode != crate::cli::permission_manager::PermissionMode::Bypass)
+                    .then(|| basis.baseline.clone())
+                    .flatten()
+            })
+        } else {
+            // A legacy callback without a retained basis must not turn Auto
+            // into permissive execution merely because its parent is Danger.
+            current_policy.or_else(|| {
+                (mode != crate::cli::permission_manager::PermissionMode::Bypass)
+                    .then(|| SandboxPolicy::for_project(self.effective_project_root()))
+            })
+        };
+        Self {
+            background_tasks: self.background_tasks.clone(),
+            background_tasks_shared: self.background_tasks_shared,
+            project_root: self.project_root.clone(),
+            cloud_base: self.cloud_base.clone(),
+            cloud_token: std::sync::Arc::clone(&self.cloud_token),
+            sandbox_policy: std::sync::RwLock::new(scoped_policy),
+            permission_sandbox_basis: std::sync::Mutex::new(basis),
+            permission_mode: std::sync::RwLock::new(mode),
+            budget_pressure: std::sync::Mutex::new(self.get_budget_pressure()),
+            memoria_circuit: astra_tools::memoria::MemoryCircuitBreaker::default(),
+            memory_attribution_id: self.memory_attribution_id.clone(),
+            file_state: std::sync::Arc::clone(&self.file_state),
+            convergence_tracker: self.convergence_tracker.clone(),
+            convergence_authority: self.convergence_authority.clone(),
+            bash_progress_sink: std::sync::RwLock::new(
+                astra_core::sync_poison::recover_rwlock_read(&self.bash_progress_sink).clone(),
+            ),
+            passive_lsp: std::sync::Arc::clone(&self.passive_lsp),
+            mcp_runtime: std::sync::RwLock::new(
+                astra_core::sync_poison::recover_rwlock_read(&self.mcp_runtime).clone(),
+            ),
+            file_journal: std::sync::Arc::clone(&self.file_journal),
+            database_snapshot_journal: std::sync::Arc::clone(&self.database_snapshot_journal),
+            worktree_owner: std::sync::Arc::clone(&self.worktree_owner),
+            session_state_journal: std::sync::Arc::clone(&self.session_state_journal),
+            journal_turn_index: std::sync::atomic::AtomicU32::new(
+                self.journal_turn_index
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            worktree_session: std::sync::Arc::clone(&self.worktree_session),
+            worktree_transition: std::sync::Arc::clone(&self.worktree_transition),
+            foreground_wait_control: self.foreground_wait_control.clone(),
+            spawn_context: self.spawn_context.clone(),
+            delegation_requires_admission: self.delegation_requires_admission,
+            read_only_execution: self.read_only_execution,
+            parent_model_reasoning: std::sync::Mutex::new(
+                astra_core::sync_poison::recover_mutex_lock(&self.parent_model_reasoning).clone(),
+            ),
+            observability_session: self.observability_session.clone(),
+            introspect_snapshot: std::sync::Arc::clone(&self.introspect_snapshot),
+            active_session_id: std::sync::Mutex::new(
+                astra_core::sync_poison::recover_mutex_lock(&self.active_session_id).clone(),
+            ),
+            current_model: std::sync::RwLock::new(
+                astra_core::sync_poison::recover_rwlock_read(&self.current_model).clone(),
+            ),
+            current_effective_input_budget_tokens: std::sync::RwLock::new(
+                *astra_core::sync_poison::recover_rwlock_read(
+                    &self.current_effective_input_budget_tokens,
+                ),
+            ),
+            current_context_window_tokens: std::sync::RwLock::new(
+                *astra_core::sync_poison::recover_rwlock_read(&self.current_context_window_tokens),
+            ),
+            self_mod_mutation_counter: std::sync::Mutex::new(
+                *astra_core::sync_poison::recover_mutex_lock(&self.self_mod_mutation_counter),
+            ),
+            default_executor: self
+                .default_executor
+                .clone()
+                .with_danger_full_access(mode.disables_executor_sandbox()),
+            cli_local_provider_schemas: std::sync::RwLock::new(
+                astra_core::sync_poison::recover_rwlock_read(&self.cli_local_provider_schemas)
+                    .clone(),
+            ),
+            current_tool_surface: std::sync::RwLock::new(
+                astra_core::sync_poison::recover_rwlock_read(&self.current_tool_surface).clone(),
+            ),
+            plan_mode_authoring_cache: std::sync::Arc::clone(&self.plan_mode_authoring_cache),
+            ask_user_request_tx: std::sync::Mutex::new(
+                astra_core::sync_poison::recover_mutex_lock(&self.ask_user_request_tx).clone(),
+            ),
+            workspace_recovery_prompt: tokio::sync::Mutex::new(None),
+            plan_review_request_tx: std::sync::Mutex::new(
+                astra_core::sync_poison::recover_mutex_lock(&self.plan_review_request_tx).clone(),
+            ),
+            pending_permission_mode_change: std::sync::Mutex::new(
+                *astra_core::sync_poison::recover_mutex_lock(&self.pending_permission_mode_change),
+            ),
+            pending_round_tool_boost: std::sync::Mutex::new(
+                astra_core::sync_poison::recover_mutex_lock(&self.pending_round_tool_boost).clone(),
+            ),
+        }
     }
 
     /// Retain explicitly added directories when bypass mode removes the
@@ -1671,13 +1787,12 @@ impl ToolExecutor {
 
             budget_pressure: std::sync::Mutex::new(0.0),
             memoria_circuit: astra_tools::memoria::MemoryCircuitBreaker::default(),
-            memoria_notified_down: std::sync::atomic::AtomicBool::new(false),
             memory_attribution_id: None,
             file_state: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             convergence_tracker: Default::default(),
             convergence_authority: uuid::Uuid::new_v4().to_string(),
             bash_progress_sink: std::sync::RwLock::new(None),
-            passive_lsp: passive_lsp::PassiveLspManager::new(),
+            passive_lsp: std::sync::Arc::new(passive_lsp::PassiveLspManager::new()),
             mcp_runtime: std::sync::RwLock::new(EdgeMcpRuntimeSnapshot::default()),
             file_journal: std::sync::Arc::new(std::sync::Mutex::new(
                 astra_turn_core::file_edit_journal::FileEditJournal::default(),
@@ -3972,11 +4087,6 @@ impl ToolExecutor {
             .and_then(Value::as_str)
             .unwrap_or("waiting");
 
-        eprintln!(
-            "  {}",
-            format!("💤 Sleeping for {}ms ({})", duration_ms, reason).dim()
-        );
-
         tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
 
         serde_json::json!({
@@ -4403,6 +4513,13 @@ impl ToolExecutor {
         cancel_token: Option<&tokio_util::sync::CancellationToken>,
     ) -> Option<ToolExecutionOutcome> {
         #[cfg(windows)]
+        if let Some(mode) = invocation.executor_permission_mode {
+            let scoped = self.invocation_scoped(mode);
+            let mut invocation = invocation;
+            invocation.executor_permission_mode = None;
+            return scoped.execute_blocking_shell_tool(name, args, invocation, cancel_token);
+        }
+        #[cfg(windows)]
         if name == "powershell" {
             let mut outcome = self.powershell_with_cancel(args, cancel_token, invocation);
             outcome.output = self.finalize_tool_output(outcome.output, name);
@@ -4447,6 +4564,13 @@ impl ToolExecutor {
         invocation: astra_tools::tool_engine::ToolInvocationMetadata<'_>,
         cancel_token: Option<&tokio_util::sync::CancellationToken>,
     ) -> EdgeToolRun {
+        if let Some(mode) = invocation.executor_permission_mode {
+            let scoped = self.invocation_scoped(mode);
+            let mut invocation = invocation;
+            invocation.executor_permission_mode = None;
+            return Box::pin(scoped.execute_run_with_cancel(name, args, invocation, cancel_token))
+                .await;
+        }
         self.execute_run_with_native_interaction(
             name,
             args,
@@ -7463,6 +7587,7 @@ pub(crate) mod tests {
                 admission_source: None,
                 expected_control_epoch: None,
                 command_timeout_cap_ms: None,
+                executor_permission_mode: None,
                 delegation_model_admission: None,
             }
         }
@@ -7654,6 +7779,7 @@ pub(crate) mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
             )

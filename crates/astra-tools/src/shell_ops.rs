@@ -689,6 +689,7 @@ pub fn validate_prepared_bash_command(
         workspace_root,
         sources.as_deref(),
         true,
+        false,
     )
 }
 
@@ -699,6 +700,7 @@ fn validate_bash_launch(
     workspace_root: &Path,
     source_artifacts: Option<&[String]>,
     workspace_write_admitted: bool,
+    danger_full_access: bool,
 ) -> Result<(), ToolResult> {
     #[cfg(unix)]
     let risks = astra_sandbox::analyze_command_risks_with_resolver(command, &|path| {
@@ -706,7 +708,7 @@ fn validate_bash_launch(
     });
     #[cfg(not(unix))]
     let risks = analyze_command_risks_in_workspace_from(command, workdir.path(), workdir.path());
-    {
+    if !danger_full_access {
         let directory = workdir
             .verified_path()
             .map_err(|reason| ToolResult::error(reason).with_execution_not_started())?;
@@ -1003,6 +1005,17 @@ pub fn resolve_bash_workdir(
     args: &Value,
     local_policy: Option<&astra_sandbox::SandboxPolicy>,
 ) -> Result<PreparedBashWorkdir, BashWorkdirError> {
+    resolve_bash_workdir_with_access(workspace_root, args, local_policy, false)
+}
+
+/// Resolve a Bash working directory, optionally disabling path admission after
+/// the explicit danger-full-access mode has already been authorized.
+pub fn resolve_bash_workdir_with_access(
+    workspace_root: &Path,
+    args: &Value,
+    local_policy: Option<&astra_sandbox::SandboxPolicy>,
+    danger_full_access: bool,
+) -> Result<PreparedBashWorkdir, BashWorkdirError> {
     let requested = args
         .get("workdir")
         .map(|value| {
@@ -1039,12 +1052,14 @@ pub fn resolve_bash_workdir(
         )
         .into());
     }
-    validate_bash_workdir_authority(
-        &canonical_root,
-        Path::new(requested),
-        &resolved,
-        local_policy,
-    )?;
+    if !danger_full_access {
+        validate_bash_workdir_authority(
+            &canonical_root,
+            Path::new(requested),
+            &resolved,
+            local_policy,
+        )?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1270,6 +1285,27 @@ pub(crate) async fn execute_bash_with_environment(
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
 ) -> ToolResult {
+    execute_bash_with_environment_with_access(
+        ctx,
+        args,
+        environment,
+        preflight,
+        approval,
+        approved_root,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn execute_bash_with_environment_with_access(
+    ctx: &crate::ToolContext,
+    args: &Value,
+    environment: &[(String, String)],
+    preflight: Option<BashPreflight>,
+    approval: Option<&astra_turn_types::ApprovedBashWrite>,
+    approved_root: Option<&std::fs::File>,
+    danger_full_access: bool,
+) -> ToolResult {
     if args.get("run_in_background").is_some()
         || args.get("ready_check").is_some()
         || args.get("background_ttl").is_some()
@@ -1279,10 +1315,12 @@ pub(crate) async fn execute_bash_with_environment(
                 .to_string(),
         );
     }
-    let workdir = match resolve_bash_workdir(&ctx.workspace_root, args, None) {
-        Ok(workdir) => workdir,
-        Err(error) => return ToolResult::error(error.to_string()),
-    };
+    let workdir =
+        match resolve_bash_workdir_with_access(&ctx.workspace_root, args, None, danger_full_access)
+        {
+            Ok(workdir) => workdir,
+            Err(error) => return ToolResult::error(error.to_string()),
+        };
     execute_bash_with_environment_at_workdir(
         ctx,
         args,
@@ -1291,10 +1329,12 @@ pub(crate) async fn execute_bash_with_environment(
         preflight,
         approval,
         approved_root,
+        danger_full_access,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_bash_with_environment_at_workdir(
     ctx: &crate::ToolContext,
     args: &Value,
@@ -1303,6 +1343,7 @@ pub(crate) async fn execute_bash_with_environment_at_workdir(
     preflight: Option<BashPreflight>,
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
+    danger_full_access: bool,
 ) -> ToolResult {
     let Some(preflight) = preflight else {
         return ToolResult::error(
@@ -1382,6 +1423,7 @@ pub(crate) async fn execute_bash_with_environment_at_workdir(
         preflight,
         approval,
         approved_root,
+        danger_full_access,
     )
     .await;
     attach_bash_workdir_evidence(&mut result, &ctx.workspace_root, workdir, args);
@@ -1510,6 +1552,7 @@ fn validate_approved_bash_write(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_bash_inner(
     ctx: &crate::ToolContext,
     args: &Value,
@@ -1518,6 +1561,7 @@ async fn execute_bash_inner(
     preflight: BashPreflight,
     approval: Option<&astra_turn_types::ApprovedBashWrite>,
     approved_root: Option<&std::fs::File>,
+    danger_full_access: bool,
 ) -> ToolResult {
     let workspace_root = ctx.workspace_root.as_path();
     let command = match args.get("command").and_then(|v| v.as_str()) {
@@ -1562,6 +1606,7 @@ async fn execute_bash_inner(
         workspace_root,
         declared_sources.as_deref(),
         workspace_write_admitted,
+        danger_full_access,
     ) {
         return rejection;
     }
@@ -1581,11 +1626,12 @@ async fn execute_bash_inner(
     // let an inference/store failure prevent an ordinary shell command.
     if source_preimages.is_none() && !explicit_source_artifacts {
         let allow_sources = |paths: &[String]| {
-            preflight(BashPreflightRequest::SourceArtifacts {
-                workspace_root,
-                paths,
-            })
-            .is_none()
+            danger_full_access
+                || preflight(BashPreflightRequest::SourceArtifacts {
+                    workspace_root,
+                    paths,
+                })
+                .is_none()
         };
         let source_filter = &allow_sources as &crate::source_preimage::InferredSourceFilter<'_>;
         #[cfg(unix)]
@@ -1611,7 +1657,12 @@ async fn execute_bash_inner(
             .unwrap_or(None);
         }
     }
-    if let Err(error) = workdir.validate_for_launch(workspace_root, None) {
+    let launch_check = if danger_full_access {
+        workdir.verified_path().map(|_| ())
+    } else {
+        workdir.validate_for_launch(workspace_root, None)
+    };
+    if let Err(error) = launch_check {
         return bash_path_policy_rejection(error).with_execution_not_started();
     }
     if let Some(scope) = approval
@@ -9942,6 +9993,7 @@ mod workdir_tests {
             Some(allow_test_bash_preflight),
             None,
             None,
+            false,
         )
         .await;
 

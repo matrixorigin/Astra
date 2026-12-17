@@ -393,6 +393,7 @@ pub fn build_tool_request_event(
     execution_timeout_ms: u64,
     execution_deadline_unix_ms: u64,
     read_only_execution: bool,
+    executor_permission_mode: astra_turn_types::PermissionMode,
 ) -> Map<String, Value> {
     let edge = build_edge_tool_call_event(tool_call);
     let tool = edge
@@ -438,6 +439,13 @@ pub fn build_tool_request_event(
         (
             "read_only_execution".to_string(),
             Value::Bool(read_only_execution),
+        ),
+        // This policy is captured from the invocation's own permission
+        // context, never from the foreground parent or model arguments.
+        (
+            "executor_permission_mode".to_string(),
+            serde_json::to_value(executor_permission_mode)
+                .unwrap_or_else(|_| Value::String("auto".to_string())),
         ),
         ("tool".to_string(), tool),
         ("args".to_string(), args),
@@ -647,7 +655,14 @@ mod tests {
             ),
         ]);
         let identity = EdgeDispatchIdentity::new("u1", "s1", "r1", "chain1", "call_abc");
-        let ev = build_tool_request_event(&tc, &identity, 300_000, 1_700_000_300_000, false);
+        let ev = build_tool_request_event(
+            &tc,
+            &identity,
+            300_000,
+            1_700_000_300_000,
+            false,
+            astra_turn_types::PermissionMode::Auto,
+        );
         assert_eq!(ev.get("type").and_then(Value::as_str), Some("tool_request"));
         assert_eq!(ev.get("session_id").and_then(Value::as_str), Some("s1"));
         assert_eq!(ev.get("run_id").and_then(Value::as_str), Some("r1"));
@@ -1138,7 +1153,14 @@ mod tests {
             json!({"name": "read_file", "arguments": "{}"}),
         )]);
         let identity = EdgeDispatchIdentity::new("u1", "s1", "r1", "chain1", "call_missing");
-        let ev = build_tool_request_event(&tc, &identity, 300_000, 1_700_000_300_000, false);
+        let ev = build_tool_request_event(
+            &tc,
+            &identity,
+            300_000,
+            1_700_000_300_000,
+            false,
+            astra_turn_types::PermissionMode::Auto,
+        );
         assert_eq!(
             ev.get("request_id").and_then(Value::as_str),
             Some("call_missing")

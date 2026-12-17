@@ -186,9 +186,10 @@ smaller `--limit`; if `--limit 1` still fails, one record exceeds the limit.
 Listing uses the authenticated Astra Server's `/memory/list` endpoint. Upgrade
 the Server when installing the CLI version with this endpoint.
 
-`astra memory search [--type <type>] <query>` finds relevant memories and prints full IDs. A successful
-search may have zero matches. A failed search exits with a nonzero status. Use
-`astra memory show <id>` to inspect a record and
+`astra memory search [--type <type>] <query>` finds relevant memories. A successful
+search may have zero matches. A failed search exits with a nonzero status.
+List and search results keep full IDs and mark shortened previews with `…`.
+Use `astra memory show <id>` to read the full record and
 `astra memory forget <id> --reason <text>` to permanently delete that exact
 record. An absent record or an unconfirmed deletion returns a nonzero exit
 status.
@@ -459,6 +460,7 @@ astra health
 # Chat
 astra chat -m "hello"
 astra chat -m "继续" --session-id <session_id> --model gpt-4o
+astra --dangerously-bypass-approvals-and-sandbox chat -m "hello"
 
 # Sessions
 astra session list [--agent-id AGENT] [--status open] [--limit 20] [--offset 0]
@@ -480,6 +482,27 @@ astra skill list [--limit 50] [--offset 0]
 astra skill show <skill_id> [--version 1.0.0]
 astra skill status [--per-group 50]
 ```
+
+### Approval and sandbox flags
+
+`--dangerously-bypass-approvals-and-sandbox` is an explicit opt-in for the
+local CLI session. It selects `DangerFullAccess`, skipping tool approval prompts
+and disabling executor sandbox restrictions, including sensitive-path guards.
+Use it only when unrestricted local file and command access is intended.
+
+This is broader than `-y`/`--yes` (or `chat --auto-approve`), which skips ordinary
+approval prompts but retains executor sandbox restrictions and hard safety
+denials. The danger flag cannot be combined with an explicit
+`chat --permission-mode`; Astra reports a usage error before creating or
+resuming a session. Remove one option so the requested permission mode is
+unambiguous.
+
+A persisted DangerFullAccess mode does not renew this opt-in across processes.
+Resuming without the danger flag restores that session as `Auto`; pass the flag
+again to resume with DangerFullAccess. This restored-session behavior is
+separate from the explicit `--permission-mode` conflict check. Child agents do
+not inherit a parent's DangerFullAccess: each child invocation keeps its own
+permission mode as a ceiling on both approval and sandbox checks.
 
 Session status, list and cancel commands use the current chat credentials, including `ASTRA_ACCESS_TOKEN`.
 In the workbench, press `Alt+S` with the cursor in the composer or enter

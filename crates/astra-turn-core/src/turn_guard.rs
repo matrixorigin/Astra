@@ -333,10 +333,7 @@ impl TurnGuard {
         let quality = if admitted_control {
             ResultQuality::Success
         } else {
-            match result_quality::classify_result(result_str) {
-                ResultQuality::Error => ResultQuality::Success,
-                other => other,
-            }
+            ResultQuality::from_success(result_str)
         };
         self.record_tool_result_quality_with_kind(tool_name, source_error_kind, quality)
     }

@@ -130,7 +130,7 @@ fn write_atomic_text(
 
 fn append_jsonl_line(
     path: &Path,
-    content: &str,
+    content: impl Into<String>,
     durability: WriteDurability,
 ) -> std::io::Result<()> {
     let Some(dir) = path.parent() else {
@@ -140,8 +140,8 @@ fn append_jsonl_line(
         ));
     };
     std::fs::create_dir_all(dir)?;
+    use astra_services::session_journal::append::{AppendKind, append_locked_jsonl};
     use fs2::FileExt;
-    use std::io::Write;
     let create_attempt = {
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).read(true).append(true);
@@ -170,14 +170,9 @@ fn append_jsonl_line(
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
 
-    // Inspect and append while holding the same cross-process lock. Without
-    // this, two writers can both observe a torn/no-newline tail and interleave
-    // records, corrupting the recovery authority they are trying to publish.
-    let needs_leading_newline = file_needs_trailing_newline_from(&mut file)?;
-    if needs_leading_newline {
-        file.write_all(b"\n")?;
-    }
-    writeln!(file, "{content}")?;
+    let mut line = content.into();
+    line.push('\n');
+    append_locked_jsonl(&mut file, line.as_bytes(), AppendKind::StepEvent)?;
     if matches!(durability, WriteDurability::Durable) {
         file.sync_data()?;
     }
@@ -186,18 +181,6 @@ fn append_jsonl_line(
     }
     FileExt::unlock(&file)?;
     Ok(())
-}
-
-fn file_needs_trailing_newline_from(file: &mut std::fs::File) -> std::io::Result<bool> {
-    let metadata = file.metadata()?;
-    if metadata.len() == 0 {
-        return Ok(false);
-    }
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::End(-1))?;
-    let mut last = [0_u8; 1];
-    file.read_exact(&mut last)?;
-    Ok(last[0] != b'\n')
 }
 
 pub fn owner_session_dir_for(user_id: &str, session_id: &str) -> std::io::Result<PathBuf> {
@@ -1064,7 +1047,7 @@ impl FileBackedEventStore {
             &self.session_id,
             event,
         )?;
-        append_jsonl_line(&path, &json, step_event_write_durability(event))
+        append_jsonl_line(&path, json, step_event_write_durability(event))
     }
 
     /// Confirm the existing event prefix before an execution handoff is committed.
@@ -1338,7 +1321,7 @@ mod tests {
                 barrier.wait();
                 for index in 0..5 {
                     let record = json!({"writer": writer, "index": index}).to_string();
-                    append_jsonl_line(&path, &record, WriteDurability::Durable).unwrap();
+                    append_jsonl_line(&path, record, WriteDurability::Durable).unwrap();
                 }
             }));
         }

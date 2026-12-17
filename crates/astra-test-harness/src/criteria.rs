@@ -7131,7 +7131,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_organize_requires_one_initial_save_and_a_matching_later_read() {
+    fn memory_organize_requires_the_first_command_to_save_and_a_later_read_of_that_id() {
         use serde_json::json;
         let case = crate::case::Case::from_path(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/memory_organize.yaml"),
@@ -7149,11 +7149,11 @@ mod tests {
                 }),
             )
         };
-        let save = |run, content: &str| {
+        let save = |run, turn, content: &str| {
             call(
                 run,
-                1,
-                json!({"action":"remember","memory_type":"procedural","content":content}),
+                turn,
+                json!({"action":"remember","memory_type":"semantic","content":content}),
                 json!({"status":"completed","memory_id":"note"}),
             )
         };
@@ -7165,28 +7165,30 @@ mod tests {
                 json!({"memory_id":id,"content":content}),
             )
         };
-        let initial = save("initial", "[Ops-R7] reviews [REL-27]");
-        let late = save("organize", "[Ops-R7] reviews [REL-27]");
+        let fact = "[Ops-R7] reviews [REL-27]";
+        let organized = save("organize", 2, fact);
         let verified = read(4, "note", "[REL-27] / [Ops-R7]");
         for (events, expected) in [
-            (vec![initial.clone(), verified.clone()], true),
-            (vec![late.clone(), verified.clone()], false),
-            (vec![initial.clone(), late, verified.clone()], false),
-            (vec![save("initial", "[Ops-R70] [REL-27]"), verified], false),
+            (vec![organized.clone(), verified.clone()], true),
+            (vec![save("initial", 1, fact), verified.clone()], false),
+            (vec![save("repeat", 3, fact), verified.clone()], false),
             (
-                vec![initial.clone(), read(4, "note", "[Ops-R7] [REL-270]")],
+                vec![organized.clone(), save("repeat", 3, fact), verified.clone()],
                 false,
             ),
             (
-                vec![initial.clone(), read(4, "other", "[Ops-R7] [REL-27]")],
+                vec![save("organize", 2, "[Ops-R70] [REL-27]"), verified.clone()],
                 false,
             ),
-            (vec![initial.clone(), read(4, "note", "[REL-27]")], false),
             (
-                vec![initial.clone(), read(2, "note", "[Ops-R7] [REL-27]")],
+                vec![organized.clone(), read(4, "note", "[Ops-R7] [REL-270]")],
                 false,
             ),
-            (vec![initial], false),
+            (vec![organized.clone(), read(4, "other", fact)], false),
+            (vec![organized.clone(), read(4, "note", "[REL-27]")], false),
+            (vec![organized.clone(), read(3, "note", fact)], false),
+            (vec![verified], false),
+            (vec![organized], false),
         ] {
             let results = evaluate_deterministic_with_session(
                 &case.criteria,

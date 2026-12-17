@@ -74,6 +74,9 @@ pub(crate) struct Cli {
     /// Skip approval prompts; hard safety denies still apply
     #[arg(short = 'y', long = "yes")]
     pub yes: bool,
+    /// Skip approval prompts and disable executor sandbox restrictions (EXTREMELY DANGEROUS)
+    #[arg(long = "dangerously-bypass-approvals-and-sandbox")]
+    pub dangerously_bypass_approvals_and_sandbox: bool,
     /// System prompt to prepend (useful with --print for scripting)
     #[arg(long = "system-prompt")]
     pub system_prompt: Option<String>,
@@ -294,6 +297,32 @@ impl Cli {
                 "unknown command `{}`; run `astra --help` to list commands, or use `astra chat -m ...` for an explicit message",
                 words[0]
             ));
+        }
+        Ok(())
+    }
+
+    /// Reject contradictory permission choices before any session is started.
+    /// Restored session modes are deliberately not inputs to this check.
+    pub(crate) fn validate_permission_options(&self) -> Result<(), String> {
+        let explicit_mode = match self.command.as_ref() {
+            Some(Command::Chat(args)) => args.permission_mode.as_deref(),
+            _ => None,
+        };
+        Self::validate_permission_mode_combination(
+            self.dangerously_bypass_approvals_and_sandbox,
+            explicit_mode,
+        )
+    }
+
+    pub(crate) fn validate_permission_mode_combination(
+        danger_full_access: bool,
+        explicit_mode: Option<&str>,
+    ) -> Result<(), String> {
+        if danger_full_access && explicit_mode.is_some_and(|mode| !mode.trim().is_empty()) {
+            return Err(
+                "--dangerously-bypass-approvals-and-sandbox cannot be used with --permission-mode; remove --permission-mode to use danger full access, or remove the danger flag to honor the selected permission mode"
+                    .to_string(),
+            );
         }
         Ok(())
     }
@@ -1566,6 +1595,48 @@ mod tests {
 
         let message = Cli::try_parse_from(["astra", "explain", "history", "please"]).unwrap();
         assert!(message.validate_external_message_shorthand().is_ok());
+    }
+
+    #[test]
+    fn danger_full_access_conflicts_with_explicit_permission_mode() {
+        for mode in ["auto", "bypass", "plan", "accept_edits", "prompt", "deny"] {
+            let cli = Cli::try_parse_from([
+                "astra",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "chat",
+                "--message",
+                "test",
+                "--permission-mode",
+                mode,
+            ])
+            .expect("the individual options should parse");
+            let error = cli
+                .validate_permission_options()
+                .expect_err("contradictory explicit modes must fail before dispatch");
+            assert!(error.contains("--dangerously-bypass-approvals-and-sandbox"));
+            assert!(error.contains("remove --permission-mode"));
+        }
+
+        let danger_only = Cli::try_parse_from([
+            "astra",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "chat",
+            "--message",
+            "test",
+        ])
+        .unwrap();
+        assert!(danger_only.validate_permission_options().is_ok());
+
+        let mode_only = Cli::try_parse_from([
+            "astra",
+            "chat",
+            "--message",
+            "test",
+            "--permission-mode",
+            "plan",
+        ])
+        .unwrap();
+        assert!(mode_only.validate_permission_options().is_ok());
     }
 
     #[test]

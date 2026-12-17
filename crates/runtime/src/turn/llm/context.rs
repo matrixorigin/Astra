@@ -310,6 +310,7 @@ impl<'a> ToolSurfacePlan<'a> {
 /// This keeps host-specific source collection outside the shared assembler.
 pub(crate) struct RuntimeSignals<'a> {
     pub edge_profile: &'a Map<String, Value>,
+    request_history: Option<Vec<Value>>,
     pub plan_resume_hint: Option<String>,
     pub extra_stable_sections: &'a [crate::prompts::PromptSection],
     pub extra_volatile_sections: &'a [crate::prompts::PromptSection],
@@ -324,12 +325,18 @@ impl<'a> RuntimeSignals<'a> {
     ) -> Self {
         Self {
             edge_profile,
+            request_history: None,
             plan_resume_hint,
             extra_stable_sections: &[],
             extra_volatile_sections: &[],
             memory_entries: &[],
             memory_provider_source: None,
         }
+    }
+
+    pub(crate) fn with_request_history(mut self, history: Option<Vec<Value>>) -> Self {
+        self.request_history = history;
+        self
     }
 
     pub(crate) fn with_extra_sections(
@@ -594,6 +601,39 @@ pub(crate) fn augment_manifest_trace_with_provider_attempts(
                 .collect(),
         ),
     );
+}
+
+/// Match the same last physical request used for usage accounting. Never
+/// substitute an earlier dispatch or the planned pre-client projection.
+pub(crate) fn dispatched_prompt_cache_identity(
+    trace: &Value,
+) -> Option<astra_turn_types::PromptCacheIdentityV1> {
+    use astra_turn_core::cache_placement::{CacheCapability, CacheProtocol};
+    let attempt = trace.get("provider_request_attempts")?.as_array()?.last()?;
+    if attempt["authority"] != "exact_serialized_provider_body_v1"
+        || attempt["transport_stage"] != "dispatch_started"
+    {
+        return None;
+    }
+    let hashes = &attempt["provider_final_fingerprints"];
+    let capability: CacheCapability =
+        serde_json::from_value(hashes["cache_capability"].clone()).ok()?;
+    let layout = match capability.protocol {
+        CacheProtocol::MarkerExplicit | CacheProtocol::BedrockCachePoint => {
+            "explicit-breakpoints-v1"
+        }
+        CacheProtocol::OpenAiAutoPrefix | CacheProtocol::StrictHistoryMatch => "provider-prefix-v1",
+        CacheProtocol::None => return None,
+    };
+    astra_turn_types::PromptCacheIdentityV1::from_hashes(
+        format!("sha256:{}", hashes["cache_key_system_sha256"].as_str()?),
+        format!(
+            "sha256:{}",
+            hashes["cache_key_tool_schema_sequence_sha256"].as_str()?
+        ),
+        layout,
+    )
+    .ok()
 }
 
 pub(crate) fn clear_manifest_provider_request(trace: &mut Value) {
@@ -889,7 +929,9 @@ pub(crate) fn assemble_context_pipeline(
         ));
     }
 
-    enqueue_active_turn_frame(state, input.user_content);
+    if input.runtime_signals.request_history.is_none() {
+        enqueue_active_turn_frame(state, input.user_content);
+    }
 
     let mut external = build_external_sources(
         input.runtime_signals.edge_profile,
@@ -935,7 +977,11 @@ pub(crate) fn assemble_context_pipeline(
         astra_turn_core::chat_turn_edge_profile::edge_profile_runtime_volatile_injections(
             input.runtime_signals.edge_profile,
         );
-    let mut turn_state = build_turn_state(state, input.user_content);
+    let mut turn_state = build_turn_state(
+        state,
+        input.user_content,
+        input.runtime_signals.request_history,
+    );
     if input.responses_reasoning_history
         == Some(astra_core::model_wire::responses::ReasoningHistory::CurrentTurn)
     {
@@ -5059,16 +5105,21 @@ mod context_cache_contract_tests {
         ] {
             let body = json!({
                 "model": "provider-model",
-                "messages": messages,
+                "messages": [
+                    {"role":"system", "content":format!("final system {attempt}")},
+                    {"role":"user","content":"task"},
+                ],
                 "tools": tools,
                 "max_tokens": max_tokens,
                 "stream": true,
             });
-            let prepared = crate::turn::llm::client::PreparedProviderRequest::from_json(
-                &body,
-                crate::turn::llm::client::LlmProviderProtocol::OpenAiCompatible,
-            )
-            .expect("prepare provider body once");
+            let prepared =
+                crate::turn::llm::client::PreparedProviderRequest::from_json_with_cache_capability(
+                    &body,
+                    crate::turn::llm::client::LlmProviderProtocol::OpenAiCompatible,
+                    Some(astra_turn_core::cache_placement::CacheCapability::for_provider("openai")),
+                )
+                .expect("prepare provider body once");
             let wire = prepared.identity();
             attempts.push(crate::turn::llm::client::ProviderAttemptObservation {
                 measured_input_tokens: None,
@@ -5190,7 +5241,34 @@ mod context_cache_contract_tests {
             "the planned projection remains explicitly distinct from exact body facts"
         );
 
+        let identity = dispatched_prompt_cache_identity(&trace).unwrap();
+        let last = &attempts[1].request.fingerprints;
+        assert_eq!(
+            identity.stable_system_prefix_hash,
+            format!("sha256:{}", last.cache_key_system_sha256)
+        );
+        assert_eq!(
+            identity.stable_tool_prefix_hash,
+            format!("sha256:{}", last.cache_key_tool_schema_sequence_sha256)
+        );
+        assert_eq!(identity.cache_layout, "provider-prefix-v1");
+        assert_ne!(
+            json!(identity),
+            trace["wire"]["fingerprint"]["prompt_cache_identity"]
+        );
+
+        attempts[1].dispatch_started = false;
+        augment_manifest_trace_with_provider_attempts(&mut trace, &attempts, 3);
+        assert!(
+            dispatched_prompt_cache_identity(&trace).is_none(),
+            "no fallback to the first dispatch"
+        );
+        attempts[1].dispatch_started = true;
+        attempts[1].request.fingerprints.cache_capability = None;
+        augment_manifest_trace_with_provider_attempts(&mut trace, &attempts, 3);
+        assert!(dispatched_prompt_cache_identity(&trace).is_none());
         clear_manifest_provider_request(&mut trace);
+        assert!(dispatched_prompt_cache_identity(&trace).is_none());
         assert!(trace.get("request_identity").is_none());
         assert!(trace.get("provider_request_attempts").is_none());
         assert!(trace["wire"].get("projection_authority").is_some());

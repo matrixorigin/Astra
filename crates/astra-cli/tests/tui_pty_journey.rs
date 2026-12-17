@@ -4883,9 +4883,25 @@ async fn memory_organization_uses_one_normal_turn_after_the_active_chat() {
     wait_for_requests(&mut astra, 2);
     let requests = mock.received_requests();
     assert_eq!(requests.len(), 2);
+    let organization = &requests[1];
     assert_eq!(
-        requests[1]["message"],
-        astra_prompts::memory_types::organize_memory_prompt()
+        organization["message"],
+        astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST
+    );
+    assert_eq!(organization["allow_tools"], serde_json::json!(["memory"]));
+    assert_eq!(organization["allow_skills"], serde_json::json!([]));
+    assert_eq!(
+        organization["execution_policy"]["turn_intent"],
+        "fixed_default"
+    );
+    assert_eq!(
+        organization["context"]["edge_profile"]["memory_organization"],
+        true
+    );
+    assert!(
+        requests[0]["context"]["edge_profile"]
+            .get("memory_organization")
+            .is_none()
     );
     mock.release_held_response();
     astra.wait_for_screen("organization completed", UI_TRANSITION_TIMEOUT, |screen| {

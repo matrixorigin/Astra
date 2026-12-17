@@ -178,7 +178,10 @@ system tails, while explicit-marker layouts stop at their protocol-native
 system/tool marker. Every dispatched physical attempt advances this structural
 baseline exactly once by durable request identity; only attempts with provider
 usage contribute hit/miss counts. Pre-dispatch attempts and missing-usage
-terminals never fabricate cache statistics.
+terminals never fabricate cache statistics. Runtime feedback uses the final
+physical attempt's dispatched system and tool cache-key hashes. When the
+final attempt lacks these receipts or a known cache layout, the identity
+stays unknown. The earlier plan still supplies the estimated token budget.
 
 Planned prompt diagnostics identify owner, session, optional execution run,
 turn, round, attempt, and source. A missing run means a session-only diagnostic;

@@ -292,3 +292,85 @@ async fn cancelable_bash_sandbox_denial_is_structured_and_hides_wire_prefix() {
         Some(crate::sandbox_retry::SANDBOX_DENIED_ERROR_KIND)
     );
 }
+
+#[tokio::test]
+async fn auto_invocation_restores_sandbox_without_mutating_parent_danger() {
+    use astra_turn_types::PermissionMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = "ASTRA_TEST_FIXTURE=protected-value\n";
+    std::fs::write(dir.path().join(".env"), fixture).unwrap();
+    let exe = ToolExecutor::new(dir.path());
+    let baseline = exe.sandbox_policy.read().unwrap().clone();
+    *exe.permission_sandbox_basis.lock().unwrap() =
+        Some(crate::edge_tools::PermissionSandboxBasis {
+            baseline,
+            skill_policy: None,
+        });
+    exe.apply_runtime_permission_sandbox(PermissionMode::DangerFullAccess);
+    assert!(exe.sandbox_policy.read().unwrap().is_none());
+
+    let read = exe
+        .execute_with_invocation_metadata(
+            "bash",
+            &serde_json::json!({"command": "cat .env"}),
+            astra_tools::tool_engine::ToolInvocationMetadata {
+                executor_permission_mode: Some(PermissionMode::Auto),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        read.is_error,
+        "Auto child inherited parent Danger: {read:?}"
+    );
+    assert!(!read.output.contains("protected-value"), "{}", read.output);
+    assert_eq!(
+        read.tool_result_fields.as_ref().unwrap()["error_kind"],
+        crate::sandbox_retry::SANDBOX_DENIED_ERROR_KIND
+    );
+
+    let write = exe
+        .execute_with_invocation_metadata(
+            "write_file",
+            &serde_json::json!({"path": ".env", "content": "overwritten\n"}),
+            astra_tools::tool_engine::ToolInvocationMetadata {
+                executor_permission_mode: Some(PermissionMode::Auto),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        write.is_error,
+        "Auto child write unexpectedly ran: {write:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".env")).unwrap(),
+        fixture
+    );
+    assert_eq!(
+        *exe.permission_mode.read().unwrap(),
+        PermissionMode::DangerFullAccess
+    );
+    assert!(exe.sandbox_policy.read().unwrap().is_none());
+
+    let parent = exe
+        .execute_with_invocation_metadata(
+            "bash",
+            &serde_json::json!({"command": "cat .env"}),
+            astra_tools::tool_engine::ToolInvocationMetadata {
+                executor_permission_mode: Some(PermissionMode::DangerFullAccess),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        !parent.is_error,
+        "parent Danger changed after child Auto: {parent:?}"
+    );
+    assert!(
+        parent.output.contains("protected-value"),
+        "{}",
+        parent.output
+    );
+}

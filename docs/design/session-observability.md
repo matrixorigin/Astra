@@ -676,6 +676,23 @@ authority while existing fork records and pins retain history needed by prepared
 or active descendants. Bounded bottom-up cleanup releases those records and
 node-local payloads after the last dependent descendant is removed.
 
+## Local journal write failures
+
+Session and step-event writers hold an exclusive file lock across each JSONL
+append. If a short write is followed by an error such as a full disk, the
+writer rolls back the failed batch under the lock and syncs the repair.
+This lets a buffered writer retry the batch without duplicating records.
+Canonical compare-and-set writes preserve complete records for exact commit
+verification and remove only the unfinished record. A failed durability
+fence does not authorize truncation.
+
+After freeing space, use `astra --resume <session-id>` to continue from the
+last verified conversation. Check for tool effects before repeating an
+interrupted request. If cleanup could not be confirmed or an older journal
+already contains malformed data, preserve the original files for inspection.
+Session writers refuse to append onto an unterminated tail, and local resume
+still requires a complete privacy-boundary check.
+
 ## One-shot local content privacy
 
 `astra --no-journal-content chat ...` (or `ASTRA_JOURNAL_CONTENT_REDACT=1`)

@@ -487,13 +487,18 @@ fn memory_entry_from_value(value: &Value) -> Option<MemoryEntry> {
 }
 
 /// Build TurnState from AgenticLoopState.
-pub(crate) fn build_turn_state(state: &AgenticLoopState, user_content: &str) -> TurnState {
+pub(crate) fn build_turn_state(
+    state: &AgenticLoopState,
+    user_content: &str,
+    request_history: Option<Vec<Value>>,
+) -> TurnState {
+    let messages = request_history.unwrap_or_else(|| state.messages.clone());
     astra_core::history_work::record_serialized_value(
         astra_core::history_work::HistoryWorkSite::RuntimeContextMaterialization,
-        &state.messages,
+        &messages,
     );
     TurnState {
-        messages: state.messages.clone(),
+        messages,
         tool_results: vec![],
         // The host totals are a lifetime billing ledger. Feeding them into
         // context pressure makes a stable request look progressively fuller on
@@ -611,7 +616,7 @@ mod tests {
         state
             .messages
             .push(serde_json::json!({"role": "user", "content": "small current request"}));
-        let ts = build_turn_state(&state, "user message");
+        let ts = build_turn_state(&state, "user message", None);
         assert_eq!(
             ts.tokens.total_input(),
             0,
@@ -1208,7 +1213,7 @@ mod tests {
             "2026-05-25",
             None,
         );
-        let turn = build_turn_state(state, user_content);
+        let turn = build_turn_state(state, user_content, None);
         let external = build_external_sources(edge_profile, state, &["bash"], None, None);
         CompositeInputs {
             statics,

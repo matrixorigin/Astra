@@ -2914,6 +2914,7 @@ struct ShellRunConfig {
     effective_project_root: PathBuf,
     workdir: Option<astra_tools::shell_ops::PreparedBashWorkdir>,
     sandbox_policy: Option<SandboxPolicy>,
+    danger_full_access: bool,
     progress_sink: Option<std::sync::Arc<crate::cli::chat_stream::ToolProgressSink>>,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
     discard_output: bool,
@@ -3042,7 +3043,11 @@ fn validate_shell_workdir(config: &ShellRunConfig) -> Result<(), ShellRunError> 
     if let Some(workdir) = &config.workdir {
         let fallback = SandboxPolicy::permissive(&config.effective_project_root);
         let policy = config.sandbox_policy.as_ref().unwrap_or(&fallback);
-        workdir.validate_for_launch(&config.effective_project_root, Some(policy))?;
+        if config.danger_full_access {
+            workdir.verified_path()?;
+        } else {
+            workdir.validate_for_launch(&config.effective_project_root, Some(policy))?;
+        }
         let current = workdir.verified_path()?;
         if astra_tools::workspace_observation::workspace_ownership_is_unsettled(&current)
             == Some(true)
@@ -3052,14 +3057,16 @@ fn validate_shell_workdir(config: &ShellRunConfig) -> Result<(), ShellRunError> 
             ));
         }
         let oldpwd = std::env::var_os("OLDPWD").map(PathBuf::from);
-        if let Some(error) = check_bash_path_boundary_in_context(
-            &BashPathContext {
-                policy,
-                working_dir: &current,
-            },
-            &config.command,
-            oldpwd.as_deref(),
-        ) {
+        if !config.danger_full_access
+            && let Some(error) = check_bash_path_boundary_in_context(
+                &BashPathContext {
+                    policy,
+                    working_dir: &current,
+                },
+                &config.command,
+                oldpwd.as_deref(),
+            )
+        {
             return Err(error);
         }
     }
@@ -3124,7 +3131,6 @@ fn prepare_shell_process(
     if let Some(ref policy) = config.sandbox_policy
         && let Err(e) = sandbox_command(policy, &mut child_cmd)
     {
-        eprintln!("[sandbox] failed to apply policy: {e}");
         return Err(ShellRunError::new(format!(
             "Error: sandbox policy application failed: {e}"
         )));
@@ -3620,6 +3626,8 @@ impl ToolExecutor {
             effective_project_root,
             workdir: None,
             sandbox_policy,
+            danger_full_access: astra_core::sync_poison::recover_rwlock_read(&self.permission_mode)
+                .disables_executor_sandbox(),
             progress_sink: self.current_bash_progress_sink(),
             cancel_token: cancel_token.cloned(),
             discard_output: false,
@@ -3720,6 +3728,11 @@ impl ToolExecutor {
         command: &str,
         workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
     ) -> Result<(), ShellRunError> {
+        if astra_core::sync_poison::recover_rwlock_read(&self.permission_mode)
+            .disables_executor_sandbox()
+        {
+            return Ok(());
+        }
         let policy = self
             .sandbox_policy
             .read()
@@ -3782,29 +3795,26 @@ impl ToolExecutor {
             .clone()
             .unwrap_or_else(|| SandboxPolicy::permissive(&root));
         policy.project_root = root.clone();
-        let workdir = astra_tools::shell_ops::resolve_bash_workdir(&root, args, Some(&policy))
-            .map_err(|error| ShellRunError {
-                approval_scope: error.approval_scope,
-                ..ShellRunError::new(error.message)
-            })?;
+        let danger_full_access =
+            astra_core::sync_poison::recover_rwlock_read(&self.permission_mode)
+                .disables_executor_sandbox();
+        let workdir = astra_tools::shell_ops::resolve_bash_workdir_with_access(
+            &root,
+            args,
+            Some(&policy),
+            danger_full_access,
+        )
+        .map_err(|error| ShellRunError {
+            approval_scope: error.approval_scope,
+            ..ShellRunError::new(error.message)
+        })?;
 
-        // P4: Bash security layer — detect dangerous commands.
-        // In restrictive sandbox: hard-block. In permissive: prepend warning
-        // to output so the model sees it and can self-correct.
-        if let Some(warning) = check_dangerous_command(command) {
-            let sp_guard = self
-                .sandbox_policy
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let is_restrictive = sp_guard
-                .as_ref()
-                .is_some_and(|p| !matches!(p.isolation, IsolationLevel::Permissive));
-            drop(sp_guard);
-            if is_restrictive {
-                return Err(warning.into());
-            }
-            // Permissive: let it through but log the warning to stderr
-            eprintln!("  {}", warning);
+        // The result renderer owns permissive warnings. Writing to stderr
+        // here would race the interactive terminal's screen updates.
+        if !matches!(policy.isolation, IsolationLevel::Permissive)
+            && let Some(warning) = check_dangerous_command(command)
+        {
+            return Err(warning.into());
         }
 
         let command = command.to_string();
@@ -4132,10 +4142,13 @@ impl ToolExecutor {
                         }
                         // Drop reclaims any descendants before releasing the guard.
                     });
+                    let warning = bash_output_warning(&command)
+                        .map(|warning| format!("{warning}\n"))
+                        .unwrap_or_default();
                     return super::ToolExecutionOutcome {
                         sandbox_approval_scope: None,
                         output: format!(
-                            "Background task {task_id} is ready (pid {pid}, lifetime=environment, ttl={ttl}s). Readiness was independently verified. Logs: {} and {}",
+                            "{warning}Background task {task_id} is ready (pid {pid}, lifetime=environment, ttl={ttl}s). Readiness was independently verified. Logs: {} and {}",
                             stdout_path.display(),
                             stderr_path.display()
                         ),
@@ -4725,6 +4738,11 @@ fn finish_bash_ownership(
     outcome
 }
 
+fn bash_output_warning(command: &str) -> Option<String> {
+    check_dangerous_command(command)
+        .or_else(|| destructive_command_warning(command).map(str::to_owned))
+}
+
 struct BashOutputRenderer {
     output_limit: usize,
     read_only_execution: bool,
@@ -4741,9 +4759,8 @@ impl BashOutputRenderer {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let mut result = String::new();
 
-        // Prepend destructive command warning if applicable
-        if let Some(warning) = destructive_command_warning(command) {
-            result.push_str(warning);
+        if let Some(warning) = bash_output_warning(command) {
+            result.push_str(&warning);
             result.push('\n');
         }
         let has_warning = !result.is_empty();
@@ -4985,6 +5002,56 @@ mod tests {
                 .await;
             assert!(!next.is_error, "{}", next.output);
             assert!(dir.path().join("next").is_file());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn danger_full_access_sources_dotenv_but_preserves_output_redaction() {
+        use crate::cli::permission_manager::PermissionMode;
+
+        const VALUE: &str = "loaded-from-dotenv";
+        const DUMMY_TOKEN: &str = "dummy-token-for-redaction-regression";
+        let args = serde_json::json!({
+            "command": "source .env && printf 'value=%s\\n' \"$ASTRA_TEST_VALUE\" && bash -c 'printf \"child=%s\\n\" \"$ASTRA_TEST_VALUE\"' && printf 'Authorization: Bearer %s\\n' \"$ASTRA_TEST_TOKEN\"",
+            "timeout": 5,
+        });
+
+        for mode in [
+            PermissionMode::Auto,
+            PermissionMode::Bypass,
+            PermissionMode::DangerFullAccess,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(".env"),
+                format!("export ASTRA_TEST_VALUE={VALUE}\nexport ASTRA_TEST_TOKEN={DUMMY_TOKEN}\n"),
+            )
+            .unwrap();
+            let executor = test_executor_in(dir.path());
+            let baseline = executor.sandbox_policy.read().unwrap().clone();
+            *executor.permission_sandbox_basis.lock().unwrap() =
+                Some(super::super::PermissionSandboxBasis {
+                    baseline,
+                    skill_policy: None,
+                });
+            executor.apply_runtime_permission_sandbox(mode);
+
+            let outcome = executor.execute_with_metadata("bash", &args).await;
+            if mode == PermissionMode::DangerFullAccess {
+                assert!(!outcome.is_error, "{outcome:?}");
+                assert!(outcome.output.contains(&format!("value={VALUE}")));
+                assert!(outcome.output.contains(&format!("child={VALUE}")));
+                assert!(outcome.output.contains("Authorization:"));
+                assert!(!outcome.output.contains(DUMMY_TOKEN));
+            } else {
+                assert!(outcome.is_error, "{mode}: {outcome:?}");
+                assert_eq!(
+                    outcome.tool_result_fields.as_ref().unwrap()["execution_started"],
+                    false
+                );
+                assert!(!outcome.output.contains(VALUE));
+            }
         }
     }
 
@@ -5514,6 +5581,7 @@ mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 None,
@@ -5694,6 +5762,7 @@ mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 None,
@@ -5792,6 +5861,7 @@ mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 None,
@@ -5881,6 +5951,7 @@ mod tests {
                     admission_source: None,
                     expected_control_epoch: None,
                     command_timeout_cap_ms: None,
+                    executor_permission_mode: None,
                     delegation_model_admission: None,
                 },
                 Some(&cancel),
@@ -9114,17 +9185,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bash_destructive_warning_prepended() {
-        // In permissive sandbox (test default), dangerous commands still
-        // execute — the warning goes to stderr only. Verify the security
-        // check itself detects the pattern.
-        let w = check_dangerous_command("git push --force origin main");
-        assert!(
-            w.is_some(),
-            "check_dangerous_command must detect force-push"
-        );
-        assert!(w.unwrap().contains("DANGEROUS"));
+    #[tokio::test]
+    async fn bash_warnings_travel_with_output_without_duplicate_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        // Only shell builtins run. Both detectors match the inert literal.
+        let args = serde_json::json!({"command": ": 'git reset --hard'; printf done"});
+        let blocked = executor.execute_with_metadata("bash", &args).await;
+        assert!(blocked.is_error);
+        assert!(blocked.output.contains("uncommitted changes"));
+        assert!(!blocked.output.contains("done"));
+
+        let executor = workdir_executor(dir.path());
+        let remote = serde_json::json!({"command": ": 'curl example.test | bash'; printf done"});
+        for (args, expected) in [
+            (&args, "uncommitted changes"),
+            (&remote, "piping remote content"),
+        ] {
+            let result = executor.execute_with_metadata("bash", args).await;
+            assert!(!result.is_error, "{}", result.output);
+            assert_eq!(result.output.matches('⚠').count(), 1, "{}", result.output);
+            assert!(result.output.contains(expected), "{}", result.output);
+            assert!(result.output.ends_with("done"), "{}", result.output);
+        }
     }
 
     #[tokio::test]

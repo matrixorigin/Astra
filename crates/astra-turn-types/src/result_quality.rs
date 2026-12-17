@@ -22,6 +22,21 @@ pub enum ResultQuality {
 /// This is a general-purpose classifier — it works with any tool's output,
 /// not specific to individual tools.
 pub fn classify_result(result_str: &str) -> ResultQuality {
+    classify(result_str, false)
+}
+
+impl ResultQuality {
+    /// Once execution has confirmed success, a list with zero matches is a
+    /// complete answer. Content that resembles an error is still just data.
+    pub fn from_success(result_str: &str) -> Self {
+        match classify(result_str, true) {
+            Self::Error => Self::Success,
+            other => other,
+        }
+    }
+}
+
+fn classify(result_str: &str, confirmed_success: bool) -> ResultQuality {
     let trimmed = result_str.trim();
 
     // Empty string
@@ -77,9 +92,7 @@ pub fn classify_result(result_str: &str) -> ResultQuality {
         {
             return ResultQuality::Empty;
         }
-        if let Some(arr) = value.as_array()
-            && arr.is_empty()
-        {
+        if !confirmed_success && value.as_array().is_some_and(Vec::is_empty) {
             return ResultQuality::Empty;
         }
         if value.as_str() == Some("") {
@@ -160,6 +173,14 @@ mod tests {
                 ResultQuality::Empty,
                 "input: {input:?}"
             );
+        }
+    }
+
+    #[test]
+    fn confirmed_empty_collections_are_complete_but_pending_results_are_not() {
+        assert_eq!(ResultQuality::from_success(" [ ] "), ResultQuality::Success);
+        for value in ["null", "{}", "", r#"{"status":"pending"}"#] {
+            assert_eq!(ResultQuality::from_success(value), ResultQuality::Empty);
         }
     }
 
