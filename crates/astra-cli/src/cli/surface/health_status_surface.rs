@@ -78,6 +78,13 @@ pub(crate) fn doctor_health_status(body: &str) -> Result<String, String> {
     } else {
         format!("{label} ({})", facts.join(", "))
     };
+    // A healthy API can still report a disabled or unavailable memory service.
+    // This is a service-level signal, not a probe of the caller's consent.
+    if healthy && matches!(report["memoria"].as_str(), Some("disabled" | "unavailable")) {
+        return Err(format!(
+            "{summary}. Memory access is not confirmed; check with the server operator."
+        ));
+    }
     if healthy { Ok(summary) } else { Err(summary) }
 }
 
@@ -112,5 +119,21 @@ mod tests {
         assert!(!api_health_body_is_healthy(r#"{"status":"unhealthy"}"#));
         assert!(!api_health_body_is_healthy(r#"{"database":"connected"}"#));
         assert!(!api_health_body_is_healthy("not-json"));
+    }
+
+    #[test]
+    fn doctor_warns_about_disabled_memory_even_when_server_is_healthy() {
+        for state in ["disabled", "unavailable"] {
+            let body = serde_json::json!({"status": "healthy", "memoria": state});
+            let warning = super::doctor_health_status(&body.to_string()).unwrap_err();
+            assert!(warning.contains(&format!("Memoria: {state}")));
+            assert!(warning.contains("Memory access"));
+        }
+        for healthy in [
+            r#"{"status":"ok"}"#,
+            r#"{"status":"healthy","memoria":"connected"}"#,
+        ] {
+            assert!(super::doctor_health_status(healthy).is_ok());
+        }
     }
 }
