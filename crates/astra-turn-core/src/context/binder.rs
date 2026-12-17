@@ -231,7 +231,10 @@ fn render_memory<'a>(
     let mut omitted = false;
     let mut notice_only = false;
     let mut fallback = None;
+    let mut cursor_hint = None;
+    let mut profiles = 0;
     for entry in entries {
+        profiles += usize::from(entry.memory_type.as_deref() == Some("profile"));
         let working = entry.source.as_deref() == Some(MemoryEntry::COMPACTION_WORKING);
         let first = section.is_empty();
         let separator = if first { "" } else { "\n\n" };
@@ -248,14 +251,16 @@ fn render_memory<'a>(
         let available = remaining.saturating_sub(separator.len() + marker_units);
         let content = entry.content.trim();
         // A working excerpt's truncation mark belongs to the evidence.
-        // Opening cursor guidance is optional but must be admitted whole.
-        let required = if working {
-            content.len()
+        // Opening pagination guidance has lower priority than every note.
+        let (body, hint) = if working {
+            (content, "")
         } else {
-            entry.preview_range.end
+            content
+                .split_at_checked(entry.preview_range.end)
+                .unwrap_or((content, ""))
         };
-        let (admitted, units) = memory_prefix(content, available, required);
-        let clipped = admitted.len() < required;
+        let (admitted, units) = memory_prefix(body, available);
+        let clipped = admitted.len() < body.len();
         omitted |= working && clipped;
         if clipped && !can_preview && (!first || entry.is_inventory_notice()) {
             continue;
@@ -286,6 +291,8 @@ fn render_memory<'a>(
         append_memory(&mut section, &mut memories, entry, &marker, admitted);
         if mark_partial {
             section.push('…');
+        } else if !hint.is_empty() {
+            cursor_hint = Some((section.len(), hint));
         }
         notice_only = first && entry.is_inventory_notice();
         remaining = if clipped {
@@ -297,6 +304,18 @@ fn render_memory<'a>(
     if notice_only && let Some((entry, marker, admitted)) = fallback {
         append_memory(&mut section, &mut memories, entry, &marker, admitted);
         section.push('…');
+    }
+    // Ranking can place the last profile on the page before an omitted one.
+    // Its exclusive cursor would skip that unseen preference.
+    if let Some((offset, hint)) = cursor_hint
+        && memories
+            .iter()
+            .filter(|m| m.memory_type == "profile")
+            .count()
+            == profiles
+        && hint.chars().map(text_token_units).sum::<usize>() <= remaining
+    {
+        section.insert_str(offset, hint);
     }
     (section, memories, omitted)
 }
@@ -344,20 +363,9 @@ fn compare_score_desc(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }
 
-fn memory_prefix(content: &str, budget: usize, required: usize) -> (&str, usize) {
+fn memory_prefix(content: &str, budget: usize) -> (&str, usize) {
     let mut used = 0;
     for (offset, ch) in content.char_indices() {
-        if offset == required {
-            let suffix = content[offset..]
-                .chars()
-                .map(text_token_units)
-                .sum::<usize>();
-            return if suffix <= budget - used {
-                (content, used + suffix)
-            } else {
-                (&content[..offset], used)
-            };
-        }
         let cost = text_token_units(ch);
         if cost > budget - used {
             return (&content[..offset], used);
@@ -1128,22 +1136,31 @@ mod tests {
     }
 
     #[test]
-    fn partial_cursor_guidance_does_not_displace_a_complete_note() {
+    fn profile_cursor_only_follows_a_complete_page_and_never_displaces_notes() {
         let mut fixture = test_sources();
         let body = "Prefer concise answers.";
-        let guidance = "More preferences available. Use this ID as the profile cursor or recall a specific topic.";
-        let mut entry = MemoryEntry::scored(format!("{body}\n{guidance}"), 1.0)
-            .with_memory_identity("p", "profile");
-        entry.preview_range.end = body.len();
-        fixture.external.memory_entries = vec![entry, MemoryEntry::new("next note")];
-        let (section, trace) = bind_memory(&planned_memory(28), &fixture.context());
-        assert!(
-            section.ends_with(&format!("{body}\n\nnext note")),
-            "{section}"
-        );
-        assert_eq!(trace[0].content_preview, body);
-        let (full, _) = bind_memory(&planned_memory(100), &fixture.context());
-        assert!(full.contains(guidance));
+        let hint = "\nMore preferences available. Use this ID as the profile cursor.";
+        // The last record in page order ranks first in the final prompt.
+        let mut last = MemoryEntry::scored(format!("{body}{hint}"), 1.0)
+            .with_memory_identity("last", "profile");
+        last.preview_range.end = body.len();
+        let earlier = MemoryEntry::new("Earlier preference. ".repeat(6))
+            .with_memory_identity("earlier", "profile");
+        fixture.external.memory_entries = vec![earlier, last];
+        let bind = |tokens| bind_memory(&planned_memory(tokens), &fixture.context());
+        let (full, notes) = bind(256);
+        assert!(full.contains(&format!("{body}{hint}")));
+        assert_eq!(notes[0].content_preview, body);
+
+        let without_hint = full.replace(hint, "");
+        let (tight, notes) = bind(estimate_text_tokens(&without_hint));
+        assert_eq!(tight, without_hint);
+        assert_eq!(notes.len(), 2);
+
+        let first_only = full.split_once("\n\n").unwrap().0;
+        let (partial, notes) = bind(estimate_text_tokens(first_only));
+        assert_eq!(partial, first_only.trim_end_matches(hint));
+        assert_eq!(notes.len(), 1);
     }
 
     #[test]

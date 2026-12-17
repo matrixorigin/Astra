@@ -304,8 +304,9 @@ reads, a continuation cursor must be a 32-digit hexadecimal ID matching
 the final record. Memoria returns IDs in descending order, so each new cursor
 must be strictly smaller than the previous one. An inconsistent page cannot
 offer another page or a deletion action.
-Opening hints use the last displayed profile ID for continuation when more
-records are available and that ID is a valid cursor. Neither path
+Opening hints offer the last profile ID as a cursor only when more records
+are available, the ID is valid, and the selected preferences and the complete
+hint all fit in the prompt. A cursor must not skip a preference omitted by ranking. Neither path
 follows a cursor automatically. For a known topic use typed recall with the
 project and topic in the query, then expand the relevant IDs. Project names
 guide relevance within the account and do not enforce repository isolation. Passing a query to `profile`
