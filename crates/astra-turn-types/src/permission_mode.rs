@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// CLI-owned root executor mode carried inside Edge admission context.
+/// Server-side callers without an Edge binding must not use this hint.
+pub const EXECUTOR_PERMISSION_MODE_CONTEXT_KEY: &str = "__astra_executor_permission_mode";
+
 // ─── Permission Mode ────────────────────────────────────────────────────────
 
 /// Permission mode controls how tool approval decisions are handled.

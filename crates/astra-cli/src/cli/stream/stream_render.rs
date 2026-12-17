@@ -6910,6 +6910,17 @@ impl CliSseEdgeHost<'_> {
                 let request_id = req.request_id.clone();
                 let run_id = req.run_id.clone();
                 let turn_chain_id = req.turn_chain_id.clone();
+                let executor_permission_mode = if req.executor_permission_mode
+                    == crate::cli::permission_manager::PermissionMode::DangerFullAccess
+                    && !self
+                        .perm_manager
+                        .as_deref()
+                        .is_some_and(|manager| manager.danger_full_access_opt_in())
+                {
+                    crate::cli::permission_manager::PermissionMode::Bypass
+                } else {
+                    req.executor_permission_mode
+                };
                 let deadline_at = self
                     .tool_result_identities
                     .get(&req.request_id)
@@ -6937,6 +6948,7 @@ impl CliSseEdgeHost<'_> {
                         turn_chain_id: Some(&turn_chain_id),
                         tool_call_id: Some(&request_id),
                         command_timeout_cap_ms,
+                        executor_permission_mode: Some(executor_permission_mode),
                         admission_source: Some(
                             astra_tools::tool_engine::ToolInvocationAdmissionSource::Policy,
                         ),
@@ -22574,6 +22586,71 @@ mod tests {
             assert_eq!(parent.output.contains("parent-danger-ok"), opt_in);
             assert_eq!(mirror.current(), expected, "parent mode changed");
         }
+    }
+
+    #[tokio::test]
+    async fn danger_parent_caps_parallel_child_reads() {
+        use crate::cli::permission_manager::PermissionMode;
+
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join(".env"),
+            "ASTRA_TEST_FIXTURE=protected-value\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.path().join("visible.txt"), "visible-ok\n").unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let baseline = host.executor.sandbox_policy.read().unwrap().clone();
+        *host.executor.permission_sandbox_basis.lock().unwrap() =
+            Some(crate::edge_tools::PermissionSandboxBasis {
+                baseline,
+                skill_policy: None,
+            });
+        host.executor.set_active_session_id("permission-session");
+        let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+            false,
+            workspace.path(),
+        );
+        manager.set_danger_full_access_opt_in(true);
+        manager.set_mode(PermissionMode::DangerFullAccess);
+        let mirror = manager.mode_mirror_handle();
+        host.perm_manager = Some(&mut manager);
+        host.last_bound_run_id = Some("permission-run".into());
+        host.on_accepted_sse_event(&serde_json::json!({
+            "type": "permission_mode_applied",
+            "session_id": "permission-session",
+            "run_id": "permission-run",
+            "request_id": "mode-parent-danger",
+            "mode": "danger_full_access",
+            "revision": 2,
+            "round_index": 2,
+            "owner_generation": 1
+        }))
+        .await
+        .unwrap();
+
+        let mut protected = parallel_batch_request(
+            "child",
+            "auto-read-env",
+            "read_file",
+            serde_json::json!({"path": ".env"}),
+        );
+        protected.executor_permission_mode = PermissionMode::Auto;
+        let mut visible = parallel_batch_request(
+            "child",
+            "auto-read-visible",
+            "read_file",
+            serde_json::json!({"path": "visible.txt"}),
+        );
+        visible.executor_permission_mode = PermissionMode::Auto;
+        let results = host.execute_tools_batch(vec![protected, visible]).await;
+
+        assert_ne!(results[0].status, "completed", "{:?}", results[0]);
+        assert!(!results[0].output.contains("protected-value"));
+        assert_eq!(results[1].status, "completed", "{:?}", results[1]);
+        assert!(results[1].output.contains("visible-ok"));
+        assert_eq!(mirror.current(), PermissionMode::DangerFullAccess);
     }
 
     #[tokio::test]

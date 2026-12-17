@@ -16093,6 +16093,32 @@ fn server_root_permissions_default_to_auto_for_server_approval_gate() {
 }
 
 #[test]
+fn server_root_permissions_accept_danger_only_for_edge_admission() {
+    let mut request = test_request("run the local skill");
+    request.interaction_mode = Some(RequestedTurnInteractionMode::Auto);
+    request.context = Some(serde_json::Map::from_iter([(
+        astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY.to_string(),
+        serde_json::Value::String("danger_full_access".to_string()),
+    )]));
+    let constraints = RequestConstraints::default();
+
+    let server_local = AgenticRunLifecycleService::inherited_permissions_from_request(
+        &request,
+        &constraints,
+        None,
+    );
+    assert_eq!(server_local.mode, PermissionMode::Auto);
+
+    request.edge_executor_id = Some("edge-cli".to_string());
+    let edge = AgenticRunLifecycleService::inherited_permissions_from_request(
+        &request,
+        &constraints,
+        None,
+    );
+    assert_eq!(edge.mode, PermissionMode::DangerFullAccess);
+}
+
+#[test]
 fn server_root_permissions_map_deny_and_preserve_tool_allowlist() {
     let mut request = test_request("no tools");
     request.interaction_mode = Some(RequestedTurnInteractionMode::Deny);

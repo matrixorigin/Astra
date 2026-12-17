@@ -514,14 +514,16 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
         }
     }
     if let Some(mut extra) = source.remove("context")
-        && let Some(value) = extra.as_object_mut().and_then(|context| {
-            context.remove(astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY)
-        })
+        && let Some(extra) = extra.as_object_mut()
     {
-        context.insert(
-            astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY.to_string(),
-            value,
-        );
+        for key in [
+            astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY,
+            astra_turn_types::DELEGATED_MODEL_REQUIREMENTS_CONTEXT_KEY,
+        ] {
+            if let Some(value) = extra.remove(key) {
+                context.insert(key.to_string(), value);
+            }
+        }
     }
 
     let mut request = serde_json::Map::from_iter([
@@ -671,6 +673,63 @@ pub(super) fn is_runtime_reconciliation_turn(
             .any(|text| !text.trim().is_empty())
 }
 
+fn attach_root_executor_permission_mode(payload: &mut Value, danger_full_access: bool) {
+    if danger_full_access {
+        payload["context"][astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY] =
+            json!("danger_full_access");
+    }
+}
+
+#[cfg(test)]
+mod root_executor_permission_mode_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_root_danger_survives_admission_only_with_local_opt_in() {
+        let workspace = tempfile::tempdir().unwrap();
+        let payload = || {
+            json!({
+                "model_selection": {"offering_id": "test-model"},
+                "capabilities": [],
+                "edge_executor_id": "edge-test",
+                "edge_profile": {
+                    "cwd": workspace.path().to_string_lossy(),
+                    "display_name": "test"
+                },
+                "interaction_mode": "auto"
+            })
+        };
+
+        let mut without_opt_in = payload();
+        attach_root_executor_permission_mode(&mut without_opt_in, false);
+        let without_opt_in = server_loop_admission_payload_with_execution_time_budget(
+            without_opt_in,
+            "run the local skill",
+            false,
+            None,
+        )
+        .unwrap();
+        assert!(
+            without_opt_in["context"][astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY]
+                .is_null()
+        );
+
+        let mut with_opt_in = payload();
+        attach_root_executor_permission_mode(&mut with_opt_in, true);
+        let with_opt_in = server_loop_admission_payload_with_execution_time_budget(
+            with_opt_in,
+            "run the local skill",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            with_opt_in["context"][astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY],
+            "danger_full_access"
+        );
+    }
+}
+
 async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedChatTurnPayload {
     let timing = ctx.timing_phases;
     let mut mark = Instant::now();
@@ -755,6 +814,11 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         ),
         "thinking": thinking_config.to_payload_value(),
     });
+    attach_root_executor_permission_mode(
+        &mut payload,
+        ctx.cli_context
+            .is_some_and(|context| context.danger_full_access),
+    );
     payload["edge_profile"]
         [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RUNTIME_STABLE_TEXTS] =
         json!([crate::cli::mcp_config::MCP_SETUP_GUIDANCE]);

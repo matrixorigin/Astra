@@ -7637,6 +7637,18 @@ impl AgenticRunLifecycleService {
     }
 
     fn root_permission_mode_from_request(request: &ChatRequestData) -> PermissionMode {
+        if request.edge_executor_id.is_some()
+            && request
+                .context
+                .as_ref()
+                .and_then(|context| {
+                    context.get(astra_turn_types::EXECUTOR_PERMISSION_MODE_CONTEXT_KEY)
+                })
+                .and_then(serde_json::Value::as_str)
+                == Some("danger_full_access")
+        {
+            return PermissionMode::DangerFullAccess;
+        }
         match request.interaction_mode {
             Some(RequestedTurnInteractionMode::Deny) => PermissionMode::Deny,
             _ => PermissionMode::Auto,
