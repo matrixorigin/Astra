@@ -3280,6 +3280,19 @@ fn resolve_llm_model_for_turn(
     })
 }
 
+pub(crate) fn summary_client_for_admitted_execution(
+    execution: &astra_services::AdmittedModelExecution,
+    max_output_tokens: usize,
+    authority: crate::turn::llm::durable::DurableInferenceRunAuthority,
+) -> Result<RuntimeSummaryClient, String> {
+    let config = resolve_llm_model_for_turn(None, Some(execution))?;
+    Ok(RuntimeSummaryClient::new(
+        config.execution_route(),
+        max_output_tokens,
+        authority,
+    ))
+}
+
 /// Build the self-contained canonical continuation saved at a real handoff.
 /// Normal provider rounds have no durable WAL head or chain to maintain.
 fn build_handoff_continuation(

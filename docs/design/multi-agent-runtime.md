@@ -172,8 +172,10 @@ fixed name is resolved once using the parent's authorized catalog and the
 same selector admission used by dynamic children.
 Name resolution uses the first child's execution deadline and stops on parent
 cancellation. Sequential stages after the first receive their own budgets.
-Task-scoped requirements need a validated scope binding from agent or fanout
-tool admission. The HTTP pattern route rejects unbound scopes before creating
+Task-scoped requirements need a validated scope binding. The HTTP route uses
+the live parent's authorized model to match inherited human scope evidence to
+the actual pattern tasks. Every matched slot gets its applicable model and
+reasoning controls. An unresolved judgment stops the pattern before creating
 children.
 
 Delegated agents do not inherit unlimited authority. Capabilities are bounded

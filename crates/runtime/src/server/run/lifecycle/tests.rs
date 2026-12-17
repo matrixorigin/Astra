@@ -43181,7 +43181,204 @@ async fn exercise_pattern_delegation_parent_model_requirements(
     );
 }
 
+#[test]
+fn http_pattern_delegation_projects_scoped_models_to_matching_fork_slots() {
+    let runtime =
+        astra_core::process_runtime::build_process_runtime().expect("production process runtime");
+    runtime
+        .block_on(runtime.spawn(exercise_pattern_delegation_scoped_models()))
+        .expect("delegation task must not panic");
+}
+
+async fn exercise_pattern_delegation_scoped_models() {
+    use crate::server::provider_test_support::{ProviderGateway, ProviderResponse, ProviderScript};
+    use astra_services::coordination::{AggregationStrategy, CoordinationPattern};
+    use astra_turn_types::{
+        DelegationIntentRequirement, DelegationIntentRequirements,
+        DelegationRequirementPropagation, DelegationRequirementStrength,
+        DelegationUserRequirementSource, ModelSelector, RequestedModelPolicy,
+    };
+
+    const MATCHING_TASK: &str = "Review the execution plan";
+    const OTHER_TASK: &str = "Summarize the data";
+    let model_reply = |text: &str| {
+        ProviderResponse::OpenAi(json!({
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}
+        }))
+    };
+    let llm = ProviderGateway::start(vec![
+        ProviderScript::new(
+            "scope judgment receives exactly the real fork slots",
+            |request| {
+                request.body["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|message| message["content"].as_str())
+                    .filter_map(|content| serde_json::from_str::<Value>(content).ok())
+                    .any(|brief| {
+                        brief["slots"][0]["prompt"] == MATCHING_TASK
+                            && brief["slots"][1]["prompt"] == OTHER_TASK
+                            && brief["scopes"][0]["requirement_id"] == "review-model"
+                    })
+            },
+            vec![model_reply(
+                &json!({
+                    "assignments":[{"requirement_id":"review-model","slot_indices":[0]}],
+                    "unresolved":[]
+                })
+                .to_string(),
+            )],
+        ),
+        ProviderScript::new(
+            "fork child runs",
+            |request| {
+                request.path == "/v1/chat/completions"
+                    && !request.body["messages"]
+                        .to_string()
+                        .contains("human_scope_evidence")
+            },
+            vec![model_reply("done"), model_reply("done")],
+        ),
+    ])
+    .await;
+    let root = "pattern-parent-scoped-model";
+    let mut fixture = test_service_with_store(Arc::new(
+        InMemoryRunStateStore::new()
+            .with_execution_owner("pattern-test-owner", Duration::from_secs(60)),
+    ));
+    // This fixture exercises the run lease and model-only children. It has no
+    // provider tool invocation to admit through a database ledger.
+    fixture.invocation_ledger = Some(
+        crate::server::tool_invocation_runtime::RuntimeToolInvocationLedger::new_with_owner(
+            None, None,
+        ),
+    );
+    fixture.invocation_composition_error = None;
+    let (service, router) = test_pattern_delegation_with_service(
+        fixture,
+        ActiveTestModelService {
+            additional_catalog_offering: Some(PATTERN_CHILD_OFFERING),
+            ..ActiveTestModelService::new(format!("{}/v1", llm.base_url))
+        },
+        root,
+        ExecutorBinding::server_control_plane(),
+        RequestedTurnInteractionMode::Headless,
+    )
+    .await;
+    let entry = service
+        .server_agent_spawner_for_session("test-user", "session-1")
+        .await;
+    let mut context = test_spawn_runtime_context(root, "test-user");
+    context.spawner = Arc::downgrade(&entry.spawner);
+    context.admitted_model_execution = Some(
+        ActiveTestModelService::new(format!("{}/v1", llm.base_url))
+            .admit_model_offering("test-user".into(), "model-test-model".into())
+            .await
+            .unwrap(),
+    );
+    let policy = RequestedModelPolicy::Fixed {
+        selector: ModelSelector::OfferingId {
+            offering_id: PATTERN_CHILD_OFFERING.into(),
+        },
+    };
+    context.request_constraints.delegated_model_requirements =
+        DelegationIntentRequirements::Requirements {
+            source: DelegationUserRequirementSource {
+                user_id: "test-user".into(),
+                session_id: "session-1".into(),
+                session_turn: 1,
+                applied_intent_id: None,
+                command_intent_id: None,
+                user_intent_digest: "fixture-intent".into(),
+            },
+            requirements: vec![DelegationIntentRequirement {
+                requirement_id: "review-model".into(),
+                model_selection: None,
+                requested_model_policy: Some(policy.clone()),
+                reasoning: None,
+                task_scope_quote: Some(MATCHING_TASK.into()),
+                propagation: DelegationRequirementPropagation::DirectChildren,
+                strength: DelegationRequirementStrength::Hard,
+            }],
+        };
+    assert!(entry.executor.set_runtime_context(context).await);
+    let (status, result) = post_test_delegation(
+        &router,
+        root,
+        "scoped-model-fork",
+        CoordinationPattern::Fork {
+            tasks: vec![MATCHING_TASK.into(), OTHER_TASK.into()],
+            agent_id: "writer".into(),
+            aggregation: AggregationStrategy::AllResults,
+            timeout_sec: 0,
+        },
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "completed", "{result}");
+    llm.assert_complete();
+    let children = service
+        .run_engine
+        .find_sub_runs("test-user", "scoped-model-fork")
+        .await
+        .unwrap();
+    let children_by_offering = children
+        .iter()
+        .filter_map(|child| {
+            child
+                .model_offering_id
+                .as_deref()
+                .map(|offering| (offering, child))
+        })
+        .collect::<HashMap<_, _>>();
+    let matching = children_by_offering[PATTERN_CHILD_OFFERING];
+    let other = children_by_offering["model-test-model"];
+    assert_eq!(
+        crate::server::run::engine::durable_run_requested_model_policy(matching).unwrap(),
+        Some(policy)
+    );
+    assert_eq!(
+        crate::server::run::engine::durable_run_requested_model_policy(other).unwrap(),
+        None
+    );
+    for (child, task) in [(matching, MATCHING_TASK), (other, OTHER_TASK)] {
+        assert!(
+            child
+                .opening
+                .loaded()
+                .unwrap()
+                .unwrap()
+                .input()
+                .unwrap()
+                .original_input
+                .contains(task),
+            "{task}"
+        );
+    }
+}
+
 async fn test_pattern_delegation_server(
+    model_service: ActiveTestModelService,
+    parent_id: &str,
+    executor_binding: ExecutorBinding,
+    interaction_mode: RequestedTurnInteractionMode,
+) -> (Arc<AgenticRunLifecycleService>, axum::Router) {
+    test_pattern_delegation_with_service(
+        test_service(),
+        model_service,
+        parent_id,
+        executor_binding,
+        interaction_mode,
+    )
+    .await
+}
+
+async fn test_pattern_delegation_with_service(
+    service: AgenticRunLifecycleService,
     model_service: ActiveTestModelService,
     parent_id: &str,
     executor_binding: ExecutorBinding,
@@ -43192,7 +43389,7 @@ async fn test_pattern_delegation_server(
     use crate::server::state_builder::default_agent_profile_registry;
     use astra_services::auth::StubAuthService;
 
-    let mut service = test_service().with_model_service(Arc::new(model_service));
+    let mut service = service.with_model_service(Arc::new(model_service));
     service.provider_observations = Some(Default::default());
     service
         .run_engine

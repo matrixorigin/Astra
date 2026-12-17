@@ -20802,6 +20802,258 @@ impl ServerSpawnAgentExecutor {
         Err("configured model names require the authenticated model catalog service".into())
     }
 
+    async fn admit_pattern_model_slots(
+        &self,
+        context: &ServerSpawnRuntimeContext,
+        parent: &astra_services::runs::DurableRunRecord,
+        delegation_id: &str,
+        slot_briefs: &[astra_services::delegation_model_requirement::DelegationSlotBrief],
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<crate::server::delegation::engine::AdmittedPatternModelSlot>, String> {
+        use crate::server::delegation::engine::{
+            AdmittedPatternModelSlot, await_subrun_model_admission,
+        };
+        use astra_services::delegation_model_requirement::bind_delegation_requirements_to_slots;
+        use astra_turn_types::{DelegationIntentRequirements, ModelSelector, RequestedModelPolicy};
+
+        let inherited = &context.request_constraints.delegated_model_requirements;
+        let binding = match inherited {
+            DelegationIntentRequirements::Unassessed
+            | DelegationIntentRequirements::Unconstrained { .. } => return Ok(Vec::new()),
+            DelegationIntentRequirements::Requirements {
+                source,
+                requirements,
+            } => {
+                inherited.validate().map_err(str::to_string)?;
+                if source.user_id != parent.user_id || source.session_id != parent.session_id {
+                    return Err(
+                        "delegated model requirements belong to a different run scope".into(),
+                    );
+                }
+                let scoped = requirements
+                    .iter()
+                    .filter(|item| item.task_scope_quote.is_some())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if scoped.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.judge_pattern_scope(
+                            context,
+                            parent,
+                            delegation_id,
+                            source.session_turn,
+                            &scoped,
+                            slot_briefs,
+                        )
+                        .await?,
+                    )
+                }
+            }
+            _ => None,
+        };
+        let (slots, _) =
+            bind_delegation_requirements_to_slots(inherited, binding.as_ref(), slot_briefs)?;
+        let mut slots = slots
+            .into_iter()
+            .map(|constraint| AdmittedPatternModelSlot {
+                constraint,
+                named_execution: None,
+            })
+            .collect::<Vec<_>>();
+
+        let named = slots
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                if slot.constraint.model_selection.is_none()
+                    && let Some(RequestedModelPolicy::Fixed {
+                        selector: selector @ ModelSelector::ConfiguredName { .. },
+                    }) = slot.constraint.requested_model_policy.as_ref()
+                {
+                    Some((index, selector.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        if !named.is_empty() {
+            let selectors = named
+                .iter()
+                .map(|(_, selector)| selector.clone())
+                .collect::<Vec<_>>();
+            let executions = await_subrun_model_admission(
+                async {
+                    self.admit_model_selectors(context, &selectors)
+                        .await
+                        .map_err(|error| error.to_string())
+                },
+                deadline,
+                context.cancel_token.as_deref(),
+            )
+            .await?;
+            if executions.len() != named.len() {
+                return Err("pattern model admission left a slot without an Offering".into());
+            }
+            for ((index, _), execution) in named.into_iter().zip(executions) {
+                slots[index].constraint.model_selection = Some(ModelSelection {
+                    offering_id: execution.offering_id.clone(),
+                });
+                slots[index].named_execution = Some(execution);
+            }
+        }
+        Ok(slots)
+    }
+
+    async fn judge_pattern_scope(
+        &self,
+        context: &ServerSpawnRuntimeContext,
+        parent: &astra_services::runs::DurableRunRecord,
+        delegation_id: &str,
+        session_turn: u32,
+        scoped: &[astra_turn_types::DelegationIntentRequirement],
+        slots: &[astra_services::delegation_model_requirement::DelegationSlotBrief],
+    ) -> Result<astra_services::delegation_model_requirement::DelegationScopeBinding, String> {
+        use crate::turn::llm::durable::DurableInferenceRunAuthority;
+        use astra_services::delegation_model_requirement::{
+            DELEGATION_SCOPE_BINDING_OUTPUT_TOKENS, delegation_scope_binding_messages,
+            parse_delegation_scope_binding,
+        };
+        use astra_services::runs::{
+            DurableExecutionRestrictions, ExecutionDeadlineAuthority, ExecutionDeadlineSnapshot,
+        };
+        use astra_turn_core::cloud_summary::SummaryLlmClient;
+
+        let scope_evidence = scoped
+            .iter()
+            .filter_map(|item| item.task_scope_quote.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let messages = delegation_scope_binding_messages(&scope_evidence, scoped, slots)?;
+        let execution = context
+            .admitted_model_execution
+            .as_ref()
+            .ok_or("delegated task scope needs the parent's authorized model")?;
+        if parent.model_offering_id.as_deref() != Some(execution.offering_id.as_str()) {
+            return Err(
+                "parent model identity changed before delegated task scope admission".into(),
+            );
+        }
+        let engine = self
+            .run_engine
+            .as_ref()
+            .ok_or("delegated task scope has no run authority")?;
+        let owner = engine
+            .execution_owner_pod_id()
+            .filter(|owner| Some(*owner) == parent.owner_pod_id.as_deref())
+            .ok_or("delegated task scope has no current execution owner")?;
+        let restrictions = parent
+            .execution_restrictions()
+            .map_err(|error| error.to_string())?;
+        let parent_deadline = if let Some(DurableExecutionRestrictions::V1 {
+            execution_deadline_unix_ms: Some(deadline_unix_ms),
+            execution_work_deadline_unix_ms: Some(work_deadline_unix_ms),
+            ..
+        }) = restrictions
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| "delegated task scope execution clock is unavailable")?;
+            let now = u64::try_from(now.as_millis())
+                .map_err(|_| "delegated task scope execution clock exceeds its range")?;
+            Some(ExecutionDeadlineAuthority::from_snapshot_at(
+                ExecutionDeadlineSnapshot {
+                    deadline_unix_ms,
+                    work_deadline_unix_ms,
+                },
+                now,
+            )?)
+        } else {
+            None
+        };
+        let authority = DurableInferenceRunAuthority::new(
+            parent.run_generation,
+            owner,
+            parent.last_guidance_event_idx.max(0),
+            None,
+            context.cancel_token.clone(),
+            None,
+        )
+        .with_retained_pause_control(context.pause_flag.clone(), parent_deadline);
+        let output_tokens = execution
+            .max_completion_tokens
+            .map_or(DELEGATION_SCOPE_BINDING_OUTPUT_TOKENS, |cap| {
+                DELEGATION_SCOPE_BINDING_OUTPUT_TOKENS.min(cap as usize)
+            });
+        let client = crate::server::server_loop_host::summary_client_for_admitted_execution(
+            execution,
+            output_tokens,
+            authority.clone(),
+        )?;
+        let client = if execution.device_binding.is_some() {
+            use sha2::{Digest, Sha256};
+            let scope = astra_turn_types::InferenceInvocationScope::Run {
+                session_id: parent.session_id.clone(),
+                run_id: parent.run_id.clone(),
+                turn: session_turn,
+                round: 0,
+                operation_id: format!(
+                    "{:x}",
+                    Sha256::digest(
+                        serde_json::to_vec(&("pattern-scope", delegation_id, &messages))
+                            .map_err(|error| error.to_string())?
+                    )
+                ),
+                logical_attempt: 0,
+            };
+            client.with_device_transport(
+                crate::turn::llm::client::RunDeviceInference::new(
+                    self.shared_pool
+                        .clone()
+                        .ok_or("delegated task scope has no device inference store")?,
+                    self.edge_connection_pool
+                        .clone()
+                        .ok_or("delegated task scope has no device inference transport")?,
+                    self.model_service
+                        .clone()
+                        .ok_or("delegated task scope has no model service")?,
+                    parent.user_id.clone(),
+                    scope,
+                    authority,
+                )
+                .map_err(|_| "delegated task scope cannot use the authorized device model")?,
+            )
+        } else {
+            client
+        };
+        let response = client
+            .summarize(astra_turn_types::InferencePurpose::Introspection, &messages)
+            .await
+            .map_err(|error| {
+                tracing::warn!(run_id = %parent.run_id, error_kind = error.kind.as_str(),
+                    "delegated task scope judgment failed");
+                "Delegated task scope could not be checked."
+            })?;
+        if response.is_ptl_error || response.finish_reason.as_deref() != Some("stop") {
+            return Err("Delegated task scope did not finish normally.".into());
+        }
+        let binding = parse_delegation_scope_binding(&response.text, scoped, slots.len())?;
+        let current = engine
+            .load_run_control(&parent.user_id, &parent.run_id)
+            .await?
+            .ok_or("delegated task scope lost its live parent")?;
+        if !current.owner_lease_live
+            || current.run_generation != parent.run_generation
+            || current.last_guidance_event_idx != parent.last_guidance_event_idx
+            || current.cancellation_requested
+            || astra_services::runs::durable_run_status_is_terminal(&current.status)
+        {
+            return Err("delegated task scope authority changed during judgment".into());
+        }
+        Ok(binding)
+    }
+
     /// Publish the child as the next possible parent before its loop starts.
     ///
     /// Dynamic agents use the same session-owned spawner at every depth.  A
@@ -22416,6 +22668,8 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
     async fn admitted_parent_capabilities(
         &self,
         parent: &astra_services::runs::DurableRunRecord,
+        delegation_id: &str,
+        slot_briefs: &[astra_services::delegation_model_requirement::DelegationSlotBrief],
         deadline: Option<tokio::time::Instant>,
     ) -> Result<Option<AdmittedParentCapabilities>, String> {
         if astra_services::runs::durable_run_status_is_terminal(&parent.status) {
@@ -22444,38 +22698,9 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
         {
             return Err(unavailable.into());
         }
-        use crate::server::delegation::engine::{
-            await_subrun_model_admission, inherited_model_slot_constraint,
-        };
-        use astra_turn_types::{ModelSelector, RequestedModelPolicy};
-
-        let mut model_slot = inherited_model_slot_constraint(&context.request_constraints)?;
-        let named_model = if let Some(slot) = model_slot.as_mut()
-            && slot.model_selection.is_none()
-            && let Some(RequestedModelPolicy::Fixed {
-                selector: selector @ ModelSelector::ConfiguredName { .. },
-            }) = slot.requested_model_policy.as_ref()
-        {
-            let admitted = await_subrun_model_admission(
-                async {
-                    self.admit_model_selectors(&context, std::slice::from_ref(selector))
-                        .await
-                        .map_err(|error| error.to_string())
-                },
-                deadline,
-                context.cancel_token.as_deref(),
-            )
+        let model_slots = self
+            .admit_pattern_model_slots(&context, parent, delegation_id, slot_briefs, deadline)
             .await?;
-            let [execution]: [_; 1] = admitted.try_into().map_err(|_| {
-                "pattern model admission did not return exactly one Offering".to_string()
-            })?;
-            slot.model_selection = Some(ModelSelection {
-                offering_id: execution.offering_id.clone(),
-            });
-            Some(execution)
-        } else {
-            None
-        };
         let inherited_permissions = context.permission_context.read().await.for_child(false);
         if context.publication_capability.is_closed()
             || !context
@@ -22492,8 +22717,7 @@ impl SpawnAgentExecutor for ServerSpawnAgentExecutor {
             request_mcp: context.mcp_bundle,
             constraints: context.request_constraints,
             inherited_permissions,
-            model_slot,
-            named_model,
+            model_slots,
         }))
     }
 

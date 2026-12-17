@@ -205,30 +205,6 @@ fn apply_model_slot_constraint(
     Ok(())
 }
 
-pub(crate) fn inherited_model_slot_constraint(
-    request_constraints: &RequestConstraints,
-) -> Result<Option<astra_turn_types::DelegationModelSlotConstraint>, String> {
-    use astra_turn_types::DelegationIntentRequirements;
-
-    let requirements = &request_constraints.delegated_model_requirements;
-    if matches!(
-        requirements,
-        DelegationIntentRequirements::Unassessed
-            | DelegationIntentRequirements::Unconstrained { .. }
-    ) {
-        return Ok(None);
-    }
-    let slot_briefs =
-        [astra_services::delegation_model_requirement::DelegationSlotBrief::default()];
-    let (slots, _) =
-        astra_services::delegation_model_requirement::bind_delegation_requirements_to_slots(
-            requirements,
-            None,
-            &slot_briefs,
-        )?;
-    Ok(slots.into_iter().next())
-}
-
 fn planned_child_execution(
     profile: &AgentProfile,
     parent: Option<&astra_turn_core::orchestration_spawn_tool::ParentModelReasoning>,
@@ -1292,8 +1268,12 @@ pub struct AdmittedParentCapabilities {
     pub(crate) request_mcp: Option<Arc<RuntimeMcpBundle>>,
     pub(crate) constraints: RequestConstraints,
     pub(crate) inherited_permissions: crate::orchestration::InheritedPermissions,
-    pub(crate) model_slot: Option<astra_turn_types::DelegationModelSlotConstraint>,
-    pub(crate) named_model: Option<AdmittedModelExecution>,
+    pub(crate) model_slots: Vec<AdmittedPatternModelSlot>,
+}
+
+pub(crate) struct AdmittedPatternModelSlot {
+    pub(crate) constraint: astra_turn_types::DelegationModelSlotConstraint,
+    pub(crate) named_execution: Option<AdmittedModelExecution>,
 }
 
 /// Configuration for a sub-run spawned by delegation.
@@ -2421,6 +2401,35 @@ impl DelegationEngine {
     /// durable parent below; a caller-supplied value is never trusted.
     const PROVIDER_RUN_OWNER_CONTEXT_KEY: &'static str = "provider_run_owner";
 
+    async fn pattern_slot_briefs(
+        &self,
+        request: &DelegationRequest,
+    ) -> Result<Vec<astra_services::delegation_model_requirement::DelegationSlotBrief>, String>
+    {
+        use astra_services::delegation_model_requirement::DelegationSlotBrief;
+        let registry = self.registry.read().await;
+        let brief = |agent_id: &str, task: &str| {
+            let profile = registry.get(agent_id).ok_or_else(|| {
+                Self::missing_agent_profile_error("pattern admission", agent_id, &registry)
+            })?;
+            Ok(DelegationSlotBrief {
+                description: profile.name.clone(),
+                prompt: task.to_owned(),
+                ..Default::default()
+            })
+        };
+        match &request.pattern {
+            CoordinationPattern::FanOut { agent_ids, .. }
+            | CoordinationPattern::Sequential { agent_ids, .. } => agent_ids
+                .iter()
+                .map(|agent_id| brief(agent_id, &request.task))
+                .collect(),
+            CoordinationPattern::Fork {
+                agent_id, tasks, ..
+            } => tasks.iter().map(|task| brief(agent_id, task)).collect(),
+        }
+    }
+
     fn session_id_for(request: &DelegationRequest) -> String {
         request.session_id.clone()
     }
@@ -3021,30 +3030,35 @@ impl DelegationEngine {
         let first_execution_deadline = execution_deadline_authority(timeout_sec)?;
         let deadline = orchestration_deadline(first_execution_deadline);
         let parent_capabilities = match spawner.executor_for_admitted_child() {
-            Some(executor) => await_subrun_operation(
-                executor.admitted_parent_capabilities(&parent_run, deadline),
-                deadline,
-                cancel_token.as_deref(),
-            )
-            .await
-            .map_err(SubRunModelPreparationError::from)??,
+            Some(executor) => {
+                let slot_briefs = self.pattern_slot_briefs(&request).await?;
+                await_subrun_operation(
+                    executor.admitted_parent_capabilities(
+                        &parent_run,
+                        &request.delegation_id,
+                        &slot_briefs,
+                        deadline,
+                    ),
+                    deadline,
+                    cancel_token.as_deref(),
+                )
+                .await
+                .map_err(SubRunModelPreparationError::from)??
+            }
             None => None,
         };
-        let (request_mcp, model_slot, named_model, inherited_permissions) =
+        let (request_mcp, model_slots, inherited_permissions) =
             if let Some(admitted) = parent_capabilities {
-                // The request can narrow tool and Skill access. The live parent
-                // also owns the authenticated model requirements.
                 request_constraints.restrict_to(admitted.constraints);
                 (
                     admitted.request_mcp,
-                    admitted.model_slot,
-                    admitted.named_model,
+                    admitted.model_slots,
                     Some(admitted.inherited_permissions),
                 )
             } else {
-                (None, None, None, None)
+                (None, Vec::new(), None)
             };
-        let admitted_model_execution = named_model.as_ref().or(admitted_model_execution.as_ref());
+        let admitted_model_execution = admitted_model_execution.as_ref();
         // The parent lookup is already required for delegation admission. Use
         // its immutable start event as the provider-scope authority and pass
         // the result through the existing typed child context. This keeps
@@ -3143,7 +3157,7 @@ impl DelegationEngine {
                     admitted_model_execution,
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
-                    model_slot.as_ref(),
+                    &model_slots,
                     request_mcp.as_ref(),
                     inherited_permissions.as_ref(),
                     &execution_contract,
@@ -3168,7 +3182,7 @@ impl DelegationEngine {
                     admitted_model_execution,
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
-                    model_slot.as_ref(),
+                    &model_slots,
                     request_mcp.as_ref(),
                     inherited_permissions.as_ref(),
                     &execution_contract,
@@ -3196,7 +3210,7 @@ impl DelegationEngine {
                     admitted_model_execution,
                     effective_parent_model_reasoning.as_ref(),
                     &request_constraints,
-                    model_slot.as_ref(),
+                    &model_slots,
                     request_mcp.as_ref(),
                     inherited_permissions.as_ref(),
                     &execution_contract,
@@ -3593,7 +3607,7 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
-        model_slot: Option<&astra_turn_types::DelegationModelSlotConstraint>,
+        model_slots: &[AdmittedPatternModelSlot],
         request_mcp: Option<&Arc<RuntimeMcpBundle>>,
         inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
@@ -3637,7 +3651,8 @@ impl DelegationEngine {
         let session_id = Self::session_id_for(request);
         let child_plans = agent_ids
             .iter()
-            .map(|agent_id| {
+            .enumerate()
+            .map(|(index, agent_id)| {
                 let profile = reg.get(agent_id).cloned().ok_or_else(|| {
                     Self::missing_agent_profile_error("fanout spawn", agent_id, &reg)
                 })?;
@@ -3651,7 +3666,7 @@ impl DelegationEngine {
                     &profile,
                     parent_model_reasoning,
                     request_constraints,
-                    model_slot,
+                    model_slots.get(index).map(|slot| &slot.constraint),
                     request.execution_metadata.as_ref(),
                 )?;
                 let delegation_chain = Self::delegation_chain_for_child(request, agent_id)?;
@@ -3673,17 +3688,24 @@ impl DelegationEngine {
         // or persist rows with a parent Offering that differs from execution.
         let model_requests = child_plans
             .iter()
-            .map(|(_, profile, thinking, _, _, _, _)| SubRunModelRequest {
-                user_id: request.user_id.clone(),
-                selection: profile.model_selection.clone(),
-                parent_model_reasoning: parent_model_reasoning.cloned(),
-                inherited_execution: admitted_model_execution.cloned(),
-                provider_scope_bound: request
-                    .context
-                    .contains_key(Self::PROVIDER_RUN_OWNER_CONTEXT_KEY),
-                thinking: thinking.clone(),
-                max_output_tokens: None,
-            })
+            .enumerate()
+            .map(
+                |(index, (_, profile, thinking, _, _, _, _))| SubRunModelRequest {
+                    user_id: request.user_id.clone(),
+                    selection: profile.model_selection.clone(),
+                    parent_model_reasoning: parent_model_reasoning.cloned(),
+                    inherited_execution: model_slots
+                        .get(index)
+                        .and_then(|slot| slot.named_execution.as_ref())
+                        .or(admitted_model_execution)
+                        .cloned(),
+                    provider_scope_bound: request
+                        .context
+                        .contains_key(Self::PROVIDER_RUN_OWNER_CONTEXT_KEY),
+                    thinking: thinking.clone(),
+                    max_output_tokens: None,
+                },
+            )
             .collect::<Vec<_>>();
         let prepared_models = self
             .prepare_subrun_models(&model_requests, cancel_token, execution_deadline)
@@ -4010,7 +4032,7 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
-        model_slot: Option<&astra_turn_types::DelegationModelSlotConstraint>,
+        model_slots: &[AdmittedPatternModelSlot],
         request_mcp: Option<&Arc<RuntimeMcpBundle>>,
         inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
@@ -4070,14 +4092,18 @@ impl DelegationEngine {
                     &profile,
                     parent_model_reasoning,
                     request_constraints,
-                    model_slot,
+                    model_slots.get(stage_index).map(|slot| &slot.constraint),
                     request.execution_metadata.as_ref(),
                 )?;
             let model_request = SubRunModelRequest {
                 user_id: request.user_id.clone(),
                 selection: profile.model_selection.clone(),
                 parent_model_reasoning: parent_model_reasoning.cloned(),
-                inherited_execution: admitted_model_execution.cloned(),
+                inherited_execution: model_slots
+                    .get(stage_index)
+                    .and_then(|slot| slot.named_execution.as_ref())
+                    .or(admitted_model_execution)
+                    .cloned(),
                 provider_scope_bound: request
                     .context
                     .contains_key(Self::PROVIDER_RUN_OWNER_CONTEXT_KEY),
@@ -4400,7 +4426,7 @@ impl DelegationEngine {
             &astra_turn_core::orchestration_spawn_tool::ParentModelReasoning,
         >,
         request_constraints: &RequestConstraints,
-        model_slot: Option<&astra_turn_types::DelegationModelSlotConstraint>,
+        model_slots: &[AdmittedPatternModelSlot],
         request_mcp: Option<&Arc<RuntimeMcpBundle>>,
         inherited_permissions: Option<&crate::orchestration::InheritedPermissions>,
         execution_contract: &(
@@ -4434,14 +4460,17 @@ impl DelegationEngine {
             .get(agent_id)
             .cloned()
             .ok_or_else(|| Self::missing_agent_profile_error("fork spawn", agent_id, &reg))?;
-        let (profile, thinking, request_constraints, requested_model_policy, execution_metadata) =
-            planned_child_execution(
-                &profile,
-                parent_model_reasoning,
-                request_constraints,
-                model_slot,
-                request.execution_metadata.as_ref(),
-            )?;
+        let fork_plans = (0..tasks.len())
+            .map(|index| {
+                planned_child_execution(
+                    &profile,
+                    parent_model_reasoning,
+                    request_constraints,
+                    model_slots.get(index).map(|slot| &slot.constraint),
+                    request.execution_metadata.as_ref(),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let fork_delegation_chain = Self::delegation_chain_for_child(request, agent_id)?;
         let delegation_authority = DelegationAuthority::Forbidden;
         drop(reg);
@@ -4466,12 +4495,18 @@ impl DelegationEngine {
         let mut launch_failure = None;
         let mut unlaunched_fork_child: Option<(AgentResult, u64)> = None;
         let execution_deadline = orchestration_deadline(admitted_execution_deadline);
-        let fork_model_requests = (0..tasks.len())
-            .map(|_| SubRunModelRequest {
+        let fork_model_requests = fork_plans
+            .iter()
+            .enumerate()
+            .map(|(index, (profile, thinking, _, _, _))| SubRunModelRequest {
                 user_id: request.user_id.clone(),
                 selection: profile.model_selection.clone(),
                 parent_model_reasoning: parent_model_reasoning.cloned(),
-                inherited_execution: admitted_model_execution.cloned(),
+                inherited_execution: model_slots
+                    .get(index)
+                    .and_then(|slot| slot.named_execution.as_ref())
+                    .or(admitted_model_execution)
+                    .cloned(),
                 provider_scope_bound: request
                     .context
                     .contains_key(Self::PROVIDER_RUN_OWNER_CONTEXT_KEY),
@@ -4483,7 +4518,24 @@ impl DelegationEngine {
             .prepare_subrun_models(&fork_model_requests, cancel_token, execution_deadline)
             .await?;
 
-        for (i, (task, prepared_model)) in tasks.iter().zip(prepared_models).enumerate() {
+        for (
+            i,
+            (
+                (task, prepared_model),
+                (
+                    mut profile,
+                    thinking,
+                    request_constraints,
+                    requested_model_policy,
+                    execution_metadata,
+                ),
+            ),
+        ) in tasks
+            .iter()
+            .zip(prepared_models)
+            .zip(fork_plans)
+            .enumerate()
+        {
             if execution_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 launch_failure = Some(AgentResult {
                     agent_id: agent_id.to_string(),
@@ -4672,9 +4724,8 @@ impl DelegationEngine {
             );
             fork_context.insert("is_fork_child".to_string(), serde_json::json!(true));
 
-            let mut fork_profile = profile.clone();
-            fork_profile.can_delegate = false;
-            fork_profile.max_delegation_depth = 0;
+            profile.can_delegate = false;
+            profile.max_delegation_depth = 0;
 
             let inherited_prefix = prepared_model.as_ref().and_then(|model| {
                 self.resolve_inherited_prefix_for_delegate(
@@ -4689,9 +4740,9 @@ impl DelegationEngine {
                 max_output_tokens: None,
                 run_id: run_id.clone(),
                 parent_run_id: request.parent_run_id.clone(),
-                max_turns: fork_profile.max_turns,
-                initial_turns: fork_profile.initial_turns,
-                agent_profile: fork_profile,
+                max_turns: profile.max_turns,
+                initial_turns: profile.initial_turns,
+                agent_profile: profile,
                 task: fork_task,
                 session_id: session_id.clone(),
                 user_id: request.user_id.clone(),
@@ -6201,13 +6252,20 @@ mod tests {
         };
         let mut constraints = RequestConstraints::default();
         constraints.delegated_model_requirements = requirements.clone();
-        let model_slot = inherited_model_slot_constraint(&constraints).unwrap();
+        let (model_slots, _) =
+            astra_services::delegation_model_requirement::bind_delegation_requirements_to_slots(
+                &constraints.delegated_model_requirements,
+                None,
+                &[Default::default()],
+            )
+            .unwrap();
+        let model_slot = model_slots.first();
 
         let (profile, _, child_constraints, policy, _) = planned_child_execution(
             &AgentProfile::new("reviewer", "Reviewer", AgentTier::System),
             None,
             &constraints,
-            model_slot.as_ref(),
+            model_slot,
             None,
         )
         .unwrap();
