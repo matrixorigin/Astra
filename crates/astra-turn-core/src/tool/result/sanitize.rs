@@ -37,12 +37,10 @@ pub const MAX_TOOL_RESULT_CHARS: usize =
 // Reserve room for an exact snapshot handle or an explicit delivery gap.
 pub const INTROSPECT_MODEL_RESULT_CHARS: usize = 3_744;
 /// A loaded skill is executable instruction context, not exploratory output.
-/// Keep ordinary skill bodies complete through the existing artifact
-/// persistence boundary; otherwise the model must recursively page the skill
-/// with `introspect` before it can follow the workflow it just loaded.
-pub const SKILL_MODEL_RESULT_CHARS: usize = crate::tool_result_storage::PERSIST_THRESHOLD_CHARS;
+/// Keep ordinary skill bodies complete so the model can follow a workflow
+/// without paging its instructions through `introspect`.
+pub const SKILL_MODEL_RESULT_CHARS: usize = 30_000;
 const HIGH_CHURN_DIFF_RESULT_CHARS: usize = 8_000;
-const HIGH_CHURN_SHELL_RESULT_CHARS: usize = MAX_TOOL_RESULT_CHARS;
 
 /// Remove `_cli_*` keys from JSON tool results and diff sentinels from `str_replace` text.
 ///
@@ -79,9 +77,8 @@ pub fn tool_result_content_for_model_unbounded(tool_name: &str, content: &str) -
 }
 
 /// Remove `_cli_*` keys from JSON tool results and diff sentinels from
-/// `str_replace` text. Also truncates oversized results to
-/// `MAX_TOOL_RESULT_CHARS`, keeping head + tail with a truncation notice in the
-/// middle.
+/// `str_replace` text. Apply the tool's inline presentation budget after
+/// sanitization, preserving the full sanitized source for separate retention.
 #[must_use]
 pub fn tool_result_content_for_model(tool_name: &str, content: &str) -> String {
     let sanitized = tool_result_content_for_model_unbounded(tool_name, content);
@@ -89,25 +86,29 @@ pub fn tool_result_content_for_model(tool_name: &str, content: &str) -> String {
 }
 
 #[must_use]
+pub fn model_result_byte_budget(tool_name: &str) -> Option<usize> {
+    matches!(tool_name, "bash" | "powershell")
+        .then_some(astra_core::runtime_limits::SHELL_INLINE_BYTES)
+}
+
+#[must_use]
 pub fn truncate_tool_result_for_model(tool_name: &str, sanitized_content: &str) -> String {
+    if let Some(bytes) = model_result_byte_budget(tool_name) {
+        return astra_tools::shell_ops::bounded_shell_output(sanitized_content, bytes);
+    }
     truncate_tool_result(
         tool_name,
         sanitized_content,
-        model_result_char_budget(tool_name, sanitized_content),
+        model_result_char_budget(tool_name),
     )
 }
 
-fn model_result_char_budget(tool_name: &str, content: &str) -> usize {
+fn model_result_char_budget(tool_name: &str) -> usize {
     match tool_name {
         "read_file" => astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
         "introspect" => INTROSPECT_MODEL_RESULT_CHARS,
         "skill" => SKILL_MODEL_RESULT_CHARS,
         "str_replace" | "multi_edit" => HIGH_CHURN_DIFF_RESULT_CHARS,
-        // Shell output is too varied to cap as aggressively as structured read
-        // tools, but huge diffs/build logs should not dominate the next round.
-        "bash" | "powershell" if content.chars().count() > HIGH_CHURN_SHELL_RESULT_CHARS => {
-            HIGH_CHURN_SHELL_RESULT_CHARS
-        }
         _ => MAX_TOOL_RESULT_CHARS,
     }
 }
@@ -347,7 +348,7 @@ mod tests {
 
     #[test]
     fn truncation_through_tool_result_for_model() {
-        let big = "B".repeat(MAX_TOOL_RESULT_CHARS + 5_000);
+        let big = "B".repeat(astra_core::runtime_limits::SHELL_INLINE_BYTES + 5_000);
         let out = tool_result_content_for_model("bash", &big);
         assert!(out.len() < big.len(), "should truncate large bash output");
         assert!(

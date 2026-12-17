@@ -54,6 +54,42 @@ pub fn validate_bash_background_task_contract(command: &str) -> Result<(), Strin
 
 use crate::detach::{sigkill_process_group_id, terminate_child_gracefully};
 
+/// Leave room for exit facts and recovery instructions without spending the
+/// entire preview on framing at the minimum configured output limit.
+pub fn shell_preview_budget(output_limit: usize) -> usize {
+    let inline = output_limit.min(astra_core::runtime_limits::SHELL_INLINE_BYTES);
+    inline - (inline / 2).min(1024)
+}
+
+/// Fit already-redacted text, including the omission notice, into a byte
+/// budget. Never split a UTF-8 character or a redaction marker.
+pub fn bounded_shell_output(text: &str, limit: usize) -> String {
+    const NOTICE: &str = "\n... [output truncated] ...\n";
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let Some(remaining) = limit.checked_sub(NOTICE.len()) else {
+        return ".".repeat(limit);
+    };
+    let (head, tail) =
+        astra_text_utils::credential_redaction::bounded_redacted_ends(text, usize::MAX, remaining);
+    format!("{head}{NOTICE}{tail}")
+}
+
+/// Protect both streams when they compete for space, lending unused bytes to
+/// the longer one. Redact before selecting either stream's head and tail.
+pub fn shell_stream_previews(stdout: &str, stderr: &str, budget: usize) -> (String, String) {
+    use astra_text_utils::credential_redaction::redact_credentials_for_display;
+    let stdout = redact_credentials_for_display(stdout).0;
+    let stderr = redact_credentials_for_display(stderr).0;
+    let stdout_budget = budget - stderr.len().min(budget / 2);
+    let stderr_budget = budget - stdout.len().min(stdout_budget);
+    (
+        bounded_shell_output(&stdout, stdout_budget),
+        bounded_shell_output(&stderr, stderr_budget),
+    )
+}
+
 const GLOB_TIMEOUT: Duration = Duration::from_secs(15);
 /// Grace period for SIGTERM before escalating to SIGKILL. Gives child
 /// processes a chance to flush buffers and release resources.
@@ -1520,20 +1556,13 @@ async fn execute_bash_inner(
         Err(e) => return attach_source_preimage(ToolResult::error(e), source_preimages),
     };
 
-    let display_budget = output_limit
-        .min(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS)
-        .saturating_sub(1024);
+    let display_budget = shell_preview_budget(output_limit);
     let presentation_truncated = output.stdout_capped
         || output.stderr_capped
         || output.stdout.len().saturating_add(output.stderr.len()) > display_budget;
     if presentation_truncated {
-        let budget = display_budget / 2;
-        for stream in [&mut output.stdout, &mut output.stderr] {
-            let safe =
-                astra_text_utils::credential_redaction::redact_credentials_for_display(stream).0;
-            *stream =
-                astra_text_utils::credential_redaction::truncate_redacted_head_tail(&safe, budget);
-        }
+        (output.stdout, output.stderr) =
+            shell_stream_previews(&output.stdout, &output.stderr, display_budget);
     }
     let mut result = String::new();
     if !output.stdout.is_empty() {
@@ -1560,9 +1589,9 @@ async fn execute_bash_inner(
     // Keep diagnostics and terminal facts visible without writing unrequested
     // output into the workspace. The producer has no task reader here.
     let finish_presentation = |text: String| {
-        astra_text_utils::credential_redaction::truncate_redacted_head_tail(
+        bounded_shell_output(
             &text,
-            output_limit.min(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS),
+            output_limit.min(astra_core::runtime_limits::SHELL_INLINE_BYTES),
         )
     };
 
@@ -8696,6 +8725,26 @@ exec sleep 15
         assert!(result.is_error, "{result:?}");
         assert!(result.output.contains("< a") && result.output.contains("> b"));
         assert_eq!(result.exit_semantics, Some(ExitSemantics::ExecutionError));
+    }
+
+    #[tokio::test]
+    async fn bash_long_output_uses_available_space_without_hiding_errors() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let result = execute_bash(&ctx, &serde_json::json!({
+            "command": "printf 'first row\\n%6000s\\nmore rows\\n%20000s\\nlast row\\n'; printf 'diagnostic\\n' >&2; exit 7"
+        })).await;
+        assert!(result.is_error);
+        assert!(result.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+        for evidence in [
+            "first row",
+            "more rows",
+            "last row",
+            "diagnostic",
+            "additional output is unavailable",
+        ] {
+            assert!(result.output.contains(evidence), "missing {evidence:?}");
+        }
     }
 
     #[tokio::test]

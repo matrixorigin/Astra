@@ -7,6 +7,18 @@ Skills and tools define model-facing capabilities. The capability system owns ro
 
 ## Skills
 
+Interactive CLI chat leaves skill selection to the primary model. It keeps
+TurnIntent admission and sets `execution_policy.skill_auto_route` to
+`disabled` to avoid a second, serial routing judgment. Other API callers
+retain their existing policy. Explicit skill requests and applicable
+instructions take precedence. Otherwise a skill should add guidance the
+agent needs. A familiar topic alone does not require activation. Load the
+skill separately before dependent actions. Server-deferred sibling calls
+have not executed and remain distinguishable in the journal.
+
+Known commands, paths and supplied instructions can be used directly.
+Investigate missing facts as needed, with normal permissions and verification.
+
 A skill is a packaged capability with:
 
 - instructions;
@@ -426,3 +438,19 @@ slot-coverage meaning, not task completeness or full-byte delivery. Individual
 child summaries carry lifecycle and collection counts without claiming that all
 group results were delivered. Paging and interrupted-result recovery keep their
 existing identities and limits.
+
+### Shell output and tool-result recovery
+
+The model receives up to 16 KiB of Bash or PowerShell output, measured in
+UTF-8 bytes including truncation and recovery notices. The executor's capture
+limit is separate. A smaller configured limit still leaves room for evidence
+alongside exit status and recovery instructions. CLI Bash can retain larger
+output for `task_output`. Other tools keep their own budgets.
+
+For a session tool-result handle, `introspect(artifact=…)` returns up to
+32 KiB by default. Use `find` for a focused literal lookup (2 KiB by default)
+or set `max_bytes` for a smaller or larger window up to 64 KiB. Follow the
+returned byte cursor. Every page verifies the full digest, capturing only
+the requested window during that pass. An intact page stays inline without a
+second artifact write. A lossy projection or a tighter final round budget
+still triggers retention for recovery. Each request verifies its own source.

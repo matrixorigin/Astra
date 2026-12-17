@@ -1133,7 +1133,7 @@ async fn intercept_skill_calls(
                     astra_services::session_journal::NOOP_OR_CACHED_RESULT_CLASS.to_string(),
                 ),
                 result: format!(
-                    "Deferred: skill was invoked in this turn. Read the skill instructions above, then decide whether to call `{tool_name}` again."
+                    "Deferred: skill was invoked in this turn. `{tool_name}` did not run. Check the skill result before deciding whether to call it."
                 ),
             });
         }

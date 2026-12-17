@@ -3847,28 +3847,6 @@ impl ToolExecutor {
         Ok((command, timeout_secs, workdir))
     }
 
-    fn shell_output_renderer(&self) -> BashOutputRenderer {
-        BashOutputRenderer {
-            output_limit: self.scaled_output_limit(),
-            read_only_execution: self.read_only_execution,
-        }
-    }
-
-    fn render_bash_outcome(
-        &self,
-        command: &str,
-        out: std::process::Output,
-        descendants_terminated: bool,
-        workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
-    ) -> super::ToolExecutionOutcome {
-        if out.status.success() {
-            self.register_bash_read_targets(command, workdir);
-        }
-        self.shell_output_renderer()
-            .render_bash_outcome(command, out, descendants_terminated)
-            .0
-    }
-
     #[cfg(unix)]
     async fn start_environment_background_task(
         &self,
@@ -4429,12 +4407,14 @@ impl ToolExecutor {
             config,
             workspace: std::sync::Arc::new(workspace_guard),
             capture,
-            renderer: self.shell_output_renderer(),
+            renderer: BashOutputRenderer {
+                output_limit,
+                read_only_execution: self.read_only_execution,
+                task_output_available,
+            },
             args: args.clone(),
             workdir: workdir.clone(),
-            output_limit,
             retain_for_task,
-            task_output_available,
             admission_deadline: invocation.admission_deadline,
         };
         let background =
@@ -4746,69 +4726,88 @@ fn bash_output_warning(command: &str) -> Option<String> {
 struct BashOutputRenderer {
     output_limit: usize,
     read_only_execution: bool,
+    task_output_available: bool,
 }
 
 impl BashOutputRenderer {
+    fn inline_limit(&self) -> usize {
+        self.output_limit
+            .min(astra_core::runtime_limits::SHELL_INLINE_BYTES)
+    }
+
+    // The task ID and the reader notice are added only after retention succeeds.
+    fn reader_reserve(&self) -> usize {
+        if self.task_output_available { 256 } else { 0 }
+    }
+
+    fn preview_budget(&self) -> usize {
+        astra_tools::shell_ops::shell_preview_budget(self.output_limit)
+            .saturating_sub(self.reader_reserve())
+    }
+
     fn render_output(
         &self,
         command: &str,
         out: &std::process::Output,
         exit_code: i32,
+        descendants_terminated: bool,
     ) -> (String, bool) {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut stdout = String::from_utf8_lossy(&out.stdout);
+        let mut stderr = String::from_utf8_lossy(&out.stderr);
         let mut result = String::new();
-
         if let Some(warning) = bash_output_warning(command) {
             result.push_str(&warning);
             result.push('\n');
         }
-        let has_warning = !result.is_empty();
-
         if exit_code != 0 {
             result.push_str(&exit_semantics::process_exit_status(exit_code));
         }
-        if !stdout.is_empty() {
-            if !result.is_empty() {
-                result.push_str("\nstdout:\n");
-            }
-            result.push_str(&stdout);
-        }
-        if !stderr.is_empty() {
-            if !result.is_empty() {
-                result.push_str("\nstderr:\n");
-            }
-            result.push_str(&stderr);
+        if result.is_empty() && stdout.trim().is_empty() && stderr.trim().is_empty() {
+            result.push_str(if stdout.is_empty() && stderr.is_empty() {
+                "(no output)"
+            } else {
+                "(output contains only whitespace)"
+            });
+            stdout = "".into();
+            stderr = "".into();
         }
 
-        if (!stdout.is_empty() || !stderr.is_empty())
-            && stdout.trim().is_empty()
-            && stderr.trim().is_empty()
-            && exit_code == 0
-            && !has_warning
-        {
-            return ("(output contains only whitespace)".to_string(), false);
+        // Account for the rendered labels and status before splitting the
+        // streams. Trimming the joined result would discard stdout's tail.
+        if !result.is_empty() && !stdout.is_empty() {
+            result.push_str("\nstdout:\n");
         }
-        if result.is_empty() {
-            return ("(no output)".to_string(), false);
-        }
-
-        result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
-
-        // Budget-pressure-aware truncation (was hardcoded 20KB)
-        let limit = self.output_limit;
-        let truncated = result.len() > limit;
-        if truncated {
-            result =
-                astra_text_utils::credential_redaction::truncate_redacted_head_tail(&result, limit);
-        }
-
+        let separator = if !stderr.is_empty() && (!result.is_empty() || !stdout.is_empty()) {
+            "\nstderr:\n"
+        } else {
+            ""
+        };
+        let mut suffix = String::new();
         if let Some(hint) = exit_semantics::shell_exit_hint(exit_code) {
-            result.push('\n');
-            result.push_str(hint);
+            suffix.push('\n');
+            suffix.push_str(hint);
         }
-
-        (result, truncated)
+        if descendants_terminated {
+            suffix.push_str("\n\nChild processes were terminated. Processes that escaped the scope may still run.");
+        }
+        let framing = result.len() + separator.len() + suffix.len();
+        let truncated = framing + stdout.len() + stderr.len() > self.inline_limit();
+        if truncated {
+            let (out, err) = astra_tools::shell_ops::shell_stream_previews(
+                &stdout,
+                &stderr,
+                self.preview_budget().saturating_sub(framing),
+            );
+            stdout = out.into();
+            stderr = err.into();
+        }
+        result.push_str(&stdout);
+        result.push_str(separator);
+        result.push_str(&stderr);
+        result.push_str(&suffix);
+        let (safe, _) =
+            astra_text_utils::credential_redaction::redact_credentials_for_display(&result);
+        (safe, truncated)
     }
 
     fn render_bash_outcome(
@@ -4820,24 +4819,22 @@ impl BashOutputRenderer {
         let exit_code = astra_tools::shell_ops::exit_code_from_status(&out.status);
         let exit_semantics = astra_tools::exit_semantics::classify_exit(exit_code);
         let result_class = astra_tools::exit_semantics::classify_command_result(Some(exit_code));
-        let (output, truncated) = self.render_output(command, &out, exit_code);
+        let (output, truncated) =
+            self.render_output(command, &out, exit_code, descendants_terminated);
         let mut outcome = if exit_code != 0 {
             super::ToolExecutionOutcome::error(output)
         } else {
             super::ToolExecutionOutcome::ok(output)
         };
         if descendants_terminated {
-            outcome.output.push_str(
-                "\n\nLive processes observed in this Bash execution scope were terminated when the call ended. Processes that escaped the scope may still run.",
-            );
-            if environment_background_authorized() && !self.read_only_execution {
-                outcome.output.push_str(
-                    " For a service needed by later calls, use run_in_background=true with an independent ready_check.",
-                );
+            let hint = if environment_background_authorized() && !self.read_only_execution {
+                " For a service needed by later calls, use run_in_background=true with an independent ready_check."
             } else {
-                outcome.output.push_str(
-                    " Environment-lifetime services are unavailable. For future commands, when task controls are available, run the service in the foreground and use yield_time_ms; inspect or stop the retained task with task_output or task_stop while the executor remains active.",
-                );
+                " Environment-lifetime services are unavailable. If task controls are available, use yield_time_ms with task_output or task_stop while the executor remains active."
+            };
+            // Optional advice must not displace the command's diagnostics.
+            if outcome.output.len() + hint.len() <= self.preview_budget() {
+                outcome.output.push_str(hint);
             }
         }
         let fields = outcome
@@ -7028,6 +7025,60 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn bash_only_pages_when_the_formatted_streams_exceed_the_limit() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(7 << 8),
+            stdout: format!("{}stdout-end", "a".repeat(900)).into_bytes(),
+            stderr: format!("{}stderr-end", "b".repeat(900)).into_bytes(),
+        };
+        let mut renderer = super::BashOutputRenderer {
+            output_limit: 2048,
+            read_only_execution: false,
+            task_output_available: true,
+        };
+        let (complete, truncated) = renderer.render_output("test", &output, 7, false);
+        assert!(!truncated);
+        renderer.output_limit = complete.len();
+        assert_eq!(
+            renderer.render_output("test", &output, 7, false),
+            (complete, false)
+        );
+        renderer.output_limit -= 1;
+        let (preview, truncated) = renderer.render_output("test", &output, 7, false);
+        assert!(truncated);
+        assert!(preview.contains("stdout-end") && preview.contains("stderr-end"));
+        assert!(preview.len() <= renderer.preview_budget());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn powershell_preserves_evidence_before_the_model_byte_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        let source = format!("HEAD{}TAIL", "测".repeat(16_000));
+        let mut output = std::process::Command::new("true").output().unwrap();
+        output.stdout = source.as_bytes().to_vec();
+        let result = executor.render_powershell_output(
+            "test",
+            super::ScopedShellOutput {
+                output,
+                scope_ownership: None,
+                descendants_terminated: false,
+            },
+        );
+        assert_eq!(result.output, source);
+        let model = astra_turn_core::tool_result_sanitize::tool_result_content_for_model(
+            "powershell",
+            &result.output,
+        );
+        assert!(model.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+        assert!(model.starts_with("HEAD") && model.ends_with("TAIL"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn powershell_status_uses_process_exit_instead_of_stdout_text() {
         let dir = tempfile::tempdir().unwrap();
         let executor = test_executor_in(dir.path());
@@ -9034,6 +9085,7 @@ mod tests {
         let renderer = super::BashOutputRenderer {
             output_limit: 4096,
             read_only_execution: false,
+            task_output_available: false,
         };
         let output = std::process::Output {
             status: std::process::ExitStatus::from_raw(0),

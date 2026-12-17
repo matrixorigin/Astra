@@ -561,9 +561,9 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
             // Use one typed semantic admission at the start of an unbound
             // conversation. The server skips it once Work is bound, so later
             // rounds do not pay a second model request or churn the cache.
-            // The decision and initial graph remain LLM-driven; no client
-            // prompt matcher is used.
-            serde_json::json!({"turn_intent": "auto"}),
+            // The primary model already sees the skill catalog. Leave skill
+            // selection to it without a serial preflight judge.
+            serde_json::json!({"turn_intent": "auto", "skill_auto_route": "disabled"}),
         ),
     ]);
     for field in [
@@ -2274,6 +2274,7 @@ mod tests {
         assert_eq!(admitted["enabled_tools"], json!(["web_fetch"]));
         assert_eq!(admitted["explain"], true);
         assert_eq!(admitted["execution_policy"]["turn_intent"], "auto");
+        assert_eq!(admitted["execution_policy"]["skill_auto_route"], "disabled");
         assert!(
             admitted.get("execution_time_budget").is_none(),
             "an absent wall budget must not fabricate execution authority"
