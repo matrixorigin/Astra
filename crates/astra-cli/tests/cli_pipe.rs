@@ -515,7 +515,7 @@ async fn doctor_distinguishes_native_refresh_failure_outcomes() {
         (
             gateway.uri(),
             "Astra could not confirm the sign-in refresh.".to_string(),
-            SignInStatus::ReauthenticationRequired,
+            SignInStatus::RefreshOutcomeUnknown,
         ),
         (
             unavailable_keys.uri(),
@@ -554,6 +554,17 @@ async fn doctor_distinguishes_native_refresh_failure_outcomes() {
 #[tokio::test]
 #[cfg(unix)]
 async fn doctor_checks_the_refreshed_native_credential_once() {
+    doctor_refresh(false).await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn doctor_recovers_after_transient_issuer_failure_without_replaying_product_requests() {
+    doctor_refresh(true).await;
+}
+
+#[cfg(unix)]
+async fn doctor_refresh(transient: bool) {
     use astra_credentials::native::{NativeStore, unix_now};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
@@ -580,6 +591,28 @@ async fn doctor_checks_the_refreshed_native_credential_once() {
     )
     .unwrap();
     mock_doctor_health(&server, 1).await;
+    if transient {
+        Mock::given(method("POST"))
+            .and(path("/realms/moi/protocol/openid-connect/token"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/realms/moi/.well-known/openid-configuration"))
+            .and(wiremock::matchers::query_param(
+                "astra_cli_refresh_policy",
+                "1",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer":issuer, "token_endpoint":format!("{issuer}/protocol/openid-connect/token"),
+                "astra_cli_refresh_token_reusable":true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -617,6 +650,8 @@ async fn doctor_checks_the_refreshed_native_credential_once() {
             .refresh_token,
         "synthetic-rotated"
     );
+    let store = NativeStore::with_directory(root.path().join(".moi"));
+    assert!(store.login_details(&store.current().unwrap()).1.is_some());
     server.verify().await;
 }
 
@@ -3936,4 +3971,101 @@ async fn one_shot_commands_restore_once_after_selecting_the_session() {
     }
 
     server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_missing_policy_does_not_diagnose_expired_login() {
+    doctor_after_ambiguous_refresh(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_explicit_no_reuse_requires_login_on_first_and_later_calls() {
+    doctor_after_ambiguous_refresh(Some(false)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_reports_shared_backoff_without_requesting_login() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let issuer = format!("{}/realms/moi", server.uri());
+    publish_doctor_session(
+        root.path(),
+        &server.uri(),
+        &issuer,
+        astra_credentials::native::unix_now().unwrap() - 1,
+    );
+    mock_doctor_health(&server, 2).await;
+    mock_refresh_keys(&server).await;
+    Mock::given(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "600"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/realms/moi/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(0)
+        .mount(&server)
+        .await;
+    for _ in 0..2 {
+        let text = doctor_output(root.path(), &[], None).await;
+        assert!(
+            text.contains("sign-in service asked Astra to wait"),
+            "{text}"
+        );
+        assert!(!text.contains("login`"), "{text}");
+    }
+    server.verify().await;
+}
+
+#[cfg(unix)]
+async fn doctor_after_ambiguous_refresh(policy: Option<bool>) {
+    use astra_credentials::native::{NativeStore, SignInStatus, unix_now};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let issuer = format!("{}/realms/moi", server.uri());
+    publish_doctor_session(root.path(), &server.uri(), &issuer, unix_now().unwrap() - 1);
+    mock_doctor_health(&server, 2).await;
+    mock_refresh_keys(&server).await;
+    Mock::given(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut discovery = serde_json::json!({
+        "issuer": issuer, "token_endpoint": format!("{issuer}/protocol/openid-connect/token")
+    });
+    if let Some(reusable) = policy {
+        discovery["astra_cli_refresh_token_reusable"] = reusable.into();
+    }
+    Mock::given(path("/realms/moi/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(discovery))
+        .expect(if policy.is_none() { 2_u64 } else { 1 })
+        .mount(&server)
+        .await;
+    for _ in 0..2 {
+        let text = doctor_output(root.path(), &[], None).await;
+        let status = NativeStore::with_directory(root.path().join(".moi"))
+            .status()
+            .await
+            .unwrap()
+            .1;
+        if policy.is_none() {
+            assert!(
+                text.contains("could not confirm the sign-in refresh"),
+                "{text}"
+            );
+            assert!(!text.contains("login`"), "{text}");
+            assert_eq!(status, SignInStatus::RefreshOutcomeUnknown);
+        } else {
+            assert!(text.contains("Sign-in needs to be renewed."), "{text}");
+            assert!(text.contains("login`"), "{text}");
+            assert_eq!(status, SignInStatus::ReauthenticationRequired);
+        }
+    }
+    server.verify().await;
 }

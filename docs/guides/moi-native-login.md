@@ -131,7 +131,10 @@ short-lived Astra credential helper over a private inherited file descriptor,
 not a second refresh implementation. Put the matching Astra binary on PATH or
 set `MOI_ASTRA_BINARY` to its absolute path. Commands freeze account, environment,
 and login generation; an account switch cannot silently redirect an in-flight
-operation. An uncertain refresh rotation requires a new login, not refresh replay.
+operation. An open Astra terminal can follow a replacement login when
+the issuer, endpoints, user mappings, workspace and role match and there
+has been no intervening logout or account switch. Upgrade all active
+terminals. Older writers cannot establish login continuity.
 
 Startup binds the saved identity independently of token availability. When a
 refresh is already in progress, credential acquisition waits on the existing
@@ -150,13 +153,18 @@ access token is withheld.
 
 `astra auth status` shows the short-lived access token's expiry in local time
 with its UTC offset. Astra refreshes that token as needed. The `--json` output
-reports `expires_at` as Unix seconds for scripts.
+reports `expires_at` as Unix seconds for scripts. `last_refresh_at` reports
+the last recorded refresh and `offline_access` reports the negotiated grant.
+Unknown values are null. Neither timestamp is an offline expiry date.
 
 `astra auth status` never refreshes tokens. While a pending refresh still owns
 the lock, its JSON state is `refresh_in_progress`. If the lock can be acquired
-and the re-read session still has pending intent, it reports
-`reauthentication_required`. Process exit releases the OS lock, but does not
-erase pending intent: the issuer may already have consumed the old token.
+and an exchange was interrupted, the state is `refresh_outcome_unknown`.
+The next credential request checks with UC before attempting recovery.
+If UC cannot confirm the policy, no token is resent. Retry later. If this
+persists, check that UC supports the policy lookup and can read the realm.
+Rejected grants and older unresolved intents without recovery markers
+report `reauthentication_required`. Follow the guidance from `astra doctor`.
 Account identity and local resume metadata remain readable while pending;
 ordinary token snapshots do not expose that session's access token.
 
@@ -190,12 +198,16 @@ or response bodies. Diagnostic write failures do not change refresh outcomes;
 the file is evidence only and is never used to authorize recovery. A killed
 process may leave an incomplete attempt or lose a queued diagnostic record;
 diagnostic file writes do not delay token settlement, and records from the same
-attempt may arrive out of order. Rejected/uncertain rotations still
-require a new login; these startup changes do not extend the issuer's session
-lifetime or make an uncertain refresh token safe to replay.
+attempt may arrive out of order. Recovery does not extend the issuer's
+session lifetime.
 
 Cloud preference, outbox and resume traffic use the same selected native
-endpoint and generation-bound refreshing credential as chat. A conflicting
+endpoint and owner-bound refreshing credential as chat. An open terminal can
+follow a new browser or device-code login in another terminal if the same
+account, environment, workspace and role remain selected. Signing out or
+switching accounts breaks this continuity. An edge registration interrupted
+by a new login must be started again. Credential helpers that specify a
+generation still require that exact generation. A conflicting
 `ASTRA_API_URL` cannot redirect that credential, and omitting the environment
 variable does not disable native cloud synchronization. Legacy profiles retain
 their existing endpoint selection.
@@ -208,12 +220,18 @@ cannot turn the successful login into a timeout. Astra warns the user if UC cann
 Astra checks the issuer's signing keys before sending a refresh token. If the
 key service is unavailable, retry the command once the service recovers. The
 saved sign-in is unchanged. A failed connection before sending the refresh
-request is also retryable. Once sent, an interrupted response or rejected
-rotation is unsafe to replay. This includes HTTP 5xx from the token endpoint:
-a proxy failure or an issuer error after committing rotation does not prove the
-old refresh token is reusable. Fresh-token requests only read shared state;
-only expired or pending sessions wait for the rotation lock. Credential I/O and
-filesystem lock waits run off the async runtime. `MOI_AUTH_DIR` must come
+request is also retryable. After a dropped connection, HTTP 429 or server
+failure, Astra may retry the exchange once if live UC discovery explicitly
+confirms that the issuer allows reuse. A Retry-After header suppresses that
+immediate retry. All terminals using the same saved sign-in respect the
+server's retry deadline, including after restarting Astra. A later operation
+checks the live policy again before recovering an interrupted exchange.
+If UC explicitly disallows reuse, Astra asks you to sign in again. If UC
+cannot confirm the policy, the refresh remains unconfirmed. No replay is
+permitted on legacy UC, after explicit rejection or after a failed identity
+check. Fresh-token requests only read shared state. Expired, rejected or
+pending credentials use the rotation lock. Blocking
+credential lock waits run off the async runtime. `MOI_AUTH_DIR` must come
 from the launching shell, not a workspace `.env`. Normal commands stop before
 using credentials if loading `.env` changes that selection.
 

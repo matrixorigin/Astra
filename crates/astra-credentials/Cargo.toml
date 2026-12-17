@@ -13,6 +13,7 @@ jsonwebtoken.workspace = true
 rsa = "0.9"
 dirs.workspace = true
 fs2.workspace = true
+httpdate = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true

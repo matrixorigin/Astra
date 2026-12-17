@@ -5322,6 +5322,10 @@ fn doctor_auth_issue(
             "Astra could not confirm the sign-in refresh. Check {}.",
             doctor_auth_command(api, profile, "auth status")
         ),
+        AccessMiss::RefreshDeferred => format!(
+            "The sign-in service asked Astra to wait. Retry {} later.",
+            doctor_auth_command(api, profile, "doctor")
+        ),
         AccessMiss::RefreshInProgress => format!(
             "Sign-in refresh is in progress. Wait a moment, then retry {}.",
             doctor_auth_command(api, profile, "doctor")
@@ -5450,7 +5454,7 @@ async fn doctor_authentication(
                     AccessMiss::ReauthenticationRequired,
                 ));
             }
-            Ok(SignInStatus::SignedIn) => {}
+            Ok(SignInStatus::SignedIn | SignInStatus::RefreshOutcomeUnknown) => {}
             Err(error) => return Err(doctor_auth_issue(api, None, error)),
         }
         let token = binding
