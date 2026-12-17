@@ -3620,13 +3620,6 @@ impl DelegationEngine {
         cancel_token: Option<&Arc<tokio_util::sync::CancellationToken>>,
         live_event_sink: Option<&astra_turn_core::agent_live_event::SharedAgentLiveEventSink>,
     ) -> Result<DelegationResult, String> {
-        const MAX_FAN_OUT_AGENTS: usize = 32;
-        if agent_ids.len() > MAX_FAN_OUT_AGENTS {
-            return Err(format!(
-                "Fan-out request with {} agents exceeds limit of {MAX_FAN_OUT_AGENTS}",
-                agent_ids.len()
-            ));
-        }
         let spawner = self
             .spawner
             .as_ref()

@@ -43305,6 +43305,37 @@ async fn exercise_pattern_delegation_scoped_models() {
             }],
         };
     assert!(entry.executor.set_runtime_context(context).await);
+    let oversized_id = "oversized-fan-out";
+    let (status, result) = post_test_delegation(
+        &router,
+        root,
+        oversized_id,
+        CoordinationPattern::FanOut {
+            agent_ids: vec!["writer".into(); 33],
+            aggregation: AggregationStrategy::AllResults,
+            timeout_sec: 0,
+        },
+        json!({}),
+    )
+    .await;
+    assert!(
+        llm.requests.lock().await.is_empty(),
+        "oversized fan-out must be rejected before any model request, response: {result}"
+    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{result}");
+    assert_eq!(
+        result["detail"],
+        "Fan-out request with 33 agents exceeds limit of 32"
+    );
+    assert!(
+        service
+            .run_engine
+            .find_sub_runs("test-user", oversized_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
     let (status, result) = post_test_delegation(
         &router,
         root,

@@ -568,16 +568,25 @@ impl AgentProfileRegistry {
             ));
         }
 
-        let agent_ids = match &request.pattern {
-            CoordinationPattern::FanOut { agent_ids, .. } => agent_ids.clone(),
-            CoordinationPattern::Sequential { agent_ids, .. } => agent_ids.clone(),
-            CoordinationPattern::Fork { agent_id, .. } => vec![agent_id.clone()],
+        let agent_ids: &[String] = match &request.pattern {
+            CoordinationPattern::FanOut { agent_ids, .. } => {
+                const MAX_FAN_OUT_AGENTS: usize = 32;
+                if agent_ids.len() > MAX_FAN_OUT_AGENTS {
+                    return Err(format!(
+                        "Fan-out request with {} agents exceeds limit of {MAX_FAN_OUT_AGENTS}",
+                        agent_ids.len()
+                    ));
+                }
+                agent_ids
+            }
+            CoordinationPattern::Sequential { agent_ids, .. } => agent_ids,
+            CoordinationPattern::Fork { agent_id, .. } => std::slice::from_ref(agent_id),
         };
 
         // Circular delegation detection: reject if any target agent already
         // appears in the delegation chain. This prevents A→B→C→A cycles
         // that the depth limit alone cannot catch.
-        for target_id in &agent_ids {
+        for target_id in agent_ids {
             if request.delegation_chain.contains(target_id) {
                 let chain_display = request
                     .delegation_chain
@@ -598,7 +607,7 @@ impl AgentProfileRegistry {
             return Err("delegation pattern has no agents".to_string());
         }
 
-        for target_id in &agent_ids {
+        for target_id in agent_ids {
             let target = self
                 .get(target_id)
                 .ok_or_else(|| format!("target agent '{}' not registered", target_id))?;
@@ -1019,19 +1028,18 @@ mod tests {
     // ── Delegation Validation ───
 
     #[test]
-    fn validate_delegation_success() {
+    fn validate_fan_out_accepts_32_agents_and_rejects_33() {
         let mut reg = AgentProfileRegistry::new();
         reg.register(orchestrator()).unwrap();
         reg.register(system_agent("s1")).unwrap();
-        reg.register(system_agent("s2")).unwrap();
 
-        let req = DelegationRequest {
+        let mut req = DelegationRequest {
             session_id: "test-session".into(),
             delegation_id: "d1".into(),
             parent_run_id: "run-1".into(),
             task: "analyze code".into(),
             pattern: CoordinationPattern::FanOut {
-                agent_ids: vec!["s1".into(), "s2".into()],
+                agent_ids: vec!["s1".into(); 32],
                 aggregation: AggregationStrategy::FirstSuccess,
                 timeout_sec: 300,
             },
@@ -1043,6 +1051,14 @@ mod tests {
         };
 
         assert!(reg.validate_delegation(&req, "orch-1").is_ok());
+        let CoordinationPattern::FanOut { agent_ids, .. } = &mut req.pattern else {
+            unreachable!();
+        };
+        agent_ids.push("s1".into());
+        assert_eq!(
+            reg.validate_delegation(&req, "orch-1").unwrap_err(),
+            "Fan-out request with 33 agents exceeds limit of 32"
+        );
     }
 
     #[test]
