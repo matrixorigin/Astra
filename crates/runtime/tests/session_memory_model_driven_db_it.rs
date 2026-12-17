@@ -109,12 +109,8 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
                         Some("working")
                     );
                     count.fetch_add(1, Ordering::SeqCst);
-                    let subject = query.get("subject_id").cloned();
                     queries.lock().unwrap().push(query);
-                    let rows = rows.lock().unwrap();
-                    let items = rows.iter().filter(|row| subject.as_ref().is_none_or(|subject|
-                        row.get("subject_id").and_then(Value::as_str) == Some(subject)
-                    )).cloned().collect::<Vec<_>>();
+                    let items = rows.lock().unwrap().clone();
                     Json(json!({"items":items, "next_cursor":null}))
                 }
             },
@@ -283,8 +279,6 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
     *listed.lock().unwrap() = vec![
         json!({"memory_id":"subject-a", "user_id":user.user_id, "session_id":second,
             "memory_type":"working", "subject_id":"a", "content":"selected"}),
-        json!({"memory_id":"subject-b", "user_id":user.user_id, "session_id":second,
-            "memory_type":"working", "subject_id":"b", "content":"other"}),
     ];
     let (status, result) = request(
         app.clone(),
@@ -321,46 +315,35 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
     assert_eq!(explained["explain"]["reason"], "ranked");
     assert_eq!(list_calls.load(Ordering::SeqCst), before);
 
-    *listed.lock().unwrap() = vec![json!({
-        "memory_id":"foreign-secret-id", "user_id":"another-owner", "session_id":second,
-        "memory_type":"working", "content":"foreign-private-state"
-    })];
-    let (status, result) = request(
-        app.clone(),
-        &tokens.access_token,
-        "POST",
-        "/memory/retrieve",
-        json!({"query":"ordinary", "session_id":second, "session_scope":"only"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert!(!result.to_string().contains("foreign-"));
-    assert!(
-        result["astra_memory_reconciliation"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("could not be checked")
-    );
-    *listed.lock().unwrap() = vec![json!({
-        "memory_id":"malformed", "user_id":user.user_id, "session_id":second,
-        "memory_type":"working", "content":null
-    })];
-    let (status, result) = request(
-        app.clone(),
-        &tokens.access_token,
-        "POST",
-        "/memory/retrieve",
-        json!({"query":"ordinary", "session_id":second, "session_scope":"only"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    assert_eq!(result["memories"], json!([]));
-    assert!(
-        result["astra_memory_reconciliation"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("could not be checked")
-    );
+    // The service can ignore a filter. A supplemental page must be checked
+    // independently, even when owner and session are correct.
+    for (key, wrong) in [
+        ("subject_id", json!("b")),
+        ("user_id", json!("another-owner")),
+        ("content", Value::Null),
+    ] {
+        let mut row = json!({"memory_id":"foreign-id","user_id":user.user_id,
+            "session_id":second,"memory_type":"working","subject_id":"a","content":"foreign-state"});
+        row[key] = wrong;
+        *listed.lock().unwrap() = vec![row];
+        let (status, result) = request(
+            app.clone(),
+            &tokens.access_token,
+            "POST",
+            "/memory/retrieve",
+            json!({"query":"ordinary","session_id":second,"session_scope":"only","subject_id":"a"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert!(!result.to_string().contains("foreign-"));
+        assert_eq!(result["memories"], json!([]));
+        assert!(
+            result["astra_memory_reconciliation"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("could not be checked")
+        );
+    }
     let before = list_calls.load(Ordering::SeqCst);
     let (status, _) = request(
         app.clone(),

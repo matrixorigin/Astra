@@ -318,17 +318,19 @@ The backend must support the `Memoria-Owner` scheme introduced by
 `matrixorigin/Memoria#250`. Provider authentication alone does not grant memory
 access. See [authentication](authentication.md) for credential handling.
 
-Strict session recall validates the authenticated owner and requested Session.
-Responses carry a fresh `memory_scope` attestation identifying the Astra user,
-Memoria owner and Session. The Server checks the owner and Session on every row;
-the CLI additionally checks the Session identity. General recall preserves
-relevance ranking, so a full result need not include a just-written working
-memory. The response identifies bounded, unranked working-memory candidates
-that did not fit, and reports when the working-memory check was unavailable;
-neither establishes that a candidate matches the query. A confirmed write
-receipt includes its ID, which can be expanded directly.
-Ordinary recall keeps its query and filters; query text does not select a
-different operation. Memoria does not support `min_confidence` on retrieve or
+Strict session recall checks the owner and session on every row. The server
+attests the Astra user, Memoria owner and session in `memory_scope`. The CLI
+also verifies the session. Both paths check project and type filters on each
+complete page before merging or limiting results. A mismatched ranked page
+fails the read. A mismatched supplemental page leaves valid ranked results
+intact and marks the check incomplete without exposing IDs from that page.
+
+General recall preserves relevance ranking, so a full result can omit a
+recently saved working memory. The response can list a bounded number of
+unranked IDs that did not fit. These IDs do not establish a query match.
+Use the ID from a confirmed write receipt to expand that note directly.
+Query text never selects a different operation.
+Memoria does not support `min_confidence` on retrieve or
 search, so Astra rejects it rather than silently returning unfiltered results.
 
 Snapshot, branch and health management also resolve the current grant and

@@ -170,12 +170,13 @@ pub fn validate_strict_recall_payload<'a>(
 /// Validate the session half of a strict recall at an edge that does not own
 /// the authenticated user id. The server must still call
 /// [`validate_strict_recall_payload`] with the full owner/session pair.
-pub fn validate_strict_recall_session_payload(
-    payload: &Value,
+pub fn validate_strict_recall_session_payload<'a>(
+    payload: &'a Value,
     expected_session_id: &str,
-) -> Result<(), String> {
+) -> Result<&'a [Value], String> {
     let expected_session_id = exact_scope_component("session_id", expected_session_id.to_string())?;
-    for (index, entry) in strict_recall_entries(payload)?.iter().enumerate() {
+    let entries = strict_recall_entries(payload)?;
+    for (index, entry) in entries.iter().enumerate() {
         let object = entry.as_object().ok_or_else(|| {
             format!("memory_scope_violation: strict recall item {index} is not an object")
         })?;
@@ -188,6 +189,34 @@ pub fn validate_strict_recall_session_payload(
                 "memory_scope_violation: strict recall item {index} ({memory_id}) has invalid session_id"
             ));
         }
+    }
+    Ok(entries)
+}
+
+/// Check each complete page before rows can be replaced, truncated or
+/// represented by an omitted ID. Owner and session checks are independent.
+pub fn validate_recall_result_filters(
+    entries: &[Value],
+    subject: Option<&str>,
+    memory_types: &[Value],
+) -> Result<(), String> {
+    if let Some(subject) = subject
+        && entries.iter().any(|row| row["subject_id"] != subject)
+    {
+        return Err(
+            "Memory service did not confirm the requested project. No results were selected."
+                .into(),
+        );
+    }
+    if !memory_types.is_empty()
+        && entries
+            .iter()
+            .any(|row| !memory_types.contains(&row["memory_type"]))
+    {
+        return Err(
+            "Memory service returned a different type than requested. No results were selected."
+                .into(),
+        );
     }
     Ok(())
 }

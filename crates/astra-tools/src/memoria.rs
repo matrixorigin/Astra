@@ -881,37 +881,36 @@ fn format_memory_http_error(
     .to_string()
 }
 
-fn validate_strict_recall_response(raw_text: &str, args: &Value) -> Result<(), String> {
-    if args.get("scope").and_then(Value::as_str) != Some("session") {
-        return Ok(());
-    }
+fn validate_tool_recall_filters(
+    rows: &[Value],
+    args: &Value,
+    subject: Option<&str>,
+) -> Result<(), String> {
+    let types = args
+        .get("memory_type")
+        .map(std::slice::from_ref)
+        .unwrap_or_default();
+    astra_memoria::validate_recall_result_filters(rows, subject, types)
+}
+
+fn validate_strict_recall_response(
+    payload: &Value,
+    args: &Value,
+    subject: Option<&str>,
+) -> Result<(), String> {
     let session_id = args
         .get("session_id")
         .and_then(Value::as_str)
         .ok_or_else(|| "memory_scope_violation: strict recall is missing session_id".to_string())?;
-    let payload = serde_json::from_str::<Value>(raw_text).map_err(|error| {
-        format!("memory_scope_violation: strict recall response is not valid JSON: {error}")
-    })?;
-    if let Some(user_id) = args.get("user_id").and_then(Value::as_str) {
+    let rows = if let Some(user_id) = args.get("user_id").and_then(Value::as_str) {
         let scope = astra_memoria::MemoryScope::new(user_id, session_id)?;
-        astra_memoria::validate_strict_recall_payload(&payload, &scope).map(|_| ())
+        astra_memoria::validate_strict_recall_payload(payload, &scope)?
     } else {
         // Edge callers do not own the bearer identity. The authenticated
         // server validates the full pair; retain a local session assertion.
-        astra_memoria::validate_strict_recall_session_payload(&payload, session_id)
-    }
-}
-
-fn merge_strict_recall_working_memory(raw_text: &str, working_text: &str, args: &Value) -> String {
-    let Ok(mut original) = serde_json::from_str::<Value>(raw_text) else {
-        return raw_text.to_string();
+        astra_memoria::validate_strict_recall_session_payload(payload, session_id)?
     };
-    let Ok(working) = serde_json::from_str::<Value>(working_text) else {
-        return raw_text.to_string();
-    };
-    let limit = recall_limit(args);
-    astra_memoria::merge_strict_recall_working_memory(&mut original, &working, limit);
-    serde_json::to_string(&original).unwrap_or_else(|_| raw_text.to_string())
+    validate_tool_recall_filters(rows, args, subject)
 }
 
 const MAX_FAILS: u32 = 2;
@@ -1129,18 +1128,18 @@ impl MemoriaToolGateway {
         raw_text: &str,
         returned_memory_ids: &mut Vec<String>,
     ) -> String {
-        Self::decorate_recall_response_with_view(raw_text, returned_memory_ids, &Value::Null, None)
+        let Ok(parsed) = serde_json::from_str(raw_text) else {
+            return invalid_read("recall").to_string();
+        };
+        Self::decorate_recall_response_with_view(parsed, returned_memory_ids, &Value::Null, None)
     }
 
     fn decorate_recall_response_with_view(
-        raw_text: &str,
+        mut parsed: Value,
         returned_memory_ids: &mut Vec<String>,
         args: &Value,
         subject: Option<&str>,
     ) -> String {
-        let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
-            return invalid_read("recall").to_string();
-        };
         if !astra_memoria::usable_read(&parsed) {
             return invalid_read("recall").to_string();
         }
@@ -1150,20 +1149,10 @@ impl MemoriaToolGateway {
         if !valid_tool_rows(arr) {
             return invalid_read("recall").to_string();
         }
-        // Deduplicate only within this one backend response. Historical
-        // surfaced state is intentionally not consulted: explicit recall is a
-        // repeatable read, and an empty result must not conflate a cache/dedup
-        // decision with the backend's actual answer.
-        if let Some(kind) = args.get("memory_type").and_then(Value::as_str)
-            && arr.iter().any(|row| row["memory_type"] != kind)
-        {
-            return json!({"error":"Memory service returned a different type than requested. No results were selected."}).to_string();
+        if let Err(message) = validate_tool_recall_filters(arr, args, subject) {
+            return json!({"error":message}).to_string();
         }
-        if let Some(subject) = subject
-            && arr.iter().any(|row| row["subject_id"] != subject)
-        {
-            return json!({"error":"Memory service did not confirm the requested project. No results were selected."}).to_string();
-        }
+        // Explicit recall is repeatable. Deduplicate within this response only.
         let limit = recall_limit(args);
         let mut response_ids = std::collections::HashSet::new();
         arr.retain(|item| {
@@ -1573,33 +1562,46 @@ impl MemoriaToolGateway {
             }
             .to_string();
         }
-        let mut raw_text = text;
+        if op == "expand" {
+            return Self::decorate_expand_response(
+                &text,
+                args["memory_id"].as_str().unwrap_or_default(),
+                args.get("level").and_then(Value::as_str),
+            );
+        }
+        if op != "recall" {
+            return text;
+        }
 
-        // Validate the complete response before reconciliation can deduplicate
-        // or bound it. Otherwise an out-of-scope row might be discarded first.
-        let strict_recall =
-            op == "recall" && args.get("scope").and_then(Value::as_str) == Some("session");
-        let memory_type = args.get("memory_type").and_then(Value::as_str);
-        if strict_recall && memoria_output_is_error(&raw_text) {
+        // Validate each complete page before reconciliation can hide a
+        // mismatched row by refreshing, truncating or listing an omitted ID.
+        let Ok(mut response) = serde_json::from_str::<Value>(&text) else {
+            return invalid_read(op).to_string();
+        };
+        if !astra_memoria::usable_read(&response) {
             return invalid_read(op).to_string();
         }
-        if strict_recall && let Err(error) = validate_strict_recall_response(&raw_text, args) {
+        let subject = payload.get("subject_id").and_then(Value::as_str);
+        let strict_recall = args["scope"] == "session";
+        let memory_type = args.get("memory_type").and_then(Value::as_str);
+        if strict_recall
+            && let Err(error) = validate_strict_recall_response(&response, args, subject)
+        {
             tracing::error!(
                 target: "astra::memory::scope",
                 session_id = args.get("session_id").and_then(serde_json::Value::as_str).unwrap_or(""),
                 error = %error,
-                "strict memory recall response failed identity validation"
+                "strict memory recall failed scope or filter validation"
             );
             return json!({
                 "error": {
                     "code": "memory_scope_violation",
-                    "message": "memory backend violated the requested session scope"
+                    "message": "Memory service did not confirm the requested session or filters. No results were selected."
                 }
             })
             .to_string();
         }
 
-        let subject = payload.get("subject_id").and_then(Value::as_str);
         // Refresh same-ID results from the owner/session list and include
         // additional working rows when the ranked result has room. The server
         // proxy performs the same reconciliation for edge callers.
@@ -1620,7 +1622,11 @@ impl MemoriaToolGateway {
                             .unwrap_or(""),
                         "strict session working list fetched"
                     );
-                    raw_text = merge_strict_recall_working_memory(&raw_text, &working, args);
+                    astra_memoria::merge_strict_recall_working_memory(
+                        &mut response,
+                        &working,
+                        recall_limit(args),
+                    );
                 }
                 None => {
                     tracing::warn!(
@@ -1631,41 +1637,28 @@ impl MemoriaToolGateway {
                             .unwrap_or(""),
                         "strict session working list unavailable"
                     );
-                    if let Ok(mut response) = serde_json::from_str::<Value>(&raw_text) {
-                        astra_memoria::note_strict_recall_working_unavailable(&mut response);
-                        raw_text = response.to_string();
-                    }
+                    astra_memoria::note_strict_recall_working_unavailable(&mut response);
                 }
             }
         }
 
-        if op == "recall" {
-            let mut returned_memory_ids = Vec::new();
-            let decorated = Self::decorate_recall_response_with_view(
-                &raw_text,
-                &mut returned_memory_ids,
-                args,
-                subject,
-            );
-            // Generic tool delivery can omit whole rows from oversized results.
-            // Keep the full document for recovery, but never offer a bulk
-            // selection for a preview. Dropping the guard settles an empty read.
-            let limit = astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS;
-            if let Some(lifecycle) = recall_lifecycle.as_mut()
-                && (decorated.len() <= limit || decorated.chars().nth(limit).is_none())
-            {
-                lifecycle.complete(returned_memory_ids);
-            }
-            return decorated;
+        let mut returned_memory_ids = Vec::new();
+        let decorated = Self::decorate_recall_response_with_view(
+            response,
+            &mut returned_memory_ids,
+            args,
+            subject,
+        );
+        // Generic tool delivery can omit whole rows from oversized results.
+        // Keep the full document for recovery, but never offer a bulk
+        // selection for a preview. Dropping the guard settles an empty read.
+        let limit = astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS;
+        if let Some(lifecycle) = recall_lifecycle.as_mut()
+            && (decorated.len() <= limit || decorated.chars().nth(limit).is_none())
+        {
+            lifecycle.complete(returned_memory_ids);
         }
-        if op == "expand" {
-            return Self::decorate_expand_response(
-                &raw_text,
-                args["memory_id"].as_str().unwrap_or_default(),
-                args.get("level").and_then(Value::as_str),
-            );
-        }
-        raw_text
+        decorated
     }
 
     async fn direct_session_working_list(
@@ -1674,7 +1667,7 @@ impl MemoriaToolGateway {
         subject: Option<&str>,
         timeout: Duration,
         tool_transport: Option<&astra_memoria::MemoriaToolTransport>,
-    ) -> Option<String> {
+    ) -> Option<Value> {
         let session_id = args.get("session_id").and_then(Value::as_str)?;
         let (base_url, authorization, user_id) = if let Some(transport) = tool_transport {
             (
@@ -1713,11 +1706,9 @@ impl MemoriaToolGateway {
         if response.status() != reqwest::StatusCode::OK {
             return None;
         }
-        let text = response.text().await.ok()?;
-        if memoria_output_is_error(&text) || validate_strict_recall_response(&text, args).is_err() {
-            return None;
-        }
-        Some(text)
+        let page: Value = response.json().await.ok()?;
+        validate_strict_recall_response(&page, args, subject).ok()?;
+        Some(page)
     }
 
     fn build_request_transport(
@@ -3801,7 +3792,7 @@ mod tests {
         let note = json!({"memory_id":"n","memory_type":"semantic","subject_id":"project:North","content":"release"});
         let read = |rows: Value, ids: &mut Vec<String>| {
             MemoriaToolGateway::decorate_recall_response_with_view(
-                &rows.to_string(),
+                rows,
                 ids,
                 &args,
                 body["subject_id"].as_str(),
@@ -4334,43 +4325,60 @@ mod tests {
         assert_eq!(pl["session_scope"], "only");
     }
 
-    #[test]
-    fn strict_recall_working_reconciliation_is_bounded_and_deduplicated() {
-        let original = r#"{"items":[
-            {"memory_id":"episodic-1","memory_type":"episodic","content":"event","user_id":"u","session_id":"s"},
-            {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s","content":"stale"}
-        ]}"#;
-        let working = r#"{"items":[
-            {"memory_id":"working-1","memory_type":"working","user_id":"u","session_id":"s","content":"current"},
-            {"memory_id":"working-2","memory_type":"working","content":"second","user_id":"u","session_id":"s"},
-            {"memory_id":"episodic-2","memory_type":"episodic","content":"event","user_id":"u","session_id":"s"},
-            {"memory_id":"working-3","memory_type":"working","content":"third","user_id":"u","session_id":"s"}
-        ]}"#;
-        let args = json!({"scope":"session", "session_id":"s", "user_id":"u", "top_k":3});
-
-        let merged = merge_strict_recall_working_memory(original, working, &args);
-        let merged: Value = serde_json::from_str(&merged).unwrap();
-        let items = merged["items"].as_array().unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0]["memory_id"], "episodic-1");
-        assert_eq!(items[1]["memory_id"], "working-1");
-        assert_eq!(items[1]["content"], "current");
-        assert_eq!(items[2]["memory_id"], "working-2");
-        assert!(!items.iter().any(|item| item["memory_id"] == "episodic-2"));
-    }
-
-    #[test]
-    fn strict_recall_working_reconciliation_preserves_transport_for_caller_validation() {
-        let original = r#"{"memories":[{"memory_id":"m1","memory_type":"episodic","content":"event","user_id":"u","session_id":"s"}]}"#;
-        let foreign = r#"{"memories":[{"memory_id":"m2","memory_type":"working","content":"other","user_id":"other","session_id":"s"}]}"#;
-        let args = json!({"scope":"session", "session_id":"s", "user_id":"u"});
-        let merged = merge_strict_recall_working_memory(original, foreign, &args);
-        let merged: Value = serde_json::from_str(&merged).unwrap();
-        assert_eq!(merged["memories"].as_array().unwrap().len(), 2);
-        // The helper deliberately does not decide identity. The direct
-        // caller validates the fallback before invoking it; this test keeps
-        // that security boundary explicit rather than hiding validation here.
-        assert_eq!(merged["memories"][1]["user_id"], "other");
+    #[tokio::test]
+    async fn strict_recall_checks_each_page_before_limiting_results_or_listing_omitted_ids() {
+        use wiremock::matchers::{body_partial_json, query_param};
+        let server = MockServer::start().await;
+        let admission = Arc::default();
+        let gateway = index_gateway(&server, &admission);
+        let args = json!({"query":"release","scope":"session","session_id":"s",
+            "project":"Juniper","memory_type":"working","top_k":1});
+        let ranked = json!({"memory_id":"r1","user_id":"memoria-owner","session_id":"s",
+            "memory_type":"working","subject_id":"project:Juniper","content":"ranked"});
+        for (key, wrong) in [
+            ("subject_id", "project:Other"),
+            ("memory_type", "semantic"),
+            ("user_id", "other-owner"),
+        ] {
+            let mut foreign = ranked.clone();
+            foreign["memory_id"] = json!("foreign-id");
+            foreign["content"] = json!("foreign-content");
+            foreign[key] = json!(wrong);
+            for bad_rank in [true, false] {
+                let rows = if bad_rank {
+                    json!([ranked, foreign])
+                } else {
+                    json!([ranked])
+                };
+                let _rank = Mock::given(method("POST"))
+                    .and(path("/v1/memories/retrieve"))
+                    .and(body_partial_json(
+                        json!({"subject_id":"project:Juniper","top_k":1}),
+                    ))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":rows})))
+                    .expect(1)
+                    .mount_as_scoped(&server)
+                    .await;
+                let _supplement = Mock::given(method("GET"))
+                    .and(query_param("subject_id", "project:Juniper"))
+                    .respond_with(
+                        ResponseTemplate::new(200).set_body_json(json!({"items":[foreign]})),
+                    )
+                    .expect(u64::from(!bad_rank))
+                    .mount_as_scoped(&server)
+                    .await;
+                let result = gateway.call("recall", &args).await;
+                assert!(!result.contains("foreign-"), "{result}");
+                assert_eq!(memoria_output_is_error(&result), bad_rank, "{result}");
+                if !bad_rank {
+                    let response: Value = serde_json::from_str(&result).unwrap();
+                    assert_eq!(response["items"][0]["memory_id"], "r1");
+                    let warning = &response["astra_memory_reconciliation"];
+                    assert!(warning["message"].is_string());
+                    assert!(warning.get("omitted_ids").is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -4385,9 +4393,8 @@ mod tests {
             "content": "must never surface",
             "session_id": "session-2",
             "user_id": "user-1"
-        }])
-        .to_string();
-        let error = validate_strict_recall_response(&raw, &args)
+        }]);
+        let error = validate_strict_recall_response(&raw, &args, None)
             .expect_err("foreign session content must fail closed");
         assert!(error.starts_with("memory_scope_violation:"));
         assert!(!error.contains("must never surface"));
@@ -4403,26 +4410,24 @@ mod tests {
         let missing_owner = json!([{
             "memory_id": "unproven",
             "session_id": "session-1"
-        }])
-        .to_string();
-        assert!(validate_strict_recall_response(&missing_owner, &args).is_err());
+        }]);
+        assert!(validate_strict_recall_response(&missing_owner, &args, None).is_err());
 
         let valid = json!([{
             "memory_id": "owned",
             "session_id": "session-1",
             "user_id": "user-1"
-        }])
-        .to_string();
-        validate_strict_recall_response(&valid, &args).unwrap();
+        }]);
+        validate_strict_recall_response(&valid, &args, None).unwrap();
     }
 
     #[test]
     fn edge_strict_recall_still_rejects_foreign_session_without_user_field() {
         let args = json!({"scope": "session", "session_id": "session-1"});
-        let valid = json!([{"memory_id": "m1", "session_id": "session-1"}]).to_string();
-        validate_strict_recall_response(&valid, &args).unwrap();
-        let foreign = json!([{"memory_id": "m2", "session_id": "session-2"}]).to_string();
-        assert!(validate_strict_recall_response(&foreign, &args).is_err());
+        let valid = json!([{"memory_id": "m1", "session_id": "session-1"}]);
+        validate_strict_recall_response(&valid, &args, None).unwrap();
+        let foreign = json!([{"memory_id": "m2", "session_id": "session-2"}]);
+        assert!(validate_strict_recall_response(&foreign, &args, None).is_err());
     }
 
     #[test]
@@ -4507,7 +4512,7 @@ mod tests {
         assert_eq!(body["memory_types"], json!(["procedural"]));
         let mut ids = Vec::new();
         let out = MemoriaToolGateway::decorate_recall_response_with_view(
-            r#"[{"memory_id":"a","memory_type":"working","content":"wrong row"}]"#,
+            json!([{"memory_id":"a","memory_type":"working","content":"wrong row"}]),
             &mut ids,
             &args,
             None,
@@ -5583,14 +5588,14 @@ mod memoria_http_client_tests {
     fn recall_previews_are_bounded_and_expand_reads_current_content_by_id() {
         let text = format!("{}end-of-record", "文".repeat(300));
         let row = json!({"memory_id":"m1", "content":text, "source":text, "extra_metadata":{"copy":text}});
-        let raw = json!([row, {"memory_id":"m2","content":"unselected"}]).to_string();
+        let raw = json!([row, {"memory_id":"m2","content":"unselected"}]);
         for (args, limit) in [
             (json!({"top_k":1}), 280),
             (json!({"top_k":1,"view":"compact"}), 96),
         ] {
             let mut selected = Vec::new();
             let out = MemoriaToolGateway::decorate_recall_response_with_view(
-                &raw,
+                raw.clone(),
                 &mut selected,
                 &args,
                 None,
@@ -5629,7 +5634,7 @@ mod memoria_http_client_tests {
             text
         );
         let full = MemoriaToolGateway::decorate_recall_response_with_view(
-            &raw,
+            raw,
             &mut Vec::new(),
             &json!({"view":"full"}),
             None,
