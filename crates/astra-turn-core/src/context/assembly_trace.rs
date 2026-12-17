@@ -109,23 +109,36 @@ pub use astra_turn_types::ModelRequestTraceIdentity;
 /// observability surfaces.
 #[must_use]
 pub fn normalize_content_preview(content: &str) -> String {
-    content
-        .replace(['\r', '\n'], " ⏎ ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    preview_snippet(content, usize::MAX)
 }
 
-/// First `max_chars` chars of [`normalize_content_preview`].
+/// First `max_chars` normalized characters, with an ellipsis only if more follow.
 #[must_use]
 pub fn preview_snippet(content: &str, max_chars: usize) -> String {
-    let normalized = normalize_content_preview(content);
-    let trimmed: String = normalized.chars().take(max_chars).collect();
-    if normalized.chars().count() > max_chars {
-        format!("{trimmed}…")
-    } else {
-        trimmed
+    let mut out = String::new();
+    let mut remaining = max_chars;
+    // Delay whitespace until the next visible character so trailing spaces
+    // never consume the budget or trigger an ellipsis.
+    let mut space = false;
+    for ch in content.chars() {
+        let newline = matches!(ch, '\r' | '\n');
+        if !newline && ch.is_whitespace() {
+            space = true;
+            continue;
+        }
+        let separator = (!out.is_empty() && (space || newline)).then_some(' ');
+        let visible = if newline { '⏎' } else { ch };
+        for c in separator.into_iter().chain([visible]) {
+            if remaining == 0 {
+                out.push('…');
+                return out;
+            }
+            out.push(c);
+            remaining -= 1;
+        }
+        space = newline;
     }
+    out
 }
 
 // ─── System Prompt Breakdown ─────────────────────────────────────────────────
@@ -822,7 +835,12 @@ mod tests {
 
     #[test]
     fn preview_snippet_normalizes_multiline_content() {
-        let preview = preview_snippet("# Session Memory\n## Session Title\nAstra", 80);
-        assert_eq!(preview, "# Session Memory ⏎ ## Session Title ⏎ Astra");
+        let text = "  α\t β\r\n猫  ";
+        assert_eq!(normalize_content_preview(text), "α β ⏎ ⏎ 猫");
+        assert_eq!(preview_snippet(text, 9), "α β ⏎ ⏎ 猫");
+        assert_eq!(preview_snippet(text, 4), "α β …");
+        assert_eq!(preview_snippet(text, 3), "α β…");
+        assert_eq!(preview_snippet(text, 0), "…");
+        assert_eq!(preview_snippet(" \t ", 0), "");
     }
 }

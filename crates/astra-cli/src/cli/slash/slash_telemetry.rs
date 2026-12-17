@@ -453,6 +453,29 @@ fn show_help() {
 
 // ─── Deep Trace: Context Assembly ────────────────────────────────────────────
 
+fn show_prompt_memories(sp: &astra_turn_core::context_assembly_trace::SystemPromptBreakdown) {
+    let Some(memories) = sp.admitted_memories().filter(|entries| !entries.is_empty()) else {
+        return;
+    };
+    // Volatile excerpts are outside the stable system prompt token count.
+    let tokens: u64 = memories.iter().map(|m| u64::from(m.tokens)).sum();
+    eprintln!(
+        "\n  {} ({}) · ~{tokens} tokens",
+        "▸ Saved excerpts".bold(),
+        memories.len()
+    );
+    for mem in memories {
+        eprintln!(
+            "    {} [{:.2}] {} (~{} tok) {}",
+            "•".dim(),
+            mem.relevance_score,
+            mem.memory_type.as_str().dim(),
+            mem.tokens,
+            astra_turn_core::context_assembly_trace::preview_snippet(&mem.content_preview, 50)
+        );
+    }
+}
+
 fn show_context_trace(
     session: &std::sync::Arc<std::sync::RwLock<astra_runtime::observability::ObservabilitySession>>,
     arg: &str,
@@ -532,35 +555,13 @@ fn show_context_trace(
             );
         }
     }
-    if let Some(memories) = sp.admitted_memories().filter(|entries| !entries.is_empty()) {
-        eprintln!(
-            "    {:<22} {} memories",
-            "repo_memories:".dim(),
-            memories.len().to_string().magenta()
-        );
-        for mem in memories {
-            let preview: String = mem.content_preview.chars().take(50).collect();
-            let suffix = if mem.content_preview.len() > 50 {
-                "…"
-            } else {
-                ""
-            };
-            eprintln!(
-                "      {} [{:.2}] {} ({} tok) {}{}",
-                "•".dim(),
-                mem.relevance_score,
-                mem.memory_type.clone().dim(),
-                mem.tokens,
-                preview,
-                suffix
-            );
-        }
-    }
     eprintln!(
         "    {:<22} {} tokens",
         "total:".bold().dim(),
         sp.total_tokens.to_string().magenta().bold()
     );
+
+    show_prompt_memories(sp);
 
     // ── Memory Retrieval ──
     let mem = &trace.memory;
@@ -928,15 +929,6 @@ fn show_context_detail(
         if skills_total > 0 {
             items.push(("skills", skills_total));
         }
-        let mem_total: u32 = sp
-            .admitted_memories()
-            .unwrap_or_default()
-            .iter()
-            .map(|m| m.tokens)
-            .sum();
-        if mem_total > 0 {
-            items.push(("repo_memories", mem_total));
-        }
         items
     };
 
@@ -973,27 +965,7 @@ fn show_context_detail(
         }
     }
 
-    // Individual repo memories
-    if let Some(memories) = sp.admitted_memories().filter(|entries| !entries.is_empty()) {
-        for mem in memories {
-            let m_pct = mem.tokens as f64 / sp_total * 100.0;
-            let preview: String = mem.content_preview.chars().take(40).collect();
-            let suffix = if mem.content_preview.len() > 40 {
-                "…"
-            } else {
-                ""
-            };
-            eprintln!(
-                "      {} [{:.2}] {} tok ({:.1}%) {}{}",
-                "•".dim(),
-                mem.relevance_score,
-                mem.tokens,
-                m_pct,
-                preview,
-                suffix
-            );
-        }
-    }
+    show_prompt_memories(sp);
 
     // ── History ──
     let hist_pct = tb.history_tokens as f64 / total * 100.0;
