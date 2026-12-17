@@ -1730,6 +1730,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         // phase, so policy-rejected requests appeared in the transcript but were
         // absent from llm_round/run-event projections.
         let PreparedToolRound {
+            preparation_calls,
             physical_tool_calls,
             logical_tool_calls,
             deferred_activations_by_call_id,
@@ -1758,7 +1759,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 .to_string(),
         );
         }
-        publish_live_snapshot_for_observation_calls(host, state, all_tool_calls);
+        publish_live_snapshot_for_observation_calls(host, state, &preparation_calls);
         let active_server_rollback_boundary =
             state.runtime_tool_executor.as_deref().and_then(|executor| {
                 open_server_rollback_boundary(
@@ -1766,10 +1767,11 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                     executor,
                     session_turn_number(state),
                     turn_index as u32,
-                    all_tool_calls,
+                    &preparation_calls,
                 )
             });
 
+        drop(preparation_calls);
         let errors_before_round = state.turn_guard.errors.total_errors;
         let errors_by_cat_before = state.turn_guard.errors.errors_by_category.clone();
 

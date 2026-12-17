@@ -250,7 +250,10 @@ model argument or part of the durable capability identity.
 
 For a selected source Skill, `skill(resource_path=...)` reads a package-relative
 text resource through the same custody and policy checks, with a 64 KiB content
-limit. Absolute paths, traversal and URLs are rejected. Resource reads do not
+limit. When a server-resolved resource exceeds the inline Skill budget, the
+model receives a JSON handle for the sanitized result. It can read windows
+with `introspect`. If retention fails, the result reports a delivery error.
+Absolute paths, traversal and URLs are rejected. Resource reads do not
 activate the Skill again or register additional execution authority. Source
 discovery remains with its admitted discovery tool; `discover_skills` searches
 only an admitted, enumerable directory.

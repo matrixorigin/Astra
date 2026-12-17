@@ -153,7 +153,7 @@ impl OutputPreview {
                     }
                 }
             }
-            let non_utf8 = text.contains('\u{fffd}');
+            let non_utf8 = tail.decoding_loss || !tail.utf8_pending.is_empty();
             return (text.into_bytes(), true, non_utf8);
         }
         let non_utf8 = std::str::from_utf8(&self.prefix).is_err();
@@ -180,6 +180,7 @@ pub struct LiveRedactor {
     committed_output: Option<String>,
     tail: VecDeque<u8>,
     utf8_pending: Vec<u8>,
+    decoding_loss: bool,
     pending: Vec<u8>,
     pending_start: u64,
     position: u64,
@@ -226,17 +227,21 @@ impl LiveRedactor {
             // see those same bytes. Keep a split code point until its next
             // write rather than treating its partial bytes as delimiters.
             if self.utf8_pending.is_empty() {
-                let end = complete_utf8_prefix(chunk);
-                self.append_chunk(String::from_utf8_lossy(&chunk[..end]).as_bytes());
-                self.utf8_pending.extend_from_slice(&chunk[end..]);
+                self.decode_chunk(chunk);
             } else {
                 let mut input = std::mem::take(&mut self.utf8_pending);
                 input.extend_from_slice(chunk);
-                let end = complete_utf8_prefix(&input);
-                self.append_chunk(String::from_utf8_lossy(&input[..end]).as_bytes());
-                self.utf8_pending.extend_from_slice(&input[end..]);
+                self.decode_chunk(&input);
             }
         }
+    }
+
+    fn decode_chunk(&mut self, input: &[u8]) {
+        let end = complete_utf8_prefix(input);
+        let decoded = String::from_utf8_lossy(&input[..end]);
+        self.decoding_loss |= matches!(decoded, std::borrow::Cow::Owned(_));
+        self.append_chunk(decoded.as_bytes());
+        self.utf8_pending.extend_from_slice(&input[end..]);
     }
 
     fn append_chunk(&mut self, bytes: &[u8]) {
@@ -583,6 +588,33 @@ fn lossy_offset_to_raw(bytes: &[u8], offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoding_loss_tracks_raw_bytes_even_outside_the_preview() {
+        for captured in [false, true] {
+            for invalid in [false, true] {
+                let mut preview = OutputPreview::new(1024, !captured);
+                let mut capture = captured.then(LiveRedactor::default);
+                let padding = vec![b' '; TAIL_BYTES + 1];
+                for bytes in [
+                    &padding[..],
+                    if invalid { b"\xff" } else { b"x" },
+                    &padding,
+                    if invalid { b"e" } else { b"\xef" },
+                    if invalid { b"nd" } else { b"\xbf\xbd" },
+                ] {
+                    preview.append(bytes);
+                    if let Some(tail) = &mut capture {
+                        tail.append(bytes);
+                    }
+                }
+                let (output, truncated, loss) = preview.finish_with_capture(false, || capture);
+                let ending = if invalid { "end" } else { "\u{fffd}" };
+                assert!(truncated && output.ends_with(ending.as_bytes()));
+                assert_eq!(loss, invalid);
+            }
+        }
+    }
 
     #[test]
     fn bounded_output_retains_safe_tail_and_resolves_natural_eof() {

@@ -211,7 +211,7 @@ fn persist_tool_result_for_record_with_authority(
     )
 }
 
-/// Retain a pre-resolved result only when its final canonical budget requires it.
+/// Retain a sanitized result that exceeds its tool or canonical delivery budget.
 pub(crate) fn retain_canonical_tool_result(
     user_id: Option<&str>,
     session_id: Option<&String>,
@@ -293,8 +293,9 @@ fn persist_tool_document_for_record_with_authority(
     let (Some(sid), Some(run_id)) = (current_session_id, current_run_id) else {
         return Ok(unavailable());
     };
-    let session_dir = model_tool_result_session_dir(current_user_id, sid)
-        .expect("validated session_id must resolve tool-result session dir");
+    let Ok(session_dir) = model_tool_result_session_dir(current_user_id, sid) else {
+        return Ok(unavailable());
+    };
     match astra_turn_core::tool_result_storage::persist_tool_document_with_descriptor(
         &session_dir,
         run_id,
