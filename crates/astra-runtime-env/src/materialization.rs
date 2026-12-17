@@ -8,9 +8,13 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[cfg(unix)]
 mod volume;
+
+const IDENTITY_CREATE_ATTEMPTS: u32 = 3;
+const IDENTITY_CREATE_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Stable machine code for a saved checkout binding that no longer matches the
 /// current directory (for example after moving to another computer, restoring
@@ -138,6 +142,52 @@ fn device_identity_path(state_root: &Path) -> PathBuf {
         .join("device.id")
 }
 
+fn create_identity_temporary_file(path: &Path, description: &str) -> Result<fs::File, String> {
+    create_identity_temporary_file_with(
+        path,
+        description,
+        |path| OpenOptions::new().write(true).create_new(true).open(path),
+        std::thread::sleep,
+    )
+}
+
+fn create_identity_temporary_file_with(
+    path: &Path,
+    description: &str,
+    mut open: impl FnMut(&Path) -> std::io::Result<fs::File>,
+    mut wait: impl FnMut(Duration),
+) -> Result<fs::File, String> {
+    let mut attempt = 1;
+    loop {
+        match open(path) {
+            Ok(file) => return Ok(file),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < IDENTITY_CREATE_ATTEMPTS =>
+            {
+                wait(IDENTITY_CREATE_RETRY_DELAY * attempt);
+                attempt += 1;
+            }
+            Err(error) => {
+                let recovery = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    format!(
+                        " Check that parent directory '{}' is writable and that OS privacy controls or security software are not blocking Astra, then retry.",
+                        path.parent().unwrap_or_else(|| Path::new(".")).display()
+                    )
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "failed to create {description} temporary file '{}' after {attempt} attempt(s): {error} (kind={:?}, raw_os_error={:?}).{recovery}",
+                    path.display(),
+                    error.kind(),
+                    error.raw_os_error()
+                ));
+            }
+        }
+    }
+}
+
 /// Publish one identity file without ever exposing a partial value. A synced
 /// temporary file is hard-linked into place, which gives us no-replace
 /// semantics on the same filesystem. The caller may provide an expected value
@@ -202,16 +252,7 @@ fn load_or_create_identity_file(
                 ));
                 let value = expected.map_or_else(&create_value, |(value, _)| value.to_owned());
                 let publish = (|| -> Result<bool, String> {
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&temporary)
-                        .map_err(|error| {
-                            format!(
-                                "failed to create {description} temporary file '{}': {error}",
-                                temporary.display()
-                            )
-                        })?;
+                    let mut file = create_identity_temporary_file(&temporary, description)?;
                     file.write_all(value.as_bytes()).map_err(|error| {
                         format!(
                             "failed to write {description} temporary file '{}': {error}",
@@ -605,6 +646,95 @@ fn load_or_create_materialization_id_with_resolver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_file_creation_retries_transient_permission_denied() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".workspace.checkout-tmp-test");
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let file = create_identity_temporary_file_with(
+            &path,
+            "workspace checkout binding",
+            |path| {
+                attempts += 1;
+                if attempts < IDENTITY_CREATE_ATTEMPTS {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Operation not permitted (os error 1)",
+                    ))
+                } else {
+                    OpenOptions::new().write(true).create_new(true).open(path)
+                }
+            },
+            |delay| waits.push(delay),
+        )
+        .unwrap();
+        drop(file);
+
+        assert_eq!(attempts, IDENTITY_CREATE_ATTEMPTS);
+        assert_eq!(
+            waits,
+            vec![IDENTITY_CREATE_RETRY_DELAY, IDENTITY_CREATE_RETRY_DELAY * 2,]
+        );
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn temporary_file_creation_reports_persistent_permission_denied() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".workspace.checkout-tmp-test");
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let error = create_identity_temporary_file_with(
+            &path,
+            "workspace checkout binding",
+            |_| {
+                attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Operation not permitted (os error 1)",
+                ))
+            },
+            |delay| waits.push(delay),
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, IDENTITY_CREATE_ATTEMPTS);
+        assert_eq!(waits.len(), (IDENTITY_CREATE_ATTEMPTS - 1) as usize);
+        assert!(error.contains("after 3 attempt(s)"));
+        assert!(error.contains("kind=PermissionDenied"));
+        assert!(error.contains("raw_os_error="));
+        assert!(error.contains(&directory.path().display().to_string()));
+        assert!(error.contains("OS privacy controls or security software"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn temporary_file_creation_does_not_retry_unrelated_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(".workspace.checkout-tmp-test");
+        let mut attempts = 0;
+        let mut waits = Vec::new();
+        let error = create_identity_temporary_file_with(
+            &path,
+            "workspace checkout binding",
+            |_| {
+                attempts += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "temporary path already exists",
+                ))
+            },
+            |delay| waits.push(delay),
+        )
+        .unwrap_err();
+
+        assert_eq!(attempts, 1);
+        assert!(waits.is_empty());
+        assert!(error.contains("temporary path already exists"));
+        assert!(!error.contains("OS privacy controls"));
+    }
 
     #[cfg(unix)]
     fn legacy_checkout_identity(
