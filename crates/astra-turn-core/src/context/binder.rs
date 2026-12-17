@@ -247,9 +247,15 @@ fn render_memory<'a>(
         let marker_units: usize = marker.chars().map(text_token_units).sum();
         let available = remaining.saturating_sub(separator.len() + marker_units);
         let content = entry.content.trim();
-        let (admitted, units) = memory_prefix(content, available);
-        // A partial notice can lose the recall instruction.
-        let clipped = admitted.len() != content.len();
+        // A working excerpt's truncation mark belongs to the evidence.
+        // Opening cursor guidance is optional but must be admitted whole.
+        let required = if working {
+            content.len()
+        } else {
+            entry.preview_range.end
+        };
+        let (admitted, units) = memory_prefix(content, available, required);
+        let clipped = admitted.len() < required;
         omitted |= working && clipped;
         if clipped && (!first || entry.is_inventory_notice()) {
             // Keep looking for complete notes before spending the residual
@@ -270,7 +276,7 @@ fn render_memory<'a>(
             }
             continue;
         }
-        if admitted.is_empty() {
+        if admitted.len() <= entry.preview_range.start {
             continue;
         }
         append_memory(&mut section, &mut memories, entry, &marker, admitted);
@@ -331,9 +337,20 @@ fn compare_score_desc(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }
 
-fn memory_prefix(content: &str, budget: usize) -> (&str, usize) {
+fn memory_prefix(content: &str, budget: usize, required: usize) -> (&str, usize) {
     let mut used = 0;
     for (offset, ch) in content.char_indices() {
+        if offset == required {
+            let suffix = content[offset..]
+                .chars()
+                .map(text_token_units)
+                .sum::<usize>();
+            return if suffix <= budget - used {
+                (content, used + suffix)
+            } else {
+                (&content[..offset], used)
+            };
+        }
         let cost = text_token_units(ch);
         if cost > budget - used {
             return (&content[..offset], used);
@@ -1094,11 +1111,32 @@ mod tests {
         let (_, trace) = bind_memory(&planned_memory(budget), &fixture.context());
         assert_eq!(trace[0].content_preview, "é");
         fixture.external.memory_entries[0].preview_range = 4..6;
+        fixture
+            .external
+            .memory_entries
+            .push(MemoryEntry::new("usable note"));
+        let (section, trace) = bind_memory(&planned_memory(budget), &fixture.context());
+        assert_eq!(section, format!("{MEMORY_SECTION_HEADER}usable note"));
+        assert!(trace.is_empty());
+    }
+
+    #[test]
+    fn partial_cursor_guidance_does_not_displace_a_complete_note() {
+        let mut fixture = test_sources();
+        let body = "Prefer concise answers.";
+        let guidance = "More preferences available. Use this ID as the profile cursor or recall a specific topic.";
+        let mut entry = MemoryEntry::scored(format!("{body}\n{guidance}"), 1.0)
+            .with_memory_identity("p", "profile");
+        entry.preview_range.end = body.len();
+        fixture.external.memory_entries = vec![entry, MemoryEntry::new("next note")];
+        let (section, trace) = bind_memory(&planned_memory(28), &fixture.context());
         assert!(
-            bind_memory(&planned_memory(budget), &fixture.context())
-                .1
-                .is_empty()
+            section.ends_with(&format!("{body}\n\nnext note")),
+            "{section}"
         );
+        assert_eq!(trace[0].content_preview, body);
+        let (full, _) = bind_memory(&planned_memory(100), &fixture.context());
+        assert!(full.contains(guidance));
     }
 
     #[test]
