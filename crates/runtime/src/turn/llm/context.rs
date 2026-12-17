@@ -2838,14 +2838,14 @@ mod context_cache_contract_tests {
         };
         // Both records fit retrieval. The final 256-token section fits the
         // notice and the small record, but not the notice and the large one.
-        for prefix in ["000", "001"] {
+        for (prefix, more_may_exist) in [("000", true), ("001", true), ("000", false)] {
             let entries = build_retrieved_working_memory_entries(
                 &[
                     working("working-1", format!("{prefix}{}", "a".repeat(716)), 1.0),
                     working("short", "Verify the release".into(), 0.8),
                 ],
                 4_000,
-                true,
+                more_may_exist,
             );
             let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
             state
@@ -2866,7 +2866,11 @@ mod context_cache_contract_tests {
                 .iter()
                 .map(message_text)
                 .collect::<String>();
-            assert!(text.contains("working memories may be missing"), "{prefix}");
+            assert_eq!(
+                text.matches("working memories may be missing").count(),
+                1,
+                "{prefix}, more={more_may_exist}"
+            );
             assert!(text.contains("Verify the release"));
             assert!(!text.contains("working-1"));
             let notes = output.breakdown.admitted_memories().unwrap();
@@ -2895,7 +2899,7 @@ mod context_cache_contract_tests {
                     .with_memory_identity("lower", "working"),
                 MemoryEntry::scored("higher value memory", 2.0)
                     .with_memory_identity("higher", "working"),
-                MemoryEntry::inventory_notice("working memory may be missing"),
+                MemoryEntry::inventory_notice(),
             ];
             let mut input = context_contract_input(
                 &mut state,
@@ -2930,11 +2934,11 @@ mod context_cache_contract_tests {
             assert_eq!(traced[0].relevance_score, 2.0);
             assert!(traced.iter().all(|m| volatile.contains(&m.content_preview)));
             assert!(high < low);
-            assert!(volatile.contains("working memory may be missing"));
+            assert!(volatile.contains("working memories may be missing"));
             for text in [
                 "higher value memory",
                 "lower value memory",
-                "working memory may be missing",
+                "working memories may be missing",
             ] {
                 assert!(
                     !stable.contains(text),

@@ -210,7 +210,8 @@ session-scoped working memories under the current read grant. When bounded
 retrieval reaches its limit or a record does not fit the memory budget, a
 volatile context notice tells the model that working memories may be missing
 and can be recalled when relevant, subject to the available context budget.
-The binder admits the complete notice before ranking saved records. If the
+If the final prompt budget first causes an omission, the binder adds the
+same notice. It prioritizes the complete notice over saved records. If the
 notice itself cannot fit, the binder skips it. Oversized records following
 the notice are omitted so smaller complete records can still fit. The
 notice does not trigger reads beyond the existing

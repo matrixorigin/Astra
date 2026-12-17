@@ -154,12 +154,17 @@ pub struct MemoryEntry {
 }
 
 impl MemoryEntry {
+    pub const COMPACTION_WORKING: &str = "memoria.compaction_working";
     const INVENTORY_NOTICE: &str = "memoria.compaction_inventory_notice";
 
     /// An omission notice describes the whole result set, not a scored record.
     #[must_use]
-    pub fn inventory_notice(content: impl Into<String>) -> Self {
-        Self::new(content).with_source(Self::INVENTORY_NOTICE)
+    pub fn inventory_notice() -> Self {
+        Self::new(concat!(
+            "Some session working memories may be missing from this context; ",
+            "use the memory tool to recall them if relevant."
+        ))
+        .with_source(Self::INVENTORY_NOTICE)
     }
 
     pub(crate) fn is_inventory_notice(&self) -> bool {

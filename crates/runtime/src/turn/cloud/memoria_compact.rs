@@ -685,6 +685,8 @@ pub(in crate::turn) fn build_retrieved_working_memory_entries(
     max_tokens: usize,
     more_may_exist: bool,
 ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
+    use astra_turn_core::context_sources::MemoryEntry;
+
     if max_tokens == 0 {
         return Vec::new();
     }
@@ -723,9 +725,9 @@ pub(in crate::turn) fn build_retrieved_working_memory_entries(
             .filter(|score| score.is_finite())
             .unwrap_or(0.0);
         candidate_tokens = candidate_tokens.saturating_add(estimated_tokens);
-        let mut entry = astra_turn_core::context_sources::MemoryEntry::scored(evidence, score)
+        let mut entry = MemoryEntry::scored(evidence, score)
             .with_memory_identity(memory_id, "working")
-            .with_source("memoria.compaction_working")
+            .with_source(MemoryEntry::COMPACTION_WORKING)
             .with_token_estimate(u32::try_from(estimated_tokens).unwrap_or(u32::MAX));
         entry.preview_range = PREFIX.len()..PREFIX.len() + content.len();
         candidates.push(entry);
@@ -734,12 +736,7 @@ pub(in crate::turn) fn build_retrieved_working_memory_entries(
     // Account for the notice before selecting candidates, so a large earlier
     // record cannot displace both the notice and a smaller useful record.
     let notice = (omitted || candidate_tokens > max_tokens)
-        .then(|| {
-            astra_turn_core::context_sources::MemoryEntry::inventory_notice(concat!(
-                "Some session working memories may be missing from this context; ",
-                "use the memory tool to recall them if relevant."
-            ))
-        })
+        .then(MemoryEntry::inventory_notice)
         .filter(|entry| entry.token_estimate as usize <= max_tokens);
     let mut remaining_tokens = max_tokens.saturating_sub(
         notice

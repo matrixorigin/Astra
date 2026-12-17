@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::context_assembly_trace::{MemoryInjection, preview_snippet};
 use crate::context_planner::ContextPlan;
-use crate::context_sources::ContextSources;
+use crate::context_sources::{ContextSources, MemoryEntry};
 use crate::section_types::{
     BYTES_PER_TOKEN_ESTIMATE, BoundSection, PlannedSection, SectionArtifact, SectionKind,
     estimate_text_tokens, text_token_units,
@@ -180,11 +180,11 @@ fn bind_memory(
     sources: &ContextSources<'_>,
 ) -> (String, Vec<MemoryInjection>) {
     // The estimator rounds down once for the entire rendered section.
-    let mut remaining = (planned.estimated_tokens as usize)
+    let budget = (planned.estimated_tokens as usize)
         .saturating_mul(BYTES_PER_TOKEN_ESTIMATE)
         .saturating_add(BYTES_PER_TOKEN_ESTIMATE - 1)
         .saturating_sub(MEMORY_SECTION_HEADER.len());
-    if remaining == 0 || sources.external.memory_entries.is_empty() {
+    if budget == 0 || sources.external.memory_entries.is_empty() {
         return Default::default();
     }
 
@@ -204,14 +204,38 @@ fn bind_memory(
     });
 
     let mut seen = HashSet::new();
+    entries.retain(|entry| !entry.content.trim().is_empty() && seen.insert(entry.content_hash));
+
+    let (section, memories, omitted) = render_memory(entries.iter().copied(), budget);
+    if omitted
+        && !entries
+            .first()
+            .is_some_and(|entry| entry.is_inventory_notice())
+    {
+        // Only the final bound knows the cost of markers and separators. If
+        // it causes the first omission, give the notice the same priority
+        // as a retrieval notice and trace only the final selection.
+        let notice = MemoryEntry::inventory_notice();
+        let (section, memories, _) = render_memory(std::iter::once(&notice).chain(entries), budget);
+        return (section, memories);
+    }
+    (section, memories)
+}
+
+fn render_memory<'a>(
+    entries: impl IntoIterator<Item = &'a MemoryEntry>,
+    mut remaining: usize,
+) -> (String, Vec<MemoryInjection>, bool) {
     let mut section = String::new();
     let mut memories = Vec::new();
+    let mut omitted = false;
     for entry in entries {
-        if remaining == 0 {
-            break;
-        }
-        let content = entry.content.trim();
-        if content.is_empty() || !seen.insert(entry.content_hash) {
+        let working = entry.source.as_deref() == Some(MemoryEntry::COMPACTION_WORKING);
+        let first = section.is_empty();
+        let separator = if first { "" } else { "\n\n" };
+        let hint = (entry.token_estimate as usize).saturating_mul(BYTES_PER_TOKEN_ESTIMATE);
+        if remaining == 0 || (!first && hint > remaining.saturating_sub(separator.len())) {
+            omitted |= working;
             continue;
         }
         let identity = entry
@@ -219,21 +243,17 @@ fn bind_memory(
             .as_deref()
             .zip(entry.memory_type.as_deref())
             .filter(|(id, kind)| !id.trim().is_empty() && !kind.trim().is_empty());
-        let first = section.is_empty();
-        let separator = if first { "" } else { "\n\n" };
-        let hint = (entry.token_estimate as usize).saturating_mul(BYTES_PER_TOKEN_ESTIMATE);
-        if !first && hint > remaining.saturating_sub(separator.len()) {
-            continue;
-        }
         let marker = match identity {
             Some((id, kind)) => format!("[Memory evidence id={id} type={kind}]\n"),
             None => String::new(),
         };
         let marker_units: usize = marker.chars().map(text_token_units).sum();
         let available = remaining.saturating_sub(separator.len() + marker_units);
+        let content = entry.content.trim();
         let (admitted, units) = memory_prefix(content, available);
         // A partial notice can lose the recall instruction.
         let clipped = admitted.len() != content.len();
+        omitted |= working && clipped;
         if admitted.is_empty() || (clipped && (!first || entry.is_inventory_notice())) {
             continue;
         }
@@ -243,7 +263,11 @@ fn bind_memory(
         section.push_str(separator);
         section.push_str(&marker);
         section.push_str(admitted);
-        remaining = remaining.saturating_sub(separator.len() + hint.max(marker_units + units));
+        remaining = if clipped {
+            0
+        } else {
+            remaining.saturating_sub(separator.len() + hint.max(marker_units + units))
+        };
 
         let preview = &entry.preview_range;
         if let Some((id, kind)) = identity
@@ -259,11 +283,8 @@ fn bind_memory(
                 content_preview: preview_snippet(body, 100),
             });
         }
-        if clipped {
-            break;
-        }
     }
-    (section, memories)
+    (section, memories, omitted)
 }
 
 fn compare_score_desc(a: f64, b: f64) -> Ordering {
@@ -838,7 +859,7 @@ mod tests {
         let mut fixture = test_sources();
         fixture.external.memory_entries = vec![
             MemoryEntry::scored("short", 2.0),
-            MemoryEntry::inventory_notice("Some notes may be missing. Recall as needed."),
+            MemoryEntry::inventory_notice(),
         ];
         let sources = fixture.context();
         let (small, _) = bind_memory(&planned_memory(8), &sources);
@@ -846,8 +867,36 @@ mod tests {
         let (large, _) = bind_memory(&planned_memory(64), &sources);
         assert_eq!(
             large,
-            "## User Memories\nSome notes may be missing. Recall as needed.\n\nshort"
+            format!(
+                "## User Memories\n{}\n\nshort",
+                MemoryEntry::inventory_notice().content
+            )
         );
+    }
+
+    #[test]
+    fn final_budget_notifies_only_for_distinct_omitted_working_memories() {
+        let mut fixture = test_sources();
+        let note = MemoryEntry::scored("a".repeat(180), 1.0)
+            .with_source(MemoryEntry::COMPACTION_WORKING)
+            .with_memory_identity("first", "working");
+        fixture.external.memory_entries = vec![note.clone(), note];
+        let budget = planned_memory(64);
+        let (full, notes) = bind_memory(&budget, &fixture.context());
+        assert_eq!(notes.len(), 1);
+        assert!(!full.contains("may be missing"));
+
+        fixture.external.memory_entries.push(
+            MemoryEntry::new("short")
+                .with_source(MemoryEntry::COMPACTION_WORKING)
+                .with_memory_identity("second", "working"),
+        );
+        let (limited, notes) = bind_memory(&budget, &fixture.context());
+        assert!(estimate_text_tokens(&limited) <= 64);
+        assert!(limited.contains("may be missing"));
+        assert!(!limited.contains("id=first"));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].memory_id, "second");
     }
 
     #[test]
