@@ -275,6 +275,14 @@ After moving a checkout, use `/memory` to find an older note.
 Turning memory off keeps existing records and chat history. You can still
 manage entries explicitly with `/memory`.
 
+Use `/memory context` or choose **Last prompt** from the **Tab** menu to
+see saved excerpts in the last recorded prompt of the completed turn.
+This local view makes no service or model request. Select an excerpt and
+press **Enter** to prepare `/memory show`. Submit it to check the current
+record with your current permissions. It may have changed or been deleted.
+Opening hints can disappear on later requests. An empty view does not mean
+the store is empty. Use `/memory search <topic>` to look further.
+
 Use `/memory organize` after settling a lasting preference or project decision.
 The current model compares recent conversation excerpts with saved notes
 from this session. It can look up related notes, save a new decision, correct

@@ -710,9 +710,8 @@ fn build_retrieved_working_memory_entries(
         }
 
         let freshness = memory.freshness_suffix();
-        let evidence = format!(
-            "Current-session working-memory evidence. It may be incomplete or stale; the latest user request and live tool results take precedence.\n{content}{freshness}"
-        );
+        const PREFIX: &str = "Current-session working-memory evidence. It may be incomplete or stale; the latest user request and live tool results take precedence.\n";
+        let evidence = format!("{PREFIX}{content}{freshness}");
         let estimated_tokens = crate::prompts::estimate_str_tokens(&evidence).max(1);
         if estimated_tokens > max_tokens {
             omitted = true;
@@ -724,12 +723,12 @@ fn build_retrieved_working_memory_entries(
             .filter(|score| score.is_finite())
             .unwrap_or(0.0);
         candidate_tokens = candidate_tokens.saturating_add(estimated_tokens);
-        candidates.push(
-            astra_turn_core::context_sources::MemoryEntry::scored(evidence, score)
-                .with_memory_identity(memory_id, "working")
-                .with_source("memoria.compaction_working")
-                .with_token_estimate(u32::try_from(estimated_tokens).unwrap_or(u32::MAX)),
-        );
+        let mut entry = astra_turn_core::context_sources::MemoryEntry::scored(evidence, score)
+            .with_memory_identity(memory_id, "working")
+            .with_source("memoria.compaction_working")
+            .with_token_estimate(u32::try_from(estimated_tokens).unwrap_or(u32::MAX));
+        entry.preview_range = PREFIX.len()..PREFIX.len() + content.len();
+        candidates.push(entry);
     }
 
     // Account for the notice before selecting candidates, so a large earlier
@@ -1221,7 +1220,10 @@ mod tests {
         let entries = build_retrieved_working_memory_entries(&memories, 1_000, false);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].memory_id.as_deref(), Some("working-1"));
-        assert!(entries[0].content.contains("Continue the migration"));
+        assert_eq!(
+            entries[0].content[entries[0].preview_range.clone()],
+            memories[0].content
+        );
         assert_eq!(entries[1].memory_id.as_deref(), Some("working-2"));
         assert_eq!(entries[1].memory_type.as_deref(), Some("working"));
         assert!(entries[1].content.contains("server bridge"));

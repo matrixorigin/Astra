@@ -190,33 +190,6 @@ fn estimate_json_tokens_u64(value: &Value) -> u64 {
     }
 }
 
-pub(crate) fn prompt_memory_injections(
-    entries: &[astra_turn_core::context_sources::MemoryEntry],
-) -> Vec<astra_turn_core::context_assembly_trace::MemoryInjection> {
-    entries
-        .iter()
-        .map(
-            |entry| astra_turn_core::context_assembly_trace::MemoryInjection {
-                memory_id: entry
-                    .memory_id
-                    .clone()
-                    .unwrap_or_else(|| format!("content-{:016x}", entry.content_hash)),
-                memory_type: entry
-                    .memory_type
-                    .clone()
-                    .or_else(|| entry.source.clone())
-                    .unwrap_or_else(|| "unknown".into()),
-                tokens: entry.token_estimate,
-                relevance_score: entry.relevance_score,
-                content_preview: astra_turn_core::context_assembly_trace::preview_snippet(
-                    &entry.content,
-                    100,
-                ),
-            },
-        )
-        .collect()
-}
-
 fn resolve_pipeline_session_current_date(
     pipeline_session: Option<&astra_turn_core::pipeline_session::PipelineSession>,
     user_id: Option<&str>,
@@ -1127,7 +1100,6 @@ pub(crate) fn assemble_context_pipeline(
         .is_some_and(|text| !text.trim().is_empty());
     let mut breakdown = astra_turn_core::context_assembly_trace::SystemPromptBreakdown {
         total_tokens: 0,
-        repository_memories: prompt_memory_injections(&external.memory_entries),
         context_signals: astra_turn_core::context_assembly_trace::PromptContextSignals {
             system_prompt_override,
             ..Default::default()
@@ -1137,6 +1109,10 @@ pub(crate) fn assemble_context_pipeline(
 
     let round_within_turn = state.current_round_index;
     let inject_volatile = cache_cap.should_inject_volatile_on_round(round_within_turn);
+    if inject_volatile {
+        breakdown.repository_memories = pipeline_output.memory_injections;
+    }
+    let prompt_memory_count = breakdown.repository_memories.len();
 
     let (mut system_messages, mut volatile_preamble) = match cache_cap.volatile_placement {
         VolatilePlacement::MarkerIsolated => {
@@ -1280,7 +1256,7 @@ pub(crate) fn assemble_context_pipeline(
             runtime_manifest: runtime_manifest_with_memory_context(
                 state.runtime_manifest.clone(),
                 input.runtime_signals.memory_provider_source,
-                external.memory_entries.len(),
+                prompt_memory_count,
             ),
         },
     })
@@ -2018,21 +1994,6 @@ mod context_cache_contract_tests {
             estimate >= content_floor,
             "json estimate must preserve the shared text-token floor: estimate={estimate}, floor={content_floor}"
         );
-    }
-
-    #[test]
-    fn prompt_memory_trace_preserves_backend_identity_and_type() {
-        let entry = astra_turn_core::context_sources::MemoryEntry::scored(
-            "typed compact recall evidence",
-            0.87,
-        )
-        .with_memory_identity("memory-42", "semantic")
-        .with_source("memoria.prefetch");
-        let trace = prompt_memory_injections(&[entry]);
-        assert_eq!(trace.len(), 1);
-        assert_eq!(trace[0].memory_id, "memory-42");
-        assert_eq!(trace[0].memory_type, "semantic");
-        assert_eq!(trace[0].relevance_score, 0.87);
     }
 
     #[test]
@@ -2859,6 +2820,7 @@ mod context_cache_contract_tests {
 
     #[test]
     fn shared_assembly_ranks_recall_and_keeps_memory_volatile() {
+        use astra_turn_core::cache_placement::{CacheCapability, VolatileDeliveryPolicy};
         use astra_turn_core::context_sources::MemoryEntry;
         for provider in ["openai", "anthropic"] {
             let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
@@ -2870,6 +2832,8 @@ mod context_cache_contract_tests {
                 is_anthropic: provider == "anthropic",
             };
             let entries = vec![
+                MemoryEntry::scored("higher value memory", 0.1),
+                MemoryEntry::scored(" ", 0.8),
                 MemoryEntry::scored("lower value memory", 1.0),
                 MemoryEntry::scored("higher value memory", 2.0),
                 MemoryEntry::scored("working memory may be missing", 1.0)
@@ -2901,6 +2865,11 @@ mod context_cache_contract_tests {
             let low = volatile
                 .find("lower value memory")
                 .expect("low-priority recall visible");
+            let traced = &output.breakdown.repository_memories;
+            assert_eq!(traced.len(), 3);
+            assert_eq!(traced[0].content_preview, "higher value memory");
+            assert_eq!(traced[0].relevance_score, 2.0);
+            assert!(traced.iter().all(|m| volatile.contains(&m.content_preview)));
             assert!(high < low);
             assert!(volatile.contains("working memory may be missing"));
             for text in [
@@ -2913,6 +2882,18 @@ mod context_cache_contract_tests {
                     "memory must stay outside stable prefix: {provider}"
                 );
             }
+            let mut input = context_contract_input(
+                &mut state,
+                ToolSurfacePlan::from_visible_tools(&tools, &restricted),
+                RuntimeSignals::new(&edge, None).with_memory_entries(&entries),
+                &cache,
+            );
+            input.provider = provider;
+            let mut capability = CacheCapability::from_explicit_or_provider(None, provider);
+            capability.volatile_delivery = VolatileDeliveryPolicy::RequiredOnly;
+            input.cache_capability = Some(capability);
+            let suppressed = assemble_context_pipeline(input).unwrap();
+            assert!(suppressed.breakdown.repository_memories.is_empty());
         }
     }
 

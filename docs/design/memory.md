@@ -143,6 +143,18 @@ the existing snapshot and write authorization checks. No scan guarantees a
 complete comparison. A no-op can finish in one model request. Reads and
 changes can add rounds.
 
+### Inspecting saved excerpts
+
+The context binder records previews in the order selected after deduplication
+and budgeting. Only text included in the memory section is eligible. When
+volatile delivery is suppressed the prompt report has no such entries.
+The existing context event carries the result and any opening read failure
+to the CLI. Failed pages supply a category without backend response text.
+`/memory context` reads the completed turn’s local trace. The view describes
+assembly only. It cannot establish that a note influenced the answer.
+The CLI hides excerpts when memory is off or the current session and turn
+cannot be verified. Reading the current note uses the usual authorized route.
+
 ### Opening hints
 
 On a fresh interactive chat the runtime can read up to five unscoped profile

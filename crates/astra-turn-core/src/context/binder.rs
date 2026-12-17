@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::context_assembly_trace::{MemoryInjection, preview_snippet};
 use crate::context_planner::ContextPlan;
 use crate::context_sources::{ContextSources, MemoryEntry};
 use crate::section_types::{
@@ -30,7 +31,7 @@ pub struct ContextBound {
 
 /// Execute the full Bind phase: resolve all planned sections into concrete content.
 pub fn bind_all(plan: &ContextPlan, sources: &ContextSources<'_>) -> ContextBound {
-    let sections = bind_sections(plan, sources);
+    let (sections, _) = bind_sections(plan, sources);
 
     // Messages come from TurnState
     astra_core::history_work::record_serialized_value(
@@ -56,15 +57,25 @@ pub fn bind_all(plan: &ContextPlan, sources: &ContextSources<'_>) -> ContextBoun
 /// Bind only planned sections without cloning the conversation or tool
 /// working sets. Used by bind-aware planning to measure a candidate before
 /// the final wire view is materialized.
-pub(crate) fn bind_sections(plan: &ContextPlan, sources: &ContextSources<'_>) -> Vec<BoundSection> {
-    plan.sections
+pub(crate) fn bind_sections(
+    plan: &ContextPlan,
+    sources: &ContextSources<'_>,
+) -> (Vec<BoundSection>, Vec<MemoryInjection>) {
+    let mut memories = Vec::new();
+    let sections = plan
+        .sections
         .iter()
-        .map(|planned| bind_section(planned, sources))
-        .collect()
+        .map(|planned| bind_section(planned, sources, &mut memories))
+        .collect();
+    (sections, memories)
 }
 
 /// Bind a single section based on its kind.
-fn bind_section(planned: &PlannedSection, sources: &ContextSources<'_>) -> BoundSection {
+fn bind_section(
+    planned: &PlannedSection,
+    sources: &ContextSources<'_>,
+    memories: &mut Vec<MemoryInjection>,
+) -> BoundSection {
     let start = Instant::now();
     let content = match planned.kind {
         SectionKind::Identity => bind_identity(sources),
@@ -74,7 +85,11 @@ fn bind_section(planned: &PlannedSection, sources: &ContextSources<'_>) -> Bound
         SectionKind::DeferredTools => bind_deferred_tools(sources),
         SectionKind::AvailableSkills => bind_available_skills(sources),
         SectionKind::Skills => bind_skills(sources),
-        SectionKind::Memory => bind_memory(planned, sources),
+        SectionKind::Memory => {
+            let (text, selected) = bind_memory(planned, sources);
+            *memories = selected;
+            text
+        }
         SectionKind::WorkingMemory => bind_working_memory(sources),
         // Conversation history is serialized as provider messages, not as a
         // separate text section.
@@ -160,11 +175,14 @@ fn bind_skills(sources: &ContextSources<'_>) -> String {
 }
 
 /// Bind memory entries that the runtime retrieved before entering core.
-fn bind_memory(planned: &PlannedSection, sources: &ContextSources<'_>) -> String {
+fn bind_memory(
+    planned: &PlannedSection,
+    sources: &ContextSources<'_>,
+) -> (String, Vec<MemoryInjection>) {
     let header_tokens = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1);
     let budget = planned.estimated_tokens.saturating_sub(header_tokens);
     if budget == 0 || sources.external.memory_entries.is_empty() {
-        return String::new();
+        return Default::default();
     }
 
     // Sort borrowed entries rather than cloning every memory payload. The
@@ -180,6 +198,7 @@ fn bind_memory(planned: &PlannedSection, sources: &ContextSources<'_>) -> String
 
     let mut seen = HashSet::new();
     let mut selected = Vec::new();
+    let mut memories = Vec::new();
     let mut used = 0_u32;
     for entry in entries {
         if used == budget {
@@ -197,20 +216,48 @@ fn bind_memory(planned: &PlannedSection, sources: &ContextSources<'_>) -> String
         if remaining == 0 {
             break;
         }
-        if estimate <= remaining {
-            used = used.saturating_add(estimate);
-            selected.push(prompt_content);
+        let body_start = prompt_content.len() - entry.content.trim().len();
+        let admitted = if estimate <= remaining {
+            prompt_content
         } else if selected.is_empty() {
-            selected.push(truncate_memory_to_budget(&prompt_content, remaining));
-            break;
+            truncate_memory_to_budget(&prompt_content, remaining)
+        } else {
+            continue;
+        };
+        // Keep the trace in prompt order. A clipped identity header alone
+        // supplies no evidence and must not expose the omitted note.
+        let preview = &entry.preview_range;
+        if let Some(body) = admitted
+            .get(body_start..)
+            .and_then(|body| body.get(preview.start..preview.end.min(body.len())))
+            .filter(|body| !body.is_empty())
+        {
+            memories.push(MemoryInjection {
+                memory_id: entry
+                    .memory_id
+                    .clone()
+                    .unwrap_or_else(|| format!("content-{:016x}", entry.content_hash)),
+                memory_type: entry
+                    .memory_type
+                    .clone()
+                    .or_else(|| entry.source.clone())
+                    .unwrap_or_else(|| "unknown".into()),
+                tokens: entry.token_estimate.min(remaining),
+                relevance_score: entry.relevance_score,
+                content_preview: preview_snippet(body, 100),
+            });
         }
+        used += estimate.min(remaining);
+        selected.push(admitted);
     }
 
     if selected.is_empty() {
-        String::new()
-    } else {
-        format!("{MEMORY_SECTION_HEADER}{}", selected.join("\n\n"))
+        return Default::default();
     }
+    (
+        format!("{MEMORY_SECTION_HEADER}{}", selected.join("\n\n")),
+        memories,
+    )
 }
 
 fn render_prompt_memory_entry(entry: &MemoryEntry) -> String {
@@ -794,7 +841,7 @@ mod tests {
         let fixture = test_sources();
         let sources = fixture.context();
         let planned = planned_memory(1024);
-        let content = bind_memory(&planned, &sources);
+        let (content, _) = bind_memory(&planned, &sources);
         assert!(content.contains("pipeline-first"));
     }
 
@@ -807,7 +854,7 @@ mod tests {
         ];
         let sources = fixture.context();
 
-        let content = bind_memory(&planned_memory(128), &sources);
+        let (content, _) = bind_memory(&planned_memory(128), &sources);
 
         assert!(content.contains("[Memory evidence id=mem-42 type=profile]"));
         assert!(content.contains("[@pref/active] Prefer the server-side execution path"));
@@ -825,7 +872,9 @@ mod tests {
         let planned = planned_memory(12);
         let sources = fixture.context();
 
-        let content = bind_memory(&planned, &sources);
+        let (content, trace) = bind_memory(&planned, &sources);
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].content_preview, "high relevance memory");
 
         assert!(
             content.starts_with("## User Memories\nhigh relevance memory"),
@@ -852,7 +901,7 @@ mod tests {
         let planned = planned_memory(32);
         let sources = fixture.context();
 
-        let content = bind_memory(&planned, &sources);
+        let (content, _) = bind_memory(&planned, &sources);
 
         assert!(
             content.starts_with("## User Memories\nfinite relevance memory"),
@@ -864,7 +913,7 @@ mod tests {
     fn bind_memory_zero_budget_is_empty_by_contract() {
         let fixture = test_sources();
         let sources = fixture.context();
-        let content = bind_memory(&planned_memory(0), &sources);
+        let (content, _) = bind_memory(&planned_memory(0), &sources);
         assert!(
             content.is_empty(),
             "planner must allocate non-zero memory budget when has_memory=true"
@@ -879,9 +928,20 @@ mod tests {
         let sources = fixture.context();
 
         let budget = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1) + 1;
-        let content = bind_memory(&planned_memory(budget), &sources);
+        let (content, trace) = bind_memory(&planned_memory(budget), &sources);
+        assert_eq!(trace[0].content_preview, "éé");
+        assert_eq!(trace[0].tokens, 1);
 
         assert_eq!(content, "## User Memories\néé");
+        fixture.external.memory_entries[0].preview_range = 2..6;
+        let (_, trace) = bind_memory(&planned_memory(budget), &fixture.context());
+        assert_eq!(trace[0].content_preview, "é");
+        fixture.external.memory_entries[0].preview_range = 4..6;
+        assert!(
+            bind_memory(&planned_memory(budget), &fixture.context())
+                .1
+                .is_empty()
+        );
     }
 
     #[test]
@@ -893,7 +953,7 @@ mod tests {
         ];
         let sources = fixture.context();
 
-        let content = bind_memory(&planned_memory(32), &sources);
+        let (content, _) = bind_memory(&planned_memory(32), &sources);
 
         assert_eq!(content, "## User Memories\nusable memory");
     }
@@ -907,7 +967,7 @@ mod tests {
         let mut fixture = test_sources();
         fixture.external.memory_entries = vec![older, newer];
         let sources = fixture.context();
-        let content = bind_memory(&planned_memory(64), &sources);
+        let (content, _) = bind_memory(&planned_memory(64), &sources);
 
         assert!(
             content.starts_with("## User Memories\nnewer memory"),
@@ -923,7 +983,7 @@ mod tests {
         };
         fixture.external.memory_entries = vec![beta, alpha];
         let sources = fixture.context();
-        let content = bind_memory(&planned_memory(64), &sources);
+        let (content, _) = bind_memory(&planned_memory(64), &sources);
         assert!(
             content.starts_with(&format!("## User Memories\n{expected_first}")),
             "content_hash tiebreak should be deterministic ascending: {content}"

@@ -37,6 +37,13 @@ pub struct ContextNote {
     pub profile_cursor: bool,
 }
 
+/// A failed optional page must not hide usable notes from the other page.
+#[derive(Debug)]
+pub struct OpeningIndex {
+    pub notes: Vec<ContextNote>,
+    pub partial: Option<(&'static str, IndexError)>,
+}
+
 impl MemoryCircuitBreaker {
     fn record_index_failure(&self, stage: &'static str, reason: IndexError) {
         let was_degraded = self.is_degraded();
@@ -54,7 +61,7 @@ impl MemoriaToolGateway {
         &self,
         health: &OpeningMemoryHealth,
         budget: Duration,
-    ) -> Result<Vec<ContextNote>, IndexError> {
+    ) -> Result<OpeningIndex, IndexError> {
         let project = self.git_project.as_deref();
         if self.circuit.is_degraded()
             || (health.profile.cooling_down()
@@ -83,21 +90,23 @@ impl MemoriaToolGateway {
         );
         let scoped = async {
             let subject = project?;
-            reader
-                .page(
-                    &health.project,
-                    "project",
-                    json!({"subject_id":subject,"limit":2 * PROJECT_INDEX_LIMIT}),
-                )
-                .await
-                .ok()
+            Some(
+                reader
+                    .page(
+                        &health.project,
+                        "project",
+                        json!({"subject_id":subject,"limit":2 * PROJECT_INDEX_LIMIT}),
+                    )
+                    .await,
+            )
         };
         let (profiles, scoped) = tokio::join!(profiles, scoped);
-        if let Err(reason) = profiles
-            && scoped.is_none()
-        {
-            return Err(reason);
-        }
+        let partial = match (&profiles, &scoped) {
+            (Err(reason), Some(Ok(_))) => Some(("Preferences", *reason)),
+            (Err(reason), _) => return Err(*reason),
+            (_, Some(Err(reason))) => Some(("Project", *reason)),
+            _ => None,
+        };
         let mut notes = Vec::new();
         if let Ok((rows, next)) = profiles {
             let mut profiles = rows
@@ -111,7 +120,7 @@ impl MemoriaToolGateway {
                     && astra_memoria::valid_list_cursor(&last.memory_id);
             }
         }
-        if let Some((rows, _)) = scoped {
+        if let Some(Ok((rows, _))) = scoped {
             notes.extend(
                 rows.iter()
                     .filter(|row| row["memory_type"] != "working")
@@ -119,7 +128,7 @@ impl MemoriaToolGateway {
                     .take(PROJECT_INDEX_LIMIT),
             );
         }
-        Ok(notes)
+        Ok(OpeningIndex { notes, partial })
     }
 
     /// Explicit organization uses the foreground circuit and always reports

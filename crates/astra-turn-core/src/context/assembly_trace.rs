@@ -139,6 +139,9 @@ pub struct SystemPromptBreakdown {
     pub skills_injected: Vec<SkillInjection>,
     /// Environment context (cwd, git info, etc.) tokens.
     pub environment_tokens: u32,
+    /// Optional opening-read diagnostics. Never includes backend text or note contents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_opening_issue: Option<String>,
     /// Repository memories injected.
     pub repository_memories: Vec<MemoryInjection>,
     /// User preferences/settings tokens.

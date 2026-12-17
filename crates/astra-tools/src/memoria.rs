@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 mod context_index;
-pub use context_index::{ContextNote, IndexError};
+pub use context_index::{ContextNote, IndexError, OpeningIndex};
 
 /// HTTP method for Memoria API calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2988,7 +2988,7 @@ mod tests {
             .await;
         let health = OpeningMemoryHealth::default();
         let budget = Duration::from_secs(2);
-        let notes = gateway.opening_index(&health, budget).await.unwrap();
+        let notes = gateway.opening_index(&health, budget).await.unwrap().notes;
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].project.as_deref(), Some("Juniper"));
         // A plain label cannot trigger an automatic project read.
@@ -2998,6 +2998,7 @@ mod tests {
                 .opening_index(&health, budget)
                 .await
                 .unwrap()
+                .notes
                 .is_empty()
         );
 
@@ -3052,7 +3053,8 @@ mod tests {
             let notes = gateway
                 .opening_index(&OpeningMemoryHealth::default(), Duration::from_secs(2))
                 .await
-                .unwrap();
+                .unwrap()
+                .notes;
             assert_eq!(notes.len(), 8);
             assert_eq!(
                 notes[0].content,
@@ -3113,8 +3115,8 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
-        assert!(open().await.unwrap().is_empty());
-        assert!(open().await.unwrap().is_empty());
+        assert!(open().await.unwrap().notes.is_empty());
+        assert!(open().await.unwrap().notes.is_empty());
         assert_eq!(*admission.lock().unwrap(), vec![false; 6]);
     }
 
@@ -3190,7 +3192,7 @@ mod tests {
             .grants
             .next_probe_at_unix_ms
             .store(0, Ordering::Release);
-        assert!(fresh().await.unwrap().is_empty());
+        assert!(fresh().await.unwrap().notes.is_empty());
         assert!(!health.grants.is_degraded());
         assert_eq!(*admission.lock().unwrap(), [false, false]);
     }

@@ -20928,7 +20928,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if let Some((scope, model)) = llm_cfg.responses_budget_scope() {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
-        let opening_profile = if let Some(health) = self.opening_memory.take()
+        let (opening_profile, opening_issue) = if let Some(health) = self.opening_memory.take()
             && self.organization_input.is_none()
             && self.memoria_client.is_some()
             && cache_cap.should_inject_volatile_on_round(state.current_round_index)
@@ -20941,7 +20941,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         {
             executor.opening_memory(&health).await
         } else {
-            Vec::new()
+            Default::default()
         };
         let turn_pipeline = match self.run_turn_pipeline_with_model_limits_and_memory(
             state,
@@ -21104,6 +21104,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             final_pipeline_tool_schemas = rerun.tool_schemas;
             final_manifest_trace = rerun.manifest_trace;
         }
+        final_system_prompt_breakdown.memory_opening_issue = opening_issue;
         // The active Work contract must be selected against the same
         // provider-visible history that will be stitched below.  The
         // canonical state may retain frames that Memoria omitted here.
@@ -24605,6 +24606,16 @@ mod tests {
                 .expect("memory is not required to chat");
             assert_eq!(result.accum.full_text, "Done.");
             assert_eq!(port.grants.load(Ordering::Relaxed), grants);
+            let breakdown = result.accum.system_prompt_breakdown.as_ref().unwrap();
+            assert_eq!(breakdown["memory_opening_issue"].is_string(), index >= 3);
+            if index >= 5 {
+                assert!(
+                    breakdown["memory_opening_issue"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("Preferences")
+                );
+            }
             let requests = gateway.requests.lock().await;
             let messages = requests[index].body["messages"].to_string();
             assert_eq!(
