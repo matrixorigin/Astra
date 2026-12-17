@@ -2,7 +2,7 @@
 //! one authorization decision and deadline, never a credential cache.
 use super::{
     MemoriaToolGateway, MemoryCircuitBreaker, OpeningMemoryHealth, PROFILE_INDEX_LIMIT,
-    contains_sensitive_memory_content, list_page, valid_project,
+    contains_sensitive_memory_content, list_page,
 };
 use astra_memoria::MemoriaToolTransport;
 use serde_json::{Value, json};
@@ -51,10 +51,9 @@ impl MemoriaToolGateway {
     pub async fn opening_index(
         &self,
         health: &OpeningMemoryHealth,
-        project: Option<&str>,
         budget: Duration,
     ) -> Result<Vec<ContextNote>, IndexError> {
-        let project = project.filter(|name| valid_project(name) && !name.contains(['/', '\\']));
+        let project = self.git_project.as_deref();
         if self.circuit.is_degraded()
             || (health.profile.cooling_down()
                 && (project.is_none() || health.project.cooling_down()))
@@ -79,12 +78,12 @@ impl MemoriaToolGateway {
             json!({"memory_type":"profile","limit":PROFILE_INDEX_LIMIT}),
         );
         let scoped = async {
-            let name = project?;
+            let subject = project?;
             reader
                 .page(
                     &health.project,
                     "project",
-                    json!({"subject_id":format!("project:{name}"),"limit":3}),
+                    json!({"subject_id":subject,"limit":3}),
                 )
                 .await
                 .ok()

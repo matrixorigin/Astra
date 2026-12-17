@@ -29,7 +29,7 @@ use astra_runtime::{
         EDGE_PROFILE_KEY_ALWAYS_LOAD_TOOL_NAMES, EDGE_PROFILE_KEY_DEFERRED_TOOL_NAMES,
         EDGE_PROFILE_KEY_DEFERRED_TOOL_OMITTED_NAMES, EDGE_PROFILE_KEY_DEFERRED_TOOL_SCHEMAS,
         EDGE_PROFILE_KEY_DEFERRED_TOOLS_CONTEXT_WINDOW, EDGE_PROFILE_KEY_DEFERRED_TOOLS_TEXT,
-        deferred_provider_schemas_for_names, read_git_branch_abbrev,
+        deferred_provider_schemas_for_names, read_git_context,
     },
     turn::chat_turn_explain_wire::{AgenticChatExplainFlags, AgenticExplainUiMode},
     turn::chat_turn_payload::merge_edge_profile_extensions,
@@ -723,7 +723,9 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         }
     }
 
-    let git_branch = read_git_branch_abbrev();
+    let (git_branch, memory_project) = read_git_context(ctx.project_root)
+        .map(|(branch, project)| (Some(branch), project))
+        .unwrap_or_default();
     let requested_model_policy = ctx
         .cli_context
         .and_then(|context| context.requested_model_policy.as_ref())
@@ -776,14 +778,13 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         ),
         "thinking": thinking_config.to_payload_value(),
     });
-    if ctx.session_turn <= 1
-        && payload["edge_profile"]["git_branch"].is_string()
-        && ctx.project_root.join(".git").exists()
-        && let Some(label) = ctx.project_root.file_name().and_then(|name| name.to_str())
+    // Later explicit saves and recalls must match the fresh opening read.
+    if !ctx.restricted_tools.contains("memory")
+        && let Some(subject) = memory_project
     {
         payload["edge_profile"]
             [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT] =
-            json!(label);
+            json!(subject);
     }
     payload["edge_profile"]
         [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RUNTIME_STABLE_TEXTS] =

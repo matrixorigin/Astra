@@ -2569,7 +2569,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
-                            "description":"Remember or recall by exact project name. Include the name in saved content."},
+                            "description":"Exact project name for remember or recall. Use the Git root name for this repository. Include the name in saved content."},
                         "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
                         "memory_id": {"type": "string", "description": "Latest returned ID. Updates may change it."},
                         "memory_ids": {

@@ -88,10 +88,40 @@ fn valid_project(name: &str) -> bool {
         && !contains_sensitive_memory_content(name)
 }
 
+/// Derive a local repository hint on the edge. Linked worktrees share the
+/// common directory. Never forward its path or consult a remote URL.
+pub fn git_project_subject(common_dir: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !common_dir.is_absolute() || common_dir.file_name()? != ".git" {
+        return None;
+    }
+    let name = common_dir.parent()?.file_name()?.to_str()?;
+    let digest = Sha256::digest(common_dir.as_os_str().as_encoded_bytes());
+    let subject = format!("git:{}:{name}", hex::encode(&digest[..16]));
+    git_project_name(&subject)?;
+    Some(subject)
+}
+
+fn git_project_name(subject: &str) -> Option<&str> {
+    let (digest, name) = subject.strip_prefix("git:")?.split_once(':')?;
+    (subject.chars().count() <= 128
+        && digest.len() == 32
+        && digest
+            .bytes()
+            .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
+        && !name.contains(['/', '\\'])
+        && name == name.trim()
+        && valid_project(name))
+    .then_some(name)
+}
+
 /// Other Memoria subjects are opaque to Astra. Never display one as a project.
 pub fn memory_project(row: &Value) -> Option<&str> {
-    let name = row.get("subject_id")?.as_str()?.strip_prefix("project:")?;
-    (name == name.trim() && valid_project(name)).then_some(name)
+    let subject = row.get("subject_id")?.as_str()?;
+    match subject.strip_prefix("project:") {
+        Some(name) => (name == name.trim() && valid_project(name)).then_some(name),
+        None => git_project_name(subject),
+    }
 }
 
 fn project_subject(args: &Value) -> Option<String> {
@@ -327,6 +357,7 @@ pub struct MemoriaToolGateway {
     pub cloud_base: Option<String>,
     pub cloud_token: Option<String>,
     memoria_port: Option<Arc<dyn astra_memoria::MemoriaPort>>,
+    git_project: Option<String>,
     composition_port_required: bool,
     circuit: MemoryCircuitBreaker,
 }
@@ -901,6 +932,7 @@ impl MemoriaToolGateway {
             cloud_base,
             cloud_token,
             memoria_port: None,
+            git_project: None,
             composition_port_required: false,
             circuit: MemoryCircuitBreaker::default(),
         }
@@ -919,6 +951,14 @@ impl MemoriaToolGateway {
     /// time; no credential is cached in this gateway.
     pub fn with_memoria_port(mut self, memoria_port: Arc<dyn astra_memoria::MemoriaPort>) -> Self {
         self.memoria_port = Some(memoria_port);
+        self
+    }
+
+    /// A relevance hint, independent of the authenticated user and workspace.
+    pub fn with_git_project(mut self, subject: Option<&str>) -> Self {
+        self.git_project = subject
+            .filter(|subject| git_project_name(subject).is_some())
+            .map(str::to_owned);
         self
     }
 
@@ -1089,13 +1129,14 @@ impl MemoriaToolGateway {
         raw_text: &str,
         returned_memory_ids: &mut Vec<String>,
     ) -> String {
-        Self::decorate_recall_response_with_view(raw_text, returned_memory_ids, &Value::Null)
+        Self::decorate_recall_response_with_view(raw_text, returned_memory_ids, &Value::Null, None)
     }
 
     fn decorate_recall_response_with_view(
         raw_text: &str,
         returned_memory_ids: &mut Vec<String>,
         args: &Value,
+        subject: Option<&str>,
     ) -> String {
         let Ok(mut parsed) = serde_json::from_str::<Value>(raw_text) else {
             return invalid_read("recall").to_string();
@@ -1118,7 +1159,7 @@ impl MemoriaToolGateway {
         {
             return json!({"error":"Memory service returned a different type than requested. No results were selected."}).to_string();
         }
-        if let Some(subject) = project_subject(args)
+        if let Some(subject) = subject
             && arr.iter().any(|row| row["subject_id"] != subject)
         {
             return json!({"error":"Memory service did not confirm the requested project. No results were selected."}).to_string();
@@ -1351,6 +1392,15 @@ impl MemoriaToolGateway {
                 }
             };
 
+        // Only bind a matching explicit project. The model cannot supply a
+        // raw subject ID. All response checks use the subject actually sent.
+        if let Some(git) = self.git_project.as_deref()
+            && let Some(name) = args.get("project").and_then(Value::as_str)
+            && git_project_name(git) == Some(name.trim())
+        {
+            payload["subject_id"] = json!(git);
+        }
+
         // `build_request_transport` preserves the old `if ep.is_empty()`
         // short-circuit before we reach this point, so rejected destructive
         // calls still bypass auto-snapshot creation.
@@ -1549,6 +1599,7 @@ impl MemoriaToolGateway {
             .to_string();
         }
 
+        let subject = payload.get("subject_id").and_then(Value::as_str);
         // Refresh same-ID results from the owner/session list and include
         // additional working rows when the ranked result has room. The server
         // proxy performs the same reconciliation for edge callers.
@@ -1557,7 +1608,7 @@ impl MemoriaToolGateway {
             && (tool_transport.is_some() || self.cloud_token.is_none())
         {
             match self
-                .direct_session_working_list(args, timeout, tool_transport.as_ref())
+                .direct_session_working_list(args, subject, timeout, tool_transport.as_ref())
                 .await
             {
                 Some(working) => {
@@ -1590,8 +1641,12 @@ impl MemoriaToolGateway {
 
         if op == "recall" {
             let mut returned_memory_ids = Vec::new();
-            let decorated =
-                Self::decorate_recall_response_with_view(&raw_text, &mut returned_memory_ids, args);
+            let decorated = Self::decorate_recall_response_with_view(
+                &raw_text,
+                &mut returned_memory_ids,
+                args,
+                subject,
+            );
             // Generic tool delivery can omit whole rows from oversized results.
             // Keep the full document for recovery, but never offer a bulk
             // selection for a preview. Dropping the guard settles an empty read.
@@ -1616,6 +1671,7 @@ impl MemoriaToolGateway {
     async fn direct_session_working_list(
         &self,
         args: &Value,
+        subject: Option<&str>,
         timeout: Duration,
         tool_transport: Option<&astra_memoria::MemoriaToolTransport>,
     ) -> Option<String> {
@@ -1650,7 +1706,7 @@ impl MemoriaToolGateway {
                 ("memory_type", "working"),
                 ("limit", limit_text.as_str()),
             ]);
-        if let Some(subject) = project_subject(args) {
+        if let Some(subject) = subject {
             request = request.query(&[("subject_id", subject)]);
         }
         let response = request.send().await.ok()?;
@@ -2898,6 +2954,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_project_binds_the_actual_write_opening_and_recall_to_one_subject() {
+        use wiremock::matchers::{body_partial_json, query_param};
+        let server = MockServer::start().await;
+        let admission = Arc::default();
+        let git = "git:0123456789abcdef0123456789abcdef:Juniper";
+        let other = "git:00000000000000000000000000000000:Juniper";
+        let gateway = index_gateway(&server, &admission).with_git_project(Some(git));
+        let row = json!({"user_id":"memoria-owner","session_id":"s","memory_id":"m",
+            "subject_id":git,"memory_type":"semantic","content":"Audit every release"});
+        Mock::given(method("POST"))
+            .and(path("/v1/memories"))
+            .and(body_partial_json(json!({"subject_id":git})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(&row))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let saved = gateway
+            .call(
+                "remember",
+                &json!({"project":"Juniper","subject_id":other,
+            "content":"Audit every release","memory_type":"semantic"}),
+            )
+            .await;
+        assert!(!memoria_output_is_error(&saved), "{saved}");
+
+        Mock::given(method("GET"))
+            .and(query_param("memory_type", "profile"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":null})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(query_param("subject_id", git))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"items":[row],"next_cursor":null})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let health = OpeningMemoryHealth::default();
+        let budget = Duration::from_secs(2);
+        let notes = gateway.opening_index(&health, budget).await.unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].project.as_deref(), Some("Juniper"));
+        // A plain label cannot trigger an automatic project read.
+        assert!(
+            index_gateway(&server, &admission)
+                .with_git_project(Some("Juniper"))
+                .opening_index(&health, budget)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        for subject in [git, other] {
+            let mut returned = row.clone();
+            returned["subject_id"] = json!(subject);
+            let _read = Mock::given(method("POST"))
+                .and(path("/v1/memories/retrieve"))
+                .and(body_partial_json(json!({"subject_id":git})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!([returned])))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let read = gateway
+                .call(
+                    "recall",
+                    &json!({"query":"release","project":"Juniper",
+                "subject_id":other}),
+                )
+                .await;
+            assert_eq!(memoria_output_is_error(&read), subject != git, "{read}");
+            assert_eq!(read.contains("Audit every release"), subject == git);
+        }
+    }
+
+    #[tokio::test]
     async fn opening_index_backs_off_across_gateways_and_recovers_with_a_fresh_grant() {
         use wiremock::matchers::query_param;
         let server = MockServer::start().await;
@@ -2906,7 +3041,7 @@ mod tests {
         let budget = Duration::from_secs(2);
         let open = || async {
             index_gateway(&server, &admission)
-                .opening_index(&health, None, budget)
+                .opening_index(&health, budget)
                 .await
         };
         for (code, reason) in [
@@ -2978,8 +3113,10 @@ mod tests {
 
         let health = OpeningMemoryHealth::default();
         let resolver = Arc::new(Resolver(AtomicU32::new(0)));
-        let slow = MemoriaToolGateway::new(None, None).with_memoria_port(resolver.clone());
-        let open = || slow.opening_index(&health, Some("Juniper"), Duration::from_millis(10));
+        let slow = MemoriaToolGateway::new(None, None)
+            .with_memoria_port(resolver.clone())
+            .with_git_project(Some("git:0123456789abcdef0123456789abcdef:Juniper"));
+        let open = || slow.opening_index(&health, Duration::from_millis(10));
         for expected in [
             IndexError::Access,
             IndexError::Access,
@@ -3002,7 +3139,7 @@ mod tests {
         let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
         let healthy = index_gateway(&server, &admission);
         let budget = Duration::from_secs(2);
-        let fresh = || healthy.opening_index(&health, None, budget);
+        let fresh = || healthy.opening_index(&health, budget);
         assert!(healthy.session_index("s", budget).await.unwrap().is_empty());
         // The first probe is still resolving. A concurrent opening must not
         // perform a second grant lookup, even on another gateway.
@@ -3663,7 +3800,12 @@ mod tests {
         assert_eq!(body["session_scope"], "only");
         let note = json!({"memory_id":"n","memory_type":"semantic","subject_id":"project:North","content":"release"});
         let read = |rows: Value, ids: &mut Vec<String>| {
-            MemoriaToolGateway::decorate_recall_response_with_view(&rows.to_string(), ids, &args)
+            MemoriaToolGateway::decorate_recall_response_with_view(
+                &rows.to_string(),
+                ids,
+                &args,
+                body["subject_id"].as_str(),
+            )
         };
         let mut ids = Vec::new();
         let result = read(json!([note]), &mut ids);
@@ -4368,6 +4510,7 @@ mod tests {
             r#"[{"memory_id":"a","memory_type":"working","content":"wrong row"}]"#,
             &mut ids,
             &args,
+            None,
         );
         assert!(memoria_output_is_error(&out));
         assert!(ids.is_empty());
@@ -5446,8 +5589,12 @@ mod memoria_http_client_tests {
             (json!({"top_k":1,"view":"compact"}), 96),
         ] {
             let mut selected = Vec::new();
-            let out =
-                MemoriaToolGateway::decorate_recall_response_with_view(&raw, &mut selected, &args);
+            let out = MemoriaToolGateway::decorate_recall_response_with_view(
+                &raw,
+                &mut selected,
+                &args,
+                None,
+            );
             assert_eq!(selected, ["m1"]);
             assert!(!out.contains("end-of-record"));
             let rows: Value = serde_json::from_str(&out).unwrap();
@@ -5485,6 +5632,7 @@ mod memoria_http_client_tests {
             &raw,
             &mut Vec::new(),
             &json!({"view":"full"}),
+            None,
         );
         assert_eq!(
             serde_json::from_str::<Value>(&full).unwrap()[0]["content"],

@@ -123,8 +123,10 @@ reports are excluded. A visible memory deletion cuts off earlier
 evidence. This is not a deletion ledger. A removal outside the conversation
 may leave the original fact in chat history.
 
-Astra projects that snapshot as historical evidence ahead of volatile turn
-state. The snapshot and memory schema remain stable across tool rounds.
+Astra keeps the original user and assistant roles for these plain-text
+excerpts. Saved notes and compaction summaries remain historical evidence.
+The model should reply in the language of the latest user conversation.
+The snapshot and memory schema remain stable across tool rounds.
 The command keeps its own tool results. The next ordinary request returns to
 the conversation's original history and tool surface, including the visible
 command and its results. Actual provider cache hits depend on provider policy.
@@ -140,10 +142,13 @@ changes can add rounds.
 ### Opening hints
 
 On a fresh interactive chat the runtime can read up to five unscoped profile
-excerpts and, when the CLI supplies a Git root name, up to three matching
-project excerpts. The project hint is the directory name, without its path.
-Matching is exact and case-sensitive. Two repositories with the same name
-may share a hint. The project page excludes working notes from the prompt.
+excerpts and up to three matching Git project excerpts. The project page
+requires an exact local Git subject and excludes working notes. The CLI
+derives the subject in the existing branch query, using the repository
+name and a digest of the absolute Git common directory. Linked worktrees
+share it. Different paths with the same basename produce different subjects.
+The hint carries no directory path or remote URL. If Git cannot identify a
+supported checkout, only the profile page is requested.
 
 Both pages use one current read authorization and run in parallel under a
 shared 250 ms deadline that includes authorization. A failed page does not
@@ -486,11 +491,16 @@ and malformed payloads remain authority errors. A denied account must not be
 reported as a backend outage, nor may an outage be converted into consent denial.
 
 For project-specific writes, supply the stable project name in both
-`remember.project` and the content. Astra maps it to the Memoria subject
-`project:<name>` to separate near-duplicate writes. The name is case-sensitive.
-`recall.project` applies the same exact subject filter before selection. Astra
-rejects a mismatched page. Omitting the filter searches across projects
-within the authorized scope. Project names do not grant access or provide
-repository isolation. Existing notes keep their subjects. When memory is disabled, the
+`remember.project` and the content. The CLI sends the same Git hint on
+later turns so explicit saves and recalls match the opening page. An exact,
+case-sensitive match to the Git root name uses the local Git subject.
+Other names use the Memoria subject `project:<name>` and require explicit
+lookup. Existing notes keep their subjects. `recall.project` applies the
+same exact subject filter before selection. Astra rejects a mismatched page.
+Omitting the filter searches across projects within the authorized scope.
+
+This hint guides relevance. Moving a repository can change it, and reusing
+the same path, including on another machine, can reproduce it. Account and
+workspace authorization still determine access. When memory is disabled, the
 model should use available conversation context and user fallbacks without
 looking for alternate storage.

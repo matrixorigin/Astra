@@ -4379,8 +4379,11 @@ impl RuntimeExecutionHandoff {
 const PRIVATE_CONTEXT_RECOVERY_MESSAGE: &str = "Model context could not be recovered. Try a new turn; if it still fails, start a new session or choose another model.";
 
 impl ServerAgenticLoopHost {
-    pub(super) fn memoria_port(&self) -> Option<Arc<dyn astra_memoria::MemoriaPort>> {
-        self.memoria_client.clone()
+    pub(super) fn bind_session_memory(
+        &self,
+        executor: super::runtime_tool_executor::RuntimeToolExecutor,
+    ) -> super::runtime_tool_executor::RuntimeToolExecutor {
+        executor.with_session_memory(self.memoria_client.clone(), &self.edge_profile)
     }
 
     pub(crate) fn set_private_reasoning_origins(&mut self, mut origins: HashSet<String>) {
@@ -20911,8 +20914,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 || self.current_deferred_tool_contract_schemas(state).iter()
                     .any(|s| tool_schema_name(s) == Some("memory")))
         {
-            let project = self.edge_profile.get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT).and_then(Value::as_str);
-            executor.opening_memory(&health, project).await
+            executor.opening_memory(&health).await
         } else {
             Vec::new()
         };
@@ -24501,7 +24503,7 @@ mod tests {
             |axum::extract::State(profiles): axum::extract::State<Arc<AtomicUsize>>, headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
                 assert_eq!(headers["x-user-id"], "provider-fixture-user");
                 if let Some(subject) = query.get("subject_id") {
-                    assert_eq!(subject, "project:Juniper");
+                    assert_eq!(subject, "git:0123456789abcdef0123456789abcdef:Juniper");
                     assert_eq!(query["limit"], "3");
                     return Ok(axum::Json(json!({"items":[
                         {"user_id":"provider-fixture-user","memory_id":"project-note","subject_id":subject,"memory_type":"procedural","content":"Audit migrations in pairs."},
@@ -24544,7 +24546,7 @@ mod tests {
         )
         .with_edge_profile(Map::from_iter([(
             astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT.into(),
-            json!("Juniper"),
+            json!("git:0123456789abcdef0123456789abcdef:Juniper"),
         )]))
         .with_static_tool_catalog_admissible(true)
         .with_memoria_client(Some(port.clone()))
@@ -24557,9 +24559,8 @@ mod tests {
             "ordinary-session".into(),
             None,
             None,
-        )
-        .with_memoria_port(port.clone());
-        state.runtime_tool_executor = Some(Arc::new(executor));
+        );
+        state.runtime_tool_executor = Some(Arc::new(host.bind_session_memory(executor)));
         let health = Arc::default();
         host.prepare_model_selection(&mut state).await.unwrap();
         // Initial request, retry, restriction, denial, stalled grant, then
@@ -36363,7 +36364,7 @@ mod tests {
             .with_edge_profile(profile)
             .with_memoria_client(Some(Arc::new(CompactionMemoryFixture::default())))
             .build();
-        assert!(host.memoria_port().is_none());
+        assert!(host.memoria_client.is_none());
         let block =
             host.deferred_tools_block_for_wire_surface(&[], &create_test_state(), "test", None);
         assert!(block.contains("Persistent memory is disabled"));

@@ -13124,9 +13124,7 @@ impl AgenticRunLifecycleService {
         .with_runtime_process_authorization(process_authorization)
         .with_runtime_edge_dispatch_authorization(edge_dispatch_authorization)
         .with_admitted_execution_deadline(execution_deadline);
-        if let Some(memoria_port) = host.memoria_port() {
-            executor = executor.with_memoria_port(memoria_port);
-        }
+        executor = host.bind_session_memory(executor);
         executor = wire_reflect_service_into_executor(executor, &self.reflect_service)
             .with_cancel_token(state.cancellation.token.clone());
         executor = executor.with_capabilities(crate::capabilities::lifecycle_server_capabilities(
@@ -26284,15 +26282,13 @@ impl SubRunExecutor for ServerSubRunExecutor {
                 memoria_base,
                 None,
             )
-            .with_admitted_execution_deadline(config.execution_deadline);
-            executor = executor.with_model_catalog_reader(self.model_catalog_reader.clone());
+            .with_admitted_execution_deadline(config.execution_deadline)
+            .with_model_catalog_reader(self.model_catalog_reader.clone());
+            executor = host.bind_session_memory(executor);
             if let (Some(engine), Some(admission)) =
                 (durable_run_engine.as_ref(), durable_admission.as_ref())
             {
                 executor = executor.with_explain_root(engine.clone(), admission.root_run_id.clone());
-            }
-            if let Some(memoria_port) = host.memoria_port() {
-                executor = executor.with_memoria_port(memoria_port);
             }
             executor = wire_reflect_service_into_executor(executor, &self.reflect_service)
                 .with_capabilities(crate::capabilities::delegated_subrun_capabilities(

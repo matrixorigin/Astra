@@ -1317,16 +1317,31 @@ impl RuntimeToolExecutor {
         self
     }
 
+    /// Bind automatic and explicit reads and writes to the same request.
+    pub(super) fn with_session_memory(
+        mut self,
+        port: Option<Arc<dyn astra_memoria::MemoriaPort>>,
+        profile: &Map<String, Value>,
+    ) -> Self {
+        if let Some(port) = port {
+            let subject = profile
+                .get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT)
+                .and_then(Value::as_str);
+            self = self.with_memoria_port(port);
+            self.memoria_client = self.memoria_client.with_git_project(subject);
+        }
+        self
+    }
+
     /// Fresh opening only. A miss never becomes evidence that a note is absent.
     pub(super) async fn opening_memory(
         &self,
         health: &astra_tools::memoria::OpeningMemoryHealth,
-        project: Option<&str>,
     ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
         use astra_turn_core::context_sources::MemoryEntry;
         let notes = self
             .memoria_client
-            .opening_index(health, project, std::time::Duration::from_millis(250))
+            .opening_index(health, std::time::Duration::from_millis(250))
             .await;
         let notes = match notes {
             Ok(notes) => notes,
