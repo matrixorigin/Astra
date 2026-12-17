@@ -542,16 +542,22 @@ discovery read with the `astra_cli_refresh_policy=1` query. The issuer and
 token endpoint must match the saved environment and the response must
 explicitly set `astra_cli_refresh_token_reusable` to true. Never infer this
 from offline access or the access token lifetime. Rejection and invalid
-identity are terminal. A transient failure during recovery leaves intent
-for the next operation. Missing policy leaves the outcome unknown, without
-replaying a token or treating the session as expired. Graceful process exit allows detached settlement
-up to 20 seconds.
+identity are terminal. An explicit negative reuse decision retires the
+attempt marker while preserving the pending fence. Both the current caller
+and subsequent status checks then require sign-in. A transient failure
+during recovery leaves intent for the next operation. Missing policy leaves
+the outcome unknown, without replaying a token or treating the session as
+expired. Graceful process exit allows detached settlement up to 20 seconds.
 
 Private login metadata tracks the uninterrupted owner lineage, the negotiated
 offline grant and the last confirmed refresh. An independent per-environment
 attempt marker identifies a pending generation that can be checked for
-recovery after restart. Neither contains token material. Both are optional
-so older readers still understand the unchanged v1 credential file.
+recovery after restart. For a transient response with a valid `Retry-After`,
+the marker also records the absolute deadline. Other processes check it
+under the rotation lock before any discovery or exchange and return without
+sleeping. Expiry still requires a fresh policy check. Neither file contains
+token material. Both are optional so older readers still understand the
+unchanged v1 credential file.
 Missing or mismatched metadata cannot enable recovery. Diagnostics are
 never consulted for authorization.
 

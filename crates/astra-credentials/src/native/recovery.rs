@@ -1,7 +1,35 @@
 //! Optional hints kept outside auth.json (older clients reject unknown fields).
 //! Neither file authorizes a request. Missing or stale data disables recovery.
 use super::*;
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    sync::LazyLock,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+// The original generation-only marker remains readable. A deadline uses
+// wall time because a process-local Instant cannot survive a restart.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Attempt {
+    Sent(String),
+    Deferred {
+        generation: String,
+        retry_at: Duration,
+    },
+}
+
+fn retry_deadline(value: &reqwest::header::HeaderValue, now: Duration) -> Option<Duration> {
+    let raw = value.to_str().ok()?.trim();
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(now.saturating_add(Duration::from_secs(raw.parse().unwrap_or(u64::MAX))));
+    }
+    Some(
+        httpdate::parse_http_date(raw)
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    )
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct LoginMetadata {
@@ -104,10 +132,36 @@ impl NativeStore {
         format!("refresh-attempt-{}.json", session.environment.key())
     }
 
-    pub(super) fn interrupted_attempt(&self, session: &NativeSession) -> bool {
-        self.read_hint::<String>(&Self::attempt_name(session))
-            .as_ref()
-            == Some(&session.generation)
+    fn retry_clock(&self) -> Duration {
+        #[cfg(test)]
+        let now = self.retry_now.unwrap_or_else(SystemTime::now);
+        #[cfg(not(test))]
+        let now = SystemTime::now();
+        now.duration_since(UNIX_EPOCH).unwrap_or_default()
+    }
+
+    pub(super) fn interrupted_attempt(&self, session: &NativeSession) -> Option<Duration> {
+        match self.read_hint::<Attempt>(&Self::attempt_name(session))? {
+            Attempt::Sent(generation) if generation == session.generation => Some(Duration::ZERO),
+            Attempt::Deferred {
+                generation,
+                retry_at,
+            } if generation == session.generation => Some(retry_at),
+            _ => None,
+        }
+    }
+
+    pub(super) fn check_pending_attempt(
+        &self,
+        session: &NativeSession,
+    ) -> Result<(), CredentialFailure> {
+        let retry_at = self
+            .interrupted_attempt(session)
+            .ok_or(CredentialFailure::RotationInterrupted)?;
+        if self.retry_clock() < retry_at {
+            return Err(CredentialFailure::RefreshDeferred);
+        }
+        Ok(())
     }
 
     pub(super) async fn mark_attempt(
@@ -116,15 +170,30 @@ impl NativeStore {
         active: bool,
         rotation: &std::sync::Arc<File>,
     ) {
+        let attempt = active.then(|| Attempt::Sent(session.generation.clone()));
+        self.store_attempt(session, attempt, rotation).await;
+    }
+
+    async fn store_attempt(
+        &self,
+        session: &NativeSession,
+        attempt: Option<Attempt>,
+        rotation: &std::sync::Arc<File>,
+    ) {
         let name = Self::attempt_name(session);
-        let generation = session.generation.clone();
         let guard = rotation.clone();
         let result = self
             .blocking(move |store| {
                 let _guard = guard;
-                let io = if active {
-                    store.write_hint(&name, &generation)
-                } else {
+                if let Some(attempt) = attempt {
+                    if store.write_hint(&name, &attempt).is_ok() {
+                        return Ok(());
+                    }
+                    // Never fall back to a stale unrestricted marker when
+                    // persisting a server backoff fails.
+                    tracing::warn!("native refresh marker write failed; disabling recovery");
+                }
+                let io = {
                     let path = store.root.join(name);
                     match fs::remove_file(&path) {
                         Ok(()) => sync_auth_directory(&store.root),
@@ -157,9 +226,12 @@ struct Policy {
 }
 
 pub(super) async fn confirm_reuse(
+    store: &NativeStore,
+    expected: &NativeSession,
     client: &reqwest::Client,
-    env: &Environment,
+    rotation: &std::sync::Arc<File>,
 ) -> Result<(), CredentialFailure> {
+    let env = &expected.environment;
     let response = client
         .get(format!(
             "{}/.well-known/openid-configuration?astra_cli_refresh_policy=1",
@@ -181,7 +253,11 @@ pub(super) async fn confirm_reuse(
     }
     match policy.astra_cli_refresh_token_reusable {
         Some(true) => Ok(()),
-        Some(false) => Err(CredentialFailure::RotationInterrupted),
+        Some(false) => {
+            // Retire only replay eligibility, never the durable pending fence.
+            store.mark_attempt(expected, false, rotation).await;
+            Err(CredentialFailure::RotationInterrupted)
+        }
         // UC omits this field on contention, lookup failure and older versions.
         // Keep the intent fenced without claiming that a new login is required.
         None => Err(CredentialFailure::RotationUnconfirmed),
@@ -238,9 +314,24 @@ pub(super) async fn send_refresh(
                 let status = response.status();
                 let id = response_request_id(&response);
                 let transient = status.is_server_error() || status.as_u16() == 429;
-                let delayed = response
-                    .headers()
-                    .contains_key(reqwest::header::RETRY_AFTER);
+                let delay = response.headers().get(reqwest::header::RETRY_AFTER);
+                let delayed = delay.is_some();
+                let retry_at = delay
+                    .filter(|_| transient)
+                    .and_then(|v| retry_deadline(v, store.retry_clock()));
+                if let Some(retry_at) = retry_at {
+                    // Record the deadline before awaiting the response body.
+                    store
+                        .store_attempt(
+                            expected,
+                            Some(Attempt::Deferred {
+                                generation: expected.generation.clone(),
+                                retry_at,
+                            }),
+                            rotation,
+                        )
+                        .await;
+                }
                 let denied = bounded_json::<OAuthError>(response)
                     .await
                     .is_ok_and(|body| body.error == "invalid_grant");
@@ -263,6 +354,9 @@ pub(super) async fn send_refresh(
                     .await;
                 if rejected {
                     return Err(log_rotation_failure(CredentialFailure::RotationRejected));
+                }
+                if !denied && retry_at.is_some() {
+                    return Err(CredentialFailure::RefreshDeferred);
                 }
                 if denied || !transient || delayed {
                     break;
@@ -303,8 +397,12 @@ pub(super) async fn send_refresh(
             }
         }
         let Some(next) = retry.take() else { break };
-        if confirm_reuse(client, &expected.environment).await.is_err() {
-            break;
+        match confirm_reuse(store, expected, client, rotation).await {
+            Ok(()) => {}
+            Err(CredentialFailure::RotationInterrupted) => {
+                return Err(log_rotation_failure(CredentialFailure::RotationInterrupted));
+            }
+            Err(_) => break,
         }
         let current = store.credential_current(false).await?;
         if current.generation != expected.generation

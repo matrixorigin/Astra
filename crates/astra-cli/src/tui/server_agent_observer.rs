@@ -1886,7 +1886,7 @@ mod tests {
                 "token_endpoint":format!("{}/protocol/openid-connect/token",server.uri()),
                 "astra_cli_refresh_token_reusable":false
             })))
-            .expect(2)
+            .expect(1)
             .mount(&server)
             .await;
         mock_refresh_keys(&server).await;
@@ -1948,19 +1948,13 @@ mod tests {
             slow,
             Err(SnapshotFetchError::CredentialTemporarilyUnavailable)
         ));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if matches!(
-                    binding.sign_in_status().await,
-                    Ok(astra_credentials::native::SignInStatus::RefreshOutcomeUnknown)
-                ) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("the uncertain rotation should finish settlement");
+        // Once the issuer rules out reuse, another observer must not
+        // query policy again or re-submit the pending grant.
+        astra_credentials::native::drain_native_refresh(Duration::from_secs(5)).await;
+        assert!(matches!(
+            binding.sign_in_status().await,
+            Ok(astra_credentials::native::SignInStatus::ReauthenticationRequired)
+        ));
         let result = fetch_snapshot(&api, None, "session-1", None, &capture).await;
         assert!(matches!(
             result,

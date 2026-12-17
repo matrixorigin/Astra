@@ -294,6 +294,7 @@ dependencies = [
  "base64",
  "dirs",
  "fs2",
+ "httpdate",
  "jsonwebtoken",
  "libc",
  "rand 0.8.6",

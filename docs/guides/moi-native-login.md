@@ -223,10 +223,14 @@ saved sign-in is unchanged. A failed connection before sending the refresh
 request is also retryable. After a dropped connection, HTTP 429 or server
 failure, Astra may retry the exchange once if live UC discovery explicitly
 confirms that the issuer allows reuse. A Retry-After header suppresses that
-immediate retry. A later operation checks the live policy again before
-recovering an interrupted exchange. No replay is permitted on legacy UC,
-after explicit rejection or after a failed identity check. Fresh-token requests only read shared state;
-expired, rejected or pending credentials use the rotation lock. Blocking
+immediate retry. All terminals using the same saved sign-in respect the
+server's retry deadline, including after restarting Astra. A later operation
+checks the live policy again before recovering an interrupted exchange.
+If UC explicitly disallows reuse, Astra asks you to sign in again. If UC
+cannot confirm the policy, the refresh remains unconfirmed. No replay is
+permitted on legacy UC, after explicit rejection or after a failed identity
+check. Fresh-token requests only read shared state. Expired, rejected or
+pending credentials use the rotation lock. Blocking
 credential lock waits run off the async runtime. `MOI_AUTH_DIR` must come
 from the launching shell, not a workspace `.env`. Normal commands stop before
 using credentials if loading `.env` changes that selection.

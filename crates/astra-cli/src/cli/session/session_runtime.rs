@@ -2763,6 +2763,7 @@ pub(crate) fn print_session_banner(
             Some("sign-in refreshing…")
         }
         Some(Err(AccessMiss::ReauthenticationRequired)) => Some("sign-in needs renewal · /login"),
+        Some(Err(AccessMiss::RefreshDeferred)) => Some("sign-in refresh delayed"),
         Some(Err(AccessMiss::RefreshOutcomeUnknown)) => Some("sign-in refresh unconfirmed"),
         Some(Err(AccessMiss::NetworkUnavailable | AccessMiss::Unavailable)) => {
             Some("sign-in temporarily unavailable")

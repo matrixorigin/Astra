@@ -132,6 +132,8 @@ struct State {
 #[derive(Clone, Debug)]
 pub struct NativeStore {
     root: PathBuf,
+    #[cfg(test)]
+    retry_now: Option<std::time::SystemTime>,
 }
 
 /// Short local publication/fence lease, never a workspace authorization grant.
@@ -233,11 +235,15 @@ impl NativeStore {
         if !root.is_absolute() {
             return Err("MOI_AUTH_DIR must be absolute".into());
         }
-        Ok(Self { root })
+        Ok(Self::with_directory(root))
     }
 
     pub fn with_directory(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            #[cfg(test)]
+            retry_now: None,
+        }
     }
 
     /// Private local IPC may refer to this owner, never copy its credentials.
@@ -798,6 +804,8 @@ pub enum CredentialFailure {
     RotationRejected,
     #[error("{TOKEN_ROTATION_INTERRUPTED}")]
     RotationInterrupted,
+    #[error("The sign-in service requested a delay before retrying")]
+    RefreshDeferred,
     /// Another rotation holds the per-environment lock. The saved session is unchanged.
     #[error("MOI credential refresh is busy")]
     RefreshInProgress,
@@ -820,6 +828,7 @@ impl CredentialFailure {
             Self::RotationRejected | Self::RotationInterrupted => {
                 AccessMiss::ReauthenticationRequired
             }
+            Self::RefreshDeferred => AccessMiss::RefreshDeferred,
             Self::RefreshInProgress => AccessMiss::RefreshInProgress,
             Self::CredentialBusy => AccessMiss::CredentialBusy,
             Self::AccountChanged => AccessMiss::AccountChanged,
@@ -850,6 +859,7 @@ pub enum AccessMiss {
     NetworkUnavailable,
     ReauthenticationRequired,
     RefreshOutcomeUnknown,
+    RefreshDeferred,
     RefreshInProgress,
     /// The selected credential file is temporarily locked by another writer.
     CredentialBusy,
@@ -862,7 +872,10 @@ impl AccessMiss {
     pub fn is_transient(self) -> bool {
         matches!(
             self,
-            Self::NetworkUnavailable | Self::RefreshInProgress | Self::CredentialBusy
+            Self::NetworkUnavailable
+                | Self::RefreshInProgress
+                | Self::RefreshDeferred
+                | Self::CredentialBusy
         )
     }
 
@@ -878,6 +891,9 @@ impl AccessMiss {
             }
             Self::RefreshOutcomeUnknown => {
                 "Astra could not confirm the sign-in refresh. Check astra auth status."
+            }
+            Self::RefreshDeferred => {
+                "The sign-in service asked Astra to wait. Try starting Astra again later."
             }
             Self::RefreshInProgress => {
                 "Your sign-in is still being refreshed. Try starting Astra again shortly; you do not need to log in again."
@@ -900,6 +916,7 @@ impl AccessMiss {
             Self::RefreshOutcomeUnknown => {
                 "  Astra could not confirm the sign-in refresh. Check astra auth status."
             }
+            Self::RefreshDeferred => "  The sign-in service asked Astra to wait. Try again later.",
             Self::RefreshInProgress => {
                 "  Sign-in refresh is still running. Retry this message; do not log in again."
             }
@@ -1050,7 +1067,7 @@ impl NativeStore {
         }
         let status = if !current.refresh_pending {
             SignInStatus::SignedIn
-        } else if rotation.is_some() && self.interrupted_attempt(&current) {
+        } else if rotation.is_some() && self.interrupted_attempt(&current).is_some() {
             SignInStatus::RefreshOutcomeUnknown
         } else if rotation.is_some() {
             SignInStatus::ReauthenticationRequired
@@ -1153,10 +1170,10 @@ impl NativeStore {
         if current.generation != frozen.generation {
             return Err(CredentialFailure::AccountChanged);
         }
-        if current.refresh_pending && !self.interrupted_attempt(&current) {
+        if current.refresh_pending {
             // Only the rotation owner writes to the bounded diagnostic file.
             // Polling an abandoned refresh must not erase its original failure.
-            return Err(CredentialFailure::RotationInterrupted);
+            self.check_pending_attempt(&current)?;
         }
         let now = unix_now().map_err(CredentialFailure::Unavailable)?;
         if let Some(rotation) =
@@ -1273,7 +1290,7 @@ where
     // A pending exchange may have consumed the grant. Check permission
     // before doing any other issuer work on its behalf.
     if expected.refresh_pending {
-        recovery::confirm_reuse(&client, &expected.environment).await?;
+        recovery::confirm_reuse(&store, &expected, &client, &rotation).await?;
     }
     // Resolve the read-only dependency before consuming a one-time grant.
     // The pending write below rechecks the account after this network wait.
@@ -1861,8 +1878,19 @@ mod tests {
                 assert!(!store.current().unwrap().refresh_pending);
                 assert_eq!(fixture.rotations.load(Ordering::SeqCst), 2);
             } else {
-                assert!(outcome.is_err());
-                let error = store.credential("astra", None).await.unwrap_err();
+                let reopened = NativeStore::with_directory(store.root.clone());
+                let first = outcome.unwrap_err();
+                let error = reopened.credential("astra", None).await.unwrap_err();
+                assert_eq!(first, error);
+                assert_eq!(
+                    reopened.status().await.unwrap().1,
+                    if policy.is_none() {
+                        SignInStatus::RefreshOutcomeUnknown
+                    } else {
+                        SignInStatus::ReauthenticationRequired
+                    }
+                );
+                assert!(reopened.current().unwrap().refresh_pending);
                 assert_eq!(
                     error,
                     if policy.is_none() {
@@ -1903,7 +1931,7 @@ mod tests {
         assert_eq!(first.unwrap().access_token, second.unwrap().access_token);
         assert_eq!(fixture.rotations.load(Ordering::SeqCst), 3);
         assert_eq!(store.status().await.unwrap().1, SignInStatus::SignedIn);
-        assert!(!store.interrupted_attempt(&original));
+        assert!(store.interrupted_attempt(&original).is_none());
     }
 
     #[tokio::test]
@@ -1942,6 +1970,84 @@ mod tests {
         replies: &'static [SigningKeyReply],
         policy: Option<bool>,
         failures: usize,
+    ) -> RotationFixture {
+        refresh_fixture(subject, replies, policy, failures, None).await
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_shared_across_stores_until_the_deadline() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, UNIX_EPOCH};
+        let now = UNIX_EPOCH + Duration::from_secs(1_735_689_600);
+        for value in ["60", "Wed, 01 Jan 2025 00:01:00 GMT"] {
+            let fixture = refresh_fixture("A", &[], Some(true), 1, Some(value)).await;
+            let (_dir, mut first) = store();
+            first.retry_now = Some(now);
+            let mut expired = session("A");
+            expired.environment = fixture.environment.clone();
+            expired.expires_at = unix_now().unwrap();
+            first.publish(expired).unwrap();
+            fixture.release.notify_one();
+            assert_eq!(
+                first.credential("astra", None).await.unwrap_err(),
+                CredentialFailure::RefreshDeferred
+            );
+            let mut other = NativeStore::with_directory(first.root.clone());
+            other.retry_now = Some(now + Duration::from_millis(59_999));
+            let waiting = other.credential("moi", None).await.unwrap_err();
+            assert_eq!(waiting, CredentialFailure::RefreshDeferred);
+            assert!(waiting.access_miss().is_transient());
+            assert_eq!(fixture.rotations.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                other.status().await.unwrap().1,
+                SignInStatus::RefreshOutcomeUnknown
+            );
+            other.retry_now = Some(now + Duration::from_secs(60));
+            assert!(other.credential("astra", None).await.is_ok());
+            assert_eq!(fixture.rotations.load(Ordering::SeqCst), 2);
+            assert_eq!(first.status().await.unwrap().1, SignInStatus::SignedIn);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_reusable_policy_after_throttling_retires_the_attempt() {
+        use std::sync::atomic::Ordering;
+        let fixture = refresh_fixture("A", &[], Some(false), 1, Some("60")).await;
+        let (_dir, mut first) = store();
+        let now = std::time::SystemTime::now();
+        first.retry_now = Some(now);
+        let mut expired = session("A");
+        expired.environment = fixture.environment.clone();
+        expired.expires_at = unix_now().unwrap();
+        first.publish(expired).unwrap();
+        assert_eq!(
+            first.credential("moi", None).await.unwrap_err(),
+            CredentialFailure::RefreshDeferred
+        );
+        let mut other = NativeStore::with_directory(first.root.clone());
+        other.retry_now = Some(now + std::time::Duration::from_secs(60));
+        assert_eq!(
+            other.credential("astra", None).await.unwrap_err(),
+            CredentialFailure::RotationInterrupted
+        );
+        assert_eq!(
+            first.status().await.unwrap().1,
+            SignInStatus::ReauthenticationRequired
+        );
+        assert_eq!(
+            first.credential("moi", None).await.unwrap_err(),
+            CredentialFailure::RotationInterrupted
+        );
+        assert!(other.current().unwrap().refresh_pending);
+        assert_eq!(fixture.rotations.load(Ordering::SeqCst), 1);
+    }
+
+    async fn refresh_fixture(
+        subject: &'static str,
+        replies: &'static [SigningKeyReply],
+        policy: Option<bool>,
+        failures: usize,
+        retry_after: Option<&'static str>,
     ) -> RotationFixture {
         use axum::{
             Form, Json, Router,
@@ -2010,7 +2116,11 @@ mod tests {
                 assert_eq!(form["grant_type"],"refresh_token");
                 assert_eq!(form["refresh_token"],"synthetic-refresh");
                 if calls.fetch_add(1,Ordering::SeqCst) < failures {
-                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                    use axum::response::IntoResponse;
+                    if let Some(delay) = retry_after {
+                        return Err((axum::http::StatusCode::TOO_MANY_REQUESTS, [(axum::http::header::RETRY_AFTER,delay)]).into_response());
+                    }
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response());
                 }
                 started.notify_one();
                 proceed.notified().await;
