@@ -766,3 +766,30 @@ it("keeps the external replay gap warning in copied text even when surviving fac
   expect(writeText.mock.calls[0][0]).toContain("Incomplete observation: delivery gap");
   expect(writeText.mock.calls[0][0]).toContain("Structural integrity: consistent");
 });
+
+describe("Provider token subtotal evidence", () => {
+  const attempt = (id: string, index: number, tokens: number, basis = "provider_exact") =>
+    recordedStage(id, id, 0, 10, { kind: "provider_attempt", round_index: 0, attempt_index: index })
+      .map((fact) => fact.transition === "finished" ? {
+        ...fact, usage: { basis, fresh_input_tokens: tokens },
+      } : fact);
+
+  it.each([false, true])("excludes conflicted usage whichever event arrived first (reverse=%s)", (reverse) => {
+    const conflicting = [attempt("conflict", 0, 8)[1], attempt("conflict", 0, 80)[1]];
+    render(<ExplainAnalyzePanel events={[
+      ...(reverse ? conflicting.reverse() : conflicting), ...attempt("known", 1, 5),
+    ]} />);
+    const usage = screen.getByLabelText("Model token usage");
+    expect(usage.textContent).toContain("Fresh input 5(1/2 requests)");
+    expect(usage.textContent).toContain("Reported subtotal · 1/2 requests");
+  });
+
+  it("keeps runtime estimates out of provider totals and request coverage", () => {
+    render(<ExplainAnalyzePanel events={[
+      ...attempt("estimated", 0, 95, "runtime_estimated"), ...attempt("known", 1, 5),
+    ]} />);
+    const usage = screen.getByLabelText("Model token usage");
+    expect(usage.textContent).toContain("Fresh input 5(1/2 requests)");
+    expect(usage.textContent).toContain("Reported subtotal · 1/2 requests");
+  });
+});
