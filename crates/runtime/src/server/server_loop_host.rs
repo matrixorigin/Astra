@@ -24578,6 +24578,7 @@ mod tests {
                     {"user_id":"provider-fixture-user","memory_id":"pref-2","memory_type":"profile","subject_id":"project:Elsewhere","content":"Foreign preference"},
                     {"user_id":"provider-fixture-user","memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
                     {"user_id":"provider-fixture-user","memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
+                    {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE},
                     {"user_id":"provider-fixture-user","memory_id":PREFERENCE_ID,"memory_type":"profile","content":PREFERENCE}
                 ],"next_cursor":PREFERENCE_ID})))
             }
@@ -24641,6 +24642,7 @@ mod tests {
             assert_eq!(breakdown["memory_admission_recorded"], true);
             let excerpts = breakdown["repository_memories"].as_array().unwrap();
             if index == 0 {
+                assert_eq!(excerpts.len(), 3);
                 let saved = excerpts
                     .iter()
                     .find(|note| note["memory_id"] == PREFERENCE_ID)
@@ -24673,6 +24675,10 @@ mod tests {
             assert_eq!(
                 messages.contains("Saved preference excerpt: Use a saffron heading."),
                 index == 0
+            );
+            assert_eq!(
+                messages.matches(PREFERENCE_ID).count(),
+                usize::from(index == 0)
             );
             assert_eq!(messages.contains("More preferences available"), index == 0);
             assert_eq!(

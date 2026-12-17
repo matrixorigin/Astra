@@ -110,8 +110,7 @@ impl MemoriaToolGateway {
         };
         let mut notes = Vec::new();
         if let Ok((rows, next)) = profiles {
-            let mut profiles = rows
-                .iter()
+            let mut profiles = distinct_rows(&rows)
                 .filter(|row| row["subject_id"].is_null())
                 .filter_map(preview);
             notes.extend(profiles.by_ref().take(PROFILE_INDEX_LIMIT));
@@ -123,7 +122,7 @@ impl MemoriaToolGateway {
         }
         if let Some(Ok((rows, _))) = scoped {
             notes.extend(
-                rows.iter()
+                distinct_rows(&rows)
                     .filter(|row| row["memory_type"] != "working")
                     .filter_map(preview)
                     .take(PROJECT_INDEX_LIMIT),
@@ -147,7 +146,7 @@ impl MemoriaToolGateway {
         let (rows, _) = reader
             .page(&self.circuit, "session", json!({"session_id":id,"limit":8}))
             .await?;
-        Ok(rows.iter().filter_map(preview).collect())
+        Ok(distinct_rows(&rows).filter_map(preview).collect())
     }
 
     async fn index_reader(&self, budget: Duration) -> Result<IndexReader, IndexError> {
@@ -289,6 +288,14 @@ fn fit_opening_notes(notes: &mut [ContextNote]) {
             note.truncated = true;
         }
     }
+}
+
+// Validate the entire page first so conflicting copies cannot hide behind
+// a duplicate ID. Preserve page order for both limits and cursor lookahead.
+fn distinct_rows(rows: &[Value]) -> impl Iterator<Item = &Value> {
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    rows.iter()
+        .filter_map(move |row| seen.insert(row["memory_id"].as_str()?).then_some(row))
 }
 
 fn preview(row: &Value) -> Option<ContextNote> {

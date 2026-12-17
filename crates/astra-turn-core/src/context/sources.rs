@@ -145,6 +145,8 @@ pub struct MemoryEntry {
     pub memory_type: Option<String>,
     /// Byte range of the note in the trimmed body, excluding prompt-only guidance.
     pub preview_range: std::ops::Range<usize>,
+    /// The final preference on an opening page with more records available.
+    pub profile_cursor: bool,
     pub content: String,
     pub relevance_score: f64,
     pub source: Option<String>,
@@ -185,6 +187,7 @@ impl MemoryEntry {
             memory_id: None,
             memory_type: None,
             preview_range: 0..content.trim().len(),
+            profile_cursor: false,
             content,
             relevance_score,
             source: None,

@@ -19,6 +19,8 @@ use crate::section_types::{
 };
 use crate::working_memory::WorkingMemoryState;
 
+const PROFILE_CURSOR_HINT: &str =
+    "\nMore preferences available. Use this ID as the profile cursor if needed.";
 const MEMORY_SECTION_HEADER: &str = "## User Memories\n";
 
 /// Result of the Bind phase.
@@ -203,11 +205,16 @@ fn bind_memory(
             .then_with(|| a.content_hash.cmp(&b.content_hash))
     });
 
-    // Equal excerpts can point to different full notes. Keep each expandable ID.
-    let mut seen = HashSet::with_capacity(entries.len());
+    // Keep the highest-ranked copy of each saved ID. Only anonymous entries
+    // use the text hash: distinct notes can have identical excerpts.
+    let mut saved = HashSet::new();
+    let mut anonymous = HashSet::new();
     entries.retain(|entry| {
         !entry.content.trim().is_empty()
-            && seen.insert((entry.memory_id.as_deref(), entry.content_hash))
+            && match entry.memory_id.as_deref() {
+                Some(id) => saved.insert(id),
+                None => anonymous.insert(entry.content_hash),
+            }
     });
 
     let (section, memories, omitted) = render_memory(entries.iter().copied(), budget);
@@ -235,7 +242,7 @@ fn render_memory<'a>(
     let mut omitted = false;
     let mut notice_only = false;
     let mut fallback = None;
-    let mut cursor_hint = None;
+    let mut cursor_offset = None;
     let mut profiles = 0;
     for entry in entries {
         profiles += usize::from(entry.memory_type.as_deref() == Some("profile"));
@@ -254,17 +261,8 @@ fn render_memory<'a>(
         let marker_units: usize = marker.chars().map(text_token_units).sum();
         let available = remaining.saturating_sub(separator.len() + marker_units);
         let content = entry.content.trim();
-        // A working excerpt's truncation mark belongs to the evidence.
-        // Opening pagination guidance has lower priority than every note.
-        let (body, hint) = if working {
-            (content, "")
-        } else {
-            content
-                .split_at_checked(entry.preview_range.end)
-                .unwrap_or((content, ""))
-        };
-        let (admitted, units) = memory_prefix(body, available);
-        let clipped = admitted.len() < body.len();
+        let (admitted, units) = memory_prefix(content, available);
+        let clipped = admitted.len() < content.len();
         omitted |= working && clipped;
         if clipped && !can_preview && (!first || entry.is_inventory_notice()) {
             continue;
@@ -295,8 +293,8 @@ fn render_memory<'a>(
         append_memory(&mut section, &mut memories, entry, &marker, admitted);
         if mark_partial {
             section.push('…');
-        } else if !hint.is_empty() {
-            cursor_hint = Some((section.len(), hint));
+        } else if entry.profile_cursor {
+            cursor_offset = Some(section.len());
         }
         notice_only = first && entry.is_inventory_notice();
         remaining = if clipped {
@@ -311,15 +309,19 @@ fn render_memory<'a>(
     }
     // Ranking can place the last profile on the page before an omitted one.
     // Its exclusive cursor would skip that unseen preference.
-    if let Some((offset, hint)) = cursor_hint
+    if let Some(offset) = cursor_offset
         && memories
             .iter()
             .filter(|m| m.memory_type == "profile")
             .count()
             == profiles
-        && hint.chars().map(text_token_units).sum::<usize>() <= remaining
+        && PROFILE_CURSOR_HINT
+            .chars()
+            .map(text_token_units)
+            .sum::<usize>()
+            <= remaining
     {
-        section.insert_str(offset, hint);
+        section.insert_str(offset, PROFILE_CURSOR_HINT);
     }
     (section, memories, omitted)
 }
@@ -1143,19 +1145,21 @@ mod tests {
     fn profile_cursor_only_follows_a_complete_page_and_never_displaces_notes() {
         let mut fixture = test_sources();
         let body = "Prefer concise answers.";
-        let hint = "\nMore preferences available. Use this ID as the profile cursor.";
+        let hint = PROFILE_CURSOR_HINT;
         // The last record in page order ranks first in the final prompt.
-        let mut last = MemoryEntry::scored(format!("{body}{hint}"), 1.0)
-            .with_memory_identity("last", "profile");
-        last.preview_range.end = body.len();
+        let mut last = MemoryEntry::scored(body, 1.0).with_memory_identity("last", "profile");
+        last.profile_cursor = true;
         // Different saved notes can have the same bounded opening excerpt.
         let excerpt = MemoryEntry::new(format!("{}…", "a".repeat(96)));
         let first = excerpt.clone().with_memory_identity("first", "profile");
         let second = excerpt.with_memory_identity("second", "profile");
-        fixture.external.memory_entries = vec![first.clone(), first, second, last];
+        let older =
+            MemoryEntry::scored("Old preview", -1.0).with_memory_identity("first", "profile");
+        fixture.external.memory_entries = vec![older, first, second, last];
         let bind = |tokens| bind_memory(&planned_memory(tokens), &fixture.context());
         let (full, notes) = bind(256);
         assert!(full.contains(&format!("{body}{hint}")));
+        assert!(!full.contains("Old preview"));
         assert_eq!(notes[0].content_preview, body);
         assert_eq!(notes.len(), 3);
         for id in ["first", "second"] {

@@ -167,8 +167,9 @@ when the complete snapshot survives final assembly. If it cannot verify the
 snapshot, the view reports that details are unavailable.
 
 The context binder records previews in the order selected after deduplication
-and budgeting. Identical excerpts with different saved IDs remain independently
-expandable. Repeated copies of the same excerpt and ID count once.
+and budgeting. It keeps the highest-ranked entry for each saved ID and
+deduplicates anonymous entries by content. Different saved IDs remain
+independently expandable even when their excerpts match.
 The section budget includes the heading, evidence markers
 and separators. Excerpt counts estimate the admitted note text before
 display truncation, excluding runtime guidance and formatting.
@@ -200,10 +201,11 @@ uses the usual authorized route.
 On a fresh interactive chat the runtime can read up to five unscoped profile
 excerpts and up to three matching Git project excerpts. Each read requests
 up to twice its display limit (ten profiles or six project records), then
-filters before selecting excerpts. This tolerates a full window of excluded
-records without another query. Older notes can still require explicit recall.
-The project page
-requires an exact local Git subject and excludes working notes. The CLI
+validates the entire page before counting each eligible ID once in page order.
+Conflicting copies invalidate the page. This tolerates a full window of
+excluded records without another query. Older notes can still require
+explicit recall. The project page requires an exact local Git subject and
+excludes working notes. The CLI
 derives the subject in the existing branch query, using the repository
 name and a digest of the absolute Git common directory. Linked worktrees
 share it. Different paths with the same basename produce different subjects.

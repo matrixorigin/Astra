@@ -3044,6 +3044,12 @@ mod tests {
                             (false, 0..3) if crowded => ("working", Some(git)),
                             (false, _) => ("semantic", Some(git)),
                         };
+                        // Repeat the boundary row before the next distinct note.
+                        let i = match (crowded, profile, i) {
+                            (false, true, 4) => 3,
+                            (false, false, 2) => 1,
+                            _ => i,
+                        };
                         let id = if profile { 100-i } else { 50-i };
                         json!({"user_id":"memoria-owner","memory_id":format!("{id:032x}"),
                             "memory_type":kind,"subject_id":subject,"content":format!("{kind} {i}")})
@@ -3063,6 +3069,14 @@ mod tests {
             assert_eq!(
                 notes[5].content,
                 if crowded { "semantic 3" } else { "semantic 0" }
+            );
+            assert_eq!(
+                notes[4].content,
+                if crowded { "profile 9" } else { "profile 5" }
+            );
+            assert_eq!(
+                notes[7].content,
+                if crowded { "semantic 5" } else { "semantic 3" }
             );
             assert_eq!(notes[4].profile_cursor, !crowded);
             assert!(!notes.iter().any(|note| note.memory_type == "working"));
@@ -3207,9 +3221,13 @@ mod tests {
             ResponseTemplate::new(200).set_body_json(json!({"items":items,"next_cursor":null}))
         };
         let row = json!({"memory_id":"m","memory_type":"profile","session_id":"s","user_id":"memoria-owner","content":"private note"});
+        let mut conflict = row.clone();
+        conflict["content"] = json!("different");
         for (response, expected) in [
             (page(json!([])), Ok(0)),
             (page(json!([row])), Ok(1)),
+            (page(json!([row, row])), Ok(1)),
+            (page(json!([row, conflict])), Err(IndexError::InvalidPage)),
             (
                 page(
                     json!([{"user_id":"other","session_id":"s","memory_id":"m","content":"hidden"}]),

@@ -1356,22 +1356,29 @@ impl RuntimeToolExecutor {
         let issue = index
             .partial
             .map(|(page, reason)| format!("{page} · {reason}"));
-        let entries = index.notes.into_iter().map(|note| {
-            let excerpt = if note.truncated { " excerpt" } else { "" };
-            let (mut text, source) = match note.project {
-                Some(name) => (format!("Saved project{excerpt} ({name}): {}", note.content), "memoria.project"),
-                None => (format!("Saved preference{excerpt}: {}", note.content), "memoria.profile"),
-            };
-            let preview_end = text.len();
-            if note.profile_cursor {
-                text.push_str("\nMore preferences available. Use this ID as the profile cursor if needed.");
-            }
-            let mut entry = MemoryEntry::new(text)
-                .with_memory_identity(note.memory_id, note.memory_type)
-                .with_source(source);
-            entry.preview_range = preview_end - note.content.len()..preview_end;
-            entry
-        }).collect();
+        let entries = index
+            .notes
+            .into_iter()
+            .map(|note| {
+                let excerpt = if note.truncated { " excerpt" } else { "" };
+                let (text, source) = match note.project {
+                    Some(name) => (
+                        format!("Saved project{excerpt} ({name}): {}", note.content),
+                        "memoria.project",
+                    ),
+                    None => (
+                        format!("Saved preference{excerpt}: {}", note.content),
+                        "memoria.profile",
+                    ),
+                };
+                let mut entry = MemoryEntry::new(text)
+                    .with_memory_identity(note.memory_id, note.memory_type)
+                    .with_source(source);
+                entry.preview_range.start = entry.content.len() - note.content.len();
+                entry.profile_cursor = note.profile_cursor;
+                entry
+            })
+            .collect();
         (entries, issue)
     }
 
