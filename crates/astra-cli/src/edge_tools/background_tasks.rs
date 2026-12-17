@@ -319,6 +319,16 @@ impl BackgroundTaskHandle {
         self.dismissed
     }
 
+    /// Whether dismissing this shell would hide a warning that is currently
+    /// present. A stale non-terminal projection must remain visible because
+    /// the registry cannot prove that the original process has terminated.
+    pub(crate) fn can_dismiss_warning(&self, pending_failure: bool) -> bool {
+        let status = self.status();
+        !self.dismissed
+            && status.is_terminal()
+            && (self.outcome_unsettled() || (pending_failure && status == BgTaskStatus::Failed))
+    }
+
     // The registry's receiver is the delivery cursor. Subscription clones
     // can wait without marking the registry's terminal result as delivered.
     pub(crate) fn terminal_unobserved(&self) -> bool {
@@ -1265,10 +1275,13 @@ impl BackgroundTaskRegistry {
     /// its model-facing terminal delivery or removing its inspectable history.
     pub(crate) fn dismiss_terminal(&self, id: &str) -> bool {
         self.with_state(|state| {
+            let pending_failure = state.pending_completions.iter().any(
+                |event| matches!(event, BgTaskEvent::Failed { id: event_id, .. } if event_id == id),
+            );
             let Some(task) = state.tasks.get_mut(id) else {
                 return false;
             };
-            if !task.status().is_terminal() {
+            if !task.can_dismiss_warning(pending_failure) {
                 return false;
             }
             task.dismissed = true;
@@ -3592,7 +3605,14 @@ mod tests {
         let (mut terminal, _terminal_dir) = test_handle_with_status(BgTaskStatus::Failed);
         terminal.id = "terminal".into();
         reg.with_state(|state| state.tasks.insert(running.id.clone(), running));
-        reg.with_state(|state| state.tasks.insert(terminal.id.clone(), terminal));
+        reg.with_state(|state| {
+            state.tasks.insert(terminal.id.clone(), terminal);
+            state.pending_completions.push(BgTaskEvent::Failed {
+                id: "terminal".into(),
+                title: "test".into(),
+                error: "failed".into(),
+            });
+        });
 
         assert!(!reg.dismiss_terminal("running"));
         assert!(reg.dismiss_terminal("terminal"));

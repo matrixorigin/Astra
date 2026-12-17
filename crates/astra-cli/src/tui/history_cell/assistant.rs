@@ -298,7 +298,11 @@ impl AssistantCell {
         &self.source
     }
 
-    fn terminal_tail_window<'a>(&self, text: &'a str, maximum_bytes: usize) -> (&'a str, bool) {
+    fn terminal_tail_window<'a>(
+        &self,
+        text: &'a str,
+        maximum_bytes: usize,
+    ) -> (&'a str, bool, bool) {
         let offset = (text.as_ptr() as usize)
             .checked_sub(self.source.as_ptr() as usize)
             .filter(|offset| offset.saturating_add(text.len()) <= self.source.len())
@@ -659,11 +663,13 @@ impl AssistantCell {
         if source.is_empty() || maximum == 0 {
             return Vec::new();
         }
-        let (tail, truncated) = self.terminal_tail_window(source, MAX_LIVE_SOURCE_BYTES);
-        // A tail can begin in the middle of a line. Discard that fragment so
-        // partial Markdown syntax at the boundary cannot corrupt the visible
-        // projection; the preview notice remains the honest continuity cue.
-        let markdown_tail = if truncated {
+        let (tail, truncated, skipped_control) =
+            self.terminal_tail_window(source, MAX_LIVE_SOURCE_BYTES);
+        // A raw tail can begin in the middle of a line. Discard that fragment so
+        // partial Markdown syntax cannot corrupt the visible projection. When
+        // the tracker skipped a complete control sequence, however, the suffix
+        // is already the first valid visible text and must not lose another line.
+        let markdown_tail = if truncated && !skipped_control {
             tail.split_once('\n').map(|(_, rest)| rest).unwrap_or(tail)
         } else {
             tail
@@ -951,7 +957,7 @@ fn render_live_thinking(
 
     // The incremental tracker prevents a byte-window cut from starting inside
     // an arbitrarily long control sequence. Only the safe suffix is sanitized.
-    let (tail, truncated) = cell.terminal_tail_window(think_partial, MAX_LIVE_THINK_BYTES + 64);
+    let (tail, truncated, _) = cell.terminal_tail_window(think_partial, MAX_LIVE_THINK_BYTES + 64);
     let (preview, sanitized_truncated) =
         crate::tui::render::line_utils::sanitize_terminal_text_tail(tail, MAX_LIVE_THINK_BYTES);
     let truncated = truncated || sanitized_truncated;
@@ -1316,6 +1322,23 @@ mod tests {
                 "thinking length={length}: {rendered}"
             );
             assert!(rendered.contains("visible"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn live_reply_preserves_text_after_a_control_sequence_boundary() {
+        for suffix in ["hello\nworld", "hello\n"] {
+            let mut cell = AssistantCell::new_streaming();
+            cell.push_delta("\x1b]0;");
+            cell.push_delta(&"X".repeat(20_000));
+            cell.push_delta("\x07");
+            cell.push_delta(suffix);
+            let rendered = line_text(&cell.live_viewport_lines(80, 8));
+            assert!(rendered.contains("hello"), "suffix={suffix:?}: {rendered}");
+            assert!(!rendered.contains('X'), "{rendered}");
+            if suffix == "hello\nworld" {
+                assert!(rendered.contains("world"), "{rendered}");
+            }
         }
     }
 

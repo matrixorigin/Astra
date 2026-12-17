@@ -84,14 +84,15 @@ impl TerminalControlTracker {
 
     /// Return a bounded UTF-8 suffix without starting inside a known control
     /// sequence. `source_offset` maps a subslice back to the tracked stream.
+    /// The third result distinguishes a control-boundary start from raw clipping.
     pub(crate) fn tail_window<'a>(
         &self,
         source: &'a str,
         source_offset: usize,
         maximum_bytes: usize,
-    ) -> (&'a str, bool) {
+    ) -> (&'a str, bool, bool) {
         if source.len() <= maximum_bytes {
-            return (source, false);
+            return (source, false, false);
         }
         let mut start = source.len().saturating_sub(maximum_bytes);
         while !source.is_char_boundary(start) {
@@ -110,6 +111,7 @@ impl TerminalControlTracker {
                     range.contains(&position).then_some(range)
                 })
             });
+        let skipped_control = crossing.is_some();
         if let Some(range) = crossing {
             // Skip the hidden payload instead of scanning it again. The suffix
             // can be shorter than the byte budget; the preview notice already
@@ -119,7 +121,7 @@ impl TerminalControlTracker {
                 start += 1;
             }
         }
-        (&source[start..], true)
+        (&source[start..], true, skipped_control)
     }
 
     fn advance(&mut self, ch: char, start: usize, end: usize) {
@@ -777,7 +779,8 @@ mod tests {
         for chunk in source.as_bytes().chunks(7) {
             tracker.push_delta(std::str::from_utf8(chunk).expect("ASCII chunks"));
         }
-        let (tail, truncated) = tracker.tail_window(&source, 0, 8192);
+        let (tail, truncated, skipped_control) = tracker.tail_window(&source, 0, 8192);
+        assert!(skipped_control);
         assert!(truncated);
         assert_eq!(tail, "after");
         assert_eq!(sanitize_terminal_text(tail), "after");

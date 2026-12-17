@@ -777,6 +777,41 @@ mod tests {
     }
 
     #[test]
+    fn streaming_export_keeps_one_complete_url_for_a_wrapped_table_autolink() {
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let url = "https://example.com/abcdefghij";
+        let source = format!("| Link |\n|------|\n| <{url}> |");
+        let mut view = RootTranscriptView::loading("session-1".into(), 80, 24);
+        view.refresh_root_transcript(RootTranscriptUpdate::Loaded {
+            session_id: "session-1".into(),
+            page: page(),
+            replace: true,
+            source: RootTranscriptSource::DurableServer,
+        });
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta(&source);
+        let item =
+            TranscriptItem::assistant_preview(TranscriptItemId::from_widget_id(44), &cell, 24, 0);
+        view.refresh_root_transcript_live(None, Some(item));
+        view.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE));
+
+        let request = view.take_action_request().expect("export action");
+        let super::ViewActionRequest {
+            action: super::BottomPaneViewAction::ExportTranscript { lines, .. },
+            ..
+        } = request
+        else {
+            panic!("expected transcript export");
+        };
+        let exported = lines.join("\n");
+        assert_eq!(exported.matches(url).count(), 1, "{exported}");
+        assert!(!exported.contains(&format!("({url})")), "{exported}");
+        assert!(!exported.contains('\u{034f}') && !exported.contains('\u{fe00}'));
+    }
+
+    #[test]
     fn root_view_accepts_only_its_session_page() {
         let mut view = RootTranscriptView::loading("session-1".into(), 80, 24);
         assert!(view.refresh_root_transcript(RootTranscriptUpdate::Loaded {

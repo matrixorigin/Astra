@@ -53,6 +53,7 @@ pub(crate) fn background_task_rows(
             .with_timing(Some(handle.started_at_ms), handle.ended_at_ms)
             .with_input_available(handle.stdin_available())
             .with_terminal_attention(pending_failure || outcome_unsettled, outcome_unsettled)
+            .with_dismissible(handle.can_dismiss_warning(pending_failure))
             .with_dismissed(handle.dismissed())
             .with_local_capture_paths(local_capture_paths);
             row.terminal_unobserved = handle.terminal_unobserved();

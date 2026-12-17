@@ -347,24 +347,30 @@ pub(crate) fn text_with_link_destinations(text: &str) -> String {
     if !contains_link_marker(text) {
         return text.to_string();
     }
-    // Inline styles and table wrapping can split a logical link into many
-    // fragments. Different table columns can also interleave their tokens, so
-    // destination insertion must not depend on a single contiguous active link.
+    // Reconstruct each token's semantic label from the graphemes that own its
+    // markers. Table borders, padding, and other columns are not link content.
     let mut last_marker_starts = HashMap::new();
+    let mut links: HashMap<u64, (Option<String>, String)> = HashMap::new();
     let mut scan = 0;
     while scan < text.len() {
         let Some((range, marker)) = parse_link_marker_payload(&text[scan..]) else {
             break;
         };
+        let before = strip_link_markers(&text[scan..scan + range.start]);
+        let label = &mut links
+            .entry(marker.token)
+            .or_insert_with(|| (link_uri(marker.token), String::new()))
+            .1;
+        let grapheme = unicode_segmentation::UnicodeSegmentation::graphemes(before.as_ref(), true)
+            .next_back()
+            .unwrap_or("");
+        label.push_str(grapheme);
         last_marker_starts.insert(marker.token, scan + range.start);
         scan += range.end;
     }
 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    // Each token owns its destination and visible label until its final marker.
-    let mut active: HashMap<u64, (Option<String>, String)> = HashMap::new();
-    let mut previous_token = None;
     while cursor < text.len() {
         let tail = &text[cursor..];
         let Some((range, marker)) = parse_link_marker_payload(tail) else {
@@ -373,28 +379,25 @@ pub(crate) fn text_with_link_destinations(text: &str) -> String {
         };
         let marker_start = cursor + range.start;
         let before = strip_link_markers(&tail[..range.start]);
-        let label = &mut active
-            .entry(marker.token)
-            .or_insert_with(|| (link_uri(marker.token), String::new()))
-            .1;
-        if previous_token == Some(marker.token) {
-            // Contiguous markers belong to one label, including unmarked spaces.
-            label.push_str(before.as_ref());
-        } else {
-            // When table columns interleave tokens, only the grapheme immediately
-            // before this marker belongs to it; the rest belongs to other cells.
+        let is_autolink = links
+            .get(&marker.token)
+            .is_some_and(|(uri, label)| uri.as_deref() == Some(label.as_str()));
+        if is_autolink {
+            // A wrapped autolink would otherwise leave a broken URL on every
+            // table row. Suppress its fragments and emit one complete URL at the
+            // token's final marker instead.
             let grapheme =
                 unicode_segmentation::UnicodeSegmentation::graphemes(before.as_ref(), true)
                     .next_back()
                     .unwrap_or("");
-            label.push_str(grapheme);
+            out.push_str(&before[..before.len() - grapheme.len()]);
+        } else {
+            out.push_str(before.as_ref());
         }
-        out.push_str(before.as_ref());
         cursor += range.end;
         if last_marker_starts.get(&marker.token) == Some(&marker_start) {
-            append_link_destination(&mut out, active.remove(&marker.token));
+            append_link_destination(&mut out, links.remove(&marker.token));
         }
-        previous_token = Some(marker.token);
     }
     out
 }
@@ -403,7 +406,9 @@ fn append_link_destination(out: &mut String, link: Option<(Option<String>, Strin
     let Some((Some(uri), label)) = link else {
         return;
     };
-    if label != uri {
+    if label == uri {
+        out.push_str(&uri);
+    } else {
         out.push_str(" (");
         out.push_str(&uri);
         out.push(')');

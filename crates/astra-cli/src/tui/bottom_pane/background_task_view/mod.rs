@@ -190,15 +190,7 @@ impl BackgroundTaskView {
 
     fn request_dismiss(&mut self) {
         if let Some(row) = self.selected_row()
-            && row.kind == BackgroundTaskKind::Shell
-            && !row.dismissed
-            && matches!(
-                row.status,
-                BackgroundTaskStatus::Failed
-                    | BackgroundTaskStatus::Interrupted
-                    | BackgroundTaskStatus::Cancelled
-                    | BackgroundTaskStatus::Unavailable
-            )
+            && row.can_dismiss()
         {
             self.pending_action = Some(ViewActionRequest {
                 action: BottomPaneViewAction::DismissBackgroundTask {
@@ -402,6 +394,9 @@ impl BottomPaneView for BackgroundTaskView {
         }
         if row.kind == BackgroundTaskKind::Shell {
             hints.push("V output");
+        }
+        if row.can_dismiss() {
+            hints.push("d dismiss");
         }
         if self.mode == Mode::Detail {
             hints.push("↑↓ scroll");
@@ -634,7 +629,9 @@ mod tests {
     fn task_switcher_selects_attention_and_dismisses_terminal_shell() {
         let mut view = BackgroundTaskView::new(vec![
             row("done", "completed", "done task").with_terminal_attention(false, false),
-            row("bad", "unavailable", "cancelled cargo check").with_terminal_attention(true, true),
+            row("bad", "failed", "cancelled cargo check")
+                .with_terminal_attention(true, true)
+                .with_dismissible(true),
         ]);
         assert_eq!(view.selected_row().map(|row| row.id.as_str()), Some("bad"));
 
@@ -646,13 +643,54 @@ mod tests {
         ));
 
         view.replace_rows(vec![
-            row("bad", "unavailable", "cancelled cargo check")
+            row("bad", "failed", "cancelled cargo check")
                 .with_terminal_attention(true, true)
+                .with_dismissible(true)
                 .with_dismissed(true),
         ]);
         assert!(view.selected_row().is_some_and(|row| row.dismissed));
         view.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         assert!(view.pending_action.is_none(), "dismissal is idempotent");
+    }
+
+    #[test]
+    fn dismiss_hint_requires_an_actionable_shell_warning() {
+        let mut agent = BackgroundTaskView::new(vec![typed_row(
+            "agent",
+            BackgroundTaskKind::LocalAgent,
+            "failed",
+            "review auth",
+        )]);
+        agent.handle_key(key(KeyCode::Enter));
+        let rendered = render(&agent, 120, 14);
+        assert!(!rendered.contains("d dismiss"), "{rendered}");
+        agent.handle_key(key(KeyCode::Char('d')));
+        assert!(agent.pending_action.is_none());
+
+        let mut cancelled = BackgroundTaskView::new(vec![
+            row("cancelled", "cancelled", "quiet cancellation")
+                .with_terminal_attention(false, false),
+        ]);
+        cancelled.handle_key(key(KeyCode::Enter));
+        let rendered = render(&cancelled, 120, 14);
+        assert!(!rendered.contains("d dismiss"), "{rendered}");
+        cancelled.handle_key(key(KeyCode::Char('d')));
+        assert!(cancelled.pending_action.is_none());
+
+        let mut stale = BackgroundTaskView::new(vec![
+            row("stale", "unavailable", "restored running task")
+                .with_live_control(LiveControlState::StaleHandle)
+                .with_terminal_attention(true, true),
+        ]);
+        stale.handle_key(key(KeyCode::Enter));
+        let rendered = render(&stale, 120, 14);
+        assert!(!rendered.contains("d dismiss"), "{rendered}");
+        assert!(
+            rendered.contains("no confirmed terminal result"),
+            "{rendered}"
+        );
+        stale.handle_key(key(KeyCode::Char('d')));
+        assert!(stale.pending_action.is_none());
     }
 
     #[test]

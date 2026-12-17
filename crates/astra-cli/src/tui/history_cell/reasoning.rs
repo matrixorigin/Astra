@@ -255,7 +255,8 @@ fn reasoning_text_stats(text: &str) -> (usize, usize, bool) {
 /// Full reasoning remains available for explicit expansion, search and export.
 fn live_preview_source(cell: &ReasoningCell) -> (&str, bool) {
     const MAX_BYTES: usize = 8192;
-    cell.terminal_controls.tail_window(&cell.text, 0, MAX_BYTES)
+    let (tail, truncated, _) = cell.terminal_controls.tail_window(&cell.text, 0, MAX_BYTES);
+    (tail, truncated)
 }
 
 impl HistoryCell for ReasoningCell {
@@ -298,6 +299,9 @@ impl HistoryCell for ReasoningCell {
 }
 
 fn wrapped_body_rows(text: &str, width: u16) -> Vec<String> {
+    // Sanitize before wrapping so a control sequence can never be split into
+    // printable fragments that later row-local cleanup fails to recognize.
+    let text = crate::tui::render::line_utils::sanitize_terminal_text(text);
     let inner_w = (width as usize).saturating_sub(2).max(20);
     text.lines()
         .flat_map(|logical| soft_wrap(logical, inner_w))
@@ -369,7 +373,7 @@ mod tests {
 
     #[test]
     fn streaming_preview_does_not_leak_long_control_payloads() {
-        for length in [12_000, 20_000] {
+        for length in [400, 4096, 12_000, 20_000] {
             let mut cell = ReasoningCell::new_streaming();
             cell.push_delta("\x1b");
             cell.push_delta("]52;c;");
@@ -378,6 +382,14 @@ mod tests {
             let rendered = render(&cell, 80, 8);
             assert!(!rendered.contains('X'), "length={length}: {rendered}");
             assert!(rendered.contains("latest"), "{rendered}");
+            let transcript = cell
+                .transcript_lines(80, false)
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert!(!transcript.contains('X'), "length={length}: {transcript}");
+            assert!(transcript.contains("latest"), "{transcript}");
         }
     }
 
