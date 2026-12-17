@@ -3980,7 +3980,15 @@ fn standard_action_union_schema(object: &Map<String, Value>) -> Option<Vec<Value
 
             let mut branch_properties = Map::new();
             for field in allowed_fields {
-                branch_properties.insert(field.to_string(), properties.get(field)?.clone());
+                // The parent validates values. Repeat field names and types so
+                // optional arguments stay visible beside each action without
+                // copying nested schemas or prose. Arrays still need items.
+                let property = properties.get(field)?;
+                let shape = match property.get("type").and_then(Value::as_str) {
+                    Some("array") | None => property.clone(),
+                    Some(kind) => json!({"type": kind}),
+                };
+                branch_properties.insert(field.to_string(), shape);
             }
             let action_schema = branch_properties.get_mut("action")?.as_object_mut()?;
             action_schema.insert("enum".to_string(), json!([action]));
@@ -27438,6 +27446,8 @@ mod tests {
             "selector={",
             "offering_id",
             "configured_name",
+            "model_name:NAME",
+            "source?:SOURCE",
             "no config/substitution",
         ] {
             assert!(policy.contains(term));
@@ -27517,7 +27527,19 @@ mod tests {
             spawn["required"],
             json!(["action", "description", "prompt"])
         );
+        // Even a large nested option occurs only once, at the root. The
+        // discriminator still rejects a missing or unrelated field.
+        assert_eq!(spawn["properties"]["reasoning"], json!({"type":"object"}));
         for (arguments, accepted) in [
+            (
+                json!({"action":"spawn","description":"Greeting","prompt":"Hello","reasoning":{"mode":"adaptive","effort":"max"}}),
+                true,
+            ),
+            (
+                json!({"action":"spawn","description":"Greeting","prompt":"Hello","reasoning":{"mode":"adaptive","effort":"unknown"}}),
+                false,
+            ),
+            (json!({"action":"wait","prompt":"Hello"}), false),
             (
                 json!({"action":"spawn", "prompt":"Return a greeting"}),
                 false,
@@ -27569,7 +27591,19 @@ mod tests {
             .unwrap();
         assert_eq!(wait["additionalProperties"], false);
         assert!(wait["properties"].get("agent_id").is_none());
-        assert_eq!(wait["properties"]["timeout_ms"]["maximum"], 300000);
+        assert_eq!(wait["properties"]["timeout_ms"], json!({"type":"integer"}));
+        assert_eq!(
+            canonical_schema["properties"]["timeout_ms"]["maximum"],
+            300000
+        );
+        assert!(
+            astra_tools::schemas::validate_tool_arguments_against_schema(
+                "agent",
+                &json!({"action":"wait","timeout_ms":300001}),
+                &canonical_body["tools"][0],
+            )
+            .is_err()
+        );
         let observation = json!({"action":"wait", "timeout_ms":1000});
         assert!(
             astra_tools::schemas::validate_tool_arguments_against_schema(
