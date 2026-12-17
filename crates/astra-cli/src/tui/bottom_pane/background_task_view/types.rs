@@ -130,6 +130,8 @@ pub(crate) struct BackgroundTaskRow {
     pub status: BackgroundTaskStatus,
     /// Projection of the task owner's terminal-delivery and cleanup facts.
     pub needs_attention: bool,
+    /// UI-only dismissal; it never acknowledges the model-facing delivery cursor.
+    pub dismissed: bool,
     /// Existing task-owner delivery cursor; rendering never acknowledges it.
     pub terminal_unobserved: bool,
     pub outcome_unsettled: bool,
@@ -216,6 +218,7 @@ impl BackgroundTaskRow {
                     | BackgroundTaskStatus::CompletedWithIssues
                     | BackgroundTaskStatus::Unavailable
             ),
+            dismissed: false,
             terminal_unobserved: false,
             outcome_unsettled: false,
             live_control: LiveControlState::Available,
@@ -265,6 +268,11 @@ impl BackgroundTaskRow {
     ) -> Self {
         self.needs_attention = needs_attention;
         self.outcome_unsettled = unsettled;
+        self
+    }
+
+    pub(crate) fn with_dismissed(mut self, dismissed: bool) -> Self {
+        self.dismissed = dismissed;
         self
     }
 

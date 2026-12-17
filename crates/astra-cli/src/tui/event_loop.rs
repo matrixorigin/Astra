@@ -9837,6 +9837,11 @@ async fn dispatch_bottom_pane_view_action(
             });
             frame_requester.schedule_frame();
         }
+        BottomPaneViewAction::DismissBackgroundTask { task_id } => {
+            background_registry.dismiss_terminal(&task_id);
+            bottom_pane.refresh_background_task_rows(background_task_rows(background_registry));
+            frame_requester.schedule_frame();
+        }
         BottomPaneViewAction::StopBackgroundTask { task_id } => {
             dispatch_background_task_stop(
                 &task_id,

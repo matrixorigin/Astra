@@ -55,6 +55,13 @@ impl BackgroundTaskView {
             && let Some(idx) = view.rows.iter().position(|row| row.id == selected_id)
         {
             view.selected = idx;
+        } else if selected_id.is_none()
+            && let Some(idx) = view
+                .rows
+                .iter()
+                .position(|row| !row.dismissed && row.needs_attention)
+        {
+            view.selected = idx;
         }
         view.clamp_selection();
         view
@@ -181,6 +188,27 @@ impl BackgroundTaskView {
         }
     }
 
+    fn request_dismiss(&mut self) {
+        if let Some(row) = self.selected_row()
+            && row.kind == BackgroundTaskKind::Shell
+            && !row.dismissed
+            && matches!(
+                row.status,
+                BackgroundTaskStatus::Failed
+                    | BackgroundTaskStatus::Interrupted
+                    | BackgroundTaskStatus::Cancelled
+                    | BackgroundTaskStatus::Unavailable
+            )
+        {
+            self.pending_action = Some(ViewActionRequest {
+                action: BottomPaneViewAction::DismissBackgroundTask {
+                    task_id: row.id.clone(),
+                },
+                disposition: ViewActionDisposition::KeepOpen,
+            });
+        }
+    }
+
     fn request_input(&mut self) {
         if let Some(row) = self.selected_row()
             && row.input_available
@@ -280,6 +308,9 @@ impl BottomPaneView for BackgroundTaskView {
                     self.mode = Mode::Detail;
                     self.detail_scroll.set(0);
                 }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.request_dismiss();
+                }
                 KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('x') | KeyCode::Delete => {
                     self.request_stop();
                 }
@@ -307,6 +338,9 @@ impl BottomPaneView for BackgroundTaskView {
                 }
                 KeyCode::Home => self.detail_scroll.set(0),
                 KeyCode::End => self.detail_scroll.set(usize::MAX),
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    self.request_dismiss();
+                }
                 KeyCode::Char('s') | KeyCode::Char('S') | KeyCode::Char('x') | KeyCode::Delete => {
                     self.request_stop();
                 }
@@ -597,6 +631,31 @@ mod tests {
     }
 
     #[test]
+    fn task_switcher_selects_attention_and_dismisses_terminal_shell() {
+        let mut view = BackgroundTaskView::new(vec![
+            row("done", "completed", "done task").with_terminal_attention(false, false),
+            row("bad", "unavailable", "cancelled cargo check").with_terminal_attention(true, true),
+        ]);
+        assert_eq!(view.selected_row().map(|row| row.id.as_str()), Some("bad"));
+
+        view.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let request = view.pending_action.take().expect("dismiss action");
+        assert!(matches!(
+            request.action,
+            BottomPaneViewAction::DismissBackgroundTask { task_id } if task_id == "bad"
+        ));
+
+        view.replace_rows(vec![
+            row("bad", "unavailable", "cancelled cargo check")
+                .with_terminal_attention(true, true)
+                .with_dismissed(true),
+        ]);
+        assert!(view.selected_row().is_some_and(|row| row.dismissed));
+        view.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(view.pending_action.is_none(), "dismissal is idempotent");
+    }
+
+    #[test]
     fn new_with_selected_selects_matching_row_after_sort() {
         let view = BackgroundTaskView::new_with_selected(
             vec![
@@ -692,28 +751,31 @@ mod tests {
 
     #[test]
     fn list_navigation_follows_visible_fanout_grouping_order() {
-        let mut view = BackgroundTaskView::new(vec![
-            typed_row(
-                "agent-failed",
-                BackgroundTaskKind::LocalAgent,
-                "failed",
-                "failed review",
-            )
-            .with_fanout(fanout("review-1", 2, 0)),
-            typed_row(
-                "standalone",
-                BackgroundTaskKind::Shell,
-                "running",
-                "cargo test",
-            ),
-            typed_row(
-                "agent-done",
-                BackgroundTaskKind::LocalAgent,
-                "completed",
-                "completed review",
-            )
-            .with_fanout(fanout("review-1", 2, 1)),
-        ]);
+        let mut view = BackgroundTaskView::new_with_selected(
+            vec![
+                typed_row(
+                    "agent-failed",
+                    BackgroundTaskKind::LocalAgent,
+                    "failed",
+                    "failed review",
+                )
+                .with_fanout(fanout("review-1", 2, 0)),
+                typed_row(
+                    "standalone",
+                    BackgroundTaskKind::Shell,
+                    "running",
+                    "cargo test",
+                ),
+                typed_row(
+                    "agent-done",
+                    BackgroundTaskKind::LocalAgent,
+                    "completed",
+                    "completed review",
+                )
+                .with_fanout(fanout("review-1", 2, 1)),
+            ],
+            Some("standalone"),
+        );
 
         assert_eq!(
             view.selected_row().map(|row| row.id.as_str()),

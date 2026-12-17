@@ -268,6 +268,7 @@ pub(crate) struct BackgroundTaskHandle {
     input: Option<watch::Receiver<Option<astra_sandbox::ProcessInput>>>,
     capture: Option<Arc<astra_tools::shell_output_capture::TaskCapture>>,
     background: bool,
+    dismissed: bool,
 }
 
 pub(crate) struct ShellTaskSubscription {
@@ -312,6 +313,10 @@ impl BackgroundTaskHandle {
 
     fn retain_terminal(&self) -> bool {
         self.background || self.has_retained_output()
+    }
+
+    pub(crate) fn dismissed(&self) -> bool {
+        self.dismissed
     }
 
     // The registry's receiver is the delivery cursor. Subscription clones
@@ -891,6 +896,7 @@ impl BackgroundTaskRegistry {
                 output_probe_in_flight: false,
                 last_activity: Instant::now(), work_revision: 1,
                 completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
+                dismissed: false,
             });
             if background {
                 state.push_event(BgTaskEvent::Started { id: id.clone(), description: command.into() });
@@ -1255,6 +1261,21 @@ impl BackgroundTaskRegistry {
             state.get(id).cloned()
         })
     }
+    /// Hide a terminal shell from status-line warnings without acknowledging
+    /// its model-facing terminal delivery or removing its inspectable history.
+    pub(crate) fn dismiss_terminal(&self, id: &str) -> bool {
+        self.with_state(|state| {
+            let Some(task) = state.tasks.get_mut(id) else {
+                return false;
+            };
+            if !task.status().is_terminal() {
+                return false;
+            }
+            task.dismissed = true;
+            true
+        })
+    }
+
     pub fn all_tasks(&self) -> std::vec::IntoIter<BackgroundTaskHandle> {
         self.with_state(|state| {
             state.drain_join_set();
@@ -1790,6 +1811,7 @@ impl TaskRegistryState {
             // delete a file after the original owner has gone away.
             capture: None,
             background: true,
+            dismissed: false,
         };
         self.tasks.insert(id.to_string(), handle);
         self.publish_task(id);
@@ -3386,6 +3408,7 @@ mod tests {
             input: None,
             capture: None,
             background: true,
+            dismissed: false,
         };
         (handle, dir)
     }
@@ -3558,6 +3581,29 @@ mod tests {
             .err()
             .expect("capacity must reject with an explicit error");
         assert!(error.contains("task limit reached"), "{error}");
+    }
+
+    #[test]
+    fn dismiss_terminal_is_ui_only_and_rejects_running_tasks() {
+        let tmp = crate::tests::test_temp_dir();
+        let reg = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
+        let (mut running, _running_dir) = test_handle_with_status(BgTaskStatus::Running);
+        running.id = "running".into();
+        let (mut terminal, _terminal_dir) = test_handle_with_status(BgTaskStatus::Failed);
+        terminal.id = "terminal".into();
+        reg.with_state(|state| state.tasks.insert(running.id.clone(), running));
+        reg.with_state(|state| state.tasks.insert(terminal.id.clone(), terminal));
+
+        assert!(!reg.dismiss_terminal("running"));
+        assert!(reg.dismiss_terminal("terminal"));
+        assert!(!reg.get("running").expect("running task").dismissed());
+        let terminal = reg.get("terminal").expect("terminal task");
+        assert!(terminal.dismissed());
+        assert!(terminal.terminal_unobserved());
+        assert!(
+            reg.get("terminal").is_some(),
+            "dismissal must not remove task history"
+        );
     }
 
     #[tokio::test]

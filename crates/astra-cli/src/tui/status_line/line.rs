@@ -103,6 +103,9 @@ impl BackgroundTaskCounts {
         };
         let mut counts = Self::default();
         for row in rows {
+            if row.dismissed {
+                continue;
+            }
             if row.kind == BackgroundTaskKind::Shell && row.outcome_unsettled {
                 counts.unsettled_shells += 1;
                 continue;

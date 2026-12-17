@@ -37,11 +37,14 @@ pub(crate) fn render_detail(
     timing_parts.push(format!("elapsed {}", format_elapsed(row.elapsed_ms)));
 
     let stale = row.live_control == LiveControlState::StaleHandle;
-    let status = if stale {
+    let mut status = if stale {
         format!("stale · {}", row.status.label())
     } else {
         row.status.label().to_string()
     };
+    if row.dismissed {
+        status.push_str(" · dismissed");
+    }
     let status_color = if stale {
         theme.warn
     } else {
@@ -94,6 +97,20 @@ pub(crate) fn render_detail(
         ]));
     }
     let mut actionable_lines = Vec::new();
+    if !row.dismissed
+        && matches!(
+            row.status,
+            super::types::BackgroundTaskStatus::Failed
+                | super::types::BackgroundTaskStatus::Interrupted
+                | super::types::BackgroundTaskStatus::Cancelled
+                | super::types::BackgroundTaskStatus::Unavailable
+        )
+    {
+        actionable_lines.push(Line::from(vec![
+            Span::styled("  action ", dim),
+            Span::raw("d dismiss status-line warning · task history stays available"),
+        ]));
+    }
     if let Some(reason) = row.terminal_reason.as_deref() {
         actionable_lines.push(Line::from(vec![
             Span::styled("  reason ", dim),
