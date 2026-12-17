@@ -14578,6 +14578,12 @@ impl ServerAgenticLoopHost {
                         .unwrap_or_default(),
                 },
             );
+        let executor_permission_mode = match state.permission_context.as_ref() {
+            Some(context) => context.read().await.mode(),
+            // A missing invocation context must not inherit the foreground
+            // process's executor authority.
+            None => astra_turn_types::PermissionMode::Auto,
+        };
         let mut delivered = self
             .deliver_canonical_edge_tools(
                 run_id,
@@ -14587,6 +14593,7 @@ impl ServerAgenticLoopHost {
                 resolved_deferred_activations,
                 &state.skills.client_pipeline_skills,
                 state.runtime_tool_executor.as_deref(),
+                executor_permission_mode,
             )
             .await;
         for result in &mut delivered.results {
@@ -15343,6 +15350,7 @@ impl ServerAgenticLoopHost {
             &HashMap::new(),
             &[],
             None,
+            astra_turn_types::PermissionMode::Auto,
         )
         .await
     }
@@ -15356,6 +15364,7 @@ impl ServerAgenticLoopHost {
         resolved_deferred_activations: &HashMap<String, astra_turn_types::DeferredToolActivation>,
         client_pipeline_skills: &[astra_turn_types::SkillCatalogIdentity],
         runtime_tool_executor: Option<&crate::server::runtime_tool_executor::RuntimeToolExecutor>,
+        executor_permission_mode: astra_turn_types::PermissionMode,
     ) -> AdmittedToolCallOutcome {
         use astra_turn_core::cloud_tool_delivery::{
             cloud_tool_requires_approval_for_delivery, collect_approval_items,
@@ -16154,6 +16163,7 @@ impl ServerAgenticLoopHost {
                     execution_timeout_ms,
                     execution_deadline_unix_ms,
                     self.workspace_binding.authority == WorkspaceAuthority::ReadOnly,
+                    executor_permission_mode,
                 ) {
                     let event = Value::Object(event);
                     if event.get("type").and_then(Value::as_str) == Some("tool_request") {
@@ -19366,7 +19376,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
     ) -> Result<(), String> {
         use astra_turn_types::PermissionMode;
         self.interaction_mode = Some(match mode {
-            PermissionMode::Auto | PermissionMode::Bypass => RequestedTurnInteractionMode::Auto,
+            PermissionMode::Auto | PermissionMode::Bypass | PermissionMode::DangerFullAccess => {
+                RequestedTurnInteractionMode::Auto
+            }
             PermissionMode::Deny => RequestedTurnInteractionMode::Deny,
             PermissionMode::Prompt | PermissionMode::AcceptEdits | PermissionMode::Plan => {
                 RequestedTurnInteractionMode::Prompt
@@ -27309,6 +27321,7 @@ mod tests {
                 &HashMap::new(),
                 &[],
                 None,
+                astra_turn_types::PermissionMode::Auto,
             )
             .await;
 
@@ -33363,6 +33376,7 @@ mod tests {
                 )]),
                 &[],
                 None,
+                astra_turn_types::PermissionMode::Auto,
             )
             .await;
         assert_eq!(invalid_outcome.results.len(), 1);

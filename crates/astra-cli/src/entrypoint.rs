@@ -130,6 +130,10 @@ async fn run_async() -> i32 {
         eprintln!("Error: {error}");
         return 2;
     }
+    if let Err(error) = cli.validate_permission_options() {
+        eprintln!("Error: {error}");
+        return 2;
+    }
     // The helper needs neither a runtime configuration nor a reachable Astra
     // server; it owns only the explicitly selected local MOI session.
     if let Some(cli::cli_config::cli_args::Command::Auth(command)) = &cli.command {
@@ -282,6 +286,7 @@ async fn run_async() -> i32 {
         continue_last,
         resume,
         yes: auto_approve,
+        dangerously_bypass_approvals_and_sandbox,
         system_prompt,
         allowed_tools,
         disallowed_tools,
@@ -331,6 +336,7 @@ async fn run_async() -> i32 {
             return 1;
         }
     };
+    cli_context.danger_full_access = dangerously_bypass_approvals_and_sandbox;
     // Preserve the historical process-wide signal for call sites that still
     // construct SessionState directly instead of going through CliContext.
     if auto_approve {

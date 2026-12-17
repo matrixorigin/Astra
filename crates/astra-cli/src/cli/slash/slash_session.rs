@@ -867,11 +867,12 @@ fn persist_resumed_workspace_metadata(
 
 fn parse_restored_permission_mode(
     restored: &RestoredSession,
+    renewed_danger_full_access_opt_in: bool,
 ) -> Result<Option<PermissionMode>, String> {
     restored
         .permission_mode
         .as_deref()
-        .map(str::parse::<PermissionMode>)
+        .map(|mode| PermissionMode::from_persisted_str(mode, renewed_danger_full_access_opt_in))
         .transpose()
         .map_err(|error| {
             format!(
@@ -1213,7 +1214,8 @@ async fn apply_restored_session(
         restored.model = None;
         restored.permission_mode = None;
     }
-    let restored_permission_mode = parse_restored_permission_mode(&restored)?;
+    let restored_permission_mode =
+        parse_restored_permission_mode(&restored, state.cli_context.danger_full_access)?;
     let restored_resume_messages = if use_typed_continuation {
         typed_continuation
             .as_ref()
@@ -2124,6 +2126,32 @@ mod resume_tests {
         assert!(guidance.contains("3 attempt(s)"), "{guidance}");
         assert!(guidance.contains("15000 tokens freed"), "{guidance}");
         assert!(guidance.contains("insufficient"), "{guidance}");
+    }
+
+    #[test]
+    fn restored_danger_requires_renewed_process_opt_in() {
+        let restored = RestoredSession {
+            session_id: "persisted-danger".into(),
+            permission_mode: Some("danger_full_access".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::parse_restored_permission_mode(&restored, false).unwrap(),
+            Some(PermissionMode::Auto)
+        );
+        assert_eq!(
+            super::parse_restored_permission_mode(&restored, true).unwrap(),
+            Some(PermissionMode::DangerFullAccess)
+        );
+
+        let restored = RestoredSession {
+            permission_mode: Some("plan".into()),
+            ..restored
+        };
+        assert_eq!(
+            super::parse_restored_permission_mode(&restored, false).unwrap(),
+            Some(PermissionMode::Plan)
+        );
     }
 
     #[serial_test::serial]

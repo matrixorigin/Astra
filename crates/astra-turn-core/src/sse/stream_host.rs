@@ -190,6 +190,9 @@ pub struct ToolBatchRequest {
     /// Keep it on the request so batching cannot lose the authority when the
     /// host advances to another SSE exchange.
     pub read_only_execution: bool,
+    /// Immutable executor policy issued for this exact invocation. The CLI
+    /// applies it to an invocation-scoped executor instead of shared state.
+    pub executor_permission_mode: astra_turn_types::PermissionMode,
     /// Immutable execution budget issued by the server for this invocation.
     pub execution_timeout_ms: u64,
     /// Effective local monotonic deadline, frozen when the request arrived.
@@ -1769,6 +1772,7 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
                 request_id,
                 schema_admitted_by_server,
                 read_only_execution,
+                executor_permission_mode,
                 execution_deadline_unix_ms,
                 execution_timeout_ms,
                 execution_deadline_at,
@@ -1804,6 +1808,7 @@ async fn flush_work_batch_via_host<H: SseEdgeWork>(
                     command_timeout_cap_ms,
                     execution_deadline_unix_ms,
                     read_only_execution,
+                    executor_permission_mode,
                     tool,
                     args,
                 };
@@ -5064,6 +5069,7 @@ mod tests {
             request_id: format!("req-{tool}"),
             schema_admitted_by_server: true,
             read_only_execution: false,
+            executor_permission_mode: astra_turn_types::PermissionMode::Auto,
             execution_deadline_unix_ms: 4_102_444_800_000,
             execution_timeout_ms: 300_000,
             execution_deadline_at: tokio::time::Instant::now()

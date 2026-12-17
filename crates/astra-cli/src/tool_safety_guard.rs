@@ -23,6 +23,20 @@ impl ToolSafetyGuard {
         }
     }
 
+    pub(crate) fn check_request_with_mode(
+        perm_manager: Option<&mut crate::cli::permission_manager::PermissionManager>,
+        name: &str,
+        args: &Value,
+        mode: crate::cli::permission_manager::PermissionMode,
+        read_only_execution: bool,
+    ) -> crate::cli::permission_manager::GateOutcome {
+        match perm_manager {
+            Some(pm) => pm.check_nonblocking_with_mode(name, args, mode, read_only_execution),
+            None if read_only_execution => Self::check_read_only_request(None, name, args),
+            None => crate::cli::permission_manager::GateOutcome::Allow,
+        }
+    }
+
     /// Apply the server-issued immutable execution ceiling before any local
     /// approval or pre-approved cloud decision. The pure turn-core evaluator
     /// remains the only authority for whether a capability is provably safe.

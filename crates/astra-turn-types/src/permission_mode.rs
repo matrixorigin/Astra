@@ -2,6 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// CLI-owned root executor mode carried inside Edge admission context.
+/// Server-side callers without an Edge binding must not use this hint.
+pub const EXECUTOR_PERMISSION_MODE_CONTEXT_KEY: &str = "__astra_executor_permission_mode";
+
 // ─── Permission Mode ────────────────────────────────────────────────────────
 
 /// Permission mode controls how tool approval decisions are handled.
@@ -16,6 +20,11 @@ pub enum PermissionMode {
     Auto,
     /// Skip human approval prompts; absolute safety denies and policy allowlists still apply.
     Bypass,
+    /// Explicitly skip approval prompts and disable executor sandbox restrictions.
+    ///
+    /// Output redaction, audit, tool availability, and model-side safety rules
+    /// still apply. This mode is opt-in through the dangerous CLI flag.
+    DangerFullAccess,
     /// Read-only investigation/planning mode: allow read tools, deny mutations.
     Plan,
     /// Auto-approve safe workspace-local edit/write operations only.
@@ -69,7 +78,7 @@ impl PermissionMode {
     /// This is the approval-interaction axis, not the safety-policy axis:
     /// hard denies and explicit deny/allowlist policy can still apply.
     pub fn auto_resolves_approval_prompts(self) -> bool {
-        matches!(self, Self::Auto | Self::Bypass)
+        matches!(self, Self::Auto | Self::Bypass | Self::DangerFullAccess)
     }
 
     /// True for the explicit "do not interrupt me for approval" mode.
@@ -77,12 +86,17 @@ impl PermissionMode {
     /// This skips git/sensitive approval gates, but not absolute safety
     /// denies, explicit deny rules, or child-agent allowlists.
     pub fn skips_human_approval_prompts(self) -> bool {
-        matches!(self, Self::Bypass)
+        matches!(self, Self::Bypass | Self::DangerFullAccess)
+    }
+
+    /// True only for the explicit mode that disables executor sandbox checks.
+    pub fn disables_executor_sandbox(self) -> bool {
+        matches!(self, Self::DangerFullAccess)
     }
 
     /// True when soft, noisy shell-obfuscation guards are treated as advisory.
     pub fn relaxes_soft_shell_obfuscation(self) -> bool {
-        matches!(self, Self::Auto | Self::Bypass)
+        matches!(self, Self::Auto | Self::Bypass | Self::DangerFullAccess)
     }
 
     /// True when soft git policy findings may be auto-allowed.
@@ -102,7 +116,7 @@ impl PermissionMode {
     #[must_use]
     pub fn child_inherited_mode(self) -> ChildPermissionMode {
         match self {
-            Self::Bypass => ChildPermissionMode::Auto,
+            Self::Bypass | Self::DangerFullAccess => ChildPermissionMode::Auto,
             Self::Auto => ChildPermissionMode::Auto,
             Self::Plan => ChildPermissionMode::Plan,
             Self::AcceptEdits => ChildPermissionMode::AcceptEdits,
@@ -114,7 +128,7 @@ impl PermissionMode {
     pub fn manual_approval_policy(self) -> Option<ManualApprovalPolicy> {
         match self {
             Self::Auto => None,
-            Self::Bypass => None,
+            Self::Bypass | Self::DangerFullAccess => None,
             Self::Plan => Some(ManualApprovalPolicy::Plan),
             Self::AcceptEdits => Some(ManualApprovalPolicy::AcceptEdits),
             Self::Prompt => Some(ManualApprovalPolicy::Prompt),
@@ -131,6 +145,7 @@ impl PermissionMode {
             Self::AcceptEdits => 3,
             Self::Deny => 4,
             Self::Bypass => 5,
+            Self::DangerFullAccess => 6,
         }
     }
 
@@ -143,6 +158,7 @@ impl PermissionMode {
             3 => Self::AcceptEdits,
             4 => Self::Deny,
             5 => Self::Bypass,
+            6 => Self::DangerFullAccess,
             _ => Self::Prompt,
         }
     }
@@ -156,6 +172,7 @@ impl PermissionMode {
         match self {
             Self::Auto => "Auto",
             Self::Bypass => "Bypass",
+            Self::DangerFullAccess => "Danger",
             Self::Plan => "Read-only",
             Self::AcceptEdits => "Edits",
             Self::Prompt => "Ask",
@@ -167,10 +184,11 @@ impl PermissionMode {
     /// Returns `(red, green, blue)` for a ratatui-style `Color::Rgb`.
     pub fn chip_color_rgb(self) -> (u8, u8, u8) {
         // Blue for plan, cyan for edit, yellow for auto, magenta for bypass,
-        // red for deny, white for default.
+        // orange for danger-full-access, red for deny, white for default.
         match self {
             Self::Auto => (255, 255, 0),
             Self::Bypass => (255, 0, 255),
+            Self::DangerFullAccess => (255, 100, 0),
             Self::Plan => (100, 149, 237),
             Self::AcceptEdits => (0, 255, 255),
             Self::Prompt => (255, 255, 255),
@@ -184,6 +202,7 @@ impl std::fmt::Display for PermissionMode {
         match self {
             Self::Auto => write!(f, "auto"),
             Self::Bypass => write!(f, "bypass"),
+            Self::DangerFullAccess => write!(f, "danger_full_access"),
             Self::Plan => write!(f, "plan"),
             Self::AcceptEdits => write!(f, "accept_edits"),
             Self::Prompt => write!(f, "prompt"),
@@ -206,5 +225,61 @@ impl std::str::FromStr for PermissionMode {
                 "invalid permission mode '{s}': expected auto, bypass, plan, accept_edits, prompt, or deny"
             )),
         }
+    }
+}
+
+impl PermissionMode {
+    /// Decode a persisted session mode separately from user-facing CLI input.
+    ///
+    /// Danger requires a renewed process-local opt-in. Without that opt-in it
+    /// recovers as Auto rather than failing the resume or silently escalating.
+    /// A renewed opt-in is an explicit current selection and therefore wins
+    /// over the persisted mode.
+    pub fn from_persisted_str(
+        value: &str,
+        renewed_danger_full_access_opt_in: bool,
+    ) -> Result<Self, String> {
+        let persisted = match value {
+            "danger_full_access" => Self::DangerFullAccess,
+            _ => value.parse()?,
+        };
+        Ok(if renewed_danger_full_access_opt_in {
+            Self::DangerFullAccess
+        } else if persisted == Self::DangerFullAccess {
+            Self::Auto
+        } else {
+            persisted
+        })
+    }
+}
+
+#[cfg(test)]
+mod persisted_mode_tests {
+    use super::PermissionMode;
+
+    #[test]
+    fn persisted_danger_requires_renewed_opt_in() {
+        assert_eq!(
+            PermissionMode::from_persisted_str("danger_full_access", false).unwrap(),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            PermissionMode::from_persisted_str("danger_full_access", true).unwrap(),
+            PermissionMode::DangerFullAccess
+        );
+        assert!("danger_full_access".parse::<PermissionMode>().is_err());
+    }
+
+    #[test]
+    fn renewed_danger_opt_in_precedes_other_persisted_modes() {
+        assert_eq!(
+            PermissionMode::from_persisted_str("plan", true).unwrap(),
+            PermissionMode::DangerFullAccess
+        );
+        assert_eq!(
+            PermissionMode::from_persisted_str("plan", false).unwrap(),
+            PermissionMode::Plan
+        );
+        assert!(PermissionMode::from_persisted_str("invalid", true).is_err());
     }
 }
