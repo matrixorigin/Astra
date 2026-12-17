@@ -3347,6 +3347,7 @@ mod tests {
         for command in [
             r#"git push --force fixture-remote "topic:refs/heads/${branch}""#,
             r#"git push "$option" fixture-remote topic:refs/heads/feature/docs"#,
+            r#"git "$global_option" push fixture-remote topic:refs/heads/feature/docs"#,
         ] {
             let envelope =
                 evaluate_permission("bash", &serde_json::json!({ "command": command }), &ctx);

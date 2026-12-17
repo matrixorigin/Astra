@@ -9,6 +9,8 @@ use super::bash_ast::CommandWord;
 /// Result of a git safety check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitSafetyViolation {
+    /// Expansion can change Git's global options or which subcommand runs.
+    UnresolvedGitInvocation,
     /// Commit message contains command substitution (`$()`, backticks, `${}`).
     CommitMessageInjection { pattern: &'static str },
     /// Commit message starts with `-` (argument injection).
@@ -52,6 +54,12 @@ pub enum GitSafetyViolation {
 impl std::fmt::Display for GitSafetyViolation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UnresolvedGitInvocation => {
+                write!(
+                    f,
+                    "Git options or subcommand depend on shell expansion and require approval"
+                )
+            }
             Self::CommitMessageInjection { pattern } => {
                 write!(
                     f,
@@ -172,7 +180,10 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
     use GitSafetyViolation as V;
     let mut idx = 0;
     while let Some(word) = argv.get(idx) {
-        let flag = word.risk_text();
+        let Some(flag) = word.literal() else {
+            violations.push(V::UnresolvedGitInvocation);
+            return;
+        };
         if !flag.starts_with('-') {
             break;
         }
@@ -196,11 +207,19 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
                 | "--namespace"
                 | "--super-prefix"
         ) {
+            // A single value stays in this option's slot. If it can split or
+            // disappear, later words can become options or the subcommand.
+            if argv.get(idx).is_some_and(CommandWord::may_split) {
+                violations.push(V::UnresolvedGitInvocation);
+                return;
+            }
             idx += 1;
         }
     }
-    let Some(sub) = argv.get(idx) else { return };
-    let sub = sub.risk_text().to_ascii_lowercase();
+    let Some(sub) = argv.get(idx).and_then(CommandWord::literal) else {
+        return;
+    };
+    let sub = sub.to_ascii_lowercase();
     let tail = &argv[idx + 1..];
     if sub == "push" {
         let push = parse_git_push_arguments(tail);
@@ -595,6 +614,22 @@ EOF
                 "false positive for {cmd}: {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn dynamic_git_global_words_require_approval() {
+        for command in [
+            r#"git "$options" status"#,
+            "git --namespace $namespace status",
+        ] {
+            let findings = validate_git_command(command);
+            assert!(
+                findings.iter().any(|finding| !is_soft_violation(finding)),
+                "{command}: {findings:?}"
+            );
+        }
+        assert!(validate_git_command("git --no-pager status").is_empty());
+        assert!(validate_git_command(r#"git --namespace "$namespace" status"#).is_empty());
     }
 
     #[test]
