@@ -9949,7 +9949,7 @@ mod workdir_tests {
         let nested = root.join("scratch");
         std::fs::create_dir_all(&nested).unwrap();
         let ctx = crate::ToolContext::test(&root);
-        let command = format!("touch started; rm -rf -- '{}'", root.display());
+        let command = format!("touch started; r''m -rf -- '{}'", root.display());
         let result = execute_bash(&ctx, &serde_json::json!({"command":command})).await;
         assert!(
             result.is_error && result.output.contains("active workspace"),

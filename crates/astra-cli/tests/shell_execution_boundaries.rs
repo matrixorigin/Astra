@@ -430,14 +430,25 @@ async fn authorized_worktree_cleanup_and_absence_probe_do_not_require_a_director
     // script catches the failure and exits successfully.
     let draft = checkout.join("uncommitted");
     std::fs::write(&draft, "keep me").unwrap();
-    let rejected = executor.execute_with_metadata("bash", &json!({
-        "command": format!(r#"for w in '{}'; do git -C "$PWD" worktree remove --force "$w" || true; done"#, checkout.display())
-    })).await;
-    assert!(
-        rejected.is_error && rejected.output.contains("literal checkout path"),
-        "{rejected:?}"
-    );
-    assert_eq!(std::fs::read_to_string(&draft).unwrap(), "keep me");
+    for command in [
+        format!(
+            r#"for w in '{}'; do git -C "$PWD" worktree remove --force "$w" || true; done"#,
+            checkout.display()
+        ),
+        format!(
+            r#"flags=-f; target='{}'; git work''tree remove "$flags" "$target""#,
+            checkout.display()
+        ),
+    ] {
+        let rejected = executor
+            .execute_with_metadata("bash", &json!({"command":command}))
+            .await;
+        assert!(
+            rejected.is_error && rejected.output.contains("literal checkout path"),
+            "{rejected:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&draft).unwrap(), "keep me");
+    }
     std::fs::remove_file(draft).unwrap();
     let cleanup = executor
         .execute_with_metadata(

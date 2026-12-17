@@ -425,6 +425,47 @@ pub fn record_evaluated_envelope_for_session(
     request_id: Option<&str>,
     source_agent: Option<String>,
 ) {
+    record_admission(
+        session_id,
+        tool_name,
+        args,
+        request_id,
+        source_agent,
+        Admission::Local(envelope),
+    );
+}
+
+/// Record consumption of an existing parent approval without evaluating
+/// local policy a second time or attributing the decision to a local rule.
+pub fn record_cloud_pre_approval(
+    session_id: &str,
+    request_id: &str,
+    tool_name: &str,
+    args: &serde_json::Value,
+) {
+    record_admission(
+        Some(session_id),
+        tool_name,
+        args,
+        Some(request_id),
+        None,
+        Admission::CloudPreApproved,
+    );
+}
+
+enum Admission<'a> {
+    Local(&'a DecisionEnvelope),
+    CloudPreApproved,
+}
+
+fn record_admission(
+    session_id: Option<&str>,
+    tool_name: &str,
+    args: &serde_json::Value,
+    request_id: Option<&str>,
+    source_agent: Option<String>,
+    admission: Admission<'_>,
+) {
     let timestamp_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -437,12 +478,22 @@ pub fn record_evaluated_envelope_for_session(
         source_agent,
         uuid::Uuid::nil(),
     );
-    let decision = match &envelope.decision {
-        HardDecision::Allow => "allow",
-        HardDecision::Deny { .. } => "deny",
-        HardDecision::NeedExternal { .. } => "need_external",
-    }
-    .to_string();
+    let (decision, source, risk_tags) = match admission {
+        Admission::Local(envelope) => (
+            &envelope.decision,
+            (&envelope.source).into(),
+            envelope.risk_tags.clone(),
+        ),
+        Admission::CloudPreApproved => (
+            &HardDecision::Allow,
+            SourceLabel {
+                step: "cloud_pre_approved".into(),
+                matched_rule: None,
+                origin: None,
+            },
+            Vec::new(),
+        ),
+    };
     record_evaluated_for_session(
         session_id,
         PermissionEvaluatedEvent {
@@ -451,10 +502,15 @@ pub fn record_evaluated_envelope_for_session(
                 .map(str::to_owned)
                 .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
             request_key,
-            decision,
-            source: (&envelope.source).into(),
-            risk_tags: envelope.risk_tags.clone(),
-            need_external: matches!(&envelope.decision, HardDecision::NeedExternal { .. }),
+            decision: match decision {
+                HardDecision::Allow => "allow",
+                HardDecision::Deny { .. } => "deny",
+                HardDecision::NeedExternal { .. } => "need_external",
+            }
+            .into(),
+            source,
+            risk_tags,
+            need_external: matches!(decision, HardDecision::NeedExternal { .. }),
         },
     );
 }

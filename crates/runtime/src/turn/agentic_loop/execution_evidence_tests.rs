@@ -80,7 +80,11 @@ async fn ordinary_commands_do_not_create_implicit_validation_obligations() {
 
 #[tokio::test]
 async fn explicitly_declared_custom_check_uses_its_typed_command_result() {
-    for command in ["./custom-check", "python3 - <<'PY'\nassert 1 == 1\nPY"] {
+    for command in [
+        "./custom-check",
+        "set -e; cargo test; cargo fmt --check",
+        "python3 - <<'PY'\nassert 1 == 1\nPY",
+    ] {
         let (state, host) = run_written_verification(command, "success", "success", true).await;
         assert!(
             state.interruption.is_none(),

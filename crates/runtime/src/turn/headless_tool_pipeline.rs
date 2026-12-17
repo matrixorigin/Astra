@@ -3565,6 +3565,8 @@ mod tests {
     #[tokio::test]
     async fn compound_shell_success_preserves_raw_output_and_qualifies_only_the_model_view() {
         for (command, masked) in [
+            ("bash -lc 'false; echo done'", true),
+            ("set -e; build; check", false),
             ("false; echo done", true),
             ("false || echo done", true),
             ("false\necho done", true),

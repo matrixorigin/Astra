@@ -291,11 +291,24 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], analysis: &mut super::bash_
         "submodule" if has("update") && (has("--init") || has("--recursive")) => {
             violations.push(V::SubmoduleUpdateInit)
         }
-        "worktree" if args.first().is_some_and(|a| a == "remove") && !args_request_help(&args) => {
+        "worktree"
+            if tail.first().and_then(CommandWord::literal) == Some("remove")
+                && !has("-h")
+                && !has("--help") =>
+        {
             violations.push(worktree("git worktree remove"));
-            let force = has("--force") || args.iter().any(|a| short_git_flag_contains(a, 'f'));
+            // Before -- an expansion can supply force, even when quoted.
+            // A single unsplit operand alone cannot supply both flag and target.
+            let operands = &tail[1..];
+            let force = operands
+                .iter()
+                .take_while(|word| word.literal() != Some("--"))
+                .any(|word| match word.literal() {
+                    Some(flag) => flag == "--force" || short_git_flag_contains(flag, 'f'),
+                    None => operands.len() > 1 || word.may_split(),
+                });
             let mut options = true;
-            for word in &tail[1..] {
+            for word in operands {
                 if options
                     && let Some(flag) = word.literal()
                     && flag.starts_with('-')
@@ -599,6 +612,8 @@ EOF
     fn worktree_destructive_operations_require_approval() {
         for (cmd, operation) in [
             ("git reset --hard HEAD~1", "git reset --hard"),
+            ("git worktree remove help", "git worktree remove"),
+            ("git worktree remove -- --help", "git worktree remove"),
             ("git worktree remove old", "git worktree remove"),
             (
                 "git -C repo worktree remove -ff -- old",

@@ -151,6 +151,9 @@ evaluator emits no blanket incomplete-answer notice from error history.
 ## Shell evidence
 
 A successful shell exit can hide an earlier failure in a sequence or fallback.
+This includes literal nested shell scripts. A straight-line sequence with a
+recognized leading `set -e` can supply positive evidence if it does not override
+that setting or mask a failure through control flow.
 Keep the process receipt intact and annotate the model view when the status
 is ambiguous. An inconclusive result cannot settle an earlier failed operation.
 A known nonzero exit for a read-only probe can be useful evidence. A failed

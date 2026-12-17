@@ -10,26 +10,42 @@ pub fn parse_bash(command: &str) -> Option<Tree> {
     parser.parse(command, None)
 }
 
-/// A redirected command owns its input. Newlines and operators in that
-/// input do not sequence additional commands in the enclosing shell.
-pub fn bash_is_single_redirected_command(command: &str) -> bool {
-    let Some(tree) = parse_bash(command) else {
-        return false;
-    };
+fn single_command_words(command: &str) -> Option<(Vec<CommandWord>, bool)> {
+    let tree = parse_bash(command)?;
     let root = tree.root_node();
-    if root.has_error() {
-        return false;
-    }
     let mut cursor = root.walk();
     let mut statements = root
         .named_children(&mut cursor)
         .filter(|n| n.kind() != "comment");
-    statements.next().is_some_and(|node| {
-        node.kind() == "redirected_statement"
-            && node
-                .child_by_field_name("body")
-                .is_some_and(|body| body.kind() == "command")
-    }) && statements.next().is_none()
+    let node = statements.next()?;
+    if root.has_error() || statements.next().is_some() {
+        return None;
+    }
+    let redirected = node.kind() == "redirected_statement";
+    let body = if redirected {
+        node.child_by_field_name("body")?
+    } else {
+        node
+    };
+    Some((command_words(body, command)?, redirected))
+}
+
+/// Resolve the script executed by a single shell command, including
+/// launchers, redirects and dynamic positional arguments after a literal -c.
+pub fn literal_shell_script(command: &str) -> Option<String> {
+    let (words, _) = single_command_words(command)?;
+    match nested_shell_script(&words) {
+        NestedShellScript::Script(script) => Some(script.to_owned()),
+        _ => None,
+    }
+}
+
+/// A redirected command owns its input. Newlines and operators in that
+/// input do not sequence additional commands in the enclosing shell.
+pub fn bash_is_single_redirected_command(command: &str) -> bool {
+    single_command_words(command).is_some_and(|(words, redirected)| {
+        redirected && matches!(nested_shell_script(&words), NestedShellScript::None)
+    })
 }
 
 /// Parse a bounded bash script into literal argv commands.
@@ -1125,9 +1141,6 @@ pub fn check_workspace_removal(
     root: &std::path::Path,
     cwd: &std::path::Path,
 ) -> Result<(), String> {
-    if !(command.contains("rm") && command.contains('-') || command.contains("worktree")) {
-        return Ok(());
-    }
     let analysis = analyze_shell(command);
     if analysis.unresolved_forced_worktree {
         return Err("Command not run. Forced worktree removal needs a literal checkout path. Check the target and any changes to preserve. Prefer normal removal without force.".into());

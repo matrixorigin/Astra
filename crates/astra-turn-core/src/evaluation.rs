@@ -2494,6 +2494,10 @@ pub fn bash_command_has_post_mutation_validation(command: &str) -> bool {
 /// A successful shell status can hide an earlier failure. Keep this
 /// distinction out of the raw output and never infer a failure from syntax.
 pub fn shell_status_may_mask_failure(command: &str) -> bool {
+    shell_status_may_mask_failure_at(command, 0)
+}
+
+fn shell_status_may_mask_failure_at(command: &str, depth: usize) -> bool {
     if !command.contains([';', '\n', '|']) {
         return false;
     }
@@ -2506,12 +2510,61 @@ pub fn shell_status_may_mask_failure(command: &str) -> bool {
     let Some(segments) = split_shell_control_segments_with_ops(command) else {
         return true;
     };
+    // Only a straight-line sequence can rely on errexit. In particular,
+    // "false && check; echo done" can still exit zero with set -e.
+    let mut commands = segments.into_iter();
+    let strict = commands.as_slice().first().is_some_and(|(text, op)| {
+        *op == ShellControlOp::Sequence
+            && matches!(
+                text.trim(),
+                "set -e" | "set -eu" | "set -ue" | "set -euo pipefail" | "set -o errexit"
+            )
+    });
+    if strict {
+        commands.next();
+    }
     let mut later_command = false;
-    for (text, op) in segments.into_iter().rev() {
-        if later_command && matches!(op, ShellControlOp::Sequence | ShellControlOp::Or) {
+    let mut followed_by_sequence = false;
+    for (text, op) in commands.rev() {
+        if later_command {
+            match op {
+                ShellControlOp::Or => return true,
+                ShellControlOp::Sequence if !strict => return true,
+                ShellControlOp::Sequence => followed_by_sequence = true,
+                ShellControlOp::And if followed_by_sequence => return true,
+                _ => {}
+            }
+        }
+        if text.trim().is_empty() {
+            continue;
+        }
+        later_command = true;
+        let Some(parts) = split_top_level_pipeline_segments(text) else {
+            return true;
+        };
+        // The executor's pipefail setting does not extend to a child shell.
+        if depth > 0 && parts.len() > 1 {
             return true;
         }
-        later_command |= !text.trim().is_empty();
+        for part in parts {
+            if strict {
+                let Some(words) = split_static_shell_words(part) else {
+                    return true;
+                };
+                if matches!(
+                    words.first().map(String::as_str),
+                    Some("set" | "source" | "." | "eval" | "builtin" | "command" | "trap" | "!")
+                ) {
+                    return true;
+                }
+            }
+            if part.contains([';', '\n', '|'])
+                && let Some(script) = astra_sandbox::literal_shell_script(part)
+                && (depth >= 8 || shell_status_may_mask_failure_at(&script, depth + 1))
+            {
+                return true;
+            }
+        }
     }
     !shell_command_preserves_pipeline_status(command)
 }
@@ -3336,6 +3389,19 @@ mod tests {
     #[test]
     fn successful_tail_cannot_resolve_an_earlier_failed_operation() {
         for (command, masked) in [
+            ("set -e; cargo test; cargo fmt --check", false),
+            ("set -euo pipefail; build; check", false),
+            ("false # ignore\ntrue", true),
+            ("set -e; set +e; false; true", true),
+            ("set -e; false && build; true", true),
+            ("set -e; build && check", false),
+            ("bash -c 'false; true'", true),
+            ("env sh -lc 'false || true'", true),
+            ("sh -c 'false | true'", true),
+            (r#"bash -c 'false; true' _ "$arg""#, true),
+            ("sh <<'SH'\nfalse; true\nSH", true),
+            ("bash -c 'set -e; build; check'", false),
+            ("echo 'false; true'", false),
             ("mv old new; echo done", true),
             ("mv old new || echo done", true),
             ("mv old new && echo done", false),

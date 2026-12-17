@@ -5857,6 +5857,12 @@ impl CliSseEdgeHost<'_> {
             .remove(&(request.run_id.clone(), request_id.to_owned()));
 
         let decision = if cloud_approved && !read_only_execution {
+            astra_turn_core::permission::audit::record_cloud_pre_approval(
+                &request.session_id,
+                request_id,
+                tool,
+                args,
+            );
             crate::cli::permission_manager::GateOutcome::Allow
         } else {
             prechecked.unwrap_or_else(|| self.evaluate_request(request))
@@ -10477,7 +10483,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/tools/result"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true})))
-            .expect(2)
+            .expect(3)
             .mount(&server)
             .await;
         let api = astra_thin_client::ThinClient::new(&server.uri(), None).unwrap();
@@ -10506,15 +10512,19 @@ mod tests {
             false,
         );
 
-        // Both requests and DONE share a network chunk. The second exchange
-        // proves ordinary permission still works, rather than all writes being
-        // denied by a broken fixture or a leaked host-wide ceiling.
-        for read_only in [true, false] {
-            let marker = temp.path().join(format!("marker-{read_only}"));
+        // Parent approval cannot lift a read-only ceiling. Ordinary policy
+        // must still work on the next request without a parent approval.
+        for (read_only, approved) in [(true, true), (false, true), (false, false)] {
+            let id = format!("write-{read_only}-{approved}");
+            if approved {
+                host.cloud_pre_approved
+                    .insert(("readonly-run".into(), id.clone()));
+            }
+            let marker = temp.path().join(&id);
             let event = serde_json::json!({
                 "type": "tool_request", "session_id": "readonly-session",
                 "run_id": "readonly-run", "turn_chain_id": "readonly-chain",
-                "request_id": format!("readonly-write-{read_only}"),
+                "request_id": id,
                 "schema_admitted_by_server": true, "read_only_execution": read_only,
                 "execution_timeout_ms": 300000, "command_timeout_cap_ms": 30_000, "execution_deadline_unix_ms": 4102444800000u64,
                 "tool": "write_file", "args": {"path": marker, "content": "published"}
@@ -10551,6 +10561,10 @@ mod tests {
             assert_eq!(
                 decision["decision"],
                 if read_only { "deny" } else { "allow" }
+            );
+            assert_eq!(
+                decision["source"]["step"] == "cloud_pre_approved",
+                approved && !read_only
             );
             assert_eq!(receipt.was_executed(), !read_only);
             assert_eq!(marker.exists(), !read_only);
