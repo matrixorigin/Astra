@@ -180,8 +180,8 @@ fn bind_memory(
     sources: &ContextSources<'_>,
 ) -> (String, Vec<MemoryInjection>) {
     let header_tokens = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1);
-    let budget = planned.estimated_tokens.saturating_sub(header_tokens);
-    if budget == 0 || sources.external.memory_entries.is_empty() {
+    let mut remaining = planned.estimated_tokens.saturating_sub(header_tokens);
+    if remaining == 0 || sources.external.memory_entries.is_empty() {
         return Default::default();
     }
 
@@ -199,12 +199,12 @@ fn bind_memory(
     let mut seen = HashSet::new();
     let mut selected = Vec::new();
     let mut memories = Vec::new();
-    let mut used = 0_u32;
     for entry in entries {
-        if used == budget {
+        if remaining == 0 {
             break;
         }
-        if entry.content.trim().is_empty() || !seen.insert(entry.content_hash) {
+        let content = entry.content.trim();
+        if content.is_empty() || !seen.insert(entry.content_hash) {
             continue;
         }
         let identity = entry
@@ -212,7 +212,6 @@ fn bind_memory(
             .as_deref()
             .zip(entry.memory_type.as_deref())
             .filter(|(id, kind)| !id.trim().is_empty() && !kind.trim().is_empty());
-        let content = entry.content.trim();
         let prompt_content = match identity {
             Some((id, kind)) => format!("[Memory evidence id={id} type={kind}]\n{content}"),
             None => content.to_owned(),
@@ -221,10 +220,6 @@ fn bind_memory(
             .token_estimate
             .max(estimate_text_tokens(&prompt_content))
             .max(1);
-        let remaining = budget.saturating_sub(used);
-        if remaining == 0 {
-            break;
-        }
         let body_start = prompt_content.len() - content.len();
         let admitted = if estimate <= remaining {
             prompt_content
@@ -250,7 +245,7 @@ fn bind_memory(
                 content_preview: preview_snippet(body, 100),
             });
         }
-        used += estimate.min(remaining);
+        remaining = remaining.saturating_sub(estimate);
         selected.push(admitted);
     }
 

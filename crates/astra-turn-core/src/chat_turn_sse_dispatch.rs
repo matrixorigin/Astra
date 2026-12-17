@@ -2188,11 +2188,13 @@ fn apply_one_event(
             accum.attempt_error_supersession_eligible = false;
         }
         "context_meta" => {
-            // Descendant progress cannot replace the physical root's context budget.
-            if event
-                .get("run_id")
-                .and_then(Value::as_str)
-                .is_some_and(|run_id| Some(run_id) != accum.root_identity.run_id())
+            // Only live root progress can update the prompt. A delayed frame
+            // cannot restore evidence discarded at settlement.
+            if accum.run_terminal.is_some()
+                || event
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|run_id| Some(run_id) != accum.root_identity.run_id())
             {
                 return;
             }
@@ -6829,7 +6831,7 @@ mod context_manifest_trace_sse_tests {
     }
 
     #[test]
-    fn terminal_keeps_only_the_last_requests_prompt_evidence() {
+    fn terminal_seals_prompt_evidence_for_the_final_request() {
         let identity = json!({"request_id":"A","request_hash":"hash","round":1,"attempt":0});
         let window = json!({"used_tokens":100,"limit_tokens":500,"source":"provider_reported"});
         let prompt =
@@ -6853,6 +6855,9 @@ mod context_manifest_trace_sse_tests {
                 json!({"type":"context_meta","context_manifest_trace":{"request_identity":identity},
                     "system_prompt_tokens":42,"system_prompt_breakdown":prompt}),
                 json!({"type":"run_finished","run_id":"run-1","status":"completed","last_request_context":context}),
+                // A late progress frame cannot override the terminal's decision.
+                json!({"type":"context_meta","run_id":"run-1","system_prompt_tokens":99,
+                    "system_prompt_breakdown":{"memory_admission_recorded":true,"repository_memories":[]}}),
             ] {
                 dispatch_chat_turn_sse_event_block(
                     &format!("data: {event}\n\n"),

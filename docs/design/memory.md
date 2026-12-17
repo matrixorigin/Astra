@@ -155,7 +155,8 @@ which excerpts were included. Earlier producers used `repository_memories`
 for candidates. A new root context event replaces the previous breakdown,
 even when the new event omits it. Progress events can be lost, so the CLI
 keeps the breakdown at settlement only when its request ID matches the
-terminal request ID. Missing evidence leaves the preview unavailable.
+terminal request ID. Late progress cannot replace the settled prompt.
+Missing evidence leaves the preview unavailable.
 Failed pages supply a category without backend response text.
 `/memory context` reads the completed turn’s local trace. The view describes
 assembly only. It cannot establish that a note influenced the answer.

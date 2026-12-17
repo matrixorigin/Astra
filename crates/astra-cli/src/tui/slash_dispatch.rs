@@ -1591,10 +1591,18 @@ fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelection
             shell_words::quote(&note.memory_id)
         )));
     }
-    let mut title = if notes.is_empty() {
+    // The picker has a single header line. Keep failures visible even
+    // on narrow terminals, including when one page supplied usable notes.
+    let title = if let Some(issue) = &prompt.memory_opening_issue {
+        issue.replace(char::is_control, " ")
+    } else if notes.is_empty() {
         "Last prompt · No saved excerpts included".to_owned()
-    } else if items.is_empty() {
-        "Last prompt · Saved excerpts unavailable".to_owned()
+    } else if items.len() != notes.len() {
+        format!(
+            "Last prompt · {} of {} excerpts available",
+            items.len(),
+            notes.len()
+        )
     } else {
         format!(
             "Last prompt · {} saved excerpt{}",
@@ -1602,10 +1610,6 @@ fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelection
             if items.len() == 1 { "" } else { "s" }
         )
     };
-    if let Some(issue) = &prompt.memory_opening_issue {
-        title.push_str(" · ");
-        title.push_str(&issue.replace(char::is_control, " "));
-    }
     if items.is_empty() {
         return memory_picker(&title, None);
     }
@@ -5824,6 +5828,11 @@ mod routing_tests {
         assert_eq!(select(&state, false), "/memory search");
         let cached = state.latest_context_assembly_trace.as_mut().unwrap();
         cached.trace.system_prompt.memory_admission_recorded = true;
+        let mut invalid = cached.trace.system_prompt.repository_memories[0].clone();
+        invalid.memory_id.clear();
+        cached.trace.system_prompt.repository_memories.push(invalid);
+        let partial = view_text(&super::memory_context_picker(&state, false));
+        assert!(partial.contains("1 of 2 excerpts available"));
         let command = select(&state, false);
         assert!(
             matches!(memory_command_route(command.strip_prefix("/memory ").unwrap()),
@@ -5841,6 +5850,12 @@ mod routing_tests {
         cached.trace.system_prompt.repository_memories.clear();
         let empty = view_text(&super::memory_context_picker(&state, false));
         assert!(empty.contains("No saved excerpts included"));
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
+        cached.trace.system_prompt.memory_opening_issue =
+            Some("The memory check timed out.".into());
+        let failed = view_text(&super::memory_context_picker(&state, false));
+        assert!(failed.contains("The memory check timed out."));
+        assert!(!failed.contains("No saved excerpts included"));
         state.runtime_config.memory.enabled = false;
         assert_eq!(select(&state, false), "/config");
     }
