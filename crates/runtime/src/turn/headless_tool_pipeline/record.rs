@@ -1621,17 +1621,21 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // model-visible identity from storage presentation. A generic preview
         // accompanied by an artifact is not complete evidence.
         if let Some(record) = self.ctx.tool_call_records.last_mut() {
-            record.runtime_model_result_full = if !is_err
-                && ((journal_result.artifact.is_none() && !journal_result.delivery_unavailable)
+            // A delivered rejection is an observation too. Its status stays
+            // failed. Never promote a missing delivery or an error preview.
+            let inline = journal_result.artifact.is_none() && !journal_result.delivery_unavailable;
+            let complete = if is_err {
+                inline && record.was_executed() && model_result_str == cache_observation
+            } else {
+                inline
                     || matches!(
                         result_presentation,
                         astra_tools::ModelResultPresentation::NativeRecovery
                             | astra_tools::ModelResultPresentation::SourceBounded
-                    )) {
-                (!model_result_str.is_empty()).then_some(model_result_str.clone())
-            } else {
-                None
+                    )
             };
+            record.runtime_model_result_full =
+                (complete && !model_result_str.is_empty()).then(|| model_result_str.clone());
             record.runtime_work_establishment_receipt = if !is_err && record.was_executed() {
                 runtime_work_establishment_receipt
             } else {

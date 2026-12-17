@@ -3687,6 +3687,14 @@ mod tests {
                 expected_disposition,
                 "status={status}"
             );
+            if started {
+                let record = &harness.tool_call_records[0];
+                assert!(!record.ok);
+                assert_eq!(
+                    record.runtime_model_result_full.as_deref(),
+                    Some("failed result")
+                );
+            }
             let events = tool_trace_events(&harness);
             assert!(events.iter().any(|(kind, _)| *kind == expected_step));
             assert_eq!(
@@ -4634,6 +4642,7 @@ mod tests {
         let record = &pipeline.ctx.tool_call_records[0];
         assert!(!record.ok, "delivery failed");
         assert_eq!(record.execution_ok, Some(true));
+        assert!(record.runtime_model_result_full.is_none());
         assert_eq!(record.workspace_writer_applied_bound, Some(true));
         assert_eq!(pipeline.ctx.turn_guard.workspace_epoch(), epoch + 1);
         assert!(

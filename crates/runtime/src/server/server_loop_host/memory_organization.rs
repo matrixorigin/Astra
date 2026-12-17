@@ -1,0 +1,515 @@
+//! One explicit command on the ordinary agent loop. Only the disposable
+//! provider view changes. The WAL and the next user turn keep the real history.
+use super::{
+    AgenticLoopState, ServerAgenticLoopHost, remove_tool_action_branches, tool_schema_name,
+};
+use crate::turn::agentic_loop::host::{RejectedToolCall, ToolCallAdmission};
+use astra_prompts::memory_types::{ORGANIZE_MEMORY_COMMAND, ORGANIZE_MEMORY_REQUEST};
+use astra_services::session_journal::ToolCallRecord;
+use astra_turn_core::cloud::history_summary::{history_summary_message, history_summary_text};
+use astra_turn_core::prompt_facing::extract_text_content;
+use astra_turn_core::tool::args::shape::{tool_call_arguments_value, tool_call_name};
+use astra_turn_core::tool::deferred_activation::{
+    DEFERRED_TOOL_INVOCATION_CARRIER, parse_deferred_tool_invocation,
+};
+use serde_json::{Value, json};
+
+const EXCLUDED_ACTIONS: &[&str] = &["forget", "feedback", "reflect"];
+
+impl ServerAgenticLoopHost {
+    pub(super) fn organizing_memory(&self, state: &AgenticLoopState) -> bool {
+        use astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_ORGANIZATION;
+        let constraints = &state.skills.request_constraints;
+        self.edge_profile.get(EDGE_PROFILE_KEY_MEMORY_ORGANIZATION) == Some(&Value::Bool(true))
+            && constraints
+                .allowed_tools
+                .as_ref()
+                .is_some_and(|tools| tools.len() == 1 && tools.contains("memory"))
+            && constraints
+                .allowed_skills
+                .as_ref()
+                .is_some_and(|skills| skills.is_empty())
+    }
+
+    /// Use the full authorized memory contract directly, without exposing the
+    /// generic discovery carrier or operations unrelated to reconciliation.
+    pub(super) fn organization_tools(&self, state: &AgenticLoopState) -> Vec<Value> {
+        let mut tools = self.current_deferred_tool_contract_schemas(state);
+        tools.retain_mut(|schema| {
+            if tool_schema_name(schema) != Some("memory")
+                || !remove_tool_action_branches(schema, EXCLUDED_ACTIONS)
+            {
+                return false;
+            }
+            let Some(props) = schema["function"]["parameters"]["properties"].as_object_mut() else {
+                return false;
+            };
+            for name in [
+                "memory_ids",
+                "selection_id",
+                "signal",
+                "context",
+                "agent_type",
+            ] {
+                props.remove(name);
+            }
+            if let Some(reason) = props.get_mut("reason") {
+                reason["description"] = json!("Required for update.");
+            }
+            true
+        });
+        tools
+    }
+}
+
+/// A deletion is a conservative boundary for extracting old topics. In
+/// particular, never recreate an old note just because its lookup is now empty.
+fn forget_call(call: &Value) -> bool {
+    match tool_call_name(call) {
+        Some("memory") => tool_call_arguments_value(call)["action"] == "forget",
+        Some(DEFERRED_TOOL_INVOCATION_CARRIER) => {
+            parse_deferred_tool_invocation(&tool_call_arguments_value(call)).is_ok_and(|target| {
+                target.name == "memory" && target.arguments["action"] == "forget"
+            })
+        }
+        _ => false,
+    }
+}
+
+// Budget Unicode characters, including the ellipsis and per-message overhead.
+fn excerpt(mut text: String, remaining: &mut usize, per_item: usize) -> Option<String> {
+    const OVERHEAD: usize = 32;
+    let limit = per_item.min(remaining.saturating_sub(OVERHEAD));
+    if limit == 0
+        || text.trim().is_empty()
+        || astra_tools::memoria::contains_sensitive_memory_content(&text)
+    {
+        return None;
+    }
+    if let Some((end, _)) = text.char_indices().nth(limit) {
+        text.truncate(end);
+        text.pop();
+        text.push('…');
+    }
+    *remaining -= text.chars().count() + OVERHEAD;
+    if *remaining <= OVERHEAD + 1 {
+        *remaining = 0;
+    }
+    Some(text)
+}
+
+fn recent_evidence(messages: &[Value]) -> Vec<Value> {
+    // Keep the answers with their original request. This excludes earlier
+    // organization reports and acknowledgements that repeat a forgotten fact.
+    let turns = messages.chunk_by(|_, next| !astra_turn_types::is_human_user_message(next));
+    let mut users = 6000;
+    let mut answers = 2400;
+    let mut summaries = 2400;
+    let mut evidence = Vec::new();
+    for turn in turns.rev() {
+        if turn.iter().any(|message| {
+            message
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| calls.iter().any(forget_call))
+        }) {
+            break;
+        }
+        // Keep answers only if their human request survives filtering. A
+        // reply can quote a secret without repeating its field name.
+        let user = if users > 0 && astra_turn_types::is_human_user_message(&turn[0]) {
+            let Some(text) = extract_text_content(&turn[0])
+                .filter(|text| text != ORGANIZE_MEMORY_REQUEST)
+                .and_then(|text| excerpt(text, &mut users, 1800))
+            else {
+                continue;
+            };
+            Some(text)
+        } else {
+            None
+        };
+
+        // Rebuild plain messages in their original roles. Never replay calls,
+        // images, private reasoning or runtime-owned instructions.
+        for message in turn.iter().rev() {
+            if summaries > 0
+                && let Some(text) = history_summary_text(message)
+            {
+                if let Some(summary) = excerpt(text.to_owned(), &mut summaries, 2400) {
+                    evidence.push(history_summary_message(summary));
+                }
+            } else if user.is_some()
+                && answers > 0
+                && message["role"] == "assistant"
+                && !astra_turn_types::is_runtime_owned_message(message)
+                && message
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                && let Some(text) = extract_text_content(message)
+                && let Some(answer) = excerpt(text, &mut answers, 800)
+            {
+                evidence.push(json!({"role":"assistant","content":answer}));
+            }
+        }
+        if let Some(text) = user {
+            evidence.push(json!({"role":"user","content":text}));
+        }
+        if users == 0 && summaries == 0 {
+            break;
+        }
+    }
+    evidence.reverse();
+    evidence
+}
+
+fn command_start(state: &AgenticLoopState) -> Result<usize, astra_core::ClassifiedError> {
+    state.messages.iter().rposition(|message| {
+        astra_turn_types::run_user_input_provenance(message).is_some_and(|input| {
+            input.opening && Some(input.run_id) == state.current_run_id.as_deref()
+        })
+    }).ok_or_else(|| astra_core::ClassifiedError::new(
+        astra_core::ErrorKind::InvalidRequest,
+        "Could not identify the current memory command. Run /memory organize again in this session.",
+    ))
+}
+
+impl ServerAgenticLoopHost {
+    pub(super) async fn prepare_memory_organization(
+        &mut self,
+        state: &AgenticLoopState,
+        tools: &[Value],
+    ) -> Result<(), astra_core::ClassifiedError> {
+        let start = command_start(state)?;
+        let unavailable = || {
+            astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ToolUnavailable,
+                "Could not check saved memories. Nothing was changed. Check memory in /config and try /memory organize again when available.",
+            )
+        };
+        let executor = state
+            .runtime_tool_executor
+            .as_deref()
+            .filter(|executor| {
+                !state.skills.request_constraints.memory_disabled
+                    && executor.tool_runtime_ready("memory")
+                    && tools
+                        .iter()
+                        .any(|tool| tool_schema_name(tool) == Some("memory"))
+            })
+            .ok_or_else(unavailable)?;
+        let notes = executor.session_memory_index().await.map_err(|reason| {
+            tracing::warn!(target:"astra::memory", session_id = %self.session_id, ?reason, "memory organization could not check saved notes");
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::ToolUnavailable,
+                format!("{reason} No changes were sent. Check /memory before trying again."))
+        })?;
+        let mut snapshot = recent_evidence(&state.messages[..start]);
+        tracing::debug!(target:"astra::memory", session_id = %self.session_id, notes = notes.len(), sources = snapshot.len(), "prepared memory organization");
+        snapshot.insert(
+            0,
+            history_summary_message(format!(
+                "Saved notes from this session (up to eight previews)\n{}",
+                json!(notes)
+            )),
+        );
+        self.organization_input = Some(Input { snapshot, notes });
+        Ok(())
+    }
+}
+
+/// One immutable snapshot. Current-run tool receipts, never the prompt,
+/// establish what else the model has actually inspected.
+pub(super) struct Input {
+    snapshot: Vec<Value>,
+    notes: Vec<astra_tools::memoria::ContextNote>,
+}
+
+impl Input {
+    pub(super) fn history(
+        &self,
+        state: &AgenticLoopState,
+    ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+        // Keep the immutable evidence ahead of volatile turn state on both
+        // the initial request and every tool continuation.
+        let start = command_start(state)?;
+        let mut view = Vec::with_capacity(self.snapshot.len() + state.messages.len() - start);
+        view.extend_from_slice(&self.snapshot);
+        view.extend_from_slice(&state.messages[start..]);
+        view[self.snapshot.len()]["content"] = Value::String(ORGANIZE_MEMORY_COMMAND.into());
+        Ok(view)
+    }
+
+    pub(super) fn check_changes(
+        &self,
+        records: &[ToolCallRecord],
+        admission: &mut ToolCallAdmission,
+    ) {
+        // Parallel calls cannot depend on results from their own batch.
+        let reading = admission.admitted.iter().any(|invocation| {
+            let args = tool_call_arguments_value(invocation.logical_target_call());
+            matches!(
+                args["action"].as_str(),
+                Some("recall" | "profile" | "expand")
+            )
+        });
+        let uncertain = incomplete(records);
+        // Only prior batches have receipts. Keep reads parallel, but wait
+        // for each write's outcome before admitting another change.
+        let mut write_admitted = false;
+        let mut accepted = Vec::with_capacity(admission.admitted.len());
+        for invocation in admission.admitted.drain(..) {
+            let call = invocation.logical_target_call();
+            let args = tool_call_arguments_value(call);
+            let action = args["action"].as_str();
+            let reason = if tool_call_name(invocation.physical_provider_call()) != Some("memory")
+                || tool_call_name(call) != Some("memory")
+                || action.is_some_and(|action| EXCLUDED_ACTIONS.contains(&action))
+            {
+                Some("Use only the memory actions offered for this command.")
+            } else if !matches!(action, Some("remember" | "update")) {
+                None
+            } else if reading {
+                Some("Wait for the memory reads in this batch before deciding what to change.")
+            } else if uncertain {
+                Some(
+                    "An earlier memory check or write is unconfirmed. Stop changing memories and report what remains uncertain.",
+                )
+            } else if write_admitted {
+                Some(
+                    "This change was not sent. Check the first write's receipt before making another change.",
+                )
+            } else if action == Some("update") && !self.inspected(records, &args["memory_id"]) {
+                Some("Read the complete current note with expand before updating its exact ID.")
+            } else {
+                write_admitted = true;
+                None
+            };
+            if let Some(error) = reason {
+                admission.rejected.push(RejectedToolCall {
+                    invocation,
+                    result: json!({"status":"rejected","error":error}).to_string(),
+                });
+            } else {
+                accepted.push(invocation);
+            }
+        }
+        admission.admitted = accepted;
+    }
+
+    fn inspected(&self, records: &[ToolCallRecord], id: &Value) -> bool {
+        let Some(id) = id.as_str() else {
+            return false;
+        };
+        // A later preview supersedes even a complete snapshot of the same ID.
+        for value in records
+            .iter()
+            .rev()
+            .filter(|record| record.name == "memory" && record.ok && record.was_executed())
+            .filter_map(observation)
+        {
+            let row = if value["memory_id"] == id {
+                Some(&value)
+            } else {
+                astra_memoria::strict_recall_entries(&value)
+                    .ok()
+                    .and_then(|rows| rows.iter().find(|row| row["memory_id"] == id))
+            };
+            if let Some(row) = row {
+                return row.get("truncated").is_none_or(|flag| flag == false)
+                    && row["content"].is_string()
+                    && astra_memoria::usable_read(row);
+            }
+        }
+        self.notes
+            .iter()
+            .any(|note| note.memory_id == id && !note.truncated)
+    }
+}
+
+fn observation(record: &ToolCallRecord) -> Option<Value> {
+    serde_json::from_str(record.runtime_model_result_full.as_deref()?).ok()
+}
+
+pub(super) fn incomplete(records: &[ToolCallRecord]) -> bool {
+    records
+        .iter()
+        .filter(|record| record.name == "memory")
+        .any(|record| {
+            if record.outcome_is_unknown() {
+                return true;
+            }
+            if !record.was_executed() {
+                return false;
+            }
+            let Some(value) = observation(record) else {
+                return true;
+            };
+            if !record.ok {
+                // The exact failed action and the gateway's structured error
+                // must agree. A failed read or a lost result still blocks writes.
+                let args = record
+                    .authoritative_args_full()
+                    .and_then(|args| serde_json::from_str::<Value>(args).ok());
+                return record.execution_succeeded()
+                    || args.is_none_or(|args| {
+                        !astra_tools::memoria::memory_write_arguments_rejected(&args, &value)
+                    });
+            }
+            !astra_memoria::usable_read(&value) || astra_memoria::working_recall_incomplete(&value)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::turn::agentic::tool_interception::admit_tool_calls;
+    use astra_services::session_journal::ToolCallDisposition;
+
+    #[test]
+    fn old_tool_data_and_withdrawn_or_sensitive_text_cannot_become_organization_evidence() {
+        for (name, args) in [
+            ("memory", json!({"action":"forget","memory_id":"old"})),
+            (
+                "invoke_tool",
+                json!({"name":"memory","arguments":{"action":"forget","memory_id":"old"}}),
+            ),
+        ] {
+            let messages = vec![
+                history_summary_message("withdrawn summary".into()),
+                json!({"role":"user","content":"withdrawn fact"}),
+                json!({"role":"assistant","tool_calls":[{"type":"function","function":{"name":name,"arguments":args.to_string()}}]}),
+                json!({"role":"tool","content":"successful removal, hidden payload"}),
+                json!({"role":"assistant","content":"Removed the withdrawn fact."}),
+                json!({"role":"user","content":ORGANIZE_MEMORY_REQUEST}),
+                json!({"role":"assistant","content":"An old organization report."}),
+                json!({"role":"user","content":"password: hidden value"}),
+                json!({"role":"assistant","content":"Your code was hidden value."}),
+                history_summary_message("Repetition of hidden value.".into()),
+                json!({"role":"user","content":"What was suggested?"}),
+                json!({"role":"assistant","content":"A possible approach.", "reasoning_content":"hidden reasoning"}),
+                json!({"role":"user","content":[{"type":"text","text":"Correction: use violet."},{"type":"image_url","image_url":{"url":"hidden-image"}}]}),
+            ];
+            let evidence = recent_evidence(&messages);
+            assert_eq!(
+                evidence,
+                vec![
+                    json!({"role":"user","content":"What was suggested?"}),
+                    json!({"role":"assistant","content":"A possible approach."}),
+                    json!({"role":"user","content":"Correction: use violet."})
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn organization_keeps_recent_roles_within_independent_text_budgets() {
+        let mut messages = vec![history_summary_message("摘".repeat(3000))];
+        for turn in 0..10 {
+            messages.push(json!({"role":"user","content":format!("{turn}{}", "问".repeat(2000))}));
+            messages
+                .push(json!({"role":"assistant","content":format!("{turn}{}", "答".repeat(900))}));
+        }
+        let view = recent_evidence(&messages);
+        assert!(history_summary_text(&view[0]).is_some());
+        for (role, budget) in [("user", 6000), ("assistant", 2400), ("system", 2400)] {
+            let chars = view
+                .iter()
+                .filter(|row| row["role"] == role)
+                .map(|row| row["content"].as_str().unwrap().chars().count() + 32)
+                .sum::<usize>();
+            assert_eq!(chars, budget);
+        }
+        assert!(
+            view[view.len() - 2]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("9问")
+        );
+        assert!(
+            view[view.len() - 1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("9答")
+        );
+    }
+
+    #[test]
+    fn uncertain_receipts_prevent_blind_writes_and_partial_reads_cannot_authorize_replacement() {
+        let command = Input {
+            snapshot: Vec::new(),
+            notes: Vec::new(),
+        };
+        let record = |result: Value| ToolCallRecord {
+            name: "memory".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            runtime_model_result_full: Some(result.to_string()),
+            ..Default::default()
+        };
+        let check = |action: &str, prior: ToolCallRecord| {
+            let call = json!({"id":"next","type":"function","function":{"name":"memory","arguments":json!({"action":action,"memory_id":"m"}).to_string()}});
+            let mut batch = admit_tool_calls(&[call], Some("tool_calls"));
+            command.check_changes(&[prior], &mut batch);
+            assert_eq!(batch.admitted.len() + batch.rejected.len(), 1);
+            !batch.admitted.is_empty()
+        };
+        let calls = ["recall", "remember"].map(|action| {
+            json!({
+                "id":action, "type":"function",
+                "function":{"name":"memory","arguments":json!({"action":action}).to_string()}
+            })
+        });
+        let mut batch = admit_tool_calls(&calls, Some("tool_calls"));
+        command.check_changes(&[], &mut batch);
+        assert_eq!(batch.admitted.len(), 1);
+        assert_eq!(batch.rejected.len(), 1);
+        assert_eq!(batch.admitted[0].provider_call_id(), Some("recall"));
+        let full = json!({"memory_id":"m","content":"A complete note"});
+        for action in EXCLUDED_ACTIONS {
+            assert!(!check(action, record(full.clone())));
+        }
+        assert!(check("update", record(full.clone())));
+        let preview = record(json!([{"memory_id":"m","content":"preview…","truncated":true}]));
+        let other = record(json!({"memory_id":"other","content":"unrelated"}));
+        let id = json!("m");
+        assert!(!command.inspected(&[record(full.clone()), preview.clone(), other.clone()], &id));
+        assert!(command.inspected(&[preview, record(json!([full])), other], &id));
+        assert!(!check(
+            "update",
+            record(json!({"memory_id":"other","content":"a different record"}))
+        ));
+        assert!(!check(
+            "update",
+            record(json!([{"memory_id":"m","content":"preview…","truncated":true}]))
+        ));
+        let rejected = |action: &str, status: u16| ToolCallRecord {
+            ok: false,
+            runtime_args_full: Some(json!({"action":action}).to_string()),
+            ..record(json!({"error":{"code":"memory_request_rejected",
+                "operation":"remember","http_status":status}}))
+        };
+        assert!(check("remember", rejected("remember", 422)));
+        for uncertain in [
+            rejected("remember", 403),
+            rejected("recall", 422),
+            ToolCallRecord {
+                execution_ok: Some(true),
+                ..rejected("remember", 422)
+            },
+            record(json!({"status":"accepted"})),
+            record(json!({"items":[],"astra_memory_reconciliation":{"status":"partial"}})),
+            ToolCallRecord {
+                ok: false,
+                ..record(json!([]))
+            },
+            ToolCallRecord {
+                disposition: Some(ToolCallDisposition::Unknown),
+                ..record(full.clone())
+            },
+        ] {
+            assert!(!check("remember", uncertain.clone()));
+            assert!(!check("update", uncertain.clone()));
+            assert!(check("recall", uncertain));
+        }
+    }
+}

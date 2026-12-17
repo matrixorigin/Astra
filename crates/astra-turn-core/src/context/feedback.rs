@@ -52,9 +52,8 @@ pub struct RuntimeFeedbackProgress {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeContextFeedback {
     /// Content identity of the stable provider-cache prefix. Produced by the
-    /// wire manifest from system and tool-schema prefixes; it never contains
-    /// prompt text. `None` means the concrete request did not expose a
-    /// trustworthy cache epoch.
+    /// last dispatched provider receipt's system and tool-schema hashes.
+    /// A pre-client plan alone leaves this unknown. Never contains prompt text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_identity: Option<astra_turn_types::PromptCacheIdentityV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -161,6 +161,20 @@ separate in parentheses.
 
 ## Memory commands
 
+A healthy API or a successful sign-in does not establish account-level
+memory access. `astra doctor` warns when the Server explicitly reports
+Memoria as disabled or unavailable. It does not submit a model request or
+test your account's memory permissions. To check read access without
+writing a memory, run `astra memory list --limit 1`. A successful empty
+list is different from a permission error. Do not share the returned records.
+
+If a hosted request returns HTTP 403 with `memory_access_disabled`, confirm
+that you are signed in to the intended account and ask the operator to check
+the account connection and the deployment's [built-in memory configuration](../guides/moi-native-login.md#built-in-memory).
+The CLI cannot grant memory access. For `memory_consent_denied`, review the
+account's memory-sharing permissions instead. A self-hosted fallback is not
+a remedy for a hosted account; see the [memory access rules](../design/authentication.md#one-composition-boundary).
+
 `astra memory list` shows up to 20 recent records, newest first, with their
 full IDs. Use `--type` to select a memory type and `--limit` to request
 1–500 records. When a next cursor is shown, pass it with `--cursor` and the same
@@ -172,9 +186,10 @@ smaller `--limit`; if `--limit 1` still fails, one record exceeds the limit.
 Listing uses the authenticated Astra Server's `/memory/list` endpoint. Upgrade
 the Server when installing the CLI version with this endpoint.
 
-`astra memory search [--type <type>] <query>` finds relevant memories and prints full IDs. A successful
-search may have zero matches. A failed search exits with a nonzero status. Use
-`astra memory show <id>` to inspect a record and
+`astra memory search [--type <type>] <query>` finds relevant memories. A successful
+search may have zero matches. A failed search exits with a nonzero status.
+List and search results keep full IDs and mark shortened previews with `…`.
+Use `astra memory show <id>` to read the full record and
 `astra memory forget <id> --reason <text>` to permanently delete that exact
 record. An absent record or an unconfirmed deletion returns a nonzero exit
 status.

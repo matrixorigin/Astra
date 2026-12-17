@@ -413,7 +413,7 @@ const TUI_MEMORY_SUBCOMMANDS: &[(&str, &str)] = &[
     ("show", "Read a memory by ID"),
     (
         "organize",
-        "Ask the model to save and update durable lessons from this chat",
+        "Compare recent decisions with saved notes and save changes",
     ),
     ("forget", "Delete a memory by ID"),
     ("health", "Counts and health"),

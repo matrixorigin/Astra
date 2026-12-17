@@ -238,8 +238,12 @@ ties Pi, finishes one task behind Hermes, and one ahead of DSH.
 
 ## Quick start
 
-The fastest path is the hosted Astra Server: the Server and Memoria are already running;
-you install the CLI, log in, and add one model API key. Nothing else to deploy.
+The fastest path is the hosted Astra Server: install the CLI, log in, and add
+one model API key. You do not need to deploy a server.
+
+Hosted memory access depends on your account and deployment. If an Astra memory
+command returns HTTP 403 with `memory_access_disabled`, follow the
+[memory access troubleshooting guide](docs/reference/cli-commands.md#memory-commands).
 
 ### 1. Install the CLI
 

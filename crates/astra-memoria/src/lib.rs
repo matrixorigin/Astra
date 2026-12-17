@@ -170,12 +170,13 @@ pub fn validate_strict_recall_payload<'a>(
 /// Validate the session half of a strict recall at an edge that does not own
 /// the authenticated user id. The server must still call
 /// [`validate_strict_recall_payload`] with the full owner/session pair.
-pub fn validate_strict_recall_session_payload(
-    payload: &Value,
+pub fn validate_strict_recall_session_payload<'a>(
+    payload: &'a Value,
     expected_session_id: &str,
-) -> Result<(), String> {
+) -> Result<&'a [Value], String> {
     let expected_session_id = exact_scope_component("session_id", expected_session_id.to_string())?;
-    for (index, entry) in strict_recall_entries(payload)?.iter().enumerate() {
+    let entries = strict_recall_entries(payload)?;
+    for (index, entry) in entries.iter().enumerate() {
         let object = entry.as_object().ok_or_else(|| {
             format!("memory_scope_violation: strict recall item {index} is not an object")
         })?;
@@ -189,6 +190,34 @@ pub fn validate_strict_recall_session_payload(
             ));
         }
     }
+    Ok(entries)
+}
+
+/// Check each complete page before rows can be replaced, truncated or
+/// represented by an omitted ID. Owner and session checks are independent.
+pub fn validate_recall_result_filters(
+    entries: &[Value],
+    subject: Option<&str>,
+    memory_types: &[Value],
+) -> Result<(), String> {
+    if let Some(subject) = subject
+        && entries.iter().any(|row| row["subject_id"] != subject)
+    {
+        return Err(
+            "Memory service did not confirm the requested project. No results were selected."
+                .into(),
+        );
+    }
+    if !memory_types.is_empty()
+        && entries
+            .iter()
+            .any(|row| !memory_types.contains(&row["memory_type"]))
+    {
+        return Err(
+            "Memory service returned a different type than requested. No results were selected."
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -197,7 +226,7 @@ pub fn validate_strict_recall_session_payload(
 /// replace semantic results with the same `memory_id` without changing their
 /// relevance order. Other working entries fill remaining slots without a
 /// relevance score. A bounded notice identifies listed entries which did not
-/// fit; they are not claimed to match the query. Non-working entries are ignored.
+/// fit. A type mismatch invalidates the entire supplemental page.
 ///
 /// Identity validation intentionally remains outside this projection helper:
 /// transports must validate the fallback payload against the authenticated
@@ -217,6 +246,11 @@ pub fn merge_strict_recall_working_memory(
     let Ok(candidates) = strict_recall_entries(working_payload) else {
         return note_strict_recall_working_unavailable(payload);
     };
+    // Both transports request working only, even for an unfiltered ranked
+    // query. Check the entire page before selecting rows or exposing IDs.
+    if candidates.iter().any(|row| row["memory_type"] != "working") {
+        return note_strict_recall_working_unavailable(payload);
+    }
     let list_limit = limit.min(MAX_STRICT_RECALL_WORKING_ITEMS);
     let mut more_may_exist = candidates.len() > list_limit
         || match working_payload.get("next_cursor") {
@@ -230,11 +264,6 @@ pub fn merge_strict_recall_working_memory(
 
     let mut listed = HashMap::new();
     for entry in candidates {
-        match entry.get("memory_type").and_then(Value::as_str) {
-            Some("working") => {}
-            Some(_) => continue,
-            None => return note_strict_recall_working_unavailable(payload),
-        }
         let Some(id) = entry
             .get("memory_id")
             .and_then(Value::as_str)
@@ -291,9 +320,6 @@ pub fn merge_strict_recall_working_memory(
         }
     }
     for entry in candidates {
-        if entry.get("memory_type").and_then(Value::as_str) != Some("working") {
-            continue;
-        }
         if let Some(id) = entry.get("memory_id").and_then(Value::as_str)
             && listed.contains_key(id)
             && ids.insert(id)
@@ -365,6 +391,19 @@ fn refreshed_working_memory(ranked: &Value, listed: &Value) -> (Value, bool) {
     (current, same)
 }
 
+/// A refresh can explain changed rankings even when every row was returned.
+/// Unknown notices, missing fields and omissions cannot confirm completeness.
+pub fn working_recall_incomplete(payload: &Value) -> bool {
+    payload
+        .get("astra_memory_reconciliation")
+        .is_some_and(|notice| {
+            notice["more_working_memories_may_exist"] != false
+                || notice["omitted_ids"]
+                    .as_array()
+                    .is_none_or(|ids| !ids.is_empty())
+        })
+}
+
 /// Report that the optional current-working-memory read did not complete.
 /// The ranked response remains usable, but may be stale or incomplete.
 pub fn note_strict_recall_working_unavailable(payload: &mut Value) -> bool {
@@ -429,7 +468,7 @@ pub fn validate_memory_rows(rows: &[Value]) -> Result<(), &'static str> {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("Memory service returned a record without content.")?;
-        let note = (content, &row["memory_type"]);
+        let note = (content, &row["memory_type"], &row["subject_id"]);
         if rows.len() > 1 && seen.insert(id, note).is_some_and(|prior| prior != note) {
             return Err(
                 "Memory service returned conflicting versions of the same record. Refresh before continuing.",
@@ -1372,7 +1411,6 @@ mod tests {
             "items": [
                 {"memory_id": "working-1", "memory_type": "working", "content": "first", "user_id": "user-1", "session_id": "session-1"},
                 {"memory_id": "working-1", "memory_type": "working", "content": "first", "user_id": "user-1", "session_id": "session-1"},
-                {"memory_id": "episodic-2", "memory_type": "episodic", "user_id": "user-1", "session_id": "session-1"},
                 {"memory_id": "working-2", "memory_type": "working", "content": "second", "user_id": "user-1", "session_id": "session-1"}
             ]
         });
@@ -1430,6 +1468,7 @@ mod tests {
             &working,
             1
         ));
+        assert!(working_recall_incomplete(&response));
         assert_eq!(response["memories"][0]["memory_id"], "ranked");
         assert_eq!(response["memories"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -1496,6 +1535,10 @@ mod tests {
     fn malformed_working_pages_do_not_replace_valid_ranked_results() {
         let ranked = json!({"items":[{"memory_id":"m1", "content":"ranked fact"}]});
         for items in [
+            json!([
+                {"memory_id":"m1", "memory_type":"working", "content":"updated"},
+                {"memory_id":"other", "memory_type":"semantic", "content":"unrelated"}
+            ]),
             json!([{"memory_id":"m1", "memory_type":"working", "content":null}]),
             json!([{"memory_id":"m1", "memory_type":"working"}]),
             json!([{"memory_id":"m1", "memory_type":"working", "content":"  "}]),

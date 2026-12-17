@@ -670,6 +670,117 @@ mod tests {
         }
     }
 
+    fn export_streaming_preview(source: &str, width: u16, enabled: bool) -> String {
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(enabled);
+        let mut view = RootTranscriptView::loading("session-1".into(), 80, 24);
+        view.refresh_root_transcript(RootTranscriptUpdate::Loaded {
+            session_id: "session-1".into(),
+            page: page(),
+            replace: true,
+            source: RootTranscriptSource::DurableServer,
+        });
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta(source);
+        let item = TranscriptItem::assistant_preview(
+            TranscriptItemId::from_widget_id(44),
+            &cell,
+            width,
+            0,
+        );
+        view.refresh_root_transcript_live(None, Some(item));
+        view.handle_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE));
+
+        let request = view.take_action_request().expect("export action");
+        let super::ViewActionRequest {
+            action: super::BottomPaneViewAction::ExportTranscript { lines, .. },
+            ..
+        } = request
+        else {
+            panic!("expected transcript export");
+        };
+        let exported = lines.join("\n");
+        assert!(!exported.contains('\u{034f}') && !exported.contains('\u{fe00}'));
+        exported
+    }
+
+    #[test]
+    fn streaming_export_keeps_link_destination_with_and_without_osc8() {
+        for enabled in [true, false] {
+            for (source, expected, destination_count) in [
+                (
+                    "Read [Astra](https://example.com).",
+                    "Read Astra (https://example.com).",
+                    1,
+                ),
+                (
+                    "Read [Astra **CLI** guide](https://example.com).",
+                    "Read Astra CLI guide (https://example.com).",
+                    1,
+                ),
+                (
+                    "Read [Astra `CLI` &amp; guide](https://example.com).",
+                    "Read Astra CLI & guide (https://example.com).",
+                    1,
+                ),
+                (
+                    "[one](https://example.com) and [two](https://example.com)",
+                    "one (https://example.com) and two (https://example.com)",
+                    2,
+                ),
+            ] {
+                let exported = export_streaming_preview(source, 80, enabled);
+                assert!(
+                    exported.contains(expected),
+                    "OSC 8 enabled={enabled}, source={source}: {exported}"
+                );
+                assert_eq!(
+                    exported.matches("https://example.com").count(),
+                    destination_count
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_export_deduplicates_links_across_wrapped_table_columns() {
+        let url_a = "https://example.com/a";
+        let url_b = "https://example.com/b";
+        let source = format!(
+            "| Column A | Column B |\n|----------|----------|\n| [ABCDEFGHIJKLMNOPQRSTUV]({url_a}) | [abcdefghijklmnopqrstuv]({url_b}) |"
+        );
+        for enabled in [true, false] {
+            let exported = export_streaming_preview(&source, 24, enabled);
+            assert_eq!(exported.matches(url_a).count(), 1, "{exported}");
+            assert_eq!(exported.matches(url_b).count(), 1, "{exported}");
+        }
+    }
+
+    #[test]
+    fn streaming_export_keeps_one_complete_url_for_a_wrapped_table_autolink() {
+        let url = "https://example.com/abcdefghij";
+        let source = format!("| Link |\n|------|\n| <{url}> |");
+        for enabled in [true, false] {
+            let exported = export_streaming_preview(&source, 24, enabled);
+            assert_eq!(exported.matches(url).count(), 1, "{exported}");
+            assert!(!exported.contains(&format!("({url})")), "{exported}");
+        }
+    }
+
+    #[test]
+    fn streaming_export_does_not_restore_clipped_table_content() {
+        let source = format!(
+            "| Link |\n|------|\n| hidden-start {} visible-end |",
+            "x".repeat(900)
+        );
+        for enabled in [true, false] {
+            let exported = export_streaming_preview(&source, 24, enabled);
+            assert!(!exported.contains("hidden-start"), "{exported}");
+            assert!(exported.contains("visible-end"), "{exported}");
+        }
+    }
+
     #[test]
     fn root_view_accepts_only_its_session_page() {
         let mut view = RootTranscriptView::loading("session-1".into(), 80, 24);
