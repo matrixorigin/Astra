@@ -787,6 +787,7 @@ fn analyze_bash_risks_ast(command: &str) -> Vec<CommandRisk> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BashSafetyFinding {
     DeleteRootOrHome,
+    RemoveSystemDirectory,
     RecursiveRemoval,
     ForkBomb,
     WriteDevice,
@@ -1107,6 +1108,11 @@ fn analyze_removal(args: &[CommandWord], analysis: &mut BashAnalysis) {
             _ => {}
         }
     }
+    if no_preserve_root {
+        analysis
+            .findings
+            .push(BashSafetyFinding::RemoveSystemDirectory);
+    }
     if recursive && force {
         analysis
             .risks
@@ -1143,6 +1149,13 @@ fn classify_rm_targets(args: &[CommandWord], analysis: &mut BashAnalysis) {
             analysis.findings.push(BashSafetyFinding::DeleteRootOrHome);
             analysis.catastrophic_rm = true;
             return;
+        }
+        // A system directory itself is distinct from a descendant (e.g. /var/cache).
+        let directory = target.trim_end_matches('/');
+        if directory == "/srv" || SYSTEM_DIRS.contains(&directory) {
+            analysis
+                .findings
+                .push(BashSafetyFinding::RemoveSystemDirectory);
         }
         analysis.catastrophic_rm |= target.is_empty()
             || target.starts_with("$home")

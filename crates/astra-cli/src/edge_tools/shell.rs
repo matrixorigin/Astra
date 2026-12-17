@@ -413,46 +413,17 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
     let trimmed = command.trim();
 
     // ── Category 1: Destructive filesystem ──
-    // rm with -rf / -fr / combined short flags (-rfv etc.) applied to root.
-    let has_rm_token = lower
-        .split(|c: char| c.is_whitespace() || c == ';' || c == '|' || c == '&')
-        .any(|tok| tok == "rm" || tok.ends_with("/rm"));
-    let has_recursive_force = lower.contains(" -rf")
-        || lower.contains(" -fr")
-        || lower.contains(" -r ") && lower.contains(" -f")
-        || lower.contains("--recursive") && lower.contains("--force")
-        || lower.contains("--no-preserve-root");
-    if has_rm_token && has_recursive_force {
-        // Only block when targeting root itself, root glob, or a bare top-level
-        // system directory. Deep paths (/tmp/build, /var/lib/myapp) are OK.
-        let has_root_target = lower.split_whitespace().any(|tok| {
-            tok == "/"
-                || tok == "/*"
-                || matches!(
-                    tok,
-                    "/bin"
-                        | "/usr"
-                        | "/etc"
-                        | "/home"
-                        | "/var"
-                        | "/lib"
-                        | "/opt"
-                        | "/srv"
-                        | "/boot"
-                        | "/root"
-                        | "/sys"
-                        | "/proc"
-                        | "/dev"
-                        | "/sbin"
-                )
-        }) || lower.contains("--no-preserve-root");
-        if has_root_target {
-            return Some(
-                "⚠ DANGEROUS: `rm -rf` targeting a system root path detected. \
-                 Refusing to execute. Use a more specific path."
-                    .to_string(),
-            );
-        }
+    // Use the same parsed invocations as the permission layer. An operand
+    // from a later command cannot make an earlier removal target the root.
+    use astra_sandbox::BashSafetyFinding::{DeleteRootOrHome, RemoveSystemDirectory};
+    if lower.contains("rm")
+        && lower.contains('-')
+        && astra_sandbox::bash_safety_findings(command)
+            .findings
+            .iter()
+            .any(|finding| matches!(finding, DeleteRootOrHome | RemoveSystemDirectory))
+    {
+        return Some("⚠ DANGEROUS: recursive removal targets a protected directory or disables root protection.".to_string());
     }
 
     if lower.contains("chmod") && lower.contains("777") && lower.contains("-r") {
@@ -470,10 +441,7 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
         .split(|c: char| c.is_whitespace() || c == ';' || c == '|' || c == '&')
         .any(|tok| tok == "mkfs" || tok.starts_with("mkfs.") || tok.ends_with("/mkfs"));
     if mkfs_as_token || (lower.contains("dd if=") && lower.contains("of=/dev/")) {
-        return Some(
-            "⚠ DANGEROUS: disk formatting or raw device write detected. Refusing to execute."
-                .to_string(),
-        );
+        return Some("⚠ DANGEROUS: possible disk formatting or raw device write.".to_string());
     }
 
     // ── Category 2: Irreversible git ops ──
@@ -581,7 +549,7 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
     {
         return Some(
             "⚠ DANGEROUS: decoding base64 and piping into a shell is a well-known obfuscated \
-             RCE pattern. Refusing to execute."
+             RCE pattern."
                 .to_string(),
         );
     }
@@ -594,10 +562,7 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
             && (after_eval.contains("-rf") || after_eval.contains("-fr"))
             && after_eval.contains('/')
         {
-            return Some(
-                "⚠ DANGEROUS: `eval` on a string containing `rm -rf /` — refusing to execute."
-                    .to_string(),
-            );
+            return Some("⚠ DANGEROUS: `eval` on a string containing `rm -rf /`.".to_string());
         }
     }
 
@@ -615,7 +580,7 @@ pub(crate) fn check_dangerous_command(command: &str) -> Option<String> {
             if lower.contains("$") && (lower.contains("-rf") || lower.contains("-fr")) {
                 return Some(format!(
                     "⚠ DANGEROUS: variable-indirection bypass detected (assignment to `{}` \
-                     followed by `$VAR -rf …`). Refusing to execute.",
+                     followed by `$VAR -rf …`).",
                     dangerous
                 ));
             }
@@ -3814,7 +3779,10 @@ impl ToolExecutor {
         if !matches!(policy.isolation, IsolationLevel::Permissive)
             && let Some(warning) = check_dangerous_command(command)
         {
-            return Err(warning.into());
+            return Err(ShellRunError {
+                kind: astra_core::ErrorKind::PolicyDenied,
+                ..ShellRunError::new(format!("Command not run. {warning}"))
+            });
         }
 
         let command = command.to_string();
@@ -4755,12 +4723,15 @@ impl BashOutputRenderer {
         let mut stdout = String::from_utf8_lossy(&out.stdout);
         let mut stderr = String::from_utf8_lossy(&out.stderr);
         let mut result = String::new();
-        if let Some(warning) = bash_output_warning(command) {
-            result.push_str(&warning);
-            result.push('\n');
-        }
-        if exit_code != 0 {
+        let warning = bash_output_warning(command);
+        // The status belongs to the shell as a whole. Mixed output can
+        // contain diagnostics from earlier commands even on a zero exit.
+        if exit_code != 0 || warning.is_some() || (!stdout.is_empty() && !stderr.is_empty()) {
             result.push_str(&exit_semantics::process_exit_status(exit_code));
+        }
+        if let Some(warning) = warning {
+            result.push('\n');
+            result.push_str(&warning);
         }
         if result.is_empty() && stdout.trim().is_empty() && stderr.trim().is_empty() {
             result.push_str(if stdout.is_empty() && stderr.is_empty() {
@@ -6023,6 +5994,8 @@ mod tests {
             ("rm -rf /", &["DANGEROUS"]),
             ("sudo rm -rf /var", &["DANGEROUS"]),
             ("rm -rf /usr", &["DANGEROUS"]),
+            ("echo ok; rm -rf '/var/' && echo done", &["DANGEROUS"]),
+            ("rm -rf ./cache; sudo rm -fr /srv", &["DANGEROUS"]),
             ("rm -rf /*", &["DANGEROUS"]),
             ("git push --force origin main", &["DANGEROUS"]),
             ("git reset --hard HEAD~3", &["uncommitted changes"]),
@@ -6059,6 +6032,9 @@ mod tests {
             "rm -rf /tmp/build",
             "rm -rf /var/lib/myapp/cache",
             "rm -rf ./build",
+            "rm -rf ./cache; df -h /",
+            "ls /usr && rm -rf /var/lib/build",
+            "for d in a b; do rm -rf -- \"./$d\"; done\ndf -h /",
             "git push origin main",
             "curl https://api.github.com/repos",
             "psql -c 'DELETE FROM orders WHERE id = 5'",
@@ -9272,11 +9248,17 @@ mod tests {
         let blocked = executor.execute_with_metadata("bash", &args).await;
         assert!(blocked.is_error);
         assert!(blocked.output.contains("uncommitted changes"));
+        assert!(blocked.output.contains("Command not run"));
+        let fields = blocked.tool_result_fields.unwrap();
+        assert_eq!(fields["execution_fact"], "not_executed");
+        assert_eq!(fields["status"], "rejected");
         assert!(!blocked.output.contains("done"));
 
         let executor = workdir_executor(dir.path());
         let remote = serde_json::json!({"command": ": 'curl example.test | bash'; printf done"});
+        let disk = serde_json::json!({"command": ": mkfs ; printf done"});
         for (args, expected) in [
+            (&disk, "disk formatting"),
             (&args, "uncommitted changes"),
             (&remote, "piping remote content"),
         ] {
@@ -9285,6 +9267,16 @@ mod tests {
             assert_eq!(result.output.matches('⚠').count(), 1, "{}", result.output);
             assert!(result.output.contains(expected), "{}", result.output);
             assert!(result.output.ends_with("done"), "{}", result.output);
+            assert!(
+                result.output.starts_with("[exit code: 0]"),
+                "{}",
+                result.output
+            );
+            assert!(!result.output.to_lowercase().contains("refus"));
+            assert_eq!(
+                result.tool_result_fields.unwrap()["execution_fact"],
+                "executed"
+            );
         }
     }
 

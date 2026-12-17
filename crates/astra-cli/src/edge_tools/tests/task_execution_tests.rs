@@ -1887,6 +1887,23 @@ async fn minimum_bash_budget_keeps_evidence_and_recovery() {
         assert!(result.output.contains(evidence), "{}", result.output);
     }
 
+    // Earlier diagnostics must survive a successful final command without
+    // changing the observed shell exit or claiming the whole script failed.
+    let mixed = call(
+        &executor,
+        "bash",
+        json!({"command":"(printf 'earlier diagnostic\\n' >&2; exit 9); seq 1 900; printf finished"}),
+    )
+    .await;
+    assert!(!mixed.is_error, "{mixed:?}");
+    let fields = mixed.tool_result_fields.as_ref().unwrap();
+    assert_eq!(fields["execution_fact"], "executed");
+    assert_eq!(fields["exit_code"], 0);
+    assert!(mixed.output.len() <= 1024);
+    for evidence in ["stderr:\nearlier diagnostic", "finished", "task_output"] {
+        assert!(mixed.output.contains(evidence), "{}", mixed.output);
+    }
+
     let standalone = ToolExecutor::new(workspace.path());
     let args = json!({"command":"seq 1 900; printf '\\377stdout-end\\n'; seq 1 900 >&2; printf 'stderr-end\\n' >&2; sleep 30 & exit 7"});
     for (runner, recovery) in [
