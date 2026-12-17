@@ -296,7 +296,9 @@ Open `/memory` and press **Tab** to search all memories, organize this chat
 or browse by type. If the list or search has no results, the actions open
 automatically. Choose an action with **Enter**, review the command and
 press **Enter** again to run it. Typing in the list filters the current page.
-Open a memory with **Enter**. Press **Delete** to prepare its deletion command.
+List and search results mark shortened previews with `…`. Press **Enter** for
+the full memory, or run `astra memory show <full-id>` from the shell.
+Press **Delete** to prepare its deletion command.
 Review the ID and press **Enter** to submit, or **Esc** to cancel.
 
 Other TUI actions are `/memory search [--type <type>] <query>`,
