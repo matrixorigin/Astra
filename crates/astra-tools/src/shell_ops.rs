@@ -61,20 +61,30 @@ pub fn shell_preview_budget(output_limit: usize) -> usize {
     inline - (inline / 2).min(1024)
 }
 
+const SHORT_OMISSION: &str = "...";
 const SHELL_OMISSION: &str = "\n... [output truncated] ...\n";
 
 /// Fit already-redacted text, including the omission notice, into a byte
 /// budget. Never split a UTF-8 character or a redaction marker.
 pub fn bounded_shell_output(text: &str, limit: usize) -> String {
+    fit_shell_text(text, limit, SHELL_OMISSION)
+}
+
+fn fit_shell_text(text: &str, limit: usize, omission: &str) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
-    let Some(remaining) = limit.checked_sub(SHELL_OMISSION.len()) else {
-        return ".".repeat(limit);
+    // Fill the evidence first. Expand the marker only from spare bytes so
+    // a larger budget can never shorten the visible head or tail.
+    let (omission, remaining) = if limit / 2 >= omission.len() {
+        (omission, limit - omission.len())
+    } else {
+        let marker = &SHORT_OMISSION[..limit.min(SHORT_OMISSION.len())];
+        (marker, (limit - marker.len()).min(omission.len()))
     };
     let (head, tail) =
         astra_text_utils::credential_redaction::bounded_redacted_ends(text, usize::MAX, remaining);
-    format!("{head}{SHELL_OMISSION}{tail}")
+    format!("{head}{omission}{tail}")
 }
 
 /// Decide whether the safe streams fit before reserving space for a truncation
@@ -85,6 +95,22 @@ pub fn shell_stream_previews(
     inline_budget: usize,
     preview_budget: usize,
 ) -> (String, String, bool) {
+    fit_shell_streams(
+        stdout,
+        stderr,
+        inline_budget,
+        preview_budget,
+        SHELL_OMISSION,
+    )
+}
+
+fn fit_shell_streams(
+    stdout: &str,
+    stderr: &str,
+    inline_budget: usize,
+    preview_budget: usize,
+    omission: &str,
+) -> (String, String, bool) {
     use astra_text_utils::credential_redaction::redact_credentials_for_display;
     let stdout = redact_credentials_for_display(stdout).0;
     let stderr = redact_credentials_for_display(stderr).0;
@@ -92,17 +118,19 @@ pub fn shell_stream_previews(
         return (stdout, stderr, false);
     }
     let budget = preview_budget.min(inline_budget);
-    // If neither stream can show a full truncation marker, prefer a short
-    // diagnostic over two placeholders.
-    let stdout_budget = if stderr.len() <= budget && budget / 2 < SHELL_OMISSION.len() {
-        budget - stderr.len()
+    // Prefer a diagnostic too short to justify a full omission marker.
+    // Classify by source length, so growing the budget never takes bytes
+    // back from stdout. Longer streams split the space and lend any excess.
+    let stderr_share = if stderr.len() < 2 * omission.len() {
+        budget.saturating_sub(SHORT_OMISSION.len())
     } else {
-        budget - stderr.len().min(budget / 2)
+        budget / 2
     };
+    let stdout_budget = budget - stderr.len().min(stderr_share);
     let stderr_budget = budget - stdout.len().min(stdout_budget);
     (
-        bounded_shell_output(&stdout, stdout_budget),
-        bounded_shell_output(&stderr, stderr_budget),
+        fit_shell_text(&stdout, stdout_budget, omission),
+        fit_shell_text(&stderr, stderr_budget, omission),
         true,
     )
 }
@@ -1652,37 +1680,28 @@ fn render_bash_output(output: &ReadOnlyCommandOutput, output_limit: usize, facts
     };
     let facts_separator = if facts.is_empty() { "" } else { "\n\n" };
     let budget = limit.saturating_sub(separator.len() + facts_separator.len() + facts.len());
-    let capped = output.stdout_capped || output.stderr_capped;
-    let notice = match (output.stdout_capped, output.stderr_capped) {
-        (true, true) => {
-            "[bash output truncated: stdout capped, stderr capped; additional output is unavailable]"
-        }
-        (true, false) => "[bash output truncated: stdout capped; additional output is unavailable]",
-        (false, true) => "[bash output truncated: stderr capped; additional output is unavailable]",
-        _ => "[bash output truncated: display capped; additional output is unavailable]",
+    // Lost capture bytes need a notice even when the remaining text fits.
+    // Display omissions are marked in place, never charged a second time.
+    let capture_note = match (output.stdout_capped, output.stderr_capped) {
+        (true, true) => "\n[stdout and stderr capped]",
+        (true, false) => "\n[stdout capped]",
+        (false, true) => "\n[stderr capped]",
+        _ => "",
     };
-    // A verbose notice must not crowd out diagnostics on a small configured limit.
-    let notice = if notice.len() + 2 > budget / 2 {
-        "[truncated]"
-    } else {
-        notice
-    };
-    let preview_budget = budget.saturating_sub(notice.len() + 2);
-    let (stdout, stderr, clipped) = shell_stream_previews(
+    let budget = budget.saturating_sub(capture_note.len());
+    let (stdout, stderr, _) = fit_shell_streams(
         &output.stdout,
         &output.stderr,
-        if capped { preview_budget } else { budget },
-        preview_budget,
+        budget,
+        budget,
+        "\n[truncated; additional output is unavailable]\n",
     );
     let mut result = format!("{stdout}{separator}{stderr}");
     if !stdout.is_empty() && !stderr.is_empty() {
         // A display pattern can span the stream boundary.
         result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
     }
-    if capped || clipped {
-        result.push_str("\n\n");
-        result.push_str(notice);
-    }
+    result.push_str(capture_note);
     if facts.len() > limit {
         return bounded_shell_output(facts, limit);
     }
@@ -8740,6 +8759,39 @@ exec sleep 15
         assert!(result.output.contains("diagnostic"), "{}", result.output);
         assert!(result.output.contains("[exit code: 141]"));
         assert!(!result.output.contains("SIGPIPE"));
+    }
+
+    #[test]
+    fn bash_larger_budgets_keep_the_complete_diagnostic() {
+        let diagnostic = "build failure: project/src/service.rs:42: cannot resolve type";
+        let mut output = ReadOnlyCommandOutput {
+            stdout: "data ".repeat(600),
+            stderr: diagnostic.into(),
+            exit_code: 141,
+            timed_out: false,
+            cancelled: false,
+            stdout_capped: false,
+            stderr_capped: false,
+            scope_settled: true,
+            scope_ownership: None,
+            descendants_terminated: false,
+            scope_quarantined: false,
+        };
+        for limit in 96..=256 {
+            let text = render_bash_output(&output, limit, "[exit code: 141]");
+            assert!(text.len() <= limit, "{limit}: {text}");
+            assert!(text.contains(diagnostic), "{limit}: {text}");
+            assert!(text.ends_with("[exit code: 141]"), "{limit}: {text}");
+        }
+
+        output.stderr = format!("ERR{}END", "x".repeat(600));
+        for limit in 96..=256 {
+            let text = render_bash_output(&output, limit, "[exit code: 141]");
+            assert!(text.len() <= limit, "{limit}: {text}");
+            for evidence in ["data", "ERR", "END", "[exit code: 141]"] {
+                assert!(text.contains(evidence), "{limit}: {text}");
+            }
+        }
     }
 
     #[tokio::test]
