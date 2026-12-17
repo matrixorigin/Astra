@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 mod context_index;
-pub use context_index::{ContextIndex, ContextNote, IndexError};
+pub use context_index::{ContextNote, IndexError};
 
 /// HTTP method for Memoria API calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,6 +276,10 @@ impl MemoryCircuitBreaker {
         self.fail_count.load(Ordering::Acquire) >= self.max_failures
     }
 
+    fn cooling_down(&self) -> bool {
+        self.is_degraded() && unix_time_ms() < self.next_probe_at_unix_ms.load(Ordering::Acquire)
+    }
+
     /// Return true while open. Once the cooldown expires, exactly one caller
     /// receives `false` and owns the half-open probe lease.
     pub fn is_open(&self) -> bool {
@@ -303,6 +307,14 @@ impl Default for MemoryCircuitBreaker {
     fn default() -> Self {
         Self::new(MAX_FAILS, CIRCUIT_COOLDOWN)
     }
+}
+
+/// Shared by openings on the same server. Keep the two availability signals
+/// independent. No owner, query, credential or memory data lives here.
+#[derive(Default)]
+pub struct OpeningMemoryHealth {
+    profile: MemoryCircuitBreaker,
+    project: MemoryCircuitBreaker,
 }
 
 /// Prompt-facing Memoria tool transport with a small failure circuit breaker.
@@ -2919,11 +2931,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn context_index_distinguishes_empty_from_failed_or_out_of_scope_memoria_pages() {
-        use wiremock::matchers::query_param;
-        let server = MockServer::start().await;
-        let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+    fn index_gateway(
+        server: &MockServer,
+        admission: &Arc<std::sync::Mutex<Vec<bool>>>,
+    ) -> MemoriaToolGateway {
         let port = Arc::new(ToolTransportPort {
             transport: astra_memoria::MemoriaToolTransport {
                 base_url: server.uri(),
@@ -2931,12 +2942,70 @@ mod tests {
                 owner_user_id: "memoria-owner".into(),
                 owner_scoped_master: false,
             },
-            admission: Arc::clone(&admission),
+            admission: Arc::clone(admission),
             denied: None,
             write_owner: None,
             after_snapshot: None,
         });
-        let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
+        MemoriaToolGateway::new(None, None).with_memoria_port(port)
+    }
+
+    #[tokio::test]
+    async fn opening_index_backs_off_across_gateways_and_recovers_with_a_fresh_grant() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let health = OpeningMemoryHealth::default();
+        let budget = Duration::from_secs(2);
+        let open = || async {
+            index_gateway(&server, &admission)
+                .opening_index(&health, None, budget)
+                .await
+        };
+        for (code, reason) in [
+            (403, IndexError::Access),
+            (429, IndexError::Throttled),
+            (503, IndexError::Unavailable),
+            (503, IndexError::Unavailable),
+        ] {
+            let _call = Mock::given(method("GET"))
+                .and(query_param("memory_type", "profile"))
+                .respond_with(ResponseTemplate::new(code))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            assert_eq!(open().await.unwrap_err(), reason);
+        }
+        assert_eq!(open().await.unwrap_err(), IndexError::Unavailable);
+        assert_eq!(
+            admission.lock().unwrap().len(),
+            4,
+            "a skipped opening needs no authority lookup"
+        );
+        // Advance only the cooldown, leaving the real HTTP path and probe intact.
+        health
+            .profile
+            .next_probe_at_unix_ms
+            .store(0, Ordering::Release);
+        Mock::given(method("GET"))
+            .and(query_param("memory_type", "profile"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"items":[],"next_cursor":null})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        assert!(open().await.unwrap().is_empty());
+        assert!(open().await.unwrap().is_empty());
+        assert_eq!(*admission.lock().unwrap(), vec![false; 6]);
+    }
+
+    #[tokio::test]
+    async fn context_index_distinguishes_empty_from_failed_or_out_of_scope_memoria_pages() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gateway = index_gateway(&server, &admission);
         let page = |items: Value| {
             ResponseTemplate::new(200).set_body_json(json!({"items":items,"next_cursor":null}))
         };
@@ -2972,9 +3041,7 @@ mod tests {
                 .expect(1)
                 .mount_as_scoped(&server)
                 .await;
-            let actual = gateway
-                .context_index(ContextIndex::Session("s"), Duration::from_secs(2))
-                .await;
+            let actual = gateway.session_index("s", Duration::from_secs(2)).await;
             assert_eq!(actual.map(|notes| notes.len()), expected);
         }
         assert!(admission.lock().unwrap().iter().all(|write| !write));

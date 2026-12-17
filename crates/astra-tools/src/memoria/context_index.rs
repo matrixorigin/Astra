@@ -1,8 +1,8 @@
 //! Small, owner-bound lists for context assembly. Parallel page reads share
 //! one authorization decision and deadline, never a credential cache.
 use super::{
-    MemoriaToolGateway, PROFILE_INDEX_LIMIT, contains_sensitive_memory_content, list_page,
-    valid_project,
+    MemoriaToolGateway, MemoryCircuitBreaker, OpeningMemoryHealth, PROFILE_INDEX_LIMIT,
+    contains_sensitive_memory_content, list_page, valid_project,
 };
 use astra_memoria::MemoriaToolTransport;
 use serde_json::{Value, json};
@@ -15,15 +15,12 @@ pub enum IndexError {
     Access,
     #[error("The memory service is unavailable.")]
     Unavailable,
+    #[error("The memory service is busy. Please try again later.")]
+    Throttled,
     #[error("The memory check timed out.")]
     Timeout,
     #[error("The memory service did not return a valid page for this scope.")]
     InvalidPage,
-}
-
-pub enum ContextIndex<'a> {
-    Opening { project: Option<&'a str> },
-    Session(&'a str),
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -39,21 +36,85 @@ pub struct ContextNote {
 }
 
 impl MemoriaToolGateway {
-    /// Only a server composition port can authorize implicit reads. Disabled,
-    /// unavailable and malformed results are distinct from a valid empty list.
-    pub async fn context_index(
+    /// Both optional pages share one grant and deadline. During an outage
+    /// skip even grant resolution if neither page can be read.
+    pub async fn opening_index(
         &self,
-        scope: ContextIndex<'_>,
+        health: &OpeningMemoryHealth,
+        project: Option<&str>,
         budget: Duration,
     ) -> Result<Vec<ContextNote>, IndexError> {
-        let deadline = Instant::now() + budget;
-        // Optional hints must leave the half-open probe to an explicit call.
-        if match scope {
-            ContextIndex::Opening { .. } => self.circuit.is_degraded(),
-            ContextIndex::Session(_) => self.is_circuit_open(),
-        } {
+        let project = project.filter(|name| valid_project(name) && !name.contains(['/', '\\']));
+        if self.circuit.is_degraded()
+            || (health.profile.cooling_down()
+                && (project.is_none() || health.project.cooling_down()))
+        {
             return Err(IndexError::Unavailable);
         }
+        let reader = self.index_reader(budget).await?;
+        let profiles = reader.page(
+            &health.profile,
+            "profile",
+            json!({"memory_type":"profile","limit":PROFILE_INDEX_LIMIT}),
+        );
+        let scoped = async {
+            let name = project?;
+            reader
+                .page(
+                    &health.project,
+                    "project",
+                    json!({"subject_id":format!("project:{name}"),"limit":3}),
+                )
+                .await
+                .ok()
+        };
+        let (profiles, scoped) = tokio::join!(profiles, scoped);
+        if let Err(reason) = profiles
+            && scoped.is_none()
+        {
+            return Err(reason);
+        }
+        let mut notes = Vec::new();
+        if let Ok((rows, next)) = profiles {
+            for row in rows.iter().filter(|row| row["subject_id"].is_null()) {
+                if let Some(mut note) = preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS) {
+                    note.profile_cursor = next.as_deref() == Some(&note.memory_id);
+                    notes.push(note);
+                }
+            }
+        }
+        if let Some((rows, _)) = scoped {
+            notes.extend(
+                rows.iter()
+                    .filter(|row| row["memory_type"] != "working")
+                    .filter_map(|row| preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS)),
+            );
+        }
+        Ok(notes)
+    }
+
+    /// Explicit organization uses the foreground circuit and always reports
+    /// the difference between a valid empty list and a failed check.
+    pub async fn session_index(
+        &self,
+        id: &str,
+        budget: Duration,
+    ) -> Result<Vec<ContextNote>, IndexError> {
+        if self.circuit.cooling_down() {
+            return Err(IndexError::Unavailable);
+        }
+        let reader = self.index_reader(budget).await?;
+        let (rows, _) = reader
+            .page(&self.circuit, "session", json!({"session_id":id,"limit":8}))
+            .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| preview(row, super::MEMORY_OVERVIEW_VIEW_MAX_CHARS))
+            .collect())
+    }
+
+    async fn index_reader(&self, budget: Duration) -> Result<IndexReader, IndexError> {
+        let deadline = Instant::now() + budget;
         let port = self.memoria_port.as_ref().ok_or(IndexError::Unavailable)?;
         let transport = timeout_at(deadline, port.resolve_tool_transport(false))
             .await
@@ -65,67 +126,55 @@ impl MemoriaToolGateway {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| IndexError::Unavailable)?;
-        let page = |query| async {
-            timeout_at(deadline, read_page(&client, &endpoint, &transport, query))
-                .await
-                .unwrap_or(Err(IndexError::Timeout))
-        };
-        let mut notes = Vec::new();
-        match scope {
-            ContextIndex::Opening { project } => {
-                let project =
-                    project.filter(|name| valid_project(name) && !name.contains(['/', '\\']));
-                let profiles = page(json!({"memory_type":"profile","limit":PROFILE_INDEX_LIMIT}));
-                let scoped = async {
-                    let name = project?;
-                    page(json!({"subject_id":format!("project:{name}"),"limit":3}))
-                        .await
-                        .inspect_err(|reason| tracing::debug!(target: "astra::memory", ?reason, "skipped project hints"))
-                        .ok()
-                };
-                let (profiles, scoped) = tokio::join!(profiles, scoped);
-                if let Err(reason) = profiles {
-                    if scoped.is_none() {
-                        return Err(reason);
-                    }
-                    tracing::debug!(target: "astra::memory", ?reason, "skipped profile hints");
-                }
-                if let Ok((rows, next)) = profiles {
-                    for row in rows.iter().filter(|row| row["subject_id"].is_null()) {
-                        if let Some(mut note) = preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS) {
-                            note.profile_cursor = next.as_deref() == Some(&note.memory_id);
-                            notes.push(note);
-                        }
-                    }
-                }
-                if let Some((rows, _)) = scoped {
-                    notes.extend(
-                        rows.iter()
-                            .filter(|row| row["memory_type"] != "working")
-                            .filter_map(|row| preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS)),
-                    );
+        Ok(IndexReader {
+            client,
+            endpoint,
+            transport,
+            deadline,
+        })
+    }
+}
+
+struct IndexReader {
+    client: reqwest::Client,
+    endpoint: String,
+    transport: MemoriaToolTransport,
+    deadline: Instant,
+}
+
+impl IndexReader {
+    async fn page(
+        &self,
+        circuit: &MemoryCircuitBreaker,
+        page: &'static str,
+        query: Value,
+    ) -> Result<(Vec<Value>, Option<String>), IndexError> {
+        // Acquire the single probe only after successful grant resolution.
+        if circuit.is_open() {
+            return Err(IndexError::Unavailable);
+        }
+        let result = timeout_at(
+            self.deadline,
+            read_page(&self.client, &self.endpoint, &self.transport, query),
+        )
+        .await
+        .unwrap_or(Err(IndexError::Timeout));
+        match &result {
+            Ok(_) => circuit.record_service_success(),
+            Err(reason @ (IndexError::Timeout | IndexError::Unavailable)) => {
+                let was_degraded = circuit.is_degraded();
+                circuit.record_service_failure();
+                if !was_degraded && circuit.is_degraded() {
+                    tracing::warn!(target: "astra::memory", page, ?reason, "pausing memory index reads after repeated service failures");
                 }
             }
-            ContextIndex::Session(id) => {
-                let (rows, _) =
-                    page(json!({"session_id":id,"limit":8}))
-                        .await
-                        .inspect_err(|reason| match reason {
-                            IndexError::Timeout | IndexError::Unavailable => {
-                                self.record_service_failure()
-                            }
-                            IndexError::Access | IndexError::InvalidPage => {
-                                self.record_service_success()
-                            }
-                        })?;
-                notes.extend(
-                    rows.iter()
-                        .filter_map(|row| preview(row, super::MEMORY_OVERVIEW_VIEW_MAX_CHARS)),
-                );
+            // A single account's access, throttling or data cannot suppress
+            // other accounts' openings or certify successful recovery.
+            Err(reason) => {
+                tracing::debug!(target: "astra::memory", page, ?reason, "skipped memory index page")
             }
         }
-        self.record_service_success();
-        Ok(notes)
+        result
     }
 }
 
@@ -148,6 +197,7 @@ async fn read_page(
         reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED => {
             return Err(IndexError::Access);
         }
+        reqwest::StatusCode::TOO_MANY_REQUESTS => return Err(IndexError::Throttled),
         status if super::memory_status_counts_toward_circuit(status) => {
             return Err(IndexError::Unavailable);
         }

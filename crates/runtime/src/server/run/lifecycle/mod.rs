@@ -6405,6 +6405,8 @@ pub struct AgenticRunLifecycleService {
     harness_observation_enabled: bool,
     /// Owner-neutral memory transport, bound to the authenticated Session on use.
     memoria_client: Option<Arc<dyn astra_memoria::MemoriaPort>>,
+    /// Only availability is shared across runs. Access is resolved on every read.
+    opening_memory_health: Arc<astra_tools::memoria::OpeningMemoryHealth>,
     /// Shared ToolExecutionService so executors share the same disabled_tool_offers set.
     tool_execution_service: Option<ToolExecutionService>,
     /// Shared persisted-reflection service used by the visible `reflect` tool.
@@ -6537,6 +6539,7 @@ impl AgenticRunLifecycleService {
             #[cfg(feature = "harness")]
             harness_observation_enabled: false,
             memoria_client: None,
+            opening_memory_health: Arc::default(),
             tool_execution_service: None,
             reflect_service: Arc::new(astra_services::UnconfiguredReflectService),
         }
@@ -17098,13 +17101,13 @@ impl AgenticRunLifecycleService {
                 false,
                 work_runtime_binding.as_ref(),
             );
-            host.opening_profile_pending = Self::should_load_opening_profile(
+            host.opening_memory = Self::should_load_opening_profile(
                 &request,
                 &request_constraints,
                 reserved_session_turn,
                 prior_context.is_some(),
                 work_runtime_binding.is_some(),
-            );
+            ).then(|| self.opening_memory_health.clone());
             if work_runtime_binding.is_none()
                 && start_identity.as_ref().is_none_or(|identity| {
                     identity.kind() == RunStartIdempotencyKind::ChatAction || identity.is_context_compaction()

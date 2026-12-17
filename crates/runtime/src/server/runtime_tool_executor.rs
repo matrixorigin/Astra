@@ -1320,15 +1320,13 @@ impl RuntimeToolExecutor {
     /// Fresh opening only. A miss never becomes evidence that a note is absent.
     pub(super) async fn opening_memory(
         &self,
+        health: &astra_tools::memoria::OpeningMemoryHealth,
         project: Option<&str>,
     ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
         use astra_turn_core::context_sources::MemoryEntry;
         let notes = self
             .memoria_client
-            .context_index(
-                astra_tools::memoria::ContextIndex::Opening { project },
-                std::time::Duration::from_millis(250),
-            )
+            .opening_index(health, project, std::time::Duration::from_millis(250))
             .await;
         let notes = match notes {
             Ok(notes) => notes,
@@ -1355,10 +1353,7 @@ impl RuntimeToolExecutor {
         &self,
     ) -> Result<Vec<astra_tools::memoria::ContextNote>, astra_tools::memoria::IndexError> {
         self.memoria_client
-            .context_index(
-                astra_tools::memoria::ContextIndex::Session(&self.session_id),
-                std::time::Duration::from_secs(3),
-            )
+            .session_index(&self.session_id, std::time::Duration::from_secs(3))
             .await
     }
 

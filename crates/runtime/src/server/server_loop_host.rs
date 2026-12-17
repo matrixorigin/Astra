@@ -3833,7 +3833,7 @@ pub struct ServerAgenticLoopHost {
     /// current-session snapshots, compaction, and server-only/subrun paths.
     memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
     /// Consumed before the first provider attempt, including on failure.
-    pub(super) opening_profile_pending: bool,
+    pub(super) opening_memory: Option<Arc<astra_tools::memoria::OpeningMemoryHealth>>,
     /// Immutable, request-local evidence shared by this command's tool rounds.
     organization_input: Option<memory_organization::Input>,
     // ── Tool execution ──
@@ -6798,7 +6798,7 @@ impl ServerAgenticLoopHostBuilder {
             agent_live_mirror: None,
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
-            opening_profile_pending: false,
+            opening_memory: None,
             organization_input: None,
             memoria_client: self
                 .memoria_client
@@ -7213,7 +7213,11 @@ fn remove_tool_action_branches(schema: &mut Value, denied_actions: &[&str]) -> b
         .map(str::to_string)
         .collect::<Vec<_>>();
     for denied_action in denied_actions {
-        for key in ["x-astra-per-action-required", "x-astra-per-action-allowed"] {
+        for key in [
+            "x-astra-per-action-required",
+            "x-astra-per-action-allowed",
+            "x-astra-per-action-any-of-required",
+        ] {
             if let Some(map) = parameters.get_mut(key).and_then(Value::as_object_mut) {
                 map.remove(*denied_action);
             }
@@ -18173,6 +18177,14 @@ impl ServerAgenticLoopHost {
             .as_ref()
             .map(|input| input.history(state))
             .transpose()?;
+        // Command instructions are constant and contain no memory data. Keeping
+        // them out of the human message preserves the conversation language.
+        let command_guidance = command_history.as_ref().map(|_| {
+            crate::prompts::PromptSection::stable(
+                astra_prompts::memory_types::ORGANIZE_MEMORY_GUIDANCE,
+                crate::prompts::CacheScope::Session,
+            )
+        });
         let request_history = command_history.as_deref().unwrap_or(&state.messages);
         let projected_history = self.project_model_history(request_history, state)?;
         let planning_messages = if let Some(config) = self.resolved_llm_config.as_ref()
@@ -18238,7 +18250,7 @@ impl ServerAgenticLoopHost {
                     plan_hint,
                 )
                 .with_request_history(command_history)
-                .with_extra_sections(&[], &lifecycle_sections)
+                .with_extra_sections(command_guidance.as_slice(), &lifecycle_sections)
                 .with_memory_entries(memory_entries)
                 .with_memory_provider_source(
                     self.memoria_client.is_some().then_some("server_config"),
@@ -20888,7 +20900,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if let Some((scope, model)) = llm_cfg.responses_budget_scope() {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
-        let opening_profile = if std::mem::take(&mut self.opening_profile_pending)
+        let opening_profile = if let Some(health) = self.opening_memory.take()
             && self.organization_input.is_none()
             && self.memoria_client.is_some()
             && cache_cap.should_inject_volatile_on_round(state.current_round_index)
@@ -20900,7 +20912,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     .any(|s| tool_schema_name(s) == Some("memory")))
         {
             let project = self.edge_profile.get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT).and_then(Value::as_str);
-            executor.opening_memory(project).await
+            executor.opening_memory(&health, project).await
         } else {
             Vec::new()
         };
@@ -24457,14 +24469,14 @@ mod tests {
             ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
                 assert!(!write);
                 match self.grants.fetch_add(1, Ordering::Relaxed) {
-                    0 => Ok(Some(astra_memoria::MemoriaToolTransport {
+                    1 => Err("read denied".into()),
+                    2 => std::future::pending().await,
+                    _ => Ok(Some(astra_memoria::MemoriaToolTransport {
                         base_url: self.url.clone(),
                         owner_user_id: "provider-fixture-user".into(),
                         credential: "fixture".into(),
                         owner_scoped_master: false,
                     })),
-                    1 => Err("read denied".into()),
-                    _ => std::future::pending().await,
                 }
             }
 
@@ -24484,33 +24496,39 @@ mod tests {
             url: format!("http://{}", listener.local_addr().unwrap()),
             grants: AtomicUsize::new(0),
         });
+        let profiles = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new().route("/v1/memories", axum::routing::get(
-            |headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+            |axum::extract::State(profiles): axum::extract::State<Arc<AtomicUsize>>, headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
                 assert_eq!(headers["x-user-id"], "provider-fixture-user");
                 if let Some(subject) = query.get("subject_id") {
                     assert_eq!(subject, "project:Juniper");
                     assert_eq!(query["limit"], "3");
-                    return axum::Json(json!({"items":[
+                    return Ok(axum::Json(json!({"items":[
                         {"user_id":"provider-fixture-user","memory_id":"project-note","subject_id":subject,"memory_type":"procedural","content":"Audit migrations in pairs."},
                         {"user_id":"provider-fixture-user","memory_id":"working-note","subject_id":subject,"memory_type":"working","content":"Other session progress"}
-                    ],"next_cursor":null}));
+                    ],"next_cursor":null})));
                 }
                 assert_eq!(query["memory_type"], "profile");
                 assert_eq!(query["limit"], "5");
-                axum::Json(json!({"items":[
+                match profiles.fetch_add(1, Ordering::Relaxed) {
+                    0 => {}
+                    1 => return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                    _ => return std::future::pending().await,
+                }
+                Ok(axum::Json(json!({"items":[
                     {"user_id":"provider-fixture-user","memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
                     {"user_id":"provider-fixture-user","memory_id":"pref-2","memory_type":"profile","subject_id":"project:Elsewhere","content":"Foreign preference"},
                     {"user_id":"provider-fixture-user","memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
                     {"user_id":"provider-fixture-user","memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
                     {"user_id":"provider-fixture-user","memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
-                ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
+                ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})))
             }
-        ));
+        )).with_state(profiles.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             "ordinary memory-independent replies",
             |request| request.body["model"] == "ordinary-model",
-            (0..5).map(|_| ProviderResponse::OpenAi(json!({
+            (0..8).map(|_| ProviderResponse::OpenAi(json!({
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
             }))).collect(),
@@ -24542,13 +24560,13 @@ mod tests {
         )
         .with_memoria_port(port.clone());
         state.runtime_tool_executor = Some(Arc::new(executor));
-        host.opening_profile_pending = true;
+        let health = Arc::default();
         host.prepare_model_selection(&mut state).await.unwrap();
-        // First request, retry, then independent openings with the tool
-        // restricted, read permission denied, and grant resolution stalled.
-        for index in 0..5 {
-            if index >= 2 {
-                host.opening_profile_pending = true;
+        // Initial request, retry, restriction, denial, stalled grant, then
+        // a 503, timeout and cooldown on just the profile endpoint.
+        for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6].into_iter().enumerate() {
+            if index != 1 {
+                host.opening_memory = Some(Arc::clone(&health));
             }
             if index == 2 {
                 state.restricted_tools.insert("memory".into());
@@ -24560,7 +24578,7 @@ mod tests {
                 .await
                 .expect("memory is not required to chat");
             assert_eq!(result.accum.full_text, "Done.");
-            assert_eq!(port.grants.load(Ordering::Relaxed), [1, 1, 1, 2, 3][index]);
+            assert_eq!(port.grants.load(Ordering::Relaxed), grants);
             let requests = gateway.requests.lock().await;
             let messages = requests[index].body["messages"].to_string();
             assert_eq!(
@@ -24570,7 +24588,7 @@ mod tests {
             assert_eq!(messages.contains("More preferences available"), index == 0);
             assert_eq!(
                 messages.contains("Saved project excerpt (Juniper): Audit migrations in pairs."),
-                index == 0
+                index == 0 || index >= 5
             );
             assert!(!messages.contains("Foreign preference"));
             assert!(!messages.contains("Other session progress"));
@@ -24600,6 +24618,11 @@ mod tests {
             );
             state.commit_volatile_attempt_lease();
         }
+        assert_eq!(
+            profiles.load(Ordering::Relaxed),
+            3,
+            "project success cannot reset profile backoff"
+        );
         server.abort();
         observations.assert_quiescent();
         gateway.assert_complete();

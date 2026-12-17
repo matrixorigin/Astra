@@ -1,0 +1,354 @@
+//! Real server loop, provider requests and memory HTTP receipts in one session.
+#![cfg(feature = "e2e-hooks")]
+
+use astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST;
+use astra_runtime::server::provider_test_support::{
+    ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
+    bind_server_workspace, loop_state, server_host_builder,
+};
+use astra_runtime::server::tool_transport::{
+    ExecutionBindingSnapshot, ExecutorBinding, WorkspaceBinding,
+};
+use astra_runtime::turn::agentic_loop::finalization::run_agentic_loop_with_host;
+use astra_runtime::turn::cloud::memoria_compact::HttpMemoriaPort;
+use astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_ORGANIZATION;
+use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+fn response(message: Value) -> ProviderResponse {
+    ProviderResponse::OpenAi(json!({
+        "choices":[{"index":0, "finish_reason": if message["tool_calls"].is_array() {"tool_calls"} else {"stop"}, "message":message}],
+        "usage":{"prompt_tokens":33, "completion_tokens":10, "total_tokens":43}
+    }))
+}
+
+fn tool(id: &str, args: Value) -> ProviderResponse {
+    response(json!({"role":"assistant","tool_calls":[{
+        "id":id,"type":"function","function":{"name":"memory","arguments":args.to_string()}
+    }]}))
+}
+
+fn answer(text: &str) -> ProviderResponse {
+    response(json!({"role":"assistant","content":text}))
+}
+
+struct Chat {
+    session: String,
+    gateway: ProviderGateway,
+    ledger: ProviderObservationsFixture,
+    server: tokio::task::JoinHandle<()>,
+    port: Arc<HttpMemoriaPort>,
+    workspace: tempfile::TempDir,
+    history: Vec<Value>,
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+impl Chat {
+    async fn new(session: String, db: axum::Router, responses: Vec<ProviderResponse>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = Arc::new(
+            HttpMemoriaPort::new(
+                format!("http://{}", listener.local_addr().unwrap()),
+                "fixture".into(),
+            )
+            .with_owner_user_id("provider-fixture-user"),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, db).await.unwrap() });
+        let gateway = ProviderGateway::start(vec![ProviderScript::new(
+            "memory command",
+            |r| r.body["model"] == "cache-fixture-model",
+            responses,
+        )])
+        .await;
+        Self {
+            session,
+            gateway,
+            ledger: ProviderObservationsFixture::default(),
+            server,
+            port,
+            workspace: tempfile::tempdir().unwrap(),
+            history: Vec::new(),
+        }
+    }
+
+    async fn send(&mut self, text: &str) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+        let organizing = text == ORGANIZE_MEMORY_REQUEST;
+        let mut host = server_host_builder(
+            &self.gateway,
+            &self.ledger,
+            &self.session,
+            "openai",
+            "cache-fixture-model",
+            None,
+        )
+        .with_static_tool_catalog_admissible(true)
+        .with_memoria_client(Some(self.port.clone()))
+        .with_edge_profile(if organizing {
+            serde_json::Map::from_iter([(EDGE_PROFILE_KEY_MEMORY_ORGANIZATION.into(), json!(true))])
+        } else {
+            Default::default()
+        })
+        .with_execution_binding_snapshot(ExecutionBindingSnapshot::inferred(
+            WorkspaceBinding::server_sandbox(self.workspace.path()),
+            ExecutorBinding::server_local(),
+        ))
+        .build();
+        let mut state = loop_state(&self.session, self.history.clone(), text);
+        let run = state.current_run_id.as_deref().unwrap();
+        astra_turn_types::mark_run_user_input(state.messages.last_mut().unwrap(), run, true);
+        bind_server_workspace(&mut state, self.workspace.path()).await;
+        let exec = Arc::into_inner(state.runtime_tool_executor.take().unwrap()).unwrap();
+        state.runtime_tool_executor = Some(Arc::new(exec.with_memoria_port(self.port.clone())));
+        if organizing {
+            state.skills.request_constraints.allowed_tools = Some(["memory".into()].into());
+            state.skills.request_constraints.allowed_skills = Some(Default::default());
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        host.set_event_tx(tx);
+        let result = run_agentic_loop_with_host(&mut host, &mut state).await;
+        assert!(state.messages.starts_with(&self.history));
+        result?;
+        self.history = state.messages;
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    fn assert_complete(&self) {
+        self.ledger.assert_quiescent();
+        self.gateway.assert_complete();
+    }
+}
+
+/// Exercise the live tool ledger, HTTP transport, provider wire and next
+/// ordinary request. Merely comparing prompt templates misses both leakage
+/// into durable history and an unusable deferred tool.
+#[tokio::test]
+async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_chat_prefix() {
+    let session = format!("memory-cache-{}", uuid::Uuid::new_v4());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let index = {
+        let reads = reads.clone();
+        let session = session.clone();
+        type Query = axum::extract::Query<std::collections::HashMap<String, String>>;
+        move |axum::extract::Query(q): Query| async move {
+            assert_eq!(q["session_id"], session);
+            if reads.fetch_add(1, Ordering::Relaxed) != 0 {
+                return Err((
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "private backend detail",
+                ));
+            }
+            Ok(axum::Json(json!({"items":[{
+                "memory_id":"known", "user_id":"provider-fixture-user", "session_id": session,
+                "memory_type":"semantic", "content":"Only in the session index"
+            }],"next_cursor":null})))
+        }
+    };
+    let store = {
+        let writes = writes.clone();
+        move |axum::Json(body): axum::Json<Value>| async move {
+            assert_eq!(body["subject_id"], "project:Juniper");
+            writes.fetch_add(1, Ordering::Relaxed);
+            axum::Json(json!({"memory_id":"saved-fixture"}))
+        }
+    };
+    let db = axum::Router::new()
+        .route("/v1/memories", axum::routing::get(index).post(store))
+        .route(
+            "/v1/memories/retrieve",
+            axum::routing::post(|| async { axum::Json(json!([])) }),
+        );
+    let mut chat = Chat::new(
+        session,
+        db,
+        vec![
+            answer("Agreed."),
+            tool(
+                "read-topic",
+                json!({"action":"recall","query":"Juniper migration"}),
+            ),
+            tool(
+                "store-decision",
+                json!({"action":"remember","project":"Juniper","memory_type":"semantic",
+                "content":"Juniper uses phased migration to limit downtime."}),
+            ),
+            answer("Saved one decision."),
+            answer("Continuing."),
+        ],
+    )
+    .await;
+    chat.history = vec![
+        astra_turn_core::cloud::history_summary::history_summary_message(
+            "Earlier rationale for phased migration.".into(),
+        ),
+        json!({"role":"user","content":"Consider these alternatives."}),
+        json!({"role":"assistant","content":format!("{} ordinary-only-tail", "o".repeat(24_000))}),
+    ];
+    chat.send("We decided on phased migration for Juniper.")
+        .await
+        .unwrap();
+    chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+    assert!(
+        !chat
+            .history
+            .iter()
+            .any(|message| message.to_string().contains("Only in the session index"))
+    );
+    let error = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap_err();
+    assert_eq!(error.kind, astra_core::ErrorKind::ToolUnavailable);
+    assert!(!error.to_string().contains("private backend detail"));
+    chat.send("Continue.").await.unwrap();
+    chat.assert_complete();
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(writes.load(Ordering::Relaxed), 1);
+    let requests = chat.gateway.requests.lock().await;
+    assert_eq!(requests.len(), 5);
+    let first = &requests[0].body;
+    let last = &requests[4].body;
+    assert_eq!(first["tools"], last["tools"]);
+    let through = |body: &Value, marker: &str| {
+        let messages = body["messages"].as_array().unwrap();
+        messages
+            .iter()
+            .position(|message| message.to_string().contains(marker))
+            .unwrap()
+    };
+    let chat_end = through(first, "ordinary-only-tail");
+    assert!(
+        last["messages"]
+            .as_array()
+            .unwrap()
+            .starts_with(&first["messages"].as_array().unwrap()[..=chat_end]),
+        "normal chat must reuse its stable prefix and original history"
+    );
+    assert!(last["messages"].to_string().contains("ordinary-only-tail"));
+    assert!(
+        !last["messages"]
+            .to_string()
+            .contains("Only in the session index")
+    );
+    let command = &requests[1].body;
+    let policy = astra_prompts::memory_types::ORGANIZE_MEMORY_GUIDANCE;
+    let system = command["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains(policy));
+    assert!(!system.contains("Juniper") && !system.contains("Only in the session index"));
+    assert!(
+        !last["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(policy)
+    );
+    assert!(
+        command["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "user" && m["content"] == "/memory organize")
+    );
+    assert_eq!(command["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(command["tools"][0]["function"]["name"], "memory");
+    let actions = &command["tools"][0]["function"]["parameters"]["properties"]["action"]["enum"];
+    assert!(!actions.to_string().contains("forget"));
+    for request in &requests[1..4] {
+        let wire = &request.body;
+        assert_eq!(wire["tools"], command["tools"]);
+        let messages = wire["messages"].as_array().unwrap();
+        let end = through(command, "Only in the session index");
+        assert!(
+            messages.starts_with(&command["messages"].as_array().unwrap()[..=end]),
+            "organization evidence must stay stable across tool rounds"
+        );
+        let prompt = wire["messages"].to_string();
+        assert!(prompt.contains("Earlier rationale"));
+        assert!(prompt.contains("We decided on phased migration"));
+        assert!(prompt.contains("Only in the session index"));
+        assert!(!prompt.contains("ordinary-only-tail"));
+    }
+    let lookup = requests[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .unwrap();
+    assert_eq!(
+        lookup["content"], "[]",
+        "a completed lookup with zero matches needs no retry advice"
+    );
+    assert!(
+        requests[3].body["messages"]
+            .to_string()
+            .contains("saved-fixture")
+    );
+}
+
+#[tokio::test]
+async fn memory_organization_e2e_reports_an_unconfirmed_write_and_stops_follow_up_mutations() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let db = axum::Router::new().route(
+        "/v1/memories",
+        axum::routing::get(|| async { axum::Json(json!({"items":[],"next_cursor":null})) }).post({
+            let writes = writes.clone();
+            move || async move {
+                writes.fetch_add(1, Ordering::Relaxed);
+                (
+                    axum::http::StatusCode::ACCEPTED,
+                    axum::Json(json!({"status":"accepted"})),
+                )
+            }
+        }),
+    );
+    let store = |id: &str, content: &str| {
+        tool(
+            id,
+            json!({
+                "action":"remember","memory_type":"profile","content":content
+            }),
+        )
+    };
+    let mut chat = Chat::new(
+        format!("memory-pending-{}", uuid::Uuid::new_v4()),
+        db,
+        vec![
+            store("first", "Use a concise summary."),
+            store("blind-retry", "Prefer brief summaries."),
+            answer("The save could not be confirmed."),
+        ],
+    )
+    .await;
+    chat.history
+        .push(json!({"role":"user","content":"I always prefer brief summaries."}));
+    let events = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+    chat.assert_complete();
+    assert_eq!(writes.load(Ordering::Relaxed), 1);
+    assert!(events.iter().any(|event| {
+        event["type"] == "warning"
+            && event["code"] == "memory_organization_incomplete"
+            && event["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("/memory") && !m.contains("summaries"))
+    }));
+    let requests = chat.gateway.requests.lock().await;
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1].body["messages"]
+            .to_string()
+            .contains("accepted")
+    );
+    assert!(
+        requests[2].body["messages"]
+            .to_string()
+            .contains("unconfirmed")
+    );
+}

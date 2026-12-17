@@ -116,7 +116,8 @@ The model receives a bounded history view for this request. It includes up to
 6,000 characters of recent human input, 2,400 of assistant replies, 2,400 of
 compaction summaries and 280 per saved preview. These are independent ceilings,
 including per-message overhead. Tool output from older turns and detected
-sensitive material are omitted. A visible memory deletion cuts off earlier
+sensitive requests and their replies are omitted. Previous organization
+reports are excluded. A visible memory deletion cuts off earlier
 evidence. This is not a deletion ledger. A removal outside the conversation
 may leave the original fact in chat history.
 
@@ -144,8 +145,13 @@ may share a hint. The project page excludes working notes from the prompt.
 
 Both pages use one current read authorization and run in parallel under a
 shared 250 ms deadline that includes authorization. A failed page does not
-discard a valid sibling. Denial or timeout never blocks normal chat or proves
-that a preference is absent. No retry runs on later model rounds, continuation
+discard a valid sibling. Chat continues after denial or timeout. An unavailable
+page says nothing about whether a preference exists. Each page backs off
+independently after two service failures. After 30 seconds one new opening can
+probe that page with fresh authorization. If all requested pages are cooling
+down the server skips the grant lookup too. No memory content or credentials
+are cached. Account-specific denials and rate limits do not trip the shared
+circuit. Explicit commands remain available. No retry runs on later model rounds, continuation
 turns or recovery. Headless runs, delegated agents, Work, manual compaction
 and providers that suppress optional context skip this read.
 
