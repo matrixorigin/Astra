@@ -80,9 +80,19 @@ fn provider_diagnostic_distinguishes_opaque_and_filtered_fields_without_echoing_
     );
     assert_eq!(filtered["code"]["recognized"], "content_filter");
     assert_eq!(filtered["policy"], "content");
-    let conflicting =
-        inspect(json!({"type":"error","error":{"code":"cyber_policy","type":"content_filter"}}));
-    assert!(conflicting.get("policy").is_none());
+    for event in [
+        json!({"type":"error","error":{"code":"cyber_policy","type":"content_filter"}}),
+        json!({"type":"error","code":"cyber_policy","error":{"code":"content_filter"}}),
+        json!({"type":"response.failed","error":{"type":"content_filter"},"response":{"error":{"type":"cyber_policy"}}}),
+        json!({"type":"response.incomplete","response":{"error":{"code":"cyber_policy"},"incomplete_details":{"reason":"content_filter"}}}),
+    ] {
+        let diagnostic = inspect(event);
+        assert!(diagnostic.get("policy").is_none(), "{diagnostic}");
+    }
+    let consistent = inspect(
+        json!({"type":"error","code":"content_policy_violation","error":{"code":"content_filter"}}),
+    );
+    assert_eq!(consistent["policy"], "content");
     let nested =
         inspect(json!({"type":"response.failed","response":{"error":{"status_code":503}}}));
     assert_eq!(nested["event_status"], 503);

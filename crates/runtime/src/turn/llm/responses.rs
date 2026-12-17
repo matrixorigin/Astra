@@ -506,23 +506,49 @@ fn label_fingerprint(labels: &[(u8, &str)]) -> Option<u64> {
     Some(u64::from_be_bytes(mac.finalize().into_bytes()[..8].try_into().unwrap()) >> 12)
 }
 
-fn stream_rejection_diagnostics(
+fn stream_rejection_diagnostics<'a>(
     route: &LlmExecutionRoute<'_>,
     lease: Option<&astra_services::chatgpt::CredentialLease>,
     request_id: Option<&str>,
-    event: &Value,
+    event: &'a Value,
     direct_http: bool,
 ) -> ProviderStreamDiagnostic {
+    let response = &event["response"];
+    let incomplete_reason =
+        (event["type"] == "response.incomplete").then(|| &response["incomplete_details"]["reason"]);
+    let codes = [
+        &response["error"]["code"],
+        &event["error"]["code"],
+        &event["code"],
+    ];
+    // The top-level type describes the event, never the provider error.
+    let types = [&response["error"]["type"], &event["error"]["type"]];
+    let code = codes
+        .into_iter()
+        .find(|v| !v.is_null())
+        .or_else(|| incomplete_reason.filter(|v| *v == "content_filter"));
+    let error_type = types.into_iter().find(|v| !v.is_null());
+
+    // Projection preserves field precedence. A policy explanation also needs
+    // agreement from all other policy labels, even ones hidden by redaction.
+    let policy_of = |v: &Value| v.as_str().and_then(ProviderPolicy::from_label);
+    let policy = code
+        .and_then(policy_of)
+        .or_else(|| error_type.and_then(policy_of))
+        .filter(|candidate| {
+            codes
+                .into_iter()
+                .chain(types)
+                .chain(incomplete_reason)
+                .filter_map(policy_of)
+                .all(|other| other == *candidate)
+        });
+
     let project = provider_diagnostic_projector(route, lease.map(|l| l.bearer()));
     let mut opaque = Vec::new();
-    let mut policies = [None; 2];
-    let mut field = |index, paths: &[&str]| {
+    let mut field = |index, raw: Option<&'a Value>| {
         use ProviderFieldState::*;
-        let Some(raw) = paths
-            .iter()
-            .filter_map(|p| event.pointer(p))
-            .find(|v| !v.is_null())
-        else {
+        let Some(raw) = raw else {
             return Missing;
         };
         let Some(text) = raw.as_str().filter(|s| !s.trim().is_empty()) else {
@@ -541,31 +567,16 @@ fn stream_rejection_diagnostics(
             }
             return Unrecognized;
         };
-        policies[index as usize] = ProviderPolicy::from_label(label);
         match project(label, 128) {
             Some(safe) if safe == label => Recognized(safe),
             _ => Filtered,
         }
     };
-    let mut code = field(0, &["/response/error/code", "/error/code", "/code"]);
-    if code == ProviderFieldState::Missing
-        && event["type"] == "response.incomplete"
-        && event
-            .pointer("/response/incomplete_details/reason")
-            .is_some_and(|v| v == "content_filter")
-    {
-        code = field(0, &["/response/incomplete_details/reason"]);
-    }
-    // The top-level type describes the event, never the provider error.
-    let error_type = field(1, &["/response/error/type", "/error/type"]);
     let event_status = stream_error_status(event);
     let diagnostics = ProviderStreamDiagnostic {
-        code,
-        error_type,
-        policy: match policies {
-            [Some(a), Some(b)] if a != b => None,
-            [code, kind] => code.or(kind),
-        },
+        code: field(0, code),
+        error_type: field(1, error_type),
+        policy,
         event_status,
         fingerprint: label_fingerprint(&opaque),
     };

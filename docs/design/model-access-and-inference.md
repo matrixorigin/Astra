@@ -116,10 +116,12 @@ type `error` is never a diagnosis. Recognized cybersecurity and content policy
 labels give the CLI and run inspection a specific reason for the refusal.
 The decoder records an unambiguous classification in the optional
 `provider_diagnostic.policy` field (`cybersecurity` or `content`) before
-filtering the labels. Live errors and terminal replay use the same field
-for display only. Credential filtering can hide a label without changing the
-recovery decision or the fixed refusal explanation. Provider prose never
-determines that classification or triggers a retry.
+filtering the labels. Conflicting policy categories across top-level and
+nested codes, error types or the incomplete reason suppress this explanation.
+Live errors and terminal replay use the field for display only. Credential
+filtering can hide a label without changing the recovery decision or the
+fixed refusal explanation. Provider prose never determines that
+classification or triggers a retry.
 
 A direct HTTP 200 Responses `error` with an explicit `cyber_policy` code and
 no conflicting details may use the existing single recovery allowance after

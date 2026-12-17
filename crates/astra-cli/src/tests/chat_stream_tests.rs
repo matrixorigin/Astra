@@ -649,6 +649,13 @@ async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
             json!({"code":"missing","error_type":"unrecognized"}),
             MissingRecoveryEvidence,
         ),
+        // A selected machine label can survive conflicting upstream evidence.
+        // Only the explicit policy field authorizes a specific explanation.
+        (
+            None,
+            json!({"code":{"recognized":"cyber_policy"},"error_type":"missing"}),
+            MissingRecoveryEvidence,
+        ),
         (
             Some("cybersecurity"),
             json!({"code":"filtered","error_type":"filtered","policy":"cybersecurity"}),
@@ -749,7 +756,15 @@ async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
                 assert!(!message.contains("switch with /model"));
                 assert!(!message.contains("gave no reason") && !details.contains("gave no reason"));
             } else {
-                assert!(message.contains("gave no reason"));
+                assert!(
+                    message.starts_with("The provider opened the stream, then returned an error."),
+                    "{message}"
+                );
+                assert!(!details.contains("cybersecurity policy"));
+                assert_eq!(
+                    message.contains("gave no reason"),
+                    diagnostic["code"] == "missing"
+                );
             }
             let metadata = failure.partial.error_metadata.expect("provider evidence");
             assert_eq!(metadata["provider_http_status"], 200);
