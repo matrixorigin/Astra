@@ -27488,6 +27488,58 @@ mod tests {
     }
 
     #[test]
+    fn resident_memory_wire_keeps_optional_arguments_and_validates_shared_constraints() {
+        let surface = crate::tool_registry::surface::ToolSurface::build(
+            astra_tools::schemas::all_tool_schemas(),
+            &astra_config::ToolSurfaceConfig::default(),
+            &[],
+        );
+        let mut wire = surface
+            .always_load_schemas()
+            .into_iter()
+            .find(|tool| tool["function"]["name"] == "memory")
+            .unwrap();
+        strip_internal_schema_extensions(&mut wire);
+        let parameters = &wire["function"]["parameters"];
+        assert_eq!(parameters["additionalProperties"], false);
+        let branches = parameters["oneOf"].as_array().unwrap();
+        assert_eq!(branches.len(), 4);
+        for branch in branches {
+            assert_eq!(
+                branch["properties"]["memory_type"],
+                json!({"type":"string"})
+            );
+            assert_eq!(branch["additionalProperties"], false);
+        }
+        let valid = |args: Value| {
+            astra_tools::schemas::validate_tool_arguments_against_schema("memory", &args, &wire)
+                .is_ok()
+        };
+        assert!(valid(
+            json!({"action":"recall","query":"format","memory_type":"profile","scope":"all"})
+        ));
+        assert!(valid(
+            json!({"action":"expand","memory_id":"entry","view":"full"})
+        ));
+        assert!(valid(
+            json!({"action":"profile","cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
+        ));
+        assert!(valid(
+            json!({"action":"remember","content":"Use bullets.","memory_type":"profile","project":"notes"})
+        ));
+        assert!(!valid(json!({"action":"recall"})));
+        assert!(!valid(json!({"action":"expand"})));
+        assert!(!valid(json!({"action":"profile","cursor":"entry"})));
+        assert!(!valid(
+            json!({"action":"remember","content":"Use bullets.","memory_type":"other"})
+        ));
+        assert!(!valid(
+            json!({"action":"remember","content":"Use bullets.","trust_tier":"user"})
+        ));
+        assert!(!valid(json!({"action":"forget","memory_id":"entry"})));
+    }
+
+    #[test]
     fn resident_agent_wire_exposes_wait_and_keeps_spawn_required_fields() {
         let surface = crate::tool_registry::surface::ToolSurface::build(
             astra_tools::schemas::all_tool_schemas(),

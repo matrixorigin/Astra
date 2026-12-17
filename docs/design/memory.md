@@ -88,12 +88,21 @@ Session creation, turn completion, switching, close and CLI exit do not extract,
 consolidate or clean up memories. There is no per-session extraction timer,
 background extraction queue or discovery scan.
 
-When the deferred catalog includes `memory` and has room after listing
-the tools, its session-stable footer carries the same short reminder as
-the selected and pinned tool. It asks for explicit lasting preferences and
-decisions, excluding one-off instructions and inferred traits. It starts no
-retrieval or write. A model can decide to use the tool while working.
-If the catalog is full, the reminder yields to tool names.
+When memory is enabled and admitted, the model can directly call `recall`,
+`expand`, `profile`, or `remember` on its first request. Use available context
+first. An opening excerpt has an ID for reading missing detail. An explicit
+save or lookup can return its receipt on the next model request without a
+separate tool discovery round. No call is required on ordinary turns.
+The same compact tool definition stays visible after an empty or unavailable
+opening read. It grants no additional read or write permissions. A server
+without a memory binding offers neither the direct tool nor its full contract.
+Checking the binding makes no network or authorization request.
+
+For edits, deletion or advanced fields, select the full `memory` contract with
+`tool_search` and use `invoke_tool`. An explicit `-memory` in
+`tool_surface.pinned_tools` defers the entire tool. In that case the catalog
+includes a short cue if space permits. Disabling memory removes the tool from
+both paths.
 
 ### Organizing the current conversation
 
@@ -406,9 +415,7 @@ Memory is not training data by default. Learning artifacts require consent, reda
 
 A memory retention request alone does not establish a durable Work task. A turn
 that prohibits tools must not create Work through automatic admission. Ordinary
-conversation-only acknowledgment needs no lookup or storage caveat. The compact
-resident memory surface supports remember, recall, profile and expand. Select
-the full memory contract and use its invocation carrier for forget or update.
+conversation-only acknowledgment needs no lookup or storage caveat.
 
 ## MOI request identity bridge
 

@@ -272,13 +272,9 @@ fn resident_bash_exposes_interactive_controls_only_when_provider_supplies_them()
                 .is_ok(),
             enabled
         );
-        assert_eq!(
-            bash["function"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("task_input"),
-            enabled
-        );
+        for control in ["task_input", "task_output"] {
+            assert_eq!(bash.to_string().contains(control), enabled);
+        }
     }
 }
 
@@ -410,6 +406,7 @@ fn default_surface_keeps_small_primitives_and_defers_complex_workflows() {
         "read_file",
         "write_file",
         "agent",
+        "memory",
     ] {
         assert!(
             always_load.contains(name),
@@ -418,7 +415,6 @@ fn default_surface_keeps_small_primitives_and_defers_complex_workflows() {
     }
     for name in [
         "agent_fanout",
-        "memory",
         "reflect",
         "notify",
         "glob",
@@ -577,13 +573,7 @@ fn resident_settlement_schema_accepts_typed_direct_input_and_rejects_stale_shape
 fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
     let mut catalog = catalog_schemas();
     astra_tools::schemas::hide_shell_task_controls(&mut catalog);
-    let surface = ToolSurface::build(
-        catalog,
-        &ToolSurfaceConfig {
-            pinned_tools: vec!["memory".into()],
-        },
-        &[],
-    );
+    let surface = ToolSurface::build(catalog, &ToolSurfaceConfig::default(), &[]);
     let resident = surface.always_load_schemas();
     let limit =
         &find(&resident, "agent")["function"]["parameters"]["properties"]["max_output_tokens"];
@@ -597,12 +587,20 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
         .as_str()
         .expect("resident agent description");
     assert!(agent_description.contains("Auto results"));
-    assert!(agent_description.starts_with(astra_tools::agent_parent_scope_guidance!()));
-    assert_eq!(
-        find(&resident, "agent")["function"]["parameters"]["properties"]["description"]["description"],
-        "Short task label."
-    );
+    // Parent scope is already supplied once in the system message.
+    assert!(!agent_description.contains(astra_tools::agent_parent_scope_guidance!()));
     let full = catalog_schemas();
+    let fields = &find(&resident, "agent")["function"]["parameters"]["properties"];
+    for field in ["description", "prompt", "execution"] {
+        let canonical = &find(&full, "agent")["function"]["parameters"]["properties"][field];
+        assert_eq!(fields[field], without_descriptions(canonical.clone()));
+    }
+    assert!(
+        fields["message_type"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("text only")
+    );
     let policy =
         &find(&full, "agent")["function"]["parameters"]["properties"]["requested_model_policy"];
     assert_eq!(
@@ -624,10 +622,6 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
             .as_str()
             .unwrap()
             .contains("User scope only")
-    );
-    assert_eq!(
-        find(&resident, "agent")["function"]["parameters"]["properties"]["prompt"]["description"],
-        find(&full, "agent")["function"]["parameters"]["properties"]["prompt"]["x-astra-discovery-summary"]
     );
     let summary = find(&full, "introspect")["function"]["parameters"]["x-astra-discovery-summary"]
         .as_str()
@@ -828,9 +822,10 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
             .is_some()
     );
     let full_agent = find(&full, "agent");
-    let child_brief = agent["function"]["parameters"]["properties"]["prompt"]["description"]
+    let selected = astra_tools::tool_search::tool_selection_contract(full_agent).unwrap();
+    let child_brief = selected["parameters"]["properties"]["prompt"]["description"]
         .as_str()
-        .expect("resident child brief guidance");
+        .expect("selected child brief guidance");
     assert!(child_brief.contains("Exact output"));
     assert!(child_brief.contains("parent") && child_brief.contains("model/status receipts"));
     assert!(
@@ -1115,12 +1110,22 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     let selected =
         astra_tools::tool_search::tool_selection_contract(find(&full, "memory")).unwrap();
     assert_eq!(selected["description"], cue);
-    assert_eq!(description.matches(cue).count(), 1);
+    assert!(
+        !selected["description"]
+            .as_str()
+            .unwrap()
+            .contains("select:memory")
+    );
+    assert_eq!(
+        find(&resident, "memory")["function"]["parameters"]["properties"]["scope"]["description"],
+        "Recall only."
+    );
     for guidance in [
-        "profile",
-        "expand",
-        "scope is recall-only",
-        "Current instructions and verified facts win",
+        "adds only",
+        "memory_type=profile",
+        "Expand by ID",
+        "Update/forget",
+        "select:memory",
         "Never store secrets",
     ] {
         assert!(description.contains(guidance), "missing {guidance}");
@@ -2001,7 +2006,9 @@ fn deferred_manifest_is_absent_when_every_tool_is_visible() {
 
 #[test]
 fn deferred_entries_are_name_plus_short_desc_capped() {
-    let cfg = ToolSurfaceConfig::default();
+    let cfg = ToolSurfaceConfig {
+        pinned_tools: vec!["-memory".into()],
+    };
     let surface = ToolSurface::build(catalog_schemas(), &cfg, &[]);
 
     for entry in surface.deferred() {

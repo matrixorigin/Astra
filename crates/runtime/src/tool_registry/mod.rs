@@ -78,7 +78,7 @@ mod tests {
         assert!(always_load.contains(&"read_file"));
         assert!(always_load.contains(&"str_replace"));
         assert!(always_load.contains(&"list_dir"));
-        assert!(!always_load.contains(&"memory"));
+        assert!(always_load.contains(&"memory"));
         assert!(
             always_load.contains(&"write_file"),
             "write_file completes the read/edit/write triad"
@@ -112,24 +112,6 @@ mod tests {
     }
 
     // ── Tool surface contract ──
-
-    #[test]
-    fn utility_operations_remain_available_without_taxing_every_request() {
-        let surface = surface::ToolSurface::build(
-            astra_tools::schemas::all_tool_schemas(),
-            &astra_config::ToolSurfaceConfig::default(),
-            &[],
-        );
-        for name in ["memory", "reflect", "notify"] {
-            assert!(surface.deferred().iter().any(|entry| entry.name == name));
-            let selected: Value = serde_json::from_str(&astra_tools::tool_search::tool_search(
-                &astra_tools::schemas::all_tool_schemas(),
-                &json!({"query":format!("select:{name}")}),
-            ))
-            .unwrap();
-            assert_eq!(selected["matches"][0]["name"], name);
-        }
-    }
 
     #[test]
     fn typed_code_task_leaves_lsp_deferred() {

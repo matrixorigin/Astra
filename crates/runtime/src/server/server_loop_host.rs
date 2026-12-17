@@ -8815,10 +8815,18 @@ impl ServerAgenticLoopHost {
         }
 
         let requires = astra_turn_core::tool::registry::meta::tool_meta(name)?.requires;
+        // A configured port can be temporarily unavailable. Only the
+        // binding affects the prompt. Check grants and health on use.
+        if requires.contains(&Capability::MemoryService) && self.memoria_client.is_none() {
+            return Some(false);
+        }
         let needs_dynamic_binding = requires.iter().any(|capability| {
             matches!(
                 capability,
-                Capability::ReflectService | Capability::WorkPlanning | Capability::WorkLifecycle
+                Capability::MemoryService
+                    | Capability::ReflectService
+                    | Capability::WorkPlanning
+                    | Capability::WorkLifecycle
             )
         });
         if !needs_dynamic_binding {
@@ -24673,15 +24681,27 @@ mod tests {
                 messages.contains("Persistent memory is disabled"),
                 index == 2
             );
-            let cue = astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION;
-            // This must be visible before tool selection, even with no saved
-            // profile or when the optional opening read fails.
-            assert_eq!(
-                messages.matches(cue).count(),
-                usize::from(index != 2),
-                "request {index}"
-            );
-            assert!(!requests[index].body["tools"].to_string().contains(cue));
+            let cue = astra_prompts::memory_types::RESIDENT_MEMORY_DESCRIPTION;
+            let tools = &requests[index].body["tools"];
+            let memory = tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["function"]["name"] == "memory");
+            assert!(!messages.contains(astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION));
+            assert_eq!(memory.is_some(), index != 2, "request {index}");
+            if let Some(memory) = memory {
+                assert_eq!(memory["function"]["description"], cue);
+                assert_eq!(
+                    memory["function"]["parameters"]["properties"]["action"]["enum"],
+                    json!(["remember", "recall", "expand", "profile"])
+                );
+                assert_eq!(
+                    tools, &requests[0].body["tools"],
+                    "a failed or empty opening read must not change the tool prefix"
+                );
+                assert!(messages.contains("Current requests take precedence"));
+            }
             assert_eq!(
                 messages.contains(&format!("Saved preference: {PREFERENCE}")),
                 index == 0
@@ -35440,7 +35460,7 @@ mod tests {
             .build();
 
         let names = schema_names(&host.tool_schemas);
-        for expected in ["bash", "read_file", "tool_search"] {
+        for expected in ["bash", "read_file", "tool_search", "memory"] {
             assert!(
                 names.contains(expected),
                 "{expected} should be visible in the composed server+edge surface: {names:?}"
@@ -35451,7 +35471,7 @@ mod tests {
             );
         }
         let deferred = schema_names(&host.deferred_tool_schemas);
-        for expected in ["session", "web_search", "memory", "notify"] {
+        for expected in ["session", "web_search", "notify"] {
             assert!(
                 deferred.contains(expected),
                 "{expected} should remain available through deferred discovery: {deferred:?}"
@@ -37537,8 +37557,9 @@ mod tests {
             "{visible} should remain visible because it runs on the server"
         );
         assert!(
-            schema_names(&host.deferred_tool_schemas).contains("memory"),
-            "memory remains server-owned but deferred while the edge is offline"
+            names.contains("memory")
+                && schema_names(&host.deferred_tool_schemas).contains("memory"),
+            "server memory remains available for direct calls and selection while the edge is offline"
         );
         let deferred_names = schema_names(&host.deferred_tool_schemas);
         assert!(
@@ -52408,6 +52429,11 @@ mod tests {
 
         let visible = host.visible_turn_tools(&mut state);
         let names = astra_turn_core::tool::schema::tool_names_from_schemas(&visible);
+        assert!(raw_names.contains("memory"));
+        assert!(!names.contains("memory"));
+        assert!(
+            !schema_names(&host.current_deferred_tool_contract_schemas(&state)).contains("memory")
+        );
         assert!(
             !names.contains("reflect"),
             "executor readiness must not widen the default wire surface: {names:?}"

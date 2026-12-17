@@ -1389,7 +1389,7 @@ fn start_work_schema() -> Value {
             "parameters": {
                 "type": "object",
                 "additionalProperties": false,
-                "x-astra-discovery-summary": "Explicit multi-outcome Work: before exploration; one start. N known outcomes=N tasks incl.dependents; omit later choices. activation=start: execute initial_task directly.",
+                "x-astra-discovery-summary": "Work: one start before exploration. N known outcomes=N tasks. On start execute initial_task directly.",
                 "properties": {
                     "goal": {
                         "type": "string",
@@ -1440,7 +1440,7 @@ fn run_next_work_item_schema() -> Value {
             "parameters": {
                 "type": "object",
                 "additionalProperties": false,
-                "x-astra-discovery-summary": "Select if unassigned; initial_task/next_task execute directly.",
+                "x-astra-discovery-summary": "If unassigned. Execute next_task directly.",
                 "properties": {}
             }
         }
@@ -1456,7 +1456,7 @@ fn settle_work_item_schema() -> Value {
             "parameters": {
                 "type": "object",
                 "additionalProperties": false,
-                "x-astra-discovery-summary": "delivered needs current-attempt successful expected_result evidence, not unbound/prior/control. Else blocked/failed. Execute next_task directly; no child wait.",
+                "x-astra-discovery-summary": "Require current-attempt success, not unbound/prior/control. Else blocked/failed. Execute next_task directly.",
                 "properties": {
                     "outcome": {"type": "string", "enum": ["delivered", "blocked", "failed"]},
                     "summary": {"type": "string", "minLength": 1, "maxLength": 8192},
@@ -1973,7 +1973,7 @@ macro_rules! heap_schema_vec {
 const CHILD_INITIAL_TURNS_DESCRIPTION: &str = "Optional initial execution-slice hint, not a total round limit. The slice may renew; when complexity is also present, the smaller initial slice wins.";
 
 fn child_output_limit_schema() -> Value {
-    let guidance = "First-request cap including reasoning. Omit unless explicitly requested. Native children reject caps.";
+    let guidance = "First-request cap including reasoning. Explicit requests only. No native caps.";
     json!({
         "type": "integer",
         "minimum": 1,
@@ -2071,7 +2071,7 @@ fn collaborator_identity_schema() -> Value {
 fn fanout_reasoning_schema() -> Value {
     json!({
         "description": "Optional user-requested reasoning override. Effort uses mode=adaptive with effort=low|medium|high|max; native xhigh uses max. Token budgets use mode=enabled with budget_tokens, never effort. Omit to inherit thinking for the same Offering; different Offerings use their own defaults. Apply only to children covered by the user's request.",
-        "x-astra-discovery-summary": "User scope only; inherit same Offering/default otherwise. mode=adaptive+effort=low|medium|high|max(xhigh=max); mode=enabled+budget_tokens.",
+        "x-astra-discovery-summary": "User scope only. mode=adaptive+effort=low|medium|high|max (xhigh=max) or mode=enabled+budget_tokens.",
         "type": "object",
         "required": ["mode"],
         "oneOf": [
@@ -2183,7 +2183,7 @@ fn agent_parameters_schema() -> Value {
             "tool_outcomes": child_tool_outcomes_schema(),
             "to": {"type": "string", "description": "REQUIRED for action='send_message'. Active child/peer agent_id, related exact run_id within the current delegation boundary, 'parent', or '*' for broadcast."},
             "message": {"type":"string", "minLength":1, "maxLength":3000, "description": "REQUIRED for action='send_message'. Concise coordination text; not an object or array. Share an artifact for larger content."},
-            "message_type": {"type": "string", "enum": ["text","question","answer","instruction","progress","result","shutdown_request","shutdown_response"], "description": "Default text. Provider-owned native stages accept text guidance, not structured requests such as question or shutdown_request. Shutdown is cooperative messaging, not runtime cancellation; queued never proves the recipient stopped. Hard cancellation belongs to the authenticated run/session control.", "x-astra-discovery-summary": "Astra: question/answer/text; answers need request_id. Provider-owned: text only."},
+            "message_type": {"type": "string", "enum": ["text","question","answer","instruction","progress","result","shutdown_request","shutdown_response"], "description": "Default text. Provider-owned native stages accept text guidance, not structured requests such as question or shutdown_request. Shutdown is cooperative messaging, not runtime cancellation; queued never proves the recipient stopped. Hard cancellation belongs to the authenticated run/session control.", "x-astra-discovery-summary": "Provider-owned: text only."},
             "request_id": {"type": "string", "description": "Exact incoming question ID; required with message_type=answer. Optional correlation id for other follow-ups."}
         },
         "required": ["action"],
@@ -2245,8 +2245,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                     "properties": {
                         "command": {"type": "string", "description": BASH_COMMAND_GUIDANCE},
                         "description": {"type":"string","maxLength":512,"description":"Optional short task label for the user; execution still uses command exactly."},
-                        "yield_time_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Wait this long before returning a running task's id; 0 yields immediately. When omitted, wait for completion unless stdin is open, the wait is released, or another run needs the executor. Requires a retained shell task owner. This is not a process timeout.","x-astra-discovery-summary":"Wait before returning a running task id; 0 yields immediately. A shared executor may yield to another run. This is not a process timeout."},
-                        "stdin": {"type":"boolean","default":false,"description":"Keep an input pipe open for targeted task_input calls; when yield_time_ms is omitted, return the task id immediately. Requires a retained shell task owner. Defaults to closed stdin; does not allocate a PTY.","x-astra-discovery-summary":"Keep stdin open for task_input and return a task id; this is not a PTY."},
+                        "yield_time_ms": {"type":"integer","minimum":0,"maximum":30000,"description":"Wait this long before returning a running task's id; 0 yields immediately. When omitted, wait for completion unless stdin is open, the wait is released, or another run needs the executor. Requires a retained shell task owner. This is not a process timeout.","x-astra-discovery-summary":"Yield a task ID by then (0 now). Not a process timeout."},
+                        "stdin": {"type":"boolean","default":false,"description":"Keep an input pipe open for targeted task_input calls; when yield_time_ms is omitted, return the task id immediately. Requires a retained shell task owner. Defaults to closed stdin; does not allocate a PTY.","x-astra-discovery-summary":"Enable task_input, no PTY. Read via task_output."},
                         "workdir": {"type": "string", "minLength": 1, "description": "Existing execution directory for this call only; defaults to the selected workspace and does not change it. Local absolute paths may use existing sandbox grants; restrictive relative paths stay inside the workspace. Generic Server execution stays workspace-only. Directory selection never adds permission. Executors without pinned-directory support reject unsupported directories."},
                     "timeout": {"type": "number", "default": crate::shell_ops::DEFAULT_BASH_TIMEOUT_SECS, "description": "Outer execution timeout in seconds. Omit for the command default or use 120 for two minutes. Only yield_time_ms uses milliseconds. A `timeout` inside the command does not extend Astra's outer timeout."},
                         "force": {"type": "boolean", "description": "Bypass the per-session identical-command cache."},
@@ -2870,7 +2870,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                 "description": "Read bounded runtime observations or an identified artifact; use model_catalog for Chat models. Live queries default to facet=overview and depth=summary; use depth=hint for quick checks, diagnostic detail only for a concrete gap or requested deep audit. Exact historical execution evidence comes from Server Explain: explain={target:previous} selects the most recently admitted prior root in the active session, excluding the current root; target=run requires run_id and identifies that exact run. Make ONE Explain query per selected historical run for combined bounded model, tool, outcome, usage and trace evidence. Omit live topic/facet/horizon/source_policy/include_context/question fields: they do not subdivide Explain evidence, so never fan out live facets for the same historical run. Ordinary runs return bounded durable projections; Explain captures return summaries and detail handles. On follow-up questions about the same /explain report, reuse its run_id or handle. Read a known Explain handle with depth=summary for structured facts, or page it only for a concrete evidence gap or requested deep audit. Never substitute an older capture for unavailable evidence. CLI/Edge Explain selectors are unsupported. For session-level prior causality, use reflect. Live horizons are not historical truth; combine live and historical queries only when current state is requested or a concrete gap requires it. Do not repeat diagnostics without new state: a cached repeat adds no evidence. URNs such as urn:astra:observation:* are citations, not artifact handles; use artifact://session/tool-result/<opaque_token> for artifacts.",
                 "parameters": {
                     "type": "object",
-                    "x-astra-discovery-summary": "History: explain={\"target\":\"previous\"} (or run+run_id). ONE query/run; live facet is not history.",
+                    "x-astra-discovery-summary": "History: explain={\"target\":\"previous\"} or run + run_id. Once/run.",
                     "properties": {
                         "topic": {"type": "string", "enum": ["overview","runtime","execution","knowledge"], "description": "Area: runtime is default; execution covers errors/trace, knowledge covers context artifacts."},
                         "facet": {"type": "string", "enum": ["session","overview","recent","errors","trace","volatile","stall","noise","cache"], "description": "Live runtime observation facet."},
@@ -2881,7 +2881,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "include_context": {"type": "boolean", "description": "Include available observed prompt/context facts."},
                         "format": {"type": "string", "enum": ["text","json"], "description": "Output format; default text."},
                         "artifact": {"type": "string", "description": "Opaque history, tool-result or Explain handle. Page with offset/max_bytes."},
-                        "find": {"type":"string", "minLength":1, "maxLength":256, "x-astra-discovery-summary":"Tool-result or context-history artifact only. Find literal from offset (1–256 bytes). Omit to page onward."},
+                        "find": {"type":"string", "minLength":1, "maxLength":256, "x-astra-discovery-summary":"Literal from offset in tool-result or context-history artifact only (1–256 bytes)."},
                         "explain": {
                             "type": "object",
                             "properties": {

@@ -34,7 +34,7 @@ use std::sync::LazyLock;
 /// Maximum compact-JSON bytes for the built-in default T1 schema set.
 ///
 /// This is a regression budget, not a runtime truncation rule. Config-pinned
-/// tools may intentionally exceed it. The default must remain below 9 KiB:
+/// tools may intentionally exceed it. The default must remain within 10 KiB:
 /// it is the cacheable prefix sent on every agentic provider request, not a
 /// general catalog. Deferred discovery keeps the complete capability catalog
 /// reachable without quietly turning that repeated prefix back into a second
@@ -439,10 +439,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "message_type",
                 "request_id",
             ][..],
-            concat!(
-                astra_tools::agent_parent_scope_guidance!(),
-                " Auto results; wait gets messages; answers need request_id. collaborator_id: provider-owned only. Child tool outcomes: tool_search select:agent."
-            ),
+            "Auto results. Wait for messages. Child tool outcomes: tool_search select:agent.",
         ),
         "introspect" => (
             &[
@@ -478,7 +475,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "cursor",
                 "view",
             ][..],
-            "scope is recall-only. Browse profile (cursor=next_cursor), expand by memory_id. Use profile for preferences, semantic for scoped decisions, working for session notes. Select full memory to update or forget. Current instructions and verified facts win.",
+            astra_prompts::memory_types::RESIDENT_MEMORY_DESCRIPTION,
         ),
         "read_file" => (&["path", "start_line", "end_line", "outline"][..], "Read."),
         "list_dir" => (&["path", "depth"][..], "List."),
@@ -531,14 +528,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         _ => return schema,
     };
 
-    let description = if name == "memory" {
-        format!(
-            "{} {description}",
-            astra_prompts::memory_types::MEMORY_TOOL_DESCRIPTION
-        )
-    } else {
-        description.to_owned()
-    };
+    let description = description.to_owned();
     let Some(parameters) = function
         .get_mut("parameters")
         .and_then(Value::as_object_mut)
@@ -638,12 +628,18 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         }
         question_items.insert("additionalProperties".to_string(), Value::Bool(false));
     }
-    for property in properties.values_mut() {
+    for (field, property) in properties.iter_mut() {
         astra_tools::tool_search::compact_parameter_descriptions(property, true);
+        // These selection hints repeat the resident instructions or action
+        // constraints. Keep them in the full catalog for explicit discovery.
+        if matches!(
+            (name, field.as_str()),
+            ("agent", "description" | "prompt" | "execution") | ("memory", "memory_type")
+        ) && let Some(obj) = property.as_object_mut()
+        {
+            obj.remove("description");
+        }
     }
-    let interactive_shell = name == "bash"
-        && properties.contains_key("stdin")
-        && properties.contains_key("yield_time_ms");
     // A managed edge Bash schema is a real executable contract, not a rare
     // catalog-only option: without these fields the model cannot keep a
     // service alive across calls. Preserve the small lifecycle shape when the
@@ -669,11 +665,6 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 Value::String("Maximum managed service lifetime in seconds.".to_string());
         }
     }
-    let description = if interactive_shell {
-        format!("{description} stdin=true enables task_input; task_output observes running tasks.")
-    } else {
-        description
-    };
     function.insert(
         "description".to_string(),
         Value::String(if managed_background {

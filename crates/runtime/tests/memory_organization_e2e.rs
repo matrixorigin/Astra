@@ -26,8 +26,12 @@ fn response(message: Value) -> ProviderResponse {
 }
 
 fn tool(id: &str, args: Value) -> ProviderResponse {
+    call(id, "memory", args)
+}
+
+fn call(id: &str, name: &str, args: Value) -> ProviderResponse {
     response(json!({"role":"assistant","tool_calls":[{
-        "id":id,"type":"function","function":{"name":"memory","arguments":args.to_string()}
+        "id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
     }]}))
 }
 
@@ -141,9 +145,141 @@ fn tool_output<'a>(request: &'a Value, id: &str) -> &'a str {
         .unwrap()
 }
 
+/// An ordinary question needs no discovery round, including when Memoria fails.
+/// Check both the HTTP operation and the receipt sent back to the model.
+#[tokio::test]
+async fn memory_e2e_first_call_reaches_memoria_without_discovery_or_hidden_model_rounds() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let db = axum::Router::new()
+        .route(
+            "/v1/memories/retrieve",
+            axum::routing::post({
+                let reads = reads.clone();
+                move |axum::Json(body): axum::Json<Value>| async move {
+                    assert_eq!(body["memory_types"], json!(["profile"]));
+                    if reads.fetch_add(1, Ordering::Relaxed) > 0 {
+                        return Err((
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            "private backend detail",
+                        ));
+                    }
+                    assert_eq!(body["query"], "release notes");
+                    Ok(axum::Json(json!([{
+                        "memory_id":"saved-format","user_id":"provider-fixture-user",
+                        "memory_type":"profile","content":"End with a migration checklist."
+                    }])))
+                }
+            }),
+        )
+        .route(
+            "/v1/memories",
+            axum::routing::post({
+                let writes = writes.clone();
+                move |axum::Json(body): axum::Json<Value>| async move {
+                    writes.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(body["memory_type"], "profile");
+                    assert_eq!(body["content"], "Use short headings.");
+                    axum::Json(json!({"memory_id":"heading-preference"}))
+                }
+            }),
+        );
+    let mut chat = Chat::new(
+        format!("memory-direct-{}", uuid::Uuid::new_v4()),
+        db,
+        vec![
+            tool("recall", json!({"action":"recall","memory_type":"profile","query":"release notes"})),
+            answer("A migration checklist."),
+            tool("save", json!({"action":"remember","memory_type":"profile","content":"Use short headings."})),
+            answer("Saved."),
+            tool("unavailable", json!({"action":"recall","memory_type":"profile","query":"sign-off"})),
+            answer("I could not check your saved sign-off."),
+            answer("Seven."),
+        ],
+    ).await;
+    for question in [
+        "How do I like to end release notes?",
+        "Remember that I prefer short headings.",
+        "Look up my saved sign-off.",
+        "What is three plus four?",
+    ] {
+        chat.send(question).await.unwrap();
+    }
+    chat.assert_complete();
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+    assert_eq!(writes.load(Ordering::Relaxed), 1);
+    let requests = chat.gateway.requests.lock().await;
+    assert_eq!(requests.len(), 2 + 2 + 2 + 1);
+    let tools = &requests[0].body["tools"];
+    assert!(
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "memory")
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.body["tools"] == *tools)
+    );
+    assert!(tool_output(&requests[1].body, "recall").contains("migration checklist"));
+    assert!(tool_output(&requests[3].body, "save").contains("heading-preference"));
+    let outage = tool_output(&requests[5].body, "unavailable");
+    assert!(outage.contains("memory_service_failure"), "{outage}");
+    assert!(!outage.contains("private backend detail"));
+}
+
+#[tokio::test]
+async fn memory_e2e_correction_needs_selection_and_writes_once_through_the_full_contract() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let captured = writes.clone();
+    let db = axum::Router::new()
+        .route(
+            "/v1/snapshots",
+            axum::routing::post(|| async { axum::http::StatusCode::CREATED }),
+        )
+        .route(
+            "/v1/memories/first/correct",
+            axum::routing::put(move |axum::Json(body): axum::Json<Value>| async move {
+                captured.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(body["new_content"], "Use sentence case.");
+                axum::Json(json!({"memory_id":"corrected-note"}))
+            }),
+        );
+    let correction = json!({"action":"update","memory_id":"first","content":"Use sentence case.","reason":"User correction"});
+    let mut chat = Chat::new(
+        format!("memory-correction-{}", uuid::Uuid::new_v4()),
+        db,
+        vec![
+            tool("unselected", correction.clone()),
+            call("select", "tool_search", json!({"query":"select:memory"})),
+            call(
+                "apply",
+                "invoke_tool",
+                json!({"name":"memory","arguments":correction}),
+            ),
+            answer("Corrected."),
+        ],
+    )
+    .await;
+    chat.send("Correct saved note first to use sentence case.")
+        .await
+        .unwrap();
+    chat.assert_complete();
+    let requests = chat.gateway.requests.lock().await;
+    assert_eq!(requests.len(), 4);
+    assert!(!tool_output(&requests[1].body, "unselected").contains("corrected-note"));
+    assert!(tool_output(&requests[2].body, "select").contains("update"));
+    let receipt = tool_output(&requests[3].body, "apply");
+    assert!(receipt.contains("corrected-note"), "{receipt}");
+    assert_eq!(writes.load(Ordering::Relaxed), 1);
+    assert_eq!(requests[0].body["tools"], requests[3].body["tools"]);
+}
+
 /// Exercise the live tool ledger, HTTP transport, provider wire and next
 /// ordinary request. Merely comparing prompt templates misses both leakage
-/// into durable history and an unusable deferred tool.
+/// into durable history and an unusable memory tool.
 #[tokio::test]
 async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_chat_prefix() {
     let session = format!("memory-cache-{}", uuid::Uuid::new_v4());

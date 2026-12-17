@@ -1,8 +1,8 @@
 //! Tool-surface contract tests: `tool_search` is the first-class always_load
 //! activation primitive. Selection returns a contract for `invoke_tool` without
 //! adding deferred schemas to the resident provider prefix or granting access.
-//! `introspect` stays eager for artifact recovery; `memory`, `reflect`, and
-//! `notify` remain discoverable through the same selection protocol.
+//! Ordinary memory and artifact recovery calls are available immediately.
+//! Selection still returns their full contracts and those of deferred tools.
 
 use astra_tools::schemas::all_tool_schemas;
 use astra_turn_core::tool_registry_meta::TOOL_CATALOG;
@@ -118,11 +118,12 @@ fn artifact_recovery_is_eager_and_deferred_workflows_are_searchable() {
         .collect();
     assert!(!deferred.contains("introspect"));
     let resident = surface.always_load_schemas();
-    for name in ["memory", "reflect", "notify"] {
+    let visible = schema_names(&resident);
+    for (name, direct) in [("memory", true), ("reflect", false), ("notify", false)] {
         assert!(names.iter().any(|schema| schema == name));
-        assert!(!always_load.iter().any(|tool| tool == name));
-        assert!(!schema_names(&resident).iter().any(|tool| tool == name));
-        assert!(deferred.contains(name));
+        assert_eq!(always_load.iter().any(|tool| tool == name), direct);
+        assert_eq!(visible.iter().any(|tool| tool == name), direct);
+        assert_eq!(deferred.contains(name), !direct);
 
         let selected = astra_tools::tool_search::tool_search(
             &schemas,
