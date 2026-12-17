@@ -51,7 +51,7 @@ pub(crate) fn render_markdown_text_with_width_and_cwd(
     // A plain Text has no owner that can keep LinkLease values alive. These
     // consumers retain the readable URL fallback; row-based TUI rendering
     // below carries structured links and their leases.
-    write_markdown(input, width, cwd, false).into_text()
+    write_markdown(input, width, cwd, MarkdownOutput::Text).into_text()
 }
 
 /// One rendered Markdown row. `verbatim` prevents presentation wrapping
@@ -60,9 +60,34 @@ pub(crate) fn render_markdown_text_with_width_and_cwd(
 pub(crate) struct MarkdownRow {
     pub line: Line<'static>,
     pub verbatim: bool,
+    table_export: Option<Arc<TableRowExport>>,
     // Any row keeps the document's links registered while it is queued or
     // cloned for viewport/scrollback output. This is a drop guard, not data.
     _link_leases: Arc<Vec<crate::cli::terminal_hyperlinks::LinkLease>>,
+}
+
+#[derive(Debug)]
+struct TableRowExport {
+    height: usize,
+    text: String,
+}
+
+/// The preview is a bounded suffix. Only the first visual line owns the
+/// logical row, so clipping the start cannot bring hidden cells back.
+pub(crate) fn preview_export_lines(mut rows: &[MarkdownRow]) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    while let Some(row) = rows.first() {
+        if let Some(export) = &row.table_export
+            && export.height <= rows.len()
+        {
+            lines.push(Line::from(export.text.clone()));
+            rows = &rows[export.height..];
+        } else {
+            lines.push(row.line.clone());
+            rows = &rows[1..];
+        }
+    }
+    lines
 }
 
 impl MarkdownRow {
@@ -70,6 +95,7 @@ impl MarkdownRow {
         Self {
             line,
             verbatim,
+            table_export: None,
             _link_leases: Arc::new(Vec::new()),
         }
     }
@@ -82,6 +108,7 @@ impl MarkdownRow {
         Self {
             line,
             verbatim,
+            table_export: None,
             _link_leases: leases,
         }
     }
@@ -98,14 +125,32 @@ pub(crate) fn render_markdown_rows_with_width(
     width: Option<usize>,
 ) -> Vec<MarkdownRow> {
     let cwd = std::env::current_dir().ok();
-    write_markdown(input, width, cwd.as_deref(), true).into_rows()
+    write_markdown(input, width, cwd.as_deref(), MarkdownOutput::Rows).into_rows()
+}
+
+pub(crate) fn render_live_markdown_rows(input: &str, width: usize) -> Vec<MarkdownRow> {
+    let cwd = std::env::current_dir().ok();
+    write_markdown(
+        input,
+        Some(width),
+        cwd.as_deref(),
+        MarkdownOutput::LivePreview,
+    )
+    .into_rows()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownOutput {
+    Text,
+    Rows,
+    LivePreview,
 }
 
 fn write_markdown(
     input: &str,
     width: Option<usize>,
     cwd: Option<&Path>,
-    structured_links: bool,
+    output: MarkdownOutput,
 ) -> Writer {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -116,7 +161,7 @@ fn write_markdown(
     // destinations parsed from Markdown may create structured links.
     let input = crate::tui::render::line_utils::sanitize_terminal_text(input);
     let parser = Parser::new_ext(input.as_ref(), options);
-    let mut writer = Writer::new(width, cwd.map(Path::to_path_buf), structured_links);
+    let mut writer = Writer::new(width, cwd.map(Path::to_path_buf), output);
     writer.styles = MarkdownStyles::from_theme();
     writer.run(parser);
     writer
@@ -143,7 +188,8 @@ struct Writer {
     in_blockquote: bool,
     active_link: Option<ActiveMarkdownLink>,
     link_leases: Vec<crate::cli::terminal_hyperlinks::LinkLease>,
-    structured_links: bool,
+    output: MarkdownOutput,
+    table_exports: Vec<(usize, TableRowExport)>,
     /// Total render width, used for horizontal rules and wrap-aware
     /// tables. `None` means "no hint — fall back to a reasonable default".
     width: Option<usize>,
@@ -182,7 +228,7 @@ impl TableBuilder {
 }
 
 impl Writer {
-    fn new(width: Option<usize>, cwd: Option<PathBuf>, structured_links: bool) -> Self {
+    fn new(width: Option<usize>, cwd: Option<PathBuf>, output: MarkdownOutput) -> Self {
         Self {
             styles: MarkdownStyles::from_theme(),
             lines: Vec::new(),
@@ -196,7 +242,8 @@ impl Writer {
             in_blockquote: false,
             active_link: None,
             link_leases: Vec::new(),
-            structured_links,
+            output,
+            table_exports: Vec::new(),
             width,
             cwd,
             table: None,
@@ -371,22 +418,41 @@ impl Writer {
 
         self.lines.push(border_line(&col_widths, '┌', '┬', '┐'));
         if !t.header.is_empty() {
-            for line in wrap_row(&t.header, &col_widths, &t.alignments, true, &self.styles) {
-                self.lines.push(line);
-            }
+            self.push_table_row(&t.header, &col_widths, &t.alignments, true);
             self.lines.push(border_line(&col_widths, '├', '┼', '┤'));
         }
-        for (i, row) in t.rows.iter().enumerate() {
-            for line in wrap_row(row, &col_widths, &t.alignments, false, &self.styles) {
-                self.lines.push(line);
-            }
-            if i + 1 < t.rows.len() {
-                // Rule between body rows is skipped to keep the grid
-                // compact; header/body boundary keeps its separator.
-            }
+        for row in &t.rows {
+            self.push_table_row(row, &col_widths, &t.alignments, false);
         }
         self.lines.push(border_line(&col_widths, '└', '┴', '┘'));
         self.lines.push(Line::default());
+    }
+
+    fn push_table_row(
+        &mut self,
+        cells: &[Vec<Span<'static>>],
+        col_widths: &[usize],
+        alignments: &[Alignment],
+        is_header: bool,
+    ) {
+        let cell_texts: Vec<String> = cells
+            .iter()
+            .map(|c| c.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+
+        let lines = wrap_row(&cell_texts, col_widths, alignments, is_header, &self.styles);
+        // Screen wrapping splits URLs even when OSC 8 is disabled. Keep the
+        // pre-wrap cells only for the bounded, exportable live preview.
+        if self.output == MarkdownOutput::LivePreview && lines.len() > 1 {
+            self.table_exports.push((
+                self.lines.len(),
+                TableRowExport {
+                    height: lines.len(),
+                    text: format!("│ {} │", cell_texts.join(" │ ")),
+                },
+            ));
+        }
+        self.lines.extend(lines);
     }
 
     fn flush_code_block(&mut self) {
@@ -535,7 +601,7 @@ impl Writer {
             }
             Tag::Link { dest_url, .. } => {
                 let destination = dest_url.to_string();
-                let lease = if self.structured_links
+                let lease = if self.output != MarkdownOutput::Text
                     && crate::cli::terminal_hyperlinks::terminal_hyperlinks_enabled()
                 {
                     crate::cli::terminal_hyperlinks::register_link(&destination)
@@ -727,6 +793,7 @@ impl Writer {
     }
 
     fn into_rows(mut self) -> Vec<MarkdownRow> {
+        let table_exports = std::mem::take(&mut self.table_exports);
         let code_rows = std::mem::take(&mut self.code_rows);
         let link_leases = Arc::new(std::mem::take(&mut self.link_leases));
         let lines = self.into_text().lines;
@@ -736,13 +803,17 @@ impl Writer {
                 *flag = true;
             }
         }
-        lines
+        let mut rows: Vec<_> = lines
             .into_iter()
             .zip(verbatim)
             .map(|(line, verbatim)| {
                 MarkdownRow::with_link_leases(line, verbatim, Arc::clone(&link_leases))
             })
-            .collect()
+            .collect();
+        for (start, export) in table_exports {
+            rows[start].table_export = Some(Arc::new(export));
+        }
+        rows
     }
 }
 
@@ -765,23 +836,13 @@ fn border_line(col_widths: &[usize], left: char, mid: char, right: char) -> Line
 /// grid. Cells are clipped to their column width; longer cells spill
 /// into additional wrap lines (word-aware, whitespace split).
 fn wrap_row(
-    cells: &[Vec<Span<'static>>],
+    cell_texts: &[String],
     col_widths: &[usize],
     alignments: &[Alignment],
     is_header: bool,
     styles: &MarkdownStyles,
 ) -> Vec<Line<'static>> {
-    // Concatenate each cell's spans into one string for wrap math, but
-    // keep the original span list to preserve styling. Wrapping by
-    // characters is the simplest correct thing for a first pass and
-    // keeps alignment math predictable — per-span colour fidelity can
-    // come later.
     let dim = Style::default().dark_gray();
-    let cell_texts: Vec<String> = cells
-        .iter()
-        .map(|c| c.iter().map(|s| s.content.to_string()).collect::<String>())
-        .collect();
-
     let wrapped: Vec<Vec<String>> = cell_texts
         .iter()
         .enumerate()

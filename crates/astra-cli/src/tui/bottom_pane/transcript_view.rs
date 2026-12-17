@@ -1131,7 +1131,7 @@ impl TranscriptView {
                 // destinations that exist solely in structured terminal markers.
                 let preview_lines =
                     crate::tui::render::line_utils::sanitize_lines_for_buffer_with_links(
-                        preview.body.iter().map(|row| row.line.clone()).collect(),
+                        crate::tui::markdown_render::preview_export_lines(&preview.body),
                     );
                 let visible = preview_lines
                     .iter()

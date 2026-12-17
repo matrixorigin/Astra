@@ -9845,8 +9845,14 @@ async fn dispatch_bottom_pane_view_action(
                     ),
                 ));
             }
-            bottom_pane.refresh_background_task_rows(background_task_rows(background_registry));
-            frame_requester.schedule_frame();
+            refresh_background_tasks_after_action(
+                background_registry,
+                backends.agent_spawner.as_ref(),
+                restored_local_agents,
+                bottom_pane,
+                frame_requester,
+            )
+            .await;
         }
         BottomPaneViewAction::StopBackgroundTask { task_id } => {
             dispatch_background_task_stop(
@@ -25430,7 +25436,15 @@ mod tests {
         ));
 
         let mut pane = BottomPane::new();
-        pane.push_view(Box::new(BackgroundTaskView::new(rows)));
+        let restored = [restored_local_agent_projection("running")];
+        let mixed_rows = background_task_rows_with_agents(&mut registry, None, &restored).await;
+        sync_background_task_footer_from_rows(&mut pane, &mixed_rows);
+        pane.push_view(Box::new(BackgroundTaskView::new_with_selected(
+            mixed_rows,
+            Some(id),
+        )));
+        let list = render_bottom_pane_text(&pane, 120, 20);
+        assert!(list.contains("review auth flow"), "{list}");
         let _ = pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let before = render_bottom_pane_text(&pane, 120, 14);
         assert!(before.contains("d dismiss"), "{before}");
@@ -25459,7 +25473,7 @@ mod tests {
                 agent_workbench_tx,
                 native_delivery_refresh: Default::default(),
             },
-            &[],
+            &restored,
             &mut widget,
             &mut pane,
             &FrameRequester::test_dummy(),
@@ -25490,6 +25504,15 @@ mod tests {
         let after = render_bottom_pane_text(&pane, 120, 14);
         assert!(after.contains("restored completed task"), "{after}");
         assert!(!after.contains("d dismiss"), "{after}");
+        let _ = pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let list = render_bottom_pane_text(&pane, 120, 20);
+        assert!(list.contains("review auth flow"), "{list}");
+        let counts = pane
+            .footer
+            .bg_task_counts
+            .expect("restored agent remains visible");
+        assert_eq!(counts.unsettled_shells, 0);
+        assert_eq!(counts.unavailable_local_agents, 1);
     }
 
     #[tokio::test]

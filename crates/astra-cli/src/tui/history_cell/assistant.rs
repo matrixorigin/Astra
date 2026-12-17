@@ -685,7 +685,7 @@ impl AssistantCell {
                 && (layout.revision == self.render_revision
                     || now.duration_since(layout.refreshed_at) < LIVE_MARKDOWN_REFRESH)
         }) {
-            let rows = render_markdown_rows_with_width(markdown_tail, Some(width));
+            let rows = crate::tui::markdown_render::render_live_markdown_rows(markdown_tail, width);
             *cache = Some(LiveMarkdownLayoutCache {
                 revision: self.render_revision,
                 width,
