@@ -213,6 +213,118 @@ fn admission_rejection_message(draft_restored: bool) -> String {
     message
 }
 
+fn append_provider_details(message: &mut String, metadata: &serde_json::Value) {
+    use astra_core::error_kind::{ProviderStreamDiagnostic, validated_stream_failure_reason};
+    if let Some(reason) = metadata["stream_failure_reason"]
+        .as_str()
+        .and_then(validated_stream_failure_reason)
+    {
+        message.push_str(&format!("\nStream · {reason}"));
+    }
+    if let Some(status @ 100..=599) = metadata["provider_http_status"].as_u64() {
+        message.push_str(&format!(" · HTTP {status}"));
+    }
+    if let Some(d) = ProviderStreamDiagnostic::from_value(&metadata["provider_diagnostic"]) {
+        if d.policy.is_none()
+            && d.code.label().is_none()
+            && d.error_type.label().is_none()
+            && d.event_status.is_none()
+        {
+            message.push_str("\nThe provider gave no reason Astra could verify.");
+            if metadata["provider_request_id"]
+                .as_str()
+                .and_then(astra_core::validated_llm_provider_request_id)
+                .is_some()
+            {
+                message.push_str(" Give the request ID to the provider for investigation.");
+            }
+        }
+        message.push_str(&format!(
+            "\nProvider event · code {} · type {}",
+            d.code.description(),
+            d.error_type.description()
+        ));
+        if let Some(status) = d.event_status {
+            let meaning = match status {
+                401 | 403 => "access denied",
+                402 => "payment required",
+                408 | 504 => "request timed out",
+                413 => "request too large",
+                429 => "request rate or quota limit",
+                500..=599 => "provider or gateway failure",
+                _ => "request rejected",
+            };
+            message.push_str(&format!(" · status {status} ({meaning})"));
+        }
+        if let Some(id) = d.fingerprint {
+            message.push_str(&format!(" · reference {id}"));
+        }
+    }
+    if let Some(delivery) =
+        astra_core::error_kind::StreamDeliveryEvidence::from_value(&metadata["stream_delivery"])
+    {
+        use astra_core::error_kind::StreamDeliveryEvidence::*;
+        message.push_str("\nStream evidence · ");
+        message.push_str(match delivery {
+            NoOutputObserved => "No answer or tool call observed before the error.",
+            ReasoningOnly => "Only reasoning observed before the error.",
+            AssistantText => "Answer text had already started.",
+            ToolSelection => {
+                "The model had started a tool call. Execution is not confirmed by this event."
+            }
+            UnverifiedFrame => "A stream frame could not be verified.",
+            UnverifiedEvent => "A stream event could not rule out output.",
+            ResponseIdChanged => "The response ID changed during streaming.",
+            ExtraData => "Additional data followed the error.",
+            TailTimeout => "Timed out waiting for the stream to close.",
+            TailInterrupted => "The stream was interrupted before closure could be verified.",
+        });
+    }
+}
+
+fn provider_policy_message(metadata: &serde_json::Value) -> Option<&'static str> {
+    astra_core::error_kind::ProviderStreamDiagnostic::from_value(&metadata["provider_diagnostic"])?
+        .policy_message()
+}
+
+// Revalidate the local journal before displaying any provider fields.
+pub(crate) fn last_provider_details(state: &SessionState) -> Option<String> {
+    let event = state.last_turn_event.as_ref()?;
+    if event.event_type != session_journal::JournalEventType::TurnError
+        || event.session_id.as_ref()? != state.session_id.as_ref()?
+        || event.turn != Some(state.turn)
+    {
+        return None;
+    }
+    let metadata = event.metadata.as_ref()?;
+    let kind = astra_core::ErrorKind::parse_tag(metadata["error_kind"].as_str()?)?;
+    let provider = astra_services::models::ModelErrorMetadata::from_details(
+        metadata["provider"].as_object()?,
+    )?
+    .wire_fields();
+    let mut message = format!("Last model request · {}", kind.as_str());
+    if let Some(block) = provider
+        .get("recovery_block")
+        .and_then(serde_json::Value::as_str)
+    {
+        message.push_str(&format!(" · recovery blocked ({block})"));
+    }
+    if let Some(id) = provider
+        .get("provider_request_id")
+        .and_then(serde_json::Value::as_str)
+    {
+        message.push_str(&format!("\nRequest · {id}"));
+    }
+    let provider = serde_json::Value::Object(provider);
+    if kind == astra_core::ErrorKind::ProviderFailure
+        && let Some(reason) = provider_policy_message(&provider)
+    {
+        message.push_str(&format!("\n{reason}"));
+    }
+    append_provider_details(&mut message, &provider);
+    Some(message)
+}
+
 fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
     use astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminalStatus;
     let partial = &failure.partial;
@@ -223,9 +335,26 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
         return None;
     }
     use astra_core::ErrorKind;
+    use astra_core::error_kind::ProviderRecoveryBlock;
+    let policy = partial
+        .error_metadata
+        .as_ref()
+        .and_then(provider_policy_message)
+        .filter(|_| terminal.error_kind == Some(ErrorKind::ProviderFailure));
     let mut message = match terminal.error_kind? {
-        ErrorKind::ProviderFailure => {
-            "The provider stopped the model response. Astra did not retry automatically."
+        ErrorKind::ProviderFailure => policy.unwrap_or_else(|| {
+            if partial
+                .error_metadata
+                .as_ref()
+                .is_some_and(|m| m["stream_failure_reason"] == "provider_error_event")
+            {
+                "The provider opened the stream, then returned an error."
+            } else {
+                "The provider stopped the response."
+            }
+        }),
+        ErrorKind::StreamTransport if partial.error_metadata.as_ref().is_some_and(|m| m["stream_failure_reason"] == "eof_before_headers") => {
+            "The connection closed before response headers arrived. The provider may have received the request."
         }
         ErrorKind::StreamTransport | ErrorKind::StreamIdle => {
             "The model response was interrupted and this run stopped."
@@ -252,7 +381,7 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
             tools.requested, partial.tool_calls_count
         ));
     }
-    if tools.executed > 0 || unknown > 0 || tools.rejected > 0 {
+    if tools.requested > 0 {
         let label = if ledger.is_some() {
             "Tool calls"
         } else {
@@ -262,8 +391,15 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
             "\n{label} · {} succeeded · {} failed",
             tools.succeeded, tools.failed
         ));
-        if tools.rejected > 0 {
-            message.push_str(&format!(" · {} rejected", tools.rejected));
+        for (count, label) in [
+            (tools.rejected, "rejected"),
+            (tools.reused, "reused"),
+            (tools.suppressed, "suppressed"),
+            (tools.deferred, "deferred"),
+        ] {
+            if count > 0 {
+                message.push_str(&format!(" · {count} {label}"));
+            }
         }
         if ledger.is_some() || unknown > 0 {
             message.push_str(&format!(" · {unknown} unconfirmed"));
@@ -275,8 +411,15 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
         message.push_str("\nCheck prior tool results before repeating any actions.");
     }
     message.push('\n');
-    use astra_core::error_kind::ProviderRecoveryBlock;
     message.push_str(match terminal.recovery_block {
+        Some(ProviderRecoveryBlock::InsufficientCooldownTime) =>
+            "Too little time remained for the retry delay. Astra stopped without retrying.",
+        Some(ProviderRecoveryBlock::RecoveryExhausted) if policy.is_some() =>
+            "The retry has been used. If you think this was a mistake, ask the provider to review it.",
+        _ if policy.is_some() => "Astra stopped without another attempt. If you think this was a mistake, ask the provider to review it.",
+        Some(ProviderRecoveryBlock::MissingRecoveryEvidence) | None if terminal.error_kind == Some(ErrorKind::ProviderFailure) => {
+            "Astra could not confirm a temporary failure and did not retry automatically.\nAsk why it stopped, continue in this session, or switch with /model. See /session status details."
+        }
         Some(ProviderRecoveryBlock::RecoveryExhausted) => {
             "Astra already tried to recover once. Continue in this session or try another model."
         }
@@ -290,10 +433,13 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
             "The provider ended the stream before confirming completion. Continue in this session."
         }
         Some(_) => "Astra could not confirm that retrying was safe. Continue in this session.",
-        None => "Ask Astra to continue in this session. If it keeps happening, try another model.",
+        None => "Ask Astra to continue in this session, or use /model to switch models first.",
     });
     message.push_str(crate::cli::ui_adapter::ERROR_DETAILS);
     message.push_str(&failure.error);
+    if let Some(metadata) = &partial.error_metadata {
+        append_provider_details(&mut message, metadata);
+    }
     Some(message)
 }
 
@@ -440,6 +586,16 @@ pub(crate) fn report_turn_failure(
             "partial_tool_calls": failure.partial.tool_calls_count,
             "tool_outcomes": failure.partial.tool_outcomes,
         });
+        // Persist the bounded diagnostic projection only, never raw provider fields.
+        if let Some(provider) = failure
+            .partial
+            .error_metadata
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .and_then(astra_services::models::ModelErrorMetadata::from_details)
+        {
+            metadata["provider"] = provider.wire_fields().into();
+        }
         if let Some((_, details)) = delivery {
             metadata["tool_delivery_details"] = details.into();
         }
@@ -552,6 +708,21 @@ mod tests {
                 ..Default::default()
             },
         };
+        failure.partial.error_metadata = Some(serde_json::json!({
+            "source":"provider_response", "stream_failure_reason":"connection_reset",
+            "stream_delivery":"tool_selection"
+        }));
+        let message = super::stopped_model_request(&failure).unwrap();
+        assert!(message.contains("The model had started a tool call"));
+        assert!(!message.contains("Provider event"));
+        failure.partial.error_metadata = Some(serde_json::json!({
+            "source":"provider_recovery","stream_failure_reason":"eof_before_headers"
+        }));
+        let message = super::stopped_model_request(&failure).unwrap();
+        assert!(message.contains("before response headers"));
+        assert!(message.contains("may have received"));
+        assert!(message.contains("already tried to recover once"));
+        failure.partial.error_metadata = None;
         let message = super::stopped_model_request(&failure).unwrap();
         assert!(message.contains("run stopped"));
         assert!(message.contains("64 succeeded · 4 failed · 0 unconfirmed"));
@@ -585,7 +756,40 @@ mod tests {
             .as_mut()
             .unwrap()
             .error_kind = Some(astra_core::ErrorKind::ProviderFailure);
+        failure.partial.error_metadata = Some(serde_json::json!({
+            "stream_failure_reason":"provider_error_event", "provider_http_status":200,
+            "provider_request_id":"req_0123456789abcdef",
+            "provider_diagnostic":{"code":"unrecognized","error_type":"unrecognized","fingerprint":123},
+            "message":"private upstream text"
+        }));
         let message = super::stopped_model_request(&failure).unwrap();
+        assert!(message.contains("Stream · provider_error_event · HTTP 200"));
+        assert!(message.contains("Give the request ID to the provider"));
+        assert!(message.contains("reference 123"));
+        failure.partial.error_metadata.as_mut().unwrap()["provider_diagnostic"]["event_status"] =
+            503.into();
+        let with_status = super::stopped_model_request(&failure).unwrap();
+        assert!(with_status.contains("status 503 (provider or gateway failure)"));
+        assert!(!with_status.contains("Give the request ID"));
+        failure.partial.error_metadata.as_mut().unwrap()["provider_diagnostic"] = serde_json::json!({
+            "code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"},"policy":"cybersecurity"
+        });
+        let policy = super::stopped_model_request(&failure).unwrap();
+        assert!(policy.contains("cybersecurity policy") && !policy.contains("switch with /model"));
+        assert!(!policy.contains("private upstream text"));
+        failure
+            .partial
+            .observed_run_terminal
+            .as_mut()
+            .unwrap()
+            .recovery_block =
+            Some(astra_core::error_kind::ProviderRecoveryBlock::InsufficientCooldownTime);
+        assert!(
+            super::stopped_model_request(&failure)
+                .unwrap()
+                .contains("Too little time")
+        );
+        assert!(!message.contains("private upstream text"));
         assert!(message.contains("did not retry automatically"));
         assert!(message.contains("continue in this session"));
         assert!(message.contains("effects of unconfirmed calls"));

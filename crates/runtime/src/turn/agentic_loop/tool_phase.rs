@@ -3889,6 +3889,7 @@ mod tests {
             &error,
             12,
             true,
+            None,
         );
         state.step_recorder.end_turn(false);
         let workspace = tempfile::TempDir::new().unwrap();

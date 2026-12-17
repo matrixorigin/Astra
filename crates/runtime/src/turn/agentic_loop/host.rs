@@ -753,7 +753,13 @@ pub trait AgenticLoopHost: Send {
 
     /// Observe a bounded recovery reserved by the shared owner, before the
     /// next provider wait. This is progress evidence, never retry authority.
-    fn on_provider_recovery(&mut self, _state: &AgenticLoopState, _reason: astra_core::ErrorKind) {}
+    fn on_provider_recovery(
+        &mut self,
+        _state: &AgenticLoopState,
+        _reason: astra_core::ErrorKind,
+        _delay: std::time::Duration,
+    ) {
+    }
 
     /// Asynchronous hosts publish admission at the background task's boundary.
     fn owns_semantic_admission_timing(&self) -> bool {
@@ -1483,6 +1489,12 @@ fn recent_provider_failures(
                 error_kind: kind.as_str().into(),
                 failure_stage: stage.into(),
                 stream_reason: reason.map(str::to_owned),
+                stream_delivery: astra_core::error_kind::StreamDeliveryEvidence::from_value(
+                    &payload["stream_delivery"],
+                ),
+                provider_diagnostic: astra_core::error_kind::ProviderStreamDiagnostic::from_value(
+                    &payload["provider_diagnostic"],
+                ),
                 provider_request_id: payload
                     .get("provider_request_id")
                     .and_then(Value::as_str)
@@ -14803,14 +14815,26 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 "invocation",
                 0,
             );
-            let error = astra_core::ClassifiedError::new(kind, "private error")
-                .with_details_json(serde_json::json!({"stream_failure_reason": reason, "request_id":"req_0123456789abcdef", "partial_reasoning":"private reasoning"}).to_string());
+            let diagnostic = if turn == 1 {
+                serde_json::json!({"code":"unrecognized","error_type":"missing","fingerprint":1234567})
+            } else {
+                serde_json::json!({"code":{"recognized":"cyber_policy"},"error_type":{"recognized":"invalid_request_error"}})
+            };
+            let error = astra_core::ClassifiedError::new(kind, "private error").with_details_json(
+                serde_json::json!({
+                    "stream_failure_reason": reason, "request_id":"req_0123456789abcdef",
+                    "partial_reasoning":"private reasoning","stream_delivery":"unverified_event",
+                    "provider_diagnostic":diagnostic
+                })
+                .to_string(),
+            );
             state.step_recorder.fail_llm_round(
                 "model",
                 astra_turn_types::InferencePurpose::PrimaryAgent,
                 &error,
                 12,
                 true,
+                None,
             );
             state.step_recorder.end_turn(false);
         }
@@ -14839,6 +14863,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
             &settlement_error,
             8,
             true,
+            None,
         );
         state.step_recorder.end_turn(false);
         state.step_recorder.begin_turn(4);
@@ -14885,6 +14910,8 @@ print(json.dumps({'context': 'user said: ' + msg}))
         );
         assert!(report.contains("invalid_sse_frame_json_eof"));
         assert!(report.contains("provider_incomplete_event"));
+        assert!(report.contains("unverified_event") && report.contains("1234567"));
+        assert!(report.contains("cyber_policy") && report.contains("invalid_request_error"));
         assert!(report.contains("req_0123456789abcdef"));
         assert!(!report.contains("private reasoning"));
         let local_reflect = crate::turn::inspection_service::local_reflect_from_snapshot(
@@ -14894,6 +14921,7 @@ print(json.dumps({'context': 'user said: ' + msg}))
         );
         assert!(local_reflect.contains("invalid_sse_frame_json_eof"));
         assert!(local_reflect.contains("provider_http_status=200"));
+        assert!(local_reflect.contains("unverified_event") && local_reflect.contains("1234567"));
         assert!(!local_reflect.contains("private reasoning"));
         assert!(recent_provider_failures(&state.step_recorder, Some("another-run")).is_empty());
     }

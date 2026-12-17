@@ -223,6 +223,38 @@ pub(crate) async fn read_clipboard_image_async() -> Result<ClipboardImage, Strin
     read_image_candidates(clipboard_image_commands(), max_output_bytes).await
 }
 
+pub(crate) async fn read_pasted_image_file(
+    path: &std::path::Path,
+) -> Result<ClipboardImage, String> {
+    use tokio::io::AsyncReadExt;
+
+    let limit = astra_services::image_input::max_image_bytes()?
+        .min(astra_services::image_input::MAX_MESSAGE_IMAGE_BYTES);
+    let unreadable =
+        "Could not open the pasted image. Check that the file is available on this machine.";
+    let metadata = tokio::fs::metadata(path).await.map_err(|_| unreadable)?;
+    if !metadata.is_file() {
+        return Err("The pasted image path must refer to a regular file.".into());
+    }
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    // A path can be replaced after the initial metadata check. In particular,
+    // opening a FIFO must not wait for a writer before we can reject it.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path).await.map_err(|_| unreadable)?;
+    if !file.metadata().await.map_err(|_| unreadable)?.is_file() {
+        return Err("The pasted image path must refer to a regular file.".into());
+    }
+
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| "Could not read the pasted image file.")?;
+    decode_supported_image_with_limit(bytes, limit)
+}
+
 async fn read_image_candidates(
     candidates: Vec<ClipboardImageCommand>,
     max_output_bytes: usize,
@@ -456,7 +488,7 @@ fn decode_supported_image_with_limit(
         ));
     }
     let mime = astra_services::image_input::detect_image_mime(&bytes)
-        .ok_or_else(|| "clipboard data is not a PNG, JPEG, WebP, or GIF image".to_string())?;
+        .ok_or_else(|| "Image data is not a PNG, JPEG, WebP, or GIF image.".to_string())?;
     Ok(ClipboardImage { mime, bytes })
 }
 
@@ -466,6 +498,20 @@ mod tests {
         decode_supported_image, decode_supported_image_with_limit, parse_base64_image_output,
         parse_macos_image_output, run_clipboard_candidate, run_clipboard_output_candidate,
     };
+
+    #[tokio::test]
+    async fn pasted_image_rejects_directories_and_mislabeled_files() {
+        let workspace = tempfile::tempdir().unwrap();
+        let directory = workspace.path().join("folder.png");
+        let text = workspace.path().join("notes.png");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(&text, b"notes").unwrap();
+
+        let directory_error = super::read_pasted_image_file(&directory).await.unwrap_err();
+        assert!(directory_error.contains("regular file"));
+        let text_error = super::read_pasted_image_file(&text).await.unwrap_err();
+        assert!(text_error.contains("not a PNG"));
+    }
 
     #[test]
     fn terminal_copy_encodes_text_and_keeps_payloads_out_of_diagnostics() {

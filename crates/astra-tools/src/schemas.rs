@@ -2878,7 +2878,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "include_context": {"type": "boolean", "description": "Include available observed prompt/context facts."},
                         "format": {"type": "string", "enum": ["text","json"], "description": "Output format; default text."},
                         "artifact": {"type": "string", "description": "Opaque history, tool-result or Explain handle. Page with offset/max_bytes."},
-                        "find": {"type":"string", "minLength":1, "maxLength":256, "x-astra-discovery-summary":"Context-history only. Jump to a literal match from offset (max 256 bytes)."},
+                        "find": {"type":"string", "minLength":1, "maxLength":256, "x-astra-discovery-summary":"Tool-result or context-history artifact only. Find literal from offset (1–256 bytes). Omit to page onward."},
                         "explain": {
                             "type": "object",
                             "properties": {

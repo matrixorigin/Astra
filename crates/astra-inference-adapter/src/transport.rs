@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::sse::{SseDecodeError, decode_provider_sse};
+use crate::sse::{SseDecodeError, decode_sse};
 use crate::{ExactProviderRequest, ProviderProtocol};
 use astra_core::sse_blocks::SseJsonEvent as ParsedSseEvent;
 
@@ -220,6 +220,7 @@ pub fn provider_headers<'a>(
 #[derive(Clone, Copy, Debug)]
 pub enum ResponseMode {
     Sse,
+    /// Typed JSON events. Named SSE frames must agree with their JSON type.
     SseUntil(fn(&serde_json::Value) -> bool),
     Json,
 }
@@ -465,9 +466,8 @@ fn device_http_evidence(
     let mut evidence =
         astra_core::error_kind::ProviderHttpEvidence::from_response(status, body, header_id);
     evidence.request_id = evidence.request_id.filter(|id| {
-        secrets.is_some_and(|secrets| {
-            !astra_core::error_kind::overlaps_provider_secret(id, secrets, true)
-        })
+        secrets
+            .is_some_and(|secrets| !astra_core::error_kind::overlaps_provider_secret(id, secrets))
     });
     evidence
 }
@@ -582,8 +582,11 @@ impl ProviderTransport {
             async {
                 match mode {
                     ResponseMode::Sse | ResponseMode::SseUntil(_) => {
-                        let mut decoded =
-                            Box::pin(decode_provider_sse(bounded, limits.event_bytes));
+                        let mut decoded = Box::pin(decode_sse(
+                            bounded,
+                            limits.event_bytes,
+                            matches!(mode, ResponseMode::SseUntil(_)),
+                        ));
                         while let Some(event) = decoded.next().await {
                             let event = match event {
                                 Ok(ParsedSseEvent::Data(value)) => ProviderEvent::Json(value),

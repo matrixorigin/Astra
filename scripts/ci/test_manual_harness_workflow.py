@@ -34,6 +34,8 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
         self.assertIn("ref: ${{ github.event.pull_request.head.sha || github.sha }}", workflow)
         self.assertIn("repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}", workflow)
         self.assertIn("profile: regression", workflow)
+        server = WORKFLOW.read_text().split("- name: Start disposable dependencies and candidate Server", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn('ASTRA_MODEL_CONNECTIVITY_TIMEOUT_SECONDS: "60"', server)
         self.assertNotIn("secrets: inherit", workflow)
 
     def test_actual_trust_expression_rejects_name_or_id_spoofing(self):
@@ -205,6 +207,7 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                              ("model_probe_network", "502 Bad Gateway"),
                              ("model_probe_rate_limited", "429 Too Many Requests"),
                              ("model_probe_credentials_or_access", "400 Bad Request"),
+                             ("model_probe_quota_exhausted", "400 Bad Request"),
                              ("model_probe_configuration", "400 Bad Request")):
             body = json.dumps({"error_code": code, "detail": "secret"})
             for line in (
@@ -217,15 +220,16 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
         self.assertEqual(classify('  model check failed for other: HTTP 504 Gateway Timeout: {"error_code":"model_probe_timeout"}', 'kimi-k3.1-pro'), 'unknown')
         self.assertEqual(classify('  could not set up or confirm model kimi-k3.1-pro: request failed (504): {"error_code":[]}', 'kimi-k3.1-pro'), 'unknown')
 
-    def test_seed_retries_a_transient_model_probe_once(self):
+    def test_seed_retries_transient_errors_once_and_stops_on_quota(self):
         section = WORKFLOW.read_text().split("- name: Register model through the normal admin flow\n", 1)[1]
         block = section.split("run: |\n", 1)[1].split("\n      - ", 1)[0]
         script = "\n".join(line[10:] for line in block.splitlines())
         errors = (
-            '  could not set up or confirm model kimi-k3.1-pro: request failed (504): {"error_code":"model_probe_timeout","detail":"secret-sentinel"}',
-            '  model check failed for kimi-k3.1-pro: HTTP 504 Gateway Timeout: {"error_code":"model_probe_timeout","detail":"secret-sentinel"}',
+            ('  could not set up or confirm model kimi-k3.1-pro: request failed (504): {"error_code":"model_probe_timeout","detail":"secret-sentinel"}', True),
+            ('  model check failed for kimi-k3.1-pro: HTTP 504 Gateway Timeout: {"error_code":"model_probe_timeout","detail":"secret-sentinel"}', True),
+            ('  model check failed for kimi-k3.1-pro: HTTP 400 Bad Request: {"error_code":"model_probe_quota_exhausted","detail":"secret-sentinel"}', False),
         )
-        for error in errors:
+        for error, retry in errors:
             with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 private = root / "harness"
@@ -249,8 +253,11 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                     env={**os.environ, "RUNNER_TEMP": str(root), "HARNESS_MODEL": "kimi-k3.1-pro",
                          "GITHUB_OUTPUT": str(root / "outputs"), "PROBE_FAILURE": error},
                     capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("retrying once", result.stdout)
+                self.assertEqual(result.returncode, 0 if retry else 3, result.stderr)
+                self.assertEqual("retrying once" in result.stdout, retry)
+                if not retry:
+                    self.assertIn("balance and billing limits", result.stdout)
+                    self.assertIn("error_code=model_probe_quota_exhausted", (root / "outputs").read_text())
                 self.assertNotIn("secret-sentinel", result.stdout + result.stderr)
                 self.assertFalse((private / "models.yaml").exists())
 

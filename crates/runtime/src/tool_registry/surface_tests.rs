@@ -1692,6 +1692,9 @@ fn observation_recovery_is_eager_and_reflection_can_be_pinned() {
     for field in ["question", "artifact"] {
         assert_eq!(properties[field]["type"], "string");
     }
+    let find = properties["find"]["description"].as_str().unwrap();
+    assert!(find.contains("tool-result") || find.contains("Tool-result"));
+    assert!(find.contains("context-history"));
     for field in ["explain", "artifact", "find", "offset", "max_bytes"] {
         assert!(
             properties.get(field).is_some(),

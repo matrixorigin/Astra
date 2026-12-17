@@ -9423,6 +9423,30 @@ pub(crate) mod tests {
                 &persisted.descriptor,
             );
 
+        let found = exec
+            .execute_with_metadata(
+                "introspect",
+                &json!({"artifact":artifact,"find":"evidence","offset":20,"max_bytes":8}),
+            )
+            .await;
+        let hit = content.match_indices("evidence").nth(1).unwrap().0;
+        assert!(
+            !found.is_error
+                && found
+                    .output
+                    .contains(&format!("Bytes: [{hit}..{})", hit + 8)),
+            "{found:?}"
+        );
+        let unsupported = exec
+            .execute_with_metadata(
+                "introspect",
+                &json!({"explain":{"target":"previous"},"find":"evidence"}),
+            )
+            .await;
+        assert!(
+            unsupported.is_error && unsupported.output.contains("omit find"),
+            "{unsupported:?}"
+        );
         let result = exec
             .execute_with_metadata(
                 "introspect",

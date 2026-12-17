@@ -28,6 +28,7 @@ fastrand = "2"
 fnv = "1.0"
 futures-util = { workspace = true }
 lru = "0.18.3"
+memchr = "2"
 pulldown-cmark = "0.12"
 regex = { workspace = true }
 reqwest = { workspace = true }

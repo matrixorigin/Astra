@@ -205,8 +205,11 @@ Login preparation has a five-minute deadline; after credentials are durably
 published, browser delivery or bounded revocation of the superseded session
 cannot turn the successful login into a timeout. Astra warns the user if UC cannot confirm revocation of the previous session.
 
-A refused/DNS connection before the refresh request is sent remains retryable;
-an interrupted response or rejected rotation does not. This includes HTTP 5xx:
+Astra checks the issuer's signing keys before sending a refresh token. If the
+key service is unavailable, retry the command once the service recovers. The
+saved sign-in is unchanged. A failed connection before sending the refresh
+request is also retryable. Once sent, an interrupted response or rejected
+rotation is unsafe to replay. This includes HTTP 5xx from the token endpoint:
 a proxy failure or an issuer error after committing rotation does not prove the
 old refresh token is reusable. Fresh-token requests only read shared state;
 only expired or pending sessions wait for the rotation lock. Credential I/O and

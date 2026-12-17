@@ -870,27 +870,36 @@ async fn stream_chat_sse_inner(
         if let Some(slot) = &mut p.deferred_tool_activations {
             **slot = state.deferred_tool_activations.clone();
         }
+        // Failed roots have a durable receipt even when no successful
+        // turn_complete was sent. Local callbacks cover only part of the run.
+        let observed_run_terminal = host
+            .observed_run_terminal
+            .take()
+            .filter(|_| p.client_action_id.is_none() || host.chat_action_admitted);
+        let ledger = observed_run_terminal
+            .as_ref()
+            .and_then(|terminal| terminal.tool_ledger)
+            .or_else(|| {
+                state
+                    .remote_summary
+                    .as_ref()
+                    .filter(|summary| summary.has_complete_tool_ledger())
+                    .map(|summary| summary.tool_ledger_receipt.canonical_aggregate())
+            });
         let (tool_calls_count, tools_used) = resolved_tool_metrics(
-            state.total_tool_calls,
+            state
+                .total_tool_calls
+                .max(ledger.map_or(0, |receipt| receipt.attempted)),
             state.telemetry.all_tools_used.iter().cloned(),
             &state.stall.tool_call_records,
-            state
-                .remote_summary
-                .as_ref()
-                .is_some_and(|summary| summary.has_complete_tool_ledger()),
+            ledger.is_some(),
         );
-        // Callback records are only local observations, never a complete
-        // Server ledger, even when their count happens to match a fallback.
-        let tool_outcomes = state
-            .remote_summary
-            .as_ref()
-            .filter(|summary| summary.has_complete_tool_ledger())
-            .and_then(|summary| {
-                crate::cli::stream::streaming_types::canonical_tool_outcomes(
-                    summary.tool_ledger_receipt.canonical_aggregate(),
-                    tool_calls_count,
-                )
-            });
+        let tool_outcomes = ledger.and_then(|aggregate| {
+            crate::cli::stream::streaming_types::canonical_tool_outcomes(
+                aggregate,
+                tool_calls_count,
+            )
+        });
         let usage_attribution = UsageAttribution::from_explain_analyze_events(
             &state.telemetry.explain_analyze_events,
             state
@@ -947,10 +956,7 @@ async fn stream_chat_sse_inner(
                 partial_text_model_item_id: state.final_text_model_item_id.take(),
                 chat_action_admitted: host.chat_action_admitted,
                 recorded_run_output: std::mem::take(&mut host.recorded_run_output),
-                observed_run_terminal: host
-                    .observed_run_terminal
-                    .take()
-                    .filter(|_| p.client_action_id.is_none() || host.chat_action_admitted),
+                observed_run_terminal,
                 run_transcript_messages: state.take_run_transcript_capture(),
                 remote_guidance_projection: state.remote_guidance_projection.take(),
                 remote_cancel_required: host.remote_cancel_required,

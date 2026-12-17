@@ -1,6 +1,4 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import errorKinds from "../explain-analyze-error-kinds.json";
 import {
   explainAnalyzeFactFingerprint,
   explainAnalyzeAuxiliaryDetailsLines,
@@ -96,17 +94,6 @@ describe("Explain Analyze graph reducer", () => {
     expect(conflict.conflictedNodeIds).toEqual(["admission-agent"]);
   });
 
-  it("uses the runtime's exact reportable error tags", () => {
-    const source = readFileSync(
-      new URL("../../../../crates/core/src/error_kind.rs", import.meta.url),
-      "utf8",
-    );
-    const runtimeTags = [...source.matchAll(/^\s*"([^"]+)" => Some\(Self::\w+\),$/gm)]
-      .map(([, tag]) => tag)
-      .filter((tag) => tag !== "unknown");
-    expect([...errorKinds].sort()).toEqual(runtimeTags.sort());
-  });
-
   it("retains classified errors without accepting arbitrary tags or provider prose", () => {
     const terminal = finished("attempt", "provider_attempt", 30, 220, {
       round_index: 0,
@@ -120,7 +107,7 @@ describe("Explain Analyze graph reducer", () => {
       ...terminal,
       decision_detail: { kind: "failure", error_kind: "provider text", message: "raw" },
     })).toBe(false);
-    for (const error_kind of ["not_a_runtime_error", "unknown"]) {
+    for (const error_kind of ["not_a_runtime_error", "unknown", "cyber_policy", "content_filter"]) {
       expect(isExplainAnalyzeEventV1({
         ...terminal,
         decision_detail: { kind: "failure", error_kind },

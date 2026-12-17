@@ -64,7 +64,10 @@ async fn candidate_clients_use_the_fresh_server() {
     let settled = state.drain_background_runs(Duration::from_secs(15)).await;
     server.abort();
     let _ = server.await;
-    state.close_database_pools().await;
+    state
+        .close_database_pools()
+        .await
+        .expect("drain application database pools");
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE `{database}`")))
         .execute(&mut admin)
         .await

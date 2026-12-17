@@ -217,6 +217,9 @@ def classify(paths: list[str]) -> dict[str, bool]:
         if path.startswith("packages/sdk/"):
             # Web consumes the SDK; real Next/runtime tests run in integration.
             _enable(result, "sdk", "web", "online_integration")
+            # The core contract test compares this manifest with ErrorKind.
+            if path == "packages/sdk/src/explain-analyze-error-kinds.json":
+                _enable(result, "test_core")
             continue
         if path.startswith("web/"):
             _enable(result, "web", "online_integration")

@@ -1032,10 +1032,16 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
 
         // ── Session display name ─────────────────────────────────────
         "/rename" => {
+            let has_session = ctx.state.session_id.is_some();
             match crate::cli::slash::slash_session::rename_session(ctx.state, args) {
                 Ok(name) => {
                     crate::tui::terminal::set_session_title(Some(&name));
-                    ctx.show_response(format!("Renamed session to {name}"));
+                    let message = if has_session {
+                        format!("Renamed session to {name}")
+                    } else {
+                        format!("Named new session {name}")
+                    };
+                    ctx.show_response(message);
                 }
                 Err(error) => ctx.show_error(error),
             }
@@ -1102,7 +1108,7 @@ pub(crate) async fn dispatch(text: &str, ctx: &mut DispatchContext<'_>) -> Slash
             match sub {
                 "status" if rest == "details" => {
                     ctx.chat_widget
-                        .commit_system(tool_delivery_details_cell(ctx.state));
+                        .commit_system(last_turn_details_cell(ctx.state));
                     SlashResult::Handled
                 }
                 "history" => match resolve_session_arg(ctx, rest) {
@@ -4509,15 +4515,27 @@ impl SessionHubSnapshot {
     }
 }
 
-pub(super) fn requests_tool_delivery_details(text: &str) -> bool {
+pub(super) fn requests_last_turn_details(text: &str) -> bool {
     let (command, args) = resolved_slash(text);
     command == "/session" && args.split_whitespace().eq(["status", "details"])
 }
 
-pub(super) fn tool_delivery_details_cell(state: &SessionState) -> SystemCell {
-    match crate::cli::turn::turn_failure_reporting::last_tool_delivery_details(state) {
-        Some(details) => SystemCell::response(format!("Last tool delivery\n{details}")),
-        None => SystemCell::info("The last turn has no tool delivery details on this device."),
+pub(super) fn last_turn_details_cell(state: &SessionState) -> SystemCell {
+    use crate::cli::turn::turn_failure_reporting::{
+        last_provider_details, last_tool_delivery_details,
+    };
+    let details = [
+        last_provider_details(state),
+        last_tool_delivery_details(state).map(|text| format!("Last tool delivery\n{text}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n");
+    if details.is_empty() {
+        SystemCell::info("No model or tool diagnostics for the last turn on this device.")
+    } else {
+        SystemCell::response(details)
     }
 }
 
@@ -7312,7 +7330,9 @@ mod model_catalog_loading_tests {
         // The already-bound operation below can still finish with that owner.
         assert!(matches!(
             fetch_admitted_model_catalog(&api, &AdmittedAuth::Owner(owner.clone())).await,
-            Err(ModelCatalogError::NotAuthenticated)
+            Err(ModelCatalogError::Credential(
+                astra_credentials::native::AccessMiss::AccountChanged
+            ))
         ));
         assert!(server.received_requests().await.unwrap().is_empty());
 

@@ -698,7 +698,10 @@ impl MatrixE2eCtx {
             self.isolated_database.is_some(),
             "startup recovery scans the catalog"
         );
-        self.app_state.close_database_pools().await;
+        self.app_state
+            .close_database_pools()
+            .await
+            .expect("drain application database pools");
         let (state, database, _) = build_state(
             self.memoria.clone(),
             start_mock_memoria(self.memoria.clone()).await,
@@ -824,7 +827,10 @@ impl MatrixE2eCtx {
         phase("close_assertion_pool");
         self.pool.close().await;
         phase("close_app_pools");
-        self.app_state.close_database_pools().await;
+        self.app_state
+            .close_database_pools()
+            .await
+            .expect("drain application database pools");
         offering_cleanup.expect("remove Matrix E2E fixture Offering");
         phase("verify_providers");
         for gateway in self.native_providers.lock().await.iter() {

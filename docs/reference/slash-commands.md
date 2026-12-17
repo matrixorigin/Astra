@@ -142,10 +142,13 @@ dispatch; a rejected native token never falls back to legacy profile refresh.
 | `/history` | Open the complete conversation transcript. |
 | `/compact` | Compact the current session's context on the Server. This is an explicit operation; it does not send a chat message. |
 | `/resume [session_id]` | Choose a recent session or resume a specific session. |
-| `/rename <name>` | Save a local display name and update the interactive terminal title. |
+| `/rename <name>` | Set a local display name and update the interactive terminal title. |
 | `/timeline` | Browse this session's turn-by-turn journal. |
 | `/session` | View this session's overview and related actions. |
 
+You can name a new session before its first message. Astra updates the terminal
+title immediately and keeps the name through the first sign-in. The name is
+saved when the first message or `/work start` creates the session.
 Session names are stored in local workspace metadata. Resume restores the saved
 name, the session picker displays and filters by it, and `/clear` starts an
 unnamed session. Terminal titles are emitted only to an interactive TTY;

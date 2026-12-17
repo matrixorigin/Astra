@@ -798,7 +798,10 @@ async fn historical_moi_works_with_fresh_astra() {
         state.drain_background_runs(Duration::from_secs(10)).await,
         "runs must settle"
     );
-    state.close_database_pools().await;
+    state
+        .close_database_pools()
+        .await
+        .expect("drain application database pools");
     gateway_task.abort();
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE `{database}`")))
         .execute(&mut admin)

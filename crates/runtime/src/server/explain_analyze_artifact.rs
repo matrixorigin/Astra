@@ -2506,6 +2506,8 @@ pub(crate) mod tests {
                         "provider_http_status": 200,
                         "provider_request_id": "req_0123456789abcdef",
                         "stream_failure_reason": "provider_incomplete_event",
+                        "provider_diagnostic": {"code":{"recognized":"upstream_error"},"error_type":"missing","event_status":503},
+                        "recovery_block": "missing_recovery_evidence",
                         "provider_body": "private-provider-marker"
                     }
                 }),
@@ -2566,6 +2568,12 @@ pub(crate) mod tests {
             .find(|event| event["type"] == "run_error")
             .unwrap();
         assert_eq!(failure["provider_http_status"], 200);
+        assert_eq!(
+            failure["provider_diagnostic"]["code"]["recognized"],
+            "upstream_error"
+        );
+        assert_eq!(failure["provider_diagnostic"]["event_status"], 503);
+        assert_eq!(failure["recovery_block"], "missing_recovery_evidence");
         assert_eq!(failure["provider_request_id"], "req_0123456789abcdef");
         assert_eq!(
             failure["stream_failure_reason"],

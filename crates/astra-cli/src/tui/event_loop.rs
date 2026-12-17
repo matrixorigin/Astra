@@ -2379,8 +2379,8 @@ fn dispatch_slash_background_read(
             slash_dispatch::SlashBackgroundRead::SessionStatus { api, auth, session_id, attachment_epoch, profile } => {
                 let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         let auth = auth.ok_or("Sign in with /login to check this session.")?;
-                        let token = auth.access_token(&api, None).await
-                            .ok_or("The selected account is no longer available.")?;
+                        let token = auth.access_token_result(&api, None).await
+                            .map_err(|miss| miss.user_warning().trim())?;
                         crate::cli::session::session_runtime::session_execution_status(&api, &token, profile.as_deref(), &session_id, false).await
                     }).await.unwrap_or_else(|_| Err("Session status is still unknown. Press Alt+S to check again.".into()));
                 SlashBackgroundReadEffect::SessionStatus { attachment_epoch, result }
@@ -3935,6 +3935,22 @@ fn surface_external_editor_unavailable(chat_widget: &mut chat_widget::ChatWidget
     );
 }
 
+fn show_image_notice(
+    guard: &mut TerminalGuard,
+    chat_widget: &mut chat_widget::ChatWidget,
+    cell: history_cell::system::SystemCell,
+) {
+    chat_widget.commit_system(cell);
+    let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+    flush_chat_widget(guard, chat_widget, width);
+}
+
+fn show_busy_image_notice(guard: &mut TerminalGuard, chat_widget: &mut chat_widget::ChatWidget) {
+    crate::tui::multimodal::report_busy_image_paste(chat_widget);
+    let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
+    flush_chat_widget(guard, chat_widget, width);
+}
+
 /// Drain newly-committed cells from the widget and render each
 /// to the terminal scrollback. Single choke point for all
 /// "a cell just landed in history" writes — callers don't touch
@@ -4957,6 +4973,28 @@ fn take_ready_result_if_all_closure_barriers_clear<T>(
         .all_clear()
         .then(|| turn_result_ready.take())
         .flatten()
+}
+
+fn finish_turn_projection(
+    widget: &mut chat_widget::ChatWidget,
+    ctx: chat_widget::TurnContext,
+    result: &Result<crate::cli::turn::turn_entry::InteractiveTurnOutcome, String>,
+) {
+    use crate::cli::turn::turn_entry::InteractiveTurnOutcome;
+    if let Err(error) = result
+        && let Some(event) =
+            chat_widget::translate(TuiAppEvent::TurnError(error.clone()), Default::default())
+    {
+        widget.handle_event(event);
+    }
+    if let Some(event) = chat_widget::translate(TuiAppEvent::TurnComplete, ctx) {
+        widget.handle_event(event);
+    }
+    // Direct UI errors can overtake accepted child events. Only the drained
+    // projection and the settled outcome together can justify a notice.
+    if matches!(result, Err(_) | Ok(InteractiveTurnOutcome::Failed(_))) {
+        widget.notify_unconfirmed_agents();
+    }
 }
 
 fn begin_turn_result_closure<T>(
@@ -11511,7 +11549,7 @@ pub(crate) async fn run_tui_session(
                     && let Some(session_id) = completion.session_id.as_deref()
                 {
                     state.set_session_id(session_id.to_string());
-                    crate::cli::session::session_startup::initialize_journal_pub(
+                    crate::cli::session::session_startup::initialize_journal_for_launch_pub(
                         &mut state,
                         session_id,
                     );
@@ -11738,11 +11776,9 @@ pub(crate) async fn run_tui_session(
             }
             Some(event) = clipboard_image_rx.recv() => {
                 if let Some(cell) = crate::tui::multimodal::apply_clipboard_image_read(
-                    &state, &mut bottom_pane, event,
+                    &state, &mut bottom_pane, event, chat_widget.history(),
                 ) {
-                    chat_widget.commit_system(cell);
-                    let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                    flush_chat_widget(&mut guard, &mut chat_widget, width);
+                    show_image_notice(&mut guard, &mut chat_widget, cell);
                     frame_requester.schedule_frame();
                 }
             }
@@ -11878,55 +11914,16 @@ pub(crate) async fn run_tui_session(
                                     | crossterm::event::KeyModifiers::SUPER,
                             )
                         {
-                            if bottom_pane.has_parked_images() {
-                                chat_widget.commit_system(history_cell::system::SystemCell::info(
-                                    "Another draft has images. Return to it before pasting more. If browsing history, press Down.",
-                                ));
-                                let width = guard.terminal.size().map(|size| size.width).unwrap_or(80);
-                                flush_chat_widget(&mut guard, &mut chat_widget, width);
-                                frame_requester.schedule_frame();
-                                continue;
+                            if let Some(cell) = crate::tui::multimodal::start_image_paste(
+                                crate::tui::multimodal::ImagePasteSource::Clipboard,
+                                &state,
+                                &mut bottom_pane,
+                                api,
+                                profile,
+                                &clipboard_image_tx,
+                            ) {
+                                show_image_notice(&mut guard, &mut chat_widget, cell);
                             }
-                            let Some((request_id, cancel)) = bottom_pane.composer.begin_image_read() else {
-                                continue;
-                            };
-                            let session_id = state.session_id.clone();
-                            let attachment_epoch = state.session_attachment_epoch;
-                            let image_usage = astra_services::image_input::message_image_usage(&bottom_pane.composer.images);
-                            let model_name = astra_core::model_override::normalize_model_override(
-                                state.model.as_deref(),
-                            )
-                            .map(str::to_owned);
-                            let offering_id = state
-                                .model
-                                .as_ref()
-                                .and_then(|model| model.offering_id())
-                                .map(str::to_owned);
-                            let cached_support = bottom_pane.loaded_model_catalog().map(|catalog| {
-                                crate::tui::multimodal::check_image_support(
-                                    model_name.as_deref(), offering_id.as_deref(), catalog,
-                                )
-                            });
-                            let owner = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
-                            let auth = crate::cli::session::session_runtime::capture_presented_auth(profile, &owner);
-                            let catalog_api = api.clone();
-                            let tx = clipboard_image_tx.clone();
-                            tokio::spawn(cancel.run_until_cancelled_owned(async move {
-                                let result = crate::tui::multimodal::read_clipboard_image(
-                                    image_usage, model_name.as_deref(), offering_id.as_deref(),
-                                    cached_support, &catalog_api, auth.as_ref(),
-                                    crate::cli::clipboard::read_clipboard_image_async(),
-                                ).await;
-                                let event = crate::tui::multimodal::ClipboardImageReadEvent {
-                                    request_id,
-                                    session_id,
-                                    attachment_epoch,
-                                    model_name,
-                                    offering_id,
-                                    result,
-                                };
-                                let _ = tx.send(event).await;
-                            }));
                             frame_requester.schedule_frame();
                             continue;
                         }
@@ -13350,7 +13347,7 @@ pub(crate) async fn run_tui_session(
                                                         TuiEvent::Key(k, input_at) => {
                                                             if !bottom_pane.has_active_view() && k.code == crossterm::event::KeyCode::Char('v')
                                                                 && k.modifiers.intersects(crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::SUPER) {
-                                                                chat_widget.commit_system(history_cell::system::SystemCell::info("Paste the image after the current turn finishes."));
+                                                                show_busy_image_notice(&mut guard, &mut chat_widget);
                                                                 frame_requester.schedule_frame();
                                                                 continue;
                                                             }
@@ -13637,12 +13634,12 @@ pub(crate) async fn run_tui_session(
                                                                             frame_requester.schedule_frame();
                                                                             continue;
                                                                         }
-                                                                        if slash_dispatch::requests_tool_delivery_details(&queued_text) {
+                                                                        if slash_dispatch::requests_last_turn_details(&queued_text) {
                                                                             if !delivery_details_requested {
                                                                                 delivery_details_requested = true;
                                                                                 commit_submission_projection(&mut chat_widget, &queued_text, 0);
                                                                                 chat_widget.commit_concurrent_system(history_cell::system::SystemCell::response(
-                                                                                    "Delivery details will appear here when this turn finishes.",
+                                                                                    "Model and tool details will appear here when this turn finishes.",
                                                                                 ));
                                                                                 flush_chat_widget(&mut guard, &mut chat_widget, w);
                                                                                 frame_requester.schedule_frame();
@@ -14191,6 +14188,10 @@ pub(crate) async fn run_tui_session(
                                 }
                                                         }
                                                         TuiEvent::Paste(text) => {
+                                                            if crate::tui::multimodal::composer_image_path(&bottom_pane, &text).is_some()
+                                                            {
+                                                                show_busy_image_notice(&mut guard, &mut chat_widget);
+                                                            }
                                                             bottom_pane.handle_session_paste(&text, chat_widget.history());
                                                             frame_requester.schedule_frame();
                                                             {
@@ -14851,7 +14852,7 @@ pub(crate) async fn run_tui_session(
                                         }
                                     }
                                     if delivery_details_requested && same_turn_scope {
-                                        chat_widget.commit_concurrent_system(slash_dispatch::tool_delivery_details_cell(&state));
+                                        chat_widget.commit_concurrent_system(slash_dispatch::last_turn_details_cell(&state));
                                     }
                                     if same_turn_scope && let Some(Ok(mode)) = permission_control.reconcile(&perm_mode_mirror) {
                                         bottom_pane.clear_staged_permission_mode();
@@ -15039,15 +15040,6 @@ pub(crate) async fn run_tui_session(
                                             &mut board_user_pin,
                                         );
                                     }
-                                    if let Err(ref e) = turn_result {
-                                        if let Some(ev) = chat_widget::translate(
-                                            TuiAppEvent::TurnError(e.clone()),
-                                            chat_widget::TurnContext::default(),
-                                        ) {
-                                            chat_widget.handle_event(ev);
-                                        }
-                                    }
-
                                     // Update footer
                                     if let Some(ref m) = state.model { bottom_pane.footer.model = Some(m.to_string()); }
                                     bottom_pane.footer.permission_mode = Some(state.perm_manager.mode());
@@ -15145,12 +15137,7 @@ pub(crate) async fn run_tui_session(
                                             cumulative_cost_usd: turn_usage
                                                 .and(state.total_session_cost),
                                         };
-                                        if let Some(ev) = chat_widget::translate(
-                                            TuiAppEvent::TurnComplete,
-                                            ctx,
-                                        ) {
-                                            chat_widget.handle_event(ev);
-                                        }
+                                        finish_turn_projection(&mut chat_widget, ctx, &turn_result);
                                     }
                                     // Flush everything new from the widget
                                     // (assistant cell + tool cells +
@@ -15710,6 +15697,24 @@ pub(crate) async fn run_tui_session(
                                 }
                     }
                     TuiEvent::Paste(text) => {
+                        if model_setup_tasks.is_empty()
+                            && login_tasks.is_empty()
+                            && let Some(path) = crate::tui::multimodal::composer_image_path(&bottom_pane, &text)
+                        {
+                            if let Some(cell) = crate::tui::multimodal::start_image_paste(
+                                crate::tui::multimodal::ImagePasteSource::File { path, text: &text },
+                                &state,
+                                &mut bottom_pane,
+                                api,
+                                profile,
+                                &clipboard_image_tx,
+                            ) {
+                                bottom_pane.handle_session_paste(&text, chat_widget.history());
+                                show_image_notice(&mut guard, &mut chat_widget, cell);
+                            }
+                            frame_requester.schedule_frame();
+                            continue;
+                        }
                         // BottomPane routes short pastes to the textarea
                         // verbatim and folds multi-line pastes behind a
                         // `[Pasted #N · M lines]` placeholder. The
@@ -19730,6 +19735,61 @@ mod tests {
             )
             .is_some()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_turn_notifies_after_direct_error_overtakes_queued_agent_gap() {
+        use crate::cli::turn::turn_entry::InteractiveTurnOutcome;
+        use ui_adapter::ReplUiAdapter;
+        for (outcome, expected) in [
+            (Ok(InteractiveTurnOutcome::Failed(None)), 1),
+            (Ok(InteractiveTurnOutcome::Completed(None)), 0),
+        ] {
+            let (tx, mut rx) = stream_bridge::create_channels();
+            let mut ui =
+                ui_adapter::TuiUiAdapter::new(tx.clone(), Default::default(), "turn", None, None);
+            let (stream, bridge) = stream_bridge::create_controlled_per_turn_bridge(tx);
+            let mut widget = chat_widget::ChatWidget::new("session");
+            // Do not yield between sends. The direct error reaches the reducer
+            // before the bridge can forward the already accepted gap.
+            stream
+                .try_send(crate::cli::chat_stream::StreamEvent::AgentLiveGap(
+                    astra_turn_core::agent_live_event::AgentLiveGap {
+                        agent_id: "reviewer".into(),
+                        run_id: "child".into(),
+                        dropped_event_count: 1,
+                    },
+                ))
+                .unwrap();
+            ui.show_error("stopped");
+            let mut ready = None;
+            begin_turn_result_closure(&bridge, &mut ready, outcome);
+            let first = rx.try_recv().unwrap();
+            assert!(matches!(first, TuiAppEvent::TurnError(_)));
+            widget.handle_event(chat_widget::translate(first, Default::default()).unwrap());
+            loop {
+                let event = rx.recv().await.unwrap();
+                if matches!(event, TuiAppEvent::TurnProjectionDrained) {
+                    break;
+                }
+                if let Some(event) = chat_widget::translate(event, Default::default()) {
+                    widget.handle_event(event);
+                }
+            }
+            assert_eq!(widget.agent_run_ids(), ["reviewer"]);
+            finish_turn_projection(&mut widget, Default::default(), &ready.unwrap());
+            assert_eq!(
+                widget
+                    .history()
+                    .iter()
+                    .filter_map(|cell| cell
+                        .as_any_ref()
+                        .downcast_ref::<history_cell::system::SystemCell>())
+                    .filter(|cell| cell.message().contains("/agent"))
+                    .count(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]

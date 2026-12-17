@@ -1721,6 +1721,22 @@ mod tests {
         server.verify().await;
     }
 
+    async fn mock_refresh_keys(server: &wiremock::MockServer) {
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path},
+        };
+        Mock::given(method("GET"))
+            .and(path("/protocol/openid-connect/certs"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                include_str!("../../tests/fixtures/native_refresh_jwks.json"),
+                "application/json",
+            ))
+            .expect(1)
+            .mount(server)
+            .await;
+    }
+
     fn native_session_for_observer(
         issuer: &str,
         astra_url: &str,
@@ -1843,6 +1859,7 @@ mod tests {
             .expect(2)
             .mount(&server)
             .await;
+        mock_refresh_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/protocol/openid-connect/token"))
             .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(6)))
@@ -1984,6 +2001,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        mock_refresh_keys(&server).await;
         Mock::given(method("POST"))
             .and(path("/protocol/openid-connect/token"))
             .respond_with(ResponseTemplate::new(503))

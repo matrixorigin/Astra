@@ -4114,6 +4114,15 @@ impl ToolExecutor {
     // ── Env tool: environment variable management ─────────────────────────────
 
     fn handle_introspect(&self, args: &Value) -> String {
+        if args.get("find").is_some()
+            && !args["artifact"].as_str().is_some_and(|h| {
+                h.starts_with(
+                    astra_services::session_artifact_store::SESSION_TOOL_RESULT_ARTIFACT_URI_PREFIX,
+                )
+            })
+        {
+            return "Error: find requires a local tool-result handle in artifact. For Explain, omit find and use offset/max_bytes.".into();
+        }
         if args.get("explain").is_some() {
             return "Error: Explain selectors require the server capacity; use an existing local artifact handle for CLI/Edge snapshots".to_string();
         }

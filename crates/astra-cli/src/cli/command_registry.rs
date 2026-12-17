@@ -435,7 +435,7 @@ const TUI_SESSION_SUBCOMMANDS: &[(&str, &str)] = &[
     ("history", "Read a transcript"),
     ("save", "Continue on a new device"),
     ("status", "Can you send a message?"),
-    ("status details", "Last turn’s tool results"),
+    ("status details", "Model and tool details"),
 ];
 
 const DIFF_SUBCOMMANDS: &[(&str, &str)] = &[

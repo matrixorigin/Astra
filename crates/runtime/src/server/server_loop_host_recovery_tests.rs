@@ -566,6 +566,53 @@ async fn completed_empty_response_uses_loop_settlement_once() {
     }
 }
 
+fn recovery_responses_execution(base_url: &str) -> AdmittedModelExecution {
+    let mut execution = test_gateway_execution("unused", Some(2000));
+    execution.inference_protocol = Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+    execution.response_scope = Some(format!("sha256:{}", "a".repeat(64)));
+    execution.thinking_protocol = Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
+    execution.max_completion_tokens = Some(1024);
+    execution.base_url = format!("{}/v1", base_url);
+    execution.completions_url_override = None;
+    execution
+}
+
+#[tokio::test]
+async fn eof_before_headers_consumes_one_recovery_and_keeps_both_deliveries_unknown() {
+    use crate::server::provider_test_support::{ProviderObservationsFixture, spawn_interrupted_http_server};
+    let (base, server) = spawn_interrupted_http_server(None, 2).await;
+    let ledger = ProviderObservationsFixture::default();
+    let mut host = test_host_builder("recovery-user", "send-eof")
+        .with_provider_observations(ledger.clone())
+        .with_admitted_model_execution(Some(recovery_responses_execution(&base)))
+        .build();
+    let mut state = create_durable_execution_test_state("send-eof");
+    state.thinking = ThinkingConfig::ModelDefault;
+    state.message = "answer from available evidence".into();
+    state.user_intent = state.message.clone();
+    state.messages.push(json!({"role":"user","content":state.message}));
+    let start = tokio::time::Instant::now();
+    let error = run_agentic_loop_with_host(&mut host, &mut state).await.unwrap_err();
+    assert_eq!(ledger.attempt_count(), 2, "{error:?}");
+    assert!(start.elapsed() >= std::time::Duration::from_secs(3));
+    let requests = server.await.unwrap();
+    assert!(!requests[0].is_empty());
+    assert!(requests[0] == requests[1], "cooldown changed the serialized provider request");
+    ledger.assert_quiescent();
+    assert_eq!(ledger.dispatched_attempt_statuses(), vec![astra_services::InferenceTerminalStatus::DeliveryUnknown; 2]);
+    let metadata = astra_services::models::ModelErrorMetadata::from_error(&error).unwrap();
+    metadata.validate().unwrap();
+    let fields = metadata.wire_fields();
+    assert_eq!(fields["stream_failure_reason"], "eof_before_headers");
+    assert_eq!(fields["recovery_block"], "recovery_exhausted");
+    assert!(!fields.contains_key("provider_http_status"));
+    assert!(!fields.contains_key("stream_delivery"));
+    let events = host.take_emitted_events();
+    let mut retries = events.iter().filter(|event| event["code"] == "provider_recovery");
+    assert!(retries.next().unwrap()["message"].as_str().unwrap().contains("before response headers"));
+    assert!(retries.next().is_none());
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
 async fn responses_server_error_recovery_respects_delivery_and_route() {
@@ -581,6 +628,7 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         release_before_chunk: None,
     };
     let temporary = json!({"type":"error","error":{"code":"upstream_error"}});
+    let refusal = json!({"type":"error","error":{"code":"cyber_policy","type":"invalid_request"}});
     let complete = json!({"type":"response.completed","response":{
         "id":"resp-ok","status":"completed","usage":{"input_tokens":50,"output_tokens":3},
         "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]
@@ -597,6 +645,18 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             false,
             false,
         ),
+        ("cooldown", vec![refusal.clone()], Some(vec![complete.clone()]), false, true),
+        ("cooldown-exhausted", vec![refusal.clone()], Some(vec![refusal.clone()]), false, false),
+        ("filtered-content", vec![json!({"type":"response.incomplete","response":{
+            "status":"incomplete","output":[],"incomplete_details":{"reason":"content_filter"}
+        }})], None, false, false),
+        ("policy-type-only", vec![json!({"type":"error","error":{"type":"cyber_policy"}})], None, false, false),
+        ("conflicting-policies", vec![json!({"type":"error","code":"content_filter","error":{"code":"cyber_policy"}})], None, false, false),
+        ("policy-conflicting-code", vec![json!({"type":"error","code":"other","error":{"code":"cyber_policy"}})], None, false, false),
+        ("policy-after-text", vec![json!({"type":"response.output_text.delta","delta":"answer"}),refusal.clone()], None, false, false),
+        ("policy-extra-data", vec![refusal.clone(), json!("[DONE]")], None, false, false),
+        ("policy-gateway", vec![refusal.clone()], None, true, false),
+        ("policy-conflict", vec![json!({"type":"error","status":403,"error":{"code":"cyber_policy"}})], None, false, false),
         ("first-frame", vec![temporary.clone()], Some(vec![complete.clone()]), false, true),
         (
             "echoed-request-schemas",
@@ -745,13 +805,15 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             responses,
         )])
         .await;
-        let mut execution = test_gateway_execution("unused", Some(2000));
-        execution.inference_protocol = Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
-        execution.response_scope = Some(format!("sha256:{}", "a".repeat(64)));
-        execution.thinking_protocol = Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
-        execution.max_completion_tokens = Some(1024);
-        execution.base_url = format!("{}/v1", provider.base_url);
-        execution.completions_url_override = None;
+        let mut execution = recovery_responses_execution(&provider.base_url);
+        if name == "cooldown-exhausted" {
+            // Both machine labels overlap configured headers. Public diagnostics
+            // must stay filtered without changing the decoder's recovery facts.
+            execution.header_overrides.insert("x-service".into(), "policy-service".into());
+            execution.header_overrides.insert("x-channel".into(), "request-channel".into());
+        } else if name == "filtered-content" {
+            execution.header_overrides.insert("x-service".into(), "filter-mode".into());
+        }
         if gateway {
             execution.header_overrides.insert(
                 astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER.to_string(),
@@ -768,10 +830,38 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
         state.message = "answer from available evidence".into();
         state.user_intent = state.message.clone();
         state.messages.push(json!({"role":"user","content":state.message}));
+        let started = tokio::time::Instant::now();
         let outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
         assert_eq!(outcome.is_ok(), succeeds, "{name}: {outcome:?}");
         let requests = provider.requests.lock().await;
         assert_eq!(requests.len(), expected_attempts, "{name}");
+        if name.starts_with("cooldown") {
+            assert!(started.elapsed() >= std::time::Duration::from_secs(3));
+            assert_eq!(requests[0].body, requests[1].body, "cooldown changed the provider request");
+            if !succeeds {
+                let error = outcome.as_ref().unwrap_err();
+                let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
+                assert_eq!(terminal["recovery_block"], "recovery_exhausted");
+                assert_eq!(terminal["provider_diagnostic"]["policy"], "cybersecurity");
+                assert_eq!(terminal["provider_diagnostic"]["code"], "filtered");
+                assert_eq!(terminal["provider_diagnostic"]["error_type"], "filtered");
+                assert!(error.message.contains("cybersecurity policy"));
+                assert!(!error.details_json.as_deref().unwrap().contains("cyber_policy"));
+            }
+        }
+        if name == "conflicting-policies" {
+            let error = outcome.as_ref().unwrap_err();
+            let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
+            assert_eq!(terminal["provider_diagnostic"], json!({"code":{"recognized":"cyber_policy"},"error_type":"missing"}));
+            assert!(error.message.contains("reported a response failure"), "{error:?}");
+        }
+        if name == "filtered-content" {
+            let error = outcome.as_ref().unwrap_err();
+            let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
+            assert_eq!(terminal["provider_diagnostic"], json!({"code":"filtered","error_type":"missing","policy":"content"}));
+            assert!(error.message.contains("content policy"));
+            assert!(!error.details_json.as_deref().unwrap().contains("content_filter"));
+        }
         if name == "opaque-provider-rejection" {
             let error = outcome.as_ref().unwrap_err();
             assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
@@ -780,6 +870,13 @@ async fn responses_server_error_recovery_respects_delivery_and_route() {
             let failure = state.step_recorder.events().iter()
                 .find(|event| event.event_type == astra_pipeline::step_protocol::StepEventType::LlmRoundFailed)
                 .unwrap().payload.as_ref().unwrap();
+            let terminal = astra_services::models::ModelErrorMetadata::from_error(error).unwrap().wire_fields();
+            assert_eq!(terminal["recovery_block"], "missing_recovery_evidence");
+            assert_eq!(terminal["provider_http_status"], 200);
+            assert_eq!(terminal["provider_diagnostic"], failure["provider_diagnostic"]);
+            assert_eq!(failure["provider_diagnostic"]["code"], "unrecognized");
+            assert_eq!(failure["provider_diagnostic"]["error_type"]["recognized"], "invalid_request_error");
+            assert!(failure["request_budget"]["estimated_input_tokens"].as_u64().is_some_and(|n| n > 0));
             assert_eq!(failure["upstream_type"], "invalid_request_error");
             assert!(failure.get("upstream_code").is_none());
             assert_eq!(failure["stream_failure_reason"], "provider_error_event");
