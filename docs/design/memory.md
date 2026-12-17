@@ -110,6 +110,8 @@ empty page means there are no matches **on that page**. Older or cross-session
 notes may still be relevant. The model can recall by topic and inspect exact
 IDs. The memory tool leaves trust levels to Memoria. The model cannot
 assign a `trust_tier` to its own writes.
+An update requires the latest observation of that ID to include the full note.
+If a newer preview is truncated, expand the note before replacing it.
 Reads can run together. Organization admits at most one write per batch so
 the model sees its receipt before another change can be sent. The model
 can correct an argument rejection. An unsuccessful check, access
@@ -328,7 +330,9 @@ access. See [authentication](authentication.md) for credential handling.
 Strict session recall checks the owner and session on every row. The server
 attests the Astra user, Memoria owner and session in `memory_scope`. The CLI
 also verifies the session. Both paths check project and type filters on each
-complete page before merging or limiting results. A mismatched ranked page
+complete page before merging or limiting results. The supplemental page must
+contain only working memories even when ranked recall allows every type.
+A mismatched ranked page
 fails the read. A mismatched supplemental page leaves valid ranked results
 intact and marks the check incomplete without exposing IDs from that page.
 

@@ -130,6 +130,17 @@ impl Chat {
     }
 }
 
+fn tool_output<'a>(request: &'a Value, id: &str) -> &'a str {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["tool_call_id"] == id)
+        .unwrap_or_else(|| panic!("missing tool receipt for {id}"))["content"]
+        .as_str()
+        .unwrap()
+}
+
 /// Exercise the live tool ledger, HTTP transport, provider wire and next
 /// ordinary request. Merely comparing prompt templates misses both leakage
 /// into durable history and an unusable deferred tool.
@@ -411,7 +422,8 @@ async fn memory_organization_e2e_distinguishes_rejected_arguments_from_unconfirm
 
 #[tokio::test]
 async fn memory_organization_e2e_requires_complete_working_recall_before_writing() {
-    for available in [true, false] {
+    for kind in [Some("working"), None, Some("semantic")] {
+        let complete = kind == Some("working");
         let session = format!("refresh-{}", uuid::Uuid::new_v4());
         let writes = Arc::new(AtomicUsize::new(0));
         let row = |id: &str, content: &str| {
@@ -421,15 +433,17 @@ async fn memory_organization_e2e_requires_complete_working_recall_before_writing
             })
         };
         let ranked = json!([row("first", "stale")]);
-        let page =
-            json!({"items":[row("first","current"),row("second","added")],"next_cursor":null});
+        let mut first = row("first", "current");
+        first["memory_type"] = json!(kind);
+        let page = json!({"items":[first,row("second","added")],"next_cursor":null});
         let list = move |axum::extract::Query(q): axum::extract::Query<
             std::collections::HashMap<String, String>,
         >| async move {
             if !q.contains_key("memory_type") {
                 return Ok(axum::Json(json!({"items":[],"next_cursor":null})));
             }
-            if available {
+            assert_eq!(q["memory_type"], "working");
+            if kind.is_some() {
                 Ok(axum::Json(page))
             } else {
                 Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
@@ -461,7 +475,7 @@ async fn memory_organization_e2e_requires_complete_working_recall_before_writing
                     "action": "remember", "memory_type": "profile", "content": "Prefer short summaries."
                 }),
             ),
-            answer(if available {
+            answer(if complete {
                 "Saved."
             } else {
                 "Could not check all notes."
@@ -472,26 +486,95 @@ async fn memory_organization_e2e_requires_complete_working_recall_before_writing
             .push(json!({"role":"user","content":"I prefer short summaries."}));
         let events = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
         chat.assert_complete();
-        assert_eq!(writes.load(Ordering::Relaxed), usize::from(available));
+        assert_eq!(writes.load(Ordering::Relaxed), usize::from(complete));
         assert_eq!(
             events
                 .iter()
                 .any(|e| e["code"] == "memory_organization_incomplete"),
-            !available
+            !complete
         );
         let requests = chat.gateway.requests.lock().await;
-        let result = requests[1].body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|message| message["tool_call_id"] == "lookup")
-            .unwrap()["content"]
-            .as_str()
-            .unwrap();
+        let result = tool_output(&requests[1].body, "lookup");
         assert!(result.contains("astra_memory_reconciliation"), "{result}");
-        assert_eq!(
-            result.contains("current") && result.contains("added"),
-            available
-        );
+        assert_eq!(result.contains("current"), complete);
+        assert_eq!(result.contains("added"), complete);
+        assert_eq!(result.contains("stale"), !complete);
     }
+}
+
+#[tokio::test]
+async fn memory_organization_e2e_requires_expansion_after_a_newer_preview() {
+    let session = format!("preview-{}", uuid::Uuid::new_v4());
+    let old = json!({"memory_id":"first","content":"Old summary","memory_type":"working",
+        "user_id":"provider-fixture-user","session_id":session});
+    let mut current = old.clone();
+    current["content"] = json!(format!("{}KEEP-END", "changed ".repeat(60)));
+    let ranked = json!([old]);
+    let expanded = current.clone();
+    type Query = axum::extract::Query<std::collections::HashMap<String, String>>;
+    let list = move |axum::extract::Query(q): Query| async move {
+        let row = if q.contains_key("memory_type") {
+            current
+        } else {
+            old
+        };
+        axum::Json(json!({"items":[row],"next_cursor":null}))
+    };
+    let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = writes.clone();
+    let db = axum::Router::new()
+        .route("/v1/memories", axum::routing::get(list))
+        .route(
+            "/v1/memories/retrieve",
+            axum::routing::post(move || async move { axum::Json(ranked) }),
+        )
+        .route(
+            "/v1/memories/first",
+            axum::routing::get(move || async move { axum::Json(expanded) }),
+        )
+        .route(
+            "/v1/snapshots",
+            axum::routing::post(|| async { axum::http::StatusCode::CREATED }),
+        )
+        .route(
+            "/v1/memories/first/correct",
+            axum::routing::put(move |axum::Json(body): axum::Json<Value>| async move {
+                captured.lock().unwrap().push(body["new_content"].clone());
+                axum::Json(json!({"memory_id":"corrected"}))
+            }),
+        );
+    let update = |id, content: &str| {
+        tool(
+            id,
+            json!({"action":"update","memory_id":"first","content":content,"reason":"User correction"}),
+        )
+    };
+    let responses = vec![
+        tool(
+            "lookup",
+            json!({"action":"recall","scope":"session","query":"summary","top_k":4}),
+        ),
+        update("premature", "Replacement"),
+        tool("read", json!({"action":"expand","memory_id":"first"})),
+        update("confirmed", "Replacement KEEP-END"),
+        answer("Updated."),
+    ];
+    let mut chat = Chat::new(session, db, responses).await;
+    chat.history
+        .push(json!({"role":"user","content":"Correct the summary and keep its ending."}));
+    let events = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+    chat.assert_complete();
+    assert_eq!(*writes.lock().unwrap(), vec![json!("Replacement KEEP-END")]);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["code"] == "memory_organization_incomplete")
+    );
+    let requests = chat.gateway.requests.lock().await;
+    assert!(requests[0].body.to_string().contains("Old summary"));
+    let preview = tool_output(&requests[1].body, "lookup");
+    assert!(preview.contains("changed") && preview.contains("truncated"));
+    assert!(!preview.contains("KEEP-END"));
+    assert!(tool_output(&requests[2].body, "premature").contains("expand"));
+    assert!(tool_output(&requests[3].body, "read").contains("KEEP-END"));
 }

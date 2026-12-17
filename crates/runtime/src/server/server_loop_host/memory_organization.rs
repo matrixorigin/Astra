@@ -297,26 +297,32 @@ impl Input {
     }
 
     fn inspected(&self, records: &[ToolCallRecord], id: &Value) -> bool {
-        let complete = |row: &Value| {
-            row["memory_id"] == *id
-                && row["truncated"] != true
-                && row["content"].is_string()
-                && astra_memoria::usable_read(row)
+        let Some(id) = id.as_str() else {
+            return false;
         };
-        id.is_string()
-            && (self
-                .notes
-                .iter()
-                .any(|note| !note.truncated && id == &note.memory_id)
-                || records
-                    .iter()
-                    .filter(|record| record.name == "memory" && record.ok && record.was_executed())
-                    .filter_map(observation)
-                    .any(|value| {
-                        complete(&value)
-                            || astra_memoria::strict_recall_entries(&value)
-                                .is_ok_and(|rows| rows.iter().any(complete))
-                    }))
+        // A later preview supersedes even a complete snapshot of the same ID.
+        for value in records
+            .iter()
+            .rev()
+            .filter(|record| record.name == "memory" && record.ok && record.was_executed())
+            .filter_map(observation)
+        {
+            let row = if value["memory_id"] == id {
+                Some(&value)
+            } else {
+                astra_memoria::strict_recall_entries(&value)
+                    .ok()
+                    .and_then(|rows| rows.iter().find(|row| row["memory_id"] == id))
+            };
+            if let Some(row) = row {
+                return row.get("truncated").is_none_or(|flag| flag == false)
+                    && row["content"].is_string()
+                    && astra_memoria::usable_read(row);
+            }
+        }
+        self.notes
+            .iter()
+            .any(|note| note.memory_id == id && !note.truncated)
     }
 }
 
@@ -463,7 +469,11 @@ mod tests {
             assert!(!check(action, record(full.clone())));
         }
         assert!(check("update", record(full.clone())));
-        assert!(check("update", record(json!([full]))));
+        let preview = record(json!([{"memory_id":"m","content":"preview…","truncated":true}]));
+        let other = record(json!({"memory_id":"other","content":"unrelated"}));
+        let id = json!("m");
+        assert!(!command.inspected(&[record(full.clone()), preview.clone(), other.clone()], &id));
+        assert!(command.inspected(&[preview, record(json!([full])), other], &id));
         assert!(!check(
             "update",
             record(json!({"memory_id":"other","content":"a different record"}))

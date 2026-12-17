@@ -226,7 +226,7 @@ pub fn validate_recall_result_filters(
 /// replace semantic results with the same `memory_id` without changing their
 /// relevance order. Other working entries fill remaining slots without a
 /// relevance score. A bounded notice identifies listed entries which did not
-/// fit; they are not claimed to match the query. Non-working entries are ignored.
+/// fit. A type mismatch invalidates the entire supplemental page.
 ///
 /// Identity validation intentionally remains outside this projection helper:
 /// transports must validate the fallback payload against the authenticated
@@ -246,6 +246,11 @@ pub fn merge_strict_recall_working_memory(
     let Ok(candidates) = strict_recall_entries(working_payload) else {
         return note_strict_recall_working_unavailable(payload);
     };
+    // Both transports request working only, even for an unfiltered ranked
+    // query. Check the entire page before selecting rows or exposing IDs.
+    if candidates.iter().any(|row| row["memory_type"] != "working") {
+        return note_strict_recall_working_unavailable(payload);
+    }
     let list_limit = limit.min(MAX_STRICT_RECALL_WORKING_ITEMS);
     let mut more_may_exist = candidates.len() > list_limit
         || match working_payload.get("next_cursor") {
@@ -259,11 +264,6 @@ pub fn merge_strict_recall_working_memory(
 
     let mut listed = HashMap::new();
     for entry in candidates {
-        match entry.get("memory_type").and_then(Value::as_str) {
-            Some("working") => {}
-            Some(_) => continue,
-            None => return note_strict_recall_working_unavailable(payload),
-        }
         let Some(id) = entry
             .get("memory_id")
             .and_then(Value::as_str)
@@ -320,9 +320,6 @@ pub fn merge_strict_recall_working_memory(
         }
     }
     for entry in candidates {
-        if entry.get("memory_type").and_then(Value::as_str) != Some("working") {
-            continue;
-        }
         if let Some(id) = entry.get("memory_id").and_then(Value::as_str)
             && listed.contains_key(id)
             && ids.insert(id)
@@ -1414,7 +1411,6 @@ mod tests {
             "items": [
                 {"memory_id": "working-1", "memory_type": "working", "content": "first", "user_id": "user-1", "session_id": "session-1"},
                 {"memory_id": "working-1", "memory_type": "working", "content": "first", "user_id": "user-1", "session_id": "session-1"},
-                {"memory_id": "episodic-2", "memory_type": "episodic", "user_id": "user-1", "session_id": "session-1"},
                 {"memory_id": "working-2", "memory_type": "working", "content": "second", "user_id": "user-1", "session_id": "session-1"}
             ]
         });
@@ -1539,6 +1535,10 @@ mod tests {
     fn malformed_working_pages_do_not_replace_valid_ranked_results() {
         let ranked = json!({"items":[{"memory_id":"m1", "content":"ranked fact"}]});
         for items in [
+            json!([
+                {"memory_id":"m1", "memory_type":"working", "content":"updated"},
+                {"memory_id":"other", "memory_type":"semantic", "content":"unrelated"}
+            ]),
             json!([{"memory_id":"m1", "memory_type":"working", "content":null}]),
             json!([{"memory_id":"m1", "memory_type":"working"}]),
             json!([{"memory_id":"m1", "memory_type":"working", "content":"  "}]),

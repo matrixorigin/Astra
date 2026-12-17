@@ -1767,7 +1767,6 @@ mod tests {
             "items": [
                 {"memory_id": "existing", "memory_type": "working", "content":"existing", "user_id": "user-3", "session_id": "session-7"},
                 {"memory_id": "working-1", "memory_type": "working", "content":"first", "user_id": "user-3", "session_id": "session-7"},
-                {"memory_id": "not-working", "memory_type": "episodic", "user_id": "user-3", "session_id": "session-7"},
                 {"memory_id": "working-2", "memory_type": "working", "content":"second", "user_id": "user-3", "session_id": "session-7"}
             ]
         });
