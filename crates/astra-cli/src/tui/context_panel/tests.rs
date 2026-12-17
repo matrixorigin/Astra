@@ -448,7 +448,7 @@ fn skills_fall_back_to_last_turn_selected_skills_when_trace_silent() {
     let t = trace(100_000, 1_000, 0, 0, 0, 0);
     let mut snap = ContextSnapshot::default();
     snap.selected_skills = vec!["review_changes".into(), "verify_task".into()];
-    let b = ContextBreakdown::from_trace_with(&t, &snap);
+    let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
     let names: Vec<&str> = b.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["review_changes", "verify_task"]);
     assert!(
@@ -474,7 +474,7 @@ fn selected_skills_do_not_override_trace_injected_skills() {
     };
     let mut snap = ContextSnapshot::default();
     snap.selected_skills = vec!["fallback_ignored".into()];
-    let b = ContextBreakdown::from_trace_with(&t, &snap);
+    let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
     let names: Vec<&str> = b.skills.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(names, vec!["real_from_trace"]);
 }
@@ -511,7 +511,7 @@ fn session_summary_flows_through_snapshot() {
         diagnostics_context: None,
         read_activity: Default::default(),
     });
-    let b = ContextBreakdown::from_trace_with(&t, &snap);
+    let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
     let s = b.session_summary.expect("session populated");
     assert_eq!(s.turn, 5);
     assert!((s.total_cost.unwrap() - 0.1234).abs() < 1e-9);

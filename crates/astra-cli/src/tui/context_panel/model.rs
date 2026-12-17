@@ -699,18 +699,24 @@ impl ContextBreakdown {
         self.limit > 0 || !self.categories.is_empty() || self.first_focusable_section().is_some()
     }
 
-    /// Build from the most recent full [`ContextAssemblyTrace`].
-    /// Equivalent to [`from_trace_with`] with an empty snapshot —
-    /// no content previews, just the counts the trace carries.
+    #[cfg(test)]
     pub fn from_trace(trace: &ContextAssemblyTrace) -> Self {
-        Self::from_trace_with(trace, &ContextSnapshot::default())
+        Self::from_trace_with(
+            trace,
+            &ContextSnapshot::default(),
+            trace.system_prompt.admitted_memories().unwrap_or_default(),
+        )
     }
 
     /// Build from a trace plus auxiliary local evidence. The trace's history
     /// preview describes admission input; the snapshot adds
     /// environment, skill and session facts without attempting an ordinal
     /// join to local transcript cells.
-    pub fn from_trace_with(trace: &ContextAssemblyTrace, snap: &ContextSnapshot<'_>) -> Self {
+    pub fn from_trace_with(
+        trace: &ContextAssemblyTrace,
+        snap: &ContextSnapshot<'_>,
+        excerpts: &[MemoryInjection],
+    ) -> Self {
         let budget = &trace.token_budget;
         let limit = budget.max_tokens;
         let pct = |tokens: u32| -> f64 {
@@ -845,7 +851,7 @@ impl ContextBreakdown {
             })
             .unwrap_or_default();
 
-        let memory_focus = build_memory_focus(trace);
+        let memory_focus = build_memory_focus(trace, excerpts);
         let prompt_signals = build_prompt_signals(trace);
         let session_summary = snap.session.clone();
         let compaction = build_compaction_summary(trace, snap);
@@ -905,7 +911,7 @@ fn build_compaction_summary(
     }
 }
 
-fn build_memory_focus(trace: &ContextAssemblyTrace) -> MemoryFocus {
+fn build_memory_focus(trace: &ContextAssemblyTrace, excerpts: &[MemoryInjection]) -> MemoryFocus {
     let m = &trace.memory;
     let rejected: Vec<MemoryRejectionItem> = m
         .memories_rejected
@@ -916,10 +922,7 @@ fn build_memory_focus(trace: &ContextAssemblyTrace) -> MemoryFocus {
             reason: render_rejection_reason(&r.rejection_reason),
         })
         .collect();
-    let prompt_injected: Vec<InjectedMemoryItem> = trace
-        .system_prompt
-        .admitted_memories()
-        .unwrap_or_default()
+    let prompt_injected: Vec<InjectedMemoryItem> = excerpts
         .iter()
         .filter(|mi: &&MemoryInjection| mi.tokens > 0)
         .map(|mi| InjectedMemoryItem {

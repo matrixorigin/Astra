@@ -2232,7 +2232,6 @@ mod tests {
 
     #[test]
     fn prompt_signals_section_collapsed_lists_names_expanded_describes() {
-        use super::super::model::ContextSnapshot;
         let mut t = trace(100_000, 1_000, 0, 0, 0, 0);
         t.system_prompt.context_signals = PromptContextSignals {
             memory_signal_detected: true,
@@ -2242,7 +2241,7 @@ mod tests {
         t.system_prompt.guidance_signals = PromptGuidanceSignals {
             parallel_batching_nudge: true,
         };
-        let b = ContextBreakdown::from_trace_with(&t, &ContextSnapshot::default());
+        let b = ContextBreakdown::from_trace(&t);
         let focus = ViewState::collapsed(Some(Section::PromptSignals));
         let collapsed: String = build_lines_with(&b, 80, focus)
             .iter()
@@ -2324,7 +2323,7 @@ mod tests {
             diagnostics_context: None,
             read_activity: Default::default(),
         });
-        let b = ContextBreakdown::from_trace_with(&t, &snap);
+        let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
         let state = ViewState {
             focus: Some(Section::Session),
             expanded: Some(Section::Session),
@@ -2423,7 +2422,7 @@ mod tests {
         snap.cwd = Some("~/github/astra".into());
         snap.git_branch = Some("improve_tui3".into());
         snap.model = Some("test-model-x");
-        let b = ContextBreakdown::from_trace_with(&t, &snap);
+        let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
         let state = ViewState {
             focus: Some(Section::SystemPrompt),
             expanded: Some(Section::SystemPrompt),
@@ -2453,7 +2452,7 @@ mod tests {
         t.system_prompt.environment_tokens = 500;
         let mut snap = ContextSnapshot::default();
         snap.cwd = Some("~/code".into());
-        let b = ContextBreakdown::from_trace_with(&t, &snap);
+        let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
         let state = ViewState::collapsed(Some(Section::SystemPrompt));
         let text: String = build_lines_with(&b, 80, state)
             .iter()
@@ -2712,7 +2711,7 @@ mod tests {
             preview: "local transcript item".into(),
             body: "local transcript body that must not be attributed to the prompt trace".into(),
         });
-        let b = ContextBreakdown::from_trace_with(&t, &snap);
+        let b = ContextBreakdown::from_trace_with(&t, &snap, &[]);
         let state = ViewState {
             focus: Some(Section::History),
             expanded: Some(Section::History),

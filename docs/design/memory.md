@@ -160,8 +160,10 @@ Missing evidence leaves the preview unavailable.
 Failed pages supply a category without backend response text.
 `/memory context` reads the completed turn’s local trace. The view describes
 assembly only. It cannot establish that a note influenced the answer.
-The CLI hides excerpts when memory is off or the current session and turn
-cannot be verified. Reading the current note uses the usual authorized route.
+Both `/memory context` and `/context` hide prompt excerpts when memory is off
+or the current session and turn cannot be verified. Historical traces can
+still supply usage and compaction diagnostics. Reading the current note
+uses the usual authorized route.
 
 ### Opening hints
 

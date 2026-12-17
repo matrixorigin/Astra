@@ -1323,6 +1323,20 @@ fn context_read(
     })
 }
 
+/// Only the committed trace carries a local turn number. The observability
+/// ring can supply historical diagnostics but cannot prove prompt freshness.
+fn current_memory_prompt(
+    state: &SessionState,
+    recovered: bool,
+) -> Option<&astra_turn_core::context_assembly_trace::SystemPromptBreakdown> {
+    let cached = state.latest_context_assembly_trace.as_ref()?;
+    (state.runtime_config.memory.enabled
+        && !recovered
+        && cached.local_turn == state.turn
+        && state.session_id.as_deref() == Some(cached.trace.session_id.as_str()))
+    .then_some(&cached.trace.system_prompt)
+}
+
 /// Build `/context` from the same committed trace that session recovery and
 /// `/inspect` use. Streaming/server paths may commit a trace into
 /// `SessionState` without mirroring it into the local observability ring, so
@@ -1349,7 +1363,10 @@ fn context_breakdown_for_panel(
         return ContextBreakdown::from_snapshot_without_trace(snapshot);
     }
     if let Some(trace) = state.latest_context_assembly_trace.as_ref() {
-        return ContextBreakdown::from_trace_with(&trace.trace, snapshot);
+        let excerpts = current_memory_prompt(state, recovered_request)
+            .and_then(|prompt| prompt.admitted_memories())
+            .unwrap_or_default();
+        return ContextBreakdown::from_trace_with(&trace.trace, snapshot, excerpts);
     }
 
     let Some(session) = state.observability_session.as_ref() else {
@@ -1359,7 +1376,7 @@ fn context_breakdown_for_panel(
     guard
         .context_traces
         .last()
-        .map(|trace| ContextBreakdown::from_trace_with(trace, snapshot))
+        .map(|trace| ContextBreakdown::from_trace_with(trace, snapshot, &[]))
         .unwrap_or_else(|| ContextBreakdown::from_snapshot_without_trace(snapshot))
 }
 
@@ -1554,18 +1571,9 @@ fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelection
         .with_command("/memory context")
         .with_results(vec![ViewResult::InsertCommand("/config".into())]);
     }
-    let Some(cached) = state
-        .latest_context_assembly_trace
-        .as_ref()
-        .filter(|cached| {
-            !recovered
-                && cached.local_turn == state.turn
-                && state.session_id.as_deref() == Some(cached.trace.session_id.as_str())
-        })
-    else {
+    let Some(prompt) = current_memory_prompt(state, recovered) else {
         return memory_picker("No prompt record for this turn · Browse saved notes", None);
     };
-    let prompt = &cached.trace.system_prompt;
     let Some(notes) = prompt.admitted_memories() else {
         return memory_picker(
             "Memory details unavailable for this prompt · Browse saved notes",
@@ -5802,6 +5810,7 @@ mod routing_tests {
             session_id: "current".into(),
             ..Default::default()
         };
+        trace.token_budget.total_used = 120;
         trace.system_prompt.repository_memories = vec![MemoryInjection {
             memory_id: "-note with spaces".into(),
             memory_type: "profile".into(),
@@ -5822,12 +5831,27 @@ mod routing_tests {
             };
             command
         };
+        let panel_notes = |state: &SessionState, recovered| {
+            let panel =
+                context_breakdown_for_panel(state, &mut ContextSnapshot::default(), recovered);
+            if !recovered {
+                assert_eq!(panel.total_used, 120, "keep historical usage diagnostics");
+            }
+            panel.memory_focus.prompt_injected
+        };
+        assert!(panel_notes(&state, false).is_empty());
         let legacy = view_text(&super::memory_context_picker(&state, false));
         assert!(legacy.contains("Memory details unavailable"));
         assert!(!legacy.contains("Keep replies short"));
         assert_eq!(select(&state, false), "/memory search");
         let cached = state.latest_context_assembly_trace.as_mut().unwrap();
         cached.trace.system_prompt.memory_admission_recorded = true;
+        assert_eq!(panel_notes(&state, false)[0].preview, "Keep replies short");
+        assert!(panel_notes(&state, true).is_empty());
+        state.runtime_config.memory.enabled = false;
+        assert!(panel_notes(&state, false).is_empty());
+        state.runtime_config.memory.enabled = true;
+        let cached = state.latest_context_assembly_trace.as_mut().unwrap();
         let mut invalid = cached.trace.system_prompt.repository_memories[0].clone();
         invalid.memory_id.clear();
         cached.trace.system_prompt.repository_memories.push(invalid);
@@ -5840,10 +5864,12 @@ mod routing_tests {
         );
         assert_eq!(select(&state, true), "/memory search");
         state.turn += 1;
+        assert!(panel_notes(&state, false).is_empty());
         assert_eq!(select(&state, false), "/memory search");
         state.turn -= 1;
         let cached = state.latest_context_assembly_trace.as_mut().unwrap();
         cached.trace.session_id = "other".into();
+        assert!(panel_notes(&state, false).is_empty());
         assert_eq!(select(&state, false), "/memory search");
         let cached = state.latest_context_assembly_trace.as_mut().unwrap();
         cached.trace.session_id = "current".into();
