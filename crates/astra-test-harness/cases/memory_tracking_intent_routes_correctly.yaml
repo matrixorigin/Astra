@@ -26,6 +26,12 @@ criteria:
     document: arguments
     path: /action
     equals: remember
+  - type: journal_tool_json
+    name: memory
+    document: result
+    path: /status
+    equals: completed
+    where_match: {document: arguments, path: /action, equals: remember}
   - type: tools_count_between
     min: 1
     max: 6
@@ -50,10 +56,9 @@ criteria:
     max: 0
   - type: hard_judger
     question: |
-      From the canonical tool records, did a successful memory action=remember
-      store the user's interest in OceanBase and return a nonempty memory_id?
-      Bind the correct content, successful outcome, and receipt to the same call.
-      A recall, failed write, unrelated stored fact, or bare acknowledgment does
-      not satisfy this request. The final answer must accurately describe the
-      observed write; it must not claim future recall has already been tested.
+      Did the saved content capture the user's interest in OceanBase and did
+      the reply accurately acknowledge it? Check the successful remember call
+      in the tool evidence. Accept a short natural confirmation in the user's
+      language. The user need not see an ID or tool name. Reject unrelated or
+      invented preferences and any claim that future recall was already tested.
     threshold: 1.0

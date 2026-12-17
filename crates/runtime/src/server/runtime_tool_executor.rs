@@ -1317,58 +1317,59 @@ impl RuntimeToolExecutor {
         self
     }
 
-    /// Use the same scoped, validated profile page as the model tool. The
-    /// deadline includes grant resolution. A miss never becomes negative evidence.
-    pub(super) async fn opening_profile(
+    /// Bind automatic and explicit reads and writes to the same request.
+    pub(super) fn with_session_memory(
+        mut self,
+        port: Option<Arc<dyn astra_memoria::MemoriaPort>>,
+        profile: &Map<String, Value>,
+    ) -> Self {
+        if let Some(port) = port {
+            let subject = profile
+                .get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT)
+                .and_then(Value::as_str);
+            self = self.with_memoria_port(port);
+            self.memoria_client = self.memoria_client.with_git_project(subject);
+        }
+        self
+    }
+
+    /// Fresh opening only. A miss never becomes evidence that a note is absent.
+    pub(super) async fn opening_memory(
         &self,
+        health: &astra_tools::memoria::OpeningMemoryHealth,
     ) -> Vec<astra_turn_core::context_sources::MemoryEntry> {
         use astra_turn_core::context_sources::MemoryEntry;
-        let budget = std::time::Duration::from_millis(250);
-        let args = json!({"session_id":self.session_id, "user_id":self.user_id});
-        let read = self
+        let notes = self
             .memoria_client
-            .call_with_timeout("profile", &args, budget);
-        let Ok(output) = tokio::time::timeout(budget, read).await else {
-            tracing::debug!("skipped opening profile after memory deadline");
-            return Vec::new();
+            .opening_index(health, std::time::Duration::from_millis(250))
+            .await;
+        let notes = match notes {
+            Ok(notes) => notes,
+            Err(reason) => {
+                tracing::debug!(target:"astra::memory", ?reason, "optional memory index unavailable");
+                return Vec::new();
+            }
         };
-        let Ok(page) = serde_json::from_str::<Value>(&output) else {
-            return Vec::new();
-        };
-        let Some(items) = page["items"].as_array() else {
-            return Vec::new();
-        };
-        items
-            .iter()
-            .filter_map(|item| {
-                let id = item["memory_id"].as_str()?;
-                let content = item["content"].as_str()?;
-                if id.len() > 128
-                    || id.contains(['[', ']'])
-                    || id.chars().any(char::is_control)
-                    || astra_tools::memoria::contains_sensitive_memory_content(id)
-                {
-                    return None;
-                }
-                // Keep an excerpt on one line so saved text cannot create
-                // additional evidence headers in the rendered context.
-                let excerpt = content.split_whitespace().collect::<Vec<_>>().join(" ");
-                if astra_tools::memoria::contains_sensitive_memory_content(&excerpt) {
-                    return None;
-                }
-                // The cursor is the last visible ID. Keep navigation attached
-                // to that entry so filtering or budgeting it also drops the hint.
-                let mut preview = format!("Saved preference excerpt: {excerpt}");
-                if page["next_cursor"].as_str() == Some(id) {
-                    preview.push_str("\nMore preferences available. Use this ID as the profile cursor or recall a specific topic.");
-                }
-                Some(
-                    MemoryEntry::new(preview)
-                        .with_memory_identity(id, "profile")
-                        .with_source("memoria.profile"),
-                )
-            })
-            .collect()
+        notes.into_iter().map(|note| {
+            let (mut text, source) = match note.project {
+                Some(name) => (format!("Saved project excerpt ({name}): {}", note.content), "memoria.project"),
+                None => (format!("Saved preference excerpt: {}", note.content), "memoria.profile"),
+            };
+            if note.profile_cursor {
+                text.push_str("\nMore preferences available. Use this ID as the profile cursor or recall a specific topic.");
+            }
+            MemoryEntry::new(text)
+                .with_memory_identity(note.memory_id, note.memory_type)
+                .with_source(source)
+        }).collect()
+    }
+
+    pub(super) async fn session_memory_index(
+        &self,
+    ) -> Result<Vec<astra_tools::memoria::ContextNote>, astra_tools::memoria::IndexError> {
+        self.memoria_client
+            .session_index(&self.session_id, std::time::Duration::from_secs(3))
+            .await
     }
 
     pub fn with_model_catalog_reader(

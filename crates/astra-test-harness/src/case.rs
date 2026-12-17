@@ -545,7 +545,7 @@ impl Case {
         for step in &mut bound.steps {
             // The interactive client expands this slash command before submission.
             if step.prompt.trim() == "/memory organize" {
-                step.prompt = astra_prompts::memory_types::organize_memory_prompt();
+                step.prompt = astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST.to_owned();
             } else {
                 text(&mut step.prompt, model)?;
             }
@@ -1173,19 +1173,26 @@ criteria:
         )
         .unwrap();
         let criteria: Vec<_> = case.criteria.into_iter().filter(|criterion|
-            matches!(criterion, Criterion::JournalToolCallCount { name, .. } if name == "memory")
+            matches!(criterion, Criterion::JournalToolCallCount { name, .. } | Criterion::JournalToolJson {name,..} if name == "memory")
         ).collect();
-        assert_eq!(criteria.len(), 1);
-        for ok in [None, Some(false), Some(true)] {
+        assert_eq!(criteria.len(), 2);
+        for (ok, status) in [
+            (None, "completed"),
+            (Some(false), "completed"),
+            (Some(true), "pending"),
+            (Some(true), "completed"),
+        ] {
             let session = SessionCapture {
                 events: vec![JournalEvent {
                     event_type: "turn".into(),
                     raw: serde_json::json!({
                         "tool_calls":[
                             {"tool_call_id":"write","name":"memory","ok":ok,
-                             "args_full":{"action":"remember","content":"The user follows OceanBase"}},
+                             "args_full":{"action":"remember","content":"The user follows OceanBase"},
+                             "result_full":{"status":status,"memory_id":"saved-fixture"}},
                             {"tool_call_id":"lookup","name":"memory","ok":true,
-                             "args_full":{"action":"recall","query":"OceanBase"}}
+                             "args_full":{"action":"recall","query":"OceanBase"},
+                             "result_full":{"status":"completed","items":[]}}
                         ]
                     }),
                 }],
@@ -1198,7 +1205,7 @@ criteria:
             );
             assert_eq!(
                 results.iter().all(|result| result.passed),
-                ok == Some(true),
+                ok == Some(true) && status == "completed",
                 "a successful recall cannot repair an unsuccessful remember"
             );
         }

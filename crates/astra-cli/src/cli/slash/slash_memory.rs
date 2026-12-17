@@ -186,21 +186,36 @@ pub(crate) async fn load_memory_list(
 
 pub(crate) use astra_memoria::memory_result_id;
 
-/// Build a short one-line display string for a raw memory JSON object.
-pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
-    let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("?");
-    if let Some(entry) = prompts::memory_proto::MemoryEntry::parse(content) {
-        entry.display_line()
-    } else {
-        let mtype = m.get("memory_type").and_then(|v| v.as_str()).unwrap_or("?");
-        let preview: String = content
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(80)
-            .collect();
-        format!("[{mtype}] {preview}")
+/// Keep the omission marker inside the preview budget. The full ID and
+/// the detail view are rendered separately and must never be shortened.
+fn memory_title(m: &serde_json::Value, limit: usize) -> (String, Option<String>) {
+    let content = m["content"].as_str().unwrap_or("?");
+    let entry = prompts::memory_proto::MemoryEntry::parse(content);
+    let body = entry.as_ref().map_or(content, |e| e.full_view()).trim();
+    let line = body.lines().next().unwrap_or("—").trim_end();
+    let mut title: String = line.chars().take(limit).collect();
+    if title.len() < body.len() {
+        if title.chars().count() == limit {
+            title.pop();
+        }
+        title.push('…');
+    }
+    let label = entry.map(|e| format!("{}/{}", e.ns, e.status).replace(char::is_control, ""));
+    (title.replace(char::is_control, " "), label)
+}
+
+fn format_memory_entry_line(m: &serde_json::Value) -> String {
+    let (title, label) = memory_title(m, 80);
+    let kind = label.unwrap_or_else(|| {
+        m["memory_type"]
+            .as_str()
+            .unwrap_or("?")
+            .replace(char::is_control, "")
+    });
+    let summary = format!("[{kind}] {title}");
+    match astra_tools::memoria::memory_project(m) {
+        Some(project) => format!("{project} · {summary}"),
+        None => summary,
     }
 }
 
@@ -279,6 +294,9 @@ fn print_memory_detail_value(m: &serde_json::Value) {
 
 pub(crate) fn memory_metadata(m: &serde_json::Value) -> Vec<(&'static str, String)> {
     let mut lines = vec![("id", memory_result_id(m).unwrap_or("?").to_owned())];
+    if let Some(project) = astra_tools::memoria::memory_project(m) {
+        lines.push(("project", project.to_owned()));
+    }
     for (label, field) in [("type", "memory_type"), ("created", "created_at")] {
         if let Some(value) = m[field].as_str().filter(|s| !s.is_empty()) {
             lines.push((label, value.replace(char::is_control, "")));
@@ -310,25 +328,11 @@ pub(crate) fn memory_body(m: &serde_json::Value) -> impl Iterator<Item = String>
 }
 
 pub(crate) fn memory_preview(m: &serde_json::Value) -> (String, String) {
-    let content = m["content"].as_str().unwrap_or("?");
-    let entry = prompts::memory_proto::MemoryEntry::parse(content);
-    let text = entry.as_ref().map_or(content, |entry| entry.compact_view());
-    let title = text
-        .lines()
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .unwrap_or("—")
-        .chars()
-        .take(240)
-        .collect::<String>()
-        .replace(char::is_control, " ");
-    let mut info = vec![];
-    if let Some(entry) = entry {
-        info.push(format!("{}/{}", entry.ns, entry.status).replace(char::is_control, ""));
-    }
+    let (title, label) = memory_title(m, 240);
+    let mut info: Vec<_> = label.into_iter().collect();
     for (key, value) in memory_metadata(m) {
         match key {
-            "type" => info.push(value),
+            "type" | "project" => info.push(value),
             "created" => info.push(
                 value
                     .split_once('T')
@@ -427,7 +431,7 @@ mod tests {
         use serde_json::json;
         let items = [
             json!({"memory_id":"working-1","memory_type":"working","content":"continue the review"}),
-            json!({"memory_id":"0123456789abcdef","memory_type":"semantic","content":"visible"}),
+            json!({"memory_id":"0123456789abcdef","memory_type":"semantic","subject_id":"project:Juniper","content":"visible"}),
         ];
         let output = super::format_visible_memories(&items, "Empty").unwrap();
         assert!(
@@ -435,14 +439,44 @@ mod tests {
             "{output}"
         );
         assert!(
-            output.contains("[semantic] visible  0123456789abcdef"),
+            output.contains("Juniper · [semantic] visible  0123456789abcdef"),
             "{output}"
         );
+        assert!(super::memory_preview(&items[1]).1.contains("Juniper"));
+        assert!(super::memory_metadata(&items[1]).contains(&("project", "Juniper".into())));
         assert_eq!(
             super::format_visible_memories(&[], "Empty").unwrap(),
             "  Empty"
         );
         assert!(super::format_visible_memories(&[json!({"content":"no id"})], "Empty").is_err());
+    }
+
+    #[test]
+    fn memory_previews_mark_omissions_without_changing_the_detail() {
+        let prefix = "记".repeat(79);
+        let mut note = serde_json::json!({
+            "memory_id": "full-id", "memory_type": "semantic", "content": format!("{prefix}1")
+        });
+        let line = |note: &serde_json::Value| {
+            super::format_visible_memories(std::slice::from_ref(note), "Empty").unwrap()
+        };
+        assert_eq!(line(&note), format!("  1. [semantic] {prefix}1  full-id"));
+        note["content"] = format!("{prefix}123").into();
+        assert_eq!(line(&note), format!("  1. [semantic] {prefix}…  full-id"));
+        assert_eq!(super::memory_preview(&note).0, format!("{prefix}123"));
+        assert_eq!(
+            super::memory_body(&note).next().unwrap(),
+            format!("{prefix}123")
+        );
+
+        note["content"] = "[@session/active] 项目摘要\n\n补充详情".into();
+        assert_eq!(line(&note), "  1. [session/active] 项目摘要…  full-id");
+        assert_eq!(super::memory_preview(&note).0, "项目摘要…");
+        note["content"] = "字".repeat(241).into();
+        assert_eq!(
+            super::memory_preview(&note).0,
+            format!("{}…", "字".repeat(239))
+        );
     }
 
     #[test]

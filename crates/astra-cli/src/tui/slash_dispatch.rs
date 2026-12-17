@@ -1501,7 +1501,7 @@ pub(super) fn memory_picker(title: &str, action: Option<&str>) -> ListSelectionV
         );
         add(
             "Organize this chat",
-            "Ask Astra to save or correct lasting facts",
+            "Compare recent decisions with saved notes and save changes",
             "/memory organize".into(),
         );
         add("All memories", "Browse every type", "/memory list".into());

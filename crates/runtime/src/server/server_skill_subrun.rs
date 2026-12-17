@@ -617,15 +617,14 @@ impl ServerSkillSubRunExecutor {
         .with_runtime_process_authorization(self.runtime_process_authorization.clone())
         .with_runtime_edge_dispatch_authorization(self.runtime_edge_dispatch_authorization.clone())
         .with_tool_execution_service(builder.build());
-        if let Some(memoria_port) = self.memoria_client.as_ref().and_then(|service| {
+        let memoria_port = self.memoria_client.as_ref().and_then(|service| {
             crate::turn::cloud::memoria_compact::bind_session_memory(
                 service,
                 &self.user_id,
                 &self.session_id,
             )
-        }) {
-            executor = executor.with_memoria_port(memoria_port);
-        }
+        });
+        executor = executor.with_session_memory(memoria_port, &self.edge_profile);
         self.apply_execution_binding_snapshot(&mut executor);
         executor.set_invocation_ledger(invocation_ledger);
         if let Some(pool) = &self.shared_pool {

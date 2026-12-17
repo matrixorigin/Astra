@@ -28,6 +28,7 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+mod memory_organization;
 mod model_routing;
 
 use crate::orchestration::{AgentProgressEvent, CancellationOrigin, ProgressEventType};
@@ -3832,7 +3833,9 @@ pub struct ServerAgenticLoopHost {
     /// current-session snapshots, compaction, and server-only/subrun paths.
     memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
     /// Consumed before the first provider attempt, including on failure.
-    pub(super) opening_profile_pending: bool,
+    pub(super) opening_memory: Option<Arc<astra_tools::memoria::OpeningMemoryHealth>>,
+    /// Immutable, request-local evidence shared by this command's tool rounds.
+    organization_input: Option<memory_organization::Input>,
     // ── Tool execution ──
     edge_callback_ledger: Arc<TokioMutex<HashMap<String, Value>>>,
     edge_dispatch_service: Option<Arc<dyn EdgeDispatchService>>,
@@ -4376,8 +4379,11 @@ impl RuntimeExecutionHandoff {
 const PRIVATE_CONTEXT_RECOVERY_MESSAGE: &str = "Model context could not be recovered. Try a new turn; if it still fails, start a new session or choose another model.";
 
 impl ServerAgenticLoopHost {
-    pub(super) fn memoria_port(&self) -> Option<Arc<dyn astra_memoria::MemoriaPort>> {
-        self.memoria_client.clone()
+    pub(super) fn bind_session_memory(
+        &self,
+        executor: super::runtime_tool_executor::RuntimeToolExecutor,
+    ) -> super::runtime_tool_executor::RuntimeToolExecutor {
+        executor.with_session_memory(self.memoria_client.clone(), &self.edge_profile)
     }
 
     pub(crate) fn set_private_reasoning_origins(&mut self, mut origins: HashSet<String>) {
@@ -6795,7 +6801,8 @@ impl ServerAgenticLoopHostBuilder {
             agent_live_mirror: None,
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
-            opening_profile_pending: false,
+            opening_memory: None,
+            organization_input: None,
             memoria_client: self
                 .memoria_client
                 .filter(|_| !edge_profile_restricted_tool_names.contains("memory")),
@@ -7209,7 +7216,11 @@ fn remove_tool_action_branches(schema: &mut Value, denied_actions: &[&str]) -> b
         .map(str::to_string)
         .collect::<Vec<_>>();
     for denied_action in denied_actions {
-        for key in ["x-astra-per-action-required", "x-astra-per-action-allowed"] {
+        for key in [
+            "x-astra-per-action-required",
+            "x-astra-per-action-allowed",
+            "x-astra-per-action-any-of-required",
+        ] {
             if let Some(map) = parameters.get_mut(key).and_then(Value::as_object_mut) {
                 map.remove(*denied_action);
             }
@@ -8517,6 +8528,10 @@ impl ServerAgenticLoopHost {
         Self::reject_calls_outside_wire_schema(&mut admission, &state.sticky_tool_schemas);
         if !already_canonicalized {
             admission = self.canonicalize_tool_admission_for_state(state, admission);
+        }
+
+        if let Some(input) = self.organization_input.as_ref() {
+            input.check_changes(&state.stall.tool_call_records, &mut admission);
         }
 
         // `workspace_mutation` is an LLM-judged task semantic, not authority.
@@ -17333,6 +17348,13 @@ impl ServerAgenticLoopHost {
         restricted_tools: &HashSet<String>,
         state: &AgenticLoopState,
     ) -> Vec<Value> {
+        if self.organizing_memory(state) {
+            return if restricted_tools.contains("memory") {
+                Vec::new()
+            } else {
+                self.organization_tools(state)
+            };
+        }
         let mut tools = self.filtered_turn_tools(restricted_tools);
         // Build the stable resident surface, then let typed runtime readiness
         // remove entries that cannot execute in the current binding. Deferred
@@ -18163,11 +18185,25 @@ impl ServerAgenticLoopHost {
             model_context_window,
         );
         let cache_cfg = PromptCacheConfig::from_cache_capability(cache_capability, provider);
-        let projected_history = self.project_model_history(&state.messages, state)?;
+        let command_history = self
+            .organization_input
+            .as_ref()
+            .map(|input| input.history(state))
+            .transpose()?;
+        // Command instructions are constant and contain no memory data. Keeping
+        // them out of the human message preserves the conversation language.
+        let command_guidance = command_history.as_ref().map(|_| {
+            crate::prompts::PromptSection::stable(
+                astra_prompts::memory_types::ORGANIZE_MEMORY_GUIDANCE,
+                crate::prompts::CacheScope::Session,
+            )
+        });
+        let request_history = command_history.as_deref().unwrap_or(&state.messages);
+        let projected_history = self.project_model_history(request_history, state)?;
         let planning_messages = if let Some(config) = self.resolved_llm_config.as_ref()
             && let Some((scope, wire_model)) = config.responses_budget_scope()
             && (matches!(projected_history, std::borrow::Cow::Owned(_))
-                || state.messages.iter().any(|message| {
+                || request_history.iter().any(|message| {
                     message
                         .get(astra_core::model_wire::responses::CONTINUATION_KEY)
                         .is_some()
@@ -18226,7 +18262,8 @@ impl ServerAgenticLoopHost {
                     &self.edge_profile,
                     plan_hint,
                 )
-                .with_extra_sections(&[], &lifecycle_sections)
+                .with_request_history(command_history)
+                .with_extra_sections(command_guidance.as_slice(), &lifecycle_sections)
                 .with_memory_entries(memory_entries)
                 .with_memory_provider_source(
                     self.memoria_client.is_some().then_some("server_config"),
@@ -18294,7 +18331,8 @@ impl ServerAgenticLoopHost {
         }
         // Admission owns canonical rewrite authority. Without a valid permit,
         // retain the request-local result and the existing WAL predecessor.
-        if let Some(summary) = result.history_summary.as_deref()
+        if !self.organizing_memory(state)
+            && let Some(summary) = result.history_summary.as_deref()
             && let Some(rewrite_permit) = state
                 .begin_canonical_rewrite()
                 .filter(|permit| permit.is_valid())
@@ -20461,7 +20499,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         }
     }
 
-    async fn on_final_output_ready(&mut self, _state: &AgenticLoopState) {
+    async fn on_final_output_ready(&mut self, state: &AgenticLoopState) {
+        if self.organization_input.is_some()
+            && memory_organization::incomplete(&state.stall.tool_call_records)
+        {
+            self.emit_progress_event(json!({
+                "type": "warning", "code": "memory_organization_incomplete",
+                "message": "Memory check or change incomplete. Review /memory before repeating any changes."
+            }));
+        }
         if let Some(context) = self.explain_analyze_context.clone() {
             let node_id = format!("{}/settlement", context.root_node_id);
             self.start_explain_analyze_node(ExplainAnalyzeNode::new(
@@ -20821,6 +20867,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             "resolved effective request tool restrictions"
         );
         let visible_tools = self.filtered_runtime_ready_turn_tools(&effective_restricted, state);
+        if self.organizing_memory(state) && self.organization_input.is_none() {
+            self.prepare_memory_organization(state, &visible_tools).await?;
+        }
         // The context contract and tool declarations must describe the same
         // provider-visible surface. At settlement/final-synthesis boundaries
         // strict-history providers intentionally reuse the preceding schema
@@ -20866,7 +20915,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if let Some((scope, model)) = llm_cfg.responses_budget_scope() {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
-        let opening_profile = if std::mem::take(&mut self.opening_profile_pending)
+        let opening_profile = if let Some(health) = self.opening_memory.take()
+            && self.organization_input.is_none()
             && self.memoria_client.is_some()
             && cache_cap.should_inject_volatile_on_round(state.current_round_index)
             && !effective_restricted.contains("memory")
@@ -20876,7 +20926,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 || self.current_deferred_tool_contract_schemas(state).iter()
                     .any(|s| tool_schema_name(s) == Some("memory")))
         {
-            executor.opening_profile().await
+            executor.opening_memory(&health).await
         } else {
             Vec::new()
         };
@@ -23209,6 +23259,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         pressure: f64,
         kind: CompactionKind,
     ) -> Result<Option<CompactionEvent>, &'static str> {
+        // The command already has its own bounded provider view. Never turn
+        // that projection into a rewrite of the user's conversation.
+        if self.organizing_memory(state) {
+            return Ok(None);
+        }
         state
             .begin_canonical_rewrite()
             .filter(|permit| permit.is_valid())
@@ -24428,14 +24483,14 @@ mod tests {
             ) -> Result<Option<astra_memoria::MemoriaToolTransport>, String> {
                 assert!(!write);
                 match self.grants.fetch_add(1, Ordering::Relaxed) {
-                    0 => Ok(Some(astra_memoria::MemoriaToolTransport {
+                    1 => Err("read denied".into()),
+                    2 => std::future::pending().await,
+                    _ => Ok(Some(astra_memoria::MemoriaToolTransport {
                         base_url: self.url.clone(),
                         owner_user_id: "provider-fixture-user".into(),
                         credential: "fixture".into(),
                         owner_scoped_master: false,
                     })),
-                    1 => Err("read denied".into()),
-                    _ => std::future::pending().await,
                 }
             }
 
@@ -24455,25 +24510,39 @@ mod tests {
             url: format!("http://{}", listener.local_addr().unwrap()),
             grants: AtomicUsize::new(0),
         });
+        let profiles = Arc::new(AtomicUsize::new(0));
         let app = axum::Router::new().route("/v1/memories", axum::routing::get(
-            |headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
+            |axum::extract::State(profiles): axum::extract::State<Arc<AtomicUsize>>, headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
                 assert_eq!(headers["x-user-id"], "provider-fixture-user");
+                if let Some(subject) = query.get("subject_id") {
+                    assert_eq!(subject, "git:0123456789abcdef0123456789abcdef:Juniper");
+                    assert_eq!(query["limit"], "6");
+                    return Ok(axum::Json(json!({"items":[
+                        {"user_id":"provider-fixture-user","memory_id":"project-note","subject_id":subject,"memory_type":"procedural","content":"Audit migrations in pairs."},
+                        {"user_id":"provider-fixture-user","memory_id":"working-note","subject_id":subject,"memory_type":"working","content":"Other session progress"}
+                    ],"next_cursor":null})));
+                }
                 assert_eq!(query["memory_type"], "profile");
-                assert_eq!(query["limit"], "5");
-                axum::Json(json!({"items":[
-                    {"memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
-                    {"memory_id":"pref-2","memory_type":"profile","content":"password: private-fixture"},
-                    {"memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
-                    {"memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
-                    {"memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
-                ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
+                assert_eq!(query["limit"], "10");
+                match profiles.fetch_add(1, Ordering::Relaxed) {
+                    0 => {}
+                    1 => return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),
+                    _ => return std::future::pending().await,
+                }
+                Ok(axum::Json(json!({"items":[
+                    {"user_id":"provider-fixture-user","memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-2","memory_type":"profile","subject_id":"project:Elsewhere","content":"Foreign preference"},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
+                    {"user_id":"provider-fixture-user","memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
+                    {"user_id":"provider-fixture-user","memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
+                ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})))
             }
-        ));
+        )).with_state(profiles.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             "ordinary memory-independent replies",
             |request| request.body["model"] == "ordinary-model",
-            (0..5).map(|_| ProviderResponse::OpenAi(json!({
+            (0..8).map(|_| ProviderResponse::OpenAi(json!({
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
             }))).collect(),
@@ -24487,6 +24556,10 @@ mod tests {
             "ordinary-model",
             None,
         )
+        .with_edge_profile(Map::from_iter([(
+            astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT.into(),
+            json!("git:0123456789abcdef0123456789abcdef:Juniper"),
+        )]))
         .with_static_tool_catalog_admissible(true)
         .with_memoria_client(Some(port.clone()))
         .build();
@@ -24498,16 +24571,15 @@ mod tests {
             "ordinary-session".into(),
             None,
             None,
-        )
-        .with_memoria_port(port.clone());
-        state.runtime_tool_executor = Some(Arc::new(executor));
-        host.opening_profile_pending = true;
+        );
+        state.runtime_tool_executor = Some(Arc::new(host.bind_session_memory(executor)));
+        let health = Arc::default();
         host.prepare_model_selection(&mut state).await.unwrap();
-        // First request, retry, then independent openings with the tool
-        // restricted, read permission denied, and grant resolution stalled.
-        for index in 0..5 {
-            if index >= 2 {
-                host.opening_profile_pending = true;
+        // Initial request, retry, restriction, denial, stalled grant, then
+        // a 503, timeout and cooldown on just the profile endpoint.
+        for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6].into_iter().enumerate() {
+            if index != 1 {
+                host.opening_memory = Some(Arc::clone(&health));
             }
             if index == 2 {
                 state.restricted_tools.insert("memory".into());
@@ -24519,7 +24591,7 @@ mod tests {
                 .await
                 .expect("memory is not required to chat");
             assert_eq!(result.accum.full_text, "Done.");
-            assert_eq!(port.grants.load(Ordering::Relaxed), [1, 1, 1, 2, 3][index]);
+            assert_eq!(port.grants.load(Ordering::Relaxed), grants);
             let requests = gateway.requests.lock().await;
             let messages = requests[index].body["messages"].to_string();
             assert_eq!(
@@ -24527,6 +24599,12 @@ mod tests {
                 index == 0
             );
             assert_eq!(messages.contains("More preferences available"), index == 0);
+            assert_eq!(
+                messages.contains("Saved project excerpt (Juniper): Audit migrations in pairs."),
+                index == 0 || index >= 5
+            );
+            assert!(!messages.contains("Foreign preference"));
+            assert!(!messages.contains("Other session progress"));
             assert_eq!(
                 messages.contains("Persistent memory is disabled"),
                 index == 2
@@ -24553,6 +24631,11 @@ mod tests {
             );
             state.commit_volatile_attempt_lease();
         }
+        assert_eq!(
+            profiles.load(Ordering::Relaxed),
+            3,
+            "project success cannot reset profile backoff"
+        );
         server.abort();
         observations.assert_quiescent();
         gateway.assert_complete();
@@ -36295,7 +36378,7 @@ mod tests {
             .with_edge_profile(profile)
             .with_memoria_client(Some(Arc::new(CompactionMemoryFixture::default())))
             .build();
-        assert!(host.memoria_port().is_none());
+        assert!(host.memoria_client.is_none());
         let block =
             host.deferred_tools_block_for_wire_surface(&[], &create_test_state(), "test", None);
         assert!(block.contains("Persistent memory is disabled"));

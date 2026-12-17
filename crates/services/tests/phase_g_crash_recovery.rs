@@ -103,12 +103,10 @@ fn read_journal_skips_malformed_lines_between_valid_ones() {
     assert_eq!(events[1].event_type, JournalEventType::Turn);
 }
 
-/// After a torn write, a subsequent append proceeds normally. New events
-/// separated by a leading newline remain readable. The torn fragment
-/// concatenates with whatever follows on the same line — that single merged
-/// line is the only one lost.
+/// An unknown tail may contain an unconfirmed privacy boundary. A later
+/// append must neither seal it nor merge a new event into it.
 #[test]
-fn append_after_torn_line_keeps_new_events_readable() {
+fn append_after_torn_line_preserves_evidence_and_rejects_new_writes() {
     let tmp = tempdir().unwrap();
     let _guard = JournalDirGuard::new(tmp.path());
     let writer = JournalWriter::new("sess-resume").unwrap();
@@ -124,29 +122,21 @@ fn append_after_torn_line_keeps_new_events_readable() {
     f.write_all(b"{\"type\":\"turn\",\"ts\":\"abc").unwrap();
     drop(f);
 
-    // Resume: legitimate append. Because `append` uses OpenOptions::append
-    // (atomic O_APPEND seek-to-end + write) and writeln adds a trailing \n,
-    // the new event still ends up on its own physical line — provided we
-    // accept that the one merged "garbage + new-event-header" line is lost.
-    // After the first resumed append any further events come back cleanly.
-    let ev2 = JournalEvent::base_public(JournalEventType::Turn, Some("sess-resume"));
-    let ev3 = JournalEvent::session_end(Some("sess-resume"), 1);
-    writer.append(&ev2).unwrap();
-    writer.append(&ev3).unwrap();
-
+    let before = fs::read(writer.path()).unwrap();
+    let event = JournalEvent::base_public(JournalEventType::Turn, Some("sess-resume"));
+    assert_eq!(
+        writer.append(&event).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        writer.append_session_end(1).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(writer.path()).unwrap(), before);
     let events = read_journal("sess-resume").unwrap();
-    // At minimum, the initial SessionStart and the final SessionEnd survive.
-    // The middle event may or may not, depending on whether it got concatenated
-    // with the torn fragment on the same physical line.
-    let types: Vec<JournalEventType> = events.iter().map(|e| e.event_type.clone()).collect();
-    assert!(
-        types.contains(&JournalEventType::SessionStart),
-        "pre-crash event must survive: {types:?}",
-    );
-    assert!(
-        types.contains(&JournalEventType::SessionEnd),
-        "post-crash event must be readable: {types:?}",
-    );
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, JournalEventType::SessionStart);
+    assert!(writer.complete_append_order_snapshot().is_err());
 }
 
 /// `flush_interrupted` on a partial turn buffer followed by a regular `flush`
@@ -465,13 +455,7 @@ mod io_error_paths {
         assert_eq!(events[2].event_type, JournalEventType::SessionEnd);
     }
 
-    /// `append_bulk` batches N events into one write. If that write fails
-    /// part-way (here simulated by making the file read-only BEFORE the
-    /// call), the contract is: either all N events land, or none do — never
-    /// a torn-line where half of event K is on disk. Because bulk uses one
-    /// `write_all` of a fully-buffered string, OS-level short writes would
-    /// be visible but in practice the open() itself fails here, so nothing
-    /// is written. We assert the strongest form (nothing written).
+    /// Open failure must leave the entire preexisting journal unchanged.
     #[test]
     fn append_bulk_is_atomic_against_open_error() {
         let tmp = tempdir().unwrap();

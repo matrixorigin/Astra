@@ -47,26 +47,29 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::HistoryCell;
-use crate::tui::markdown_render::{
-    MarkdownRow, render_markdown_rows_with_width, render_markdown_text_with_width,
-};
-use crate::tui::render::line_utils::line_to_static;
+#[cfg(test)]
+use crate::tui::markdown_render::render_markdown_text_with_width;
+use crate::tui::markdown_render::{MarkdownRow, render_markdown_rows_with_width};
 use crate::tui::turn_event::TurnEvent;
 
 /// Rows of a bounded live reply, with its display-only heading kept separate.
+/// Keeping rows instead of bare lines makes the preview own the structured-link
+/// leases even after the source cell replaces its live Markdown cache.
 #[derive(Debug, Clone)]
 pub(crate) struct AssistantReplyPreview {
     heading: Option<Line<'static>>,
-    pub(crate) body: Vec<Line<'static>>,
+    pub(crate) body: Vec<MarkdownRow>,
 }
 
 impl AssistantReplyPreview {
     pub(crate) fn into_lines(self) -> Vec<Line<'static>> {
-        let Self { heading, mut body } = self;
+        let Self { heading, body } = self;
+        let mut lines = Vec::with_capacity(body.len() + usize::from(heading.is_some()));
         if let Some(heading) = heading {
-            body.insert(0, heading);
+            lines.push(heading);
         }
-        body
+        lines.extend(body.into_iter().map(|row| row.line));
+        lines
     }
 }
 
@@ -97,7 +100,7 @@ struct LiveMarkdownLayoutCache {
     /// Keep the omission fact with the frame it describes, even when token
     /// bursts advance the source past the byte limit before the next refresh.
     source_truncated: bool,
-    lines: Vec<Line<'static>>,
+    rows: Vec<MarkdownRow>,
 }
 
 const THINK_TAGS: [(&str, &str); 2] = [("<think>", "</think>"), ("<thinking>", "</thinking>")];
@@ -183,6 +186,7 @@ pub(crate) struct AssistantCell {
     /// Raw markdown. Growing during stream via `push_delta`.
     source: String,
     think_envelope: ThinkEnvelope,
+    terminal_controls: crate::tui::render::line_utils::TerminalControlTracker,
     /// `true` while tokens can still arrive. Flipped to false by
     /// `finalize()`.
     live: bool,
@@ -207,6 +211,7 @@ impl AssistantCell {
             model_item_id: None,
             source: String::new(),
             think_envelope: ThinkEnvelope::new(""),
+            terminal_controls: crate::tui::render::line_utils::TerminalControlTracker::default(),
             live: true,
             ts: None,
             render_revision: 0,
@@ -222,6 +227,7 @@ impl AssistantCell {
         Self {
             model_item_id: None,
             think_envelope: ThinkEnvelope::new(&source),
+            terminal_controls: crate::tui::render::line_utils::TerminalControlTracker::new(&source),
             source,
             live: false,
             ts: None,
@@ -237,6 +243,9 @@ impl AssistantCell {
             TurnEvent::Assistant { ts, markdown } => Some(Self {
                 model_item_id: None,
                 think_envelope: ThinkEnvelope::new(&markdown),
+                terminal_controls: crate::tui::render::line_utils::TerminalControlTracker::new(
+                    &markdown,
+                ),
                 source: markdown,
                 live: false,
                 ts,
@@ -268,6 +277,7 @@ impl AssistantCell {
     pub fn push_delta(&mut self, delta: &str) {
         debug_assert!(self.live, "push_delta on finalised AssistantCell");
         self.source.push_str(delta);
+        self.terminal_controls.push_delta(delta);
         self.think_envelope.advance(&self.source);
         self.render_revision = self.render_revision.wrapping_add(1);
         *astra_core::sync_poison::recover_mutex_lock(&self.render_cache) = None;
@@ -277,6 +287,8 @@ impl AssistantCell {
         if text != self.source {
             self.source.clear();
             self.think_envelope = ThinkEnvelope::new("");
+            self.terminal_controls =
+                crate::tui::render::line_utils::TerminalControlTracker::default();
             self.push_delta(text);
             self.refresh_live_viewport();
         }
@@ -284,6 +296,19 @@ impl AssistantCell {
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    fn terminal_tail_window<'a>(
+        &self,
+        text: &'a str,
+        maximum_bytes: usize,
+    ) -> (&'a str, bool, bool) {
+        let offset = (text.as_ptr() as usize)
+            .checked_sub(self.source.as_ptr() as usize)
+            .filter(|offset| offset.saturating_add(text.len()) <= self.source.len())
+            .expect("live preview text must be a subslice of the assistant source");
+        self.terminal_controls
+            .tail_window(text, offset, maximum_bytes)
     }
 
     /// While streaming, an inline thought can still be missing its closing
@@ -540,6 +565,13 @@ impl AssistantCell {
     /// show its newest visible text window; the canonical final Markdown is
     /// prepared asynchronously after `finalize()`.
     pub(crate) fn live_viewport_lines(&self, width: u16, maximum: usize) -> Vec<Line<'static>> {
+        self.live_viewport_rows(width, maximum)
+            .into_iter()
+            .map(|row| row.line)
+            .collect()
+    }
+
+    fn live_viewport_rows(&self, width: u16, maximum: usize) -> Vec<MarkdownRow> {
         debug_assert!(self.live, "only mutable replies use the live projection");
         if maximum == 0 {
             return Vec::new();
@@ -549,8 +581,9 @@ impl AssistantCell {
         if let Some(think) = think_inner
             && !think_closed
         {
-            return render_live_thinking(think, width)
+            return render_live_thinking(self, think, width)
                 .into_iter()
+                .map(MarkdownRow::from)
                 .rev()
                 .take(maximum)
                 .collect::<Vec<_>>()
@@ -565,12 +598,15 @@ impl AssistantCell {
                     think.trim().lines().count().max(1),
                     approx_tokens(think.chars().count() as u64),
                 )
+                .into_iter()
+                .map(MarkdownRow::from)
+                .collect()
             } else {
                 let theme = crate::tui::theme::current();
-                vec![Line::from(vec![
+                vec![MarkdownRow::from(Line::from(vec![
                     Span::styled("● ", Style::default().fg(theme.dim)),
                     thought_gradient("Thought", theme),
-                ])]
+                ]))]
             }
         } else {
             Vec::new()
@@ -581,7 +617,7 @@ impl AssistantCell {
         } else {
             self.source.as_str()
         };
-        out.extend(self.live_markdown_tail_lines(source, width as usize, body_budget));
+        out.extend(self.live_markdown_tail_rows(source, width as usize, body_budget));
         if out.len() > maximum {
             out.drain(..out.len() - maximum);
         }
@@ -594,10 +630,10 @@ impl AssistantCell {
         maximum: usize,
         timestamp: Option<&str>,
     ) -> AssistantReplyPreview {
-        let body = self.live_viewport_lines(width, maximum);
+        let body = self.live_viewport_rows(width, maximum);
         let heading = body
             .iter()
-            .any(|line| !line.spans.is_empty())
+            .any(|row| !row.line.spans.is_empty())
             .then(|| Self::speaker_line(width, timestamp));
         AssistantReplyPreview { heading, body }
     }
@@ -615,23 +651,25 @@ impl AssistantCell {
     /// refreshes at most once per short interval during token bursts, so the
     /// live view never exposes raw Markdown and never reparses an unbounded
     /// growing document on every frame.
-    fn live_markdown_tail_lines(
+    fn live_markdown_tail_rows(
         &self,
         source: &str,
         width: usize,
         maximum: usize,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<MarkdownRow> {
         const MAX_LIVE_SOURCE_BYTES: usize = 16 * 1024;
         const LIVE_MARKDOWN_REFRESH: std::time::Duration = std::time::Duration::from_millis(80);
 
         if source.is_empty() || maximum == 0 {
             return Vec::new();
         }
-        let (tail, truncated) = utf8_tail_window(source, MAX_LIVE_SOURCE_BYTES);
-        // A tail can begin in the middle of a line. Discard that fragment so
-        // partial Markdown syntax at the boundary cannot corrupt the visible
-        // projection; the preview notice remains the honest continuity cue.
-        let markdown_tail = if truncated {
+        let (tail, truncated, skipped_control) =
+            self.terminal_tail_window(source, MAX_LIVE_SOURCE_BYTES);
+        // A raw tail can begin in the middle of a line. Discard that fragment so
+        // partial Markdown syntax cannot corrupt the visible projection. When
+        // the tracker skipped a complete control sequence, however, the suffix
+        // is already the first valid visible text and must not lose another line.
+        let markdown_tail = if truncated && !skipped_control {
             tail.split_once('\n').map(|(_, rest)| rest).unwrap_or(tail)
         } else {
             tail
@@ -647,26 +685,22 @@ impl AssistantCell {
                 && (layout.revision == self.render_revision
                     || now.duration_since(layout.refreshed_at) < LIVE_MARKDOWN_REFRESH)
         }) {
-            let lines = render_markdown_text_with_width(markdown_tail, Some(width))
-                .lines
-                .iter()
-                .map(line_to_static)
-                .collect();
+            let rows = crate::tui::markdown_render::render_live_markdown_rows(markdown_tail, width);
             *cache = Some(LiveMarkdownLayoutCache {
                 revision: self.render_revision,
                 width,
                 refreshed_at: now,
                 source_truncated: truncated,
-                lines,
+                rows,
             });
         }
         let layout = cache.as_ref().expect("live layout populated above");
-        let lines = &layout.lines;
-        let omitted = layout.source_truncated || lines.len() > maximum;
+        let rows = &layout.rows;
+        let omitted = layout.source_truncated || rows.len() > maximum;
         // The notice consumes a row from the same budget. Prefixing an
         // already-full body row could wrap and hide the newest output.
         let body_budget = maximum.saturating_sub(usize::from(omitted));
-        let visible_start = lines.len().saturating_sub(body_budget);
+        let visible_start = rows.len().saturating_sub(body_budget);
         let mut out = Vec::new();
         if omitted {
             use unicode_width::UnicodeWidthStr;
@@ -684,14 +718,14 @@ impl AssistantCell {
             .into_iter()
             .find(|notice| notice.width() <= notice_width)
             .unwrap_or("");
-            out.push(Line::from(Span::styled(
+            out.push(MarkdownRow::from(Line::from(Span::styled(
                 notice,
                 Style::default().fg(crate::tui::theme::current().dim),
-            )));
+            ))));
         }
-        out.extend_from_slice(&lines[visible_start..]);
+        out.extend(rows[visible_start..].iter().cloned());
         if out.is_empty() {
-            out.push(Line::default());
+            out.push(MarkdownRow::from(Line::default()));
         }
         out
     }
@@ -812,7 +846,7 @@ impl HistoryCell for AssistantCell {
         // thinking header + the partial think content so the user
         // sees progress instead of a frozen screen. No body yet.
         if !think_closed {
-            return render_live_thinking(think, width);
+            return render_live_thinking(self, think, width);
         }
 
         // Branch 3: <think> closed. Collapse to a one-line
@@ -910,14 +944,24 @@ const MAX_LIVE_THINK_BYTES: usize = 8192;
 /// provider reasoning channel) feel consistent to the user. Full
 /// thinking body stays hidden — once `</think>` arrives this whole
 /// block collapses to a one-line `Thought · N lines · N tokens` header.
-fn render_live_thinking(think_partial: &str, width: u16) -> Vec<Line<'static>> {
+fn render_live_thinking(
+    cell: &AssistantCell,
+    think_partial: &str,
+    width: u16,
+) -> Vec<Line<'static>> {
     let theme = crate::tui::theme::current();
     let dim = Style::default().fg(theme.dim);
     let stat = dim; // stat labels in dim but without DIM modifier
     // Body preview text: fg dim only — readable but visually subordinate.
     let preview_text = Style::default().fg(theme.dim);
 
-    let (preview, truncated) = utf8_tail_window(think_partial, MAX_LIVE_THINK_BYTES);
+    // The incremental tracker prevents a byte-window cut from starting inside
+    // an arbitrarily long control sequence. Only the safe suffix is sanitized.
+    let (tail, truncated, _) = cell.terminal_tail_window(think_partial, MAX_LIVE_THINK_BYTES + 64);
+    let (preview, sanitized_truncated) =
+        crate::tui::render::line_utils::sanitize_terminal_text_tail(tail, MAX_LIVE_THINK_BYTES);
+    let truncated = truncated || sanitized_truncated;
+    let preview = preview.as_str();
 
     // The outer live gutter owns the activity marker. Keeping the inner
     // header marker-free makes its title align with `● Thought` after the
@@ -981,17 +1025,6 @@ fn render_live_thinking(think_partial: &str, width: u16) -> Vec<Line<'static>> {
         ]));
     }
     out
-}
-
-fn utf8_tail_window(source: &str, maximum_bytes: usize) -> (&str, bool) {
-    if source.len() <= maximum_bytes {
-        return (source, false);
-    }
-    let mut start = source.len().saturating_sub(maximum_bytes);
-    while !source.is_char_boundary(start) {
-        start += 1;
-    }
-    (&source[start..], true)
 }
 
 /// Break a logical line into visual rows at `width` display cells —
@@ -1173,6 +1206,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn live_markdown_link_keeps_its_registered_osc8_target() {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta("[Astra](https://example.com)");
+        let lines = cell.live_viewport_lines(80, 3);
+        let linked = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(
+            linked.contains("\x1b]8;;https://example.com\x1b\\Astra\x1b]8;;\x1b\\"),
+            "the live cache must keep the short label registered: {linked:?}"
+        );
+        let visible = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::strip_link_markers(&span.content))
+            .collect::<String>();
+        assert_eq!(visible, "Astra");
+    }
+
     fn line_text(lines: &[Line<'_>]) -> String {
         lines
             .iter()
@@ -1238,6 +1294,50 @@ mod tests {
                 assert!(!line_text(&live).contains('�'));
                 assert!(!line_text(&live).contains("**"));
                 assert_eq!(c.source(), source);
+            }
+        }
+    }
+
+    #[test]
+    fn live_previews_do_not_leak_long_control_payloads_across_tail_boundaries() {
+        for length in [12_000, 20_000] {
+            let payload = "X".repeat(length);
+            let mut reply = AssistantCell::new_streaming();
+            reply.push_delta("\x1b");
+            reply.push_delta("]52;c;");
+            reply.push_delta(&payload);
+            reply.push_delta("\x07\x1b]0;title\x07\n\nLATEST");
+            let rendered = line_text(&reply.live_viewport_lines(80, 8));
+            assert!(!rendered.contains('X'), "reply length={length}: {rendered}");
+            assert!(rendered.contains("LATEST"), "{rendered}");
+
+            let mut thinking = AssistantCell::new_streaming();
+            thinking.push_delta("<think>\x1b");
+            thinking.push_delta("]52;c;");
+            thinking.push_delta(&payload);
+            thinking.push_delta("\x07\nvisible");
+            let rendered = line_text(&thinking.live_viewport_lines(80, 8));
+            assert!(
+                !rendered.contains('X'),
+                "thinking length={length}: {rendered}"
+            );
+            assert!(rendered.contains("visible"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn live_reply_preserves_text_after_a_control_sequence_boundary() {
+        for suffix in ["hello\nworld", "hello\n"] {
+            let mut cell = AssistantCell::new_streaming();
+            cell.push_delta("\x1b]0;");
+            cell.push_delta(&"X".repeat(20_000));
+            cell.push_delta("\x07");
+            cell.push_delta(suffix);
+            let rendered = line_text(&cell.live_viewport_lines(80, 8));
+            assert!(rendered.contains("hello"), "suffix={suffix:?}: {rendered}");
+            assert!(!rendered.contains('X'), "{rendered}");
+            if suffix == "hello\nworld" {
+                assert!(rendered.contains("world"), "{rendered}");
             }
         }
     }

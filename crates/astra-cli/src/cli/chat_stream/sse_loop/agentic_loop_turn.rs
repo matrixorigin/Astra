@@ -29,7 +29,7 @@ use astra_runtime::{
         EDGE_PROFILE_KEY_ALWAYS_LOAD_TOOL_NAMES, EDGE_PROFILE_KEY_DEFERRED_TOOL_NAMES,
         EDGE_PROFILE_KEY_DEFERRED_TOOL_OMITTED_NAMES, EDGE_PROFILE_KEY_DEFERRED_TOOL_SCHEMAS,
         EDGE_PROFILE_KEY_DEFERRED_TOOLS_CONTEXT_WINDOW, EDGE_PROFILE_KEY_DEFERRED_TOOLS_TEXT,
-        deferred_provider_schemas_for_names, read_git_branch_abbrev,
+        deferred_provider_schemas_for_names, read_git_context,
     },
     turn::chat_turn_explain_wire::{AgenticChatExplainFlags, AgenticExplainUiMode},
     turn::chat_turn_payload::merge_edge_profile_extensions,
@@ -565,7 +565,6 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
             // prompt matcher is used.
             serde_json::json!({"turn_intent": "auto"}),
         ),
-        ("context".to_string(), Value::Object(context)),
     ]);
     for field in [
         "user_intent",
@@ -591,6 +590,28 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
                 .expect("ExecutionTimeBudget must remain JSON serializable"),
         );
     }
+    if message == astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST {
+        // This command already has one explicit job. It needs neither a Work
+        // decision nor skill routing. Keep normal server tool authorization.
+        request.insert("allow_tools".into(), json!(["memory"]));
+        request.insert("allow_skills".into(), json!([]));
+        request.insert(
+            "execution_policy".into(),
+            json!({
+                "turn_intent": "fixed_default", "skill_auto_route": "disabled"
+            }),
+        );
+        context
+            .get_mut("edge_profile")
+            .and_then(Value::as_object_mut)
+            .ok_or("memory organization needs an edge profile")?
+            .insert(
+                astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_ORGANIZATION
+                    .into(),
+                Value::Bool(true),
+            );
+    }
+    request.insert("context".into(), Value::Object(context));
     Ok(Value::Object(request))
 }
 
@@ -798,7 +819,9 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         }
     }
 
-    let git_branch = read_git_branch_abbrev();
+    let (git_branch, memory_project) = read_git_context(ctx.project_root)
+        .map(|(branch, project)| (Some(branch), project))
+        .unwrap_or_default();
     let requested_model_policy = ctx
         .cli_context
         .and_then(|context| context.requested_model_policy.as_ref())
@@ -854,6 +877,14 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
     // The current permission mode is attached by the admission caller, which
     // owns the live PermissionManager. Payload preparation itself has no
     // permission-state authority.
+    // Later explicit saves and recalls must match the fresh opening read.
+    if !ctx.restricted_tools.contains("memory")
+        && let Some(subject) = memory_project
+    {
+        payload["edge_profile"]
+            [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT] =
+            json!(subject);
+    }
     payload["edge_profile"]
         [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RUNTIME_STABLE_TEXTS] =
         json!([crate::cli::mcp_config::MCP_SETUP_GUIDANCE]);

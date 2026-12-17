@@ -249,6 +249,9 @@ pub(crate) enum BottomPaneViewAction {
     StopBackgroundTask {
         task_id: String,
     },
+    DismissBackgroundTask {
+        task_id: String,
+    },
     BeginShellInput {
         task_id: String,
     },

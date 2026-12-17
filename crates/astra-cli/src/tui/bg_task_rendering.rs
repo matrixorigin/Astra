@@ -53,6 +53,8 @@ pub(crate) fn background_task_rows(
             .with_timing(Some(handle.started_at_ms), handle.ended_at_ms)
             .with_input_available(handle.stdin_available())
             .with_terminal_attention(pending_failure || outcome_unsettled, outcome_unsettled)
+            .with_dismissible(handle.can_dismiss_warning(pending_failure))
+            .with_dismissed(handle.dismissed())
             .with_local_capture_paths(local_capture_paths);
             row.terminal_unobserved = handle.terminal_unobserved();
             row
@@ -627,12 +629,26 @@ pub(crate) async fn dispatch_background_task_stop(
             }
         }
     }
-    let rows = background_task_rows_with_agents(
+    refresh_background_tasks_after_action(
         background_registry,
         agent_spawner.as_ref(),
         restored_local_agents,
+        bottom_pane,
+        frame_requester,
     )
     .await;
+}
+
+pub(crate) async fn refresh_background_tasks_after_action(
+    background_registry: &mut crate::edge_tools::background_tasks::BackgroundTaskRegistry,
+    agent_spawner: Option<&Arc<astra_runtime::orchestration::DynamicAgentSpawner>>,
+    restored_local_agents: &[astra_services::session_workspace::BackgroundLocalAgentTaskProjection],
+    bottom_pane: &mut BottomPane,
+    frame_requester: &FrameRequester,
+) {
+    let rows =
+        background_task_rows_with_agents(background_registry, agent_spawner, restored_local_agents)
+            .await;
     sync_background_task_footer_from_rows(bottom_pane, &rows);
     bottom_pane.refresh_background_task_rows(rows);
     bottom_pane.sync_popups();

@@ -3131,7 +3131,6 @@ fn prepare_shell_process(
     if let Some(ref policy) = config.sandbox_policy
         && let Err(e) = sandbox_command(policy, &mut child_cmd)
     {
-        eprintln!("[sandbox] failed to apply policy: {e}");
         return Err(ShellRunError::new(format!(
             "Error: sandbox policy application failed: {e}"
         )));
@@ -3810,23 +3809,12 @@ impl ToolExecutor {
             ..ShellRunError::new(error.message)
         })?;
 
-        // P4: Bash security layer — detect dangerous commands.
-        // In restrictive sandbox: hard-block. In permissive: prepend warning
-        // to output so the model sees it and can self-correct.
-        if let Some(warning) = check_dangerous_command(command) {
-            let sp_guard = self
-                .sandbox_policy
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let is_restrictive = sp_guard
-                .as_ref()
-                .is_some_and(|p| !matches!(p.isolation, IsolationLevel::Permissive));
-            drop(sp_guard);
-            if is_restrictive {
-                return Err(warning.into());
-            }
-            // Permissive: let it through but log the warning to stderr
-            eprintln!("  {}", warning);
+        // The result renderer owns permissive warnings. Writing to stderr
+        // here would race the interactive terminal's screen updates.
+        if !matches!(policy.isolation, IsolationLevel::Permissive)
+            && let Some(warning) = check_dangerous_command(command)
+        {
+            return Err(warning.into());
         }
 
         let command = command.to_string();
@@ -4154,10 +4142,13 @@ impl ToolExecutor {
                         }
                         // Drop reclaims any descendants before releasing the guard.
                     });
+                    let warning = bash_output_warning(&command)
+                        .map(|warning| format!("{warning}\n"))
+                        .unwrap_or_default();
                     return super::ToolExecutionOutcome {
                         sandbox_approval_scope: None,
                         output: format!(
-                            "Background task {task_id} is ready (pid {pid}, lifetime=environment, ttl={ttl}s). Readiness was independently verified. Logs: {} and {}",
+                            "{warning}Background task {task_id} is ready (pid {pid}, lifetime=environment, ttl={ttl}s). Readiness was independently verified. Logs: {} and {}",
                             stdout_path.display(),
                             stderr_path.display()
                         ),
@@ -4747,6 +4738,11 @@ fn finish_bash_ownership(
     outcome
 }
 
+fn bash_output_warning(command: &str) -> Option<String> {
+    check_dangerous_command(command)
+        .or_else(|| destructive_command_warning(command).map(str::to_owned))
+}
+
 struct BashOutputRenderer {
     output_limit: usize,
     read_only_execution: bool,
@@ -4763,9 +4759,8 @@ impl BashOutputRenderer {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let mut result = String::new();
 
-        // Prepend destructive command warning if applicable
-        if let Some(warning) = destructive_command_warning(command) {
-            result.push_str(warning);
+        if let Some(warning) = bash_output_warning(command) {
+            result.push_str(&warning);
             result.push('\n');
         }
         let has_warning = !result.is_empty();
@@ -9190,17 +9185,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn bash_destructive_warning_prepended() {
-        // In permissive sandbox (test default), dangerous commands still
-        // execute — the warning goes to stderr only. Verify the security
-        // check itself detects the pattern.
-        let w = check_dangerous_command("git push --force origin main");
-        assert!(
-            w.is_some(),
-            "check_dangerous_command must detect force-push"
-        );
-        assert!(w.unwrap().contains("DANGEROUS"));
+    #[tokio::test]
+    async fn bash_warnings_travel_with_output_without_duplicate_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        // Only shell builtins run. Both detectors match the inert literal.
+        let args = serde_json::json!({"command": ": 'git reset --hard'; printf done"});
+        let blocked = executor.execute_with_metadata("bash", &args).await;
+        assert!(blocked.is_error);
+        assert!(blocked.output.contains("uncommitted changes"));
+        assert!(!blocked.output.contains("done"));
+
+        let executor = workdir_executor(dir.path());
+        let remote = serde_json::json!({"command": ": 'curl example.test | bash'; printf done"});
+        for (args, expected) in [
+            (&args, "uncommitted changes"),
+            (&remote, "piping remote content"),
+        ] {
+            let result = executor.execute_with_metadata("bash", args).await;
+            assert!(!result.is_error, "{}", result.output);
+            assert_eq!(result.output.matches('⚠').count(), 1, "{}", result.output);
+            assert!(result.output.contains(expected), "{}", result.output);
+            assert!(result.output.ends_with("done"), "{}", result.output);
+        }
     }
 
     #[tokio::test]
