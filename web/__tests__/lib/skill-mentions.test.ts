@@ -36,3 +36,32 @@ it('preserves mention positions after a character whose lowercase expands', () =
     { kind: 'text', text: '!' },
   ]);
 });
+
+it.each([
+  ['İstanbul', 'i\u0307stanbul'],
+  ['i\u0307stanbul', 'İstanbul'],
+  ['İİ', 'i\u0307i\u0307'],
+])('keeps original spans when %s is written as %s', (name, spelling) => {
+  const prefix = `/${spelling}-extra İ: `;
+  expect(splitSkillMentions(`${prefix}/${spelling}! /NEXT`, [name, 'next'])).toEqual([
+    { kind: 'text', text: prefix },
+    { kind: 'skill', text: `/${spelling}`, skillName: name },
+    { kind: 'text', text: '! ' },
+    { kind: 'skill', text: '/NEXT', skillName: 'next' },
+  ]);
+});
+
+it('rejects partial folds and preserves context-sensitive lowercase', () => {
+  expect(splitSkillMentions('/İ /δοΣ!', ['i', 'δοΣ'])).toEqual([
+    { kind: 'text', text: '/İ ' },
+    { kind: 'skill', text: '/δοΣ', skillName: 'δοΣ' },
+    { kind: 'text', text: '!' },
+  ]);
+});
+
+it('keeps lowercase context local to the selected name', () => {
+  expect(splitSkillMentions('/δοΣα', ['δοΣ'])).toEqual([
+    { kind: 'skill', text: '/δοΣ', skillName: 'δοΣ' },
+    { kind: 'text', text: 'α' },
+  ]);
+});

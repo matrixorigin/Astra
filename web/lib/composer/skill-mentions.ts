@@ -33,46 +33,60 @@ export function splitSkillMentions(content: string, skills?: string[]): SkillMen
   const candidates = names.map((name) => ({
     name,
     needle: `/${name.toLowerCase()}`,
-    length: name.length + 1,
   }));
+  const folded = content.toLowerCase();
+  const contextual = content.includes('Σ');
+  // Only allocate a boundary map if lowercase expands the original text.
+  // Leave offsets inside an expansion unmapped (e.g. /i must not match /İ).
+  let offsets: number[] | undefined;
+  if (folded.length !== content.length) {
+    offsets = [0];
+    let source = 0;
+    let target = 0;
+    for (const char of content) {
+      source += char.length;
+      target += char.toLowerCase().length;
+      offsets[target] = source;
+    }
+  }
   const parts: SkillMentionPart[] = [];
   let cursor = 0;
   let textStart = 0;
 
-  while (cursor < content.length) {
-    let matched: { name: string; length: number } | null = null;
-
-    if (content[cursor] === '/') {
-      for (const candidate of candidates) {
-        const end = cursor + candidate.length;
-        // Compare the slice before case folding so offsets stay in the original text.
-        if (content.slice(cursor, end).toLowerCase() !== candidate.needle) {
-          continue;
-        }
-        const next = content[end];
-        if (next && SKILL_NAME_BOUNDARY.test(next)) {
-          continue;
-        }
-        matched = { name: candidate.name, length: candidate.length };
-        break;
+  while (cursor < folded.length) {
+    const slash = folded.indexOf('/', cursor);
+    if (slash < 0) {
+      break;
+    }
+    cursor = slash + 1;
+    const start = offsets ? offsets[slash] : slash;
+    // Greek final sigma depends on surrounding letters. Fold each distinct
+    // source span once in isolation when that context can affect a match.
+    const local = contextual ? new Map<number, string>() : null;
+    for (const candidate of candidates) {
+      const foldedEnd = slash + candidate.needle.length;
+      const end = offsets ? offsets[foldedEnd] : foldedEnd;
+      if (end === undefined || end > content.length || (content[end] && SKILL_NAME_BOUNDARY.test(content[end]))) {
+        continue;
       }
+      if (local) {
+        if (!local.has(end)) {
+          local.set(end, content.slice(start, end).toLowerCase());
+        }
+        if (local.get(end) !== candidate.needle) {
+          continue;
+        }
+      } else if (!folded.startsWith(candidate.needle, slash)) {
+        continue;
+      }
+      if (textStart < start) {
+        parts.push({ kind: 'text', text: content.slice(textStart, start) });
+      }
+      parts.push({ kind: 'skill', text: content.slice(start, end), skillName: candidate.name });
+      cursor = foldedEnd;
+      textStart = end;
+      break;
     }
-
-    if (!matched) {
-      cursor += 1;
-      continue;
-    }
-
-    if (textStart < cursor) {
-      parts.push({ kind: 'text', text: content.slice(textStart, cursor) });
-    }
-    parts.push({
-      kind: 'skill',
-      text: content.slice(cursor, cursor + matched.length),
-      skillName: matched.name,
-    });
-    cursor += matched.length;
-    textStart = cursor;
   }
 
   if (textStart < content.length) {
