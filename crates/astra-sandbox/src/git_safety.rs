@@ -71,7 +71,7 @@ impl std::fmt::Display for GitSafetyViolation {
             Self::ForcePushUnresolvedBranches => {
                 write!(
                     f,
-                    "force push may update protected branches and requires explicit approval"
+                    "push may force-update protected branches and requires explicit approval"
                 )
             }
             Self::GitConfigFlag => {
@@ -203,7 +203,7 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
     let sub = sub.risk_text().to_ascii_lowercase();
     let tail = &argv[idx + 1..];
     if sub == "push" {
-        let push = parse_git_push_arguments(tail.iter().map(CommandWord::risk_text));
+        let push = parse_git_push_arguments(tail);
         if push.skip_hook {
             violations.push(V::HookSkipFlag {
                 flag: "--no-verify",
@@ -302,19 +302,29 @@ struct GitPushArguments<'a> {
     all_branches: bool,
     mirror: bool,
     tags: bool,
+    unresolved_arguments: bool,
     refspecs: Vec<&'a str>,
 }
 
-fn parse_git_push_arguments<'a>(mut args: impl Iterator<Item = &'a str>) -> GitPushArguments<'a> {
+fn parse_git_push_arguments(words: &[CommandWord]) -> GitPushArguments<'_> {
     let mut push = GitPushArguments::default();
     let mut options = true;
     let mut has_repository_operand = false;
-    while let Some(arg) = args.next() {
+    let mut args = words.iter();
+    while let Some(word) = args.next() {
+        let Some(arg) = word.literal() else {
+            // An expansion can supply an option or a forced refspec. After
+            // `--`, a single word in the repository slot cannot do either.
+            push.unresolved_arguments |= options || has_repository_operand || word.may_split();
+            has_repository_operand = true;
+            continue;
+        };
         if options && arg == "--" {
             options = false;
             continue;
         }
         if options && arg.starts_with('-') && arg != "-" {
+            let mut takes_next_value = false;
             match arg {
                 "--force" | "--force-with-lease" => push.force = true,
                 "--no-verify" => push.skip_hook = true,
@@ -328,9 +338,7 @@ fn parse_git_push_arguments<'a>(mut args: impl Iterator<Item = &'a str>) -> GitP
                 | "--receive-pack"
                 | "--exec"
                 | "--recurse-submodules"
-                | "--push-option" => {
-                    args.next();
-                }
+                | "--push-option" => takes_next_value = true,
                 arg if arg.starts_with("--force-with-lease=") => push.force = true,
                 arg if !arg.starts_with("--") => {
                     let flags = &arg[1..];
@@ -339,12 +347,15 @@ fn parse_git_push_arguments<'a>(mut args: impl Iterator<Item = &'a str>) -> GitP
                         .map_or((flags, None), |(prefix, value)| (prefix, Some(value)));
                     if switches.bytes().all(|flag| b"vqdnfu46".contains(&flag)) {
                         push.force |= switches.contains('f');
-                        if value == Some("") {
-                            args.next();
-                        }
+                        takes_next_value = value == Some("");
                     }
                 }
                 _ => {}
+            }
+            if takes_next_value {
+                // A value with a fixed argv slot cannot change the option
+                // list. An expansion that can split may shift later words.
+                push.unresolved_arguments |= args.next().is_some_and(CommandWord::may_split);
             }
             continue;
         }
@@ -366,6 +377,11 @@ fn is_protected_push_target(branch: &str) -> bool {
 
 fn classify_forced_push(push: &GitPushArguments<'_>, violations: &mut Vec<GitSafetyViolation>) {
     use GitSafetyViolation as V;
+
+    if push.unresolved_arguments {
+        violations.push(V::ForcePushUnresolvedBranches);
+        return;
+    }
 
     let global_force = push.force || push.mirror;
     let mut forced_refspecs = push
@@ -584,26 +600,14 @@ EOF
     #[test]
     fn push_options_do_not_become_targets() {
         for option in ["-o", "--push-option", "-vo"] {
-            let push = parse_git_push_arguments(
-                [
-                    "--force",
-                    option,
-                    "staging",
-                    "--",
-                    "origin",
-                    "topic:refs/heads/feature/docs",
-                ]
-                .into_iter(),
-            );
-            let mut violations = Vec::new();
-            classify_forced_push(&push, &mut violations);
+            let violations = validate_git_command(&format!(
+                "git push --force {option} staging -- origin topic:refs/heads/feature/docs"
+            ));
             assert_eq!(violations, [GitSafetyViolation::ForcePush]);
         }
-        let push = parse_git_push_arguments(
-            ["--push-option", "--no-verify", "origin", "feature"].into_iter(),
+        assert!(
+            validate_git_command("git push --push-option --no-verify origin feature").is_empty()
         );
-        assert!(!push.skip_hook);
-        assert_eq!(push.refspecs, ["feature"]);
     }
 
     #[test]
@@ -633,12 +637,19 @@ EOF
 
     #[test]
     fn grouped_push_flags_distinguish_switches_and_option_values() {
-        let push = parse_git_push_arguments(["-nfu", "origin", "feature"].into_iter());
-        assert!(push.force);
-        assert_eq!(push.refspecs, ["feature"]);
-        let push = parse_git_push_arguments(["-vocomment-f", "origin", "feature"].into_iter());
-        assert!(!push.force);
-        assert_eq!(push.refspecs, ["feature"]);
+        assert_eq!(
+            validate_git_command("git push -nfu origin topic:refs/heads/feature/docs"),
+            [GitSafetyViolation::ForcePush]
+        );
+        assert!(validate_git_command("git push -vocomment-f origin feature").is_empty());
+    }
+
+    #[test]
+    fn split_push_option_value_keeps_push_arguments_unresolved() {
+        let violations = validate_git_command(
+            "git push -o $metadata fixture-remote topic:refs/heads/feature/docs",
+        );
+        assert!(violations.contains(&GitSafetyViolation::ForcePushUnresolvedBranches));
     }
 
     #[test]

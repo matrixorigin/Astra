@@ -3342,6 +3342,36 @@ mod tests {
     }
 
     #[test]
+    fn auto_mode_requires_approval_for_runtime_dependent_git_push_arguments() {
+        let ctx = PermissionSyncContext::root(PermissionMode::Auto);
+        for command in [
+            r#"git push --force fixture-remote "topic:refs/heads/${branch}""#,
+            r#"git push "$option" fixture-remote topic:refs/heads/feature/docs"#,
+        ] {
+            let envelope =
+                evaluate_permission("bash", &serde_json::json!({ "command": command }), &ctx);
+            assert!(
+                matches!(envelope.decision, HardDecision::NeedExternal { .. }),
+                "{envelope:?}"
+            );
+            assert!(matches!(envelope.source, DecisionSource::GitSafety { .. }));
+        }
+
+        for command in [
+            r#"git push --force --push-option "$metadata" fixture-remote topic:refs/heads/feature/docs"#,
+            r#"git push --force -- "$remote" topic:refs/heads/feature/docs"#,
+        ] {
+            let envelope =
+                evaluate_permission("bash", &serde_json::json!({ "command": command }), &ctx);
+            assert!(
+                matches!(envelope.decision, HardDecision::Allow),
+                "{envelope:?}"
+            );
+            assert!(envelope.risk_tags.contains(&RiskTag::GitDestructive));
+        }
+    }
+
+    #[test]
     fn git_worktree_destructive_bash_is_advisory_in_auto_mode() {
         let ctx = crate::permission::types::PermissionSyncContext::root(
             crate::permission::types::PermissionMode::Auto,

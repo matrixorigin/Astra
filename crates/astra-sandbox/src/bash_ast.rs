@@ -515,7 +515,7 @@ impl CommandWord {
         }
     }
 
-    fn may_split(&self) -> bool {
+    pub(crate) fn may_split(&self) -> bool {
         matches!(
             self,
             Self::Dynamic {
