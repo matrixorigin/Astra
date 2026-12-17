@@ -616,8 +616,8 @@ focus without duplicating the whole scripted journey.
 
 ### Criteria types
 
-Tool budgets and text summaries count observed requests, including those
-held before execution. In a multi-turn JSON report, `merged_tool_calls` sums
+Tool budgets, text summaries and the dashboard’s **Tool requests** count
+include requests held before execution. In a multi-turn JSON report, `merged_tool_calls` sums
 the larger count from each turn. `tool_calls_count` keeps the terminal total
 and `total_tool_calls` keeps the step-event total used for cache rates.
 Use the execution details to distinguish dispatched calls from suppressed ones.
