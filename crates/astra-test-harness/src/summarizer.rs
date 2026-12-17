@@ -53,7 +53,7 @@ fn build_summary_payload(report: &SuiteReport) -> serde_json::Value {
                         "run_id": outcome.run_id,
                         "tokens": outcome.prompt_tokens + outcome.completion_tokens,
                         "duration_ms": outcome.duration_ms,
-                        "tool_calls": outcome.tool_calls_count,
+                        "tool_calls": outcome.observed_tool_calls(),
                         "tools_used": outcome.tools_used,
                         "stderr_preview": stderr_preview,
                     })
@@ -74,7 +74,7 @@ fn build_summary_payload(report: &SuiteReport) -> serde_json::Value {
                 "tokens": r.outcome.prompt_tokens + r.outcome.completion_tokens,
                 "duration_ms": r.outcome.duration_ms,
                 "turn_rounds": r.outcome.turn_rounds,
-                "tool_calls": r.outcome.tool_calls_count,
+                "tool_calls": r.outcome.observed_tool_calls(),
                 "tools_used": r.outcome.tools_used,
                 "failure_class": r.failure_class.as_ref().map(|c| c.to_string()),
                 "cleanup_errors": r.cleanup_errors,

@@ -15297,11 +15297,9 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 } else {
                     "write_file"
                 };
-                assert_eq!(
-                    content,
-                    format!(
-                        "Deferred: skill was invoked in this turn. Read the skill instructions above, then decide whether to call `{tool}` again."
-                    )
+                assert!(
+                    content.contains(&format!("`{tool}` did not run")),
+                    "{content}"
                 );
                 let records: Vec<_> = state
                     .stall

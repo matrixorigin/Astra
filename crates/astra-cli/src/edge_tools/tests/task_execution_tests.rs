@@ -2175,7 +2175,7 @@ async fn unavailable_capture_falls_back_for_foreground_but_rejects_controls() {
     for fragment in ["sensitive-secret", "sensitive-key"] {
         assert!(!large.output.contains(fragment), "{large:?}");
     }
-    assert!(large.output.len() < 10_000);
+    assert!(large.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
 
     for size in [preview_limit, preview_limit + 1] {
         let command = format!(
