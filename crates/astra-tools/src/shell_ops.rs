@@ -1537,7 +1537,7 @@ async fn execute_bash_inner(
     let raw_stdout_limit = output_limit.saturating_mul(2).max(16_384);
     let raw_stderr_limit = output_limit.clamp(8_192, 32_768);
 
-    let mut output = match run_owned_bash_command_with_partial(
+    let output = match run_owned_bash_command_with_partial(
         &mut cmd,
         foreground_owner,
         timeout,
@@ -1556,203 +1556,118 @@ async fn execute_bash_inner(
         Err(e) => return attach_source_preimage(ToolResult::error(e), source_preimages),
     };
 
-    let display_budget = shell_preview_budget(output_limit);
-    let presentation_truncated = output.stdout_capped
-        || output.stderr_capped
-        || output.stdout.len().saturating_add(output.stderr.len()) > display_budget;
-    if presentation_truncated {
-        (output.stdout, output.stderr) =
-            shell_stream_previews(&output.stdout, &output.stderr, display_budget);
-    }
-    let mut result = String::new();
-    if !output.stdout.is_empty() {
-        result.push_str(&output.stdout);
-    }
-    if !output.stderr.is_empty() {
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
-        }
-        if !result.is_empty() {
-            result.push('\n');
-        }
-        result.push_str("stderr:\n");
-        result.push_str(&output.stderr);
-    }
-
-    // Establish the credential boundary before any user-visible output
-    // truncation. A secret that crosses the raw capture limit must not leave a
-    // partial value in stdout/stderr for a later pass to miss.
-    result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
-
-    let exit_note = (output.exit_code != 0 && !output.timed_out && !output.cancelled)
-        .then(|| crate::exit_semantics::process_exit_status(output.exit_code));
-    // Keep diagnostics and terminal facts visible without writing unrequested
-    // output into the workspace. The producer has no task reader here.
-    let finish_presentation = |text: String| {
-        bounded_shell_output(
-            &text,
-            output_limit.min(astra_core::runtime_limits::SHELL_INLINE_BYTES),
-        )
-    };
-
-    let mut cap_notes = Vec::new();
-    if output.stdout_capped {
-        cap_notes.push("stdout capped");
-    }
-    if output.stderr_capped {
-        cap_notes.push("stderr capped");
-    }
-    if presentation_truncated && cap_notes.is_empty() {
-        cap_notes.push("display capped");
-    }
-    if !cap_notes.is_empty() {
-        if !result.is_empty() {
-            result.push_str("\n\n");
-        }
-        result.push_str(&format!(
-            "[bash output truncated: {}; additional output is unavailable]",
-            cap_notes.join(", "),
-        ));
-    }
-
-    if let Some(exit_note) = exit_note {
-        if !result.is_empty() {
-            result.push_str("\n\n");
-        }
-        result.push_str(&exit_note);
-    }
-    if !output.timed_out
-        && !output.cancelled
-        && !output.scope_quarantined
-        && let Some(hint) = crate::exit_semantics::shell_exit_hint(output.exit_code)
-    {
-        result.push('\n');
-        result.push_str(hint);
-    }
-
-    if output.timed_out {
-        if !result.is_empty() {
-            result.push_str("\n\n");
-            result.push_str(&format!(
-                "[bash timed out after {timeout_secs}s — showing partial output]"
-            ));
+    let has_output = !output.stdout.is_empty()
+        || !output.stderr.is_empty()
+        || output.stdout_capped
+        || output.stderr_capped;
+    let render = |facts: &str| render_bash_output(&output, output_limit, facts);
+    let exit_code = output.exit_code;
+    let result = if output.timed_out {
+        let facts = if has_output {
+            format!("[bash timed out after {timeout_secs}s — showing partial output]")
         } else {
-            result = format!("Error: bash timed out after {timeout_secs}s with no captured output");
-        }
-        return attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::error(finish_presentation(result))
-                    .with_failure_evidence(crate::exit_semantics::command_failed_evidence(
-                        astra_core::ErrorKind::ToolTimeout,
-                    ))
-                    .with_exit_semantics(ExitSemantics::TimedOut)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        );
-    }
-
-    if output.cancelled {
-        if !result.is_empty() {
-            result.push_str("\n\n[bash cancelled — showing partial output]");
+            format!("Error: bash timed out after {timeout_secs}s with no captured output")
+        };
+        ToolResult::error(render(&facts))
+            .with_failure_evidence(crate::exit_semantics::command_failed_evidence(
+                astra_core::ErrorKind::ToolTimeout,
+            ))
+            .with_exit_semantics(ExitSemantics::TimedOut)
+    } else if output.cancelled {
+        let facts = if has_output {
+            "[bash cancelled — showing partial output]"
         } else {
-            result = "Error: bash cancelled before any output was captured".into();
-        }
-        return attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::error(finish_presentation(result))
-                    .with_failure_evidence(crate::exit_semantics::command_failed_evidence(
-                        astra_core::ErrorKind::Cancelled,
-                    ))
-                    .with_exit_semantics(ExitSemantics::Cancelled)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        );
-    }
-
-    if output.scope_quarantined {
-        result.push_str("\n[bash output did not finish draining; output may be incomplete]");
-        return attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::error(finish_presentation(result))
-                    .with_exit_semantics(ExitSemantics::ExecutionError)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        );
-    }
-
-    let exit_semantics = classify_exit(output.exit_code);
-    let result_class = classify_command_result(Some(output.exit_code));
-    if output.exit_code != 0 {
-        let exit_code = output.exit_code;
-        let failure = ToolResult::error(finish_presentation(result))
-            .with_exit_semantics(exit_semantics)
-            .with_result_class(result_class)
-            .with_exit_code(exit_code)
-            .with_failure_evidence(crate::exit_semantics::command_exit_failure_evidence(Some(
-                exit_code,
-            )));
-        return attach_scope_settled(
-            attach_source_preimage(failure, source_preimages),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        );
-    }
-
-    if output.descendants_terminated {
-        if !result.is_empty() && !result.ends_with('\n') {
-            result.push('\n');
-        }
-        result.push_str(
-            "\n⚠ Live processes observed in this Bash execution scope were terminated when the call ended. \
-             Processes that escaped the scope may still run. This executor provides no process-persistence guarantee.",
-        );
-    }
-
-    if result.is_empty() {
-        attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::text("(command completed with no output)".into())
-                    .with_exit_semantics(ExitSemantics::Success)
-                    .with_result_class(result_class)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        )
+            "Error: bash cancelled before any output was captured"
+        };
+        ToolResult::error(render(facts))
+            .with_failure_evidence(crate::exit_semantics::command_failed_evidence(
+                astra_core::ErrorKind::Cancelled,
+            ))
+            .with_exit_semantics(ExitSemantics::Cancelled)
     } else {
-        attach_scope_settled(
-            attach_source_preimage(
-                ToolResult::text(finish_presentation(result))
-                    .with_exit_semantics(ExitSemantics::Success)
-                    .with_result_class(result_class)
-                    .with_exit_code(output.exit_code),
-                source_preimages,
-            ),
-            output.scope_settled,
-            output.scope_ownership,
-            output.scope_quarantined,
-            output.descendants_terminated,
-        )
+        let mut facts = if exit_code != 0 {
+            crate::exit_semantics::process_exit_status(exit_code)
+        } else {
+            String::new()
+        };
+        if output.scope_quarantined {
+            facts.push_str("\n[bash output did not finish draining; output may be incomplete]");
+            ToolResult::error(render(&facts)).with_exit_semantics(ExitSemantics::ExecutionError)
+        } else {
+            if let Some(hint) = crate::exit_semantics::shell_exit_hint(exit_code) {
+                facts.push('\n');
+                facts.push_str(hint);
+            }
+            let result = if exit_code != 0 {
+                ToolResult::error(render(&facts)).with_failure_evidence(
+                    crate::exit_semantics::command_exit_failure_evidence(Some(exit_code)),
+                )
+            } else {
+                if output.descendants_terminated {
+                    facts.push_str(
+                        "⚠ Live processes observed in this Bash execution scope were terminated when the call ended. \
+                         Processes that escaped the scope may still run. This executor provides no process-persistence guarantee.",
+                    );
+                } else if !has_output {
+                    facts.push_str("(command completed with no output)");
+                }
+                ToolResult::text(render(&facts))
+            };
+            result
+                .with_exit_semantics(classify_exit(exit_code))
+                .with_result_class(classify_command_result(Some(exit_code)))
+        }
+    };
+    attach_scope_settled(
+        attach_source_preimage(result.with_exit_code(exit_code), source_preimages),
+        output.scope_settled,
+        output.scope_ownership,
+        output.scope_quarantined,
+        output.descendants_terminated,
+    )
+}
+
+/// Charge the actual stream labels and terminal facts before clipping. The
+/// foreground executor has no reader for bytes lost at this boundary.
+fn render_bash_output(output: &ReadOnlyCommandOutput, output_limit: usize, facts: &str) -> String {
+    let limit = output_limit.min(astra_core::runtime_limits::SHELL_INLINE_BYTES);
+    let separator = match (output.stdout.is_empty(), output.stderr.is_empty()) {
+        (_, true) => "",
+        (true, false) => "stderr:\n",
+        _ if output.stdout.ends_with('\n') => "\nstderr:\n",
+        _ => "\n\nstderr:\n",
+    };
+    let facts_separator = if facts.is_empty() { "" } else { "\n\n" };
+    let budget = limit.saturating_sub(separator.len() + facts_separator.len() + facts.len());
+    let mut result = if output.stdout_capped
+        || output.stderr_capped
+        || output.stdout.len() + output.stderr.len() > budget
+    {
+        let reason = match (output.stdout_capped, output.stderr_capped) {
+            (true, true) => "stdout capped, stderr capped",
+            (true, false) => "stdout capped",
+            (false, true) => "stderr capped",
+            (false, false) => "display capped",
+        };
+        let notice = format!("[bash output truncated: {reason}; additional output is unavailable]");
+        let (stdout, stderr) = shell_stream_previews(
+            &output.stdout,
+            &output.stderr,
+            budget.saturating_sub(notice.len() + 2),
+        );
+        format!("{stdout}{separator}{stderr}\n\n{notice}")
+    } else {
+        format!("{}{separator}{}", output.stdout, output.stderr)
+    };
+    result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
+    if !result.is_empty() {
+        result.push_str(facts_separator);
+    }
+    result.push_str(facts);
+    if result.len() > limit {
+        bounded_shell_output(&result, limit)
+    } else {
+        result
     }
 }
 
@@ -8725,6 +8640,49 @@ exec sleep 15
         assert!(result.is_error, "{result:?}");
         assert!(result.output.contains("< a") && result.output.contains("> b"));
         assert_eq!(result.exit_semantics, Some(ExitSemantics::ExecutionError));
+    }
+
+    #[tokio::test]
+    async fn bash_preserves_the_middle_until_the_rendered_output_exceeds_the_limit() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let limit = astra_core::runtime_limits::SHELL_INLINE_BYTES;
+        for size in [limit - 1023, limit, limit + 1] {
+            let left = size / 2;
+            let right = size - left - "middle".len();
+            let command = format!("printf '%{left}smiddle%{right}s'");
+            let result = execute_bash(&ctx, &serde_json::json!({"command": command})).await;
+            assert!(!result.is_error);
+            if size <= limit {
+                assert_eq!(result.output.len(), size);
+                assert_eq!(result.output.trim(), "middle");
+            } else {
+                assert!(result.output.len() <= limit);
+                assert!(result.output.contains("additional output is unavailable"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_charges_stderr_and_exit_status_against_the_same_limit() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let limit = astra_core::runtime_limits::SHELL_INLINE_BYTES;
+        let suffix = "\n\nstderr:\ndiagnostic\n\n[exit code: 7]";
+        for extra in [0, 1] {
+            let width = limit - suffix.len() + extra;
+            let command = format!("printf '%{width}s' data; printf diagnostic >&2; exit 7");
+            let result = execute_bash(&ctx, &serde_json::json!({"command": command})).await;
+            assert!(result.is_error);
+            assert!(result.output.len() <= limit);
+            assert!(result.output.contains("diagnostic"));
+            assert!(result.output.ends_with("[exit code: 7]"));
+            if extra == 0 {
+                assert_eq!(result.output, format!("{:>width$}{suffix}", "data"));
+            } else {
+                assert!(result.output.contains("additional output is unavailable"));
+            }
+        }
     }
 
     #[tokio::test]
