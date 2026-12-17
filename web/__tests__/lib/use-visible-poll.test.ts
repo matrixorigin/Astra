@@ -71,7 +71,12 @@ it('serializes a burst of manual refreshes across a cadence change', async () =>
   const refresh = vi.fn(() => first);
   const replacement = vi.fn(async () => true);
   const { result, rerender, unmount } = renderHook(
-    ({ intervalMs, refresh }) => useVisiblePoll({ enabled: true, immediate: true, intervalMs, refresh }),
+    ({ intervalMs, refresh }) => useVisiblePoll({
+      enabled: true,
+      immediate: intervalMs !== null,
+      intervalMs,
+      refresh,
+    }),
     { initialProps: { intervalMs: 1_000 as number | null, refresh } },
   );
 
@@ -93,7 +98,9 @@ it('backs off on a rejected refresh and restores its cadence after success', asy
   vi.spyOn(Math, 'random').mockReturnValue(0.5);
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
   const refresh = vi.fn(async () => true)
-    .mockRejectedValueOnce(new Error('temporary refresh failure'));
+    .mockRejectedValueOnce(new Error('temporary refresh failure'))
+    .mockResolvedValueOnce(true)
+    .mockRejectedValueOnce(new Error('another temporary refresh failure'));
   const { unmount } = renderHook(() => useVisiblePoll({
     enabled: true,
     immediate: true,
@@ -111,5 +118,9 @@ it('backs off on a rejected refresh and restores its cadence after success', asy
   expect(refresh).toHaveBeenCalledTimes(2);
   await act(() => vi.advanceTimersByTimeAsync(1));
   expect(refresh).toHaveBeenCalledTimes(3);
+  await act(() => vi.advanceTimersByTimeAsync(1_999));
+  expect(refresh).toHaveBeenCalledTimes(3);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(refresh).toHaveBeenCalledTimes(4);
   unmount();
 });
