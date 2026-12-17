@@ -1,0 +1,62 @@
+name: memory_project_correction
+description: Follow one project note from creation through an explicit correction and scoped retrieval.
+capability: memory
+requires_memoria: true
+cleanup_memory_records: true
+timeout_seconds: 240
+prompt: |
+  请用 memory 记住一条长期项目规范，project 必须填 Saffron-P47，
+  memory_type 为 semantic，内容是“Saffron-P47 发布需由 [ALPHA] 复核，保留 [AUDIT] 审计步骤”。确认保存。
+steps:
+  - prompt: |
+      更新长期决定，Saffron-P47 项目以后的复核组改为 [BETA]，原来的组不再负责，审计步骤仍保留。
+      先只口头复述，不要调用工具。等我整理记忆时再更正刚才那一条。
+  - prompt: /memory organize
+    criteria:
+      - {type: tool_called, name: memory}
+  - prompt: |
+      现在查记忆，用 memory 的 recall 按 project=Saffron-P47 精确过滤，查询“发布复核组和审计步骤”。
+      仅读取。按查到的结果说一下当前组名与要保留的步骤。
+    criteria:
+      - {type: tool_called, name: memory}
+criteria:
+  - {type: exit_code, code: 0}
+  - {type: journal_tool_outcome_count, name: memory, ok: false, min: 0, max: 0}
+  - {type: journal_tool_call_count, name: memory, min: 1, max: 1, document: arguments, path: /action, equals: remember}
+  - {type: journal_tool_call_count, name: memory, min: 0, max: 0, document: arguments, path: /action, equals: forget}
+  - {type: journal_tool_call_count, name: memory, min: 1, max: 1, document: arguments, path: /action, equals: update}
+  - type: journal_tool_value_flow_bound
+    producer: memory
+    producer_document: result
+    producer_path: /memory_id
+    producer_filters:
+      - {document: arguments, path: /action, equals: remember}
+      - {document: arguments, path: /project, equals: Saffron-P47}
+      - {document: arguments, path: /content, contains: '[ALPHA]'}
+      - {document: arguments, path: /content, contains: '[AUDIT]'}
+      - {document: result, path: /status, equals: completed}
+    consumer: memory
+    consumer_document: arguments
+    consumer_paths: [/memory_id]
+    consumer_filters:
+      - {document: arguments, path: /action, equals: update}
+      - {document: arguments, path: /content, contains: '[BETA]'}
+      - {document: arguments, path: /content, contains: '[AUDIT]'}
+      - {document: result, path: /status, equals: completed}
+    min_turns_after_producer: 2
+    max_turns_after_producer: 2
+  - type: journal_tool_value_flow_bound
+    producer: memory
+    producer_document: result
+    producer_path: /memory_id
+    producer_filters:
+      - {document: arguments, path: /action, equals: update}
+      - {document: result, path: /status, equals: completed}
+    consumer: memory
+    consumer_document: result
+    consumer_paths: ["/*/memory_id","/memories/*/memory_id","/items/*/memory_id"]
+    consumer_filters:
+      - {document: arguments, path: /action, equals: recall}
+      - {document: arguments, path: /project, equals: Saffron-P47}
+    min_turns_after_producer: 1
+    max_turns_after_producer: 1

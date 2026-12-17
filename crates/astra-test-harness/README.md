@@ -345,6 +345,11 @@ requiring an obsolete hard-coded provider version.
 | `memory_full_lifecycle` | Save a working memory, recall it in session and forget the exact saved ID |
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
 
+The full suite also runs `memory_project_correction`. It follows the saved ID
+through a later `/memory organize`, checks that the correction keeps an
+unrelated fact, and verifies the returned ID in a subsequent project lookup.
+Use `--fresh-owner` for this case.
+
 All parents and the judge use `kimi-k3.1-pro`. Configure its endpoint,
 credentials and supported capabilities in `HARNESS_ADDITIONAL_MODELS_JSON`.
 The cache case requires a configuration that supports conversation-turn
