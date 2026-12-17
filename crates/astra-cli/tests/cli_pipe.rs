@@ -3972,3 +3972,42 @@ async fn one_shot_commands_restore_once_after_selecting_the_session() {
 
     server.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn doctor_missing_policy_does_not_diagnose_expired_login() {
+    use astra_credentials::native::{NativeStore, SignInStatus, unix_now};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let issuer = format!("{}/realms/moi", server.uri());
+    publish_doctor_session(root.path(), &server.uri(), &issuer, unix_now().unwrap() - 1);
+    mock_doctor_health(&server, 2).await;
+    mock_refresh_keys(&server).await;
+    Mock::given(path("/realms/moi/protocol/openid-connect/token"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/realms/moi/.well-known/openid-configuration"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "issuer": issuer, "token_endpoint": format!("{issuer}/protocol/openid-connect/token")
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    for _ in 0..2 {
+        let text = doctor_output(root.path(), &[], None).await;
+        assert!(
+            text.contains("could not confirm the sign-in refresh"),
+            "{text}"
+        );
+        assert!(!text.contains("login`"), "{text}");
+    }
+    let store = NativeStore::with_directory(root.path().join(".moi"));
+    assert_eq!(
+        store.status().await.unwrap().1,
+        SignInStatus::RefreshOutcomeUnknown
+    );
+    server.verify().await;
+}

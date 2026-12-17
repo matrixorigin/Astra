@@ -191,6 +191,9 @@ impl Binding {
                 let current = self
                     .check_identity(current)
                     .map_err(|_| native::CredentialFailure::AccountChanged)?;
+                if current.generation == self.session.generation {
+                    return Err(native::CredentialFailure::AccountChanged);
+                }
                 read(current.generation).await?
             }
             other => other?,
@@ -198,6 +201,10 @@ impl Binding {
         if credential.endpoint != self.session.environment.astra_url
             || credential.subject != self.session.subject
             || credential.environment != self.session.environment.key()
+            // Workspace selection can change during the async credential read.
+            || (credential.generation != self.session.generation
+                && (credential.workspace_id != self.session.workspace_id
+                    || credential.role_id != self.session.role_id))
         {
             return Err(native::CredentialFailure::AccountChanged);
         }

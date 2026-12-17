@@ -161,6 +161,8 @@ Unknown values are null. Neither timestamp is an offline expiry date.
 the lock, its JSON state is `refresh_in_progress`. If the lock can be acquired
 and an exchange was interrupted, the state is `refresh_outcome_unknown`.
 The next credential request checks with UC before attempting recovery.
+If UC cannot confirm the policy, no token is resent. Retry later. If this
+persists, check that UC supports the policy lookup and can read the realm.
 Rejected grants and older unresolved intents without recovery markers
 report `reauthentication_required`. Follow the guidance from `astra doctor`.
 Account identity and local resume metadata remain readable while pending;

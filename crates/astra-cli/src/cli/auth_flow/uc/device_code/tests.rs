@@ -3,6 +3,20 @@ use std::sync::atomic::Ordering;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+async fn poll(
+    client: &reqwest::Client,
+    environment: &Environment,
+    grant: &DeviceAuthorization,
+    verifier: &str,
+    interrupt: &mut super::super::LoginInterrupt,
+    deadline: Instant,
+) -> Result<TokenResponse, String> {
+    let root = tempfile::tempdir().unwrap();
+    let store = NativeStore::with_directory(root.path().join("auth"));
+    let login = super::super::LoginAttempt::new(&store, client, environment, "test");
+    poll_login(&login, grant, verifier, interrupt, deadline).await
+}
+
 fn environment(server: &MockServer) -> Environment {
     let issuer = format!("{}/realms/test", server.uri());
     Environment {

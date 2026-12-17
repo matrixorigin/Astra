@@ -524,7 +524,11 @@ whose directory durability is unconfirmed. Callers join the writer after
 cancellation, revoke new credentials only on definite pre-commit failure, and
 attempt old-session revocation for both durable and visible-but-unconfirmed
 publication unless the new authorization shares the issuer, subject and
-session ID. Revocation can invalidate another grant for that same session. Filesystem operations themselves cannot be forcibly interrupted;
+session ID. A failed or cancelled login also avoids revocation if the
+nonce-verified ID token or prepared product identity proves that the grant
+shares the saved issuer session. A discarded rotation protects a newer
+login sharing that session, including during signing-key rollover.
+Filesystem operations themselves cannot be forcibly interrupted;
 no caller timeout may leave a detached writer behind. This publication contract
 is shared by browser and device login; there is no device-only auth.json writer.
 Optional workspace selection uses the same bounded publication owner after login.
@@ -539,7 +543,8 @@ token endpoint must match the saved environment and the response must
 explicitly set `astra_cli_refresh_token_reusable` to true. Never infer this
 from offline access or the access token lifetime. Rejection and invalid
 identity are terminal. A transient failure during recovery leaves intent
-for the next operation. Graceful process exit allows detached settlement
+for the next operation. Missing policy leaves the outcome unknown, without
+replaying a token or treating the session as expired. Graceful process exit allows detached settlement
 up to 20 seconds.
 
 Private login metadata tracks the uninterrupted owner lineage, the negotiated

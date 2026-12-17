@@ -1362,13 +1362,13 @@ where
             return Err(log_rotation_failure(CredentialFailure::RotationUnconfirmed));
         }
     };
-    store.mark_attempt(&expected, false, &rotation).await;
     if token.access_token.is_empty()
         || token.refresh_token.is_empty()
         || token.expires_in <= 0
         || token.expires_in > 86400
         || !token.token_type.eq_ignore_ascii_case("bearer")
     {
+        store.mark_attempt(&expected, false, &rotation).await;
         diagnostic
             .record(
                 "response",
@@ -1393,6 +1393,7 @@ where
     if let Err(error) =
         verify_rotated_identity(&client, &expected, &token.access_token, keys, &diagnostic).await
     {
+        store.mark_attempt(&expected, false, &rotation).await;
         diagnostic
             .record(
                 "identity",
@@ -1405,7 +1406,7 @@ where
         tracing::warn!(%error, "rotated token identity check failed");
         // The replacement has never been published, even if a signing-key
         // rollover required a second lookup and that lookup failed.
-        let _ = revoke(&expected.environment, &token.refresh_token).await;
+        revoke_discarded_rotation(&store, &expected, &token.refresh_token).await;
         let failure = match error {
             RotationVerificationError::Invalid(_) => CredentialFailure::RotationRejected,
             RotationVerificationError::KeysUnavailable => CredentialFailure::RotationUnconfirmed,
@@ -1414,7 +1415,7 @@ where
     }
     let access_token = token.access_token;
     let refresh_token = token.refresh_token.clone();
-    let write_guard = rotation;
+    let write_guard = rotation.clone();
     let saved = expected.clone();
     diagnostic
         .record("save", "started", Some(status), request_id.as_deref(), None)
@@ -1436,6 +1437,9 @@ where
         )
     })
     .await;
+    // Keep recovery possible if the process exits after reading a successful
+    // response but before committing it. Clear under the same rotation lock.
+    store.mark_attempt(&expected, false, &rotation).await;
     let durable = match write_result {
         Ok(Err(error)) => {
             diagnostic
@@ -1447,15 +1451,7 @@ where
                     Some(&error),
                 )
                 .await;
-            // A new login may have reused the issuer session. Revoking
-            // this unpublished response would also revoke the new login.
-            let shared = rotation_owner_change(&error).is_some()
-                && store.current_off_runtime().await.is_ok_and(|new| {
-                    new.generation != expected.generation && new.shares_issuer_session(&expected)
-                });
-            if !shared {
-                let _ = revoke(&expected.environment, &token.refresh_token).await;
-            }
+            revoke_discarded_rotation(&store, &expected, &token.refresh_token).await;
             tracing::warn!(cause = %error, "rotated token could not be saved");
             return Err(log_rotation_failure(
                 rotation_owner_change(&error).unwrap_or(CredentialFailure::RotationUnconfirmed),
@@ -1489,6 +1485,22 @@ where
         .blocking(|store| store.current())
         .await
         .map_err(CredentialFailure::from_session_read)
+}
+
+// Rotation may lose ownership during verification (including key rollover)
+// or publication. Revocation targets the issuer session, so protect a newer
+// published login for that same session in either case.
+async fn revoke_discarded_rotation(
+    store: &NativeStore,
+    expected: &NativeSession,
+    refresh_token: &str,
+) {
+    if store.current_off_runtime().await.is_ok_and(|new| {
+        new.generation != expected.generation && new.shares_issuer_session(expected)
+    }) {
+        return;
+    }
+    let _ = revoke(&expected.environment, refresh_token).await;
 }
 
 fn rotation_owner_change(error: &str) -> Option<CredentialFailure> {
@@ -1850,7 +1862,15 @@ mod tests {
                 assert_eq!(fixture.rotations.load(Ordering::SeqCst), 2);
             } else {
                 assert!(outcome.is_err());
-                assert!(store.credential("astra", None).await.is_err());
+                let error = store.credential("astra", None).await.unwrap_err();
+                assert_eq!(
+                    error,
+                    if policy.is_none() {
+                        CredentialFailure::RotationUnconfirmed
+                    } else {
+                        CredentialFailure::RotationInterrupted
+                    }
+                );
                 assert_eq!(fixture.rotations.load(Ordering::SeqCst), 1);
             }
         }
@@ -1888,26 +1908,33 @@ mod tests {
 
     #[tokio::test]
     async fn relogin_during_rotation_does_not_revoke_shared_issuer_session() {
+        use SigningKeyReply::{OldKey, Unavailable};
         use std::sync::atomic::Ordering;
-        let fixture = rotation_fixture("A").await;
-        let (_dir, store) = store();
-        let mut first = session("A");
-        first.environment = fixture.environment.clone();
-        let mut new = first.clone();
-        first.expires_at = unix_now().unwrap();
-        store.publish(first).unwrap();
-        let clone = store.clone();
-        let caller = tokio::spawn(async move { clone.credential("moi", None).await });
-        fixture.entered.notified().await;
-        new.refresh_token = "new-login".into();
-        let (published, _) = store.publish(new).unwrap();
-        fixture.release.notify_one();
-        assert_eq!(
-            caller.await.unwrap().unwrap_err(),
-            CredentialFailure::AccountChanged
-        );
-        assert_eq!(store.current().unwrap().generation, published.generation);
-        assert_eq!(fixture.revocations.load(Ordering::SeqCst), 0);
+        let cases: &[(&[SigningKeyReply], CredentialFailure)] = &[
+            (&[], CredentialFailure::AccountChanged),
+            (
+                &[OldKey, Unavailable, Unavailable, Unavailable],
+                CredentialFailure::RotationUnconfirmed,
+            ),
+        ];
+        for (keys, failure) in cases {
+            let fixture = rotation_fixture_with_keys("A", keys).await;
+            let (_dir, store) = store();
+            let mut first = session("A");
+            first.environment = fixture.environment.clone();
+            let mut new = first.clone();
+            first.expires_at = unix_now().unwrap();
+            store.publish(first).unwrap();
+            let clone = store.clone();
+            let caller = tokio::spawn(async move { clone.credential("moi", None).await });
+            fixture.entered.notified().await;
+            new.refresh_token = "new-login".into();
+            let (published, _) = store.publish(new).unwrap();
+            fixture.release.notify_one();
+            assert_eq!(&caller.await.unwrap().unwrap_err(), failure);
+            assert_eq!(store.current().unwrap().generation, published.generation);
+            assert_eq!(fixture.revocations.load(Ordering::SeqCst), 0);
+        }
     }
 
     async fn policy_fixture(
@@ -2859,6 +2886,10 @@ mod tests {
         let current = store.current().unwrap();
         assert!(current.refresh_pending);
         assert_eq!(current.refresh_token, "synthetic-refresh");
+        assert_eq!(
+            store.status().await.unwrap().1,
+            SignInStatus::ReauthenticationRequired
+        );
         assert_eq!(
             store.credential("astra", None).await.unwrap_err(),
             CredentialFailure::RotationInterrupted

@@ -125,8 +125,17 @@ impl NativeStore {
                 let io = if active {
                     store.write_hint(&name, &generation)
                 } else {
-                    fs::remove_file(store.root.join(name))
-                        .and_then(|_| sync_auth_directory(&store.root))
+                    let path = store.root.join(name);
+                    match fs::remove_file(&path) {
+                        Ok(()) => sync_auth_directory(&store.root),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        // If the directory stopped accepting writes, invalidate
+                        // the existing private file before releasing the lock.
+                        Err(e) => {
+                            let file = private_open(&path, true).map_err(|_| e.to_string())?;
+                            file.set_len(0).and_then(|_| file.sync_all())
+                        }
+                    }
                 };
                 if io.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
                     return Err("cannot persist recovery marker".into());
@@ -166,14 +175,17 @@ pub(super) async fn confirm_reuse(
     }
     let policy: Policy = bounded_json(response)
         .await
-        .map_err(|_| CredentialFailure::RotationInterrupted)?;
-    if policy.issuer != env.issuer
-        || policy.token_endpoint != env.token_endpoint
-        || policy.astra_cli_refresh_token_reusable != Some(true)
-    {
-        return Err(CredentialFailure::RotationInterrupted);
+        .map_err(|_| CredentialFailure::RotationUnconfirmed)?;
+    if policy.issuer != env.issuer || policy.token_endpoint != env.token_endpoint {
+        return Err(CredentialFailure::RotationUnconfirmed);
     }
-    Ok(())
+    match policy.astra_cli_refresh_token_reusable {
+        Some(true) => Ok(()),
+        Some(false) => Err(CredentialFailure::RotationInterrupted),
+        // UC omits this field on contention, lookup failure and older versions.
+        // Keep the intent fenced without claiming that a new login is required.
+        None => Err(CredentialFailure::RotationUnconfirmed),
+    }
 }
 
 static SETTLING: LazyLock<tokio::sync::watch::Sender<usize>> =

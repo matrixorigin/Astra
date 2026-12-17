@@ -195,9 +195,9 @@ pub(crate) async fn login_with_observer(
         observer(super::LoginProgress::Completing)?;
         let mut interrupt = LoginInterrupt::new()?;
         let result = async {
+            let login = LoginAttempt::new(&store, &client, &environment, &nonce);
             let tokens = exchange_browser_tokens(
-                &client,
-                &environment,
+                &login,
                 &redirect_uri,
                 &code,
                 &verifier,
@@ -205,18 +205,11 @@ pub(crate) async fn login_with_observer(
                 &mut interrupt,
             )
             .await?;
-            let (session, bootstrap) = prepare_received_tokens(
-                &client,
-                &environment,
-                &tokens,
-                &nonce,
-                offline_access,
-                deadline,
-                &mut interrupt,
-            )
-            .await?;
+            let (session, bootstrap) =
+                prepare_received_tokens(&login, &tokens, offline_access, deadline, &mut interrupt)
+                    .await?;
             publish_prepared_login(
-                &store,
+                &login,
                 session,
                 bootstrap,
                 tokens.grants_offline_access(),
@@ -312,8 +305,7 @@ struct OAuthError {
 }
 
 async fn exchange_browser_tokens(
-    client: &reqwest::Client,
-    environment: &Environment,
+    login: &LoginAttempt<'_>,
     redirect_uri: &str,
     code: &str,
     verifier: &str,
@@ -329,7 +321,14 @@ async fn exchange_browser_tokens(
             return Err(TIMED_OUT.into());
         }
         started.store(true, Ordering::SeqCst);
-        exchange_code(client, environment, redirect_uri, code, verifier).await
+        exchange_code(
+            login.client,
+            login.environment,
+            redirect_uri,
+            code,
+            verifier,
+        )
+        .await
     };
     tokio::pin!(request);
     let stop_reason = tokio::select! {
@@ -342,12 +341,7 @@ async fn exchange_browser_tokens(
     // polled, settle that same request to recover a potentially issued grant.
     if started.load(Ordering::SeqCst) {
         let (_, response) = settle_in_flight(request.as_mut(), interrupt, true).await;
-        return Err(unpublished_login_error(
-            environment,
-            &response?.refresh_token,
-            stop_reason.into(),
-        )
-        .await);
+        return Err(login.abandon(&response?, stop_reason.into()).await);
     }
     Err(stop_reason.into())
 }
@@ -439,30 +433,109 @@ async fn read_login_tokens(response: reqwest::Response) -> Result<TokenResponse,
     Ok(tokens)
 }
 
-// Once a refresh token is known, a timeout or interrupt must leave time to
-// revoke the unpublished grant outside the login deadline.
+// A failed attempt may share the currently published Keycloak session.
+// Only a verified identity can suppress revocation. Keep its proof across
+// cancellation of product bootstrap, without trusting unverified JWT fields.
+struct LoginAttempt<'a> {
+    store: &'a NativeStore,
+    client: &'a reqwest::Client,
+    environment: &'a Environment,
+    nonce: &'a str,
+    previous: Option<(String, String)>,
+    identity: tokio::sync::OnceCell<Result<LoginIdentity, String>>,
+}
+
+struct LoginIdentity {
+    subject: String,
+    sid: Option<String>,
+}
+
+impl<'a> LoginAttempt<'a> {
+    fn new(
+        store: &'a NativeStore,
+        client: &'a reqwest::Client,
+        environment: &'a Environment,
+        nonce: &'a str,
+    ) -> Self {
+        let previous = store
+            .try_current()
+            .ok()
+            .filter(|s| s.environment.issuer == environment.issuer)
+            .map(|s| (s.subject, s.session_id));
+        Self {
+            store,
+            client,
+            environment,
+            nonce,
+            previous,
+            identity: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    async fn verify(&self, tokens: &TokenResponse) -> Result<&LoginIdentity, String> {
+        self.identity
+            .get_or_init(|| async {
+                verify_id_token(
+                    self.client,
+                    self.environment,
+                    tokens.id_token.as_deref().ok_or("missing UC ID token")?,
+                    self.nonce,
+                )
+                .await
+            })
+            .await
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn shares_saved_session(&self, subject: &str, sid: &str) -> bool {
+        if sid.is_empty() {
+            return false;
+        }
+        match self.store.try_current() {
+            Ok(current) => {
+                current.environment.issuer == self.environment.issuer
+                    && current.subject == subject
+                    && current.session_id == sid
+            }
+            // A contended credential lock can itself be the publication failure.
+            Err(native::CredentialFailure::CredentialBusy) => self
+                .previous
+                .as_ref()
+                .is_some_and(|(sub, id)| sub == subject && id == sid),
+            Err(_) => false,
+        }
+    }
+
+    async fn abandon(&self, tokens: &TokenResponse, reason: String) -> String {
+        // When interrupted during exchange, verify the settled grant under a
+        // separate bounded deadline. Normal preparation reuses its verified ID.
+        if let Ok(Ok(identity)) =
+            tokio::time::timeout(Duration::from_secs(2), self.verify(tokens)).await
+            && let Some(sid) = &identity.sid
+            && self.shares_saved_session(&identity.subject, sid)
+        {
+            return reason;
+        }
+        unpublished_login_error(self.environment, &tokens.refresh_token, reason).await
+    }
+}
+
 async fn prepare_received_tokens(
-    client: &reqwest::Client,
-    environment: &Environment,
+    login: &LoginAttempt<'_>,
     tokens: &TokenResponse,
-    nonce: &str,
     offline_access: bool,
     deadline: tokio::time::Instant,
     interrupt: &mut LoginInterrupt,
 ) -> Result<(NativeSession, MoiBootstrap), String> {
-    let preparation = tokio::time::timeout_at(
-        deadline,
-        prepare(client, environment, tokens, nonce, offline_access),
-    );
+    let preparation = tokio::time::timeout_at(deadline, prepare(login, tokens, offline_access));
     let result = tokio::select! {
         biased;
         _ = interrupt.recv() => Err("Sign-in stopped before credential publication. No local session was changed.".into()),
         outcome = preparation => outcome.map_err(|_| "UC product sign-in timed out".to_string()).and_then(|result| result),
     };
     match result {
-        Err(reason) => {
-            Err(unpublished_login_error(environment, &tokens.refresh_token, reason).await)
-        }
+        Err(reason) => Err(login.abandon(tokens, reason).await),
         ok => ok,
     }
 }
@@ -494,10 +567,8 @@ async fn unpublished_login_error(
 }
 
 async fn prepare(
-    client: &reqwest::Client,
-    environment: &Environment,
+    login: &LoginAttempt<'_>,
     tokens: &TokenResponse,
-    nonce: &str,
     offline_access: bool,
 ) -> Result<(NativeSession, MoiBootstrap), String> {
     if offline_access && !tokens.grants_offline_access() {
@@ -511,15 +582,10 @@ async fn prepare(
     {
         return Err("invalid UC token response".into());
     }
-    let subject = verify_id_token(
-        client,
-        environment,
-        tokens.id_token.as_deref().ok_or("missing UC ID token")?,
-        nonce,
-    )
-    .await?;
+    let subject = login.verify(tokens).await?.subject.clone();
+    let environment = login.environment;
     let (astra, moi) =
-        prepare_products(client, environment, &tokens.access_token, &subject).await?;
+        prepare_products(login.client, environment, &tokens.access_token, &subject).await?;
     let session = NativeSession {
         environment: environment.clone(),
         generation: String::new(),
@@ -572,7 +638,7 @@ fn revocation_identifier(value: &str) -> String {
 }
 
 async fn publish_prepared_login(
-    store: &NativeStore,
+    login: &LoginAttempt<'_>,
     session: NativeSession,
     bootstrap: MoiBootstrap,
     offline_access: bool,
@@ -580,7 +646,7 @@ async fn publish_prepared_login(
 ) -> Result<PublishedLogin, String> {
     // The browser deadline has ended. Publication is the success boundary;
     // neither revocation nor result-page delivery may reverse it.
-    let writer_store = store.clone();
+    let writer_store = login.store.clone();
     let candidate = session.clone();
     eprintln!(
         "Waiting to save sign-in credentials (up to 10 seconds); Ctrl+C cancels before commit."
@@ -592,6 +658,9 @@ async fn publish_prepared_login(
     let committed = match result {
         Ok(Ok(committed)) => committed,
         Ok(Err(error)) => {
+            if login.shares_saved_session(&session.subject, &session.session_id) {
+                return Err(error);
+            }
             return Err(unpublished_login_error(
                 &session.environment,
                 &session.refresh_token,
@@ -859,7 +928,10 @@ mod tests {
             "catalog_user_id":session.catalog_user_id,"workspaces":[],"workspace_initialization":{"status":"pending"}
         })).unwrap();
         let mut interrupt = LoginInterrupt::new().unwrap();
-        let published = publish_prepared_login(&store, session, bootstrap, true, &mut interrupt)
+        let client = native::http_client().unwrap();
+        let env = session.environment.clone();
+        let login = LoginAttempt::new(&store, &client, &env, "test");
+        let published = publish_prepared_login(&login, session, bootstrap, true, &mut interrupt)
             .await
             .unwrap();
         assert_eq!(store.login_details(&published.session), (Some(true), None));
@@ -913,7 +985,10 @@ mod tests {
         })).unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
         let mut interrupt = LoginInterrupt::new().unwrap();
-        let published = publish_prepared_login(&store, prepared, bootstrap, true, &mut interrupt)
+        let client = native::http_client().unwrap();
+        let env = prepared.environment.clone();
+        let login = LoginAttempt::new(&store, &client, &env, "test");
+        let published = publish_prepared_login(&login, prepared, bootstrap, true, &mut interrupt)
             .await
             .unwrap();
         assert!(tokio::time::Instant::now() > deadline);
@@ -1131,7 +1206,7 @@ async fn verify_id_token(
     environment: &Environment,
     token: &str,
     nonce: &str,
-) -> Result<String, String> {
+) -> Result<LoginIdentity, String> {
     use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header, jwk::JwkSet};
     let header = decode_header(token).map_err(|_| "invalid UC ID token header")?;
     if header.alg != Algorithm::RS256 {
@@ -1152,6 +1227,7 @@ async fn verify_id_token(
     #[derive(Clone, Deserialize)]
     struct Claims {
         sub: String,
+        sid: Option<String>,
         nonce: String,
         iat: i64,
         azp: Option<String>,
@@ -1178,5 +1254,8 @@ async fn verify_id_token(
     {
         return Err("UC ID token identity/nonce mismatch".into());
     }
-    Ok(claims.sub)
+    Ok(LoginIdentity {
+        subject: claims.sub,
+        sid: claims.sid,
+    })
 }
