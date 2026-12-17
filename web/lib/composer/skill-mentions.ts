@@ -30,10 +30,10 @@ export function splitSkillMentions(content: string, skills?: string[]): SkillMen
     return [{ kind: 'text', text: content }];
   }
 
-  const loweredContent = content.toLowerCase();
   const candidates = names.map((name) => ({
     name,
     needle: `/${name.toLowerCase()}`,
+    length: name.length + 1,
   }));
   const parts: SkillMentionPart[] = [];
   let cursor = 0;
@@ -44,15 +44,16 @@ export function splitSkillMentions(content: string, skills?: string[]): SkillMen
 
     if (content[cursor] === '/') {
       for (const candidate of candidates) {
-        if (!loweredContent.startsWith(candidate.needle, cursor)) {
+        const end = cursor + candidate.length;
+        // Compare the slice before case folding so offsets stay in the original text.
+        if (content.slice(cursor, end).toLowerCase() !== candidate.needle) {
           continue;
         }
-        const end = cursor + candidate.needle.length;
         const next = content[end];
         if (next && SKILL_NAME_BOUNDARY.test(next)) {
           continue;
         }
-        matched = { name: candidate.name, length: candidate.needle.length };
+        matched = { name: candidate.name, length: candidate.length };
         break;
       }
     }

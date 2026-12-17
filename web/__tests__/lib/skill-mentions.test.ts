@@ -26,3 +26,13 @@ describe('skill mention rendering helpers', () => {
     ]);
   });
 });
+
+it('preserves mention positions after a character whose lowercase expands', () => {
+  expect(splitSkillMentions('İstanbul: /CANVAS-design then /canvas-design!', ['canvas-design'])).toEqual([
+    { kind: 'text', text: 'İstanbul: ' },
+    { kind: 'skill', text: '/CANVAS-design', skillName: 'canvas-design' },
+    { kind: 'text', text: ' then ' },
+    { kind: 'skill', text: '/canvas-design', skillName: 'canvas-design' },
+    { kind: 'text', text: '!' },
+  ]);
+});
