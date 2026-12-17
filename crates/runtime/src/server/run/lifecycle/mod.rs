@@ -14639,6 +14639,9 @@ impl AgenticRunLifecycleService {
         };
         let mut state = loop_state;
         let streaming = event_tx.is_some();
+        if streaming {
+            host.configure_root_context_delivery(explain);
+        }
         let terminal_metric_path = if streaming {
             "streaming_terminal"
         } else {

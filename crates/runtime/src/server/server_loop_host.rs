@@ -3902,6 +3902,8 @@ pub struct ServerAgenticLoopHost {
     /// the sender but must not turn the remainder of a streaming run into an
     /// unbounded non-streaming replay buffer.
     streaming_turn_started: bool,
+    /// Set only by root streaming execution without an Explain artifact.
+    live_only_context_meta: bool,
     /// Durable, bounded owner of human-input and executable-client
     /// boundaries. Unlike progress SSE, these events may never be dropped or
     /// exposed before their replay fact is committed.
@@ -6796,6 +6798,7 @@ impl ServerAgenticLoopHostBuilder {
             event_protocol_fault: None,
             event_tx: None,
             streaming_turn_started: false,
+            live_only_context_meta: false,
             interaction_sink: None,
             prefer_client_tool_delivery: false,
             client_executor_disconnected: None,
@@ -13557,8 +13560,26 @@ impl ServerAgenticLoopHost {
         let client_owned_tool_event = self.prefer_client_tool_delivery
             && (provider_request_without_server_route
                 || Self::progress_event_is_client_owned_tool(&event));
-        if !client_owned_tool_event && let Some(sender) = &self.event_tx {
-            let disconnected = match sender.tx.try_send(event.clone()) {
+        // Root streaming settlement neither replays nor persists context_meta.
+        // Send the complete snapshot on the live lane, but don't keep every
+        // model round's manifest until settlement. Explain still needs its
+        // original event inventory, and subruns have a separate finalizer.
+        let live_only = self.live_only_context_meta
+            && event.get("type").and_then(Value::as_str) == Some("context_meta")
+            && event.get("event_type").is_none();
+        if live_only {
+            self.send_progress_to_observer(event);
+            return;
+        }
+        if !client_owned_tool_event && self.event_tx.is_some() {
+            self.send_progress_to_observer(event.clone());
+        }
+        self.retain_emitted_event(event, streaming_turn);
+    }
+
+    fn send_progress_to_observer(&mut self, event: Value) {
+        if let Some(sender) = &self.event_tx {
+            let disconnected = match sender.tx.try_send(event) {
                 Ok(()) => false,
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => true,
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
@@ -13576,7 +13597,6 @@ impl ServerAgenticLoopHost {
                 }
             }
         }
-        self.retain_emitted_event(event, streaming_turn);
     }
 
     fn progress_event_is_client_owned_tool(event: &Value) -> bool {
@@ -14132,6 +14152,10 @@ impl ServerAgenticLoopHost {
     pub fn take_emitted_events(&mut self) -> Vec<Value> {
         self.drain_pending_progress_events();
         std::mem::take(&mut self.emitted_events)
+    }
+
+    pub(crate) fn configure_root_context_delivery(&mut self, explain: bool) {
+        self.live_only_context_meta = self.streaming_turn_started && !explain;
     }
 
     pub fn set_event_tx(&mut self, tx: tokio::sync::mpsc::Sender<Value>) {
@@ -38270,6 +38294,44 @@ mod tests {
             malformed_error.kind,
             astra_core::ErrorKind::ProviderDeadline
         );
+    }
+
+    #[test]
+    fn streaming_context_meta_is_live_without_displacing_terminal_evidence() {
+        let mut host = test_host_builder("user1", "sess1").build();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        host.set_event_tx(tx);
+        host.configure_root_context_delivery(false);
+        let terminal = json!({"type":"tool_call_end","call_id":"original","status":"completed"});
+        host.retain_emitted_event(terminal.clone(), true);
+        let meta = json!({"type":"context_meta","context_manifest_trace":{"wire":{"budget":{"input":42}}}});
+        for _ in 0..=MAX_STREAMED_TURN_EVENT_BUFFER {
+            host.emit_progress_event(meta.clone());
+            assert_eq!(rx.try_recv().unwrap(), meta);
+        }
+        host.detach_event_tx();
+        host.emit_progress_event(meta);
+        let (outcome, events) = host.settle_loop_turn(Ok(AgenticLoopOutcome::Completed));
+        assert!(outcome.is_ok());
+        assert_eq!(events, vec![terminal]);
+    }
+
+    #[test]
+    fn context_meta_remains_available_to_explain_and_non_streaming_settlement() {
+        for (streaming, explain) in [(true, true), (false, false), (false, true)] {
+            let mut host = test_host_builder("user1", "sess1").build();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            if streaming {
+                host.set_event_tx(tx);
+            }
+            host.configure_root_context_delivery(explain);
+            let meta = json!({"type":"context_meta","visible_tools":["read_file"]});
+            host.emit_progress_event(meta.clone());
+            if streaming {
+                assert_eq!(rx.try_recv().unwrap(), meta);
+            }
+            assert_eq!(host.take_emitted_events(), vec![meta]);
+        }
     }
 
     #[test]
