@@ -515,7 +515,7 @@ async fn doctor_distinguishes_native_refresh_failure_outcomes() {
         (
             gateway.uri(),
             "Astra could not confirm the sign-in refresh.".to_string(),
-            SignInStatus::ReauthenticationRequired,
+            SignInStatus::RefreshOutcomeUnknown,
         ),
         (
             unavailable_keys.uri(),
@@ -554,6 +554,17 @@ async fn doctor_distinguishes_native_refresh_failure_outcomes() {
 #[tokio::test]
 #[cfg(unix)]
 async fn doctor_checks_the_refreshed_native_credential_once() {
+    doctor_refresh(false).await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn doctor_recovers_after_transient_issuer_failure_without_replaying_product_requests() {
+    doctor_refresh(true).await;
+}
+
+#[cfg(unix)]
+async fn doctor_refresh(transient: bool) {
     use astra_credentials::native::{NativeStore, unix_now};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts};
@@ -580,6 +591,28 @@ async fn doctor_checks_the_refreshed_native_credential_once() {
     )
     .unwrap();
     mock_doctor_health(&server, 1).await;
+    if transient {
+        Mock::given(method("POST"))
+            .and(path("/realms/moi/protocol/openid-connect/token"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/realms/moi/.well-known/openid-configuration"))
+            .and(wiremock::matchers::query_param(
+                "astra_cli_refresh_policy",
+                "1",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer":issuer, "token_endpoint":format!("{issuer}/protocol/openid-connect/token"),
+                "astra_cli_refresh_token_reusable":true
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
     Mock::given(method("POST"))
         .and(path("/realms/moi/protocol/openid-connect/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -617,6 +650,8 @@ async fn doctor_checks_the_refreshed_native_credential_once() {
             .refresh_token,
         "synthetic-rotated"
     );
+    let store = NativeStore::with_directory(root.path().join(".moi"));
+    assert!(store.login_details(&store.current().unwrap()).1.is_some());
     server.verify().await;
 }
 

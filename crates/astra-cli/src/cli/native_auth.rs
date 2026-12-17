@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 #[derive(Debug)]
 pub(crate) struct Binding {
+    lineage: String,
     store: NativeStore,
     session: native::NativeSession,
 }
@@ -13,7 +14,7 @@ static ACTIVE: RwLock<Option<Arc<Binding>>> = RwLock::new(None);
 
 #[cfg(test)]
 pub(crate) fn binding_for_test(store: NativeStore, session: native::NativeSession) -> Arc<Binding> {
-    Arc::new(Binding { store, session })
+    Arc::new(Binding::new(store, session))
 }
 
 #[cfg(test)]
@@ -62,6 +63,15 @@ pub(crate) async fn published_owner_identity()
 }
 
 impl Binding {
+    fn new(store: NativeStore, session: native::NativeSession) -> Self {
+        let lineage = store.login_lineage(&session);
+        Self {
+            store,
+            session,
+            lineage,
+        }
+    }
+
     pub(crate) fn store(&self) -> native::NativeStore {
         self.store.clone()
     }
@@ -84,9 +94,11 @@ impl Binding {
         &self,
         current: native::NativeSession,
     ) -> Result<native::NativeSession, String> {
-        if current.generation != self.session.generation
-            || current.environment != self.session.environment
-            || current.subject != self.session.subject
+        if !current.same_owner(&self.session)
+            || (current.generation != self.session.generation
+                && (current.workspace_id != self.session.workspace_id
+                    || current.role_id != self.session.role_id
+                    || self.store.login_lineage(&current) != self.lineage))
         {
             return Err("MOI account or environment changed; restart Astra".into());
         }
@@ -152,18 +164,36 @@ impl Binding {
         rejected: Option<&str>,
         wait: bool,
     ) -> Result<String, native::CredentialFailure> {
-        let credential = if wait {
-            self.store
-                .credential_with_rejected_token("astra", Some(&self.session.generation), rejected)
-                .await?
-        } else {
-            self.store
-                .try_credential_with_rejected_token(
-                    "astra",
-                    Some(&self.session.generation),
-                    rejected,
-                )
-                .await?
+        // Only an interactive Astra binding may follow a continuous login.
+        // Keep the credential helper and device leases pinned to their exact
+        // generation. No product request has been sent by this provider.
+        let read = |generation: String| async move {
+            if wait {
+                self.store
+                    .credential_with_rejected_token("astra", Some(&generation), rejected)
+                    .await
+            } else {
+                self.store
+                    .try_credential_with_rejected_token("astra", Some(&generation), rejected)
+                    .await
+            }
+        };
+        let credential = match read(self.session.generation.clone()).await {
+            Err(native::CredentialFailure::AccountChanged) => {
+                let current = if wait {
+                    self.store
+                        .current_off_runtime()
+                        .await
+                        .map_err(native::CredentialFailure::Unavailable)?
+                } else {
+                    self.store.try_current()?
+                };
+                let current = self
+                    .check_identity(current)
+                    .map_err(|_| native::CredentialFailure::AccountChanged)?;
+                read(current.generation).await?
+            }
+            other => other?,
         };
         if credential.endpoint != self.session.environment.astra_url
             || credential.subject != self.session.subject
@@ -273,7 +303,7 @@ pub(crate) fn bind_process(
     }
     require_no_environment_bearer()?;
     *base = session.environment.astra_url.clone();
-    let binding = Arc::new(Binding { store, session });
+    let binding = Arc::new(Binding::new(store, session));
     *ACTIVE
         .write()
         .map_err(|_| "native identity lock poisoned")? = Some(binding.clone());
@@ -281,7 +311,7 @@ pub(crate) fn bind_process(
 }
 
 /// Only called at an explicit, quiesced authentication boundary. Existing
-/// transports keep their old generation-pinned Arc and cannot switch account.
+/// transports retain their original owner binding and cannot switch account.
 pub(crate) fn bind_after_login(
     api: &astra_thin_client::ThinClient,
 ) -> Result<astra_thin_client::ThinClient, String> {
@@ -386,10 +416,12 @@ pub(crate) async fn command(command: &NativeAuthCommand) -> Result<(), String> {
             } else {
                 match store.status().await {
                     Ok((session, status)) => {
+                        let (offline_access, last_refresh_at) = store.login_details(&session);
                         serde_json::json!({"version": 1, "state": status,
                         "environment": session.environment.key(), "issuer": session.environment.issuer,
                         "astra_url": session.environment.astra_url, "moi_url": session.environment.moi_url,
                         "subject": session.subject, "generation": session.generation, "expires_at": session.expires_at,
+                        "offline_access":offline_access,"last_refresh_at":last_refresh_at,
                         "workspace_id": session.workspace_id, "role_id": session.role_id})
                     }
                     Err(error) if error == "MOI session is logged out; run astra login" => {
@@ -421,9 +453,17 @@ fn render_status(status: &serde_json::Value, json: bool) -> String {
         return status.to_string();
     }
     match status["state"].as_str() {
-        Some("signed_in" | "refresh_in_progress" | "reauthentication_required") => {
+        Some(
+            "signed_in"
+            | "refresh_in_progress"
+            | "refresh_outcome_unknown"
+            | "reauthentication_required",
+        ) => {
             let heading = match status["state"].as_str() {
                 Some("signed_in") => "Signed in to MOI.",
+                Some("refresh_outcome_unknown") => {
+                    "Sign-in refresh was interrupted. The next request will check whether recovery is safe."
+                }
                 Some("refresh_in_progress") => {
                     "Sign-in refresh is in progress. Please wait; no login is needed."
                 }
@@ -436,6 +476,23 @@ fn render_status(status: &serde_json::Value, json: bool) -> String {
                 status["moi_url"].as_str().unwrap_or(""),
                 status["workspace_id"].as_str().unwrap_or("not selected"),
             );
+            if let Some(granted) = status["offline_access"].as_bool() {
+                text.push_str(if granted {
+                    "\nOffline access: granted"
+                } else {
+                    "\nOffline access: not granted"
+                });
+            }
+            if let Some(time) = status["last_refresh_at"]
+                .as_i64()
+                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+            {
+                text.push_str(&format!(
+                    "\nLast refresh: {}",
+                    time.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S %:z")
+                ));
+            }
             if status["state"] == "signed_in"
                 && let Some(expiry) = status["expires_at"]
                     .as_i64()
@@ -599,23 +656,87 @@ mod tests {
         }
     }
 
+    fn relogin(store: &NativeStore, session: native::NativeSession) -> native::NativeSession {
+        store
+            .publish_login(
+                session,
+                &native::PublicationControl::new(std::time::Duration::from_secs(5)),
+                true,
+            )
+            .unwrap()
+            .session
+    }
+
+    #[tokio::test]
+    async fn continuous_login_follows_same_owner_only() {
+        let root = tempfile::tempdir().unwrap();
+        let store = NativeStore::with_directory(root.path().join("auth"));
+        let (session, _) = store.publish(test_session()).unwrap();
+        let old = binding_for_test(store.clone(), session.clone());
+        let mut next = test_session();
+        next.session_id = "new-session".into();
+        next.access_token = "new-access".into();
+        let second = relogin(&store, next.clone());
+        assert_ne!(session.generation, second.generation);
+        assert_eq!(
+            old.try_access_token_with_rejected(Some("test-access-a"))
+                .await
+                .unwrap(),
+            "new-access"
+        );
+        let second = binding_for_test(store.clone(), second);
+        relogin(&store, next.clone());
+        for bound in [&old, &second] {
+            assert_eq!(bound.access_token().await.unwrap(), "new-access");
+            assert!(bound.try_account_id().is_ok());
+        }
+        store.logout().unwrap();
+        let fresh = relogin(&store, next.clone());
+        assert!(old.access_token().await.is_err());
+        let post_logout = binding_for_test(store.clone(), fresh);
+        let mut changed = next.clone();
+        changed.moi_principal_id = "different".into();
+        relogin(&store, changed);
+        relogin(&store, next);
+        assert!(post_logout.access_token().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn continuous_login_cannot_retarget_workspace_or_helpers() {
+        let root = tempfile::tempdir().unwrap();
+        let store = NativeStore::with_directory(root.path().join("auth"));
+        let (session, _) = store.publish(test_session()).unwrap();
+        let old = binding_for_test(store.clone(), session.clone());
+        let next = relogin(&store, test_session());
+        assert_eq!(
+            store
+                .credential("moi", Some(&session.generation))
+                .await
+                .unwrap_err(),
+            native::CredentialFailure::AccountChanged
+        );
+        store.select_workspace(&next, Some("different")).unwrap();
+        assert_eq!(
+            old.access_token().await.unwrap_err(),
+            native::CredentialFailure::AccountChanged
+        );
+        assert!(old.snapshot().is_err());
+    }
+
     #[tokio::test]
     async fn login_rebinding_does_not_retarget_existing_bearer_provider() {
         let root = tempfile::tempdir().unwrap();
         let store = NativeStore::with_directory(root.path().join("auth"));
         let original = test_session();
         let (session, _) = store.publish(original.clone()).unwrap();
-        let old = Binding {
-            store: store.clone(),
-            session,
-        };
+        let old = Binding::new(store.clone(), session);
         assert_eq!(old.access_token().await.unwrap(), "test-access-a");
         let mut next = original;
         next.subject = "account-b".into();
         next.astra_user_id = "astra-b".into();
         next.access_token = "test-access-b".into();
         let (session, _) = store.publish(next).unwrap();
-        let new = Binding { store, session };
+        let new = Binding::new(store, session);
         assert!(old.snapshot().is_err());
         assert!(old.account_id().is_err());
         assert!(old.access_token().await.is_err());
@@ -669,7 +790,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         state["sessions"][session.environment.key()]["refresh_pending"] = true.into();
         std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-        let binding = Arc::new(Binding { store, session });
+        let binding = Arc::new(Binding::new(store, session));
         let _active = install_active_for_test(binding.clone());
         use crate::cli::cli_config::cli_utils::{self, CliProfileIdentityAdmission};
         cli_utils::configure_cli_profile_identity(

@@ -334,7 +334,14 @@ pub(crate) async fn login_device_code(
         session,
         bootstrap,
         warning,
-    } = super::publish_prepared_login(&store, session, bootstrap, &mut interrupt).await?;
+    } = super::publish_prepared_login(
+        &store,
+        session,
+        bootstrap,
+        tokens.grants_offline_access(),
+        &mut interrupt,
+    )
+    .await?;
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }

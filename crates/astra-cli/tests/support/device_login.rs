@@ -380,6 +380,7 @@ async fn journey(scenario: Scenario) {
             );
         }
         let current = store.current().unwrap();
+        assert_eq!(store.login_details(&current), (Some(offline), None));
         assert_eq!(current.subject, "new-user");
         assert_eq!(current.session_id, "new-session");
         assert_eq!(current.moi_principal_id, "new-moi");

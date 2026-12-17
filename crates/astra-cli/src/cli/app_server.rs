@@ -1069,22 +1069,48 @@ async fn prepare_turn_auth(
         return Err(unavailable());
     }
     let api = ctx.api.clone().without_bearer_provider();
-    let registration_api = if let Some(binding) = owner
+    // A new turn may pick up a same-owner login, but the registration
+    // handshake itself must start and finish on the same generation.
+    let native = owner
         .as_ref()
-        .and_then(|owner| owner.native_binding.clone())
-    {
-        api.clone().with_bearer_provider(binding)
+        .and_then(|owner| owner.native_binding.as_ref());
+    let generation = async || {
+        let Some(binding) = native else {
+            return Ok(None);
+        };
+        let session = binding
+            .snapshot_off_runtime()
+            .await
+            .map_err(|_| unavailable())?;
+        Ok::<_, AppServerFailure>(Some(session.generation))
+    };
+    let before = generation().await?;
+    let registration_api = if let Some(binding) = native {
+        api.clone().with_bearer_provider(binding.clone())
     } else {
         api.clone()
     };
     register_edge_before_chat(&registration_api, &token, cancel, EDGE_REGISTRATION_TIMEOUT).await?;
-    // Registration can refresh or lose the credential binding. Check its
-    // custody again before the workspace is used by the turn.
+    // Reject a replacement before resolving another bearer. Recheck after
+    // resolution too, since the async refresh may outlive a new login.
     let auth = session_runtime::AdmittedAuth::new(&token, owner.clone());
+    let confirm = async {
+        if generation().await? != before {
+            return Err(unavailable());
+        }
+        let token = auth
+            .access_token(&api, None)
+            .await
+            .ok_or_else(unavailable)?;
+        if generation().await? != before {
+            return Err(unavailable());
+        }
+        Ok(token)
+    };
     let token = tokio::select! {
         _ = cancel.cancelled() => return Err(AppServerFailure::turn_failed("Edge registration interrupted before chat")),
-        token = tokio::time::timeout(EDGE_REGISTRATION_TIMEOUT, auth.access_token(&api, None)) =>
-            token.ok().flatten().ok_or_else(unavailable)?,
+        token = tokio::time::timeout(EDGE_REGISTRATION_TIMEOUT, confirm) =>
+            token.map_err(|_| unavailable())??,
     };
     Ok((token, owner))
 }
@@ -3592,7 +3618,13 @@ mod tests {
                 .respond_with(move |_: &wiremock::Request| {
                     if transition == "replacement" {
                         replacement_store
-                            .publish(replacement_session.clone())
+                            .publish_login(
+                                replacement_session.clone(),
+                                &astra_credentials::native::PublicationControl::new(
+                                    std::time::Duration::from_secs(5),
+                                ),
+                                true,
+                            )
                             .unwrap();
                     }
                     ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true}))

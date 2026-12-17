@@ -211,8 +211,7 @@ retain the previous identity-pinned Edge heartbeat. On completion, the workbench
 stops and joins it before rebinding local execution. Login completion registers
 the current checkout with the new identity before reporting chat readiness,
 then starts its heartbeat; registration failure is reported explicitly and does
-not complete runtime initialization. Existing transports retain their old generation
-binding; they cannot silently adopt another account. Authentication
+not complete runtime initialization. Existing transports retain their owner binding; they cannot silently adopt another account. Authentication
 changes are refused while local shell tasks or registered agent work are running
 or awaiting settlement. The active-work owner is checked before discovery and
 again before browser retirement, so a cancelled or same-account login cannot
@@ -524,17 +523,32 @@ to ten seconds, and distinguishes pre-rename failure from visible publication
 whose directory durability is unconfirmed. Callers join the writer after
 cancellation, revoke new credentials only on definite pre-commit failure, and
 attempt old-session revocation for both durable and visible-but-unconfirmed
-publication. Filesystem operations themselves cannot be forcibly interrupted;
+publication unless the new authorization shares the issuer, subject and
+session ID. Revocation can invalidate another grant for that same session. Filesystem operations themselves cannot be forcibly interrupted;
 no caller timeout may leave a detached writer behind. This publication contract
 is shared by browser and device login; there is no device-only auth.json writer.
 Optional workspace selection uses the same bounded publication owner after login.
-Refresh sends the one-time token only after its pending intent is durably synced.
+Refresh sends the token only after its pending intent is durably synced.
 If saving the intent fails after it becomes visible and the request has not been
 sent, the refresh owner attempts to clear the intent under the same lock and
 login generation. A proven connection failure follows the same recovery path.
-An HTTP error or an interrupted response can leave the outcome unknown. The CLI
-reports that separately from an OAuth grant rejection and does not replay the
-old refresh token in either case.
+A lost response can leave the outcome unknown. Only the rotation owner may
+retry, at most once per invocation and only after a live, redirect-free
+discovery read with the `astra_cli_refresh_policy=1` query. The issuer and
+token endpoint must match the saved environment and the response must
+explicitly set `astra_cli_refresh_token_reusable` to true. Never infer this
+from offline access or the access token lifetime. Rejection and invalid
+identity are terminal. A transient failure during recovery leaves intent
+for the next operation. Graceful process exit allows detached settlement
+up to 20 seconds.
+
+Private login metadata tracks the uninterrupted owner lineage, the negotiated
+offline grant and the last confirmed refresh. An independent per-environment
+attempt marker identifies a pending generation that can be checked for
+recovery after restart. Neither contains token material. Both are optional
+so older readers still understand the unchanged v1 credential file.
+Missing or mismatched metadata cannot enable recovery. Diagnostics are
+never consulted for authorization.
 
 Before recording pending intent, the refresh owner obtains usable RS256
 verification keys. A failed lookup leaves the saved grant untouched. Up to
@@ -565,8 +579,11 @@ wakes the physical SSE reader so exact-run cleanup can begin; it does not
 cancel the parent/user token.
 
 Confirmed refresh rotations within that binding remain usable. Changing the
-ambient default profile does not change an in-flight owner. Logout, account or
-native generation changes, and unrecognized credential replacement fail closed;
+ambient default profile does not change an in-flight owner. Only Astra native bindings
+can follow a replacement login with the same uninterrupted lineage, full
+product identity, environment and matching workspace/role. Device leases
+and explicitly pinned helper commands require the exact generation.
+Logout, account changes and unrecognized replacements fail closed;
 an environment bearer cannot borrow a stored profile's refresh authority.
 The legacy credential profile also binds a login to a local generation: login
 creates a new value, refresh preserves it, and logout removes it. Processes

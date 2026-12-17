@@ -215,7 +215,14 @@ pub(crate) async fn login_with_observer(
                 &mut interrupt,
             )
             .await?;
-            publish_prepared_login(&store, session, bootstrap, &mut interrupt).await
+            publish_prepared_login(
+                &store,
+                session,
+                bootstrap,
+                tokens.grants_offline_access(),
+                &mut interrupt,
+            )
+            .await
         }
         .await;
         super::browser_code::write_result(
@@ -568,6 +575,7 @@ async fn publish_prepared_login(
     store: &NativeStore,
     session: NativeSession,
     bootstrap: MoiBootstrap,
+    offline_access: bool,
     interrupt: &mut LoginInterrupt,
 ) -> Result<PublishedLogin, String> {
     // The browser deadline has ended. Publication is the success boundary;
@@ -578,7 +586,7 @@ async fn publish_prepared_login(
         "Waiting to save sign-in credentials (up to 10 seconds); Ctrl+C cancels before commit."
     );
     let result = controlled_write(interrupt, move |control| {
-        writer_store.publish_controlled(candidate, control)
+        writer_store.publish_login(candidate, control, offline_access)
     })
     .await;
     let committed = match result {
@@ -601,7 +609,9 @@ async fn publish_prepared_login(
         );
     }
     let mut warning = None;
+    // Keycloak revokes the client session, not just one refresh string.
     if let Some(old) = committed.previous
+        && !old.shares_issuer_session(&committed.session)
         && !revoke_with_deadline(&old.environment, &old.refresh_token).await
     {
         tracing::warn!("previous UC authorization revocation unconfirmed");
@@ -824,6 +834,40 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn same_issuer_session_login_does_not_revoke_the_new_grant() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+        let server = MockServer::start().await;
+        Mock::given(path("/protocol/openid-connect/revoke"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let root = tempfile::tempdir().unwrap();
+        let store = NativeStore::with_directory(root.path().join("auth"));
+        let mut session = crate::cli::native_auth::test_session();
+        let issuer = server.uri();
+        session.environment.issuer = issuer.clone();
+        session.environment.authorization_endpoint = format!("{issuer}/authorize");
+        session.environment.token_endpoint = format!("{issuer}/protocol/openid-connect/token");
+        session.environment.revocation_endpoint =
+            format!("{issuer}/protocol/openid-connect/revoke");
+        session.environment.jwks_uri = format!("{issuer}/protocol/openid-connect/certs");
+        store.publish(session.clone()).unwrap();
+        session.refresh_token = "replacement".into();
+        let bootstrap=serde_json::from_value(serde_json::json!({
+            "issuer":issuer,"subject":session.subject,"session_id":session.session_id,"principal_id":session.moi_principal_id,
+            "catalog_user_id":session.catalog_user_id,"workspaces":[],"workspace_initialization":{"status":"pending"}
+        })).unwrap();
+        let mut interrupt = LoginInterrupt::new().unwrap();
+        let published = publish_prepared_login(&store, session, bootstrap, true, &mut interrupt)
+            .await
+            .unwrap();
+        assert_eq!(store.login_details(&published.session), (Some(true), None));
+        assert_eq!(store.current().unwrap().refresh_token, "replacement");
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn committed_login_survives_slow_previous_revocation_after_browser_deadline() {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
         let server = MockServer::start().await;
@@ -869,7 +913,7 @@ mod tests {
         })).unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(10);
         let mut interrupt = LoginInterrupt::new().unwrap();
-        let published = publish_prepared_login(&store, prepared, bootstrap, &mut interrupt)
+        let published = publish_prepared_login(&store, prepared, bootstrap, true, &mut interrupt)
             .await
             .unwrap();
         assert!(tokio::time::Instant::now() > deadline);

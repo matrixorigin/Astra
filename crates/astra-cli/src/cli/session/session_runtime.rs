@@ -1870,7 +1870,7 @@ impl AdmittedAuth {
 
     /// The native owner records intent before sending and fences concurrent
     /// rotations. A completed or still-owned rotation is safe to check again;
-    /// an unconfirmed one is not.
+    /// a marked ambiguous outcome still requires a live UC policy check.
     pub(crate) async fn can_retry_after_timeout(&self) -> bool {
         let Self::Owner(owner) = self else {
             return false;
@@ -1882,6 +1882,7 @@ impl AdmittedAuth {
             && matches!(
                 binding.sign_in_status().await,
                 Ok(astra_credentials::native::SignInStatus::SignedIn
+                    | astra_credentials::native::SignInStatus::RefreshOutcomeUnknown
                     | astra_credentials::native::SignInStatus::RefreshInProgress)
             )
             && owner.is_current()

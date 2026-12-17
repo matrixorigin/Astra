@@ -5393,7 +5393,7 @@ async fn doctor_authentication(
                     AccessMiss::ReauthenticationRequired,
                 ));
             }
-            Ok(SignInStatus::SignedIn) => {}
+            Ok(SignInStatus::SignedIn | SignInStatus::RefreshOutcomeUnknown) => {}
             Err(error) => return Err(doctor_auth_issue(api, None, error)),
         }
         let token = binding

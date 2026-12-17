@@ -4,6 +4,8 @@
 use fs2::FileExt;
 mod device_models;
 mod diagnostics;
+mod recovery;
+pub use recovery::drain_native_refresh;
 #[cfg(all(test, unix))]
 mod publication_tests;
 use diagnostics::{RotationDiagnostic, response_request_id, transport_cause};
@@ -98,7 +100,7 @@ pub struct NativeSession {
     pub expires_at: i64,
     pub workspace_id: Option<String>,
     pub role_id: Option<String>,
-    /// Durable intent: a crashed/ambiguous rotating request is not replayable.
+    /// Durable intent. Unresolved exchanges require an independent reuse check.
     #[serde(default)]
     pub refresh_pending: bool,
 }
@@ -117,6 +119,8 @@ impl std::fmt::Debug for NativeSession {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
+    #[serde(skip)]
+    login_metadata: Option<recovery::LoginMetadata>,
     version: u32,
     active: Option<String>,
     #[serde(default)]
@@ -213,6 +217,7 @@ pub struct Committed<T> {
 pub enum SignInStatus {
     SignedIn,
     RefreshInProgress,
+    RefreshOutcomeUnknown,
     ReauthenticationRequired,
 }
 
@@ -332,13 +337,23 @@ impl NativeStore {
         session: NativeSession,
         control: &PublicationControl,
     ) -> Result<PublishedLogin, String> {
-        self.publish_with_sync(session, control, sync_auth_directory)
+        self.publish_with_sync(session, control, None, sync_auth_directory)
+    }
+
+    pub fn publish_login(
+        &self,
+        session: NativeSession,
+        control: &PublicationControl,
+        offline_access: bool,
+    ) -> Result<PublishedLogin, String> {
+        self.publish_with_sync(session, control, Some(offline_access), sync_auth_directory)
     }
 
     fn publish_with_sync(
         &self,
         mut session: NativeSession,
         control: &PublicationControl,
+        offline_access: Option<bool>,
         sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<PublishedLogin, String> {
         session.environment.validate()?;
@@ -366,6 +381,8 @@ impl NativeStore {
                 .as_ref()
                 .and_then(|key| state.sessions.get(key))
                 .and_then(Clone::clone);
+            state.login_metadata =
+                Some(self.new_login(&session, previous.as_ref(), offline_access));
             if let Some(old_key) = &state.active {
                 state.sessions.insert(old_key.clone(), None);
             }
@@ -468,7 +485,11 @@ impl NativeStore {
             {
                 return Err("MOI account changed during operation".into());
             }
-            f(session)
+            f(session)?;
+            if session.access_token != expected.access_token && !session.refresh_pending {
+                state.login_metadata = Some(self.refreshed(session));
+            }
+            Ok(())
         })
     }
 
@@ -608,6 +629,9 @@ impl NativeStore {
             }
             fs::rename(&tmp_path, self.root.join("auth.json"))
                 .map_err(|_| "cannot publish MOI credentials")?;
+            if let Some(metadata) = &state.login_metadata {
+                self.save_metadata(metadata);
+            }
             // The commit is visible. Never return a pre-commit error here or
             // revoke the newly published session as if publication had failed.
             let directory_synced = sync_directory(&self.root).is_ok();
@@ -919,15 +943,13 @@ impl TokenResponse {
     }
 }
 
+const BODY_INTERRUPTED: &str = "authentication response interrupted";
+
 pub async fn bounded_json<T: serde::de::DeserializeOwned>(
     mut response: reqwest::Response,
 ) -> Result<T, String> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "authentication response interrupted")?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|_| BODY_INTERRUPTED)? {
         if body.len() + chunk.len() > 1_048_576 {
             return Err("authentication response exceeds size limit".into());
         }
@@ -1028,6 +1050,8 @@ impl NativeStore {
         }
         let status = if !current.refresh_pending {
             SignInStatus::SignedIn
+        } else if rotation.is_some() && self.interrupted_attempt(&current) {
+            SignInStatus::RefreshOutcomeUnknown
         } else if rotation.is_some() {
             SignInStatus::ReauthenticationRequired
         } else {
@@ -1129,13 +1153,15 @@ impl NativeStore {
         if current.generation != frozen.generation {
             return Err(CredentialFailure::AccountChanged);
         }
-        if current.refresh_pending {
+        if current.refresh_pending && !self.interrupted_attempt(&current) {
             // Only the rotation owner writes to the bounded diagnostic file.
             // Polling an abandoned refresh must not erase its original failure.
             return Err(CredentialFailure::RotationInterrupted);
         }
         let now = unix_now().map_err(CredentialFailure::Unavailable)?;
-        if let Some(rotation) = rotation.filter(|_| needs_rotation(&current, now)) {
+        if let Some(rotation) =
+            rotation.filter(|_| current.refresh_pending || needs_rotation(&current, now))
+        {
             let diagnostic = RotationDiagnostic::new(self, &current);
             let client = http_client().map_err(CredentialFailure::Unavailable)?;
             let request = client
@@ -1155,7 +1181,9 @@ impl NativeStore {
             // this caller (a 5s accounting deadline, or an aborted turn) must
             // not abandon an in-flight rotation or clear a token that may
             // already have been consumed.
+            let guard = recovery::Settlement::start();
             let settlement = tokio::spawn(async move {
+                let _guard = guard;
                 settle_token_rotation(
                     store,
                     expected,
@@ -1242,6 +1270,11 @@ async fn settle_token_rotation<S>(
 where
     S: Fn(&Path) -> std::io::Result<()> + Clone + Send + 'static,
 {
+    // A pending exchange may have consumed the grant. Check permission
+    // before doing any other issuer work on its behalf.
+    if expected.refresh_pending {
+        recovery::confirm_reuse(&client, &expected.environment).await?;
+    }
     // Resolve the read-only dependency before consuming a one-time grant.
     // The pending write below rechecks the account after this network wait.
     let keys =
@@ -1262,6 +1295,11 @@ where
                 Some(&PublicationControl::new(std::time::Duration::from_secs(5))),
                 pending_sync,
                 |session| {
+                    if session.workspace_id != pending_expected.workspace_id
+                        || session.role_id != pending_expected.role_id
+                    {
+                        return Err("MOI account changed during operation".into());
+                    }
                     session.refresh_pending = true;
                     Ok(())
                 },
@@ -1282,85 +1320,18 @@ where
             diagnostic
                 .record("pending_write", "storage_failed", None, None, Some(error))
                 .await;
-            clear_unsent_rotation(&store, &expected, &rotation, &diagnostic).await?;
+            if !expected.refresh_pending {
+                clear_unsent_rotation(&store, &expected, &rotation, &diagnostic).await?;
+            }
             return Err(CredentialFailure::Unavailable(error.into()));
         }
         Ok(_) => {}
     }
-    diagnostic
-        .record("http", "request_started", None, None, None)
-        .await;
-    // After sending, any failure may hide a successful rotation. Keep the
-    // intent; never automatically replay the previous refresh token. Only a
-    // connect error proves the request never reached the issuer.
-    let response = match client.execute(request).await {
-        Ok(response) => response,
-        Err(error) if error.is_connect() => {
-            diagnostic
-                .record(
-                    "http",
-                    "connect_failed",
-                    None,
-                    None,
-                    Some(&transport_cause(error)),
-                )
-                .await;
-            clear_unsent_rotation(&store, &expected, &rotation, &diagnostic).await?;
-            diagnostic
-                .record(
-                    "settled",
-                    "connection_failure_preserved_session",
-                    None,
-                    None,
-                    None,
-                )
-                .await;
-            return Err(log_rotation_failure(CredentialFailure::NetworkUnavailable));
-        }
-        Err(error) => {
-            let reason = if error.is_timeout() {
-                "request_timeout"
-            } else {
-                "transport_failed"
-            };
-            diagnostic
-                .record("http", reason, None, None, Some(&transport_cause(error)))
-                .await;
-            return Err(log_rotation_failure(CredentialFailure::RotationUnconfirmed));
-        }
-    };
+    store.mark_attempt(&expected, true, &rotation).await;
+    let response =
+        recovery::send_refresh(&store, &expected, &client, request, &rotation, &diagnostic).await?;
     let status = response.status().as_u16();
     let request_id = response_request_id(&response);
-    if !response.status().is_success() {
-        #[derive(Deserialize)]
-        struct OAuthError {
-            error: String,
-        }
-        // A proxy can return 5xx after the issuer has rotated the token.
-        // Only the issuer's definite grant rejection warrants that classification.
-        let rejected = status == 400
-            && bounded_json::<OAuthError>(response)
-                .await
-                .is_ok_and(|body| body.error == "invalid_grant");
-        diagnostic
-            .record(
-                "http",
-                if rejected {
-                    "grant_rejected"
-                } else {
-                    "outcome_unknown"
-                },
-                Some(status),
-                request_id.as_deref(),
-                None,
-            )
-            .await;
-        return Err(log_rotation_failure(if rejected {
-            CredentialFailure::RotationRejected
-        } else {
-            CredentialFailure::RotationUnconfirmed
-        }));
-    }
     diagnostic
         .record(
             "response",
@@ -1373,9 +1344,11 @@ where
     let token: TokenResponse = match bounded_json(response).await {
         Ok(token) => token,
         Err(error) => {
-            // The request was sent and the pending flag is durable. An unreadable
-            // body is not proof the issuer rejected the refresh, and the old
-            // refresh token must not be replayed.
+            // A broken connection while reading the body is ambiguous too.
+            // Malformed or oversized responses are not transport failures.
+            if error != BODY_INTERRUPTED {
+                store.mark_attempt(&expected, false, &rotation).await;
+            }
             tracing::warn!(error = %error, "native token rotation response was unreadable");
             diagnostic
                 .record(
@@ -1389,6 +1362,7 @@ where
             return Err(log_rotation_failure(CredentialFailure::RotationUnconfirmed));
         }
     };
+    store.mark_attempt(&expected, false, &rotation).await;
     if token.access_token.is_empty()
         || token.refresh_token.is_empty()
         || token.expires_in <= 0
@@ -1473,7 +1447,15 @@ where
                     Some(&error),
                 )
                 .await;
-            let _ = revoke(&expected.environment, &token.refresh_token).await;
+            // A new login may have reused the issuer session. Revoking
+            // this unpublished response would also revoke the new login.
+            let shared = rotation_owner_change(&error).is_some()
+                && store.current_off_runtime().await.is_ok_and(|new| {
+                    new.generation != expected.generation && new.shares_issuer_session(&expected)
+                });
+            if !shared {
+                let _ = revoke(&expected.environment, &token.refresh_token).await;
+            }
             tracing::warn!(cause = %error, "rotated token could not be saved");
             return Err(log_rotation_failure(
                 rotation_owner_change(&error).unwrap_or(CredentialFailure::RotationUnconfirmed),
@@ -1847,6 +1829,93 @@ mod tests {
         subject: &'static str,
         replies: &'static [SigningKeyReply],
     ) -> RotationFixture {
+        policy_fixture(subject, replies, None, 0).await
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_requires_live_non_rotating_policy() {
+        use std::sync::atomic::Ordering;
+        for policy in [Some(true), Some(false), None] {
+            let fixture = policy_fixture("A", &[], policy, 1).await;
+            let (_directory, store) = store();
+            let mut expiring = session("A");
+            expiring.environment = fixture.environment.clone();
+            expiring.expires_at = unix_now().unwrap();
+            store.publish(expiring).unwrap();
+            fixture.release.notify_one();
+            let outcome = store.credential("astra", None).await;
+            if policy == Some(true) {
+                assert!(outcome.is_ok());
+                assert!(!store.current().unwrap().refresh_pending);
+                assert_eq!(fixture.rotations.load(Ordering::SeqCst), 2);
+            } else {
+                assert!(outcome.is_err());
+                assert!(store.credential("astra", None).await.is_err());
+                assert_eq!(fixture.rotations.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_attempt_is_rechecked_after_reopening_the_store() {
+        use std::sync::atomic::Ordering;
+        let fixture = policy_fixture("A", &[], Some(true), 2).await;
+        let (_dir, store) = store();
+        let mut expired = session("A");
+        expired.environment = fixture.environment.clone();
+        expired.expires_at = unix_now().unwrap();
+        let (original, _) = store.publish(expired).unwrap();
+        assert_eq!(
+            store.credential("moi", None).await.unwrap_err(),
+            CredentialFailure::RotationUnconfirmed
+        );
+        assert_eq!(fixture.rotations.load(Ordering::SeqCst), 2);
+        let reopened = NativeStore::with_directory(store.root.clone());
+        assert_eq!(
+            reopened.status().await.unwrap().1,
+            SignInStatus::RefreshOutcomeUnknown
+        );
+        fixture.release.notify_one();
+        let (first, second) = tokio::join!(
+            reopened.credential("astra", Some(&original.generation)),
+            store.credential("moi", None)
+        );
+        assert_eq!(first.unwrap().access_token, second.unwrap().access_token);
+        assert_eq!(fixture.rotations.load(Ordering::SeqCst), 3);
+        assert_eq!(store.status().await.unwrap().1, SignInStatus::SignedIn);
+        assert!(!store.interrupted_attempt(&original));
+    }
+
+    #[tokio::test]
+    async fn relogin_during_rotation_does_not_revoke_shared_issuer_session() {
+        use std::sync::atomic::Ordering;
+        let fixture = rotation_fixture("A").await;
+        let (_dir, store) = store();
+        let mut first = session("A");
+        first.environment = fixture.environment.clone();
+        let mut new = first.clone();
+        first.expires_at = unix_now().unwrap();
+        store.publish(first).unwrap();
+        let clone = store.clone();
+        let caller = tokio::spawn(async move { clone.credential("moi", None).await });
+        fixture.entered.notified().await;
+        new.refresh_token = "new-login".into();
+        let (published, _) = store.publish(new).unwrap();
+        fixture.release.notify_one();
+        assert_eq!(
+            caller.await.unwrap().unwrap_err(),
+            CredentialFailure::AccountChanged
+        );
+        assert_eq!(store.current().unwrap().generation, published.generation);
+        assert_eq!(fixture.revocations.load(Ordering::SeqCst), 0);
+    }
+
+    async fn policy_fixture(
+        subject: &'static str,
+        replies: &'static [SigningKeyReply],
+        policy: Option<bool>,
+        failures: usize,
+    ) -> RotationFixture {
         use axum::{
             Form, Json, Router,
             routing::{get, post},
@@ -1880,7 +1949,12 @@ mod tests {
             entered.clone(),
             release.clone(),
         );
+        let metadata = serde_json::json!({"issuer":issuer,"token_endpoint":environment.token_endpoint,"astra_cli_refresh_token_reusable":policy});
         let app = Router::new()
+            .route("/realms/moi/.well-known/openid-configuration",get(move |q: axum::extract::Query<BTreeMap<String,String>>| async move {
+                assert_eq!(q["astra_cli_refresh_policy"],"1");
+                Json(metadata)
+            }))
             .route("/realms/moi/protocol/openid-connect/certs", get({
                 let next = Arc::new(AtomicUsize::new(0));
                 move || {
@@ -1908,14 +1982,16 @@ mod tests {
                 assert_eq!(form["client_id"],"astra-cli");
                 assert_eq!(form["grant_type"],"refresh_token");
                 assert_eq!(form["refresh_token"],"synthetic-refresh");
-                calls.fetch_add(1,Ordering::SeqCst);
+                if calls.fetch_add(1,Ordering::SeqCst) < failures {
+                    return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+                }
                 started.notify_one();
                 proceed.notified().await;
                 let now = unix_now().unwrap();
                 let claims = serde_json::json!({"iss":issuer,"sub":subject,"sid":"sid-A","azp":"astra-cli","aud":["astra-api","aistudio-api"],"iat":now,"exp":now+900});
                 let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
                 header.kid = Some("synthetic-test".into());
-                Json(serde_json::json!({"access_token":jsonwebtoken::encode(&header,&claims,&encoding).unwrap(),"refresh_token":"synthetic-rotated","expires_in":900,"token_type":"Bearer"}))
+                Ok(Json(serde_json::json!({"access_token":jsonwebtoken::encode(&header,&claims,&encoding).unwrap(),"refresh_token":"synthetic-rotated","expires_in":900,"token_type":"Bearer"})))
             }))
             .route("/realms/moi/protocol/openid-connect/revoke", post(move |Form(form): Form<BTreeMap<String,String>>| async move {
                 assert_eq!(form["token"],"synthetic-rotated");
