@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::context_assembly_trace::{MemoryInjection, preview_snippet};
 use crate::context_planner::ContextPlan;
-use crate::context_sources::{ContextSources, MemoryEntry};
+use crate::context_sources::ContextSources;
 use crate::section_types::{
     BYTES_PER_TOKEN_ESTIMATE, BoundSection, PlannedSection, SectionArtifact, SectionKind,
     estimate_text_tokens,
@@ -207,7 +207,16 @@ fn bind_memory(
         if entry.content.trim().is_empty() || !seen.insert(entry.content_hash) {
             continue;
         }
-        let prompt_content = render_prompt_memory_entry(entry);
+        let identity = entry
+            .memory_id
+            .as_deref()
+            .zip(entry.memory_type.as_deref())
+            .filter(|(id, kind)| !id.trim().is_empty() && !kind.trim().is_empty());
+        let content = entry.content.trim();
+        let prompt_content = match identity {
+            Some((id, kind)) => format!("[Memory evidence id={id} type={kind}]\n{content}"),
+            None => content.to_owned(),
+        };
         let estimate = entry
             .token_estimate
             .max(estimate_text_tokens(&prompt_content))
@@ -216,7 +225,7 @@ fn bind_memory(
         if remaining == 0 {
             break;
         }
-        let body_start = prompt_content.len() - entry.content.trim().len();
+        let body_start = prompt_content.len() - content.len();
         let admitted = if estimate <= remaining {
             prompt_content
         } else if selected.is_empty() {
@@ -224,24 +233,18 @@ fn bind_memory(
         } else {
             continue;
         };
-        // Keep the trace in prompt order. A clipped identity header alone
-        // supplies no evidence and must not expose the omitted note.
+        // Guidance without a record and clipped headers stay in the prompt
+        // but supply no saved excerpt to the trace.
         let preview = &entry.preview_range;
-        if let Some(body) = admitted
-            .get(body_start..)
-            .and_then(|body| body.get(preview.start..preview.end.min(body.len())))
-            .filter(|body| !body.is_empty())
+        if let Some((id, kind)) = identity
+            && let Some(body) = admitted
+                .get(body_start..)
+                .and_then(|body| body.get(preview.start..preview.end.min(body.len())))
+                .filter(|body| !body.is_empty())
         {
             memories.push(MemoryInjection {
-                memory_id: entry
-                    .memory_id
-                    .clone()
-                    .unwrap_or_else(|| format!("content-{:016x}", entry.content_hash)),
-                memory_type: entry
-                    .memory_type
-                    .clone()
-                    .or_else(|| entry.source.clone())
-                    .unwrap_or_else(|| "unknown".into()),
+                memory_id: id.to_owned(),
+                memory_type: kind.to_owned(),
                 tokens: entry.token_estimate.min(remaining),
                 relevance_score: entry.relevance_score,
                 content_preview: preview_snippet(body, 100),
@@ -258,25 +261,6 @@ fn bind_memory(
         format!("{MEMORY_SECTION_HEADER}{}", selected.join("\n\n")),
         memories,
     )
-}
-
-fn render_prompt_memory_entry(entry: &MemoryEntry) -> String {
-    match (
-        entry
-            .memory_id
-            .as_deref()
-            .filter(|id| !id.trim().is_empty()),
-        entry
-            .memory_type
-            .as_deref()
-            .filter(|kind| !kind.trim().is_empty()),
-    ) {
-        (Some(memory_id), Some(memory_type)) => format!(
-            "[Memory evidence id={memory_id} type={memory_type}]\n{}",
-            entry.content.trim()
-        ),
-        _ => entry.content.trim().to_string(),
-    }
 }
 
 fn compare_score_desc(a: f64, b: f64) -> Ordering {
@@ -837,12 +821,16 @@ mod tests {
     }
 
     #[test]
-    fn bind_memory_uses_retrieved_entries() {
+    fn bind_memory_keeps_unattributed_guidance_out_of_saved_excerpts() {
         let fixture = test_sources();
         let sources = fixture.context();
         let planned = planned_memory(1024);
-        let (content, _) = bind_memory(&planned, &sources);
+        let (content, trace) = bind_memory(&planned, &sources);
         assert!(content.contains("pipeline-first"));
+        assert!(
+            trace.is_empty(),
+            "unattributed guidance is not a saved note"
+        );
     }
 
     #[test]
@@ -854,7 +842,8 @@ mod tests {
         ];
         let sources = fixture.context();
 
-        let (content, _) = bind_memory(&planned_memory(128), &sources);
+        let (content, trace) = bind_memory(&planned_memory(128), &sources);
+        assert_eq!(trace[0].memory_id, "mem-42");
 
         assert!(content.contains("[Memory evidence id=mem-42 type=profile]"));
         assert!(content.contains("[@pref/active] Prefer the server-side execution path"));
@@ -872,9 +861,7 @@ mod tests {
         let planned = planned_memory(12);
         let sources = fixture.context();
 
-        let (content, trace) = bind_memory(&planned, &sources);
-        assert_eq!(trace.len(), 1);
-        assert_eq!(trace[0].content_preview, "high relevance memory");
+        let (content, _) = bind_memory(&planned, &sources);
 
         assert!(
             content.starts_with("## User Memories\nhigh relevance memory"),
@@ -923,16 +910,21 @@ mod tests {
     #[test]
     fn bind_memory_truncates_single_oversized_entry_on_utf8_boundary() {
         let mut fixture = test_sources();
-        fixture.external.memory_entries =
-            vec![MemoryEntry::scored("ééé", 1.0).with_token_estimate(100)];
+        fixture.external.memory_entries = vec![
+            MemoryEntry::scored("ééé", 1.0)
+                .with_memory_identity("m", "profile")
+                .with_token_estimate(100),
+        ];
         let sources = fixture.context();
 
-        let budget = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1) + 1;
+        let header = "[Memory evidence id=m type=profile]\n";
+        let body_budget = estimate_text_tokens(header) + 1;
+        let budget = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1) + body_budget;
         let (content, trace) = bind_memory(&planned_memory(budget), &sources);
         assert_eq!(trace[0].content_preview, "éé");
-        assert_eq!(trace[0].tokens, 1);
+        assert_eq!(trace[0].tokens, body_budget);
 
-        assert_eq!(content, "## User Memories\néé");
+        assert_eq!(content, format!("{MEMORY_SECTION_HEADER}{header}éé"));
         fixture.external.memory_entries[0].preview_range = 2..6;
         let (_, trace) = bind_memory(&planned_memory(budget), &fixture.context());
         assert_eq!(trace[0].content_preview, "é");

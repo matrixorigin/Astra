@@ -2835,8 +2835,10 @@ mod context_cache_contract_tests {
             let entries = vec![
                 MemoryEntry::scored("higher value memory", 0.1),
                 MemoryEntry::scored(" ", 0.8),
-                MemoryEntry::scored("lower value memory", 1.0),
-                MemoryEntry::scored("higher value memory", 2.0),
+                MemoryEntry::scored("lower value memory", 1.0)
+                    .with_memory_identity("lower", "working"),
+                MemoryEntry::scored("higher value memory", 2.0)
+                    .with_memory_identity("higher", "working"),
                 MemoryEntry::scored("working memory may be missing", 1.0)
                     .with_source("memoria.compaction_inventory_notice"),
             ];
@@ -2867,7 +2869,8 @@ mod context_cache_contract_tests {
                 .find("lower value memory")
                 .expect("low-priority recall visible");
             let traced = output.breakdown.admitted_memories().unwrap();
-            assert_eq!(traced.len(), 3);
+            assert_eq!(traced.len(), 2);
+            assert_eq!(traced[1].memory_id, "lower");
             assert_eq!(traced[0].content_preview, "higher value memory");
             assert_eq!(traced[0].relevance_score, 2.0);
             assert!(traced.iter().all(|m| volatile.contains(&m.content_preview)));

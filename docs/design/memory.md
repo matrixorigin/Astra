@@ -146,13 +146,17 @@ changes can add rounds.
 ### Inspecting saved excerpts
 
 The context binder records previews in the order selected after deduplication
-and budgeting. Only text included in the memory section is eligible. When
+and budgeting. Only admitted text with a memory ID and type is eligible.
+Inventory warnings remain visible to the model and do not count as notes. When
 volatile delivery is suppressed the prompt report has no such entries.
 The existing context event carries the result and any opening read failure
 to the CLI. Only a breakdown with `memory_admission_recorded: true` confirms
 which excerpts were included. Earlier producers used `repository_memories`
 for candidates. A new root context event replaces the previous breakdown,
-even when the new event omits it. Failed pages supply a category without backend response text.
+even when the new event omits it. Progress events can be lost, so the CLI
+keeps the breakdown at settlement only when its request ID matches the
+terminal request ID. Missing evidence leaves the preview unavailable.
+Failed pages supply a category without backend response text.
 `/memory context` reads the completed turn’s local trace. The view describes
 assembly only. It cannot establish that a note influenced the answer.
 The CLI hides excerpts when memory is off or the current session and turn

@@ -4890,7 +4890,13 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
         }],
         ..Default::default()
     };
-    mock.send_held_stream_event(json!({"type":"context_meta","run_id":"mock-run-agent-root","system_prompt_breakdown":prompt}));
+    mock.send_held_stream_event(json!({
+        "type":"context_meta","run_id":"mock-run-agent-root",
+        "context_manifest_trace":{"request_identity":{
+            "request_id":"mock-run-agent-root","request_hash":"mock","round":1,"attempt":0
+        }},
+        "system_prompt_breakdown":prompt
+    }));
     // Observe a subsequent event before releasing the terminal response.
     mock.send_held_stream_event(json!({"type":"text_delta","content":" Review received."}));
     astra.wait_for("Review received", UI_TRANSITION_TIMEOUT);
