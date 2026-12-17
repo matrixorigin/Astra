@@ -5040,6 +5040,9 @@ async fn composer_arrows_edit_a_multiline_draft_before_history_recall() {
     astra.wait_for("beta end", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1b[D\x1b[A\x1b[A\x1b[200~!\x1b[201~");
     astra.write(b"\x1b[B\x1b[B\x1b[D\x1b[200~?\x1b[201~");
+    astra.wait_for_screen("edited multiline draft", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("alpha e!nding") && screen.contains("beta en?d")
+    });
     astra.write(b"\r");
     let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
     while mock.received_requests().len() < 2 {

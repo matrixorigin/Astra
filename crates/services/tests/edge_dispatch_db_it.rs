@@ -4692,8 +4692,11 @@ async fn edge_dispatch_read_handoff_releases_a_checkout_for_dispatch_operations(
         )
         .await;
         proxy.gate.continuous.store(true, Ordering::SeqCst);
-        let (observed, _) =
-            proxy_pool_with_slow_connect(&settings, proxy.port, 2, 3, Duration::from_millis(820));
+        // Observe the replacement connection directly. Spending 820ms of the
+        // one-second budget in a synthetic sleep also measured unrelated SQL
+        // latency and scheduler contention on the CI host.
+        let (observed, connects) =
+            proxy_pool_with_slow_connect(&settings, proxy.port, 2, 3, Duration::from_millis(500));
         let observer = DatabaseEdgeDispatchService::new(observed.clone());
         let mut first_read =
             Box::pin(observer.wait_result(&first, Some(Duration::from_millis(3_400))));
@@ -4709,7 +4712,7 @@ async fn edge_dispatch_read_handoff_releases_a_checkout_for_dispatch_operations(
         assert_eq!(observed.size(), 2);
         assert_eq!(observed.num_idle(), 0);
 
-        let expected_status = tokio::time::timeout(Duration::from_secs(1), async {
+        let dispatch = tokio::time::timeout(Duration::from_secs(1), async {
             match operation {
                 Operation::Admission => {
                     assert_eq!(
@@ -4759,9 +4762,18 @@ async fn edge_dispatch_read_handoff_releases_a_checkout_for_dispatch_operations(
                     "failed"
                 }
             }
-        })
-        .await
-        .unwrap_or_else(|_| {
+        });
+        // Contention must reclaim a read before the 400ms automatic retirement.
+        let check_handoff = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                connects.load(Ordering::SeqCst),
+                3,
+                "{operation:?} did not reclaim a checkout"
+            );
+        };
+        let (status, ()) = tokio::join!(dispatch, check_handoff);
+        let expected_status = status.unwrap_or_else(|_| {
             panic!("{operation:?} exceeded the one-second checkout and dispatch budget")
         });
         assert_eq!(proxy.gate.matched.load(Ordering::SeqCst), 2);
