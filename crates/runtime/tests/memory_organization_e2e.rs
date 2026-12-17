@@ -174,7 +174,7 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
         session,
         db,
         vec![
-            answer("Agreed."),
+            answer("好，按这个方案。"),
             tool(
                 "read-topic",
                 json!({"action":"recall","query":"Juniper migration"}),
@@ -196,9 +196,7 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
         json!({"role":"user","content":"Consider these alternatives."}),
         json!({"role":"assistant","content":format!("{} ordinary-only-tail", "o".repeat(24_000))}),
     ];
-    chat.send("We decided on phased migration for Juniper.")
-        .await
-        .unwrap();
+    chat.send("Juniper 的长期决定是分阶段迁移。").await.unwrap();
     chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
     assert!(
         !chat
@@ -265,14 +263,28 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
         let wire = &request.body;
         assert_eq!(wire["tools"], command["tools"]);
         let messages = wire["messages"].as_array().unwrap();
-        let end = through(command, "Only in the session index");
+        let end = through(command, "好，按这个方案。");
+        let decision = through(command, "Juniper 的长期决定是分阶段迁移。");
+        assert_eq!(messages[decision]["role"], "user");
+        assert_eq!(messages[end]["role"], "assistant");
+        assert!(
+            decision < end
+                && end
+                    < messages
+                        .iter()
+                        .rposition(|m| m["role"] == "user" && m["content"] == "/memory organize")
+                        .unwrap()
+        );
         assert!(
             messages.starts_with(&command["messages"].as_array().unwrap()[..=end]),
             "organization evidence must stay stable across tool rounds"
         );
         let prompt = wire["messages"].to_string();
         assert!(prompt.contains("Earlier rationale"));
-        assert!(prompt.contains("We decided on phased migration"));
+        assert_eq!(
+            prompt.matches("Juniper 的长期决定是分阶段迁移。").count(),
+            1
+        );
         assert!(prompt.contains("Only in the session index"));
         assert!(!prompt.contains("ordinary-only-tail"));
     }

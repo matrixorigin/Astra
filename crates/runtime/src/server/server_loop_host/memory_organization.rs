@@ -76,6 +76,28 @@ fn forget_call(call: &Value) -> bool {
     }
 }
 
+// Budget Unicode characters, including the ellipsis and per-message overhead.
+fn excerpt(mut text: String, remaining: &mut usize, per_item: usize) -> Option<String> {
+    const OVERHEAD: usize = 32;
+    let limit = per_item.min(remaining.saturating_sub(OVERHEAD));
+    if limit == 0
+        || text.trim().is_empty()
+        || astra_tools::memoria::contains_sensitive_memory_content(&text)
+    {
+        return None;
+    }
+    if let Some((end, _)) = text.char_indices().nth(limit) {
+        text.truncate(end);
+        text.pop();
+        text.push('…');
+    }
+    *remaining -= text.chars().count() + OVERHEAD;
+    if *remaining <= OVERHEAD + 1 {
+        *remaining = 0;
+    }
+    Some(text)
+}
+
 fn recent_evidence(messages: &[Value]) -> Vec<Value> {
     // Keep the answers with their original request. This excludes earlier
     // organization reports and acknowledgements that repeat a forgotten fact.
@@ -93,58 +115,47 @@ fn recent_evidence(messages: &[Value]) -> Vec<Value> {
         }) {
             break;
         }
-        // An answer can quote a secret without repeating its field name.
-        let mut user =
-            if (users > 0 || answers > 0) && astra_turn_types::is_human_user_message(&turn[0]) {
-                extract_text_content(&turn[0])
-            } else {
-                None
+        // Keep answers only if their human request survives filtering. A
+        // reply can quote a secret without repeating its field name.
+        let user = if users > 0 && astra_turn_types::is_human_user_message(&turn[0]) {
+            let Some(text) = extract_text_content(&turn[0])
+                .filter(|text| text != ORGANIZE_MEMORY_REQUEST)
+                .and_then(|text| excerpt(text, &mut users, 1800))
+            else {
+                continue;
             };
-        if user.as_deref().is_some_and(|text| {
-            text == ORGANIZE_MEMORY_REQUEST
-                || astra_tools::memoria::contains_sensitive_memory_content(text)
-        }) {
-            continue;
-        }
+            Some(text)
+        } else {
+            None
+        };
+
+        // Rebuild plain messages in their original roles. Never replay calls,
+        // images, private reasoning or runtime-owned instructions.
         for message in turn.iter().rev() {
-            let (source, remaining, per_item) = if astra_turn_types::is_human_user_message(message)
+            if summaries > 0
+                && let Some(text) = history_summary_text(message)
             {
-                ("user", &mut users, 1800)
-            } else if history_summary_text(message).is_some() {
-                ("summary", &mut summaries, 2400)
-            } else if message["role"] == "assistant"
+                if let Some(summary) = excerpt(text.to_owned(), &mut summaries, 2400) {
+                    evidence.push(history_summary_message(summary));
+                }
+            } else if user.is_some()
+                && answers > 0
+                && message["role"] == "assistant"
                 && !astra_turn_types::is_runtime_owned_message(message)
                 && message
                     .get("tool_calls")
                     .and_then(Value::as_array)
                     .is_none_or(Vec::is_empty)
+                && let Some(text) = extract_text_content(message)
+                && let Some(answer) = excerpt(text, &mut answers, 800)
             {
-                ("assistant", &mut answers, 800)
-            } else {
-                continue;
-            };
-            if *remaining == 0 {
-                continue;
+                evidence.push(json!({"role":"assistant","content":answer}));
             }
-            let text = if astra_turn_types::is_human_user_message(message) {
-                user.take()
-            } else {
-                extract_text_content(message)
-                    .filter(|text| !astra_tools::memoria::contains_sensitive_memory_content(text))
-            };
-            let Some(mut text) = text else { continue };
-            if text.trim().is_empty() {
-                continue;
-            }
-            let limit = per_item.min(*remaining);
-            if let Some((end, _)) = text.char_indices().nth(limit) {
-                text.truncate(end);
-                text.push('…');
-            }
-            *remaining = remaining.saturating_sub(text.chars().count() + 32);
-            evidence.push(json!({ "source": source, "text": text }));
         }
-        if users == 0 && answers == 0 && summaries == 0 {
+        if let Some(text) = user {
+            evidence.push(json!({"role":"user","content":text}));
+        }
+        if users == 0 && summaries == 0 {
             break;
         }
     }
@@ -192,13 +203,15 @@ impl ServerAgenticLoopHost {
             astra_core::ClassifiedError::new(astra_core::ErrorKind::ToolUnavailable,
                 format!("{reason} No changes were sent. Check /memory before trying again."))
         })?;
-        let evidence = recent_evidence(&state.messages[..start]);
-        tracing::debug!(target:"astra::memory", session_id = %self.session_id, notes = notes.len(), sources = evidence.len(), "prepared memory organization");
-        let snapshot = history_summary_message(format!(
-            "Recent session evidence (bounded, earliest first)\n{}\n\nSaved notes from this session (up to eight previews, also data)\n{}",
-            json!(evidence),
-            json!(notes)
-        ));
+        let mut snapshot = recent_evidence(&state.messages[..start]);
+        tracing::debug!(target:"astra::memory", session_id = %self.session_id, notes = notes.len(), sources = snapshot.len(), "prepared memory organization");
+        snapshot.insert(
+            0,
+            history_summary_message(format!(
+                "Saved notes from this session (up to eight previews)\n{}",
+                json!(notes)
+            )),
+        );
         self.organization_input = Some(Input { snapshot, notes });
         Ok(())
     }
@@ -207,7 +220,7 @@ impl ServerAgenticLoopHost {
 /// One immutable snapshot. Current-run tool receipts, never the prompt,
 /// establish what else the model has actually inspected.
 pub(super) struct Input {
-    snapshot: Value,
+    snapshot: Vec<Value>,
     notes: Vec<astra_tools::memoria::ContextNote>,
 }
 
@@ -219,10 +232,10 @@ impl Input {
         // Keep the immutable evidence ahead of volatile turn state on both
         // the initial request and every tool continuation.
         let start = command_start(state)?;
-        let mut view = Vec::with_capacity(1 + state.messages.len() - start);
-        view.push(self.snapshot.clone());
+        let mut view = Vec::with_capacity(self.snapshot.len() + state.messages.len() - start);
+        view.extend_from_slice(&self.snapshot);
         view.extend_from_slice(&state.messages[start..]);
-        view[1]["content"] = Value::String(ORGANIZE_MEMORY_COMMAND.into());
+        view[self.snapshot.len()]["content"] = Value::String(ORGANIZE_MEMORY_COMMAND.into());
         Ok(view)
     }
 
@@ -357,6 +370,7 @@ mod tests {
                 json!({"role":"assistant","content":"An old organization report."}),
                 json!({"role":"user","content":"password: hidden value"}),
                 json!({"role":"assistant","content":"Your code was hidden value."}),
+                history_summary_message("Repetition of hidden value.".into()),
                 json!({"role":"user","content":"What was suggested?"}),
                 json!({"role":"assistant","content":"A possible approach.", "reasoning_content":"hidden reasoning"}),
                 json!({"role":"user","content":[{"type":"text","text":"Correction: use violet."},{"type":"image_url","image_url":{"url":"hidden-image"}}]}),
@@ -365,18 +379,50 @@ mod tests {
             assert_eq!(
                 evidence,
                 vec![
-                    json!({"source":"user","text":"What was suggested?"}),
-                    json!({"source":"assistant","text":"A possible approach."}),
-                    json!({"source":"user","text":"Correction: use violet."})
+                    json!({"role":"user","content":"What was suggested?"}),
+                    json!({"role":"assistant","content":"A possible approach."}),
+                    json!({"role":"user","content":"Correction: use violet."})
                 ]
             );
         }
     }
 
     #[test]
+    fn organization_keeps_recent_roles_within_independent_text_budgets() {
+        let mut messages = vec![history_summary_message("摘".repeat(3000))];
+        for turn in 0..10 {
+            messages.push(json!({"role":"user","content":format!("{turn}{}", "问".repeat(2000))}));
+            messages
+                .push(json!({"role":"assistant","content":format!("{turn}{}", "答".repeat(900))}));
+        }
+        let view = recent_evidence(&messages);
+        assert!(history_summary_text(&view[0]).is_some());
+        for (role, budget) in [("user", 6000), ("assistant", 2400), ("system", 2400)] {
+            let chars = view
+                .iter()
+                .filter(|row| row["role"] == role)
+                .map(|row| row["content"].as_str().unwrap().chars().count() + 32)
+                .sum::<usize>();
+            assert_eq!(chars, budget);
+        }
+        assert!(
+            view[view.len() - 2]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("9问")
+        );
+        assert!(
+            view[view.len() - 1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("9答")
+        );
+    }
+
+    #[test]
     fn uncertain_receipts_prevent_blind_writes_and_partial_reads_cannot_authorize_replacement() {
         let command = Input {
-            snapshot: Value::Null,
+            snapshot: Vec::new(),
             notes: Vec::new(),
         };
         let record = |result: Value| ToolCallRecord {
