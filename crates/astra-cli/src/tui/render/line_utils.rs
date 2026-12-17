@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Paragraph, Widget, Wrap},
 };
 
-const MAX_STRING_ESCAPE_SCAN_CHARS: usize = 256;
+const STRING_ESCAPE_LOOKBEHIND_CHARS: usize = 256;
 
 fn is_unsafe_terminal_control(ch: char) -> bool {
     ch.is_control() && ch != '\n' && ch != '\t'
@@ -25,9 +25,7 @@ fn skip_csi(chars: &mut Peekable<Chars<'_>>) {
 }
 
 fn skip_string_escape(chars: &mut Peekable<Chars<'_>>, allow_bel: bool) -> Option<char> {
-    let mut scanned = 0usize;
     while let Some(ch) = chars.next() {
-        scanned += 1;
         if allow_bel && ch == '\x07' {
             return None;
         }
@@ -40,9 +38,6 @@ fn skip_string_escape(chars: &mut Peekable<Chars<'_>>, allow_bel: bool) -> Optio
         }
         if ch == '\n' {
             return Some('\n');
-        }
-        if scanned >= MAX_STRING_ESCAPE_SCAN_CHARS {
-            return (!is_unsafe_terminal_control(ch)).then_some(ch);
         }
     }
     None
@@ -60,11 +55,11 @@ pub(crate) fn sanitize_terminal_text(text: &str) -> Cow<'_, str> {
 }
 
 /// Sanitize only a bounded tail of an untrusted, potentially large stream.
-/// The lookbehind covers the string-escape scanner's maximum Unicode lookback
-/// plus an encoded link marker, so a sequence crossing the visible tail start
-/// is still removed instead of leaking its printable payload.
+/// The lookbehind covers ordinary string escapes plus an encoded link marker.
+/// Once an escape introducer is included, its complete payload is consumed even
+/// when it extends beyond this window or the visible tail.
 pub(crate) fn sanitize_terminal_text_tail(text: &str, maximum_bytes: usize) -> (String, bool) {
-    const LOOKBEHIND_BYTES: usize = MAX_STRING_ESCAPE_SCAN_CHARS * 4 + 64;
+    const LOOKBEHIND_BYTES: usize = STRING_ESCAPE_LOOKBEHIND_CHARS * 4 + 64;
 
     if maximum_bytes == 0 {
         return (String::new(), !text.is_empty());
@@ -452,17 +447,26 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_terminal_text_limits_unterminated_string_escape_damage() {
+    fn sanitize_terminal_text_removes_long_string_escape_payloads() {
+        for length in [8, 400, 4096] {
+            let payload = "p".repeat(length);
+            for terminator in ["\x07", "\x1b\\"] {
+                let text = format!("before\x1b]52;c;{payload}{terminator}after");
+                assert_eq!(sanitize_terminal_text(&text), "beforeafter");
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_terminal_text_discards_unterminated_string_escape_to_end() {
         let text = format!("prefix\x1b]0;{}tail", "x".repeat(300));
-        let sanitized = sanitize_terminal_text(&text);
-        assert!(sanitized.starts_with("prefix"));
-        assert!(sanitized.ends_with("tail"));
+        assert_eq!(sanitize_terminal_text(&text), "prefix");
     }
 
     #[test]
     fn sanitize_terminal_text_preserves_newline_after_unterminated_string_escape() {
-        let text = "prefix\x1b]0;title\nvisible";
-        assert_eq!(sanitize_terminal_text(text), "prefix\nvisible");
+        let text = format!("prefix\x1b]0;{}\nvisible", "x".repeat(400));
+        assert_eq!(sanitize_terminal_text(&text), "prefix\nvisible");
     }
 
     #[test]
@@ -580,6 +584,29 @@ mod tests {
             assert!(!tail.contains('\u{034f}') && !tail.contains('\u{fe00}'));
             assert!(!tail.contains('\u{fffd}'));
         }
+    }
+
+    #[test]
+    fn bounded_terminal_text_tail_removes_a_long_osc_crossing_the_visible_start() {
+        const LOOKBEHIND: usize = 256 * 4 + 64;
+
+        let maximum = 8192;
+        let payload = format!("\x1b]52;c;{}\x07", "p".repeat(400));
+        let suffix = "y".repeat(maximum - 10);
+        let mut source = "x".repeat(1024 * 1024);
+        let payload_start = source.len();
+        source.push_str(&payload);
+        source.push_str(&suffix);
+        let visible_start = source.len() - maximum;
+        assert!(visible_start > payload_start);
+        assert!(visible_start < payload_start + payload.len());
+        assert!(source.len() - maximum - LOOKBEHIND < payload_start);
+
+        let (tail, truncated) = super::sanitize_terminal_text_tail(&source, maximum);
+        assert!(truncated);
+        assert!(tail.ends_with(&suffix));
+        assert_eq!(tail.len(), maximum);
+        assert!(!tail.contains('p'));
     }
 
     #[test]

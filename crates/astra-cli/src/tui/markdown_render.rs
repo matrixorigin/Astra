@@ -544,7 +544,10 @@ impl Writer {
                 };
                 self.active_link = Some(ActiveMarkdownLink {
                     destination,
-                    span_start: self.current_spans.len(),
+                    span_start: self
+                        .table
+                        .as_ref()
+                        .map_or(self.current_spans.len(), |table| table.current_cell.len()),
                     line_start: self.lines.len(),
                     lease,
                 });
@@ -622,12 +625,34 @@ impl Writer {
                         line_start,
                         lease,
                     } = link;
+                    let label_matches_destination = if let Some(table) = self.table.as_ref() {
+                        table.current_cell.get(span_start..).is_some_and(|spans| {
+                            spans
+                                .iter()
+                                .map(|span| span.content.as_ref())
+                                .collect::<String>()
+                                == destination
+                        })
+                    } else {
+                        self.lines.len() == line_start
+                            && self.current_spans.get(span_start..).is_some_and(|spans| {
+                                spans
+                                    .iter()
+                                    .map(|span| span.content.as_ref())
+                                    .collect::<String>()
+                                    == destination
+                            })
+                    };
+                    let target_spans = if let Some(table) = self.table.as_mut() {
+                        table.current_cell.get_mut(span_start..)
+                    } else if self.lines.len() == line_start {
+                        self.current_spans.get_mut(span_start..)
+                    } else {
+                        None
+                    };
                     let mut linked = false;
-                    if self.table.is_none()
-                        && self.lines.len() == line_start
-                        && let Some(lease) = lease
-                    {
-                        for span in &mut self.current_spans[span_start..] {
+                    if let (Some(spans), Some(lease)) = (target_spans, lease) {
+                        for span in spans {
                             let marked = crate::cli::terminal_hyperlinks::mark_link_label(
                                 lease.token(),
                                 &span.content,
@@ -641,20 +666,14 @@ impl Writer {
                             self.link_leases.push(lease);
                         }
                     }
-                    let label_matches_destination = self.table.is_none()
-                        && self.lines.len() == line_start
-                        && self.current_spans.get(span_start..).is_some_and(|spans| {
-                            spans
-                                .iter()
-                                .map(|span| span.content.as_ref())
-                                .collect::<String>()
-                                == destination
-                        });
                     if !linked && !destination.is_empty() && !label_matches_destination {
-                        self.current_spans.push(Span::styled(
-                            format!(" ({destination})"),
-                            Style::default().dark_gray(),
-                        ));
+                        let fallback =
+                            Span::styled(format!(" ({destination})"), Style::default().dark_gray());
+                        if let Some(table) = self.table.as_mut() {
+                            table.current_cell.push(fallback);
+                        } else {
+                            self.current_spans.push(fallback);
+                        }
                     }
                 }
             }
@@ -1254,6 +1273,87 @@ mod polish_tests {
                 l
             );
         }
+    }
+
+    #[test]
+    fn table_links_keep_destinations_in_their_cells() {
+        let url = "https://example.com/docs";
+        let md = "| Name | Documentation |\n|------|-----------------|\n| Astra | [Read docs](https://example.com/docs) |\n";
+        let rows = linked_rows(md, Some(80));
+        let visible = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        assert!(visible.contains("Read docs"), "{visible}");
+        assert!(
+            !visible.contains(url),
+            "a linked label must not leak a plain-text fallback: {visible}"
+        );
+        let linked = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(
+            linked.contains(&format!("\x1b]8;;{url}\x1b\\Read docs\x1b]8;;\x1b\\")),
+            "the table cell must retain its clickable label: {linked:?}"
+        );
+
+        let text = render_markdown_text_with_width(md, Some(80));
+        let rendered = text
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let fallback_row = rendered
+            .iter()
+            .find(|line| line.contains("Read docs"))
+            .expect("table row containing the link label");
+        assert!(
+            fallback_row.contains(url),
+            "plain-text fallback must stay in the same table cell: {rendered:?}"
+        );
+        assert_eq!(rendered.join("\n").matches(url).count(), 1);
+    }
+
+    #[test]
+    fn table_link_markers_survive_narrow_cell_wrapping() {
+        let label = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let url = "https://example.com/docs";
+        let md = format!("| Link |\n|------|\n| [{label}]({url}) |\n");
+        let rows = linked_rows(&md, Some(20));
+        let visible = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        let alphanumeric = visible
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect::<String>();
+        assert!(alphanumeric.contains(label), "{visible:?}");
+        assert!(!visible.contains('\u{034f}'));
+        assert!(
+            !visible
+                .chars()
+                .any(|ch| ('\u{fe00}'..='\u{fe0f}').contains(&ch))
+        );
+        let linked = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(linked.contains(url), "{linked:?}");
     }
 
     #[test]
