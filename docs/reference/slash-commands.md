@@ -278,6 +278,8 @@ manage entries explicitly with `/memory`.
 Use `/memory context` or choose **Last prompt** from the **Tab** menu to
 see which saved excerpts Astra added to the last request of the completed turn,
 including the session notes supplied to `/memory organize`.
+If the opening memory check failed, its reason stays visible for that turn
+even after subsequent tool calls.
 This local view makes no service or model request. Select an excerpt and
 press **Enter** to prepare `/memory show`. Submit it to check the current
 record with your current permissions. It may have changed or been deleted.

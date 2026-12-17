@@ -166,7 +166,8 @@ even when the new event omits it. Progress events can be lost, so the CLI
 keeps the breakdown at settlement only when its request ID matches the
 terminal request ID. Late progress cannot replace the settled prompt.
 Missing evidence leaves the preview unavailable.
-Failed pages supply a category without backend response text.
+The opening read failure category stays visible across tool rounds in the
+same turn. It carries no backend response text or excerpts from earlier requests.
 `/memory context` reads the completed turn’s local trace. The view describes
 assembly only. It cannot establish that a note influenced the answer.
 Both `/memory context` and `/context` hide prompt excerpts when memory is off
@@ -219,7 +220,9 @@ and can be recalled when relevant, subject to the available context budget.
 Retrieval reserves space using the history estimator. The binder measures
 rendered text with the section estimator without charging the reservation again.
 When no full record fits the retrieval budget, a bounded prefix can still
-reach the binder alongside the notice.
+reach the binder alongside the notice. The prefix uses the same token estimator
+as retrieval, including for mixed-language notes. Freshness labels precede
+the note body. Both stages mark clipped working notes with an ellipsis.
 If the final prompt budget first causes an omission, the binder adds the
 same notice. The binder reserves space for the complete notice if it fits,
 then selects complete records. If none fits after the notice, the binder

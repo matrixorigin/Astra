@@ -2877,12 +2877,32 @@ mod context_cache_contract_tests {
             assert!(!text.contains("may be missing"));
             assert_eq!(notes.len(), 2);
         }
-        for (unit, size) in [("猫", 2_800), ("a", 20_000), ("🚲", 2_000)] {
-            let (text, notes) = assemble(&[working("long", unit.repeat(size), 1.0)], false);
+        for body in [
+            "猫".repeat(2800),
+            "a".repeat(20000),
+            format!("{}猫", "a".repeat(20000)),
+            "🚲".repeat(2000),
+            "a".repeat(1500),
+        ] {
+            let mut note = working("long", body, 1.0);
+            note.updated_at = Some("2020-01-01T00:00:00Z".into());
+            let memories = &[note];
+            let entries = build_retrieved_working_memory_entries(memories, 4000, false);
+            if entries.len() > 1 {
+                let used: usize = entries
+                    .iter()
+                    .map(|e| crate::prompts::estimate_str_tokens(&e.content))
+                    .sum();
+                assert!((3997..=4000).contains(&used), "retrieval used {used}");
+                assert!(entries[0].content.ends_with('…'));
+            }
+            let (text, notes) = assemble(memories, false);
             assert_eq!(text.matches("working memories may be missing").count(), 1);
-            assert!(text.contains(&unit.repeat(10)));
+            assert!(text.contains("stale — verify first"));
             assert_eq!(notes.len(), 1);
-            assert!(notes[0].content_preview.starts_with(unit));
+            let body = memories[0].content.chars().take(10).collect::<String>();
+            assert!(notes[0].content_preview.starts_with(&body));
+            assert!(text.split_once(&body).unwrap().1.contains('…'));
         }
         // Both records fit retrieval. The final 256-token section fits the
         // notice and the small record, but not the notice and the large one.

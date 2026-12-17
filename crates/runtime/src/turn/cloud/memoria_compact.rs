@@ -691,7 +691,7 @@ pub(in crate::turn) fn build_retrieved_working_memory_entries(
         return Vec::new();
     }
 
-    const PREFIX: &str = "Current-session working-memory evidence. It may be incomplete or stale; the latest user request and live tool results take precedence.\n";
+    const GUIDANCE: &str = "It may be incomplete or stale; the latest user request and live tool results take precedence.\n";
     let mut candidates = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
     let mut seen_content = std::collections::HashSet::new();
@@ -710,13 +710,17 @@ pub(in crate::turn) fn build_retrieved_working_memory_entries(
             .retrieval_score
             .filter(|s| s.is_finite())
             .unwrap_or_default();
-        let evidence = format!("{PREFIX}{content}{}", memory.freshness_suffix());
+        let evidence = format!(
+            "Current-session working-memory evidence{}. {GUIDANCE}{content}",
+            memory.freshness_suffix()
+        );
+        let body_start = evidence.len() - content.len();
         let cost = crate::prompts::estimate_str_tokens(&evidence);
         let mut entry = MemoryEntry::scored(evidence, score)
             .with_memory_identity(id, "working")
             .with_source(MemoryEntry::COMPACTION_WORKING)
             .with_token_estimate(u32::try_from(cost).unwrap_or(u32::MAX));
-        entry.preview_range = PREFIX.len()..PREFIX.len() + content.len();
+        entry.preview_range = body_start..entry.content.len();
         candidates.push(entry);
     }
     if !omitted && retrieved_memory_tokens(&candidates) <= max_tokens {
@@ -742,25 +746,20 @@ pub(in crate::turn) fn build_retrieved_working_memory_entries(
     if entries.is_empty()
         && let Some(entry) = fallback
     {
-        // Preserve the retrieval reservation independently of the binder.
-        // One byte per remaining token is safe even for dense Unicode.
-        let body = &entry.content[entry.preview_range];
-        let available = remaining.saturating_sub(crate::prompts::estimate_str_tokens(PREFIX));
-        let bytes = if body.is_ascii() {
-            available.saturating_mul(4)
-        } else {
-            available
-        };
-        let end = body.floor_char_boundary(bytes);
-        if end > 0 {
-            let text = format!("{PREFIX}{}", &body[..end]);
-            let cost = crate::prompts::estimate_str_tokens(&text);
+        use astra_core::model_wire::token_estimate::{estimate_str_tokens, prefix_within_tokens};
+        let prefix = prefix_within_tokens(
+            &entry.content,
+            remaining.saturating_sub(estimate_str_tokens("…")),
+        );
+        if prefix.len() > entry.preview_range.start {
+            let text = format!("{prefix}…");
+            let cost = estimate_str_tokens(&text);
             let mut clipped = MemoryEntry::scored(text, entry.relevance_score)
                 .with_source(MemoryEntry::COMPACTION_WORKING)
                 .with_token_estimate(u32::try_from(cost).unwrap_or(u32::MAX));
             clipped.memory_id = entry.memory_id;
             clipped.memory_type = entry.memory_type;
-            clipped.preview_range = PREFIX.len()..PREFIX.len() + end;
+            clipped.preview_range = entry.preview_range.start..prefix.len();
             entries.push(clipped);
         }
     }

@@ -3847,6 +3847,8 @@ pub struct ServerAgenticLoopHost {
     memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
     /// Consumed before the first provider attempt, including on failure.
     pub(super) opening_memory: Option<Arc<astra_tools::memoria::OpeningMemoryHealth>>,
+    // The host spans one user turn. Keep only the diagnostic across provider requests.
+    opening_memory_issue: Option<String>,
     /// Immutable, request-local evidence shared by this command's tool rounds.
     organization_input: Option<memory_organization::Input>,
     // ── Tool execution ──
@@ -6815,6 +6817,7 @@ impl ServerAgenticLoopHostBuilder {
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
             opening_memory: None,
+            opening_memory_issue: None,
             organization_input: None,
             memoria_client: self
                 .memoria_client
@@ -20928,7 +20931,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if let Some((scope, model)) = llm_cfg.responses_budget_scope() {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
-        let (opening_profile, opening_issue) = if let Some(health) = self.opening_memory.take()
+        let opening_profile = if let Some(health) = self.opening_memory.take()
             && self.organization_input.is_none()
             && self.memoria_client.is_some()
             && cache_cap.should_inject_volatile_on_round(state.current_round_index)
@@ -20939,9 +20942,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 || self.current_deferred_tool_contract_schemas(state).iter()
                     .any(|s| tool_schema_name(s) == Some("memory")))
         {
-            executor.opening_memory(&health).await
+            let (profile, issue) = executor.opening_memory(&health).await;
+            self.opening_memory_issue = issue;
+            profile
         } else {
-            Default::default()
+            Vec::new()
         };
         let turn_pipeline = match self.run_turn_pipeline_with_model_limits_and_memory(
             state,
@@ -21104,7 +21109,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             final_pipeline_tool_schemas = rerun.tool_schemas;
             final_manifest_trace = rerun.manifest_trace;
         }
-        final_system_prompt_breakdown.memory_opening_issue = opening_issue;
+        final_system_prompt_breakdown.memory_opening_issue.clone_from(&self.opening_memory_issue);
         // The active Work contract must be selected against the same
         // provider-visible history that will be stitched below.  The
         // canonical state may retain frames that Memoria omitted here.
@@ -24566,7 +24571,7 @@ mod tests {
         let gateway = ProviderGateway::start(vec![ProviderScript::new(
             "ordinary memory-independent replies",
             |request| request.body["model"] == "ordinary-model",
-            (0..8).map(|_| ProviderResponse::OpenAi(json!({
+            (0..9).map(|_| ProviderResponse::OpenAi(json!({
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "Done."}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
             }))).collect(),
@@ -24601,8 +24606,9 @@ mod tests {
         host.prepare_model_selection(&mut state).await.unwrap();
         // Initial request, retry, restriction, denial, stalled grant, then
         // a 503, timeout and cooldown on just the profile endpoint.
-        for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6].into_iter().enumerate() {
-            if index != 1 {
+        // The last request continues the turn without another read or excerpt.
+        for (index, grants) in [1, 1, 1, 2, 3, 4, 5, 6, 6].into_iter().enumerate() {
+            if !matches!(index, 1 | 8) {
                 host.opening_memory = Some(Arc::clone(&health));
             }
             if index == 2 {
@@ -24623,7 +24629,7 @@ mod tests {
                 excerpts
                     .iter()
                     .any(|note| note["content_preview"] == "Audit migrations in pairs."),
-                index == 0 || index >= 5
+                matches!(index, 0 | 5..=7)
             );
             assert_eq!(breakdown["memory_opening_issue"].is_string(), index >= 3);
             if index >= 5 {
@@ -24643,7 +24649,7 @@ mod tests {
             assert_eq!(messages.contains("More preferences available"), index == 0);
             assert_eq!(
                 messages.contains("Saved project excerpt (Juniper): Audit migrations in pairs."),
-                index == 0 || index >= 5
+                matches!(index, 0 | 5..=7)
             );
             assert!(!messages.contains("Foreign preference"));
             assert!(!messages.contains("Other session progress"));

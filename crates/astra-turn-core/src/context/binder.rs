@@ -254,8 +254,19 @@ fn render_memory<'a>(
         if clipped && (!first || entry.is_inventory_notice()) {
             // Keep looking for complete notes before spending the residual
             // budget on a prefix. Never fall back to guidance without a body.
-            if can_preview && admitted.len() > entry.preview_range.start {
-                fallback = Some((entry, marker, admitted));
+            if can_preview {
+                // Make room for the ellipsis by backing up at most four ASCII characters.
+                let mut free = available - units;
+                let mut chars = admitted.chars();
+                while free < text_token_units('…')
+                    && let Some(ch) = chars.next_back()
+                {
+                    free += text_token_units(ch);
+                }
+                let excerpt = chars.as_str();
+                if excerpt.len() > entry.preview_range.start {
+                    fallback = Some((entry, marker, excerpt));
+                }
             }
             continue;
         }
@@ -272,6 +283,7 @@ fn render_memory<'a>(
     }
     if notice_only && let Some((entry, marker, admitted)) = fallback {
         append_memory(&mut section, &mut memories, entry, &marker, admitted);
+        section.push('…');
     }
     (section, memories, omitted)
 }
@@ -975,6 +987,7 @@ mod tests {
             assert!(used <= budget);
             assert_eq!(notes.len(), 1);
             let (_, excerpt) = section.split_once("Evidence: ").unwrap();
+            let excerpt = excerpt.strip_suffix('…').unwrap_or(excerpt);
             assert!(body.starts_with(excerpt));
             assert_eq!(notes[0].tokens, estimate_text_tokens(excerpt));
             assert_eq!(section.contains("may be missing"), excerpt != body);
