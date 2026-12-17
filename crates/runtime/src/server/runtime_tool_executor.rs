@@ -10942,8 +10942,8 @@ pub(crate) mod tests {
                 &mut state,
                 &turn,
                 Vec::new(),
-                &[CanonicalToolInvocation::ordinary(call.clone())],
-                &[call],
+                &[CanonicalToolInvocation::ordinary(call)],
+                false,
                 Vec::new(),
             )
             .await

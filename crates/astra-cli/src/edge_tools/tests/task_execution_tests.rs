@@ -1818,6 +1818,137 @@ async fn unsupported_source_capture_does_not_start_local_command() {
 }
 
 #[tokio::test]
+async fn foreground_query_keeps_middle_rows_without_requiring_task_output() {
+    let (_workspace, executor) = fixture();
+    let result = call(&executor, "bash", json!({"command":"seq 1 2800"})).await;
+    let rows = (1..=2800)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!result.is_error);
+    assert!(
+        result.output.contains(&rows),
+        "missing rows in {} bytes",
+        result.output.len()
+    );
+    assert!(!result.output.contains("task_output"));
+    assert_eq!(
+        astra_turn_core::tool_result_sanitize::tool_result_content_for_model(
+            "bash",
+            &result.output
+        ),
+        result.output
+    );
+}
+
+#[tokio::test]
+async fn foreground_bash_does_not_page_a_complete_redacted_result() {
+    let (_workspace, executor) = fixture();
+    let value = "x".repeat(64);
+    let command = format!("printf 'password={value}\\n%8120smiddle%8200s'");
+    let result = call(&executor, "bash", json!({"command":command})).await;
+    assert!(!result.is_error);
+    assert!(!result.output.contains(&value));
+    assert!(result.output.contains("middle"));
+    assert!(!result.output.contains("task_output"));
+    assert!(!result.output.contains("truncated"));
+    assert!(result.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+}
+
+#[tokio::test]
+async fn minimum_bash_budget_keeps_evidence_and_recovery() {
+    // Runtime limits are process-wide. Exercise the real configuration
+    // without changing the environment of concurrent tests.
+    if std::env::var("ASTRA_TOOL_OUTPUT_LIMIT").as_deref() != Ok("1024") {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test])
+            .env("ASTRA_TOOL_OUTPUT_LIMIT", "1024")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    let (workspace, executor) = fixture();
+    assert_eq!(executor.scaled_output_limit_for("bash"), 1024);
+    let result = call(
+        &executor,
+        "bash",
+        json!({"command":"printf 'row-start\\n'; seq 1 900; printf 'row-end\\n'"}),
+    )
+    .await;
+    assert!(!result.is_error, "{result:?}");
+    assert!(result.output.len() <= 1024, "{}", result.output.len());
+    for evidence in ["row-start", "row-end", "task_output", "exit_code"] {
+        assert!(result.output.contains(evidence), "{}", result.output);
+    }
+
+    // Earlier diagnostics must survive a successful final command without
+    // changing the observed shell exit or claiming the whole script failed.
+    let mixed = call(
+        &executor,
+        "bash",
+        json!({"command":"(printf 'earlier diagnostic\\n' >&2; exit 9); seq 1 900; printf finished"}),
+    )
+    .await;
+    assert!(!mixed.is_error, "{mixed:?}");
+    let fields = mixed.tool_result_fields.as_ref().unwrap();
+    assert_eq!(fields["execution_fact"], "executed");
+    assert_eq!(fields["exit_code"], 0);
+    assert!(mixed.output.len() <= 1024);
+    for evidence in ["stderr:\nearlier diagnostic", "finished", "task_output"] {
+        assert!(mixed.output.contains(evidence), "{}", mixed.output);
+    }
+
+    let standalone = ToolExecutor::new(workspace.path());
+    let args = json!({"command":"seq 1 900; printf '\\377stdout-end\\n'; seq 1 900 >&2; printf 'stderr-end\\n' >&2; sleep 30 & exit 7"});
+    for (runner, recovery) in [
+        (&standalone, "additional output is unavailable"),
+        (executor.as_ref(), "task_output"),
+    ] {
+        let failure = call(runner, "bash", args.clone()).await;
+        assert!(failure.is_error, "{failure:?}");
+        assert!(failure.output.len() <= 1024, "{}", failure.output.len());
+        for evidence in [
+            "stdout-end",
+            "stderr-end",
+            "exit_code",
+            "non-UTF-8",
+            recovery,
+        ] {
+            assert!(failure.output.contains(evidence), "{}", failure.output);
+        }
+    }
+}
+
+#[tokio::test]
+async fn foreground_bash_keeps_both_ends_beyond_the_raw_preview_limit() {
+    let (workspace, executor) = fixture();
+    let standalone = ToolExecutor::new(workspace.path());
+    for (runner, recovery) in [
+        (&standalone, "additional output is unavailable"),
+        (executor.as_ref(), "task_output"),
+    ] {
+        for exit in [7, 141] {
+            let command = format!(
+                "printf 'RUN_START\\npassword=head-secret\\n%220000s\\nFATAL_END\\npassword=tail-secret'; exit {exit}"
+            );
+            let result = call(runner, "bash", json!({"command": command})).await;
+            assert!(result.is_error);
+            assert!(result.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+            for evidence in ["RUN_START", "FATAL_END", recovery] {
+                assert!(result.output.contains(evidence), "missing {evidence}");
+            }
+            assert!(!result.output.contains("secret"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn large_foreground_output_uses_existing_task_controls_without_workspace_files() {
     let (workspace, executor) = fixture();
     let result = call(
@@ -2098,7 +2229,7 @@ async fn unavailable_capture_falls_back_for_foreground_but_rejects_controls() {
     for fragment in ["sensitive-secret", "sensitive-key"] {
         assert!(!large.output.contains(fragment), "{large:?}");
     }
-    assert!(large.output.len() < 10_000);
+    assert!(large.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
 
     for size in [preview_limit, preview_limit + 1] {
         let command = format!(

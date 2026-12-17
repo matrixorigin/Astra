@@ -502,6 +502,23 @@ impl BashOutputCapture {
         self.retained = true;
     }
 
+    /// The live scanner has already observed both stored and post-limit bytes.
+    pub fn preview_tail(
+        &self,
+        stream: CaptureStream,
+    ) -> Option<astra_text_utils::live_redaction::LiveRedactor> {
+        Some(
+            self.state
+                .live
+                .get()?
+                .stream(stream)
+                .lock()
+                .ok()?
+                .redacted
+                .clone(),
+        )
+    }
+
     pub fn captured_bytes(&self) -> u64 {
         self.state.used.load(Ordering::Acquire)
     }

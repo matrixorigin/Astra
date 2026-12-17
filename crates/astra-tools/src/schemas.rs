@@ -1642,7 +1642,7 @@ pub fn skill_tool_schema() -> Value {
                  For catalog skills, call it only when the user's request matches a skill whose \
                  canonical name or alias appears literally in that listing or a current skill-search result; \
                  never invent or infer a skill name. For work this agent owns, \
-                 call a matching skill before substantive work on that objective. \
+                 load requested or required skills and those that add needed guidance. Call alone before dependent actions. \
                  If a child owns the objective, launch it first and let the child \
                  load its own skills. \
                  For a capability-source Skill, copy its exact selection_key into skill_name; title is only a display label. \

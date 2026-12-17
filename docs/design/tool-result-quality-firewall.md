@@ -95,7 +95,11 @@ retains image descriptions and web links without embedding inline data URLs.
 
 ## Source failures and observation evidence
 
-The Bash executor reports the observed shell status and captured output. A
+The Bash executor reports the observed shell status and captured output.
+Risk warnings describe possible effects. Only a pre-execution rejection can
+say the command did not run. With a warning or mixed stdout and stderr, show
+the observed exit code even on success. A zero aggregate status does not
+prove every operation succeeded. Keep stderr visible alongside stdout. A
 nonzero aggregate status cannot prove which command in a script ran, whether a
 search had no matches, or why a pipeline stopped. In particular, status 141 can
 be associated with an early pipe close, but a later command may not have run.

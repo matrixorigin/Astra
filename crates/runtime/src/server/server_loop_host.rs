@@ -23067,6 +23067,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .await
     }
 
+    fn on_held_tool_admission(&mut self, round_index: u32, call: &Value) {
+        self.start_explain_analyze_tool_admission(call, round_index);
+    }
+
     async fn handle_admitted_tool_calls(
         &mut self,
         state: &AgenticLoopState,
@@ -39651,6 +39655,63 @@ mod tests {
                 && event["transition"] == "finished"
                 && event["outcome"] == "completed"
         }));
+    }
+
+    #[tokio::test]
+    async fn skill_sibling_closes_one_admission_without_starting_execution() {
+        let mut host = test_host_builder("u-explain", "s-explain").build();
+        let mut state = create_test_state();
+        state.current_run_id = Some("run-explain".into());
+        host.on_turn_started(&state);
+        host.on_turn_phase_started(&state, TurnPhaseKind::ToolExecution, 0, 0, Instant::now());
+        let batch = ordinary_admitted([
+            json!({"id":"skill", "function":{"name":"skill", "arguments":r#"{"skill_name":"fixture"}"#}}),
+            json!({"id":"read", "function":{"name":"read_file", "arguments":r#"{"path":"readme.md"}"#}}),
+        ]);
+        let dispatch = crate::turn::agentic::tool_interception::skill_only_dispatch(
+            &mut host,
+            state.current_round_index,
+            &batch,
+        )
+        .unwrap();
+        assert_eq!(dispatch.len(), 1);
+        assert_eq!(dispatch[0].provider_call_id(), Some("skill"));
+        host.handle_admitted_tool_invocations(&mut state, &dispatch)
+            .await;
+        let record = ToolCallRecord {
+            name: "read_file".into(),
+            tool_call_id: Some("read".into()),
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Suppressed),
+            result_full: Some("Deferred".into()),
+            ..Default::default()
+        };
+        host.on_pre_resolved_tool_calls_terminal(state.current_run_id.as_deref(), &[record])
+            .await;
+        let events = host.take_emitted_events();
+        let suppressed = events
+            .iter()
+            .filter(|event| {
+                event["kind"] == "admission"
+                    && event["transition"] == "finished"
+                    && event["outcome"] == "suppressed"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(suppressed.len(), 1);
+        assert!(events.iter().any(|event| {
+            event["kind"] == "admission"
+                && event["transition"] == "started"
+                && event["node_id"] == suppressed[0]["node_id"]
+        }));
+        assert!(!events.iter().any(|event| event["kind"] == "tool_call"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event["type"] == "tool_call_end" && event["disposition"] == "suppressed"
+                })
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

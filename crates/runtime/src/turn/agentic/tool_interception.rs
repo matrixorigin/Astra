@@ -12,7 +12,7 @@ use astra_turn_core::tool::deferred_activation::{
 };
 
 use super::super::agentic_loop::host::{
-    AgenticLoopState, HostTurnResult, RejectedToolCall, ToolCallAdmission,
+    AgenticLoopHost, AgenticLoopState, HostTurnResult, RejectedToolCall, ToolCallAdmission,
 };
 
 pub(crate) const CONTROL_PLANE_TOOLS: &[&str] = &[
@@ -27,6 +27,8 @@ pub(crate) const CONTROL_PLANE_TOOLS: &[&str] = &[
 pub(crate) struct PreparedToolRound {
     pub(crate) physical_tool_calls: Vec<Value>,
     pub(crate) logical_tool_calls: Vec<Value>,
+    /// Pending calls eligible for server preparation, excluding held siblings.
+    pub(crate) preparation_calls: Vec<Value>,
     /// Schema-addressed evidence for logical targets transported by the stable
     /// deferred carrier, keyed by their provider-owned call ID. This is not a
     /// name allowlist: the proof binds this exact call to its selected schema.
@@ -772,12 +774,42 @@ fn intercept_disallowed_tool_calls<'a>(
     (blocked, remaining)
 }
 
+fn skill_operation(call: &Value) -> bool {
+    crate::turn::skill_tool::is_skill_call(call)
+        || crate::turn::skill_tool::is_discover_skills_call(call)
+}
+
+/// Select the host dispatch before any Edge callbacks can run. Keep the
+/// original batch intact for provider order, rejection and result custody.
+pub(crate) fn skill_only_dispatch(
+    host: &mut impl AgenticLoopHost,
+    round_index: u32,
+    calls: &[CanonicalToolInvocation],
+) -> Option<Vec<CanonicalToolInvocation>> {
+    if calls.len() < 2
+        || !calls.iter().any(|call| {
+            crate::turn::skill_tool::is_skill_activation_call(call.logical_target_call())
+        })
+    {
+        return None;
+    }
+    let mut dispatch = Vec::new();
+    for call in calls {
+        if skill_operation(call.logical_target_call()) {
+            dispatch.push(call.clone());
+        } else {
+            host.on_held_tool_admission(round_index, call.logical_target_call());
+        }
+    }
+    Some(dispatch)
+}
+
 pub(crate) async fn try_prepare_intercepted_tool_round(
     state: &mut AgenticLoopState,
     turn_result: &HostTurnResult,
     edge_tool_round: Vec<EdgeToolExecResult>,
     admitted_tool_calls: &[CanonicalToolInvocation],
-    effective_tool_calls: &[Value],
+    defer_skill_siblings: bool,
     rejected_tool_calls: Vec<RejectedToolCall>,
 ) -> Result<PreparedToolRound, String> {
     let edge_call_ids: HashSet<&str> = edge_tool_round
@@ -862,15 +894,18 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
     // fully represented in the ordered views above.
     // Edge callbacks are already execution evidence. Preserve even conflicting
     // identities for the headless custody owner to resolve or reject.
-    let pending_tool_calls = effective_tool_calls.iter().filter(|call| {
-        call.get("id")
-            .and_then(Value::as_str)
-            .is_none_or(|id| !edge_call_ids.contains(id))
-            || client_owns_skill_call(state, call)
-    });
-    let (allowlist_blocked_tool_results, allowed_tool_calls) =
+    let pending_tool_calls = admitted_tool_calls
+        .iter()
+        .map(CanonicalToolInvocation::logical_target_call)
+        .filter(|call| {
+            call.get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !edge_call_ids.contains(id))
+                || client_owns_skill_call(state, call)
+        });
+    let (blocked_tool_results, allowed_tool_calls) =
         intercept_disallowed_tool_calls(state, pending_tool_calls);
-    let blocked_tool_results = allowlist_blocked_tool_results;
+
     // Freeze execution attribution before the skill executor can await or
     // mutate Work. The interceptor bypasses the regular tool dispatch, but
     // its journal must retain the same execution-owned provenance.
@@ -884,27 +919,49 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
             executor.work_attribution_for_scope(user_id, session_id, run_id)
         })
         .unwrap_or_default();
-    let skill_results = intercept_skill_calls(state, &allowed_tool_calls).await;
+    let mut skill_results = intercept_skill_calls(state, &allowed_tool_calls).await;
+    // Existing callbacks were removed above. Only pending siblings need
+    // synthetic terminal replies, even if activation failed or was rejected.
+    if defer_skill_siblings {
+        for tc in allowed_tool_calls.iter().filter(|tc| !skill_operation(tc)) {
+            let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("unknown");
+            let tool_name =
+                astra_turn_core::tool::args::shape::tool_call_name(tc).unwrap_or("unknown");
+            skill_results.push(crate::turn::skill_tool::InterceptedToolResult {
+                rejected_before_execution: false,
+                tool_call_id: call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                ok: false,
+                result_class: Some(
+                    astra_services::session_journal::NOOP_OR_CACHED_RESULT_CLASS.to_string(),
+                ),
+                result: format!(
+                    "Deferred: skill was invoked in this turn. `{tool_name}` did not run. Check the skill result before deciding whether to call it."
+                ),
+            });
+        }
+    }
 
-    // Build the id→args lookup once. Without it, the per-result `find` below
-    // is O(N²) over `tool_calls`, which a model emitting many simultaneous
-    // disallowed calls would exercise.
-    let args_preview_by_id: HashMap<&str, String> = logical_tool_calls
-        .iter()
-        .filter_map(|tc| {
-            let id = tc.get("id").and_then(Value::as_str)?;
-            let name = astra_turn_core::tool::args::shape::tool_call_name(tc)?;
-            let args = astra_turn_core::tool::args::shape::parse_tool_call_arguments(tc).ok()?;
-            let preview =
-                crate::turn::headless_tool_pipeline::record::safe_args_preview(name, &args)?;
-            Some((id, preview))
-        })
-        .collect();
+    // Look up only intercepted arguments. Ordinary tool batches need no previews.
+    let calls_by_id: HashMap<_, _> = if blocked_tool_results.is_empty() && skill_results.is_empty()
+    {
+        HashMap::new()
+    } else {
+        logical_tool_calls
+            .iter()
+            .filter_map(|tc| Some((tc.get("id")?.as_str()?, tc)))
+            .collect()
+    };
 
     for result in &blocked_tool_results {
-        let args_preview = args_preview_by_id
+        let args_preview = calls_by_id
             .get(result.tool_call_id.as_str())
-            .cloned();
+            .and_then(|tc| {
+                let name = astra_turn_core::tool::args::shape::tool_call_name(tc)?;
+                let args =
+                    astra_turn_core::tool::args::shape::parse_tool_call_arguments(tc).ok()?;
+                crate::turn::headless_tool_pipeline::record::safe_args_preview(name, &args)
+            });
         pre_resolved_results.push(HeadlessPreResolvedToolResult::new(
             result.tool_call_id.clone(),
             result.tool_name.clone(),
@@ -938,12 +995,27 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
         });
     }
 
-    for result in &skill_results {
+    for result in &mut skill_results {
+        let output_bytes = result.result.len() as u32;
+        state.skill_produced_output |= output_bytes > 500;
+        let resource = result.ok
+            && calls_by_id
+                .get(result.tool_call_id.as_str())
+                .is_some_and(|tc| {
+                    crate::turn::skill_tool::is_skill_call(tc)
+                        && !crate::turn::skill_tool::is_skill_activation_call(tc)
+                });
+        let (artifact, delivery_error) = if resource {
+            project_skill_resource(state, result)
+        } else {
+            (None, None)
+        };
+        let ok = result.ok && delivery_error.is_none();
         pre_resolved_results.push(HeadlessPreResolvedToolResult::new(
             result.tool_call_id.clone(),
-            result.tool_name.clone(),
+            result.tool_name.to_ascii_lowercase(),
             result.result.clone(),
-            if result.ok {
+            if ok {
                 astra_turn_core::tool_result_semantics::ToolResultStatus::Completed
             } else {
                 astra_turn_core::tool_result_semantics::ToolResultStatus::Failed
@@ -965,11 +1037,13 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
         state.stall.tool_call_records.push(ToolCallRecord {
             tool_call_id: Some(result.tool_call_id.clone()),
             name: result.tool_name.clone(),
-            ok: result.ok,
+            ok,
+            execution_ok: delivery_error.is_some().then_some(true),
+            result_artifact: artifact,
             ms: 0,
-            error: None,
+            error: delivery_error,
             input_bytes: None,
-            output_bytes: Some(result.result.len() as u32),
+            output_bytes: Some(output_bytes),
             args_preview: Some(result.tool_call_id.clone()),
             result_preview: Some(result.result.chars().take(500).collect::<String>()),
             file_path: None,
@@ -988,11 +1062,12 @@ pub(crate) async fn try_prepare_intercepted_tool_round(
         });
     }
 
-    if !state.skill_produced_output && skill_results.iter().any(|r| r.result.len() > 500) {
-        state.skill_produced_output = true;
-    }
-
     Ok(PreparedToolRound {
+        preparation_calls: if defer_skill_siblings {
+            Vec::new()
+        } else {
+            allowed_tool_calls
+        },
         physical_tool_calls,
         logical_tool_calls,
         deferred_activations_by_call_id,
@@ -1015,55 +1090,88 @@ async fn prepare_intercepted_tool_round(
         turn_result,
         Vec::new(),
         admitted_tool_calls,
-        effective_tool_calls,
+        effective_tool_calls
+            .iter()
+            .any(crate::turn::skill_tool::is_skill_activation_call),
         rejected_tool_calls,
     )
     .await
     .expect("test tool round has an exhaustive provider identity partition")
 }
 
+/// A resource is a JSON document. Never split its serialized representation
+/// into head/tail text or mistake a delivery failure for a failed read.
+fn project_skill_resource(
+    state: &AgenticLoopState,
+    result: &mut crate::turn::skill_tool::InterceptedToolResult,
+) -> (
+    Option<astra_services::session_journal::ToolResultArtifactDescriptor>,
+    Option<String>,
+) {
+    use astra_turn_core::tool_result_sanitize::{
+        SKILL_MODEL_RESULT_CHARS, tool_result_content_for_model_unbounded,
+    };
+    result.result = tool_result_content_for_model_unbounded("skill", &result.result);
+    if result.result.chars().count() <= SKILL_MODEL_RESULT_CHARS {
+        return (None, None);
+    }
+    let Some(descriptor) =
+        crate::turn::headless_tool_pipeline::record::retain_canonical_tool_result(
+            state.owner_user_id.as_deref(),
+            state.current_session_id.as_ref(),
+            state.current_run_id.as_deref(),
+            &result.tool_call_id,
+            "skill",
+            &result.result,
+        )
+    else {
+        let error = "The skill resource was read but could not be retained for delivery.";
+        result.result = serde_json::json!({"error": error}).to_string();
+        return (None, Some(error.to_owned()));
+    };
+    result.result = serde_json::json!({
+        "artifact": astra_turn_core::tool_result_storage::session_tool_result_artifact_uri_for_descriptor(&descriptor),
+        "guidance": "Read the saved skill resource with introspect using this artifact handle."
+    }).to_string();
+    (Some(descriptor), None)
+}
+
 async fn intercept_skill_calls(
     state: &mut AgenticLoopState,
     tool_calls: &[Value],
 ) -> Vec<crate::turn::skill_tool::InterceptedToolResult> {
+    // Ordinary batches need neither a skill catalog nor a session context.
+    if !tool_calls.iter().any(skill_operation) {
+        return Vec::new();
+    }
+    state
+        .telemetry
+        .all_selected_skills
+        .extend(crate::turn::skill_tool::selected_skill_names_from_tool_calls(tool_calls));
     let Some(resolver) = state.skills.resolver.clone() else {
         return Vec::new();
     };
-
+    let server_interceptable_calls = tool_calls
+        .iter()
+        .filter(|call| skill_operation(call) && !client_owns_skill_call(state, call))
+        .cloned()
+        .collect::<Vec<_>>();
+    if server_interceptable_calls.is_empty() {
+        return Vec::new();
+    }
     let skill_ctx = build_skill_context(state);
     let composition_ctx = crate::skills::composition::CompositionContext::root();
     let full_catalog = resolver.available_skills();
-    let server_interceptable_calls = tool_calls
-        .iter()
-        .filter(|tool_call| !client_owns_skill_call(state, tool_call))
-        .cloned()
-        .collect::<Vec<_>>();
-    state.telemetry.all_selected_skills.extend(
-        crate::turn::skill_tool::selected_skill_names_from_tool_calls(tool_calls)
-            .into_iter()
-            .filter(|selected| {
-                state
-                    .skills
-                    .client_pipeline_skills
-                    .iter()
-                    .any(|skill| skill.matches_selector(selected))
-            }),
-    );
-    state.telemetry.all_selected_skills.extend(
-        crate::turn::skill_tool::selected_skill_names_from_tool_calls(&server_interceptable_calls),
-    );
-
-    let (mut sr, remaining, activation) =
-        crate::turn::skill_tool::partition_discover_and_execute_skills(
-            &server_interceptable_calls,
-            resolver.as_ref(),
-            &full_catalog,
-            state.skills.executor.as_ref(),
-            Some(&mut state.skills.quality_tracker),
-            Some(&composition_ctx),
-            &skill_ctx,
-        )
-        .await;
+    let (mut sr, _, activation) = crate::turn::skill_tool::partition_discover_and_execute_skills(
+        &server_interceptable_calls,
+        resolver.as_ref(),
+        &full_catalog,
+        state.skills.executor.as_ref(),
+        Some(&mut state.skills.quality_tracker),
+        Some(&composition_ctx),
+        &skill_ctx,
+    )
+    .await;
 
     let activation_notice = if let Some(activation) = activation {
         apply_skill_activation(state, activation);
@@ -1072,16 +1180,7 @@ async fn intercept_skill_calls(
         None
     };
 
-    if let Some(notice) = activation_notice
-        && let Some(skill_result) = sr
-            .iter_mut()
-            .rev()
-            .find(|result| result.tool_name == crate::turn::skill_tool::SKILL_TOOL_NAME)
-    {
-        skill_result.result.push_str("\n\n");
-        skill_result.result.push_str(&notice);
-    }
-
+    let mut last_activation = None;
     let current_turn = state.current_session_turn_number();
     for result in &mut sr {
         if let Some(tc) = server_interceptable_calls
@@ -1108,42 +1207,17 @@ async fn intercept_skill_calls(
                             execution_topology,
                         },
                     );
+                    last_activation = Some(result);
                 }
             }
         }
     }
-
-    let new_skills_fired = server_interceptable_calls
-        .iter()
-        .any(|tc| crate::turn::skill_tool::is_skill_activation_call(tc));
-    let mut skill_results = sr;
-    if new_skills_fired && !remaining.is_empty() {
-        // A deferred sibling still needs its own terminal result in the
-        // provider round; this preserves replay and tells the model what ran.
-        for tc in &remaining {
-            let call_id = tc.get("id").and_then(Value::as_str).unwrap_or("unknown");
-            let tool_name =
-                astra_turn_core::tool::args::shape::tool_call_name(tc).unwrap_or("unknown");
-            skill_results.push(crate::turn::skill_tool::InterceptedToolResult {
-                rejected_before_execution: false,
-                tool_call_id: call_id.to_string(),
-                tool_name: tool_name.to_string(),
-                ok: false,
-                result_class: Some(
-                    astra_services::session_journal::NOOP_OR_CACHED_RESULT_CLASS.to_string(),
-                ),
-                result: format!(
-                    "Deferred: skill was invoked in this turn. Read the skill instructions above, then decide whether to call `{tool_name}` again."
-                ),
-            });
-        }
-        tracing::debug!(
-            count = remaining.len(),
-            "skill exclusivity deferred sibling calls"
-        );
+    if let (Some(notice), Some(result)) = (activation_notice, last_activation) {
+        result.result.push_str("\n\n");
+        result.result.push_str(&notice);
     }
 
-    skill_results
+    sr
 }
 
 fn client_owns_skill_call(state: &AgenticLoopState, tool_call: &Value) -> bool {
@@ -1688,7 +1762,7 @@ mod tests {
             &empty_host_turn_result(),
             Vec::new(),
             &ordinary_calls(&calls),
-            &calls,
+            false,
             Vec::new(),
         )
         .await
@@ -2411,6 +2485,43 @@ mod tests {
         let preview = record.args_preview.as_deref().unwrap_or_default();
         assert!(!preview.contains(raw_token));
         assert!(preview.contains("[REDACTED:TOKEN_ARGUMENT]"));
+    }
+
+    #[tokio::test]
+    async fn held_observation_and_mutation_have_receipts_but_no_preparation() {
+        let calls = ["skill", "introspect", "adjust_config", "mo_query"].map(|name|
+            json!({"id": name, "type":"function", "function":{"name":name, "arguments":"{}"}}));
+        for start in [0, 1] {
+            let mut state = make_state();
+            let batch = &calls[start..];
+            let prepared = prepare_intercepted_tool_round(
+                &mut state,
+                &provider_host_turn_result(batch),
+                &ordinary_calls(batch),
+                batch,
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(prepared.logical_tool_calls, batch);
+            if start == 1 {
+                assert_eq!(prepared.preparation_calls, batch);
+                continue;
+            }
+            assert!(prepared.preparation_calls.is_empty());
+            for call in &calls[1..] {
+                let record = state
+                    .stall
+                    .tool_call_records
+                    .iter()
+                    .find(|r| r.tool_call_id.as_deref() == call["id"].as_str())
+                    .unwrap();
+                assert_eq!(
+                    record.effective_disposition(),
+                    astra_services::session_journal::ToolCallDisposition::Suppressed
+                );
+                assert!(!record.was_executed());
+            }
+        }
     }
 
     #[tokio::test]

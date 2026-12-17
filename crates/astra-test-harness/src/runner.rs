@@ -83,6 +83,7 @@ pub struct RunOutcome {
     pub stderr: String,
     pub session_id: Option<String>,
     pub run_id: Option<String>,
+    /// Count reported by the CLI terminal envelope, summed across turns.
     pub tool_calls_count: u32,
     pub tools_used: Vec<String>,
     pub completion_tokens: u64,
@@ -103,8 +104,12 @@ pub struct RunOutcome {
     pub turn_rounds: u32,
     /// Number of tool calls that hit the idempotency cache.
     pub cache_hits: u32,
-    /// Total tool calls (for computing cache rate = cache_hits / total).
+    /// Tool calls observed in step events, the denominator for cache hits.
     pub total_tool_calls: u32,
+    /// Multi-turn cases sum each turn's larger observation. Neither raw
+    /// source can reconstruct this total when their coverage alternates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_tool_calls: Option<u32>,
     /// Time to first token in ms (from JSON envelope).
     pub ttft_ms: u64,
     /// Machine-readable terminal state from `astra chat --json`.
@@ -140,7 +145,19 @@ impl RunOutcome {
     /// The terminal summary and step-event archive overlap. A partial source
     /// must not lower the observed total used by budgets and their diagnostics.
     pub(crate) fn observed_tool_calls(&self) -> u32 {
-        self.total_tool_calls.max(self.tool_calls_count)
+        self.tool_calls_count
+            .max(self.total_tool_calls)
+            .max(self.merged_tool_calls.unwrap_or_default())
+    }
+
+    pub(crate) fn merge_tool_counts(&mut self, turn: &Self) {
+        self.merged_tool_calls = Some(
+            self.observed_tool_calls()
+                .saturating_add(turn.observed_tool_calls()),
+        );
+        self.tool_calls_count = self.tool_calls_count.saturating_add(turn.tool_calls_count);
+        self.total_tool_calls = self.total_tool_calls.saturating_add(turn.total_tool_calls);
+        self.cache_hits = self.cache_hits.saturating_add(turn.cache_hits);
     }
 
     /// A local failure has no physical execution to bind, inspect, or cancel.
@@ -578,6 +595,7 @@ pub(crate) fn parse_json_outcome(stdout: &str, model: &str) -> RunOutcome {
                 turn_rounds: 0,
                 cache_hits: 0,
                 total_tool_calls: 0,
+                merged_tool_calls: None,
                 ttft_ms: 0,
                 final_state: None,
                 interruption_kind: None,
@@ -717,6 +735,7 @@ pub(crate) fn parse_json_outcome(stdout: &str, model: &str) -> RunOutcome {
         stream_capture: None,
         cache_hits: 0,
         total_tool_calls: 0,
+        merged_tool_calls: None,
         ttft_ms: v.get("ttft_ms").and_then(|x| x.as_u64()).unwrap_or(0),
         final_state: v
             .get("final_state")
@@ -997,6 +1016,7 @@ fn invalid_json_envelope(model: &str, payload: &str, reason: &str) -> RunOutcome
         turn_rounds: 0,
         cache_hits: 0,
         total_tool_calls: 0,
+        merged_tool_calls: None,
         ttft_ms: 0,
         final_state: None,
         interruption_kind: None,

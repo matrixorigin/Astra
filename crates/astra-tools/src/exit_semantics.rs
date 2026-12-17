@@ -123,6 +123,16 @@ pub fn shell_exit_hint(exit_code: i32) -> Option<&'static str> {
     )
 }
 
+/// Optional advice must never displace a diagnostic or force a page.
+pub fn append_shell_exit_hint(output: &mut String, exit_code: i32, limit: usize) {
+    if let Some(hint) = shell_exit_hint(exit_code)
+        && output.len() + hint.len() < limit
+    {
+        output.push('\n');
+        output.push_str(hint);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CommandResultClass, ExitSemantics, classify_command_result, classify_exit};

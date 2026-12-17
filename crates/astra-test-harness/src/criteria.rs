@@ -188,8 +188,8 @@ pub enum Criterion {
     /// Passes when a tool result class occurred within the expected count range.
     ToolResultClassCount { class: String, min: u32, max: u32 },
 
-    /// Passes when the total tool_calls_count is within the range
-    /// `min..=max`. Catches runaway loops or under-tool-use.
+    /// Passes when the sum of per-invocation observed tool counts is
+    /// within `min..=max`.
     ToolsCountBetween { min: u32, max: u32 },
 
     /// Regex match against the run's stderr. Intended for
@@ -7108,6 +7108,7 @@ mod tests {
             turn_rounds: 0,
             cache_hits: 0,
             total_tool_calls: 0,
+            merged_tool_calls: None,
             ttft_ms: 0,
             final_state: None,
             interruption_kind: None,

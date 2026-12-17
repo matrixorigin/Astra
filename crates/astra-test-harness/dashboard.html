@@ -2418,6 +2418,8 @@ if (document.readyState === 'loading') {
 }
 
 function buildCaseDetailHTML(report) {
+  const {tool_calls_count, total_tool_calls, merged_tool_calls} = report.outcome;
+  const toolRequests = Math.max(tool_calls_count || 0, total_tool_calls || 0, merged_tool_calls || 0);
   const status = runVisualStatus(report);
   const tok = (report.outcome.prompt_tokens || 0) + (report.outcome.completion_tokens || 0);
 
@@ -2434,7 +2436,7 @@ function buildCaseDetailHTML(report) {
     <div class="cd-stat"><div class="cd-val">${formatDur(report.outcome.duration_ms || 0)}</div><div class="cd-lbl">Duration</div></div>
     <div class="cd-stat"><div class="cd-val">${formatTok(tok)}</div><div class="cd-lbl">Tokens</div></div>
     <div class="cd-stat"><div class="cd-val">${report.outcome.turn_rounds || 0}</div><div class="cd-lbl">Turns</div></div>
-    <div class="cd-stat"><div class="cd-val">${report.outcome.tool_calls_count || 0}</div><div class="cd-lbl">Tools</div></div>
+    <div class="cd-stat"><div class="cd-val">${toolRequests}</div><div class="cd-lbl">Tool requests</div></div>
   </div>`;
 
   // Criteria

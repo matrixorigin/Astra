@@ -4432,7 +4432,6 @@ mod tests {
         .to_string();
         let chars = content.chars().count();
         assert!(chars > astra_turn_core::tool_result_sanitize::INTROSPECT_MODEL_RESULT_CHARS);
-        assert!(chars < tool_result_storage::PERSIST_THRESHOLD_CHARS);
         // Reuse the successful source-bounded execution with introspect's smaller generic cap.
         let (_, mut executed) = catalog_record_fixture();
         executed.execution.id = "bounded-introspect-call".into();
@@ -4482,7 +4481,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_bounded_result_stays_inline_until_final_budgeting() {
+    async fn verified_default_page_stays_inline_until_final_budgeting() {
+        use astra_services::SessionArtifactStore;
         use astra_turn_core::tool_result_storage;
 
         let journal = tempfile::tempdir().unwrap();
@@ -4492,16 +4492,39 @@ mod tests {
         harness.edge_tool_round.clear();
         begin_recorded_turn(&mut harness, 1);
         let executor = server_executor_for_test_workspace(workspace.path(), &harness.session_id);
-        let content = json!({"observation":"fixture", "data":"evidence ".repeat(700)}).to_string();
-        assert!(content.len() < tool_result_storage::PERSIST_THRESHOLD_CHARS);
+        let dir = astra_services::local_session_artifact_store()
+            .session_dir_for_owner(
+                &astra_services::OwnerScope::user("test-user").unwrap(),
+                &harness.session_id,
+            )
+            .unwrap();
+        let original = tool_result_storage::persist_tool_result_with_descriptor(
+            &dir,
+            "run",
+            "call",
+            "bash",
+            &"line 01\n".repeat(8192),
+        )
+        .unwrap();
+        let args = json!({"artifact": tool_result_storage::session_tool_result_artifact_uri_for_descriptor(&original.descriptor)});
+        let content =
+            tool_result_storage::resolve_session_tool_result_artifact_request(&dir, &args)
+                .unwrap()
+                .unwrap();
+        assert!(content.len() >= 32 * 1024);
         let (_, mut executed) = catalog_record_fixture();
         executed.execution.id = "budgeted-result".into();
         executed.execution.name = "introspect".into();
+        executed.execution.args = args;
         executed.execution.result_str = content.clone();
         let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
         pipeline.record_execution(executed).await;
-        assert_eq!(pipeline.ctx.messages.last().unwrap()["content"], content);
-        assert!(pipeline.ctx.tool_call_records[0].result_artifact.is_none());
+        let message = pipeline.ctx.messages.last().unwrap();
+        assert_eq!(message["content"], content);
+        assert!(tool_result_storage::tool_result_artifact_descriptor(message).is_none());
+        let record = &pipeline.ctx.tool_call_records[0];
+        assert!(record.ok && record.result_artifact.is_none());
+        assert_eq!(record.result_full.as_deref(), Some(content.as_str()));
         let (_, mut fitting) = catalog_record_fixture();
         fitting.execution.id = "fitting-result".into();
         fitting.execution.name = "introspect".into();
@@ -4651,6 +4674,34 @@ mod tests {
                 .unwrap()
                 .contains("durable")
         );
+    }
+
+    #[tokio::test]
+    async fn sessionless_edge_result_keeps_execution_evidence_outside_the_model_preview() {
+        let mut harness = PipelineHarness::new();
+        let content = format!(
+            "{}middle-evidence{}",
+            "before ".repeat(1600),
+            " after".repeat(1600)
+        );
+        harness.edge_tool_round[0].output = content.clone();
+        let mut pipeline = harness.pipeline();
+        assert!(pipeline.ctx.current_session_id.is_none());
+        assert!(pipeline.run_slot_with_control(0).await);
+
+        let record = &pipeline.ctx.tool_call_records[0];
+        assert_eq!(record.execution_ok, Some(true));
+        assert!(record.result_artifact.is_none());
+        assert!(record.runtime_model_result_full.is_none());
+        let stored = record.result_full.as_deref().unwrap();
+        assert_eq!(stored.len(), content.len());
+        assert_eq!(stored, content);
+        let message = pipeline.ctx.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let receipt: Value = serde_json::from_str(message).unwrap();
+        assert_eq!(receipt["error"]["code"], "result_delivery_unavailable");
+        assert!(!message.contains("middle-evidence"));
     }
 
     #[tokio::test]

@@ -210,7 +210,9 @@ For tools, the admission interval ends at the actual dispatch boundary. An
 Edge approval wait is a nested `wait` interval; the `tool_call` interval starts
 when the server begins local transport or delivers a committed Edge request,
 and ends when the result is observed. Admission and wait intervals remain visible but
-do not count as parallel work. Tool-call duration is end-to-end wall time and
+do not count as parallel work. A sibling held back during skill activation
+finishes at admission with its terminal disposition, without an execution
+interval. Tool-call duration is end-to-end wall time and
 may include external I/O. Explain Analyze never labels that whole duration as
 I/O wait: a separate I/O breakdown appears only when the execution source
 reports a distinct measured interval. Detailed cross-system I/O spans remain
