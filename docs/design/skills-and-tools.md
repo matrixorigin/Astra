@@ -444,9 +444,9 @@ existing identities and limits.
 ### Shell output and tool-result recovery
 
 The model receives up to 16 KiB of Bash or PowerShell output, measured in
-UTF-8 bytes including truncation and recovery notices. The executor's capture
-limit is separate. A smaller configured limit still leaves room for evidence
-alongside exit status and recovery instructions. CLI Bash can retain larger
+UTF-8 bytes including truncation and recovery notices. Bash budgets redacted
+streams separately from the raw capture limit. Exit status and diagnostics
+take priority over optional advice. CLI Bash can retain larger
 output for `task_output`. Other tools keep their own budgets.
 
 For a session tool-result handle, `introspect(artifact=…)` returns up to

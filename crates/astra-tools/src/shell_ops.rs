@@ -61,32 +61,49 @@ pub fn shell_preview_budget(output_limit: usize) -> usize {
     inline - (inline / 2).min(1024)
 }
 
+const SHELL_OMISSION: &str = "\n... [output truncated] ...\n";
+
 /// Fit already-redacted text, including the omission notice, into a byte
 /// budget. Never split a UTF-8 character or a redaction marker.
 pub fn bounded_shell_output(text: &str, limit: usize) -> String {
-    const NOTICE: &str = "\n... [output truncated] ...\n";
     if text.len() <= limit {
         return text.to_owned();
     }
-    let Some(remaining) = limit.checked_sub(NOTICE.len()) else {
+    let Some(remaining) = limit.checked_sub(SHELL_OMISSION.len()) else {
         return ".".repeat(limit);
     };
     let (head, tail) =
         astra_text_utils::credential_redaction::bounded_redacted_ends(text, usize::MAX, remaining);
-    format!("{head}{NOTICE}{tail}")
+    format!("{head}{SHELL_OMISSION}{tail}")
 }
 
-/// Protect both streams when they compete for space, lending unused bytes to
-/// the longer one. Redact before selecting either stream's head and tail.
-pub fn shell_stream_previews(stdout: &str, stderr: &str, budget: usize) -> (String, String) {
+/// Decide whether the safe streams fit before reserving space for a truncation
+/// notice. Share the smaller preview budget only when bytes would be lost.
+pub fn shell_stream_previews(
+    stdout: &str,
+    stderr: &str,
+    inline_budget: usize,
+    preview_budget: usize,
+) -> (String, String, bool) {
     use astra_text_utils::credential_redaction::redact_credentials_for_display;
     let stdout = redact_credentials_for_display(stdout).0;
     let stderr = redact_credentials_for_display(stderr).0;
-    let stdout_budget = budget - stderr.len().min(budget / 2);
+    if stdout.len() + stderr.len() <= inline_budget {
+        return (stdout, stderr, false);
+    }
+    let budget = preview_budget.min(inline_budget);
+    // If neither stream can show a full truncation marker, prefer a short
+    // diagnostic over two placeholders.
+    let stdout_budget = if stderr.len() <= budget && budget / 2 < SHELL_OMISSION.len() {
+        budget - stderr.len()
+    } else {
+        budget - stderr.len().min(budget / 2)
+    };
     let stderr_budget = budget - stdout.len().min(stdout_budget);
     (
         bounded_shell_output(&stdout, stdout_budget),
         bounded_shell_output(&stderr, stderr_budget),
+        true,
     )
 }
 
@@ -1594,10 +1611,6 @@ async fn execute_bash_inner(
             facts.push_str("\n[bash output did not finish draining; output may be incomplete]");
             ToolResult::error(render(&facts)).with_exit_semantics(ExitSemantics::ExecutionError)
         } else {
-            if let Some(hint) = crate::exit_semantics::shell_exit_hint(exit_code) {
-                facts.push('\n');
-                facts.push_str(hint);
-            }
             let result = if exit_code != 0 {
                 ToolResult::error(render(&facts)).with_failure_evidence(
                     crate::exit_semantics::command_exit_failure_evidence(Some(exit_code)),
@@ -1639,36 +1652,52 @@ fn render_bash_output(output: &ReadOnlyCommandOutput, output_limit: usize, facts
     };
     let facts_separator = if facts.is_empty() { "" } else { "\n\n" };
     let budget = limit.saturating_sub(separator.len() + facts_separator.len() + facts.len());
-    let mut result = if output.stdout_capped
-        || output.stderr_capped
-        || output.stdout.len() + output.stderr.len() > budget
-    {
-        let reason = match (output.stdout_capped, output.stderr_capped) {
-            (true, true) => "stdout capped, stderr capped",
-            (true, false) => "stdout capped",
-            (false, true) => "stderr capped",
-            (false, false) => "display capped",
-        };
-        let notice = format!("[bash output truncated: {reason}; additional output is unavailable]");
-        let (stdout, stderr) = shell_stream_previews(
-            &output.stdout,
-            &output.stderr,
-            budget.saturating_sub(notice.len() + 2),
-        );
-        format!("{stdout}{separator}{stderr}\n\n{notice}")
-    } else {
-        format!("{}{separator}{}", output.stdout, output.stderr)
+    let capped = output.stdout_capped || output.stderr_capped;
+    let notice = match (output.stdout_capped, output.stderr_capped) {
+        (true, true) => {
+            "[bash output truncated: stdout capped, stderr capped; additional output is unavailable]"
+        }
+        (true, false) => "[bash output truncated: stdout capped; additional output is unavailable]",
+        (false, true) => "[bash output truncated: stderr capped; additional output is unavailable]",
+        _ => "[bash output truncated: display capped; additional output is unavailable]",
     };
-    result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
+    // A verbose notice must not crowd out diagnostics on a small configured limit.
+    let notice = if notice.len() + 2 > budget / 2 {
+        "[truncated]"
+    } else {
+        notice
+    };
+    let preview_budget = budget.saturating_sub(notice.len() + 2);
+    let (stdout, stderr, clipped) = shell_stream_previews(
+        &output.stdout,
+        &output.stderr,
+        if capped { preview_budget } else { budget },
+        preview_budget,
+    );
+    let mut result = format!("{stdout}{separator}{stderr}");
+    if !stdout.is_empty() && !stderr.is_empty() {
+        // A display pattern can span the stream boundary.
+        result = astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
+    }
+    if capped || clipped {
+        result.push_str("\n\n");
+        result.push_str(notice);
+    }
+    if facts.len() > limit {
+        return bounded_shell_output(facts, limit);
+    }
+    let available = limit.saturating_sub(facts_separator.len() + facts.len());
+    if result.len() > available {
+        result = bounded_shell_output(&result, available);
+    }
     if !result.is_empty() {
         result.push_str(facts_separator);
     }
     result.push_str(facts);
-    if result.len() > limit {
-        bounded_shell_output(&result, limit)
-    } else {
-        result
+    if !output.timed_out && !output.cancelled && !output.scope_quarantined {
+        crate::exit_semantics::append_shell_exit_hint(&mut result, output.exit_code, limit);
     }
+    result
 }
 
 fn attach_scope_settled(
@@ -8661,6 +8690,56 @@ exec sleep 15
                 assert!(result.output.contains("additional output is unavailable"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn bash_budgets_the_redacted_output_before_reserving_a_notice() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        for size in [64, 200] {
+            let value = "x".repeat(size);
+            let pad = 8184 - size;
+            let command = format!("printf 'password={value}\\n%{pad}smiddle%8200s'");
+            let result = execute_bash(&ctx, &serde_json::json!({"command": command})).await;
+            assert!(!result.is_error);
+            assert!(!result.output.contains(&value));
+            assert!(result.output.contains("middle"));
+            assert!(!result.output.contains("truncated"));
+            assert!(result.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_small_budget_keeps_stderr_and_exit_code_ahead_of_advice() {
+        // Runtime limits are process-wide. Exercise the public command in isolation.
+        if std::env::var("ASTRA_TOOL_OUTPUT_LIMIT").as_deref() != Ok("128") {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name])
+                .env("ASTRA_TOOL_OUTPUT_LIMIT", "128")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let result = execute_bash(
+            &ctx,
+            &serde_json::json!({
+                "command": "printf '%3000s' data; printf diagnostic >&2; exit 141"
+            }),
+        )
+        .await;
+        assert!(result.is_error);
+        assert!(result.output.len() <= 128);
+        assert!(result.output.contains("diagnostic"), "{}", result.output);
+        assert!(result.output.contains("[exit code: 141]"));
+        assert!(!result.output.contains("SIGPIPE"));
     }
 
     #[tokio::test]

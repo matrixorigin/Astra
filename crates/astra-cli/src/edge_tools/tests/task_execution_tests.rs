@@ -1842,6 +1842,20 @@ async fn foreground_query_keeps_middle_rows_without_requiring_task_output() {
 }
 
 #[tokio::test]
+async fn foreground_bash_does_not_page_a_complete_redacted_result() {
+    let (_workspace, executor) = fixture();
+    let value = "x".repeat(64);
+    let command = format!("printf 'password={value}\\n%8120smiddle%8200s'");
+    let result = call(&executor, "bash", json!({"command":command})).await;
+    assert!(!result.is_error);
+    assert!(!result.output.contains(&value));
+    assert!(result.output.contains("middle"));
+    assert!(!result.output.contains("task_output"));
+    assert!(!result.output.contains("truncated"));
+    assert!(result.output.len() <= astra_core::runtime_limits::SHELL_INLINE_BYTES);
+}
+
+#[tokio::test]
 async fn minimum_bash_budget_keeps_evidence_and_recovery() {
     // Runtime limits are process-wide. Exercise the real configuration
     // without changing the environment of concurrent tests.

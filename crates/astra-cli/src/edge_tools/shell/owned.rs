@@ -190,9 +190,10 @@ impl OwnedShellInvocation {
                 .is_ok_and(|t| matches!(t.end, ProcessEnd::Exited)))
             && stdout_preview.len().saturating_add(stderr_preview.len()) > display_budget;
         if presentation_truncated {
-            let (stdout, stderr) = astra_tools::shell_ops::shell_stream_previews(
+            let (stdout, stderr, _) = astra_tools::shell_ops::shell_stream_previews(
                 &String::from_utf8_lossy(&stdout_preview),
                 &String::from_utf8_lossy(&stderr_preview),
+                display_budget,
                 display_budget,
             );
             stdout_preview = stdout.into_bytes();
@@ -367,9 +368,6 @@ impl OwnedShellInvocation {
             || rendered_truncated
             || non_utf8_output
             || whitespace_only_output
-            || capture
-                .as_ref()
-                .is_some_and(|capture| capture.captured_bytes() > inline_limit as u64)
             || outcome.output.len() > inline_limit;
         if needs_more_output {
             let fields = outcome.tool_result_fields.get_or_insert_default();

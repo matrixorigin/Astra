@@ -4783,31 +4783,31 @@ impl BashOutputRenderer {
             ""
         };
         let mut suffix = String::new();
-        if let Some(hint) = exit_semantics::shell_exit_hint(exit_code) {
-            suffix.push('\n');
-            suffix.push_str(hint);
-        }
         if descendants_terminated {
             suffix.push_str("\n\nChild processes were terminated. Processes that escaped the scope may still run.");
         }
         let framing = result.len() + separator.len() + suffix.len();
-        let truncated = framing + stdout.len() + stderr.len() > self.inline_limit();
-        if truncated {
-            let (out, err) = astra_tools::shell_ops::shell_stream_previews(
-                &stdout,
-                &stderr,
-                self.preview_budget().saturating_sub(framing),
-            );
-            stdout = out.into();
-            stderr = err.into();
-        }
+        let (stdout, stderr, truncated) = astra_tools::shell_ops::shell_stream_previews(
+            &stdout,
+            &stderr,
+            self.inline_limit().saturating_sub(framing),
+            self.preview_budget().saturating_sub(framing),
+        );
         result.push_str(&stdout);
         result.push_str(separator);
         result.push_str(&stderr);
         result.push_str(&suffix);
-        let (safe, _) =
-            astra_text_utils::credential_redaction::redact_credentials_for_display(&result);
-        (safe, truncated)
+        if !stdout.is_empty() && !stderr.is_empty() {
+            result =
+                astra_text_utils::credential_redaction::redact_credentials_for_display(&result).0;
+        }
+        let limit = if truncated {
+            self.preview_budget()
+        } else {
+            self.inline_limit()
+        };
+        exit_semantics::append_shell_exit_hint(&mut result, exit_code, limit);
+        (result, truncated)
     }
 
     fn render_bash_outcome(
