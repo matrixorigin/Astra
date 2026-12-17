@@ -295,7 +295,6 @@ mod tests {
     use super::*;
     use crate::turn::agentic::tool_interception::admit_tool_calls;
     use astra_services::session_journal::ToolCallDisposition;
-    use astra_turn_core::cloud::history_summary::history_summary_message;
 
     #[test]
     fn old_tool_data_and_withdrawn_or_sensitive_text_cannot_become_organization_evidence() {
@@ -346,6 +345,17 @@ mod tests {
             assert_eq!(batch.admitted.len() + batch.rejected.len(), 1);
             !batch.admitted.is_empty()
         };
+        let calls = ["recall", "remember"].map(|action| {
+            json!({
+                "id":action, "type":"function",
+                "function":{"name":"memory","arguments":json!({"action":action}).to_string()}
+            })
+        });
+        let mut batch = admit_tool_calls(&calls, Some("tool_calls"));
+        command.check_changes(&[], &mut batch);
+        assert_eq!(batch.admitted.len(), 1);
+        assert_eq!(batch.rejected.len(), 1);
+        assert_eq!(batch.admitted[0].provider_call_id(), Some("recall"));
         let full = json!({"memory_id":"m","content":"A complete note"});
         assert!(check("update", record(full.clone())));
         assert!(check("update", record(json!([full]))));

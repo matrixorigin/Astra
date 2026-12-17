@@ -295,23 +295,38 @@ async fn memory_organization_reuses_its_bounded_view_then_returns_to_the_chat_pr
         )
         .with_owner_user_id("provider-fixture-user"),
     );
-    let db = axum::Router::new().route("/v1/memories", axum::routing::get({
+    let index = {
         let reads = reads.clone();
         let session = session.clone();
-        move |axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+        type Query = axum::extract::Query<std::collections::HashMap<String, String>>;
+        move |axum::extract::Query(q): Query| async move {
             assert_eq!(q["session_id"], session);
-            reads.fetch_add(1, Ordering::Relaxed);
-            axum::Json(json!({"items":[{"memory_id":"known","user_id":"provider-fixture-user","session_id": session,
-                "memory_type":"semantic","content":"Only in the session index"}],"next_cursor":null}))
+            if reads.fetch_add(1, Ordering::Relaxed) != 0 {
+                return Err((
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "private backend detail",
+                ));
+            }
+            Ok(axum::Json(json!({"items":[{
+                "memory_id":"known", "user_id":"provider-fixture-user", "session_id": session,
+                "memory_type":"semantic", "content":"Only in the session index"
+            }],"next_cursor":null})))
         }
-    }).post({
+    };
+    let store = {
         let writes = writes.clone();
         move |axum::Json(body): axum::Json<Value>| async move {
             assert_eq!(body["subject_id"], "project:Juniper");
             writes.fetch_add(1, Ordering::Relaxed);
             axum::Json(json!({"memory_id":"saved-fixture"}))
         }
-    })).route("/v1/memories/retrieve", axum::routing::post(|| async { axum::Json(json!([])) }));
+    };
+    let db = axum::Router::new()
+        .route("/v1/memories", axum::routing::get(index).post(store))
+        .route(
+            "/v1/memories/retrieve",
+            axum::routing::post(|| async { axum::Json(json!([])) }),
+        );
     let server = tokio::spawn(async move { axum::serve(listener, db).await.unwrap() });
 
     let response = |message: Value| {
@@ -354,14 +369,13 @@ async fn memory_organization_reuses_its_bounded_view_then_returns_to_the_chat_pr
         json!({"role":"user","content":"Consider these alternatives."}),
         json!({"role":"assistant","content":format!("{} ordinary-only-tail", "o".repeat(24_000))}),
     ];
-    for (i, text) in [
-        "We decided on phased migration for Juniper.",
-        ORGANIZE_MEMORY_REQUEST,
-        "Continue.",
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (text, outage) in [
+        ("We decided on phased migration for Juniper.", false),
+        (ORGANIZE_MEMORY_REQUEST, false),
+        (ORGANIZE_MEMORY_REQUEST, true),
+        ("Continue.", false),
+    ] {
+        let organizing = text == ORGANIZE_MEMORY_REQUEST;
         let mut host = server_host_builder(
             &gateway,
             &ledger,
@@ -372,7 +386,7 @@ async fn memory_organization_reuses_its_bounded_view_then_returns_to_the_chat_pr
         )
         .with_static_tool_catalog_admissible(true)
         .with_memoria_client(Some(port.clone()))
-        .with_edge_profile(if i == 1 {
+        .with_edge_profile(if organizing {
             serde_json::Map::from_iter([(EDGE_PROFILE_KEY_MEMORY_ORGANIZATION.into(), json!(true))])
         } else {
             Default::default()
@@ -388,14 +402,21 @@ async fn memory_organization_reuses_its_bounded_view_then_returns_to_the_chat_pr
         bind_server_workspace(&mut state, workspace.path()).await;
         let exec = Arc::into_inner(state.runtime_tool_executor.take().unwrap()).unwrap();
         state.runtime_tool_executor = Some(Arc::new(exec.with_memoria_port(port.clone())));
-        if i == 1 {
+        if organizing {
             state.skills.request_constraints.allowed_tools = Some(["memory".into()].into());
             state.skills.request_constraints.allowed_skills = Some(Default::default());
         }
-        run_agentic_loop_with_host(&mut host, &mut state)
-            .await
-            .unwrap();
+        let result = run_agentic_loop_with_host(&mut host, &mut state).await;
         assert!(state.messages.starts_with(&history));
+        if outage {
+            let Err(error) = result else {
+                panic!("failed list must stop organization before model dispatch")
+            };
+            assert_eq!(error.kind, astra_core::ErrorKind::ToolUnavailable);
+            assert!(!error.to_string().contains("private backend detail"));
+            continue;
+        }
+        result.unwrap();
         assert!(
             !state
                 .messages
@@ -407,7 +428,7 @@ async fn memory_organization_reuses_its_bounded_view_then_returns_to_the_chat_pr
     server.abort();
     ledger.assert_quiescent();
     gateway.assert_complete();
-    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
     assert_eq!(writes.load(Ordering::Relaxed), 1);
     let requests = gateway.requests.lock().await;
     assert_eq!(requests.len(), 5);

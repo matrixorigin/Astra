@@ -2560,7 +2560,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
-                            "description": "Query for recall only. Expand and update by ID. Confirm completed writes only."
+                            "description": "Use query for recall. Expand by ID. Update takes only memory_id, content and reason. Confirm completed writes only."
                         },
                         "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
                         "query": {"type": "string"},

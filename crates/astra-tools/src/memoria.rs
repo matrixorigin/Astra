@@ -119,8 +119,9 @@ fn memory_id_segment(id: &str) -> percent_encoding::PercentEncode<'_> {
 
 fn valid_tool_rows(rows: &[Value]) -> bool {
     // Tool results must expose the canonical field used for follow-up actions.
-    rows.iter().all(|row| row.get("memory_id").is_some())
-        && astra_memoria::validate_memory_rows(rows).is_ok()
+    rows.iter().all(|row| {
+        row.get("memory_id").is_some() && row.get("truncated").is_none_or(Value::is_boolean)
+    }) && astra_memoria::validate_memory_rows(rows).is_ok()
 }
 
 /// Derive previews from the current content only. Backend source and arbitrary
@@ -143,6 +144,7 @@ fn project_memory(item: &mut Value, view: &str) {
                 | "trust_tier"
                 | "initial_confidence"
                 | "retrieval_score"
+                | "truncated"
                 | "observed_at"
                 | "updated_at"
                 | "created_at"
@@ -208,7 +210,12 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
         let Some(row) = item.as_object_mut() else {
             return invalid();
         };
-        row.retain(|key, _| matches!(key.as_str(), "memory_id" | "content" | "subject_id"));
+        row.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "memory_id" | "content" | "subject_id" | "truncated"
+            )
+        });
         truncate_preview(row, MEMORY_COMPACT_VIEW_MAX_CHARS);
     }
     let mut index = json!({"items":rows, "has_more":next.is_some()});
@@ -5361,6 +5368,16 @@ mod memoria_http_client_tests {
         let preview =
             MemoriaToolGateway::decorate_expand_response(&row.to_string(), "m1", Some("overview"));
         assert!(!preview.contains("end-of-record"));
+        let partial = json!({"memory_id":"m1", "content":"backend preview", "truncated":true});
+        let projected = MemoriaToolGateway::decorate_expand_response(
+            &partial.to_string(),
+            "m1",
+            Some("overview"),
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&projected).unwrap()["truncated"],
+            true
+        );
         let wrong = MemoriaToolGateway::decorate_expand_response(&row.to_string(), "other", None);
         assert!(memoria_output_is_error(&wrong) && !wrong.contains("end-of-record"));
         let blank = MemoriaToolGateway::decorate_expand_response(
