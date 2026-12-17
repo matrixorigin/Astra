@@ -616,11 +616,17 @@ focus without duplicating the whole scripted journey.
 
 ### Criteria types
 
+Tool budgets, text summaries and the dashboard’s **Tool requests** count
+include requests held before execution. In a multi-turn JSON report, `merged_tool_calls` sums
+the larger count from each turn. `tool_calls_count` keeps the terminal total
+and `total_tool_calls` keeps the step-event total used for cache rates.
+Use the execution details to distinguish dispatched calls from suppressed ones.
+
 | Type                                                | What passes                                                  | Data source |
 | --------------------------------------------------- | ------------------------------------------------------------ | ----------- |
 | `exit_code { code }`                                | subprocess exit equals `code`                                | envelope    |
 | `tool_called { name }`                              | `tools_used` envelope contains `name`                        | envelope    |
-| `tools_count_between { min, max }`                  | `tool_calls_count` inclusive                                 | envelope    |
+| `tools_count_between { min, max }`                  | Sum of per-turn observed requests in range, inclusive. Each turn uses the larger of the two overlapping counts. | envelope and step events |
 | `tool_sequence { tools }`                           | `tools_used` contains tools as ordered subsequence           | envelope    |
 | `tokens_between { min, max }`                       | terminal-reported input (fresh + cache) and output in range; not full model cost | envelope    |
 | `duration_between { min_ms, max_ms }`               | wall-clock duration in range                                 | envelope    |

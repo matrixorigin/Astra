@@ -702,6 +702,10 @@ pub trait AgenticLoopHost: Send {
         Ok(false)
     }
 
+    /// Observe a canonical request held back by the shared runtime. It will
+    /// receive a pre-resolved terminal receipt and must never reach a dispatcher.
+    fn on_held_tool_admission(&mut self, _round_index: u32, _call: &Value) {}
+
     /// Publish and route tool calls only after the runtime has admitted them
     /// into the canonical execution shape. Implementations must not inspect
     /// the provider's raw tool-call JSON for execution side effects.
@@ -11485,6 +11489,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl crate::turn::skill_tool::SkillResolver for StubSkillResolver {
         fn resolve(
             &self,
@@ -11520,6 +11525,17 @@ pub(crate) mod tests {
                 .ok_or_else(|| {
                     crate::skills::SkillError::NotFound(format!("unknown skill: {name}"))
                 })
+        }
+
+        async fn read_resource(
+            &self,
+            name: &str,
+            path: &str,
+        ) -> Result<astra_skills::traits::SkillResource, crate::skills::SkillError> {
+            Ok(astra_skills::traits::SkillResource {
+                path: path.to_owned(),
+                content: self.resolve(name)?.instructions,
+            })
         }
 
         fn available_skills(&self) -> Vec<crate::turn::skill_tool::SkillToolInfo> {
@@ -15169,6 +15185,142 @@ print(json.dumps({'context': 'user said: ' + msg}))
     }
 
     #[tokio::test]
+    async fn client_skill_activation_defers_siblings_before_edge_dispatch_in_either_order() {
+        for reverse in [false, true] {
+            let mut turn = skill_plus_tools_result(
+                "activate",
+                r#"{"skill_name":"fixture"}"#,
+                &[("read", "read_file"), ("write", "write_file")],
+                100,
+                50,
+            );
+            let calls = &mut turn.response.accum.tool_calls;
+            calls[2]["function"]["arguments"] =
+                json!(r#"{"path":"example.txt","content":"deferred"}"#);
+            if reverse {
+                calls.reverse();
+            }
+            let mut host = MockHost::new(vec![turn, text_result("Done.", 100, 10, None)])
+                .with_valid_tools(&["skill", "read_file", "write_file"])
+                .with_admission_hook();
+            let mut state = make_state();
+            state
+                .skills
+                .client_pipeline_skills
+                .push(astra_turn_types::SkillCatalogIdentity {
+                    name: "fixture".into(),
+                    aliases: vec![],
+                });
+            state
+                .messages
+                .push(json!({"role":"user","content":"Use fixture"}));
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .unwrap();
+            let sent = &host.admitted_tool_call_batches[0];
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0]["id"], "activate");
+            for id in ["read", "write"] {
+                let replies = host.executed_messages[1]
+                    .iter()
+                    .filter(|msg| msg["tool_call_id"] == id)
+                    .collect::<Vec<_>>();
+                assert_eq!(replies.len(), 1);
+                assert!(
+                    replies[0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("did not run")
+                );
+                assert!(state.stall.tool_call_records.iter().any(|record| {
+                    record.tool_call_id.as_deref() == Some(id)
+                        && record.effective_disposition()
+                            == astra_services::session_journal::ToolCallDisposition::Suppressed
+                }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn skill_resource_delivers_a_recoverable_middle_or_explicit_failure() {
+        use astra_services::SessionArtifactStore;
+        use astra_turn_core::tool_result_storage::tool_result_artifact_descriptor;
+
+        for durable in [true, false] {
+            let session = format!("skill-resource-{}", uuid::Uuid::new_v4());
+            let mut state = make_state();
+            state.current_session_id = Some(session.clone());
+            state.owner_user_id = Some("test-user".into());
+            state.current_run_id = durable.then(|| "skill-resource-run".into());
+            state
+                .messages
+                .push(json!({"role":"user","content":"Read the guide."}));
+            let mut resolver = StubSkillResolver::new();
+            resolver.skills[0].2 = format!(
+                "{}MIDDLE_EVIDENCE{}",
+                "a".repeat(30_000),
+                "z".repeat(30_000)
+            );
+            state.skills.resolver = Some(Arc::new(resolver));
+            let first = skill_plus_tools_result(
+                "guide",
+                r#"{"skill_name":"test-skill","resource_path":"guide.md"}"#,
+                &[],
+                100,
+                50,
+            );
+            let mut host = MockHost::new(vec![first, text_result("Done.", 20, 10, None)]);
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .unwrap();
+            let message = host.executed_messages[1]
+                .iter()
+                .find(|m| m["tool_call_id"] == "guide")
+                .unwrap();
+            let body = message["content"].as_str().unwrap();
+            assert!(body.len() < 1024);
+            let envelope: Value = serde_json::from_str(body).unwrap();
+            let record = &state.stall.tool_call_records[0];
+            assert!(record.was_executed());
+            if !durable {
+                assert!(envelope["error"].is_string() && !record.ok);
+                assert_eq!(record.execution_ok, Some(true));
+                assert!(record.result_artifact.is_none());
+                continue;
+            }
+            assert!(record.ok && record.result_artifact.is_some());
+            assert_eq!(
+                tool_result_artifact_descriptor(message),
+                record.result_artifact
+            );
+            let owner = astra_services::OwnerScope::user("test-user").unwrap();
+            let dir = astra_services::local_session_artifact_store()
+                .session_dir_for_owner(&owner, &session)
+                .unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let executor = crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                workspace.path().to_owned(),
+                "test-user".into(),
+                session,
+                None,
+                None,
+            );
+            let window = executor
+                .execute_with_metadata(
+                    "introspect",
+                    &json!({"artifact":envelope["artifact"], "offset":29500,"max_bytes":1024}),
+                )
+                .await;
+            assert!(
+                !window.is_error && window.output.contains("MIDDLE_EVIDENCE"),
+                "{}",
+                window.output
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn skill_with_substantial_output_defers_sibling_calls() {
         use crate::server::runtime_tool_executor::RuntimeToolExecutor;
         use crate::server::tool_execution_binding::{ExecutorBinding, WorkspaceBinding};
@@ -15297,11 +15449,9 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 } else {
                     "write_file"
                 };
-                assert_eq!(
-                    content,
-                    format!(
-                        "Deferred: skill was invoked in this turn. Read the skill instructions above, then decide whether to call `{tool}` again."
-                    )
+                assert!(
+                    content.contains(&format!("`{tool}` did not run")),
+                    "{content}"
                 );
                 let records: Vec<_> = state
                     .stall

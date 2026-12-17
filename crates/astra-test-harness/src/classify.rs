@@ -378,7 +378,7 @@ fn timeout_has_execution_progress(
     criteria_results: &[CriterionResult],
 ) -> bool {
     if outcome.turn_rounds > 0
-        || outcome.tool_calls_count > 0
+        || outcome.observed_tool_calls() > 0
         || stream_has_execution_progress(&outcome.stderr)
     {
         return true;

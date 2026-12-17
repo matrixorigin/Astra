@@ -7,6 +7,20 @@ Skills and tools define model-facing capabilities. The capability system owns ro
 
 ## Skills
 
+Interactive CLI chat leaves skill selection to the primary model. It keeps
+TurnIntent admission and sets `execution_policy.skill_auto_route` to
+`disabled` to avoid a second, serial routing judgment. Other API callers
+retain their existing policy. Explicit skill requests and applicable
+instructions take precedence. Otherwise a skill should add guidance the
+agent needs. A familiar topic alone does not require activation. Load the
+skill separately before dependent actions. The shared loop holds unrelated
+calls before dispatch for both client and server activation. Existing
+execution receipts retain priority. Each held call gets one suppressed
+result. Discovery and resource reads alone do not trigger this boundary.
+
+Known commands, paths and supplied instructions can be used directly.
+Investigate missing facts as needed, with normal permissions and verification.
+
 A skill is a packaged capability with:
 
 - instructions;
@@ -236,7 +250,10 @@ model argument or part of the durable capability identity.
 
 For a selected source Skill, `skill(resource_path=...)` reads a package-relative
 text resource through the same custody and policy checks, with a 64 KiB content
-limit. Absolute paths, traversal and URLs are rejected. Resource reads do not
+limit. When a server-resolved resource exceeds the inline Skill budget, the
+model receives a JSON handle for the sanitized result. It can read windows
+with `introspect`. If retention fails, the result reports a delivery error.
+Absolute paths, traversal and URLs are rejected. Resource reads do not
 activate the Skill again or register additional execution authority. Source
 discovery remains with its admitted discovery tool; `discover_skills` searches
 only an admitted, enumerable directory.
@@ -426,3 +443,21 @@ slot-coverage meaning, not task completeness or full-byte delivery. Individual
 child summaries carry lifecycle and collection counts without claiming that all
 group results were delivered. Paging and interrupted-result recovery keep their
 existing identities and limits.
+
+### Shell output and tool-result recovery
+
+The model receives up to 16 KiB of Bash or PowerShell output, measured in
+UTF-8 bytes including truncation and recovery notices. Bash budgets redacted
+streams separately from the raw capture limit. Exit status and diagnostics
+take priority over optional advice. CLI Bash labels stderr even on success
+and samples both ends of long streams whether or not task capture is available.
+When retained, larger output can be read with `task_output`. Other tools keep
+their own budgets.
+
+For a session tool-result handle, `introspect(artifact=…)` returns up to
+32 KiB by default. Use `find` for a focused literal lookup (2 KiB by default)
+or set `max_bytes` for a smaller or larger window up to 64 KiB. Follow the
+returned byte cursor. Every page verifies the full digest, capturing only
+the requested window during that pass. An intact page stays inline without a
+second artifact write. A lossy projection or a tighter final round budget
+still triggers retention for recovery. Each request verifies its own source.

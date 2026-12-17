@@ -636,8 +636,19 @@ pub async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToolRoundR
             .and_then(|id| batch.get_mut(id))
             && let Some(index) = entry.record
         {
+            let record = &tool_call_records[index];
+            if message["_tool_name"] == "pre_resolved"
+                && let Some(descriptor) = &record.result_artifact
+                && let Err(error) =
+                    astra_turn_core::tool_result_storage::mark_tool_result_artifact_descriptor(
+                        message,
+                        Some(descriptor),
+                    )
+            {
+                tracing::error!(%error, "could not bind pre-resolved result to canonical message");
+            }
             let result = entry.result.map(|index| &tool_results[index]);
-            if let Some(fact) = tool_outcome_advisory(&tool_call_records[index], result) {
+            if let Some(fact) = tool_outcome_advisory(record, result) {
                 entry.advisory = Some(fact.clone());
                 set_tool_outcome_advisory(message, fact, false);
             }
@@ -1445,7 +1456,7 @@ mod tests {
             &turn,
             edge,
             &admission.admitted,
-            &calls,
+            true,
             admission.rejected,
         )
         .await
@@ -1654,7 +1665,7 @@ mod tests {
             &turn,
             vec![edge("read_file")],
             &admission.admitted,
-            &calls,
+            true,
             vec![crate::turn::agentic_loop::host::RejectedToolCall::ordinary(
                 calls[1].clone(),
                 "rejected".into(),
