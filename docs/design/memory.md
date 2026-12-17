@@ -167,7 +167,9 @@ when the complete snapshot survives final assembly. If it cannot verify the
 snapshot, the view reports that details are unavailable.
 
 The context binder records previews in the order selected after deduplication
-and budgeting. The section budget includes the heading, evidence markers
+and budgeting. Identical excerpts with different saved IDs remain independently
+expandable. Repeated copies of the same excerpt and ID count once.
+The section budget includes the heading, evidence markers
 and separators. Excerpt counts estimate the admitted note text before
 display truncation, excluding runtime guidance and formatting.
 Only admitted text with a memory ID and type is eligible.

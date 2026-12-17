@@ -203,8 +203,12 @@ fn bind_memory(
             .then_with(|| a.content_hash.cmp(&b.content_hash))
     });
 
-    let mut seen = HashSet::new();
-    entries.retain(|entry| !entry.content.trim().is_empty() && seen.insert(entry.content_hash));
+    // Equal excerpts can point to different full notes. Keep each expandable ID.
+    let mut seen = HashSet::with_capacity(entries.len());
+    entries.retain(|entry| {
+        !entry.content.trim().is_empty()
+            && seen.insert((entry.memory_id.as_deref(), entry.content_hash))
+    });
 
     let (section, memories, omitted) = render_memory(entries.iter().copied(), budget);
     if omitted
@@ -1144,18 +1148,25 @@ mod tests {
         let mut last = MemoryEntry::scored(format!("{body}{hint}"), 1.0)
             .with_memory_identity("last", "profile");
         last.preview_range.end = body.len();
-        let earlier = MemoryEntry::new("Earlier preference. ".repeat(6))
-            .with_memory_identity("earlier", "profile");
-        fixture.external.memory_entries = vec![earlier, last];
+        // Different saved notes can have the same bounded opening excerpt.
+        let excerpt = MemoryEntry::new(format!("{}…", "a".repeat(96)));
+        let first = excerpt.clone().with_memory_identity("first", "profile");
+        let second = excerpt.with_memory_identity("second", "profile");
+        fixture.external.memory_entries = vec![first.clone(), first, second, last];
         let bind = |tokens| bind_memory(&planned_memory(tokens), &fixture.context());
         let (full, notes) = bind(256);
         assert!(full.contains(&format!("{body}{hint}")));
         assert_eq!(notes[0].content_preview, body);
+        assert_eq!(notes.len(), 3);
+        for id in ["first", "second"] {
+            assert!(notes.iter().any(|note| note.memory_id == id));
+            assert_eq!(full.matches(&format!("id={id} ")).count(), 1);
+        }
 
         let without_hint = full.replace(hint, "");
         let (tight, notes) = bind(estimate_text_tokens(&without_hint));
         assert_eq!(tight, without_hint);
-        assert_eq!(notes.len(), 2);
+        assert_eq!(notes.len(), 3);
 
         let first_only = full.split_once("\n\n").unwrap().0;
         let (partial, notes) = bind(estimate_text_tokens(first_only));
