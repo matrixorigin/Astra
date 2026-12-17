@@ -1234,18 +1234,22 @@ pub fn validate_tool_arguments_against_schema(
             validate_invocation_fields(args, parameter_schema, parameters, arguments, action, true);
     }
 
+    // A bad argument must reach the model as a pre-dispatch rejection, never
+    // as an executed operation with an uncertain result. Share the gateway's
+    // validation of action-specific fields (including update and forget).
     if issues.is_empty()
         && tool_name == "memory"
-        && let Err(message) = match action {
-            Some("forget") => crate::memory_tool_contract::forget_target(args).map(|_| ()),
-            Some("update") => crate::memory_tool_contract::correction_target(args).map(|_| ()),
-            _ => Ok(()),
-        }
+        && let Some(action) = action
+        && let Some(error) =
+            crate::memoria::MemoriaToolGateway::validate_before_side_effects(action, args)
     {
         issues.push(ValidationIssue::new(
             ValidationCode::ActionFields,
             &[],
-            message.into(),
+            error["error"]
+                .as_str()
+                .unwrap_or("Invalid memory arguments.")
+                .into(),
         ));
     }
     if issues.is_empty() {
@@ -2560,12 +2564,12 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
-                            "description": "Query for recall only. Expand and update by ID. Confirm completed writes only."
+                            "description": "Use query for recall. Expand by ID. Update takes only memory_id, content and reason. Confirm completed writes only."
                         },
                         "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
-                            "x-astra-discovery-summary":"Remember only. Repeat explicit project name in content."},
+                            "description":"Exact project name for remember or recall. Use the Git root name for this repository. Include the name in saved content."},
                         "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
                         "memory_id": {"type": "string", "description": "Latest returned ID. Updates may change it."},
                         "memory_ids": {
@@ -2603,7 +2607,6 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "maximum": 1.0,
                             "description": "Remember only. Salience metadata, not confidence or rank."
                         },
-                        "trust_tier": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}, "description":"Remember metadata only."},
                         "reason": {"type": "string", "description": "Required for update and forget."},
                         "level": {

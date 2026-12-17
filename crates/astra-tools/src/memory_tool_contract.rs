@@ -83,7 +83,7 @@ pub fn validate_correction_request(args: &Value, target: Option<&str>) -> Result
         .into_iter()
         .any(has)
     {
-        return Err("Update changes content only. Omit memory_type and other metadata.");
+        return Err("Update changes content only. Omit memory_type, project and other metadata");
     }
     let mixed = ["memory_ids", "selection_id", "scope", "topic"]
         .into_iter()

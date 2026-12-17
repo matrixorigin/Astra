@@ -72,7 +72,6 @@ pub enum SandboxExpansionError {
     NoSandboxPolicy,
 }
 
-use crossterm::style::Stylize;
 use serde_json::{Value, json};
 
 #[path = "edge_tools/agent_spawning.rs"]
@@ -1396,9 +1395,6 @@ pub struct ToolExecutor {
     budget_pressure: std::sync::Mutex<f64>,
     /// Shared-state circuit breaker for process-lived Memoria availability.
     memoria_circuit: astra_tools::memoria::MemoryCircuitBreaker,
-    /// Whether the user has been notified about Memoria being down.
-    /// Prevents spamming the same warning every turn.
-    memoria_notified_down: std::sync::atomic::AtomicBool,
     /// Canonical executor identity used to attribute memory recalls and their
     /// eventual feedback. Isolated sub-runs use their host-owned identity even
     /// when they intentionally have no durable `AgenticLoopState` run id.
@@ -1671,7 +1667,6 @@ impl ToolExecutor {
 
             budget_pressure: std::sync::Mutex::new(0.0),
             memoria_circuit: astra_tools::memoria::MemoryCircuitBreaker::default(),
-            memoria_notified_down: std::sync::atomic::AtomicBool::new(false),
             memory_attribution_id: None,
             file_state: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             convergence_tracker: Default::default(),
@@ -3971,11 +3966,6 @@ impl ToolExecutor {
             .get("reason")
             .and_then(Value::as_str)
             .unwrap_or("waiting");
-
-        eprintln!(
-            "  {}",
-            format!("💤 Sleeping for {}ms ({})", duration_ms, reason).dim()
-        );
 
         tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
 

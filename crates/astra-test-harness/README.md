@@ -341,9 +341,14 @@ requiring an obsolete hard-coded provider version.
 | `work_two_step_execution_journey` | Durable Work establishment, execution and settlement |
 | `memory_preference_lookup` | Successful recall by project name across sessions, no session-only lookup or memory writes |
 | `memory_one_turn_exception` | Apply a temporary exception and restore the conversation preference without memory calls |
-| `memory_organize` | Two successive `/memory organize` steps use the interactive prompt. A final read of the saved ID must return the original review group and checklist code without intervening writes. Only harness cleanup deletes the verified ID. |
+| `memory_organize` | An unsaved project decision must be saved by the first `/memory organize` and left unchanged by the second. A final read verifies the saved ID and both original identifiers. Only harness cleanup deletes the verified ID. |
 | `memory_full_lifecycle` | Save a working memory, recall it in session and forget the exact saved ID |
 | `flash_model_name_is_output` | Quoted model name is task content, not an execution selector |
+
+The full suite also runs `memory_project_correction`. It follows the saved ID
+through a later `/memory organize`, finds the corrected ID in a project lookup,
+then reads the full record to verify its type, the correction and an unrelated fact.
+Use `--fresh-owner` for this case.
 
 All parents and the judge use `kimi-k3.1-pro`. Configure its endpoint,
 credentials and supported capabilities in `HARNESS_ADDITIONAL_MODELS_JSON`.

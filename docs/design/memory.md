@@ -95,36 +95,90 @@ decisions, excluding one-off instructions and inferred traits. It starts no
 retrieval or write. A model can decide to use the tool while working.
 If the catalog is full, the reminder yields to tool names.
 
-The interactive client expands an explicit `/memory organize` request into
-one ordinary chat turn on the bound session. It uses the current model,
-context, grants and tool routes. The model should reuse confirmed writes and
-stop when there is no missing fact or correction. Wording and classification
-alone do not justify a rewrite. Recall by topic only as needed, expand
-truncated targets before correcting by ID and preserve unrelated details.
-Report the outcome in the conversation language. Leave uncertain, temporary,
-previously forgotten or private material alone.
-These are instructions to the model. They do not grant permissions or
-guarantee that it will find every match. A failed or incomplete lookup
-is grounds to skip the affected change. No separate summary is stored.
-The client does not scan old chats. One turn can involve several model
-requests, each with context and tool results. Selection, recall, expansion
-and writes can each add a round trip. A correction also attempts a safety
-snapshot and rechecks write access on the bound transport. The command imposes no additional round limit.
+### Organizing the current conversation
 
-On the first turn of a fresh interactive chat, the runtime can read one
-account-level profile page before the first model request. This uses the same
-session binding, current read grant and tool availability as explicit profile
-lookup. It adds a permission lookup and at most one Memoria list request.
-The 250 ms deadline includes permission resolution. Failure, denial or timeout
-leaves the hint absent. Absence says nothing about saved preferences.
-There is no retry on later model rounds, continuation turns or recovery.
-Headless runs, delegated agents, Work, manual compaction and providers that
-suppress optional context skip this read.
+`/memory organize` is one explicit turn on the bound session. The CLI selects
+the existing memory tool and disables skill routing and Work selection for
+this command. The model sees recall, expand, profile, remember and update
+directly. It cannot delete notes. Normal grants and execution policy still
+apply. The command has no separate agent, extraction queue or durable summary.
 
-The context binder budgets the excerpts as historical evidence outside the
-stable prefix. They can be incomplete, stale or about a different project.
-Current instructions win. The model can search for a specific topic or expand
-an ID when details matter. The client stores no copy of the profile page.
+The server reads up to eight saved notes for the current session once, with
+a three-second budget including authorization. A timeout, denial, unavailable
+service or invalid page stops the command before the model can write. A valid
+empty page means there are no matches **on that page**. Older or cross-session
+notes may still be relevant. The model can recall by topic and inspect exact
+IDs. The memory tool leaves trust levels to Memoria. The model cannot
+assign a `trust_tier` to its own writes.
+An update requires the latest observation of that ID to include the full note.
+If a newer preview is truncated, expand the note before replacing it.
+Reads can run together. Organization admits at most one write per batch so
+the model sees its receipt before another change can be sent. The model
+can correct an argument rejection. An unsuccessful check, access
+denial or unconfirmed write blocks further changes on subsequent rounds.
+Check the receipts before retrying. An earlier confirmed write remains in effect.
+
+The model receives a bounded history view for this request. It includes up to
+6,000 characters of recent human input, 2,400 of assistant replies, 2,400 of
+compaction summaries and 280 per saved preview. These are independent ceilings,
+including per-message overhead. Tool output from older turns and detected
+sensitive requests and their replies are omitted. Previous organization
+reports are excluded. A visible memory deletion cuts off earlier
+evidence. This is not a deletion ledger. A removal outside the conversation
+may leave the original fact in chat history.
+
+Astra keeps the original user and assistant roles for these plain-text
+excerpts. Saved notes and compaction summaries remain historical evidence.
+The model should reply in the language of the latest user conversation.
+The snapshot and memory schema remain stable across tool rounds.
+The command keeps its own tool results. The next ordinary request returns to
+the conversation's original history and tool surface, including the visible
+command and its results. Actual provider cache hits depend on provider policy.
+
+The model decides what merits saving. Prefer explicit lasting decisions and
+corrections over one-off exceptions or guesses. Reuse equivalent notes and
+preserve unrelated details. Updates require an exact ID seen in a complete
+preview or tool read. Expand a shortened note first. A correction still uses
+the existing snapshot and write authorization checks. No scan guarantees a
+complete comparison. A no-op can finish in one model request. Reads and
+changes can add rounds.
+
+### Opening hints
+
+On a fresh interactive chat the runtime can read up to five unscoped profile
+excerpts and up to three matching Git project excerpts. Each read requests
+up to twice its display limit (ten profiles or six project records), then
+filters before selecting excerpts. This tolerates a full window of excluded
+records without another query. Older notes can still require explicit recall.
+The project page
+requires an exact local Git subject and excludes working notes. The CLI
+derives the subject in the existing branch query, using the repository
+name and a digest of the absolute Git common directory. Linked worktrees
+share it. Different paths with the same basename produce different subjects.
+The hint carries no directory path or remote URL. If Git cannot identify a
+supported checkout, only the profile page is requested.
+
+Both pages use one current read authorization and run in parallel under a
+shared 250 ms deadline that includes authorization. A failed page does not
+discard a valid sibling. Chat continues after denial or timeout. An unavailable
+page says nothing about whether a preference exists. Each page backs off
+independently after two service failures. Two consecutive authorization
+timeouts pause both optional reads. After 30 seconds one new opening can
+probe the failed step with fresh authorization. If all requested pages are
+cooling down the server skips the grant lookup too. These shared counters
+hold no memory content or credentials. Account-specific denials and rate
+limits do not trip them. Explicit commands remain available.
+
+No retry runs on later model rounds, continuation turns or recovery.
+Headless runs, delegated agents, Work, manual compaction and providers
+that suppress optional context skip this read.
+
+The context binder budgets the 96-character excerpts outside the stable
+instruction prefix. Treat them as leads. Current instructions win. The
+model can recall by topic or expand an ID when details matter. The client
+stores no copy of the pages.
+
+### Compaction and restore
 
 Context compaction can still read
 session-scoped working memories under the current read grant. When bounded
@@ -185,7 +239,8 @@ reads, a continuation cursor must be a 32-digit hexadecimal ID matching
 the final record. Memoria returns IDs in descending order, so each new cursor
 must be strictly smaller than the previous one. An inconsistent page cannot
 offer another page or a deletion action.
-The opening hint mentions continuation only on that entry. Neither path
+Opening hints use the last displayed profile ID for continuation when more
+records are available and that ID is a valid cursor. Neither path
 follows a cursor automatically. For a known topic use typed recall with the
 project and topic in the query, then expand the relevant IDs. Project names
 guide relevance within the account and do not enforce repository isolation. Passing a query to `profile`
@@ -272,17 +327,21 @@ The backend must support the `Memoria-Owner` scheme introduced by
 `matrixorigin/Memoria#250`. Provider authentication alone does not grant memory
 access. See [authentication](authentication.md) for credential handling.
 
-Strict session recall validates the authenticated owner and requested Session.
-Responses carry a fresh `memory_scope` attestation identifying the Astra user,
-Memoria owner and Session. The Server checks the owner and Session on every row;
-the CLI additionally checks the Session identity. General recall preserves
-relevance ranking, so a full result need not include a just-written working
-memory. The response identifies bounded, unranked working-memory candidates
-that did not fit, and reports when the working-memory check was unavailable;
-neither establishes that a candidate matches the query. A confirmed write
-receipt includes its ID, which can be expanded directly.
-Ordinary recall keeps its query and filters; query text does not select a
-different operation. Memoria does not support `min_confidence` on retrieve or
+Strict session recall checks the owner and session on every row. The server
+attests the Astra user, Memoria owner and session in `memory_scope`. The CLI
+also verifies the session. Both paths check project and type filters on each
+complete page before merging or limiting results. The supplemental page must
+contain only working memories even when ranked recall allows every type.
+A mismatched ranked page
+fails the read. A mismatched supplemental page leaves valid ranked results
+intact and marks the check incomplete without exposing IDs from that page.
+
+General recall preserves relevance ranking, so a full result can omit a
+recently saved working memory. The response can list a bounded number of
+unranked IDs that did not fit. These IDs do not establish a query match.
+Use the ID from a confirmed write receipt to expand that note directly.
+Query text never selects a different operation.
+Memoria does not support `min_confidence` on retrieve or
 search, so Astra rejects it rather than silently returning unfiltered results.
 
 Snapshot, branch and health management also resolve the current grant and
@@ -445,9 +504,16 @@ and malformed payloads remain authority errors. A denied account must not be
 reported as a backend outage, nor may an outage be converted into consent denial.
 
 For project-specific writes, supply the stable project name in both
-`remember.project` and the content. Astra maps it to the Memoria subject
-`project:<name>` to separate near-duplicate writes. The name is case-sensitive.
-Unscoped writes remain unscoped. This hint neither filters recall nor grants
-access. Existing notes are not repartitioned. When memory is disabled, the
+`remember.project` and the content. The CLI sends the same Git hint on
+later turns so explicit saves and recalls match the opening page. An exact,
+case-sensitive match to the Git root name uses the local Git subject.
+Other names use the Memoria subject `project:<name>` and require explicit
+lookup. Existing notes keep their subjects. `recall.project` applies the
+same exact subject filter before selection. Astra rejects a mismatched page.
+Omitting the filter searches across projects within the authorized scope.
+
+This hint guides relevance. Moving a repository can change it, and reusing
+the same path, including on another machine, can reproduce it. Account and
+workspace authorization still determine access. When memory is disabled, the
 model should use available conversation context and user fallbacks without
 looking for alternate storage.
