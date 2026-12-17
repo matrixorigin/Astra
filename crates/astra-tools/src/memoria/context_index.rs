@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
+const PROJECT_INDEX_LIMIT: usize = 3;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum IndexError {
     #[error("Astra could not verify memory access for this account and workspace.")]
@@ -72,10 +74,12 @@ impl MemoriaToolGateway {
             health.grants.record_service_success();
         }
         let reader = reader?;
+        // Memoria cannot filter for an absent subject or exclude working
+        // notes. Allow one window of ineligible rows without a second read.
         let profiles = reader.page(
             &health.profile,
             "profile",
-            json!({"memory_type":"profile","limit":PROFILE_INDEX_LIMIT}),
+            json!({"memory_type":"profile","limit":2 * PROFILE_INDEX_LIMIT}),
         );
         let scoped = async {
             let subject = project?;
@@ -83,7 +87,7 @@ impl MemoriaToolGateway {
                 .page(
                     &health.project,
                     "project",
-                    json!({"subject_id":subject,"limit":3}),
+                    json!({"subject_id":subject,"limit":2 * PROJECT_INDEX_LIMIT}),
                 )
                 .await
                 .ok()
@@ -96,18 +100,23 @@ impl MemoriaToolGateway {
         }
         let mut notes = Vec::new();
         if let Ok((rows, next)) = profiles {
-            for row in rows.iter().filter(|row| row["subject_id"].is_null()) {
-                if let Some(mut note) = preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS) {
-                    note.profile_cursor = next.as_deref() == Some(&note.memory_id);
-                    notes.push(note);
-                }
+            let mut profiles = rows
+                .iter()
+                .filter(|row| row["subject_id"].is_null())
+                .filter_map(|row| preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS));
+            notes.extend(profiles.by_ref().take(PROFILE_INDEX_LIMIT));
+            // Resume from the last displayed ID, never past an unseen note.
+            if let Some(last) = notes.last_mut() {
+                last.profile_cursor = (next.is_some() || profiles.next().is_some())
+                    && astra_memoria::valid_list_cursor(&last.memory_id);
             }
         }
         if let Some((rows, _)) = scoped {
             notes.extend(
                 rows.iter()
                     .filter(|row| row["memory_type"] != "working")
-                    .filter_map(|row| preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS)),
+                    .filter_map(|row| preview(row, super::MEMORY_COMPACT_VIEW_MAX_CHARS))
+                    .take(PROJECT_INDEX_LIMIT),
             );
         }
         Ok(notes)

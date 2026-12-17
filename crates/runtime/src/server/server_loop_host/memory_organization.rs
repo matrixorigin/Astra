@@ -253,6 +253,9 @@ impl Input {
             )
         });
         let uncertain = incomplete(records);
+        // Only prior batches have receipts. Keep reads parallel, but wait
+        // for each write's outcome before admitting another change.
+        let mut write_admitted = false;
         let mut accepted = Vec::with_capacity(admission.admitted.len());
         for invocation in admission.admitted.drain(..) {
             let call = invocation.logical_target_call();
@@ -271,9 +274,14 @@ impl Input {
                 Some(
                     "An earlier memory check or write is unconfirmed. Stop changing memories and report what remains uncertain.",
                 )
+            } else if write_admitted {
+                Some(
+                    "This change was not sent. Check the first write's receipt before making another change.",
+                )
             } else if action == Some("update") && !self.inspected(records, &args["memory_id"]) {
                 Some("Read the complete current note with expand before updating its exact ID.")
             } else {
+                write_admitted = true;
                 None
             };
             if let Some(error) = reason {

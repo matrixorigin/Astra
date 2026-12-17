@@ -24504,14 +24504,14 @@ mod tests {
                 assert_eq!(headers["x-user-id"], "provider-fixture-user");
                 if let Some(subject) = query.get("subject_id") {
                     assert_eq!(subject, "git:0123456789abcdef0123456789abcdef:Juniper");
-                    assert_eq!(query["limit"], "3");
+                    assert_eq!(query["limit"], "6");
                     return Ok(axum::Json(json!({"items":[
                         {"user_id":"provider-fixture-user","memory_id":"project-note","subject_id":subject,"memory_type":"procedural","content":"Audit migrations in pairs."},
                         {"user_id":"provider-fixture-user","memory_id":"working-note","subject_id":subject,"memory_type":"working","content":"Other session progress"}
                     ],"next_cursor":null})));
                 }
                 assert_eq!(query["memory_type"], "profile");
-                assert_eq!(query["limit"], "5");
+                assert_eq!(query["limit"], "10");
                 match profiles.fetch_add(1, Ordering::Relaxed) {
                     0 => {}
                     1 => return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE),

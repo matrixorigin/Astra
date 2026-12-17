@@ -3024,6 +3024,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn opening_index_filters_before_limiting_without_another_read() {
+        let server = MockServer::start().await;
+        let admission = Arc::default();
+        let git = "git:0123456789abcdef0123456789abcdef:Juniper";
+        let gateway = index_gateway(&server, &admission).with_git_project(Some(git));
+        for crowded in [true, false] {
+            let _pages = Mock::given(method("GET"))
+                .and(path("/v1/memories"))
+                .respond_with(move |req: &wiremock::Request| {
+                    let params = req.url.query_pairs().collect::<std::collections::HashMap<_,_>>();
+                    let profile = params.contains_key("memory_type");
+                    let limit = params["limit"].parse::<usize>().unwrap();
+                    let rows = (0..limit).map(|i| {
+                        let (kind, subject) = match (profile,i) {
+                            (true, 0..5) if crowded => ("profile", Some("project:Elsewhere")),
+                            (true, _) => ("profile", None),
+                            (false, 0..3) if crowded => ("working", Some(git)),
+                            (false, _) => ("semantic", Some(git)),
+                        };
+                        let id = if profile { 100-i } else { 50-i };
+                        json!({"user_id":"memoria-owner","memory_id":format!("{id:032x}"),
+                            "memory_type":kind,"subject_id":subject,"content":format!("{kind} {i}")})
+                    }).collect::<Vec<_>>();
+                    ResponseTemplate::new(200).set_body_json(json!({"items":rows,"next_cursor":null}))
+                }).expect(2).mount_as_scoped(&server).await;
+            let notes = gateway
+                .opening_index(&OpeningMemoryHealth::default(), Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert_eq!(notes.len(), 8);
+            assert_eq!(
+                notes[0].content,
+                if crowded { "profile 5" } else { "profile 0" }
+            );
+            assert_eq!(
+                notes[5].content,
+                if crowded { "semantic 3" } else { "semantic 0" }
+            );
+            assert_eq!(notes[4].profile_cursor, !crowded);
+            assert!(!notes.iter().any(|note| note.memory_type == "working"));
+        }
+        assert_eq!(admission.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn opening_index_backs_off_across_gateways_and_recovers_with_a_fresh_grant() {
         use wiremock::matchers::query_param;
         let server = MockServer::start().await;

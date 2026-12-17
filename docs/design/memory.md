@@ -110,7 +110,9 @@ empty page means there are no matches **on that page**. Older or cross-session
 notes may still be relevant. The model can recall by topic and inspect exact
 IDs. The memory tool leaves trust levels to Memoria. The model cannot
 assign a `trust_tier` to its own writes.
-The model can correct an argument rejection. An unsuccessful check, access
+Reads can run together. Organization admits at most one write per batch so
+the model sees its receipt before another change can be sent. The model
+can correct an argument rejection. An unsuccessful check, access
 denial or unconfirmed write blocks further changes on subsequent rounds.
 Check the receipts before retrying. An earlier confirmed write remains in effect.
 
@@ -142,7 +144,11 @@ changes can add rounds.
 ### Opening hints
 
 On a fresh interactive chat the runtime can read up to five unscoped profile
-excerpts and up to three matching Git project excerpts. The project page
+excerpts and up to three matching Git project excerpts. Each read requests
+up to twice its display limit (ten profiles or six project records), then
+filters before selecting excerpts. This tolerates a full window of excluded
+records without another query. Older notes can still require explicit recall.
+The project page
 requires an exact local Git subject and excludes working notes. The CLI
 derives the subject in the existing branch query, using the repository
 name and a digest of the absolute Git common directory. Linked worktrees
@@ -231,7 +237,8 @@ reads, a continuation cursor must be a 32-digit hexadecimal ID matching
 the final record. Memoria returns IDs in descending order, so each new cursor
 must be strictly smaller than the previous one. An inconsistent page cannot
 offer another page or a deletion action.
-The opening hint mentions continuation only on that entry. Neither path
+Opening hints use the last displayed profile ID for continuation when more
+records are available and that ID is a valid cursor. Neither path
 follows a cursor automatically. For a known topic use typed recall with the
 project and topic in the query, then expand the relevant IDs. Project names
 guide relevance within the account and do not enforce repository isolation. Passing a query to `profile`

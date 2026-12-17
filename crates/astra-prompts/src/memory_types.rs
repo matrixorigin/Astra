@@ -24,7 +24,7 @@ pub const ORGANIZE_MEMORY_GUIDANCE: &str = "For /memory organize, reconcile only
     Expand a truncated note before editing. Update with memory_id, content and reason only. \
     The ID retains the project and type. Preserve unrelated facts in the replacement. \
     Recall only uncovered topics (top_k=3), grouping related facts. Save a missing fact once with its project when known. \
-    Correct rejected arguments when possible. Stop writing after a failed check or an uncertain change.\n\
+    Send one write at a time. Correct rejected arguments when possible. Stop writing after a failed check or an uncertain change.\n\
     Report confirmed changes, no change or incomplete checks in one or two sentences. \
     Match the user’s last conversational language even after tool calls. The command and tool receipts do not set the reply language.";
 

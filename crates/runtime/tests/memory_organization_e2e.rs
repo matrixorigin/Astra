@@ -345,10 +345,8 @@ async fn memory_organization_e2e_distinguishes_rejected_arguments_from_unconfirm
                 }),
         );
         let save = |id: &str, content: &str| {
-            tool(
-                id,
-                json!({"action":"remember","memory_type":"profile","content":content}),
-            )
+            let args = json!({"action":"remember","memory_type":"profile","content":content});
+            json!({"id":id,"type":"function","function":{"name":"memory","arguments":args.to_string()}})
         };
         let mut chat = Chat::new(
             format!("memory-write-{}", uuid::Uuid::new_v4()),
@@ -362,8 +360,11 @@ async fn memory_organization_e2e_distinguishes_rejected_arguments_from_unconfirm
                         "trust_tier":"user-explicit"
                     }),
                 ),
-                save("first", "Use a concise summary."),
-                save("next", "Prefer brief summaries."),
+                response(json!({"role":"assistant","tool_calls":[
+                    save("first", "Use a concise summary."),
+                    save("same-batch", "Prefer brief summaries.")
+                ]})),
+                response(json!({"role":"assistant","tool_calls":[save("next", "Prefer brief summaries.")]})),
                 answer(if expected_writes == 1 {
                     "The save could not be confirmed."
                 } else {
@@ -391,9 +392,14 @@ async fn memory_organization_e2e_distinguishes_rejected_arguments_from_unconfirm
         let requests = chat.gateway.requests.lock().await;
         assert_eq!(requests.len(), 4);
         assert!(!requests[0].body["tools"].to_string().contains("trust_tier"));
-        for (i, marker) in [(1, "trust_tier"), (2, first_receipt), (3, next_receipt)] {
+        for (i, id, marker) in [
+            (1, "unsupported", "trust_tier"),
+            (2, "first", first_receipt),
+            (2, "same-batch", "not sent"),
+            (3, "next", next_receipt),
+        ] {
             let messages = requests[i].body["messages"].as_array().unwrap();
-            let receipt = messages.iter().rev().find(|m| m["role"] == "tool").unwrap();
+            let receipt = messages.iter().find(|m| m["tool_call_id"] == id).unwrap();
             assert!(
                 receipt.to_string().contains(marker),
                 "missing {marker} at {i}: {receipt}"
