@@ -347,10 +347,9 @@ pub(crate) fn text_with_link_destinations(text: &str) -> String {
     if !contains_link_marker(text) {
         return text.to_string();
     }
-    // Markdown inline styles produce several spans for one logical link, each
-    // with its own open/close flags. Only the final marker for a token ends that
-    // link; adjacent independent links still have different tokens even when
-    // their URI is identical.
+    // Inline styles and table wrapping can split a logical link into many
+    // fragments. Different table columns can also interleave their tokens, so
+    // destination insertion must not depend on a single contiguous active link.
     let mut last_marker_starts = HashMap::new();
     let mut scan = 0;
     while scan < text.len() {
@@ -363,49 +362,45 @@ pub(crate) fn text_with_link_destinations(text: &str) -> String {
 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    // (token, registered URI, visible label accumulated across lines/spans)
-    let mut active: Option<(u64, Option<String>, String)> = None;
+    // Each token owns its destination and visible label until its final marker.
+    let mut active: HashMap<u64, (Option<String>, String)> = HashMap::new();
+    let mut previous_token = None;
     while cursor < text.len() {
         let tail = &text[cursor..];
         let Some((range, marker)) = parse_link_marker_payload(tail) else {
-            let visible = strip_link_markers(tail);
-            if let Some((_, _, label)) = active.as_mut() {
-                label.push_str(visible.as_ref());
-            }
-            out.push_str(visible.as_ref());
+            out.push_str(strip_link_markers(tail).as_ref());
             break;
         };
         let marker_start = cursor + range.start;
         let before = strip_link_markers(&tail[..range.start]);
-        if active
-            .as_ref()
-            .is_some_and(|(token, _, _)| *token != marker.token)
-        {
-            append_link_destination(&mut out, &mut active);
-        }
-        if let Some((_, _, label)) = active.as_mut() {
+        let label = &mut active
+            .entry(marker.token)
+            .or_insert_with(|| (link_uri(marker.token), String::new()))
+            .1;
+        if previous_token == Some(marker.token) {
+            // Contiguous markers belong to one label, including unmarked spaces.
             label.push_str(before.as_ref());
         } else {
+            // When table columns interleave tokens, only the grapheme immediately
+            // before this marker belongs to it; the rest belongs to other cells.
             let grapheme =
                 unicode_segmentation::UnicodeSegmentation::graphemes(before.as_ref(), true)
                     .next_back()
                     .unwrap_or("");
-            active = Some((marker.token, link_uri(marker.token), grapheme.to_string()));
+            label.push_str(grapheme);
         }
         out.push_str(before.as_ref());
         cursor += range.end;
-        if marker.close && last_marker_starts.get(&marker.token) == Some(&marker_start) {
-            append_link_destination(&mut out, &mut active);
+        if last_marker_starts.get(&marker.token) == Some(&marker_start) {
+            append_link_destination(&mut out, active.remove(&marker.token));
         }
+        previous_token = Some(marker.token);
     }
-    // A bounded live preview can end before the closing marker. Export the
-    // destination once rather than silently losing it with the private marker.
-    append_link_destination(&mut out, &mut active);
     out
 }
 
-fn append_link_destination(out: &mut String, active: &mut Option<(u64, Option<String>, String)>) {
-    let Some((_, Some(uri), label)) = active.take() else {
+fn append_link_destination(out: &mut String, link: Option<(Option<String>, String)>) {
+    let Some((Some(uri), label)) = link else {
         return;
     };
     if label != uri {

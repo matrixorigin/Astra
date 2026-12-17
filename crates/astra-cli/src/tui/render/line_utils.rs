@@ -43,6 +43,167 @@ fn skip_string_escape(chars: &mut Peekable<Chars<'_>>, allow_bel: bool) -> Optio
     None
 }
 
+#[derive(Debug, Clone, Copy)]
+enum TerminalControlState {
+    Escape,
+    Csi,
+    String { allow_bel: bool, st_escape: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OpenTerminalControl {
+    start: usize,
+    state: TerminalControlState,
+}
+
+/// Incremental terminal-control parser state for growing model output.
+/// Complete ranges are ordered and non-overlapping, so suffix lookup stays
+/// logarithmic even when a long sequence is followed by later short ones.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TerminalControlTracker {
+    processed: usize,
+    open: Option<OpenTerminalControl>,
+    complete: Vec<std::ops::Range<usize>>,
+}
+
+impl TerminalControlTracker {
+    pub(crate) fn new(text: &str) -> Self {
+        let mut tracker = Self::default();
+        tracker.push_delta(text);
+        tracker
+    }
+
+    pub(crate) fn push_delta(&mut self, delta: &str) {
+        let base = self.processed;
+        for (offset, ch) in delta.char_indices() {
+            let start = base + offset;
+            self.advance(ch, start, start + ch.len_utf8());
+        }
+        self.processed += delta.len();
+    }
+
+    /// Return a bounded UTF-8 suffix without starting inside a known control
+    /// sequence. `source_offset` maps a subslice back to the tracked stream.
+    pub(crate) fn tail_window<'a>(
+        &self,
+        source: &'a str,
+        source_offset: usize,
+        maximum_bytes: usize,
+    ) -> (&'a str, bool) {
+        if source.len() <= maximum_bytes {
+            return (source, false);
+        }
+        let mut start = source.len().saturating_sub(maximum_bytes);
+        while !source.is_char_boundary(start) {
+            start += 1;
+        }
+        let position = source_offset.saturating_add(start);
+        let complete_index = self.complete.partition_point(|range| range.end <= position);
+        let crossing = self
+            .complete
+            .get(complete_index)
+            .filter(|range| range.start <= position)
+            .cloned()
+            .or_else(|| {
+                self.open.and_then(|open| {
+                    let range = open.start..self.processed;
+                    range.contains(&position).then_some(range)
+                })
+            });
+        if let Some(range) = crossing {
+            // Skip the hidden payload instead of scanning it again. The suffix
+            // can be shorter than the byte budget; the preview notice already
+            // explains that earlier content was omitted.
+            start = range.end.saturating_sub(source_offset).min(source.len());
+            while start < source.len() && !source.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+        (&source[start..], true)
+    }
+
+    fn advance(&mut self, ch: char, start: usize, end: usize) {
+        let Some(open) = self.open else {
+            self.start_control(ch, start);
+            return;
+        };
+        match open.state {
+            TerminalControlState::Escape => match ch {
+                '[' => self.set_open(open.start, TerminalControlState::Csi),
+                ']' => self.set_open(
+                    open.start,
+                    TerminalControlState::String {
+                        allow_bel: true,
+                        st_escape: false,
+                    },
+                ),
+                'P' | 'X' | '^' | '_' => self.set_open(
+                    open.start,
+                    TerminalControlState::String {
+                        allow_bel: false,
+                        st_escape: false,
+                    },
+                ),
+                '@'..='_' => self.complete(open.start, end),
+                _ => {
+                    self.open = None;
+                    self.start_control(ch, start);
+                }
+            },
+            TerminalControlState::Csi => {
+                if ('@'..='~').contains(&ch) {
+                    self.complete(open.start, end);
+                }
+            }
+            TerminalControlState::String {
+                allow_bel,
+                st_escape,
+            } => {
+                if (st_escape && ch == '\\') || (allow_bel && ch == '\x07') || ch == '\u{009c}' {
+                    self.complete(open.start, end);
+                } else if ch == '\n' {
+                    // Newline is visible and ends our defensive string scan.
+                    self.complete(open.start, start);
+                } else {
+                    self.set_open(
+                        open.start,
+                        TerminalControlState::String {
+                            allow_bel,
+                            st_escape: ch == '\x1b',
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn start_control(&mut self, ch: char, start: usize) {
+        let state = match ch {
+            '\x1b' => TerminalControlState::Escape,
+            '\u{009b}' => TerminalControlState::Csi,
+            '\u{009d}' => TerminalControlState::String {
+                allow_bel: true,
+                st_escape: false,
+            },
+            '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}' => TerminalControlState::String {
+                allow_bel: false,
+                st_escape: false,
+            },
+            _ => return,
+        };
+        self.set_open(start, state);
+    }
+
+    fn set_open(&mut self, start: usize, state: TerminalControlState) {
+        self.open = Some(OpenTerminalControl { start, state });
+    }
+
+    fn complete(&mut self, start: usize, end: usize) {
+        self.complete.push(start..end);
+        self.open = None;
+    }
+}
+
 pub(crate) fn sanitize_terminal_text(text: &str) -> Cow<'_, str> {
     let sanitized = sanitize_terminal_controls(text);
     if !crate::cli::terminal_hyperlinks::contains_link_marker(sanitized.as_ref()) {
@@ -607,6 +768,19 @@ mod tests {
         assert!(tail.ends_with(&suffix));
         assert_eq!(tail.len(), maximum);
         assert!(!tail.contains('p'));
+    }
+
+    #[test]
+    fn terminal_control_tracker_skips_a_long_sequence_split_across_deltas() {
+        let source = format!("before\x1b]52;c;{}\x1b\\after", "X".repeat(20_000));
+        let mut tracker = super::TerminalControlTracker::default();
+        for chunk in source.as_bytes().chunks(7) {
+            tracker.push_delta(std::str::from_utf8(chunk).expect("ASCII chunks"));
+        }
+        let (tail, truncated) = tracker.tail_window(&source, 0, 8192);
+        assert!(truncated);
+        assert_eq!(tail, "after");
+        assert_eq!(sanitize_terminal_text(tail), "after");
     }
 
     #[test]
