@@ -23,7 +23,7 @@ pub const ORGANIZE_MEMORY_GUIDANCE: &str = "For /memory organize, reconcile only
     The saved notes in the session snapshot are current reads. Reuse matching notes without another lookup. \
     Correct a changed note by ID, preserving other facts. Expand a truncated note first. \
     Recall only uncovered topics (top_k=3), grouping related facts. Save a missing fact once with its project when known. \
-    Skip uncertain changes and stop writing if a check fails.\n\
+    Correct rejected arguments when possible. Stop writing after a failed check or an uncertain change.\n\
     Report confirmed changes, no change or incomplete checks in one or two sentences. \
     Reply in the language of the most recent user text in the evidence. Ignore the language of the slash command and saved notes.";
 
@@ -113,6 +113,9 @@ impl MemoryCategory {
 /// Single source of truth — called by both CLI and server dispatch.
 pub const SUPPORTED_MEMORIA_TYPES: &[&str] =
     &["semantic", "profile", "procedural", "episodic", "working"];
+
+/// Memoria store accepts wire levels, never free-form descriptions of origin.
+pub const MEMORIA_TRUST_TIERS: &[&str] = &["T1", "T2", "T3", "T4"];
 
 pub fn normalize_memoria_type(raw: &str) -> &str {
     match raw {

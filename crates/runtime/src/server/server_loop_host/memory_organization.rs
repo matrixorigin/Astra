@@ -50,6 +50,7 @@ impl ServerAgenticLoopHost {
                 "signal",
                 "context",
                 "agent_type",
+                "trust_tier",
             ] {
                 props.remove(name);
             }
@@ -308,13 +309,27 @@ pub(super) fn incomplete(records: &[ToolCallRecord]) -> bool {
         .iter()
         .filter(|record| record.name == "memory")
         .any(|record| {
-            record.outcome_is_unknown()
-                || (record.was_executed()
-                    && (!record.ok
-                        || observation(record).is_none_or(|value| {
-                            !astra_memoria::usable_read(&value)
-                                || !value["astra_memory_reconciliation"].is_null()
-                        })))
+            if record.outcome_is_unknown() {
+                return true;
+            }
+            if !record.was_executed() {
+                return false;
+            }
+            let Some(value) = observation(record) else {
+                return true;
+            };
+            if !record.ok {
+                // The exact failed action and the gateway's structured error
+                // must agree. A failed read or a lost result still blocks writes.
+                let args = record
+                    .authoritative_args_full()
+                    .and_then(|args| serde_json::from_str::<Value>(args).ok());
+                return record.execution_succeeded()
+                    || args.is_none_or(|args| {
+                        !astra_tools::memoria::memory_write_arguments_rejected(&args, &value)
+                    });
+            }
+            !astra_memoria::usable_read(&value) || !value["astra_memory_reconciliation"].is_null()
         })
 }
 
@@ -404,7 +419,20 @@ mod tests {
             "update",
             record(json!([{"memory_id":"m","content":"preview…","truncated":true}]))
         ));
+        let rejected = |action: &str, status: u16| ToolCallRecord {
+            ok: false,
+            runtime_args_full: Some(json!({"action":action}).to_string()),
+            ..record(json!({"error":{"code":"memory_request_rejected",
+                "operation":"remember","http_status":status}}))
+        };
+        assert!(check("remember", rejected("remember", 422)));
         for uncertain in [
+            rejected("remember", 403),
+            rejected("recall", 422),
+            ToolCallRecord {
+                execution_ok: Some(true),
+                ..rejected("remember", 422)
+            },
             record(json!({"status":"accepted"})),
             record(json!({"items":[],"astra_memory_reconciliation":{"status":"partial"}})),
             ToolCallRecord {

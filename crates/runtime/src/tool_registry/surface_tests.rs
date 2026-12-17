@@ -1052,7 +1052,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     let advanced_memory = json!({
         "action": "remember",
         "content": "durable preference",
-        "trust_tier": "durable",
+        "trust_tier": "T2",
     });
     assert!(
         astra_tools::schemas::validate_tool_arguments_against_schema(

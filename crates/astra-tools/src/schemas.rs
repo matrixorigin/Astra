@@ -1234,18 +1234,22 @@ pub fn validate_tool_arguments_against_schema(
             validate_invocation_fields(args, parameter_schema, parameters, arguments, action, true);
     }
 
+    // A bad argument must reach the model as a pre-dispatch rejection, never
+    // as an executed operation with an uncertain result. Share the gateway's
+    // validation of action-specific fields (including update and forget).
     if issues.is_empty()
         && tool_name == "memory"
-        && let Err(message) = match action {
-            Some("forget") => crate::memory_tool_contract::forget_target(args).map(|_| ()),
-            Some("update") => crate::memory_tool_contract::correction_target(args).map(|_| ()),
-            _ => Ok(()),
-        }
+        && let Some(action) = action
+        && let Some(error) =
+            crate::memoria::MemoriaToolGateway::validate_before_side_effects(action, args)
     {
         issues.push(ValidationIssue::new(
             ValidationCode::ActionFields,
             &[],
-            message.into(),
+            error["error"]
+                .as_str()
+                .unwrap_or("Invalid memory arguments.")
+                .into(),
         ));
     }
     if issues.is_empty() {
@@ -2603,7 +2607,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                             "maximum": 1.0,
                             "description": "Remember only. Salience metadata, not confidence or rank."
                         },
-                        "trust_tier": {"type": "string"},
+                        "trust_tier": {"type": "string", "enum": astra_prompts::memory_types::MEMORIA_TRUST_TIERS},
                         "tags": {"type": "array", "items": {"type": "string"}, "description":"Remember metadata only."},
                         "reason": {"type": "string", "description": "Required for update and forget."},
                         "level": {

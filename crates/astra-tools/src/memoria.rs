@@ -735,6 +735,19 @@ fn missing_memory(op: &str, id: &str) -> Value {
     }})
 }
 
+/// A rejected argument is safe to correct. Authentication failures and
+/// ambiguous write outcomes can never authorize another write.
+pub fn memory_write_arguments_rejected(args: &Value, receipt: &Value) -> bool {
+    let error = &receipt["error"];
+    matches!(args["action"].as_str(), Some("remember" | "update"))
+        && error["operation"] == args["action"]
+        && matches!(error["http_status"].as_u64(), Some(400 | 413 | 422))
+        && matches!(
+            error["code"].as_str(),
+            Some("memory_request_rejected" | "memory_content_too_large")
+        )
+}
+
 fn format_memory_http_error(
     op: &str,
     args: &Value,
@@ -2142,6 +2155,14 @@ impl MemoriaToolGateway {
     /// Entry points with a longer-lived circuit should run this first so an
     /// open circuit cannot hide a deterministic, actionable request error.
     pub fn validate_before_side_effects(op: &str, args: &Value) -> Option<Value> {
+        if let Some(tier) = args.get("trust_tier")
+            && (op != "remember"
+                || !tier.as_str().is_some_and(|tier| {
+                    astra_prompts::memory_types::MEMORIA_TRUST_TIERS.contains(&tier)
+                }))
+        {
+            return Some(json!({"error":"Omit trust_tier or use T1, T2, T3 or T4 with remember."}));
+        }
         if let Some(project) = args.get("project")
             && (!matches!(op, "remember" | "recall")
                 || !project.as_str().is_some_and(valid_project))
@@ -4505,6 +4526,30 @@ mod tests {
     async fn invalid_memory_requests_never_reach_the_backend_or_create_snapshots() {
         let server = MockServer::start().await;
         let client = MemoriaToolGateway::new(Some(server.uri()), Some("token".to_string()));
+        for tier in ["T1", "T2", "T3", "T4", "durable", "user-explicit", "T5"] {
+            let args =
+                json!({"action":"remember","content":"Prefer brief summaries.","trust_tier":tier});
+            let valid = matches!(tier, "T1" | "T2" | "T3" | "T4");
+            assert_eq!(
+                crate::schemas::validate_tool_arguments("memory", &args).is_ok(),
+                valid
+            );
+            if valid {
+                let (_, payload, _) = MemoriaToolGateway::build_cloud_proxy_request(
+                    "http://proxy",
+                    "remember",
+                    &args,
+                )
+                .unwrap();
+                assert_eq!(payload["trust_tier"], tier);
+            } else {
+                assert!(client.call("remember", &args).await.contains("trust_tier"));
+            }
+        }
+        let scope_on_store = json!({"action":"remember","content":"Keep this.","scope":"session"});
+        let rejection = crate::schemas::validate_tool_arguments("memory", &scope_on_store)
+            .expect_err("recall-only fields must be rejected before dispatch");
+        assert!(rejection.to_string().contains("scope filters recall"));
         for extra in [
             json!({"query":"style"}),
             json!({"scope":"session"}),

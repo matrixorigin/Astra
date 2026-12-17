@@ -108,9 +108,11 @@ a three-second budget including authorization. A timeout, denial, unavailable
 service or invalid page stops the command before the model can write. A valid
 empty page means there are no matches **on that page**. Older or cross-session
 notes may still be relevant. The model can recall by topic and inspect exact
-IDs. A failed or unconfirmed memory operation prevents further changes on
-subsequent rounds. Check the receipts before retrying. An earlier confirmed
-write remains in effect.
+IDs. The command uses Memoria's default trust level. The full tool accepts
+only `T1` through `T4` as explicit `trust_tier` values for remember.
+The model can correct an argument rejection. An unsuccessful check, access
+denial or unconfirmed write blocks further changes on subsequent rounds.
+Check the receipts before retrying. An earlier confirmed write remains in effect.
 
 The model receives a bounded history view for this request. It includes up to
 6,000 characters of recent human input, 2,400 of assistant replies, 2,400 of

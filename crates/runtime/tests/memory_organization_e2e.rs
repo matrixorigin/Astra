@@ -294,61 +294,99 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
 }
 
 #[tokio::test]
-async fn memory_organization_e2e_reports_an_unconfirmed_write_and_stops_follow_up_mutations() {
-    let writes = Arc::new(AtomicUsize::new(0));
-    let db = axum::Router::new().route(
-        "/v1/memories",
-        axum::routing::get(|| async { axum::Json(json!({"items":[],"next_cursor":null})) }).post({
-            let writes = writes.clone();
-            move || async move {
-                writes.fetch_add(1, Ordering::Relaxed);
-                (
-                    axum::http::StatusCode::ACCEPTED,
-                    axum::Json(json!({"status":"accepted"})),
-                )
-            }
-        }),
-    );
-    let store = |id: &str, content: &str| {
-        tool(
-            id,
-            json!({
-                "action":"remember","memory_type":"profile","content":content
-            }),
+async fn memory_organization_e2e_distinguishes_rejected_arguments_from_unconfirmed_writes() {
+    use axum::http::StatusCode;
+    for (status, first_receipt, next_receipt, expected_writes) in [
+        (StatusCode::ACCEPTED, "accepted", "unconfirmed", 1),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "memory_request_rejected",
+            "saved-correction",
+            2,
+        ),
+    ] {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let db = axum::Router::new().route(
+            "/v1/memories",
+            axum::routing::get(|| async { axum::Json(json!({"items":[],"next_cursor":null})) })
+                .post({
+                    let writes = writes.clone();
+                    move |axum::Json(body): axum::Json<Value>| async move {
+                        assert!(body.get("trust_tier").is_none());
+                        if writes.fetch_add(1, Ordering::Relaxed) == 0 {
+                            (
+                                status,
+                                axum::Json(if status == StatusCode::ACCEPTED {
+                                    json!({"status":"accepted"})
+                                } else {
+                                    json!({"detail":"private backend detail"})
+                                }),
+                            )
+                        } else {
+                            assert_eq!(body["content"], "Prefer brief summaries.");
+                            (
+                                StatusCode::OK,
+                                axum::Json(json!({"memory_id":"saved-correction"})),
+                            )
+                        }
+                    }
+                }),
+        );
+        let save = |id: &str, content: &str| {
+            tool(
+                id,
+                json!({"action":"remember","memory_type":"profile","content":content}),
+            )
+        };
+        let mut chat = Chat::new(
+            format!("memory-write-{}", uuid::Uuid::new_v4()),
+            db,
+            vec![
+                tool(
+                    "unsupported",
+                    json!({
+                        "action":"remember",
+                        "content":"Use brief summaries.",
+                        "trust_tier":"user-explicit"
+                    }),
+                ),
+                save("first", "Use a concise summary."),
+                save("next", "Prefer brief summaries."),
+                answer(if expected_writes == 1 {
+                    "The save could not be confirmed."
+                } else {
+                    "Saved."
+                }),
+            ],
         )
-    };
-    let mut chat = Chat::new(
-        format!("memory-pending-{}", uuid::Uuid::new_v4()),
-        db,
-        vec![
-            store("first", "Use a concise summary."),
-            store("blind-retry", "Prefer brief summaries."),
-            answer("The save could not be confirmed."),
-        ],
-    )
-    .await;
-    chat.history
-        .push(json!({"role":"user","content":"I always prefer brief summaries."}));
-    let events = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
-    chat.assert_complete();
-    assert_eq!(writes.load(Ordering::Relaxed), 1);
-    assert!(events.iter().any(|event| {
-        event["type"] == "warning"
-            && event["code"] == "memory_organization_incomplete"
-            && event["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("/memory") && !m.contains("summaries"))
-    }));
-    let requests = chat.gateway.requests.lock().await;
-    assert_eq!(requests.len(), 3);
-    assert!(
-        requests[1].body["messages"]
-            .to_string()
-            .contains("accepted")
-    );
-    assert!(
-        requests[2].body["messages"]
-            .to_string()
-            .contains("unconfirmed")
-    );
+        .await;
+        chat.history
+            .push(json!({"role":"user","content":"I always prefer brief summaries."}));
+        let events = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+        chat.assert_complete();
+        assert_eq!(writes.load(Ordering::Relaxed), expected_writes);
+        let warning = events.iter().find(|event| {
+            event["type"] == "warning" && event["code"] == "memory_organization_incomplete"
+        });
+        assert_eq!(warning.is_some(), expected_writes == 1);
+        if let Some(event) = warning {
+            assert!(
+                event["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("/memory") && !m.contains("summaries"))
+            );
+        }
+        let requests = chat.gateway.requests.lock().await;
+        assert_eq!(requests.len(), 4);
+        assert!(!requests[0].body["tools"].to_string().contains("trust_tier"));
+        for (i, marker) in [(1, "trust_tier"), (2, first_receipt), (3, next_receipt)] {
+            let messages = requests[i].body["messages"].as_array().unwrap();
+            let receipt = messages.iter().rev().find(|m| m["role"] == "tool").unwrap();
+            assert!(
+                receipt.to_string().contains(marker),
+                "missing {marker} at {i}: {receipt}"
+            );
+            assert!(!receipt.to_string().contains("private backend detail"));
+        }
+    }
 }
