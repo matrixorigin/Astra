@@ -95,14 +95,17 @@ save or lookup can return its receipt on the next model request without a
 separate tool discovery round. No call is required on ordinary turns.
 Direct saves accept content, memory type and project. Use `profile` for
 preferences, `semantic` for lasting facts and `working` for session notes.
-Use `scope=session` only to filter a lookup.
+Only `recall` accepts `scope=session` or `view`. Use `cursor` for `profile`
+pagination and `level` for `expand` depth on the full contract.
 The same compact tool definition stays visible after an empty or unavailable
 opening read. It grants no additional read or write permissions. A server
 without a memory binding offers neither the direct tool nor its full contract.
 Checking the binding makes no network or authorization request.
 
 For edits, deletion or advanced fields, select the full `memory` contract with
-`tool_search` and use `invoke_tool`. An explicit `-memory` in
+`tool_search`. When a lookup is needed, the model can request it in the same
+batch as selection. Inspect the results before applying the change with
+`invoke_tool`. Selection and snapshot checks still apply. An explicit `-memory` in
 `tool_surface.pinned_tools` defers the entire tool. In that case the catalog
 includes a short cue if space permits. Disabling memory removes the tool from
 both paths.

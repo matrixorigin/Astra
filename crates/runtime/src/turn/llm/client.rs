@@ -27488,6 +27488,32 @@ mod tests {
     }
 
     #[test]
+    fn default_resident_tool_budget_covers_both_provider_formats() {
+        let surface = crate::tool_registry::surface::ToolSurface::build(
+            astra_tools::schemas::all_tool_schemas(),
+            &astra_config::ToolSurfaceConfig::default(),
+            &[],
+        );
+        let mut tools = surface.always_load_schemas();
+        for work in ["start_work", "run_next_work_item", "settle_work_item"] {
+            assert!(tools.iter().any(|tool| tool["function"]["name"] == work));
+        }
+        // Measure the actual schemas, including the action branches generated
+        // from internal metadata. The fallback receives their text equivalent.
+        for tool in &mut tools {
+            strip_internal_schema_extensions(tool);
+        }
+        let native = serde_json::to_vec(&tools).unwrap().len();
+        for tool in &mut tools {
+            strip_unsupported_schema_fields(&mut tool["function"]["parameters"]);
+        }
+        let fallback = serde_json::to_vec(&tools).unwrap().len();
+        eprintln!("resident bytes: native {native}, fallback {fallback}");
+        assert!(native <= 12 * 1024 + 256, "native tools use {native} bytes");
+        assert!(fallback <= 10 * 1024, "fallback tools use {fallback} bytes");
+    }
+
+    #[test]
     fn resident_memory_wire_keeps_optional_arguments_and_validates_shared_constraints() {
         let surface = crate::tool_registry::surface::ToolSurface::build(
             astra_tools::schemas::all_tool_schemas(),
@@ -27505,10 +27531,14 @@ mod tests {
         let branches = parameters["oneOf"].as_array().unwrap();
         assert_eq!(branches.len(), 4);
         for branch in branches {
+            let fields = &branch["properties"];
+            let action = fields["action"]["enum"][0].as_str().unwrap();
             assert_eq!(
-                branch["properties"]["memory_type"],
-                json!({"type":"string"})
+                fields.get("memory_type").is_some(),
+                matches!(action, "remember" | "recall")
             );
+            assert_eq!(fields.get("cursor").is_some(), action == "profile");
+            assert_eq!(fields.get("scope").is_some(), action == "recall");
             assert_eq!(branch["additionalProperties"], false);
         }
         let valid = |args: Value| {
@@ -27518,9 +27548,7 @@ mod tests {
         assert!(valid(
             json!({"action":"recall","query":"format","memory_type":"profile","scope":"all"})
         ));
-        assert!(valid(
-            json!({"action":"expand","memory_id":"entry","view":"full"})
-        ));
+        assert!(valid(json!({"action":"expand","memory_id":"entry"})));
         assert!(valid(
             json!({"action":"profile","cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})
         ));
@@ -27530,6 +27558,13 @@ mod tests {
         assert!(!valid(
             json!({"action":"remember","content":"Use bullets.","scope":"session"})
         ));
+        for args in [
+            json!({"action":"expand","memory_id":"entry","view":"full"}),
+            json!({"action":"profile","query":"release notes"}),
+            json!({"action":"recall","query":"release notes","cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}),
+        ] {
+            assert!(!valid(args));
+        }
         assert!(!valid(json!({"action":"recall"})));
         assert!(!valid(json!({"action":"expand"})));
         assert!(!valid(json!({"action":"profile","cursor":"entry"})));

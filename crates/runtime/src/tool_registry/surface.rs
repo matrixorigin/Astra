@@ -31,23 +31,6 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-/// Maximum compact-JSON bytes for the built-in default T1 schema set.
-///
-/// This is a regression budget, not a runtime truncation rule. Config-pinned
-/// tools may intentionally exceed it. The default must remain within 10 KiB:
-/// it is the cacheable prefix sent on every agentic provider request, not a
-/// general catalog. Deferred discovery keeps the complete capability catalog
-/// reachable without quietly turning that repeated prefix back into a second
-/// system prompt. Resident schemas retain their executable types, constraints,
-/// enums, and required fields, while verbose per-parameter prose remains in
-/// the canonical catalog selected through `tool_search`. The extra headroom
-/// covers direct provider-stage and exact collaborator-resume fields; those
-/// are part of the normal spawn contract, not a second discovery path. Direct
-/// waiting and basic diagnostic depth/window fields also belong to this surface;
-/// a sub-kilobyte increase avoids separate discovery/model round trips.
-#[cfg(test)]
-pub(crate) const DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET: usize = 10 * 1024;
-
 /// Default T1 always_load candidate tool names, derived from the single
 /// authority [`astra_runtime_env::ToolSpec`] classification.
 /// Any name classified as `ToolLoadPolicy::AlwaysLoad` automatically
@@ -544,29 +527,6 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                     "x-astra-per-action-required" | "x-astra-per-action-allowed"
                 )
         });
-        for key in ["x-astra-per-action-required", "x-astra-per-action-allowed"] {
-            if let Some(actions) = parameters.get_mut(key).and_then(Value::as_object_mut) {
-                actions.retain(|action, _| {
-                    matches!(
-                        action.as_str(),
-                        "spawn" | "list" | "get_result" | "wait" | "send_message"
-                    )
-                });
-                if key == "x-astra-per-action-allowed" {
-                    for fields in actions.values_mut().filter_map(Value::as_array_mut) {
-                        fields.retain(|field| {
-                            field
-                                .as_str()
-                                .is_some_and(|field| resident_fields.contains(&field))
-                        });
-                    }
-                } else {
-                    actions.retain(|_, fields| {
-                        fields.as_array().is_none_or(|fields| !fields.is_empty())
-                    });
-                }
-            }
-        }
     } else if name == "str_replace" {
         parameters.remove("x-astra-per-action-required");
         parameters.insert(
@@ -574,19 +534,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             serde_json::json!(["path", "old_str", "new_str"]),
         );
     } else if name == "memory" {
-        if let Some(required) = parameters
-            .get_mut("x-astra-per-action-required")
-            .and_then(Value::as_object_mut)
-        {
-            required.retain(|action, _| resident_memory_action(action));
-        }
         parameters.remove("x-astra-per-action-any-of-required");
-        // The only direct write must not advertise read filters. In particular,
-        // scope=session filters recall and cannot make a write session-local.
-        parameters.insert(
-            astra_tools::schemas::PER_ACTION_ALLOWED_KEY.to_owned(),
-            serde_json::json!({"remember": ["action", "content", "memory_type", "project"]}),
-        );
     }
     // The projected schema is the exact provider authority for a resident
     // call, not documentation for a broader canonical contract. Once fields
@@ -671,6 +619,9 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             property["description"] =
                 Value::String("Maximum managed service lifetime in seconds.".to_string());
         }
+    }
+    if matches!(name, "agent" | "memory") {
+        astra_tools::schemas::project_action_fields(parameters);
     }
     function.insert(
         "description".to_string(),

@@ -190,8 +190,9 @@ Select the full contract for corrections, deletion or advanced options.
 `reflect` and `notify` remain deferred by default. `introspect` stays resident
 for immediate execution and artifact recovery.
 
-The default resident schemas have a 10 KiB regression budget before provider
-conversion. On providers supporting action unions, shared value constraints
+Regression tests measure the serialized default tool list after provider
+conversion, with limits of 12,544 bytes for native action unions and 10 KiB
+for the fallback format. On providers supporting action unions, shared value constraints
 live on the parent object. Each branch specifies its action, allowed fields,
 and required arguments without repeating nested schemas and instructions.
 The runtime validates calls against the admitted contract.

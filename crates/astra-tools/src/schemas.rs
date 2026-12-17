@@ -69,6 +69,35 @@ pub fn project_action_discovery_summary(
     }
 }
 
+/// Keep the action metadata in sync when a tool surface narrows the catalog.
+/// Never remove a requirement just because its field is unavailable.
+pub fn project_action_fields(parameters: &mut Map<String, Value>) {
+    let Some(properties) = parameters.remove("properties") else {
+        return;
+    };
+    if let Some(actions) = properties.pointer("/action/enum").and_then(Value::as_array) {
+        for key in [
+            PER_ACTION_ALLOWED_KEY,
+            PER_ACTION_REQUIRED_KEY,
+            PER_ACTION_ANY_OF_REQUIRED_KEY,
+        ] {
+            if let Some(table) = parameters.get_mut(key).and_then(Value::as_object_mut) {
+                table.retain(|action, _| actions.iter().any(|a| a == action));
+                if key == PER_ACTION_ALLOWED_KEY {
+                    for fields in table.values_mut().filter_map(Value::as_array_mut) {
+                        fields.retain(|field| {
+                            field
+                                .as_str()
+                                .is_some_and(|name| properties.get(name).is_some())
+                        });
+                    }
+                }
+            }
+        }
+    }
+    parameters.insert("properties".into(), properties);
+}
+
 /// Render the producer-declared conditional argument contract in a compact,
 /// provider-neutral form.
 ///
@@ -1237,12 +1266,16 @@ pub fn validate_tool_arguments_against_schema(
     // A bad argument must reach the model as a pre-dispatch rejection, never
     // as an executed operation with an uncertain result. Share the gateway's
     // validation of action-specific fields (including update and forget).
-    if issues.is_empty()
-        && tool_name == "memory"
+    if tool_name == "memory"
+        && issues
+            .iter()
+            .all(|issue| issue.code == ValidationCode::ActionFields)
         && let Some(action) = action
         && let Some(error) =
             crate::memoria::MemoriaToolGateway::validate_before_side_effects(action, args)
     {
+        // Prefer the gateway's actionable explanation over a generic field list.
+        issues.clear();
         issues.push(ValidationIssue::new(
             ValidationCode::ActionFields,
             &[],
@@ -2564,20 +2597,20 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "action": {
                             "type": "string",
                             "enum": crate::memory_tool_contract::MEMORY_ACTIONS,
-                            "description": "Use query for recall. Expand by ID. Update takes only memory_id, content and reason. Confirm completed writes only."
+                            "description": "Confirm only completed writes."
                         },
-                        "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
+                        "content": {"type": "string", "description": "Preserve other facts on update."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
-                            "description":"Exact project name for remember or recall. Use the Git root name for this repository. Include the name in saved content."},
-                        "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
-                        "memory_id": {"type": "string", "description": "Latest returned ID. Updates may change it."},
+                            "description":"Include the Git root name in saved text."},
+                        "cursor": {"type":"string", "description":"Copy next_cursor."},
+                        "memory_id": {"type": "string", "description": "Use latest ID."},
                         "memory_ids": {
                             "type": "array",
                             "minItems": 1,
                             "maxItems": astra_memoria::MAX_EXACT_PURGE_IDS,
                             "items": {"type": "string"},
-                            "description": "Exact IDs from one shown selection."
+                            "description": "One shown selection."
                         },
                         "selection_id": {
                             "type": "string",
@@ -2586,33 +2619,30 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "memory_type": {
                             "type": "string",
                             "enum": astra_prompts::memory_types::SUPPORTED_MEMORIA_TYPES,
-                            "description": MEMORY_TYPE,
+                            "description": "profile=prefs, semantic=facts, working=session",
                             "x-astra-discovery-summary": MEMORY_TYPE
                         },
                         "top_k": {"type": "integer", "minimum": 1, "maximum": astra_memoria::MAX_STRICT_RECALL_RESULTS},
                         "scope": {
                             "type": "string",
                             "enum": ["all","session"],
-                            "description": MEMORY_SCOPE,
                             "x-astra-discovery-summary": MEMORY_SCOPE
                         },
                         "view": {
                             "type": "string",
-                            "enum": ["compact","overview","full"],
-                            "description": "Recall defaults to overview."
+                            "enum": ["compact","overview","full"]
                         },
                         "importance": {
                             "type": "number",
                             "minimum": 0.0,
                             "maximum": 1.0,
-                            "description": "Remember only. Salience metadata, not confidence or rank."
+                            "description": "Salience, not confidence."
                         },
-                        "tags": {"type": "array", "items": {"type": "string"}, "description":"Remember metadata only."},
-                        "reason": {"type": "string", "description": "Required for update and forget."},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "reason": {"type": "string"},
                         "level": {
                             "type": "string",
-                            "enum": ["abstract","overview","detail","linked"],
-                            "description": "expand depth."
+                            "enum": ["abstract","overview","detail","linked"]
                         },
                         "signal": {
                             "type": "string",
@@ -2626,6 +2656,16 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         }
                     },
                     "required": ["action"],
+                    "x-astra-per-action-allowed": {
+                        "remember": ["action", "content", "memory_type", "project", "tags", "importance", "agent_type"],
+                        "recall": ["action", "query", "memory_type", "project", "scope", "view", "top_k", "agent_type"],
+                        "expand": ["action", "memory_id", "level"],
+                        "profile": ["action", "cursor"],
+                        "update": ["action", "memory_id", "content", "reason"],
+                        "forget": ["action", "memory_id", "memory_ids", "selection_id", "reason"],
+                        "feedback": ["action", "memory_id", "signal", "context"],
+                        "reflect": ["action"]
+                    },
                     "x-astra-per-action-required": {
                         "remember": ["content"],
                         "recall": ["query"],
@@ -5286,6 +5326,25 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(actions, crate::memory_tool_contract::MEMORY_ACTIONS);
+        let params = &memory["function"]["parameters"];
+        let allowed = params[PER_ACTION_ALLOWED_KEY].as_object().unwrap();
+        assert_eq!(allowed.len(), actions.len());
+        for action in actions {
+            let fields = allowed[action].as_array().unwrap();
+            assert!(fields.contains(&json!("action")));
+            for field in fields {
+                assert!(
+                    params["properties"].get(field.as_str().unwrap()).is_some(),
+                    "{action}: {field}"
+                );
+            }
+            if let Some(required) = params[PER_ACTION_REQUIRED_KEY][action].as_array() {
+                assert!(
+                    required.iter().all(|field| fields.contains(field)),
+                    "{action}"
+                );
+            }
+        }
         assert!(
             memory["function"]["parameters"]["properties"]
                 .get("min_confidence")

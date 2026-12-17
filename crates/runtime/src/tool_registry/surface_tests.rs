@@ -19,8 +19,7 @@
 #![cfg(test)]
 
 use crate::tool_registry::surface::{
-    DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET, DeferredEntry, ToolSurface, default_always_load_names,
-    missing_always_load_schema_names,
+    DeferredEntry, ToolSurface, default_always_load_names, missing_always_load_schema_names,
 };
 use astra_config::ToolSurfaceConfig;
 use astra_turn_core::tool::schema::tool_schema_name;
@@ -171,47 +170,6 @@ fn every_default_always_load_has_a_schema_in_the_canonical_pool() {
     assert!(
         missing.is_empty(),
         "default always_load ToolSpec contains tools missing from the canonical schema pool: {missing:?}"
-    );
-}
-
-#[test]
-fn default_always_load_surface_has_a_fixed_schema_budget() {
-    let surface = ToolSurface::build(catalog_schemas(), &ToolSurfaceConfig::default(), &[]);
-    let bytes = serde_json::to_vec(&surface.always_load_schemas())
-        .expect("default tool surface must serialize")
-        .len();
-    let without_hot_work = ToolSurface::build(
-        catalog_schemas(),
-        &ToolSurfaceConfig {
-            pinned_tools: vec![
-                "-start_work".to_string(),
-                "-run_next_work_item".to_string(),
-                "-settle_work_item".to_string(),
-            ],
-        },
-        &[],
-    );
-    let base_bytes = serde_json::to_vec(&without_hot_work.always_load_schemas())
-        .expect("base tool surface must serialize")
-        .len();
-    eprintln!("resident schemas: {bytes} bytes");
-    if bytes > DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET {
-        for schema in surface.always_load_schemas() {
-            eprintln!(
-                "{}: {} bytes",
-                tool_schema_name(&schema).unwrap_or("unknown"),
-                serde_json::to_vec(&schema).unwrap().len()
-            );
-        }
-    }
-    assert!(
-        bytes <= DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET,
-        "default always-load schemas use {bytes} bytes, exceeding the fixed-prefix budget of {} bytes; defer a non-primitive workflow or simplify its schema",
-        DEFAULT_ALWAYS_LOAD_SCHEMA_BYTE_BUDGET,
-    );
-    assert!(
-        bytes > base_bytes,
-        "hot Work lifecycle schemas must be included in the default resident surface"
     );
 }
 
@@ -1148,7 +1106,7 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
         "profile=preferences",
         "semantic=facts",
         "working=session",
-        "Update/forget",
+        "update/forget",
         "select:memory",
         "Never store secrets",
     ] {

@@ -41,7 +41,13 @@ impl ServerAgenticLoopHost {
             {
                 return false;
             }
-            let Some(props) = schema["function"]["parameters"]["properties"].as_object_mut() else {
+            let Some(parameters) = schema["function"]["parameters"].as_object_mut() else {
+                return false;
+            };
+            let Some(props) = parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            else {
                 return false;
             };
             for name in [
@@ -56,6 +62,7 @@ impl ServerAgenticLoopHost {
             if let Some(reason) = props.get_mut("reason") {
                 reason["description"] = json!("Required for update.");
             }
+            astra_tools::schemas::project_action_fields(parameters);
             true
         });
         tools

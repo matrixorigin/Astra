@@ -30,9 +30,19 @@ fn tool(id: &str, args: Value) -> ProviderResponse {
 }
 
 fn call(id: &str, name: &str, args: Value) -> ProviderResponse {
-    response(json!({"role":"assistant","tool_calls":[{
-        "id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
-    }]}))
+    calls(&[(id, name, args)])
+}
+
+fn calls(batch: &[(&str, &str, Value)]) -> ProviderResponse {
+    let tools: Vec<_> = batch
+        .iter()
+        .map(|(id, name, args)| {
+            json!({
+                "id":id, "type":"function", "function":{"name":name, "arguments":args.to_string()}
+            })
+        })
+        .collect();
+    response(json!({"role":"assistant","tool_calls":tools}))
 }
 
 fn answer(text: &str) -> ProviderResponse {
@@ -231,10 +241,19 @@ async fn memory_e2e_first_call_reaches_memoria_without_discovery_or_hidden_model
 }
 
 #[tokio::test]
-async fn memory_e2e_correction_needs_selection_and_writes_once_through_the_full_contract() {
+async fn memory_e2e_correction_batches_selection_with_inspection_and_writes_once() {
     let writes = Arc::new(AtomicUsize::new(0));
     let captured = writes.clone();
     let db = axum::Router::new()
+        .route(
+            "/v1/memories/first",
+            axum::routing::get(|| async {
+                axum::Json(
+                    json!({"memory_id":"first","user_id":"provider-fixture-user",
+                    "memory_type":"profile","content":"Use title case."}),
+                )
+            }),
+        )
         .route(
             "/v1/snapshots",
             axum::routing::post(|| async { axum::http::StatusCode::CREATED }),
@@ -253,7 +272,15 @@ async fn memory_e2e_correction_needs_selection_and_writes_once_through_the_full_
         db,
         vec![
             tool("unselected", correction.clone()),
-            call("select", "tool_search", json!({"query":"select:memory"})),
+            answer("No change."),
+            calls(&[
+                ("select", "tool_search", json!({"query":"select:memory"})),
+                (
+                    "inspect",
+                    "memory",
+                    json!({"action":"expand","memory_id":"first"}),
+                ),
+            ]),
             call(
                 "apply",
                 "invoke_tool",
@@ -263,18 +290,22 @@ async fn memory_e2e_correction_needs_selection_and_writes_once_through_the_full_
         ],
     )
     .await;
+    chat.send("Update the saved note.").await.unwrap();
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
     chat.send("Correct saved note first to use sentence case.")
         .await
         .unwrap();
     chat.assert_complete();
     let requests = chat.gateway.requests.lock().await;
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(!tool_output(&requests[1].body, "unselected").contains("corrected-note"));
-    assert!(tool_output(&requests[2].body, "select").contains("update"));
-    let receipt = tool_output(&requests[3].body, "apply");
+    let requests = &requests[2..];
+    assert!(tool_output(&requests[1].body, "inspect").contains("Use title case."));
+    assert!(tool_output(&requests[1].body, "select").contains("update"));
+    let receipt = tool_output(&requests[2].body, "apply");
     assert!(receipt.contains("corrected-note"), "{receipt}");
     assert_eq!(writes.load(Ordering::Relaxed), 1);
-    assert_eq!(requests[0].body["tools"], requests[3].body["tools"]);
+    assert_eq!(requests[0].body["tools"], requests[2].body["tools"]);
 }
 
 /// Exercise the live tool ledger, HTTP transport, provider wire and next
@@ -404,7 +435,12 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
     );
     assert_eq!(command["tools"].as_array().unwrap().len(), 1);
     assert_eq!(command["tools"][0]["function"]["name"], "memory");
-    let actions = &command["tools"][0]["function"]["parameters"]["properties"]["action"]["enum"];
+    let parameters = &command["tools"][0]["function"]["parameters"];
+    let actions = &parameters["properties"]["action"]["enum"];
+    assert_eq!(
+        parameters["oneOf"].as_array().unwrap().len(),
+        actions.as_array().unwrap().len()
+    );
     assert!(!actions.to_string().contains("forget"));
     let reports = events
         .iter()
