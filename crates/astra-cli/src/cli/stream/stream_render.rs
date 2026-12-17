@@ -6291,17 +6291,7 @@ impl CliSseEdgeHost<'_> {
                     .map_or(request.execution_deadline_at, |identity| {
                         identity.execution_deadline_at
                     });
-                let executor_permission_mode = if request.executor_permission_mode
-                    == crate::cli::permission_manager::PermissionMode::DangerFullAccess
-                    && !self
-                        .perm_manager
-                        .as_deref()
-                        .is_some_and(|manager| manager.danger_full_access_opt_in())
-                {
-                    crate::cli::permission_manager::PermissionMode::Bypass
-                } else {
-                    request.executor_permission_mode
-                };
+                let executor_permission_mode = self.effective_executor_permission_mode(request);
                 let invocation = astra_tools::tool_engine::ToolInvocationMetadata {
                     run_id: invocation_identity
                         .as_ref()
@@ -6788,17 +6778,35 @@ impl CliSseEdgeHost<'_> {
                 .all(|path| self.executor.resolve_checked(path).is_ok())
     }
 
+    fn effective_executor_permission_mode(
+        &self,
+        req: &ToolBatchRequest,
+    ) -> crate::cli::permission_manager::PermissionMode {
+        if req.executor_permission_mode
+            == crate::cli::permission_manager::PermissionMode::DangerFullAccess
+            && !self
+                .perm_manager
+                .as_deref()
+                .is_some_and(|manager| manager.danger_full_access_opt_in())
+        {
+            crate::cli::permission_manager::PermissionMode::Bypass
+        } else {
+            req.executor_permission_mode
+        }
+    }
+
     fn evaluate_request(
         &mut self,
         req: &ToolBatchRequest,
     ) -> crate::cli::permission_manager::GateOutcome {
-        use crate::tool_safety_guard::ToolSafetyGuard;
-        let check = if req.read_only_execution {
-            ToolSafetyGuard::check_read_only_request
-        } else {
-            ToolSafetyGuard::check_request
-        };
-        check(self.perm_manager.as_deref_mut(), &req.tool, &req.args)
+        let mode = self.effective_executor_permission_mode(req);
+        crate::tool_safety_guard::ToolSafetyGuard::check_request_with_mode(
+            self.perm_manager.as_deref_mut(),
+            &req.tool,
+            &req.args,
+            mode,
+            req.read_only_execution,
+        )
     }
 
     async fn execute_read_group(
@@ -22650,6 +22658,57 @@ mod tests {
         assert!(!results[0].output.contains("protected-value"));
         assert_eq!(results[1].status, "completed", "{:?}", results[1]);
         assert!(results[1].output.contains("visible-ok"));
+        assert_eq!(mirror.current(), PermissionMode::DangerFullAccess);
+    }
+
+    #[tokio::test]
+    async fn danger_parent_caps_child_sensitive_write_approval() {
+        use crate::cli::permission_manager::{GateOutcome, PermissionMode};
+
+        let (fixture, _) = ParallelBatchFixture::new().await;
+        let workspace = tempdir().unwrap();
+        let mut host = fixture.host(workspace.path(), None);
+        let mut manager = crate::cli::permission_manager::PermissionManager::with_project(
+            false,
+            workspace.path(),
+        );
+        manager.set_danger_full_access_opt_in(true);
+        manager.set_mode(PermissionMode::DangerFullAccess);
+        let mirror = manager.mode_mirror_handle();
+        host.perm_manager = Some(&mut manager);
+
+        for (index, path) in [
+            ".astra/permissions.json",
+            ".astra/config.toml",
+            ".claude/settings.json",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut child = parallel_batch_request(
+                "child",
+                &format!("auto-sensitive-write-{index}"),
+                "write_file",
+                serde_json::json!({"path": path, "content": "must-not-write"}),
+            );
+            child.executor_permission_mode = PermissionMode::Auto;
+            let result = host.execute_tools_batch(vec![child]).await.remove(0);
+
+            assert_ne!(result.status, "completed", "{path}: {result:?}");
+            assert!(
+                !workspace.path().join(path).exists(),
+                "Auto child wrote sensitive path through Danger parent: {path}"
+            );
+        }
+
+        let mut parent = parallel_batch_request(
+            "parent",
+            "danger-sensitive-write-control",
+            "write_file",
+            serde_json::json!({"path": ".astra/permissions.json", "content": "fixture"}),
+        );
+        parent.executor_permission_mode = PermissionMode::DangerFullAccess;
+        assert!(matches!(host.evaluate_request(&parent), GateOutcome::Allow));
         assert_eq!(mirror.current(), PermissionMode::DangerFullAccess);
     }
 
