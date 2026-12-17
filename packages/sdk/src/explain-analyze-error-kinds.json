@@ -2,7 +2,6 @@
   "rate_limit",
   "payment_required",
   "provider_quota_exhausted",
-  "provider_failure",
   "provider_forbidden",
   "server_error",
   "provider_failure",
