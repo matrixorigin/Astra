@@ -27527,6 +27527,9 @@ mod tests {
         assert!(valid(
             json!({"action":"remember","content":"Use bullets.","memory_type":"profile","project":"notes"})
         ));
+        assert!(!valid(
+            json!({"action":"remember","content":"Use bullets.","scope":"session"})
+        ));
         assert!(!valid(json!({"action":"recall"})));
         assert!(!valid(json!({"action":"expand"})));
         assert!(!valid(json!({"action":"profile","cursor":"entry"})));
@@ -27537,6 +27540,16 @@ mod tests {
             json!({"action":"remember","content":"Use bullets.","trust_tier":"user"})
         ));
         assert!(!valid(json!({"action":"forget","memory_id":"entry"})));
+
+        let mut fallback = parameters.clone();
+        strip_unsupported_schema_fields(&mut fallback);
+        assert!(fallback.get("oneOf").is_none());
+        assert!(
+            fallback["description"]
+                .as_str()
+                .unwrap()
+                .contains("remember accepts only action + content + memory_type + project")
+        );
     }
 
     #[test]
@@ -27563,12 +27576,14 @@ mod tests {
             &ThinkingConfig::Off,
         );
         let schema = &body["tools"][0]["function"]["parameters"];
-        assert!(
-            schema["properties"]["agent_id"]["description"]
-                .as_str()
-                .unwrap()
-                .contains("get_result/list only")
-        );
+        for branch in schema["oneOf"].as_array().unwrap() {
+            let action = branch["properties"]["action"]["enum"][0].as_str().unwrap();
+            assert_eq!(
+                branch["properties"].get("agent_id").is_some(),
+                matches!(action, "get_result" | "list"),
+                "{action} must expose only its own fields"
+            );
+        }
         let spawn = schema["oneOf"]
             .as_array()
             .unwrap()

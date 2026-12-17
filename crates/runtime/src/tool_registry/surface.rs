@@ -439,7 +439,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "message_type",
                 "request_id",
             ][..],
-            "Auto results. Wait for messages. Child tool outcomes: tool_search select:agent.",
+            "Auto results. Child tool outcomes: tool_search select:agent.",
         ),
         "introspect" => (
             &[
@@ -581,6 +581,12 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             required.retain(|action, _| resident_memory_action(action));
         }
         parameters.remove("x-astra-per-action-any-of-required");
+        // The only direct write must not advertise read filters. In particular,
+        // scope=session filters recall and cannot make a write session-local.
+        parameters.insert(
+            astra_tools::schemas::PER_ACTION_ALLOWED_KEY.to_owned(),
+            serde_json::json!({"remember": ["action", "content", "memory_type", "project"]}),
+        );
     }
     // The projected schema is the exact provider authority for a resident
     // call, not documentation for a broader canonical contract. Once fields
@@ -634,7 +640,8 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         // constraints. Keep them in the full catalog for explicit discovery.
         if matches!(
             (name, field.as_str()),
-            ("agent", "description" | "prompt" | "execution") | ("memory", "memory_type")
+            ("agent", "description" | "prompt" | "execution" | "agent_id")
+                | ("memory", "memory_type")
         ) && let Some(obj) = property.as_object_mut()
         {
             obj.remove("description");

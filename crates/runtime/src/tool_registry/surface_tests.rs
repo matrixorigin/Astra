@@ -1044,6 +1044,29 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
         );
     }
 
+    let direct_memory = find(&resident, "memory");
+    let accepts = |args: Value| {
+        astra_tools::schemas::validate_tool_arguments_against_schema("memory", &args, direct_memory)
+            .is_ok()
+    };
+    assert!(accepts(
+        json!({"action":"recall", "query":"release", "scope":"session"})
+    ));
+    let working =
+        json!({"action":"remember", "content":"Release on Friday", "memory_type":"working"});
+    assert!(accepts(working.clone()));
+    for (field, value) in [
+        ("scope", "session"),
+        ("memory_id", "existing"),
+        ("query", "release"),
+        ("view", "full"),
+        ("cursor", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+    ] {
+        let mut invalid = working.clone();
+        invalid[field] = json!(value);
+        assert!(!accepts(invalid), "read field {field} on a direct write");
+    }
+
     let advanced_memory = json!({
         "action": "remember",
         "content": "durable preference",
@@ -1122,8 +1145,9 @@ fn resident_projection_rejects_advanced_fields_while_canonical_schema_accepts_th
     );
     for guidance in [
         "adds only",
-        "memory_type=profile",
-        "Expand by ID",
+        "profile=preferences",
+        "semantic=facts",
+        "working=session",
         "Update/forget",
         "select:memory",
         "Never store secrets",

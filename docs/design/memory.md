@@ -93,6 +93,9 @@ When memory is enabled and admitted, the model can directly call `recall`,
 first. An opening excerpt has an ID for reading missing detail. An explicit
 save or lookup can return its receipt on the next model request without a
 separate tool discovery round. No call is required on ordinary turns.
+Direct saves accept content, memory type and project. Use `profile` for
+preferences, `semantic` for lasting facts and `working` for session notes.
+Use `scope=session` only to filter a lookup.
 The same compact tool definition stays visible after an empty or unavailable
 opening read. It grants no additional read or write permissions. A server
 without a memory binding offers neither the direct tool nor its full contract.
