@@ -702,6 +702,10 @@ pub trait AgenticLoopHost: Send {
         Ok(false)
     }
 
+    /// Observe a canonical request held back by the shared runtime. It will
+    /// receive a pre-resolved terminal receipt and must never reach a dispatcher.
+    fn on_held_tool_admission(&mut self, _round_index: u32, _call: &Value) {}
+
     /// Publish and route tool calls only after the runtime has admitted them
     /// into the canonical execution shape. Implementations must not inspect
     /// the provider's raw tool-call JSON for execution side effects.
@@ -15165,6 +15169,63 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 error_kind: None,
             },
             edge_tool_round: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn client_skill_activation_defers_siblings_before_edge_dispatch_in_either_order() {
+        for reverse in [false, true] {
+            let mut turn = skill_plus_tools_result(
+                "activate",
+                r#"{"skill_name":"fixture"}"#,
+                &[("read", "read_file"), ("write", "write_file")],
+                100,
+                50,
+            );
+            let calls = &mut turn.response.accum.tool_calls;
+            calls[2]["function"]["arguments"] =
+                json!(r#"{"path":"example.txt","content":"deferred"}"#);
+            if reverse {
+                calls.reverse();
+            }
+            let mut host = MockHost::new(vec![turn, text_result("Done.", 100, 10, None)])
+                .with_valid_tools(&["skill", "read_file", "write_file"])
+                .with_admission_hook();
+            let mut state = make_state();
+            state
+                .skills
+                .client_pipeline_skills
+                .push(astra_turn_types::SkillCatalogIdentity {
+                    name: "fixture".into(),
+                    aliases: vec![],
+                });
+            state
+                .messages
+                .push(json!({"role":"user","content":"Use fixture"}));
+            run_agentic_loop_with_host(&mut host, &mut state)
+                .await
+                .unwrap();
+            let sent = &host.admitted_tool_call_batches[0];
+            assert_eq!(sent.len(), 1, "{sent:?}");
+            assert_eq!(sent[0]["id"], "activate");
+            for id in ["read", "write"] {
+                let replies = host.executed_messages[1]
+                    .iter()
+                    .filter(|msg| msg["tool_call_id"] == id)
+                    .collect::<Vec<_>>();
+                assert_eq!(replies.len(), 1);
+                assert!(
+                    replies[0]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("did not run")
+                );
+                assert!(state.stall.tool_call_records.iter().any(|record| {
+                    record.tool_call_id.as_deref() == Some(id)
+                        && record.effective_disposition()
+                            == astra_services::session_journal::ToolCallDisposition::Suppressed
+                }));
+            }
         }
     }
 

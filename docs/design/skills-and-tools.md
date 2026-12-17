@@ -13,8 +13,10 @@ TurnIntent admission and sets `execution_policy.skill_auto_route` to
 retain their existing policy. Explicit skill requests and applicable
 instructions take precedence. Otherwise a skill should add guidance the
 agent needs. A familiar topic alone does not require activation. Load the
-skill separately before dependent actions. Server-deferred sibling calls
-have not executed and remain distinguishable in the journal.
+skill separately before dependent actions. The shared loop holds unrelated
+calls before dispatch for both client and server activation. Existing
+execution receipts retain priority. Each held call gets one suppressed
+result. Discovery and resource reads alone do not trigger this boundary.
 
 Known commands, paths and supplied instructions can be used directly.
 Investigate missing facts as needed, with normal permissions and verification.

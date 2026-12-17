@@ -1445,7 +1445,7 @@ mod tests {
             &turn,
             edge,
             &admission.admitted,
-            &calls,
+            true,
             admission.rejected,
         )
         .await
@@ -1654,7 +1654,7 @@ mod tests {
             &turn,
             vec![edge("read_file")],
             &admission.admitted,
-            &calls,
+            true,
             vec![crate::turn::agentic_loop::host::RejectedToolCall::ordinary(
                 calls[1].clone(),
                 "rejected".into(),
