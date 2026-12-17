@@ -118,16 +118,16 @@ fn fit_shell_streams(
         return (stdout, stderr, false);
     }
     let budget = preview_budget.min(inline_budget);
-    // Prefer a diagnostic too short to justify a full omission marker.
-    // Classify by source length, so growing the budget never takes bytes
-    // back from stdout. Longer streams split the space and lend any excess.
-    let stderr_share = if stderr.len() < 2 * omission.len() {
-        budget.saturating_sub(SHORT_OMISSION.len())
-    } else {
-        budget / 2
+    // Preserve a compact stream before clipping a long one. When both
+    // compete on the same terms, split evenly and lend unused bytes.
+    let compact = |len| len < 2 * omission.len();
+    let share = match (compact(stdout.len()), compact(stderr.len())) {
+        (true, false) => budget.saturating_sub(SHORT_OMISSION.len()),
+        (false, true) => budget.min(SHORT_OMISSION.len()),
+        _ => budget / 2,
     };
-    let stdout_budget = budget - stderr.len().min(stderr_share);
-    let stderr_budget = budget - stdout.len().min(stdout_budget);
+    let stdout_budget = share.clamp(budget.saturating_sub(stderr.len()), stdout.len());
+    let stderr_budget = budget - stdout_budget;
     (
         fit_shell_text(&stdout, stdout_budget, omission),
         fit_shell_text(&stderr, stderr_budget, omission),
@@ -8762,7 +8762,7 @@ exec sleep 15
     }
 
     #[test]
-    fn bash_larger_budgets_keep_the_complete_diagnostic() {
+    fn bash_preserves_short_streams_and_terminal_facts_under_pressure() {
         let diagnostic = "build failure: project/src/service.rs:42: cannot resolve type";
         let mut output = ReadOnlyCommandOutput {
             stdout: "data ".repeat(600),
@@ -8791,6 +8791,27 @@ exec sleep 15
             for evidence in ["data", "ERR", "END", "[exit code: 141]"] {
                 assert!(text.contains(evidence), "{limit}: {text}");
             }
+        }
+
+        output.stdout = "ID=42".into();
+        for (limit, exit_code, timed_out, facts, warning_len) in [
+            (96, 0, false, "", 89),
+            (96, 141, false, "[exit code: 141]", 69),
+            (
+                128,
+                0,
+                true,
+                "[bash timed out after 1s — showing partial output]",
+                69,
+            ),
+        ] {
+            output.exit_code = exit_code;
+            output.timed_out = timed_out;
+            output.stderr = "w".repeat(warning_len);
+            let text = render_bash_output(&output, limit, facts);
+            assert!(text.len() <= limit, "{limit}: {text}");
+            assert!(text.starts_with("ID=42\n\nstderr:\nw"), "{limit}: {text}");
+            assert!(text.ends_with(facts), "{limit}: {text}");
         }
     }
 
