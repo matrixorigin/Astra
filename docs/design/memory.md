@@ -210,7 +210,9 @@ session-scoped working memories under the current read grant. When bounded
 retrieval reaches its limit or a record does not fit the memory budget, a
 volatile context notice tells the model that working memories may be missing
 and can be recalled when relevant, subject to the available context budget.
-Oversized records are omitted so smaller complete records can still fit. The
+The binder admits the complete notice before ranking saved records. If the
+notice itself cannot fit, the binder skips it. Oversized records following
+the notice are omitted so smaller complete records can still fit. The
 notice does not trigger reads beyond the existing
 retrieval bound or guarantee automatic inclusion. Session restore uses the
 canonical conversation without waiting for optional memory. A model-selected

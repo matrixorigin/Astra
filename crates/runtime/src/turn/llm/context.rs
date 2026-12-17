@@ -2820,6 +2820,62 @@ mod context_cache_contract_tests {
     }
 
     #[test]
+    fn compaction_notice_survives_a_tighter_prompt_budget() {
+        use crate::turn::cloud::memoria_compact::build_retrieved_working_memory_entries;
+        use astra_memoria::MemoriaMemory;
+        use astra_turn_core::section_types::SectionKind;
+
+        let working = |id: &str, content: String, score| MemoriaMemory {
+            memory_id: id.into(),
+            memory_type: "working".into(),
+            content,
+            retrieval_score: Some(score),
+            ..Default::default()
+        };
+        let cache = PromptCacheConfig {
+            cache_enabled: true,
+            is_anthropic: false,
+        };
+        // Both records fit retrieval. The final 256-token section fits the
+        // notice and the small record, but not the notice and the large one.
+        for prefix in ["000", "001"] {
+            let entries = build_retrieved_working_memory_entries(
+                &[
+                    working("working-1", format!("{prefix}{}", "a".repeat(716)), 1.0),
+                    working("short", "Verify the release".into(), 0.8),
+                ],
+                4_000,
+                true,
+            );
+            let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
+            state
+                .pipeline_session
+                .as_mut()
+                .unwrap()
+                .stats
+                .record_section_usage(&[(SectionKind::Memory, 1)].into());
+            let output = assemble_context_pipeline(context_contract_input(
+                &mut state,
+                ToolSurfacePlan::from_visible_tools(&[], &HashSet::new()),
+                RuntimeSignals::new(&Map::new(), None).with_memory_entries(&entries),
+                &cache,
+            ))
+            .unwrap();
+            let text = output
+                .volatile_preamble
+                .iter()
+                .map(message_text)
+                .collect::<String>();
+            assert!(text.contains("working memories may be missing"), "{prefix}");
+            assert!(text.contains("Verify the release"));
+            assert!(!text.contains("working-1"));
+            let notes = output.breakdown.admitted_memories().unwrap();
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].memory_id, "short");
+        }
+    }
+
+    #[test]
     fn shared_assembly_ranks_recall_and_keeps_memory_volatile() {
         use astra_turn_core::cache_placement::{CacheCapability, VolatileDeliveryPolicy};
         use astra_turn_core::context_sources::MemoryEntry;
@@ -2839,8 +2895,7 @@ mod context_cache_contract_tests {
                     .with_memory_identity("lower", "working"),
                 MemoryEntry::scored("higher value memory", 2.0)
                     .with_memory_identity("higher", "working"),
-                MemoryEntry::scored("working memory may be missing", 1.0)
-                    .with_source("memoria.compaction_inventory_notice"),
+                MemoryEntry::inventory_notice("working memory may be missing"),
             ];
             let mut input = context_contract_input(
                 &mut state,

@@ -154,6 +154,18 @@ pub struct MemoryEntry {
 }
 
 impl MemoryEntry {
+    const INVENTORY_NOTICE: &str = "memoria.compaction_inventory_notice";
+
+    /// An omission notice describes the whole result set, not a scored record.
+    #[must_use]
+    pub fn inventory_notice(content: impl Into<String>) -> Self {
+        Self::new(content).with_source(Self::INVENTORY_NOTICE)
+    }
+
+    pub(crate) fn is_inventory_notice(&self) -> bool {
+        self.source.as_deref() == Some(Self::INVENTORY_NOTICE)
+    }
+
     #[must_use]
     pub fn new(content: impl Into<String>) -> Self {
         Self::scored(content, 0.0)

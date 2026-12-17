@@ -680,7 +680,7 @@ impl MemoriaPort for HttpMemoriaPort {
 // ---------------------------------------------------------------------------
 
 /// Preserve model-saved session working memories as bounded, attributed context.
-fn build_retrieved_working_memory_entries(
+pub(in crate::turn) fn build_retrieved_working_memory_entries(
     memories: &[MemoriaMemory],
     max_tokens: usize,
     more_may_exist: bool,
@@ -735,14 +735,10 @@ fn build_retrieved_working_memory_entries(
     // record cannot displace both the notice and a smaller useful record.
     let notice = (omitted || candidate_tokens > max_tokens)
         .then(|| {
-            astra_turn_core::context_sources::MemoryEntry::scored(
-                concat!(
-                    "Some session working memories may be missing from this context; ",
-                    "use the memory tool to recall them if relevant."
-                ),
-                1.0,
-            )
-            .with_source("memoria.compaction_inventory_notice")
+            astra_turn_core::context_sources::MemoryEntry::inventory_notice(concat!(
+                "Some session working memories may be missing from this context; ",
+                "use the memory tool to recall them if relevant."
+            ))
         })
         .filter(|entry| entry.token_estimate as usize <= max_tokens);
     let mut remaining_tokens = max_tokens.saturating_sub(

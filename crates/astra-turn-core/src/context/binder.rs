@@ -193,8 +193,12 @@ fn bind_memory(
     // candidate set here made each long-session bind pay an avoidable
     // history-sized allocation before that budget was applied.
     let mut entries = sources.external.memory_entries.iter().collect::<Vec<_>>();
+    // The final section may be smaller than the retrieval budget. Preserve
+    // the omission notice before ranking records, regardless of their score.
     entries.sort_by(|a, b| {
-        compare_score_desc(a.relevance_score, b.relevance_score)
+        b.is_inventory_notice()
+            .cmp(&a.is_inventory_notice())
+            .then_with(|| compare_score_desc(a.relevance_score, b.relevance_score))
             .then_with(|| b.freshness_turn.cmp(&a.freshness_turn))
             .then_with(|| a.content_hash.cmp(&b.content_hash))
     });
@@ -228,8 +232,9 @@ fn bind_memory(
         let marker_units: usize = marker.chars().map(text_token_units).sum();
         let available = remaining.saturating_sub(separator.len() + marker_units);
         let (admitted, units) = memory_prefix(content, available);
-        // Only the leading entry may be clipped. Never emit a partial marker.
-        if admitted.is_empty() || (!first && admitted.len() != content.len()) {
+        // A partial notice can lose the recall instruction.
+        let clipped = admitted.len() != content.len();
+        if admitted.is_empty() || (clipped && (!first || entry.is_inventory_notice())) {
             continue;
         }
         if first {
@@ -254,7 +259,7 @@ fn bind_memory(
                 content_preview: preview_snippet(body, 100),
             });
         }
-        if admitted.len() != content.len() {
+        if clipped {
             break;
         }
     }
@@ -825,6 +830,23 @@ mod tests {
         assert!(
             trace.is_empty(),
             "unattributed guidance is not a saved note"
+        );
+    }
+
+    #[test]
+    fn bind_memory_never_clips_an_inventory_notice() {
+        let mut fixture = test_sources();
+        fixture.external.memory_entries = vec![
+            MemoryEntry::scored("short", 2.0),
+            MemoryEntry::inventory_notice("Some notes may be missing. Recall as needed."),
+        ];
+        let sources = fixture.context();
+        let (small, _) = bind_memory(&planned_memory(8), &sources);
+        assert_eq!(small, "## User Memories\nshort");
+        let (large, _) = bind_memory(&planned_memory(64), &sources);
+        assert_eq!(
+            large,
+            "## User Memories\nSome notes may be missing. Recall as needed.\n\nshort"
         );
     }
 
