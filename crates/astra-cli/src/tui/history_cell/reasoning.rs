@@ -23,6 +23,7 @@ use crate::tui::turn_event::TurnEvent;
 pub(crate) struct ReasoningCell {
     pub(crate) model_item_id: Option<String>,
     text: String,
+    terminal_controls: crate::tui::render::line_utils::TerminalControlTracker,
     chars: usize,
     newlines: usize,
     has_content: bool,
@@ -40,6 +41,7 @@ impl ReasoningCell {
         Self {
             model_item_id: None,
             text: String::new(),
+            terminal_controls: crate::tui::render::line_utils::TerminalControlTracker::default(),
             chars: 0,
             newlines: 0,
             has_content: false,
@@ -69,6 +71,7 @@ impl ReasoningCell {
             chars,
             newlines,
             has_content,
+            terminal_controls: crate::tui::render::line_utils::TerminalControlTracker::new(&text),
             text,
             live: false,
             started_at: None,
@@ -99,6 +102,7 @@ impl ReasoningCell {
         self.newlines += newlines;
         self.has_content |= has_content;
         self.text.push_str(delta);
+        self.terminal_controls.push_delta(delta);
     }
 
     pub fn text(&self) -> &str {
@@ -128,7 +132,7 @@ impl ReasoningCell {
         if !self.live {
             return true;
         }
-        let (tail, truncated) = live_preview_source(&self.text);
+        let (tail, truncated) = live_preview_source(self);
         truncated || wrapped_body_rows(tail, width).len() > LIVE_PREVIEW_MAX_ROWS
     }
 
@@ -197,7 +201,7 @@ impl ReasoningCell {
                 lines.push(Line::from(vec![Span::raw("  "), Span::styled(row, body)]));
             }
         } else if self.live {
-            let (tail, truncated) = live_preview_source(&self.text);
+            let (tail, truncated) = live_preview_source(self);
             let body_rows = wrapped_body_rows(tail, width);
             let total = body_rows.len();
             let visible = if truncated || total > LIVE_PREVIEW_MAX_ROWS {
@@ -249,13 +253,10 @@ fn reasoning_text_stats(text: &str) -> (usize, usize, bool) {
 
 /// A bounded suffix keeps streaming redraw independent of accumulated text.
 /// Full reasoning remains available for explicit expansion, search and export.
-fn live_preview_source(text: &str) -> (&str, bool) {
+fn live_preview_source(cell: &ReasoningCell) -> (&str, bool) {
     const MAX_BYTES: usize = 8192;
-    let mut start = text.len().saturating_sub(MAX_BYTES);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    (&text[start..], start != 0)
+    let (tail, truncated, _) = cell.terminal_controls.tail_window(&cell.text, 0, MAX_BYTES);
+    (tail, truncated)
 }
 
 impl HistoryCell for ReasoningCell {
@@ -298,6 +299,9 @@ impl HistoryCell for ReasoningCell {
 }
 
 fn wrapped_body_rows(text: &str, width: u16) -> Vec<String> {
+    // Sanitize before wrapping so a control sequence can never be split into
+    // printable fragments that later row-local cleanup fails to recognize.
+    let text = crate::tui::render::line_utils::sanitize_terminal_text(text);
     let inner_w = (width as usize).saturating_sub(2).max(20);
     text.lines()
         .flat_map(|logical| soft_wrap(logical, inner_w))
@@ -365,6 +369,28 @@ mod tests {
         c.push_delta("user wants X, ");
         c.push_delta("so do Y");
         assert_eq!(c.text(), "user wants X, so do Y");
+    }
+
+    #[test]
+    fn streaming_preview_does_not_leak_long_control_payloads() {
+        for length in [400, 4096, 12_000, 20_000] {
+            let mut cell = ReasoningCell::new_streaming();
+            cell.push_delta("\x1b");
+            cell.push_delta("]52;c;");
+            cell.push_delta(&"X".repeat(length));
+            cell.push_delta("\x07\nlatest");
+            let rendered = render(&cell, 80, 8);
+            assert!(!rendered.contains('X'), "length={length}: {rendered}");
+            assert!(rendered.contains("latest"), "{rendered}");
+            let transcript = cell
+                .transcript_lines(80, false)
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert!(!transcript.contains('X'), "length={length}: {transcript}");
+            assert!(transcript.contains("latest"), "{transcript}");
+        }
     }
 
     #[test]
