@@ -65,3 +65,23 @@ it('keeps lowercase context local to the selected name', () => {
     { kind: 'text', text: 'α' },
   ]);
 });
+
+it.each([
+  ['i\u0307stanbul', 'İstanbul版'],
+  ['İstanbul版', 'i\u0307stanbul'],
+])('prefers the longer folded name with %s before %s', (first, second) => {
+  expect(splitSkillMentions('/İstanbul版!', [first, second])).toEqual([
+    { kind: 'skill', text: '/İstanbul版', skillName: 'İstanbul版' },
+    { kind: 'text', text: '!' },
+  ]);
+});
+
+it.each([
+  ['İstanbul', 'i\u0307stanbul'],
+  ['i\u0307stanbul', 'İstanbul'],
+])('keeps legacy raw-length priority for identical folded names: %s, %s', (first, second) => {
+  expect(splitSkillMentions('/İstanbul!', [first, second])).toEqual([
+    { kind: 'skill', text: '/İstanbul', skillName: 'i\u0307stanbul' },
+    { kind: 'text', text: '!' },
+  ]);
+});

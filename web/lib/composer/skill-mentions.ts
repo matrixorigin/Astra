@@ -23,8 +23,7 @@ export function normalizeSkillMentionNames(skills?: string[]) {
 }
 
 export function splitSkillMentions(content: string, skills?: string[]): SkillMentionPart[] {
-  const names = normalizeSkillMentionNames(skills)
-    .sort((left, right) => right.length - left.length);
+  const names = normalizeSkillMentionNames(skills);
 
   if (!content || names.length === 0) {
     return [{ kind: 'text', text: content }];
@@ -33,7 +32,9 @@ export function splitSkillMentions(content: string, skills?: string[]): SkillMen
   const candidates = names.map((name) => ({
     name,
     needle: `/${name.toLowerCase()}`,
-  }));
+  })).sort((left, right) =>
+    right.needle.length - left.needle.length || right.name.length - left.name.length,
+  );
   const folded = content.toLowerCase();
   const contextual = content.includes('Σ');
   // Only allocate a boundary map if lowercase expands the original text.
