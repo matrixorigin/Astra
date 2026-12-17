@@ -429,7 +429,7 @@ pub fn validate_memory_rows(rows: &[Value]) -> Result<(), &'static str> {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("Memory service returned a record without content.")?;
-        let note = (content, &row["memory_type"]);
+        let note = (content, &row["memory_type"], &row["subject_id"]);
         if rows.len() > 1 && seen.insert(id, note).is_some_and(|prior| prior != note) {
             return Err(
                 "Memory service returned conflicting versions of the same record. Refresh before continuing.",

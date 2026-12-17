@@ -2565,7 +2565,7 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "content": {"type": "string", "description": "Topic, scope, rationale. Update replaces content only. Keep other facts."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
-                            "x-astra-discovery-summary":"Remember only. Repeat explicit project name in content."},
+                            "description":"Remember or recall by exact project name. Include the name in saved content."},
                         "cursor": {"type":"string", "description":"Profile only. Copy next_cursor."},
                         "memory_id": {"type": "string", "description": "Latest returned ID. Updates may change it."},
                         "memory_ids": {

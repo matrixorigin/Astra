@@ -28,6 +28,7 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+mod memory_organization;
 mod model_routing;
 
 use crate::orchestration::{AgentProgressEvent, CancellationOrigin, ProgressEventType};
@@ -3833,6 +3834,8 @@ pub struct ServerAgenticLoopHost {
     memoria_client: Option<Arc<dyn crate::turn::cloud::memoria_compact::MemoriaPort>>,
     /// Consumed before the first provider attempt, including on failure.
     pub(super) opening_profile_pending: bool,
+    /// Immutable, request-local evidence shared by this command's tool rounds.
+    organization_input: Option<memory_organization::Input>,
     // ── Tool execution ──
     edge_callback_ledger: Arc<TokioMutex<HashMap<String, Value>>>,
     edge_dispatch_service: Option<Arc<dyn EdgeDispatchService>>,
@@ -6796,6 +6799,7 @@ impl ServerAgenticLoopHostBuilder {
             plan_resume_hint: Arc::new(std::sync::RwLock::new(self.plan_resume_hint)),
             plan_authoring_active: Arc::new(std::sync::RwLock::new(self.plan_authoring_active)),
             opening_profile_pending: false,
+            organization_input: None,
             memoria_client: self
                 .memoria_client
                 .filter(|_| !edge_profile_restricted_tool_names.contains("memory")),
@@ -8517,6 +8521,10 @@ impl ServerAgenticLoopHost {
         Self::reject_calls_outside_wire_schema(&mut admission, &state.sticky_tool_schemas);
         if !already_canonicalized {
             admission = self.canonicalize_tool_admission_for_state(state, admission);
+        }
+
+        if let Some(input) = self.organization_input.as_ref() {
+            input.check_changes(&state.stall.tool_call_records, &mut admission);
         }
 
         // `workspace_mutation` is an LLM-judged task semantic, not authority.
@@ -17323,6 +17331,13 @@ impl ServerAgenticLoopHost {
         restricted_tools: &HashSet<String>,
         state: &AgenticLoopState,
     ) -> Vec<Value> {
+        if self.organizing_memory(state) {
+            return if restricted_tools.contains("memory") {
+                Vec::new()
+            } else {
+                self.organization_tools(state)
+            };
+        }
         let mut tools = self.filtered_turn_tools(restricted_tools);
         // Build the stable resident surface, then let typed runtime readiness
         // remove entries that cannot execute in the current binding. Deferred
@@ -18153,11 +18168,17 @@ impl ServerAgenticLoopHost {
             model_context_window,
         );
         let cache_cfg = PromptCacheConfig::from_cache_capability(cache_capability, provider);
-        let projected_history = self.project_model_history(&state.messages, state)?;
+        let command_history = self
+            .organization_input
+            .as_ref()
+            .map(|input| input.history(state))
+            .transpose()?;
+        let request_history = command_history.as_deref().unwrap_or(&state.messages);
+        let projected_history = self.project_model_history(request_history, state)?;
         let planning_messages = if let Some(config) = self.resolved_llm_config.as_ref()
             && let Some((scope, wire_model)) = config.responses_budget_scope()
             && (matches!(projected_history, std::borrow::Cow::Owned(_))
-                || state.messages.iter().any(|message| {
+                || request_history.iter().any(|message| {
                     message
                         .get(astra_core::model_wire::responses::CONTINUATION_KEY)
                         .is_some()
@@ -18216,6 +18237,7 @@ impl ServerAgenticLoopHost {
                     &self.edge_profile,
                     plan_hint,
                 )
+                .with_request_history(command_history)
                 .with_extra_sections(&[], &lifecycle_sections)
                 .with_memory_entries(memory_entries)
                 .with_memory_provider_source(
@@ -18284,7 +18306,8 @@ impl ServerAgenticLoopHost {
         }
         // Admission owns canonical rewrite authority. Without a valid permit,
         // retain the request-local result and the existing WAL predecessor.
-        if let Some(summary) = result.history_summary.as_deref()
+        if !self.organizing_memory(state)
+            && let Some(summary) = result.history_summary.as_deref()
             && let Some(rewrite_permit) = state
                 .begin_canonical_rewrite()
                 .filter(|permit| permit.is_valid())
@@ -20449,7 +20472,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         }
     }
 
-    async fn on_final_output_ready(&mut self, _state: &AgenticLoopState) {
+    async fn on_final_output_ready(&mut self, state: &AgenticLoopState) {
+        if self.organization_input.is_some()
+            && memory_organization::incomplete(&state.stall.tool_call_records)
+        {
+            self.emit_progress_event(json!({
+                "type": "warning", "code": "memory_organization_incomplete",
+                "message": "Memory check or change incomplete. Review /memory before repeating any changes."
+            }));
+        }
         if let Some(context) = self.explain_analyze_context.clone() {
             let node_id = format!("{}/settlement", context.root_node_id);
             self.start_explain_analyze_node(ExplainAnalyzeNode::new(
@@ -20809,6 +20840,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             "resolved effective request tool restrictions"
         );
         let visible_tools = self.filtered_runtime_ready_turn_tools(&effective_restricted, state);
+        if self.organizing_memory(state) && self.organization_input.is_none() {
+            self.prepare_memory_organization(state, &visible_tools).await?;
+        }
         // The context contract and tool declarations must describe the same
         // provider-visible surface. At settlement/final-synthesis boundaries
         // strict-history providers intentionally reuse the preceding schema
@@ -20855,6 +20889,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             self.authorize_private_responses(&state.messages, scope, model)?;
         }
         let opening_profile = if std::mem::take(&mut self.opening_profile_pending)
+            && self.organization_input.is_none()
             && self.memoria_client.is_some()
             && cache_cap.should_inject_volatile_on_round(state.current_round_index)
             && !effective_restricted.contains("memory")
@@ -20864,7 +20899,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 || self.current_deferred_tool_contract_schemas(state).iter()
                     .any(|s| tool_schema_name(s) == Some("memory")))
         {
-            executor.opening_profile().await
+            let project = self.edge_profile.get(astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT).and_then(Value::as_str);
+            executor.opening_memory(project).await
         } else {
             Vec::new()
         };
@@ -23197,6 +23233,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         pressure: f64,
         kind: CompactionKind,
     ) -> Result<Option<CompactionEvent>, &'static str> {
+        // The command already has its own bounded provider view. Never turn
+        // that projection into a rewrite of the user's conversation.
+        if self.organizing_memory(state) {
+            return Ok(None);
+        }
         state
             .begin_canonical_rewrite()
             .filter(|permit| permit.is_valid())
@@ -24446,14 +24487,22 @@ mod tests {
         let app = axum::Router::new().route("/v1/memories", axum::routing::get(
             |headers: axum::http::HeaderMap, axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| async move {
                 assert_eq!(headers["x-user-id"], "provider-fixture-user");
+                if let Some(subject) = query.get("subject_id") {
+                    assert_eq!(subject, "project:Juniper");
+                    assert_eq!(query["limit"], "3");
+                    return axum::Json(json!({"items":[
+                        {"user_id":"provider-fixture-user","memory_id":"project-note","subject_id":subject,"memory_type":"procedural","content":"Audit migrations in pairs."},
+                        {"user_id":"provider-fixture-user","memory_id":"working-note","subject_id":subject,"memory_type":"working","content":"Other session progress"}
+                    ],"next_cursor":null}));
+                }
                 assert_eq!(query["memory_type"], "profile");
                 assert_eq!(query["limit"], "5");
                 axum::Json(json!({"items":[
-                    {"memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
-                    {"memory_id":"pref-2","memory_type":"profile","content":"password: private-fixture"},
-                    {"memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
-                    {"memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
-                    {"memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
+                    {"user_id":"provider-fixture-user","memory_id":"pref-1","memory_type":"profile","content":"Use a\nsaffron heading."},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-2","memory_type":"profile","subject_id":"project:Elsewhere","content":"Foreign preference"},
+                    {"user_id":"provider-fixture-user","memory_id":"pref-3","memory_type":"profile","content":"Bearer\nprivate-fixture"},
+                    {"user_id":"provider-fixture-user","memory_id":"Bearer private-fixture","memory_type":"profile","content":"Skip private IDs."},
+                    {"user_id":"provider-fixture-user","memory_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","memory_type":"profile","content":"Astra reviews: check the rollout plan."}
                 ],"next_cursor":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}))
             }
         ));
@@ -24475,6 +24524,10 @@ mod tests {
             "ordinary-model",
             None,
         )
+        .with_edge_profile(Map::from_iter([(
+            astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT.into(),
+            json!("Juniper"),
+        )]))
         .with_static_tool_catalog_admissible(true)
         .with_memoria_client(Some(port.clone()))
         .build();
@@ -24515,6 +24568,12 @@ mod tests {
                 index == 0
             );
             assert_eq!(messages.contains("More preferences available"), index == 0);
+            assert_eq!(
+                messages.contains("Saved project excerpt (Juniper): Audit migrations in pairs."),
+                index == 0
+            );
+            assert!(!messages.contains("Foreign preference"));
+            assert!(!messages.contains("Other session progress"));
             assert_eq!(
                 messages.contains("Persistent memory is disabled"),
                 index == 2

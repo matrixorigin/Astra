@@ -545,7 +545,7 @@ impl Case {
         for step in &mut bound.steps {
             // The interactive client expands this slash command before submission.
             if step.prompt.trim() == "/memory organize" {
-                step.prompt = astra_prompts::memory_types::organize_memory_prompt();
+                step.prompt = astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST.to_owned();
             } else {
                 text(&mut step.prompt, model)?;
             }

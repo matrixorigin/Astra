@@ -11,6 +11,14 @@ use serde_json::{Map, Value, json};
 /// typo on either side is a compile error rather than a silent regression.
 pub const EDGE_PROFILE_KEY_SKILL_LISTING_TEXT: &str = "skill_listing_text";
 
+/// Explicit, request-local history projection for the memory command. Never
+/// infer the command from conversation content or grant a tool via this flag.
+pub const EDGE_PROFILE_KEY_MEMORY_ORGANIZATION: &str = "memory_organization";
+
+/// A client-supplied project label for matching notes. Never a filesystem path,
+/// repository identity or authorization boundary.
+pub const EDGE_PROFILE_KEY_MEMORY_PROJECT: &str = "memory_project";
+
 /// Protocol key for dynamic text supplied by external/session sources, such as
 /// external task snapshots or request-binding facts. Runtime-owned state,
 /// policy, guardrail, and telemetry signals must use

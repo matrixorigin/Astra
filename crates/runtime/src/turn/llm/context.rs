@@ -310,6 +310,7 @@ impl<'a> ToolSurfacePlan<'a> {
 /// This keeps host-specific source collection outside the shared assembler.
 pub(crate) struct RuntimeSignals<'a> {
     pub edge_profile: &'a Map<String, Value>,
+    request_history: Option<Vec<Value>>,
     pub plan_resume_hint: Option<String>,
     pub extra_stable_sections: &'a [crate::prompts::PromptSection],
     pub extra_volatile_sections: &'a [crate::prompts::PromptSection],
@@ -324,12 +325,18 @@ impl<'a> RuntimeSignals<'a> {
     ) -> Self {
         Self {
             edge_profile,
+            request_history: None,
             plan_resume_hint,
             extra_stable_sections: &[],
             extra_volatile_sections: &[],
             memory_entries: &[],
             memory_provider_source: None,
         }
+    }
+
+    pub(crate) fn with_request_history(mut self, history: Option<Vec<Value>>) -> Self {
+        self.request_history = history;
+        self
     }
 
     pub(crate) fn with_extra_sections(
@@ -889,7 +896,9 @@ pub(crate) fn assemble_context_pipeline(
         ));
     }
 
-    enqueue_active_turn_frame(state, input.user_content);
+    if input.runtime_signals.request_history.is_none() {
+        enqueue_active_turn_frame(state, input.user_content);
+    }
 
     let mut external = build_external_sources(
         input.runtime_signals.edge_profile,
@@ -935,7 +944,11 @@ pub(crate) fn assemble_context_pipeline(
         astra_turn_core::chat_turn_edge_profile::edge_profile_runtime_volatile_injections(
             input.runtime_signals.edge_profile,
         );
-    let mut turn_state = build_turn_state(state, input.user_content);
+    let mut turn_state = build_turn_state(
+        state,
+        input.user_content,
+        input.runtime_signals.request_history,
+    );
     if input.responses_reasoning_history
         == Some(astra_core::model_wire::responses::ReasoningHistory::CurrentTurn)
     {

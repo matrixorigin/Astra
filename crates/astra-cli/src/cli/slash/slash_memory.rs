@@ -189,7 +189,7 @@ pub(crate) use astra_memoria::memory_result_id;
 /// Build a short one-line display string for a raw memory JSON object.
 pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
     let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("?");
-    if let Some(entry) = prompts::memory_proto::MemoryEntry::parse(content) {
+    let summary = if let Some(entry) = prompts::memory_proto::MemoryEntry::parse(content) {
         entry.display_line()
     } else {
         let mtype = m.get("memory_type").and_then(|v| v.as_str()).unwrap_or("?");
@@ -201,6 +201,10 @@ pub(crate) fn format_memory_entry_line(m: &serde_json::Value) -> String {
             .take(80)
             .collect();
         format!("[{mtype}] {preview}")
+    };
+    match astra_tools::memoria::memory_project(m) {
+        Some(project) => format!("{project} · {summary}"),
+        None => summary,
     }
 }
 
@@ -279,6 +283,9 @@ fn print_memory_detail_value(m: &serde_json::Value) {
 
 pub(crate) fn memory_metadata(m: &serde_json::Value) -> Vec<(&'static str, String)> {
     let mut lines = vec![("id", memory_result_id(m).unwrap_or("?").to_owned())];
+    if let Some(project) = astra_tools::memoria::memory_project(m) {
+        lines.push(("project", project.to_owned()));
+    }
     for (label, field) in [("type", "memory_type"), ("created", "created_at")] {
         if let Some(value) = m[field].as_str().filter(|s| !s.is_empty()) {
             lines.push((label, value.replace(char::is_control, "")));
@@ -328,7 +335,7 @@ pub(crate) fn memory_preview(m: &serde_json::Value) -> (String, String) {
     }
     for (key, value) in memory_metadata(m) {
         match key {
-            "type" => info.push(value),
+            "type" | "project" => info.push(value),
             "created" => info.push(
                 value
                     .split_once('T')
@@ -427,7 +434,7 @@ mod tests {
         use serde_json::json;
         let items = [
             json!({"memory_id":"working-1","memory_type":"working","content":"continue the review"}),
-            json!({"memory_id":"0123456789abcdef","memory_type":"semantic","content":"visible"}),
+            json!({"memory_id":"0123456789abcdef","memory_type":"semantic","subject_id":"project:Juniper","content":"visible"}),
         ];
         let output = super::format_visible_memories(&items, "Empty").unwrap();
         assert!(
@@ -435,9 +442,11 @@ mod tests {
             "{output}"
         );
         assert!(
-            output.contains("[semantic] visible  0123456789abcdef"),
+            output.contains("Juniper · [semantic] visible  0123456789abcdef"),
             "{output}"
         );
+        assert!(super::memory_preview(&items[1]).1.contains("Juniper"));
+        assert!(super::memory_metadata(&items[1]).contains(&("project", "Juniper".into())));
         assert_eq!(
             super::format_visible_memories(&[], "Empty").unwrap(),
             "  Empty"

@@ -12352,7 +12352,7 @@ pub(crate) async fn run_tui_session(
                                     continue;
                                 }
 
-                                let mut inline_chat_submit = organization.and_then(Result::ok).map(|()| astra_prompts::memory_types::organize_memory_prompt());
+                                let mut inline_chat_submit = organization.and_then(Result::ok).map(|()| astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST.to_owned());
                                 if let Some(plan_goal) = continuation.is_none().then(|| slash_plan_goal(&text)).flatten() {
                                     let before = capture_plan_mode_ui_snapshot(&state);
                                     crate::cli::slash::slash_plan::ensure_local_plan_mode(

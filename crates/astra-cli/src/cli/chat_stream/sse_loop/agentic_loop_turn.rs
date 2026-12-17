@@ -563,7 +563,6 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
             // prompt matcher is used.
             serde_json::json!({"turn_intent": "auto"}),
         ),
-        ("context".to_string(), Value::Object(context)),
     ]);
     for field in [
         "user_intent",
@@ -589,6 +588,28 @@ pub(crate) fn server_loop_admission_payload_with_execution_time_budget(
                 .expect("ExecutionTimeBudget must remain JSON serializable"),
         );
     }
+    if message == astra_prompts::memory_types::ORGANIZE_MEMORY_REQUEST {
+        // This command already has one explicit job. It needs neither a Work
+        // decision nor skill routing. Keep normal server tool authorization.
+        request.insert("allow_tools".into(), json!(["memory"]));
+        request.insert("allow_skills".into(), json!([]));
+        request.insert(
+            "execution_policy".into(),
+            json!({
+                "turn_intent": "fixed_default", "skill_auto_route": "disabled"
+            }),
+        );
+        context
+            .get_mut("edge_profile")
+            .and_then(Value::as_object_mut)
+            .ok_or("memory organization needs an edge profile")?
+            .insert(
+                astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_ORGANIZATION
+                    .into(),
+                Value::Bool(true),
+            );
+    }
+    request.insert("context".into(), Value::Object(context));
     Ok(Value::Object(request))
 }
 
@@ -755,6 +776,15 @@ async fn prepare_chat_turn_payload(ctx: PrepareChatTurnRequest<'_>) -> PreparedC
         ),
         "thinking": thinking_config.to_payload_value(),
     });
+    if ctx.session_turn <= 1
+        && payload["edge_profile"]["git_branch"].is_string()
+        && ctx.project_root.join(".git").exists()
+        && let Some(label) = ctx.project_root.file_name().and_then(|name| name.to_str())
+    {
+        payload["edge_profile"]
+            [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_MEMORY_PROJECT] =
+            json!(label);
+    }
     payload["edge_profile"]
         [astra_turn_core::chat_turn_edge_profile::EDGE_PROFILE_KEY_RUNTIME_STABLE_TEXTS] =
         json!([crate::cli::mcp_config::MCP_SETUP_GUIDANCE]);

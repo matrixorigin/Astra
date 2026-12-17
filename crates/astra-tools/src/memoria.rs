@@ -13,6 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+mod context_index;
+pub use context_index::{ContextIndex, ContextNote, IndexError};
+
 /// HTTP method for Memoria API calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
@@ -78,6 +81,25 @@ const PROFILE_INDEX_LIMIT: usize = 5;
 const MEMORY_COMPACT_VIEW_MAX_CHARS: usize = 96;
 const MEMORY_OVERVIEW_VIEW_MAX_CHARS: usize = 280;
 
+fn valid_project(name: &str) -> bool {
+    !name.trim().is_empty()
+        && name.chars().count() <= 120
+        && !name.contains(char::is_control)
+        && !contains_sensitive_memory_content(name)
+}
+
+/// Other Memoria subjects are opaque to Astra. Never display one as a project.
+pub fn memory_project(row: &Value) -> Option<&str> {
+    let name = row.get("subject_id")?.as_str()?.strip_prefix("project:")?;
+    (name == name.trim() && valid_project(name)).then_some(name)
+}
+
+fn project_subject(args: &Value) -> Option<String> {
+    args.get("project")?
+        .as_str()
+        .map(|name| format!("project:{}", name.trim()))
+}
+
 fn recall_limit(args: &Value) -> usize {
     args.get("top_k")
         .and_then(Value::as_u64)
@@ -125,6 +147,7 @@ fn project_memory(item: &mut Value, view: &str) {
                 | "updated_at"
                 | "created_at"
                 | "session_id"
+                | "subject_id"
                 | "user_id"
         )
     });
@@ -141,25 +164,23 @@ fn truncate_preview(row: &mut serde_json::Map<String, Value>, limit: usize) {
     }
 }
 
-/// A small, query-free entry point. Never treat a malformed page as an empty
-/// profile or pass the original backend payload through to the model.
-fn profile_index(body: &str, cursor: Option<&str>) -> Value {
-    let invalid = || invalid_read("profile");
-    let Ok(mut page) = serde_json::from_str::<Value>(body) else {
-        return invalid();
-    };
+/// Validate the complete list page before projecting or selecting any rows.
+fn list_page(
+    body: &str,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Option<(Vec<Value>, Option<String>)> {
+    let mut page: Value = serde_json::from_str(body).ok()?;
     if !astra_memoria::usable_read(&page) {
-        return invalid();
+        return None;
     }
-    let next = match page.get("next_cursor") {
-        Some(Value::Null) => None,
-        Some(Value::String(id)) => Some(id.clone()),
-        _ => return invalid(),
+    let next = match page.get("next_cursor")? {
+        Value::Null => None,
+        Value::String(id) => Some(id.clone()),
+        _ => return None,
     };
-    let Some(rows) = page["items"].as_array_mut() else {
-        return invalid();
-    };
-    if rows.len() > PROFILE_INDEX_LIMIT
+    let rows = page["items"].as_array_mut()?;
+    if rows.len() > limit
         || !valid_tool_rows(rows)
         || next.as_ref().is_some_and(|id| {
             !astra_memoria::valid_next_cursor(
@@ -169,8 +190,17 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
             )
         })
     {
-        return invalid();
+        return None;
     }
+    Some((std::mem::take(rows), next))
+}
+
+/// A small, query-free entry point. Never treat a malformed page as empty.
+fn profile_index(body: &str, cursor: Option<&str>) -> Value {
+    let invalid = || invalid_read("profile");
+    let Some((mut rows, next)) = list_page(body, cursor, PROFILE_INDEX_LIMIT) else {
+        return invalid();
+    };
     for item in rows.iter_mut() {
         if item["memory_type"] != "profile" {
             return invalid();
@@ -178,7 +208,7 @@ fn profile_index(body: &str, cursor: Option<&str>) -> Value {
         let Some(row) = item.as_object_mut() else {
             return invalid();
         };
-        row.retain(|key, _| matches!(key.as_str(), "memory_id" | "content"));
+        row.retain(|key, _| matches!(key.as_str(), "memory_id" | "content" | "subject_id"));
         truncate_preview(row, MEMORY_COMPACT_VIEW_MAX_CHARS);
     }
     let mut index = json!({"items":rows, "has_more":next.is_some()});
@@ -1055,6 +1085,11 @@ impl MemoriaToolGateway {
         {
             return json!({"error":"Memory service returned a different type than requested. No results were selected."}).to_string();
         }
+        if let Some(subject) = project_subject(args)
+            && arr.iter().any(|row| row["subject_id"] != subject)
+        {
+            return json!({"error":"Memory service did not confirm the requested project. No results were selected."}).to_string();
+        }
         let limit = recall_limit(args);
         let mut response_ids = std::collections::HashSet::new();
         arr.retain(|item| {
@@ -1578,7 +1613,7 @@ impl MemoriaToolGateway {
             .timeout(timeout)
             .build()
             .ok()?;
-        let response = client
+        let mut request = client
             .get(url)
             .header("Authorization", authorization)
             .header("X-User-Id", &user_id)
@@ -1586,10 +1621,11 @@ impl MemoriaToolGateway {
                 ("session_id", session_id),
                 ("memory_type", "working"),
                 ("limit", limit_text.as_str()),
-            ])
-            .send()
-            .await
-            .ok()?;
+            ]);
+        if let Some(subject) = project_subject(args) {
+            request = request.query(&[("subject_id", subject)]);
+        }
+        let response = request.send().await.ok()?;
         if response.status() != reqwest::StatusCode::OK {
             return None;
         }
@@ -1859,8 +1895,8 @@ impl MemoriaToolGateway {
                     json!({"content": resolved_content, "memory_type": resolved_type});
 
                 // Memoria deduplicates within a subject. This is not an access boundary.
-                if let Some(project) = args["project"].as_str() {
-                    payload["subject_id"] = json!(format!("project:{}", project.trim()));
+                if let Some(subject) = project_subject(args) {
+                    payload["subject_id"] = Value::String(subject);
                 }
 
                 // Explicit `trust_tier` from the caller wins over the
@@ -1930,6 +1966,9 @@ impl MemoriaToolGateway {
                 inject_identity(&mut pl);
                 if let Some(kind) = args.get("memory_type").and_then(Value::as_str) {
                     pl["memory_types"] = json!([kind]);
+                }
+                if let Some(subject) = project_subject(args) {
+                    pl["subject_id"] = Value::String(subject);
                 }
                 // v2 `scope` → v1 `session_scope`. Memoria v1 understands
                 // "prefer" (rank session matches higher, still surface
@@ -2084,16 +2123,11 @@ impl MemoriaToolGateway {
     /// open circuit cannot hide a deterministic, actionable request error.
     pub fn validate_before_side_effects(op: &str, args: &Value) -> Option<Value> {
         if let Some(project) = args.get("project")
-            && (op != "remember"
-                || !project.as_str().is_some_and(|name| {
-                    !name.trim().is_empty()
-                        && name.chars().count() <= 120
-                        && !name.contains(char::is_control)
-                        && !contains_sensitive_memory_content(name)
-                }))
+            && (!matches!(op, "remember" | "recall")
+                || !project.as_str().is_some_and(valid_project))
         {
             return Some(
-                json!({"error":"Use project only with remember and a non-sensitive project name of up to 120 characters."}),
+                json!({"error":"Use project with remember or recall and a non-sensitive project name of up to 120 characters."}),
             );
         }
         if let Some(cursor) = args.get("cursor")
@@ -2879,6 +2913,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn context_index_distinguishes_empty_from_failed_or_out_of_scope_memoria_pages() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+        let admission = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let port = Arc::new(ToolTransportPort {
+            transport: astra_memoria::MemoriaToolTransport {
+                base_url: server.uri(),
+                credential: "scoped-key".into(),
+                owner_user_id: "memoria-owner".into(),
+                owner_scoped_master: false,
+            },
+            admission: Arc::clone(&admission),
+            denied: None,
+            write_owner: None,
+            after_snapshot: None,
+        });
+        let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(port);
+        let page = |items: Value| {
+            ResponseTemplate::new(200).set_body_json(json!({"items":items,"next_cursor":null}))
+        };
+        let row = json!({"memory_id":"m","memory_type":"profile","session_id":"s","user_id":"memoria-owner","content":"private note"});
+        for (response, expected) in [
+            (page(json!([])), Ok(0)),
+            (page(json!([row])), Ok(1)),
+            (
+                page(
+                    json!([{"user_id":"other","session_id":"s","memory_id":"m","content":"hidden"}]),
+                ),
+                Err(IndexError::InvalidPage),
+            ),
+            (
+                page(
+                    json!([{"user_id":"memoria-owner","session_id":"other","memory_id":"m","content":"hidden"}]),
+                ),
+                Err(IndexError::InvalidPage),
+            ),
+            (
+                ResponseTemplate::new(200).set_body_string("x".repeat(262145)),
+                Err(IndexError::InvalidPage),
+            ),
+            (ResponseTemplate::new(403), Err(IndexError::Access)),
+            (ResponseTemplate::new(503), Err(IndexError::Unavailable)),
+        ] {
+            let _request = Mock::given(method("GET"))
+                .and(path("/v1/memories"))
+                .and(query_param("session_id", "s"))
+                .and(header("x-user-id", "memoria-owner"))
+                .and(header("authorization", "Bearer scoped-key"))
+                .respond_with(response)
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let actual = gateway
+                .context_index(ContextIndex::Session("s"), Duration::from_secs(2))
+                .await;
+            assert_eq!(actual.map(|notes| notes.len()), expected);
+        }
+        assert!(admission.lock().unwrap().iter().all(|write| !write));
+    }
+
+    #[tokio::test]
     async fn composition_owned_port_supplies_scoped_tool_transport() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -3469,7 +3564,32 @@ mod tests {
                 MemoriaToolGateway::build_cloud_proxy_request("http://proxy", "remember", &scoped)
                     .unwrap();
             assert_eq!(payload["subject_id"], format!("project:{project}"));
-            assert!(MemoriaToolGateway::validate_before_side_effects("recall", &scoped).is_some());
+        }
+    }
+
+    #[test]
+    fn project_recall_requires_exact_subject_before_selection_or_truncation() {
+        let args = json!({"query":"release", "project":" North ", "scope":"session", "session_id":"s", "top_k":1});
+        assert!(MemoriaToolGateway::validate_before_side_effects("recall", &args).is_none());
+        let (_, body, _) =
+            MemoriaToolGateway::build_cloud_proxy_request("http://proxy", "recall", &args).unwrap();
+        assert_eq!(body["subject_id"], "project:North");
+        assert_eq!(body["session_scope"], "only");
+        let note = json!({"memory_id":"n","memory_type":"semantic","subject_id":"project:North","content":"release"});
+        let read = |rows: Value, ids: &mut Vec<String>| {
+            MemoriaToolGateway::decorate_recall_response_with_view(&rows.to_string(), ids, &args)
+        };
+        let mut ids = Vec::new();
+        let result = read(json!([note]), &mut ids);
+        assert_eq!(ids, ["n"]);
+        assert!(result.contains("project:North"));
+        for subject in [Value::Null, json!("project:north"), json!("project:South")] {
+            ids.clear();
+            let wrong = json!({"memory_id":"s","subject_id":subject,"content":"unrelated"});
+            let result = read(json!([note, wrong]), &mut ids);
+            assert!(memoria_output_is_error(&result));
+            assert!(!result.contains("unrelated"));
+            assert!(ids.is_empty());
         }
     }
 
