@@ -44,13 +44,13 @@ export function useVisiblePoll({
     const jitter = (delay: number) =>
       Math.max(250, Math.round(delay * (0.8 + Math.random() * 0.4)));
 
-    const schedule = (delay: number) => {
+    const schedule = (delay: number, latestDelay = Infinity) => {
       clearTimer();
       if (cancelled || document.visibilityState !== "visible") return;
       timer = window.setTimeout(() => {
         timer = null;
         void run();
-      }, jitter(delay));
+      }, Math.min(latestDelay, jitter(delay)));
     };
 
     async function run() {
@@ -75,7 +75,7 @@ export function useVisiblePoll({
         schedule(intervalMs);
       } else {
         failures = Math.min(failures + 1, 6);
-        schedule(Math.min(maximumIntervalMs, intervalMs * 2 ** failures));
+        schedule(Math.min(maximumIntervalMs, intervalMs * 2 ** failures), maximumIntervalMs);
       }
     }
 
