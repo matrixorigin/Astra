@@ -1464,6 +1464,14 @@ mod tests {
             ("provider_http_status", serde_json::json!(600)),
             (
                 "provider_diagnostic",
+                serde_json::json!({"code":"filtered","error_type":"missing","policy":"private"}),
+            ),
+            (
+                "provider_diagnostic",
+                serde_json::json!({"code":{"recognized":"content_filter"},"error_type":"missing","policy":"cybersecurity"}),
+            ),
+            (
+                "provider_diagnostic",
                 serde_json::json!({"code":{"recognized":"private upstream text"},"error_type":"missing"}),
             ),
             (

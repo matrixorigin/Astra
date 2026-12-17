@@ -883,6 +883,7 @@ dependencies = [
  "fnv",
  "futures-util",
  "lru",
+ "memchr",
  "proptest",
  "pulldown-cmark",
  "regex",

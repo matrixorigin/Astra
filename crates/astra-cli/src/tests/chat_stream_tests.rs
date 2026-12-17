@@ -615,6 +615,8 @@ pub(crate) fn basic_chat_context<'a>(
 #[tokio::test]
 #[serial_test::serial]
 async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
+    let _home = crate::test_utils::HomeGuard::temp();
+    let _credentials = crate::test_utils::isolate_credentials();
     let temp = tempfile::tempdir().unwrap();
     let _journal_guard = ProcessJournalDirGuard::new(temp.path());
     use astra_turn_core::tool_ledger_receipt::{
@@ -636,79 +638,149 @@ async fn stream_chat_sse_failure_keeps_provider_evidence_in_turn_failure() {
         EMPTY_TOOL_LEDGER_ROOT,
         true,
     );
-    for replay_only in [false, true] {
-        let mut events = vec![serde_json::json!({
-            "type":"session_info", "session_id":"failure-session", "run_id":"failure-run"
-        })];
-        if !replay_only {
-            events.push(serde_json::json!({
-                "type":"run_error", "run_id":"failure-run", "error":"provider failure",
-                "error_kind":"provider_failure", "source":"provider_response", "provider_http_status":200,
-                "provider_diagnostic":{"code":"missing","error_type":"unrecognized"},
-                "recovery_block":"missing_recovery_evidence",
-                "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
-            }));
-        }
-        events.push(astra_services::runs::transform_run_event_for_client(serde_json::json!({
-            "event_type":"run_finished", "data":{
-                "run_id":"failure-run", "owner_generation":1, "tool_ledger_receipt":receipt,
-                "status":"failed", "error":"provider failure", "error_kind":"provider_failure",
-                "source":"provider_response", "provider_http_status":200,
-                "provider_diagnostic":{"code":"missing","error_type":"unrecognized"},
-                "recovery_block":"missing_recovery_evidence",
-                "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":"provider_error_event"
-            }
-        })));
-        let body = events
-            .iter()
-            .map(|event| format!("data: {event}\n\n"))
-            .collect::<String>();
-        let app = Router::new().route(
-            "/chat/stream",
-            post(move || {
-                let body = body.clone();
-                async move { (TEST_SSE_HEADERS, body) }
-            }),
-        );
-        let base = spawn_mock(app).await;
-        let api = astra_thin_client::ThinClient::new(&base, None).unwrap();
-        let registry = astra_runtime::skills::empty_unified_registry();
-        let context = basic_chat_context(&api, &registry, "test");
-        let mut pm = PermissionManager::new(true);
-        let failure = stream_chat_sse(ChatTurnParams::basic_cli(
-            &context,
-            "fake-token",
+    use crate::cli::turn::turn_failure_reporting::{last_provider_details, report_turn_failure};
+    use astra_core::error_kind::ProviderRecoveryBlock::{
+        MissingRecoveryEvidence, RecoveryExhausted,
+    };
+    use serde_json::json;
+    let cases = [
+        (
             None,
-            &mut pm,
-        ))
-        .await
-        .expect_err("the remote run failed");
-        let outcomes = failure
-            .partial
-            .canonical_tool_outcomes()
-            .expect("failed root ledger");
-        assert_eq!(outcomes.requested, 4);
-        assert_eq!(
-            (outcomes.succeeded, outcomes.failed, outcomes.rejected),
-            (2, 1, 1)
-        );
-        let metadata = failure.partial.error_metadata.expect("provider evidence");
-        assert_eq!(metadata["provider_http_status"], 200);
-        assert_eq!(
-            metadata["provider_diagnostic"]["error_type"],
-            "unrecognized"
-        );
-        assert_eq!(metadata["recovery_block"], "missing_recovery_evidence");
-        assert_eq!(
-            failure
+            json!({"code":"missing","error_type":"unrecognized"}),
+            MissingRecoveryEvidence,
+        ),
+        // A selected machine label can survive conflicting upstream evidence.
+        // Only the explicit policy field authorizes a specific explanation.
+        (
+            None,
+            json!({"code":{"recognized":"cyber_policy"},"error_type":"missing"}),
+            MissingRecoveryEvidence,
+        ),
+        (
+            Some("cybersecurity"),
+            json!({"code":"filtered","error_type":"filtered","policy":"cybersecurity"}),
+            RecoveryExhausted,
+        ),
+        (
+            Some("content"),
+            json!({"code":"filtered","error_type":"missing","policy":"content"}),
+            MissingRecoveryEvidence,
+        ),
+    ];
+    for (policy, diagnostic, block) in cases {
+        let stream_reason = if policy == Some("content") {
+            "provider_incomplete_event"
+        } else {
+            "provider_error_event"
+        };
+        for replay_only in [false, true] {
+            let mut events = vec![json!({
+                "type":"session_info", "session_id":"failure-session", "run_id":"failure-run"
+            })];
+            let mut data = json!({
+                "run_id":"failure-run", "error":"provider failure",
+                "error_kind":"provider_failure", "source":"provider_response", "provider_http_status":200,
+                "provider_diagnostic":diagnostic, "recovery_block":block,
+                "provider_request_id":"req_0123456789abcdef", "stream_failure_reason":stream_reason
+            });
+            if !replay_only {
+                let mut error = data.clone();
+                error["type"] = json!("run_error");
+                events.push(error);
+            }
+            data["owner_generation"] = json!(1);
+            data["tool_ledger_receipt"] = json!(receipt);
+            data["status"] = json!("failed");
+            events.push(astra_services::runs::transform_run_event_for_client(
+                json!({
+                    "event_type":"run_finished", "data":data
+                }),
+            ));
+            let body = events
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>();
+            let app = Router::new().route(
+                "/chat/stream",
+                post(move || {
+                    let body = body.clone();
+                    async move { (TEST_SSE_HEADERS, body) }
+                }),
+            );
+            let base = spawn_mock(app).await;
+            let api = astra_thin_client::ThinClient::new(&base, None).unwrap();
+            let registry = astra_runtime::skills::empty_unified_registry();
+            let context = basic_chat_context(&api, &registry, "test");
+            let mut pm = PermissionManager::new(true);
+            let failure = stream_chat_sse(ChatTurnParams::basic_cli(
+                &context,
+                "fake-token",
+                None,
+                &mut pm,
+            ))
+            .await
+            .expect_err("the remote run failed");
+            let outcomes = failure
                 .partial
-                .observed_run_terminal
-                .unwrap()
-                .recovery_block,
-            Some(astra_core::error_kind::ProviderRecoveryBlock::MissingRecoveryEvidence)
-        );
-        assert_eq!(metadata["provider_request_id"], "req_0123456789abcdef");
-        assert_eq!(metadata["stream_failure_reason"], "provider_error_event");
+                .canonical_tool_outcomes()
+                .expect("failed root ledger");
+            assert_eq!(outcomes.requested, 4);
+            assert_eq!(
+                (outcomes.succeeded, outcomes.failed, outcomes.rejected),
+                (2, 1, 1)
+            );
+            let mut state = crate::SessionState::default();
+            let mut ui = crate::tests::TestUi::default();
+            report_turn_failure(
+                &mut state,
+                None,
+                "test",
+                &failure,
+                std::time::Instant::now(),
+                &mut ui,
+            );
+            let message = ui.errors.first().unwrap();
+            let details = last_provider_details(&state).unwrap();
+            if let Some(kind) = policy {
+                let reason = format!("The provider blocked this request under its {kind} policy.");
+                assert!(message.starts_with(&reason), "{message}");
+                assert!(details.contains(&reason), "{details}");
+                assert!(
+                    message.contains(if block == RecoveryExhausted {
+                        "The retry has been used."
+                    } else {
+                        "Astra stopped without another attempt."
+                    }),
+                    "{message}"
+                );
+                assert!(!message.contains("switch with /model"));
+                assert!(!message.contains("gave no reason") && !details.contains("gave no reason"));
+            } else {
+                assert!(
+                    message.starts_with("The provider opened the stream, then returned an error."),
+                    "{message}"
+                );
+                assert!(!details.contains("cybersecurity policy"));
+                assert_eq!(
+                    message.contains("gave no reason"),
+                    diagnostic["code"] == "missing"
+                );
+            }
+            let metadata = failure.partial.error_metadata.expect("provider evidence");
+            assert_eq!(metadata["provider_http_status"], 200);
+            assert_eq!(metadata["provider_diagnostic"], diagnostic);
+            assert_eq!(metadata["recovery_block"], json!(block));
+            assert_eq!(
+                failure
+                    .partial
+                    .observed_run_terminal
+                    .unwrap()
+                    .recovery_block,
+                Some(block)
+            );
+            assert_eq!(metadata["provider_request_id"], "req_0123456789abcdef");
+            assert_eq!(metadata["stream_failure_reason"], stream_reason);
+        }
     }
 }
 

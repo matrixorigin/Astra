@@ -66,7 +66,6 @@ pub(crate) fn redact_provider_secrets(s: &str) -> String {
 fn provider_diagnostic_projector(
     route: &LlmExecutionRoute<'_>,
     bearer: Option<&str>,
-    match_fragments: bool,
 ) -> impl Fn(&str, usize) -> Option<String> + use<> {
     const FIELD_LIMIT: usize = 8 * 1024;
     const SECRET_LIMIT: usize = 32;
@@ -175,7 +174,7 @@ fn provider_diagnostic_projector(
         if !safe || text.is_empty() || text.len() > FIELD_LIMIT {
             return None;
         }
-        if astra_core::error_kind::overlaps_provider_secret(text, &secrets, match_fragments) {
+        if astra_core::error_kind::overlaps_provider_secret(text, &secrets) {
             return None;
         }
         // Omit a field containing a known credential before any pattern can
@@ -199,9 +198,7 @@ fn provider_diagnostic_projector(
             text.truncate(end);
             text.push('…');
         }
-        if text != original
-            && astra_core::error_kind::overlaps_provider_secret(&text, &secrets, match_fragments)
-        {
+        if text != original && astra_core::error_kind::overlaps_provider_secret(&text, &secrets) {
             return None;
         }
         Some(text)
@@ -222,9 +219,7 @@ fn log_provider_http_error(
         return;
     }
 
-    // Preserve useful HTTP diagnostics while withholding known credentials
-    // and overlapping provider IDs even when embedded in prose.
-    let project = provider_diagnostic_projector(route, bearer, false);
+    let project = provider_diagnostic_projector(route, bearer);
     let oversized = body.len() > BODY_LIMIT;
     let trimmed = if oversized {
         ""
@@ -345,7 +340,7 @@ fn safe_provider_request_id(
     bearer: Option<&str>,
 ) -> Option<String> {
     let id = astra_core::validated_llm_provider_request_id(value)?;
-    let projected = provider_diagnostic_projector(route, bearer, true)(&id, 128)?;
+    let projected = provider_diagnostic_projector(route, bearer)(&id, 128)?;
     (projected == id).then_some(id)
 }
 
@@ -358,7 +353,7 @@ fn filter_provider_response_id(
     bearer: Option<&str>,
 ) {
     if let Some(id) = result.response_id.as_deref() {
-        let projected = provider_diagnostic_projector(route, bearer, true)(id, id.len());
+        let projected = provider_diagnostic_projector(route, bearer)(id, id.len());
         if projected.as_deref() != Some(id) {
             result.response_id = None;
         }
@@ -425,6 +420,9 @@ fn attach_provider_response_details(
     }
     error.with_details_json(details.to_string())
 }
+
+// Internal classification, independent of the redacted upstream labels.
+pub(crate) const RESPONSES_POLICY_REFUSAL: &str = "provider_policy_refusal";
 
 /// Only the direct Responses classifier normalizes a temporary failure to
 /// server_error. Use the same candidate for EOF confirmation and scheduling.
@@ -577,7 +575,7 @@ fn moi_model_gateway_error(
         .get("retryable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let project = provider_diagnostic_projector(route, bearer, true);
+    let project = provider_diagnostic_projector(route, bearer);
     let safe_token = |value: &str| project(value, 64).filter(|projected| projected == value);
     let safe_code = safe_token(code);
     let action = error
@@ -6334,6 +6332,12 @@ fn llm_io_error_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'st
                 return reason;
             }
         }
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+        {
+            return Some("unexpected_eof");
+        }
         cause = error.source();
     }
     None
@@ -6439,6 +6443,10 @@ async fn call_prepared_llm_attempts(
     let attempt_observer = controlled_attempt_observer
         .as_ref()
         .map(|observer| observer as &dyn ProviderAttemptObserver);
+    let is_responses = route
+        .inference_protocol
+        .unwrap_or_else(|| llm_provider_protocol(provider))
+        == LlmProviderProtocol::OpenAiResponses;
     let subscription = route.subscription;
     let subscription_client = subscription
         .map(|binding| binding.http_client())
@@ -6717,6 +6725,20 @@ async fn call_prepared_llm_attempts(
                             request_deadline.as_millis()
                         ),
                     );
+                } else if !retry_safe && llm_transport_error_reason(&e) == "unexpected_eof" {
+                    // The POST may have arrived. Never replay it here. Direct Responses
+                    // preparation permits only local functions and no body overrides.
+                    let direct = is_responses
+                        && subscription.is_none()
+                        && !uses_moi_model_gateway_error_contract(header_overrides)
+                        && purpose == astra_turn_types::InferencePurpose::PrimaryAgent;
+                    error = astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::StreamTransport,
+                        "The connection closed before response headers arrived. The provider may have received the request.",
+                    ).with_details_json(json!({
+                        "source":"provider_send", "stream_failure_reason":"eof_before_headers",
+                        "direct_responses":direct
+                    }).to_string());
                 }
                 if retry_safe {
                     finish_observed_provider_error(attempt_observer, observed_attempt, &error)
@@ -6748,10 +6770,6 @@ async fn call_prepared_llm_attempts(
         let with_response_evidence =
             |error| attach_provider_response_details(error, status, request_id);
         if response.status().is_success() {
-            let is_responses = route
-                .inference_protocol
-                .unwrap_or_else(|| llm_provider_protocol(provider))
-                == LlmProviderProtocol::OpenAiResponses;
             if subscription.is_none() && !is_responses {
                 cooldown.with(model_key, |c| c.record_success());
             }
@@ -7127,10 +7145,6 @@ async fn call_prepared_llm_attempts(
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
         let remaining = total_budget.saturating_sub(started.elapsed());
-        let is_responses = route
-            .inference_protocol
-            .unwrap_or_else(|| llm_provider_protocol(provider))
-            == LlmProviderProtocol::OpenAiResponses;
         let compatible_bad_request = status == 400
             && llm_provider_protocol(provider) == LlmProviderProtocol::OpenAiCompatible
             && !uses_moi_model_gateway_error_contract(header_overrides)
@@ -7376,10 +7390,10 @@ async fn call_prepared_llm_attempts(
         // backends retain bounded diagnostics after credential projection.
         let base_error = if is_responses || !ordinary_provider || (400..500).contains(&status) {
             format!("LLM request rejected: {status}")
-        } else if let Some(detail) =
-            provider_diagnostic_projector(&route, lease.as_ref().map(|lease| lease.bearer()), true)(
-                &text, 500,
-            )
+        } else if let Some(detail) = provider_diagnostic_projector(
+            &route,
+            lease.as_ref().map(|lease| lease.bearer()),
+        )(&text, 500)
         {
             format!("LLM error {status}: {detail}")
         } else {
@@ -9347,8 +9361,7 @@ async fn call_llm_nonstream_attempts(
                     "LLM provider authentication failed".to_owned()
                 } else if structured_body.is_some() {
                     format!("LLM request rejected: {status}")
-                } else if let Some(detail) =
-                    provider_diagnostic_projector(&route, None, true)(&text, 500)
+                } else if let Some(detail) = provider_diagnostic_projector(&route, None)(&text, 500)
                 {
                     format!("LLM non-stream request error {status}: {detail}")
                 } else {
@@ -13525,7 +13538,7 @@ mod tests {
     }
 
     #[derive(Clone, Default)]
-    struct ProviderLogCapture(Arc<Mutex<Vec<HashMap<String, String>>>>);
+    pub(super) struct ProviderLogCapture(pub(super) Arc<Mutex<Vec<HashMap<String, String>>>>);
 
     impl<S: tracing::Subscriber> Layer<S> for ProviderLogCapture {
         fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
@@ -13555,7 +13568,7 @@ mod tests {
                         .status(403)
                         .body(Body::from(
                             json!({"error": {
-                                "code": "provider_policy_denied",
+                                "code": "denied-JfV9Gc72",
                                 "type": details.join("; "),
                                 "message": "account is blocked",
                             }})
@@ -13570,7 +13583,7 @@ mod tests {
             let base = base.clone();
             tokio::spawn(async move {
                 let suffix = if streaming { "stream" } else { "nonstream" };
-                let key = format!("provider-opaque-{suffix}");
+                let key = format!("qQ83JfV9Gc72-{suffix}");
                 let token = format!("token-opaque-{suffix}");
                 let header = format!("header-opaque-{suffix}");
                 let headers = HashMap::from([
@@ -13599,7 +13612,8 @@ mod tests {
                         })
                     })
                     .expect("provider error log");
-                assert_eq!(log["upstream_code"], "provider_policy_denied");
+                assert_eq!(log["upstream_code"], "<unavailable>");
+                assert!(!format!("{logs:?}").contains("JfV9Gc72"));
                 assert!(log["upstream_message"].contains("account is blocked"));
                 assert_eq!(log["upstream_type"], "<unavailable>");
                 for secret in [&key, &token, &header] {
@@ -13708,14 +13722,20 @@ mod tests {
                 "opaque-secret opaque+query opaque%2Bquery",
                 false,
             );
-            log_provider_http_error(
-                &span,
-                &call.route,
-                None,
-                403,
-                "Bearer another-secret access_token=longOpaqueCredential123456",
-                false,
-            );
+            // Exercise pattern redaction independently of the configured
+            // Bearer header and query, which also overlap this message.
+            let unconfigured =
+                trace_fixture_call(&messages, "https://provider.example/v1", "openai");
+            for route in [&unconfigured.route, &call.route] {
+                log_provider_http_error(
+                    &span,
+                    route,
+                    None,
+                    403,
+                    "Bearer another-secret access_token=longOpaqueCredential123456",
+                    false,
+                );
+            }
             call.route.api_key = "high-entropy-secret-key-prod";
             log_provider_http_error(
                 &span,
@@ -13764,13 +13784,14 @@ mod tests {
             log_provider_http_error(&span, &call.route, None, 403, "private page", false);
         });
         let logs = capture.0.lock().unwrap();
-        assert_eq!(logs.len(), 9);
+        assert_eq!(logs.len(), 10);
         assert_eq!(logs[0]["upstream_code"], "policy_denied");
         assert!(logs[0]["upstream_message"].contains("account blocked"));
         assert_eq!(logs[1]["upstream_message"], "<unavailable>");
         assert_eq!(logs[2]["diagnostic"], "available");
         assert_eq!(logs[3]["upstream_message"], "<unavailable>");
         assert_eq!(logs[4]["upstream_message"], "<unavailable>");
+        assert_eq!(logs[5]["upstream_message"], "<unavailable>");
         let rendered = format!("{logs:?}");
         for secret in [
             "opaque-secret",
@@ -13783,7 +13804,7 @@ mod tests {
         ] {
             assert!(!rendered.contains(secret), "{rendered}");
         }
-        for log in &logs[5..] {
+        for log in &logs[6..] {
             assert_eq!(log["diagnostic"], "unavailable");
         }
     }
@@ -14879,42 +14900,44 @@ mod tests {
     async fn spawn_truncated_sse_server(
         body: &'static [u8],
         request_count: usize,
-    ) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for _ in 0..request_count {
-                let (socket, _) = listener.accept().await.unwrap();
-                let mut request = tokio::io::BufReader::new(socket);
-                let mut content_length = 0;
-                loop {
-                    let mut line = String::new();
-                    assert!(request.read_line(&mut line).await.unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = value.trim().parse::<usize>().unwrap();
-                    }
-                }
-                // Drain POST bodies before closing so this fixture produces
-                // HTTP premature EOF, not an OS-dependent TCP reset.
-                let mut request_body = vec![0; content_length];
-                request.read_exact(&mut request_body).await.unwrap();
-                let mut socket = request.into_inner();
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len() + 64
-                );
-                socket.write_all(headers.as_bytes()).await.unwrap();
-                socket.write_all(body).await.unwrap();
-                socket.shutdown().await.unwrap();
+    ) -> (String, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        spawn_interrupted_http_server(Some(body), request_count).await
+    }
+
+    use crate::server::provider_test_support::spawn_interrupted_http_server;
+
+    #[tokio::test]
+    async fn eof_before_headers_keeps_delivery_unknown_without_transport_replay() {
+        for direct in [true, false] {
+            let (base, server) = spawn_interrupted_http_server(None, 1).await;
+            let messages = [json!({"role":"user","content":"fixture"})];
+            let mut call = trace_fixture_call(&messages, &base, "openai");
+            if direct {
+                call.route.inference_protocol = Some(LlmProviderProtocol::OpenAiResponses);
+                call.route.response_scope = Some("scope");
             }
-        });
-        (format!("http://{address}"), server)
+            call.thinking = &ThinkingConfig::ModelDefault;
+            let observer = RecordingAttemptObserver::default();
+            let error = call_trace_fixture(call, true, Some(&observer))
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert_eq!(
+                error.kind,
+                astra_core::ErrorKind::StreamTransport,
+                "{error:?}"
+            );
+            let details: Value =
+                serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                details,
+                json!({"source":"provider_send","stream_failure_reason":"eof_before_headers","direct_responses":direct})
+            );
+            assert_eq!(
+                *observer.finished.lock().unwrap(),
+                vec![(0, astra_services::InferenceTerminalStatus::DeliveryUnknown)]
+            );
+        }
     }
 
     #[tokio::test]
@@ -15098,7 +15121,7 @@ mod tests {
             "/responses",
             post(|| async {
                 let event = json!({"type":"error","error":{
-                    "code":"upstream_error","type":"opaqueSessionValueQ9","message":"private output"
+                    "code":"upstream_error","type":"backend_capacity","message":"No capacity available"
                 }});
                 Response::builder()
                     .header("content-type", "text/event-stream")
@@ -15118,8 +15141,7 @@ mod tests {
             .with_subscriber(tracing_subscriber::registry().with(capture.clone()))
             .await
             .unwrap_err();
-        // The opaque type is deliberately logged as unavailable and makes
-        // the otherwise transient code ineligible for safe recovery.
+        // An unknown type still blocks recovery even when the log explains it.
         assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
         let details: Value = serde_json::from_str(error.details_json.as_deref().unwrap()).unwrap();
         assert_eq!(details["stream_before_output"], true);
@@ -15145,14 +15167,15 @@ mod tests {
         assert!(events.next().is_none(), "no transport replay");
         assert_eq!(log["provider_request_id"], "req_0123456789abcdef");
         assert_eq!(log["upstream_code"], "upstream_error");
-        assert_eq!(log["upstream_type"], "unrecognized");
-        let diagnostic = format!("{error:?}{logs:?}");
-        assert!(!diagnostic.contains("private"));
-        assert!(!diagnostic.contains("opaqueSessionValueQ9"));
+        assert_eq!(log["upstream_type"], "backend_capacity");
+        assert_eq!(log["upstream_message"], "No capacity available");
+        let diagnostic = format!("{error:?}");
+        assert!(!diagnostic.contains("No capacity available"));
+        assert!(!diagnostic.contains("backend_capacity"));
     }
 
     #[tokio::test]
-    async fn responses_request_id_matching_route_secret_is_withheld_everywhere() {
+    async fn responses_stream_error_withholds_embedded_credential_fragments_and_request_id() {
         use tracing::instrument::WithSubscriber;
         let app = Router::new().route(
             "/responses",
@@ -15161,7 +15184,7 @@ mod tests {
                     .header("content-type", "text/event-stream")
                     .header("x-request-id", "req_0123456789abcdef")
                     .body(Body::from(
-                        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\"}}\n\n",
+                        "data: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"type\":\"denied-01234567\",\"message\":\"Access denied for client 89abcdef today.\"}}\n\n",
                     ))
                     .unwrap()
             }),
@@ -15191,7 +15214,12 @@ mod tests {
             .find(|log| log.contains_key("upstream_code"))
             .unwrap();
         assert_eq!(log["provider_request_id"], "");
-        assert!(!format!("{error:?}{logs:?}{spans:?}").contains("req_0123456789abcdef"));
+        assert_eq!(log["upstream_code"], "server_error");
+        assert!(!log.contains_key("upstream_message"));
+        let rendered = format!("{error:?}{logs:?}{spans:?}");
+        for fragment in ["01234567", "89abcdef"] {
+            assert!(!rendered.contains(fragment));
+        }
     }
 
     #[test]
@@ -15268,7 +15296,7 @@ mod tests {
             Some("req_aaaaaaaaaaaaaaaa")
         );
         assert!(
-            provider_diagnostic_projector(&call.route, None, false)(
+            provider_diagnostic_projector(&call.route, None)(
                 "upstream request req_0123456789abcdef failed",
                 512
             )
@@ -15291,7 +15319,7 @@ mod tests {
         )]);
         call.route.header_overrides = Some(&shared_suffix_headers);
         assert!(safe_provider_request_id("req_0123456789abcdef", &call.route, None).is_none());
-        let project_log = provider_diagnostic_projector(&call.route, None, false);
+        let project_log = provider_diagnostic_projector(&call.route, None);
         assert!(project_log("upstream request req_0123456789abcdef failed", 512).is_none());
         assert_eq!(
             project_log("ordinary provider error", 512).as_deref(),

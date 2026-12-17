@@ -599,10 +599,11 @@ impl ToolHandler<RuntimeToolExecutor> for IntrospectToolHandler {
             && (args.get("explain").is_some()
                 || !args["artifact"].as_str().is_some_and(|h| {
                     h.starts_with(astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX)
+                        || h.starts_with(astra_services::session_artifact_store::SESSION_TOOL_RESULT_ARTIFACT_URI_PREFIX)
                 }))
         {
             return astra_tools::ToolResult::error(
-                "find requires a context-history artifact".to_owned(),
+                "find requires a context-history or tool-result handle in artifact. For Explain, omit find and use offset/max_bytes.".to_owned(),
             );
         }
         if args.get("explain").is_some() {

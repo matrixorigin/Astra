@@ -130,6 +130,10 @@ pub struct ProviderFailureEntry {
     pub error_kind: String,
     pub failure_stage: String,
     pub stream_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_delivery: Option<astra_core::error_kind::StreamDeliveryEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_diagnostic: Option<astra_core::error_kind::ProviderStreamDiagnostic>,
     pub provider_request_id: Option<String>,
     pub provider_http_status: Option<u64>,
     pub latency_ms: Option<u64>,
@@ -137,7 +141,7 @@ pub struct ProviderFailureEntry {
 
 impl ProviderFailureEntry {
     fn summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "kind={} stage={} stream_reason={} provider_request_id={} provider_http_status={} latency_ms={}",
             self.error_kind,
             self.failure_stage,
@@ -147,7 +151,17 @@ impl ProviderFailureEntry {
                 .map_or_else(|| "unknown".into(), |status| status.to_string()),
             self.latency_ms
                 .map_or_else(|| "unknown".into(), |ms| ms.to_string())
-        )
+        );
+        if let Some(delivery) = self.stream_delivery {
+            summary.push_str(&format!(" stream_delivery={}", serde_json::json!(delivery)));
+        }
+        if let Some(diagnostic) = &self.provider_diagnostic {
+            summary.push_str(&format!(
+                " provider_diagnostic={}",
+                serde_json::json!(diagnostic)
+            ));
+        }
+        summary
     }
 }
 

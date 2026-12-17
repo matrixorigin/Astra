@@ -274,11 +274,18 @@ class CiScopeTests(unittest.TestCase):
 
     def test_sdk_change_also_validates_web_consumer(self) -> None:
         scopes = classify(["packages/sdk/src/client.ts"])
+        self.assertFalse(scopes["test_core"])
         self.assertTrue(scopes["sdk"])
         self.assertTrue(scopes["web"])
         self.assertFalse(scopes["rust"])
         self.assertTrue(scopes["online_integration"])
         self.assertFalse(scopes["online_core"])
+
+    def test_sdk_error_kinds_select_runtime_contract(self) -> None:
+        scopes = classify(["packages/sdk/src/explain-analyze-error-kinds.json"])
+        self.assertTrue(scopes["test_core"])
+        self.assertTrue(scopes["sdk"])
+        self.assertTrue(scopes["web"])
 
     def test_web_change_selects_real_next_integration_without_unrelated_lanes(self) -> None:
         scopes = classify(["web/app/page.tsx"])

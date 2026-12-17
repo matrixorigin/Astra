@@ -75,6 +75,15 @@ recovery projection. Structured non-stream failures use the same bounded
 status/cause/request-ID diagnostics as streaming failures, never the raw
 provider body.
 
+If the HTTP connection closes before response headers arrive, Astra reports
+`eof_before_headers`. The provider may have received and billed the request.
+The transport records unknown delivery and does not resend the POST. For a
+direct primary Responses request with only local functions, the agent can use
+its existing single recovery round after a cancellable three-second delay.
+This requires a complete tool ledger with no unknown outcomes and sufficient
+work time. The new attempt retains prior tool results. Subscription and MOI
+gateway requests are excluded. No HTTP status or provider ID is inferred.
+
 A direct Responses HTTP 200 stream can end before a response ID or any output
 arrives. If the decoder confirms EOF before delivery, the turn can use its
 existing single recovery round with the retained conversation and tool results.
@@ -93,13 +102,40 @@ counts. They record recognized, filtered upstream error labels when available.
 Raw error prose, unknown labels, request contents and credentials stay out of
 these diagnostics. A diagnostic label never authorizes another attempt.
 
+Current-run introspection includes the same validated stream delivery and
+provider diagnostic in its errors facet. For a previous run use the durable
+run projection. Neither path includes private log details.
+
 For a stopped request, search the server's `astra::provider_recovery` warning
 by session or run ID. It links the round and filtered provider request ID to
 the recovery decision and available delivery evidence. A successful HTTP
 handshake can precede a stream error. The event status is recorded separately
 when numeric statuses agree. Each code and error type is either a recognized
 label or marked missing, malformed, unrecognized or filtered. The envelope
-type `error` is never a diagnosis.
+type `error` is never a diagnosis. Recognized cybersecurity and content policy
+labels give the CLI and run inspection a specific reason for the refusal.
+The decoder records an unambiguous classification in the optional
+`provider_diagnostic.policy` field (`cybersecurity` or `content`) before
+filtering the labels. Conflicting policy categories across top-level and
+nested codes, error types or the incomplete reason suppress this explanation.
+Live errors and terminal replay use the field for display only. Credential
+filtering can hide a label without changing the recovery decision or the
+fixed refusal explanation. Provider prose never determines that
+classification or triggers a retry.
+
+A direct HTTP 200 Responses `error` with an explicit `cyber_policy` code and
+no conflicting details may use the existing single recovery allowance after
+a cancellable three-second delay. This requires a verified empty delivery,
+clean EOF and remaining work budget. Keep the original model, reasoning
+settings and conversation without adding a retry prompt. Repeated refusals
+stop with the policy diagnosis. Other policy labels do not qualify.
+
+Responses startup frames can include configuration and zero-valued tool
+usage counters before any output. These fields do not obscure subsequent
+text or tool selection. When supplied, tool usage must include both image
+generation and web search. Output token details and cache counters are optional.
+Nonzero or malformed tool usage, unknown response
+fields and contradictory lifecycle data still prevent automatic recovery.
 
 The CLI and run record show the first evidence that prevents proving an
 empty response, including answer text, a tool selection, an unverifiable
@@ -115,6 +151,17 @@ establish execution. For bounded unknown machine labels, the CLI reference match
 unknown fields only, scoped to one process lifetime. Use the provider request
 ID for escalation. Neither the digest nor the event description grants retry
 permission.
+
+For direct Responses requests the existing Server warning on
+`astra_runtime::llm_client` includes credential-filtered upstream code, type
+(128 bytes each) and message (512 bytes) when available. Both streaming and non-success
+HTTP warnings omit fields that overlap known credential fragments, even in
+the middle of a sentence. This can also suppress ordinary words shared with
+credentials. Correlate the warning with
+`astra::provider_recovery` by request ID or fingerprint. Treat logs as sensitive
+because providers may echo business data. Subscription, gateway-contract and
+Runner replay paths retain structured diagnostics only. Provider prose never
+enters the run record, model context or recovery decision.
 
 When available, the failed inference step records the pre-dispatch
 `request_budget` separately from measured `qualified_usage`. Missing usage

@@ -210,7 +210,10 @@ impl ReviewFixture {
                 .drain_background_runs(Duration::from_secs(10))
                 .await
         );
-        self.state.close_database_pools().await;
+        self.state
+            .close_database_pools()
+            .await
+            .expect("drain application database pools");
         self.gateway_task.abort();
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DROP DATABASE `{}`",
@@ -1782,7 +1785,10 @@ async fn provider_signed_forks_continue_from_exact_history_without_inherited_aut
         );
     }
     assert!(state.drain_background_runs(Duration::from_secs(10)).await);
-    state.close_database_pools().await;
+    state
+        .close_database_pools()
+        .await
+        .expect("drain application database pools");
     gateway_task.abort();
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE `{database}`")))
         .execute(&mut admin)

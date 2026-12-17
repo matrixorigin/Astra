@@ -255,11 +255,7 @@ fn history_window(
     mut offset: usize,
     max_bytes: usize,
 ) -> Result<String, String> {
-    if let Some(find) = args.get("find") {
-        let needle = find
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 256)
-            .ok_or("find requires a literal of 1–256 bytes")?;
+    if let Some(needle) = astra_turn_core::tool_result_storage::artifact_find(args)? {
         let remaining = transcript
             .get(offset..)
             .ok_or("Invalid UTF-8 history offset")?;
