@@ -173,7 +173,7 @@ pub struct SystemPromptBreakdown {
 }
 
 impl SystemPromptBreakdown {
-    /// None means admission was not observed. An empty slice confirms no excerpts.
+    /// None means admission was not observed. An empty slice means no fresh excerpts were added.
     pub fn admitted_memories(&self) -> Option<&[MemoryInjection]> {
         self.memory_admission_recorded
             .then_some(&self.repository_memories)
@@ -216,7 +216,7 @@ pub struct SkillInjection {
     pub selection_reason: String,
 }
 
-/// A memory that was injected into the system prompt.
+/// An excerpt added by memory assembly or the organization snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryInjection {
     pub memory_id: String,
@@ -225,6 +225,18 @@ pub struct MemoryInjection {
     pub relevance_score: f64,
     /// First ~100 chars of content for identification.
     pub content_preview: String,
+}
+
+impl MemoryInjection {
+    pub fn from_excerpt(id: &str, kind: &str, text: &str, relevance_score: f64) -> Self {
+        Self {
+            memory_id: id.to_owned(),
+            memory_type: kind.to_owned(),
+            tokens: estimate_text_tokens(text).max(1),
+            relevance_score,
+            content_preview: preview_snippet(text, 100),
+        }
+    }
 }
 
 // ─── History Selection Trace ─────────────────────────────────────────────────

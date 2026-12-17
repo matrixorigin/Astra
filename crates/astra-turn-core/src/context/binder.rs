@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::context_assembly_trace::{MemoryInjection, preview_snippet};
+use crate::context_assembly_trace::MemoryInjection;
 use crate::context_planner::ContextPlan;
 use crate::context_sources::{ContextSources, MemoryEntry};
 use crate::section_types::{
@@ -235,11 +235,8 @@ fn render_memory<'a>(
         let working = entry.source.as_deref() == Some(MemoryEntry::COMPACTION_WORKING);
         let first = section.is_empty();
         let separator = if first { "" } else { "\n\n" };
-        let hint = (entry.token_estimate as usize).saturating_mul(BYTES_PER_TOKEN_ESTIMATE);
         let can_preview = notice_only && working && fallback.is_none();
-        if remaining == 0
-            || (!first && !can_preview && hint > remaining.saturating_sub(separator.len()))
-        {
+        if remaining == 0 {
             omitted |= working;
             continue;
         }
@@ -270,7 +267,7 @@ fn render_memory<'a>(
         remaining = if clipped {
             0
         } else {
-            remaining.saturating_sub(separator.len() + hint.max(marker_units + units))
+            remaining.saturating_sub(separator.len() + marker_units + units)
         };
     }
     if notice_only && let Some((entry, marker, admitted)) = fallback {
@@ -299,13 +296,12 @@ fn append_memory(
             .get(preview.start..preview.end.min(admitted.len()))
             .filter(|body| !body.is_empty())
     {
-        memories.push(MemoryInjection {
-            memory_id: id.to_owned(),
-            memory_type: kind.to_owned(),
-            tokens: estimate_text_tokens(body).max(1),
-            relevance_score: entry.relevance_score,
-            content_preview: preview_snippet(body, 100),
-        });
+        memories.push(MemoryInjection::from_excerpt(
+            id,
+            kind,
+            body,
+            entry.relevance_score,
+        ));
     }
 }
 
@@ -1108,7 +1104,10 @@ mod tests {
             assert!(body.starts_with(admitted));
             assert!(estimate_text_tokens(&section) <= budget, "{unit}");
             assert_eq!(notes[0].tokens, estimate_text_tokens(admitted));
-            assert_eq!(notes[0].content_preview, preview_snippet(admitted, 100));
+            assert_eq!(
+                notes[0].content_preview,
+                crate::context_assembly_trace::preview_snippet(admitted, 100)
+            );
         }
     }
 

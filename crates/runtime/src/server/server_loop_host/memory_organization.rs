@@ -239,6 +239,41 @@ impl Input {
         Ok(view)
     }
 
+    /// Only report an intact snapshot in this command's final wire view.
+    /// A compaction may have removed it since preparation.
+    pub(super) fn record_excerpts(
+        &self,
+        messages: &[Value],
+        prompt: &mut astra_turn_core::context_assembly_trace::SystemPromptBreakdown,
+    ) {
+        use astra_turn_core::{
+            cloud::history_summary::summary_evidence_message,
+            context_assembly_trace::MemoryInjection,
+        };
+        if self.notes.is_empty() {
+            return;
+        }
+        if self
+            .snapshot
+            .first()
+            .and_then(summary_evidence_message)
+            .is_some_and(|snapshot| messages.contains(&snapshot))
+        {
+            prompt
+                .repository_memories
+                .extend(self.notes.iter().map(|note| {
+                    MemoryInjection::from_excerpt(
+                        &note.memory_id,
+                        &note.memory_type,
+                        &note.content,
+                        0.0,
+                    )
+                }));
+        } else {
+            prompt.memory_admission_recorded = false;
+        }
+    }
+
     pub(super) fn check_changes(
         &self,
         records: &[ToolCallRecord],
@@ -399,6 +434,30 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn organization_does_not_report_a_snapshot_lost_to_compaction() {
+        let input = Input {
+            snapshot: vec![history_summary_message("saved notes".into())],
+            notes: vec![astra_tools::memoria::ContextNote {
+                memory_id: "old".into(),
+                memory_type: "profile".into(),
+                content: "saved notes".into(),
+                truncated: false,
+                project: None,
+                profile_cursor: false,
+            }],
+        };
+        let mut prompt = astra_turn_core::context_assembly_trace::SystemPromptBreakdown {
+            memory_admission_recorded: true,
+            ..Default::default()
+        };
+        input.record_excerpts(
+            &[json!({"role":"user","content":"saved notes"})],
+            &mut prompt,
+        );
+        assert!(prompt.admitted_memories().is_none());
     }
 
     #[test]

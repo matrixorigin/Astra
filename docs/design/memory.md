@@ -145,6 +145,12 @@ changes can add rounds.
 
 ### Inspecting saved excerpts
 
+The view covers excerpts supplied for the current request. It excludes prior
+cache snapshots and tool results retained as history. During organization,
+the runtime also reports the saved notes from the bounded command snapshot
+when the complete snapshot survives final assembly. If it cannot verify the
+snapshot, the view reports that details are unavailable.
+
 The context binder records previews in the order selected after deduplication
 and budgeting. The section budget includes the heading, evidence markers
 and separators. Excerpt counts estimate the admitted note text before
@@ -210,6 +216,10 @@ session-scoped working memories under the current read grant. When bounded
 retrieval reaches its limit or a record does not fit the memory budget, a
 volatile context notice tells the model that working memories may be missing
 and can be recalled when relevant, subject to the available context budget.
+Retrieval reserves space using the history estimator. The binder measures
+rendered text with the section estimator without charging the reservation again.
+When no full record fits the retrieval budget, a bounded prefix can still
+reach the binder alongside the notice.
 If the final prompt budget first causes an omission, the binder adds the
 same notice. The binder reserves space for the complete notice if it fits,
 then selects complete records. If none fits after the notice, the binder

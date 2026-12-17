@@ -208,7 +208,7 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
         json!({"role":"assistant","content":format!("{} ordinary-only-tail", "o".repeat(24_000))}),
     ];
     chat.send("Juniper 的长期决定是分阶段迁移。").await.unwrap();
-    chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+    let events = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
     assert!(
         !chat
             .history
@@ -270,7 +270,27 @@ async fn memory_organization_e2e_reuses_its_bounded_view_then_returns_to_the_cha
     assert_eq!(command["tools"][0]["function"]["name"], "memory");
     let actions = &command["tools"][0]["function"]["parameters"]["properties"]["action"]["enum"];
     assert!(!actions.to_string().contains("forget"));
-    for request in &requests[1..4] {
+    let reports = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "context_meta"
+                && event
+                    .pointer("/context_manifest_trace/request_identity/request_id")
+                    .is_some()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reports.len(), 3);
+    for (request, event) in requests[1..4].iter().zip(reports) {
+        let prompt = &event["system_prompt_breakdown"];
+        assert_eq!(prompt["memory_admission_recorded"], true);
+        let notes = prompt["repository_memories"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            event["context_manifest_trace"]["runtime_manifest"]["memory_context"]["prompt_entry_count"],
+            1
+        );
+        assert_eq!(notes[0]["memory_id"], "known");
+        assert_eq!(notes[0]["content_preview"], "Only in the session index");
         let wire = &request.body;
         assert_eq!(wire["tools"], command["tools"]);
         let messages = wire["messages"].as_array().unwrap();

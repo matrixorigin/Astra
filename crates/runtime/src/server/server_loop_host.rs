@@ -21217,6 +21217,16 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err(error);
             }
         };
+        if let Some(input) = &self.organization_input {
+            input.record_excerpts(&llm_messages, &mut final_system_prompt_breakdown);
+            if let Some(context) = final_manifest_trace.runtime_manifest.as_mut()
+                .and_then(|manifest| manifest.get_mut("memory_context"))
+            {
+                let count = final_system_prompt_breakdown.admitted_memories().map(|entries| entries.len());
+                context["prompt_entry_count"] = json!(count);
+                context["delivery"] = json!("organization_snapshot");
+            }
+        }
         // ── 3. Call LLM ─────────────────────────────────────────────────
         // A text-only settlement keeps the provider-visible schema prefix.
         // Marker/uncached protocols also receive their native no-tool choice;

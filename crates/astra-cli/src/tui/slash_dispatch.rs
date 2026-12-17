@@ -1530,7 +1530,7 @@ pub(super) fn memory_picker(title: &str, action: Option<&str>) -> ListSelectionV
         );
         add(
             "Last prompt",
-            "See which saved excerpts were included",
+            "See which memories Astra added to the prompt",
             "/memory context".into(),
         );
         add("All memories", "Browse every type", "/memory list".into());
@@ -1604,7 +1604,7 @@ fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelection
     let title = if let Some(issue) = &prompt.memory_opening_issue {
         issue.replace(char::is_control, " ")
     } else if notes.is_empty() {
-        "Last prompt · No saved excerpts included".to_owned()
+        "Last prompt · No memory excerpts added".to_owned()
     } else if items.len() != notes.len() {
         format!(
             "Last prompt · {} of {} excerpts available",
@@ -1613,7 +1613,7 @@ fn memory_context_picker(state: &SessionState, recovered: bool) -> ListSelection
         )
     } else {
         format!(
-            "Last prompt · {} saved excerpt{}",
+            "Last prompt · {} memory excerpt{}",
             items.len(),
             if items.len() == 1 { "" } else { "s" }
         )
@@ -5875,13 +5875,13 @@ mod routing_tests {
         cached.trace.session_id = "current".into();
         cached.trace.system_prompt.repository_memories.clear();
         let empty = view_text(&super::memory_context_picker(&state, false));
-        assert!(empty.contains("No saved excerpts included"));
+        assert!(empty.contains("No memory excerpts added"));
         let cached = state.latest_context_assembly_trace.as_mut().unwrap();
         cached.trace.system_prompt.memory_opening_issue =
             Some("The memory check timed out.".into());
         let failed = view_text(&super::memory_context_picker(&state, false));
         assert!(failed.contains("The memory check timed out."));
-        assert!(!failed.contains("No saved excerpts included"));
+        assert!(!failed.contains("No memory excerpts added"));
         state.runtime_config.memory.enabled = false;
         assert_eq!(select(&state, false), "/config");
     }

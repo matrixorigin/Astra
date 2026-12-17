@@ -2836,17 +2836,13 @@ mod context_cache_contract_tests {
             cache_enabled: true,
             is_anthropic: false,
         };
-        // Both records fit retrieval. The final 256-token section fits the
-        // notice and the small record, but not the notice and the large one.
-        for (prefix, more_may_exist) in [("000", true), ("001", true), ("000", false)] {
-            let entries = build_retrieved_working_memory_entries(
-                &[
-                    working("working-1", format!("{prefix}{}", "a".repeat(716)), 1.0),
-                    working("short", "Verify the release".into(), 0.8),
-                ],
-                4_000,
-                more_may_exist,
-            );
+        let assemble = |memories: &[MemoriaMemory], more| {
+            let entries = build_retrieved_working_memory_entries(memories, 4_000, more);
+            let reserved: usize = entries
+                .iter()
+                .map(|e| crate::prompts::estimate_str_tokens(&e.content))
+                .sum();
+            assert!(reserved <= 4_000);
             let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
             state
                 .pipeline_session
@@ -2866,6 +2862,38 @@ mod context_cache_contract_tests {
                 .iter()
                 .map(message_text)
                 .collect::<String>();
+            (text, output.breakdown.repository_memories)
+        };
+        // Including headers and both markers, every pair costs 225 section tokens.
+        for unit in ["abcd", "猫", "é", "🚲"] {
+            let (text, notes) = assemble(
+                &[
+                    working("working-1", unit.repeat(100), 1.0),
+                    working("working-2", unit.repeat(31), 0.8),
+                ],
+                false,
+            );
+            assert!(text.contains("id=working-1") && text.contains("id=working-2"));
+            assert!(!text.contains("may be missing"));
+            assert_eq!(notes.len(), 2);
+        }
+        for (unit, size) in [("猫", 2_800), ("a", 20_000), ("🚲", 2_000)] {
+            let (text, notes) = assemble(&[working("long", unit.repeat(size), 1.0)], false);
+            assert_eq!(text.matches("working memories may be missing").count(), 1);
+            assert!(text.contains(&unit.repeat(10)));
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].content_preview.starts_with(unit));
+        }
+        // Both records fit retrieval. The final 256-token section fits the
+        // notice and the small record, but not the notice and the large one.
+        for (prefix, more_may_exist) in [("000", true), ("001", true), ("000", false)] {
+            let (text, notes) = assemble(
+                &[
+                    working("working-1", format!("{prefix}{}", "a".repeat(716)), 1.0),
+                    working("short", "Verify the release".into(), 0.8),
+                ],
+                more_may_exist,
+            );
             assert_eq!(
                 text.matches("working memories may be missing").count(),
                 1,
@@ -2873,7 +2901,6 @@ mod context_cache_contract_tests {
             );
             assert!(text.contains("Verify the release"));
             assert!(!text.contains("working-1"));
-            let notes = output.breakdown.admitted_memories().unwrap();
             assert_eq!(notes.len(), 1);
             assert_eq!(notes[0].memory_id, "short");
         }
