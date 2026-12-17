@@ -6110,19 +6110,13 @@ impl CliSseEdgeHost<'_> {
                             save_warning_tx.as_ref(),
                         );
                     }
-                    // Issue #326 P6 / R2 Major 4: emit
-                    // ApprovalResolvedEvent so audit can see
-                    // what the user picked. correlation_id ties
-                    // this back to the PermissionEvaluatedEvent
-                    // that produced the prompt (the engine
-                    // wiring populates that side; today we use
-                    // a tool+timestamp scheme).
+                    // Use the same ID as the decision and the local execution receipt.
                     if !approval_interrupted {
                         let timestamp_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as u64)
                             .unwrap_or(0);
-                        let correlation_id = format!("approval-{}-{}", timestamp_ms, t);
+                        let correlation_id = request_id.to_owned();
                         let cwd = std::env::current_dir().unwrap_or_default();
                         let request_key =
                             astra_turn_core::approval_request_key::ApprovalRequestKey::new(
@@ -6154,7 +6148,7 @@ impl CliSseEdgeHost<'_> {
                             })
                         });
                         astra_turn_core::permission::audit::record_resolved_for_session(
-                            self.executor.active_session_id().as_deref(),
+                            Some(&request.session_id),
                             astra_turn_core::permission::audit::ApprovalResolvedEvent {
                                 timestamp_ms,
                                 correlation_id,
@@ -6802,10 +6796,8 @@ impl CliSseEdgeHost<'_> {
         let mode = self.effective_executor_permission_mode(req);
         crate::tool_safety_guard::ToolSafetyGuard::check_request_with_mode(
             self.perm_manager.as_deref_mut(),
-            &req.tool,
-            &req.args,
+            req,
             mode,
-            req.read_only_execution,
         )
     }
 
@@ -10479,6 +10471,8 @@ mod tests {
     #[tokio::test]
     async fn server_read_only_tool_request_binds_an_immutable_local_ceiling() {
         let temp = tempfile::tempdir().unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/tools/result"))
@@ -10539,6 +10533,26 @@ mod tests {
             .await;
             assert!(abort.is_none(), "unexpected abort: {abort:?}");
             assert_eq!(result.tool_results.len(), 1);
+            let receipt = astra_turn_core::headless_tool_journal::journal_record_edge_tool_result(
+                &result.tool_results[0],
+            );
+            let audit = astra_services::session_journal::read_journal("readonly-session").unwrap();
+            let decision = audit
+                .iter()
+                .filter_map(|event| event.metadata.as_ref())
+                .find(|data| {
+                    data["kind"] == "evaluated" && data["correlation_id"] == event["request_id"]
+                })
+                .expect("each result must join its own permission decision");
+            assert_eq!(
+                decision["correlation_id"].as_str(),
+                receipt.tool_call_id.as_deref()
+            );
+            assert_eq!(
+                decision["decision"],
+                if read_only { "deny" } else { "allow" }
+            );
+            assert_eq!(receipt.was_executed(), !read_only);
             assert_eq!(marker.exists(), !read_only);
             assert_eq!(
                 result.tool_results[0].status,

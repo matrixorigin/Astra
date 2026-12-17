@@ -176,7 +176,8 @@ pub fn is_bare_git_repo(dir: &Path) -> bool {
 
 /// Inspect each resolved Git invocation separately. Pathspecs, search terms
 /// and commit messages are not switches for other Git subcommands.
-pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSafetyViolation>) {
+pub(crate) fn inspect_git_argv(argv: &[CommandWord], analysis: &mut super::bash_ast::BashAnalysis) {
+    let violations = &mut analysis.git;
     use GitSafetyViolation as V;
     let mut idx = 0;
     while let Some(word) = argv.get(idx) {
@@ -289,6 +290,27 @@ pub(crate) fn inspect_git_argv(argv: &[CommandWord], violations: &mut Vec<GitSaf
         }
         "submodule" if has("update") && (has("--init") || has("--recursive")) => {
             violations.push(V::SubmoduleUpdateInit)
+        }
+        "worktree" if args.first().is_some_and(|a| a == "remove") && !args_request_help(&args) => {
+            violations.push(worktree("git worktree remove"));
+            let force = has("--force") || args.iter().any(|a| short_git_flag_contains(a, 'f'));
+            let mut options = true;
+            for word in &tail[1..] {
+                if options
+                    && let Some(flag) = word.literal()
+                    && flag.starts_with('-')
+                {
+                    options = flag != "--";
+                    continue;
+                }
+                match word.literal() {
+                    Some(path) if !path.is_empty() => {
+                        analysis.recursive_removals.push(path.to_owned())
+                    }
+                    _ if force => analysis.unresolved_forced_worktree = true,
+                    _ => {}
+                }
+            }
         }
         "reset" if has("--hard") => violations.push(worktree("git reset --hard")),
         "restore" if git_restore_touches_worktree(&args) => {
@@ -577,6 +599,11 @@ EOF
     fn worktree_destructive_operations_require_approval() {
         for (cmd, operation) in [
             ("git reset --hard HEAD~1", "git reset --hard"),
+            ("git worktree remove old", "git worktree remove"),
+            (
+                "git -C repo worktree remove -ff -- old",
+                "git worktree remove",
+            ),
             (
                 "git restore --staged --worktree crates/foo/src/lib.rs",
                 "git restore",
@@ -606,6 +633,8 @@ EOF
             "git checkout main",
             "git clean -nfd",
             "git restore --help",
+            "git worktree list --porcelain",
+            "git worktree remove --help",
         ] {
             let v = validate_git_command(cmd);
             assert!(

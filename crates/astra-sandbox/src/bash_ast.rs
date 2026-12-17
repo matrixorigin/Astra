@@ -10,6 +10,28 @@ pub fn parse_bash(command: &str) -> Option<Tree> {
     parser.parse(command, None)
 }
 
+/// A redirected command owns its input. Newlines and operators in that
+/// input do not sequence additional commands in the enclosing shell.
+pub fn bash_is_single_redirected_command(command: &str) -> bool {
+    let Some(tree) = parse_bash(command) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    let mut cursor = root.walk();
+    let mut statements = root
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment");
+    statements.next().is_some_and(|node| {
+        node.kind() == "redirected_statement"
+            && node
+                .child_by_field_name("body")
+                .is_some_and(|body| body.kind() == "command")
+    }) && statements.next().is_none()
+}
+
 /// Parse a bounded bash script into literal argv commands.
 ///
 /// This is an authorization primitive, not a best-effort shell lexer. It only
@@ -906,6 +928,8 @@ pub fn first_bash_command_named<'a>(command: &str, names: &[&'a str]) -> Option<
 #[derive(Default)]
 pub(crate) struct BashAnalysis {
     pub catastrophic_rm: bool,
+    pub recursive_removals: Vec<String>,
+    pub unresolved_forced_worktree: bool,
     pub git: Vec<super::git_safety::GitSafetyViolation>,
     // Offsets belong to this script only, never merge nested offsets.
     data: Vec<std::ops::Range<usize>>,
@@ -929,6 +953,8 @@ impl BashAnalysis {
             }
         }
         self.catastrophic_rm |= other.catastrophic_rm;
+        self.unresolved_forced_worktree |= other.unresolved_forced_worktree;
+        self.recursive_removals.extend(other.recursive_removals);
         self.git.extend(other.git);
         self.writes.extend(other.writes);
         self.findings.extend(other.findings);
@@ -1092,6 +1118,42 @@ const DESTRUCTIVE_COMMANDS: &[&str] = &[
     "telinit",
 ];
 
+/// Accidental deletion guard for literal recursive targets. This does not
+/// authorize a command or attempt to predict the effects of arbitrary scripts.
+pub fn check_workspace_removal(
+    command: &str,
+    root: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<(), String> {
+    if !(command.contains("rm") && command.contains('-') || command.contains("worktree")) {
+        return Ok(());
+    }
+    let analysis = analyze_shell(command);
+    if analysis.unresolved_forced_worktree {
+        return Err("Command not run. Forced worktree removal needs a literal checkout path. Check the target and any changes to preserve. Prefer normal removal without force.".into());
+    }
+    let targets = analysis.recursive_removals;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let mut stable = None;
+    if targets.iter().any(|target| {
+        let path = std::path::Path::new(target);
+        if path.is_relative()
+            && !*stable.get_or_insert_with(|| bash_has_stable_working_directory(command))
+        {
+            return false;
+        }
+        let path = cwd.join(path);
+        // Removing the link itself leaves its target intact.
+        !path.is_symlink() && path.canonicalize().is_ok_and(|dir| root.starts_with(dir))
+    }) {
+        return Err("Command not run. Recursive removal would delete the active workspace. Target only the intended contents or switch workspaces first.".into());
+    }
+    Ok(())
+}
+
 fn analyze_removal(args: &[CommandWord], analysis: &mut BashAnalysis) {
     let mut no_preserve_root = false;
     let (mut recursive, mut force) = (false, false);
@@ -1112,6 +1174,17 @@ fn analyze_removal(args: &[CommandWord], analysis: &mut BashAnalysis) {
         analysis
             .findings
             .push(BashSafetyFinding::RemoveSystemDirectory);
+    }
+    if recursive {
+        let mut options = true;
+        for word in args {
+            let Some(path) = word.literal() else { continue };
+            if options && path.starts_with('-') && path != "-" {
+                options = path != "--";
+            } else if !path.is_empty() {
+                analysis.recursive_removals.push(path.to_owned());
+            }
+        }
     }
     if recursive && force {
         analysis
@@ -1356,7 +1429,7 @@ fn resolve_destructive_command(
     let args = &words[index + 1..];
     let mut analysis = BashAnalysis::default();
     match executable.as_str() {
-        "git" => super::git_safety::inspect_git_argv(args, &mut analysis.git),
+        "git" => super::git_safety::inspect_git_argv(args, &mut analysis),
         "rm" | "rm.exe" => analyze_removal(args, &mut analysis),
         "dd" if args.iter().any(|arg| {
             arg.risk_text()

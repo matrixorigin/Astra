@@ -1116,6 +1116,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         provider_policy,
                         source_discovery_tool.as_deref(),
                         protected_directory.as_deref(),
+                        Some(&execution.id),
                     )
                     .await
                 }

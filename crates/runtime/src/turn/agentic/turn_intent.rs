@@ -4,16 +4,12 @@ use serde_json::Value;
 pub(crate) const MESSAGE_PREVIEW_MAX_CHARS: usize = 2_000;
 
 pub(crate) fn message_preview(value: &str) -> (String, bool) {
-    let mut chars = value.chars();
-    let mut bounded = chars
-        .by_ref()
-        .take(MESSAGE_PREVIEW_MAX_CHARS)
-        .collect::<String>();
-    let truncated = chars.next().is_some();
-    if truncated {
-        bounded.push_str("...");
-    }
-    (bounded, truncated)
+    let preview = astra_turn_core::cloud::compact_prompt::truncate_preserving_edges(
+        value,
+        MESSAGE_PREVIEW_MAX_CHARS,
+    );
+    let truncated = preview != value;
+    (preview, truncated)
 }
 
 #[derive(Default)]

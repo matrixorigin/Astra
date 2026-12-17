@@ -3563,6 +3563,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compound_shell_success_preserves_raw_output_and_qualifies_only_the_model_view() {
+        for (command, masked) in [
+            ("false; echo done", true),
+            ("false || echo done", true),
+            ("false\necho done", true),
+            ("true && echo 'done; ok'", false),
+            ("echo done;\n", false),
+        ] {
+            let mut harness = PipelineHarness::new();
+            let args = json!({"command":command});
+            harness.valid_tool_names.insert("bash".into());
+            harness.tool_calls[0]["function"] = json!({"name":"bash","arguments":args.to_string()});
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "bash".into();
+            edge.args = args;
+            edge.output = "done".into();
+            let mut pipeline = harness.pipeline();
+            let HeadlessPipelineStage::Continue(validated) = pipeline.validate_slot(0) else {
+                panic!("{command}")
+            };
+            let HeadlessPipelineStage::Continue(permitted) =
+                pipeline.permit_execution(validated).await
+            else {
+                panic!("{command}")
+            };
+            let executed = pipeline.execute_execution(permitted).await;
+            assert!(!executed.is_err, "{command}");
+            pipeline.record_execution(executed).await;
+            let record = pipeline.ctx.tool_call_records.last().unwrap();
+            assert!(record.ok);
+            assert_eq!(record.result_full.as_deref(), Some("done"));
+            let mut wire = pipeline.ctx.messages.last().unwrap().clone();
+            astra_turn_core::tool::result::advisory::project_advisories(&mut wire);
+            assert_eq!(
+                wire["content"].as_str().unwrap().contains("last command"),
+                masked,
+                "{command}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn recorded_tool_selection_reaches_model_and_activation_history_intact() {
         let selected = astra_tools::tool_search::tool_search_result(
             &astra_tools::schemas::all_tool_schemas(),

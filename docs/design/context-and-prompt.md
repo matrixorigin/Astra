@@ -85,6 +85,11 @@ Platform integrations must put invariant rules in `stable_runtime_system_prompt`
 and per-turn data in `runtime_system_prompt`. Switching a runtime policy can
 change the system prefix; changing round facts must not.
 
+Long request previews retain both ends within the same character limit. The
+omission marker signals a gap. The full request remains the authority. Handoff
+summaries should preserve active exclusions, including paths, and distinguish
+completed effects from remaining checks.
+
 Current semantic mailbox input and terminal child outcomes are placed after older
 conversation/tool observations, including stale running-status receipts. Ordinary
 runtime context keeps its declared cache placement; semantic input follows event

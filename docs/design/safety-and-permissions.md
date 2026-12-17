@@ -58,7 +58,28 @@ Record:
 - expiration;
 - reason.
 
+## Workspace removal
+
+CLI and Server Bash preflight use the same parsed removal targets. Recursive
+removal of the active checkout or an ancestor is refused for resolvable literal
+paths, including in Bypass. A forced Git worktree removal with a dynamic target
+is refused before launch. Inspect the checkout and its changes first. Prefer
+ordinary Git removal so Git can protect uncommitted work. An authorized cleanup
+of a different, explicitly named checkout still follows the existing Git policy.
+
+This is an accidental deletion guard. It cannot infer arbitrary script effects
+or turn natural-language exclusions into filesystem policy. Resolve relative
+removal targets only when the invocation directory is stable.
+
 ## Trust and audit
+
+For CLI tool callbacks, join the evaluation and any interactive decision by
+session and `correlation_id` to the local tool record's `tool_call_id`. The
+runner uses the execution call ID for its evaluation as well. Standalone
+permission checks get separate IDs. An allow decision alone cannot establish
+execution. Use the result's disposition and outcome, and leave a missing result
+unconfirmed.
+
 
 Safety-relevant decisions must emit C2/C3 facts:
 

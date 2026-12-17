@@ -1107,6 +1107,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             String::new()
         };
+        if !is_err
+            && execution.name == "bash"
+            && execution
+                .args
+                .get("command")
+                .and_then(Value::as_str)
+                .is_some_and(astra_turn_core::evaluation::shell_status_may_mask_failure)
+        {
+            runtime_advisories.push("Shell success may cover only the last command. Check each requested effect before claiming completion. Do not repeat successful changes.".into());
+        }
         let full_guidance = runtime_advisories.join("\n");
         let inline_guidance = match check_tool_document_size(full_guidance.len()) {
             Ok(()) => truncate_tool_result_for_model(&execution.name, &full_guidance),

@@ -426,6 +426,19 @@ async fn authorized_worktree_cleanup_and_absence_probe_do_not_require_a_director
         .set_len(64 * 1024 * 1024)
         .unwrap();
     let executor = executor(&repo);
+    // An opaque loop must not force away changed files, even when the
+    // script catches the failure and exits successfully.
+    let draft = checkout.join("uncommitted");
+    std::fs::write(&draft, "keep me").unwrap();
+    let rejected = executor.execute_with_metadata("bash", &json!({
+        "command": format!(r#"for w in '{}'; do git -C "$PWD" worktree remove --force "$w" || true; done"#, checkout.display())
+    })).await;
+    assert!(
+        rejected.is_error && rejected.output.contains("literal checkout path"),
+        "{rejected:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&draft).unwrap(), "keep me");
+    std::fs::remove_file(draft).unwrap();
     let cleanup = executor
         .execute_with_metadata(
             "bash",

@@ -3693,6 +3693,15 @@ impl ToolExecutor {
         command: &str,
         workdir: &astra_tools::shell_ops::PreparedBashWorkdir,
     ) -> Result<(), ShellRunError> {
+        astra_sandbox::check_workspace_removal(
+            command,
+            &self.effective_project_root(),
+            workdir.path(),
+        )
+        .map_err(|reason| ShellRunError {
+            kind: astra_core::ErrorKind::PolicyDenied,
+            ..ShellRunError::new(reason)
+        })?;
         if astra_core::sync_poison::recover_rwlock_read(&self.permission_mode)
             .disables_executor_sandbox()
         {

@@ -415,32 +415,14 @@ pub fn record_persisted_for_session(session_id: Option<&str>, event: RulePersist
     append_to_session_journal(session_id, &journal_event);
 }
 
-/// Convenience wrapper for call sites that already have a
-/// [`DecisionEnvelope`]. Keeps CLI/runtime evaluated-event wiring consistent.
-pub fn record_evaluated_envelope(
-    tool_name: &str,
-    args: &serde_json::Value,
-    envelope: &DecisionEnvelope,
-    correlation_prefix: &str,
-    source_agent: Option<String>,
-) {
-    record_evaluated_envelope_for_session(
-        None,
-        tool_name,
-        args,
-        envelope,
-        correlation_prefix,
-        source_agent,
-    );
-}
-
-/// Session-aware variant of [`record_evaluated_envelope`].
+/// Use the invocation ID shared with the executor receipt. Standalone checks
+/// have no execution to join and get a distinct local ID.
 pub fn record_evaluated_envelope_for_session(
     session_id: Option<&str>,
     tool_name: &str,
     args: &serde_json::Value,
     envelope: &DecisionEnvelope,
-    correlation_prefix: &str,
+    request_id: Option<&str>,
     source_agent: Option<String>,
 ) {
     let timestamp_ms = std::time::SystemTime::now()
@@ -465,7 +447,9 @@ pub fn record_evaluated_envelope_for_session(
         session_id,
         PermissionEvaluatedEvent {
             timestamp_ms,
-            correlation_id: format!("{correlation_prefix}-{timestamp_ms}-{tool_name}"),
+            correlation_id: request_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
             request_key,
             decision,
             source: (&envelope.source).into(),
@@ -573,8 +557,13 @@ fn format_audit_event(event: &PermissionAuditEvent) -> String {
                     .join(",")
             };
             format!(
-                "{} evaluated {} -> {} via {} risks={}",
-                e.timestamp_ms, e.request_key.tool, e.decision, e.source.step, risks
+                "{} evaluated {} -> {} via {} risks={} id={:?}",
+                e.timestamp_ms,
+                e.request_key.tool,
+                e.decision,
+                e.source.step,
+                risks,
+                e.correlation_id
             )
         }
         PermissionAuditEvent::Resolved(e) => {
@@ -588,13 +577,14 @@ fn format_audit_event(event: &PermissionAuditEvent) -> String {
                 .map(|target| format!("{target:?}"))
                 .unwrap_or_else(|| "none".to_string());
             format!(
-                "{} resolved {} -> {:?} scope={} match_target={} stale_ok={}",
+                "{} resolved {} -> {:?} scope={} match_target={} stale_ok={} id={:?}",
                 e.timestamp_ms,
                 e.request_key.tool,
                 e.response,
                 scope,
                 match_target,
-                e.stale_revalidation_passed
+                e.stale_revalidation_passed,
+                e.correlation_id
             )
         }
         PermissionAuditEvent::Persisted(e) => {
@@ -882,7 +872,10 @@ mod tests {
             risk_tags: vec![RiskTag::BashExecute],
             need_external: false,
         }));
-        assert_eq!(line, "1 evaluated bash -> allow via mode risks=BashExecute");
+        assert_eq!(
+            line,
+            "1 evaluated bash -> allow via mode risks=BashExecute id=\"c\""
+        );
     }
 
     #[test]

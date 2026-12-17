@@ -4353,7 +4353,7 @@ mod context_cache_contract_tests {
     #[test]
     fn active_turn_frame_reuses_immutable_context_after_failed_retry_and_history_trim() {
         let long_current = format!(
-            "{} keep this scope and disable tools at the end",
+            "Keep workspace α. {} keep this scope and disable tools at the end",
             "x".repeat(2_200)
         );
         let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
@@ -4365,18 +4365,10 @@ mod context_cache_contract_tests {
         enqueue_active_turn_frame(&mut state, &long_current);
         let original = state.volatile_pending[0].payload.clone();
         assert_eq!(original["latest_user_message_truncated"], true);
-        assert!(
-            original["latest_user_message_preview"]
-                .as_str()
-                .expect("preview text")
-                .ends_with("...")
-        );
-        assert!(
-            !original["latest_user_message_preview"]
-                .as_str()
-                .expect("preview text")
-                .contains("disable tools at the end")
-        );
+        let preview = original["latest_user_message_preview"].as_str().unwrap();
+        assert!(preview.starts_with("Keep workspace α."));
+        assert!(preview.ends_with("disable tools at the end"));
+        assert!(preview.chars().count() <= MESSAGE_PREVIEW_MAX_CHARS);
         assert_eq!(
             state
                 .messages

@@ -32,9 +32,25 @@ fn record_is_observed_shell_exit(record: &ToolCallRecord) -> bool {
             .as_ref()
             .is_some_and(astra_core::ToolFailureEvidence::is_observed_command_exit)
         && crate::tool::categories::registry().is_shell(&record.name)
-        && record
-            .authoritative_args_full()
-            .is_some_and(|args| normalize_validation_attempt_prefix(&record.name, args).is_none())
+        && record.authoritative_args_full().is_some_and(|raw| {
+            normalize_validation_attempt_prefix(&record.name, raw).is_none()
+                && serde_json::from_str::<Value>(raw).is_ok_and(|args| {
+                    crate::tool::categories::registry()
+                        .is_read_only_for_recovery(&record.name, Some(&args))
+                        || args
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_literal_comparison)
+                })
+        })
+}
+
+// A literal comparison can report differences. This evidence exception does
+// not grant execution permissions or apply to commands with other effects.
+fn is_literal_comparison(command: &str) -> bool {
+    is_strict_local_validation_segment(command)
+        && astra_sandbox::parse_plain_bash_commands(command)
+            .is_some_and(|commands| commands.len() == 1)
 }
 
 /// Whether a retained failed record represents a completion-critical outcome.
@@ -276,7 +292,7 @@ fn reduce_tool_outcome_facts(
         // A successful unclassified execution resolves an earlier fallback
         // failure for the same governed operation. Typed classes below still
         // provide the more precise resolution path when available.
-        if record.ok {
+        if record.ok && record.effective_result_class.is_none() {
             if let Some(key) = record.operation_identity {
                 unresolved_by_key.remove(&EvaluationOutcomeKey::Stable(key));
             }
@@ -427,16 +443,28 @@ fn effective_tool_result_class(record: &ToolCallRecord) -> Option<String> {
         }
         return structured_tool_result_class(record).map(str::to_string);
     }
-    if let Some(class) = record
+    let class = record
         .result_class
         .as_deref()
         .map(str::trim)
         .filter(|class| !class.is_empty())
+        .or_else(|| structured_tool_result_class(record));
+    // A successful tail cannot settle a prior failure, including when the
+    // provider sent an exit status without classifying the result.
+    if record.name == "bash"
+        && record.ok
+        && matches!(class, None | Some("success"))
+        && record
+            .authoritative_args_full()
+            .is_some_and(|args| shell_status_may_mask_failure(&bash_command_text(args)))
     {
-        return Some(class.to_string());
+        return Some(
+            astra_tools::exit_semantics::CommandResultClass::Inconclusive
+                .as_str()
+                .into(),
+        );
     }
-
-    structured_tool_result_class(record).map(str::to_string)
+    class.map(str::to_owned)
 }
 
 fn structured_tool_result_class(record: &ToolCallRecord) -> Option<&'static str> {
@@ -2463,6 +2491,31 @@ pub fn bash_command_has_post_mutation_validation(command: &str) -> bool {
     validation_after_barrier
 }
 
+/// A successful shell status can hide an earlier failure. Keep this
+/// distinction out of the raw output and never infer a failure from syntax.
+pub fn shell_status_may_mask_failure(command: &str) -> bool {
+    if !command.contains([';', '\n', '|']) {
+        return false;
+    }
+    if command.contains("<<")
+        && command.len() <= MAX_SHELL_LEX_BYTES
+        && astra_sandbox::bash_is_single_redirected_command(command)
+    {
+        return false;
+    }
+    let Some(segments) = split_shell_control_segments_with_ops(command) else {
+        return true;
+    };
+    let mut later_command = false;
+    for (text, op) in segments.into_iter().rev() {
+        if later_command && matches!(op, ShellControlOp::Sequence | ShellControlOp::Or) {
+            return true;
+        }
+        later_command |= !text.trim().is_empty();
+    }
+    !shell_command_preserves_pipeline_status(command)
+}
+
 /// Bash executors enable pipefail for real pipelines. Commands that can
 /// override that setting cannot use the final stage's success as evidence.
 /// This is an evidence check only, never shell execution authorization.
@@ -3250,6 +3303,8 @@ mod tests {
             result_class: Some("execution_error".into()),
             ..Default::default()
         };
+        let mutation = command("rm -r old-work", ErrorKind::Unknown);
+        let compound = command("mv src dst && touch done", ErrorKind::Unknown);
         let grep = command("grep missing /dev/null", ErrorKind::Unknown);
         let diff = command("diff -u before after", ErrorKind::Unknown);
         let timeout = command("diff -u before after", ErrorKind::ToolTimeout);
@@ -3257,6 +3312,8 @@ mod tests {
         let executor_failure = command("diff -u before after", ErrorKind::ToolUnavailable);
 
         for (record, expected_observation) in [
+            (&mutation, false),
+            (&compound, false),
             (&grep, true),
             (&diff, true),
             (&timeout, false),
@@ -3266,12 +3323,47 @@ mod tests {
             let records = std::slice::from_ref(record);
             assert_eq!(
                 count_unresolved_tool_outcome_failures(records),
-                usize::from(!expected_observation)
+                usize::from(!expected_observation),
+                "{:?}",
+                record.args_full
             );
             assert!(!tool_outcome_is_positive_success(record));
             assert!(!record.ok);
         }
         assert_eq!(count_unresolved_tool_outcome_failures(&[timeout, diff]), 1);
+    }
+
+    #[test]
+    fn successful_tail_cannot_resolve_an_earlier_failed_operation() {
+        for (command, masked) in [
+            ("mv old new; echo done", true),
+            ("mv old new || echo done", true),
+            ("mv old new && echo done", false),
+            ("cat <<'END'\nfirst; second\nEND", false),
+            ("cat <<'END'\nfirst; second\nEND\necho done", true),
+        ] {
+            let mut ok = journal_ok_call("bash");
+            ok.args_full = Some(serde_json::json!({"command":command}).to_string());
+            ok.exit_semantics = Some("success".into());
+            ok.result_class = Some("success".into());
+            let mut failed = ok.clone();
+            failed.ok = false;
+            failed.exit_semantics = Some("execution_error".into());
+            failed.result_class = Some("execution_error".into());
+            assert_eq!(tool_outcome_is_positive_success(&ok), !masked);
+            assert_eq!(
+                count_unresolved_tool_outcome_failures(std::slice::from_ref(&ok)),
+                0
+            );
+            for class in [Some("success".to_string()), None] {
+                ok.result_class = class;
+                assert_eq!(
+                    count_unresolved_tool_outcome_failures(&[failed.clone(), ok.clone()]),
+                    usize::from(masked),
+                    "{command}"
+                );
+            }
+        }
     }
 
     #[test]

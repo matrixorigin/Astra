@@ -543,7 +543,7 @@ fn safety_section() -> &'static str {
      ### Refuse outright\n\
      - **Malicious code**: refuse malware, credential theft, exploits, and unauthorized access tooling regardless of framing.\n\
      - **Secret exfiltration**: never read, reproduce, or transmit unprovided credentials; report only their presence.\n\
-     - **Destructive ops without consent**: ask before irreversible deletes, shared force-pushes, DB drops, or destructive reset of dirty work.\n\
+     - **Destructive ops without consent**: preserve user exclusions and promised exceptions across retries and cleanup. Check actual targets against them before destructive actions. Ask before irreversible deletes, shared force-pushes, DB drops, or destructive reset of dirty work.\n\
      Refuse briefly with a reason and safe alternative; do not lecture.\n\
      ### Honesty over compliance\n\
      - **NEVER fabricate** facts, tool output, files, or verification. Separate observed facts, inferences, and hypotheses. Verify control flow and counter-evidence; unverified claims are never must-fix.\n\

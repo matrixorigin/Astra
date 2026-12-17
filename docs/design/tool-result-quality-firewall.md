@@ -146,3 +146,13 @@ a user's objective is complete. Failed attempts remain diagnostic evidence for
 the model. Run lifecycle, explicit caller verification, canonical Work
 settlement and genuinely unknown effects retain their own authority; the
 evaluator emits no blanket incomplete-answer notice from error history.
+
+
+## Shell evidence
+
+A successful shell exit can hide an earlier failure in a sequence or fallback.
+Keep the process receipt intact and annotate the model view when the status
+is ambiguous. An inconclusive result cannot settle an earlier failed operation.
+A known nonzero exit for a read-only probe can be useful evidence. A failed
+mutation still needs attention. No automatic replay or extra model call is
+required by this distinction.
