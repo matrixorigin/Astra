@@ -4,6 +4,9 @@ use crate::server::run::lifecycle::AgenticRunLifecycleService;
 mod core;
 mod runtime;
 
+#[cfg(test)]
+pub(super) use runtime::default_agent_profile_registry;
+
 struct RuntimeWiring {
     matrix_rt: Arc<crate::matrix_cloud_runtime::MatrixCloudRuntime>,
     run_lifecycle: AgenticRunLifecycleService,

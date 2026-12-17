@@ -157,6 +157,27 @@ summary
 
 ## Safety
 
+Server pattern children inherit the live parent's effective permission mode,
+rules, and tool ceiling. Each child starts with its own permission context
+and may narrow its access through the request and profile.
+
+Server pattern delegation applies the live parent's authenticated model and
+reasoning requirements to each child. Requirements explicitly scoped to
+descendants remain in the child's admitted state. HTTP requests can narrow
+tool and Skill access. The reserved CLI model-requirement handoff is rejected
+on the HTTP delegation route.
+
+A fixed Offering is admitted by exact ID before a pattern child starts. A
+fixed name is resolved once using the parent's authorized catalog and the
+same selector admission used by dynamic children.
+Name resolution uses the first child's execution deadline and stops on parent
+cancellation. Sequential stages after the first receive their own budgets.
+Task-scoped requirements need a validated scope binding. The HTTP route uses
+the live parent's authorized model to match inherited human scope evidence to
+the actual pattern tasks. Every matched slot gets its applicable model and
+reasoning controls. An unresolved judgment stops the pattern before creating
+children.
+
 Delegated agents do not inherit unlimited authority. Capabilities are bounded
 by the delegation request, parent authorization, provider availability, and
 runtime policy. A wildcard `read_only` delegation inherits the parent's tool

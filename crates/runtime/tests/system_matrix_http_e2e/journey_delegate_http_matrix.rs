@@ -1,5 +1,5 @@
-//! Delegation HTTP boundaries: list delegations on a chat run + `POST .../delegate` rejected at
-//! validation (400) without executing `ServerSubRunExecutor`.
+//! Verify delegation listing and rejection of a delegation body that supplies
+//! server-owned run identity fields.
 use axum::http::StatusCode;
 use serde_json::json;
 
@@ -50,8 +50,7 @@ pub async fn run_delegate_http_boundaries() {
         "sub_run_ids should be strings: {list_j}"
     );
 
-    // Valid `DelegationRequest` JSON; validation fails before execute (default source agent id
-    // `"main"` is not registered in `AgentProfileRegistry`).
+    // The HTTP body cannot supply session, parent run, or owner identity.
     let (st_del, del_j) = post_json(
         app,
         &format!("/chat/runs/{run_id}/delegate"),

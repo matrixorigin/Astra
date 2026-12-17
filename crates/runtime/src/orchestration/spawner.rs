@@ -221,10 +221,8 @@ fn effective_spawn_allowed_tools(
 ) -> Result<Vec<String>, String> {
     let profile_defaults = astra_turn_core::tool_allowlist::normalize_tool_names(profile_defaults);
     let profile_is_unrestricted = profile_defaults.contains("*");
-    let execution_tool = execution_tool
-        .map(str::trim)
-        .filter(|tool| !tool.is_empty())
-        .map(str::to_ascii_lowercase);
+    let execution_tool =
+        execution_tool.and_then(astra_turn_core::tool_allowlist::normalize_tool_name);
     let requested = requested.map(astra_turn_core::tool_allowlist::normalize_tool_names);
     let mut tools: Vec<String> = match requested {
         None => profile_defaults.into_iter().collect(),
@@ -3002,6 +3000,19 @@ pub trait SpawnAgentExecutor: Send + Sync {
     #[cfg(any(test, feature = "e2e-hooks"))]
     async fn execute(&self, _config: SpawnRunConfig) -> Result<SpawnRunResult, String> {
         Err("execution must consume a prepared spawn".into())
+    }
+
+    /// Read the capability admission for the exact live parent generation.
+    /// In-process executors outside the Server admission boundary have no
+    /// such snapshot. Server executors must reject unavailable admission.
+    async fn admitted_parent_capabilities(
+        &self,
+        _parent: &astra_services::runs::DurableRunRecord,
+        _delegation_id: &str,
+        _slot_briefs: &[astra_services::delegation_model_requirement::DelegationSlotBrief],
+        _deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<crate::server::delegation::engine::AdmittedParentCapabilities>, String> {
+        Ok(None)
     }
 
     /// Attach an already-admitted delegated child to the same executor control

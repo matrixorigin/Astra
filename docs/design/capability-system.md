@@ -211,6 +211,16 @@ A skill does not bypass provider decision. Skill-provided tools still require ex
 MCP is a provider type, not a separate tool universe.
 
 - Request-scoped MCP should be represented as provider decisions.
+- Canonical namespaced MCP aliases are case-sensitive in selection, allowlist
+  intersection, and dispatch. Each delegated run can use only aliases admitted
+  by both the parent and the child tool scopes.
+- Server spawn and pattern delegation inherit the request MCP binding from the
+  admitted parent execution. The binding stays in process while each child
+  owns its own discovery selections. The child's Skill resolver uses those
+  selections and applies its Skill policy before loading selected content.
+  Server pattern delegation requires the live parent's capability admission
+  and applies its tool and Skill ceilings even when the parent has no MCP
+  binding.
 - MCP discovery failures should be observable degraded states.
 - Lock contention or transient discovery should not silently look like permanent tool absence.
 - MCP write tools obey plan and permission policy.

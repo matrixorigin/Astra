@@ -60,14 +60,22 @@ pub(crate) async fn delegate_run_handler(
         )
     })?;
 
-    // Resolve the source agent identity from the tracker.
-    // Top-level runs (not sub-runs) default to "main", which matches
-    // the root orchestrator profile registered by register_default_agents().
-    let source_agent_id = engine
-        .tracker()
-        .get_agent_id(&run_id)
-        .await
-        .unwrap_or_else(|| "main".to_string());
+    // Only roots use the orchestrator profile. A child must use its own
+    // tracked profile to remain subject to that profile's delegation policy.
+    let source_agent_id = if parent.parent_run_id.is_none() {
+        crate::server::delegation::ROOT_DELEGATION_PROFILE_ID.to_owned()
+    } else {
+        engine
+            .tracker()
+            .get_agent_id(&run_id)
+            .await
+            .ok_or_else(|| {
+                error_response(
+                    StatusCode::BAD_REQUEST,
+                    "parent run has no delegation profile",
+                )
+            })?
+    };
 
     // Validate the delegation request against the profile registry.
     engine

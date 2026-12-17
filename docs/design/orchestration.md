@@ -118,6 +118,9 @@ A delegation should record:
 
 Fanout creates multiple child runs or work branches. Fanin merges results through a declared aggregation step.
 
+The Server delegation endpoint accepts up to 32 targets in a `FanOut` request.
+Larger requests receive HTTP 400 during validation, before model binding or child launch.
+
 Ordinary `agent.spawn` creates one independent child. A parent may propose several
 spawns in one model response when the admitted execution topology permits
 parallel children; each call retains its own identity, admission result, and
