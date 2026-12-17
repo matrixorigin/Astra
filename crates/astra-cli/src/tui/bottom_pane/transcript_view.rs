@@ -522,14 +522,18 @@ impl TranscriptItem {
             }
             TranscriptContent::Tool(cell) => cell.transcript_lines(width, expanded),
         };
-        if matches!(
-            &self.content,
-            TranscriptContent::Committed(cell)
-                if cell
-                    .as_any_ref()
+        let structured_links = match &self.content {
+            TranscriptContent::Committed(cell) => {
+                cell.as_any_ref()
                     .is::<crate::tui::history_cell::system::SystemCell>()
-        ) || matches!(&self.content, TranscriptContent::RenderedTrusted(_))
-        {
+                    || cell.as_any_ref().is::<AssistantCell>()
+            }
+            TranscriptContent::RenderedTrusted(_)
+            | TranscriptContent::LiveAssistant(_)
+            | TranscriptContent::AssistantPreview(_) => true,
+            _ => false,
+        };
+        if structured_links {
             crate::tui::render::line_utils::sanitize_lines_for_buffer_with_links(lines)
         } else {
             sanitize_lines_for_buffer(lines)
@@ -1123,11 +1127,25 @@ impl TranscriptView {
                 let clean = crate::tui::render::line_utils::sanitize_terminal_text(text);
                 lines.extend(clean.split('\n').map(str::to_owned));
             } else if let TranscriptContent::AssistantPreview(preview) = &item.content {
-                lines.extend(
-                    sanitize_lines_for_buffer(preview.body.clone())
-                        .iter()
-                        .map(line_plain_text),
-                );
+                // Export only the bounded live preview, but preserve readable
+                // destinations that exist solely in structured terminal markers.
+                let preview_lines =
+                    crate::tui::render::line_utils::sanitize_lines_for_buffer_with_links(
+                        crate::tui::markdown_render::preview_export_lines(&preview.body),
+                    );
+                let visible = preview_lines
+                    .iter()
+                    .map(|line| {
+                        line.spans
+                            .iter()
+                            .map(|span| span.content.as_ref())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let readable =
+                    crate::cli::terminal_hyperlinks::text_with_link_destinations(&visible);
+                lines.extend(readable.split('\n').map(str::to_owned));
             } else {
                 lines.extend(item.render(self.width, true).iter().map(line_plain_text));
             }
@@ -1832,10 +1850,11 @@ pub(super) fn notice_line(text: impl AsRef<str>) -> Line<'static> {
 }
 
 fn line_plain_text(line: &Line<'_>) -> String {
-    line.spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect::<String>()
+    line.spans.iter().fold(String::new(), |mut text, span| {
+        // Private markers are terminal metadata, never user-visible text.
+        text.push_str(crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).as_ref());
+        text
+    })
 }
 
 impl BottomPaneView for TranscriptView {
@@ -3141,6 +3160,47 @@ mod tests {
     }
 
     #[test]
+    fn assistant_markdown_links_survive_transcript_rendering() {
+        use crate::tui::history_cell::assistant::AssistantCell;
+        use std::sync::{Arc, Mutex};
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let source = "[Astra](https://example.com)\x1b]52;c;dGVzdA==\x07";
+        let settled = Arc::new(Mutex::new(AssistantCell::from_markdown(source)));
+        let streaming = Arc::new(Mutex::new(AssistantCell::new_streaming()));
+        streaming.lock().unwrap().push_delta(source);
+        let items = vec![
+            TranscriptItem::committed(
+                TranscriptItemId::from_widget_id(1),
+                Arc::new(AssistantCell::from_markdown(source)),
+                0,
+            ),
+            TranscriptItem::live_assistant(TranscriptItemId::from_widget_id(2), settled, 0),
+            TranscriptItem::live_assistant(TranscriptItemId::from_widget_id(3), streaming, 0),
+        ];
+
+        for item in items {
+            let linked = item
+                .render(80, false)
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+                .collect::<String>();
+            assert!(
+                linked.contains("\x1b]8;;https://example.com\x1b\\Astra\x1b]8;;\x1b\\"),
+                "transcript must retain the assistant's structured link: {linked:?}"
+            );
+            assert!(
+                !linked.contains("]52;")
+                    && !linked.contains("dGVzdA==")
+                    && !linked.contains('\x07'),
+                "transcript must strip the model OSC 52 sequence and payload: {linked:?}"
+            );
+            assert!(!linked.contains('\u{034f}') && !linked.contains('\u{fe00}'));
+        }
+    }
+
+    #[test]
     fn replacing_live_tail_reuses_history_rows() {
         let history = TranscriptItem::rendered(
             TranscriptItemId::from_widget_id(1),
@@ -3165,6 +3225,71 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&cached, &view.lines[0]));
         assert!(rendered(&view).contains("second"));
         assert!(!view.replace_live_tail(tail("wrong width"), 40));
+    }
+
+    #[test]
+    fn copying_selected_markdown_link_excludes_private_markers() {
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let item = TranscriptItem::committed(
+            TranscriptItemId::from_widget_id(1),
+            Arc::new(AssistantCell::from_markdown(
+                "Read [Astra](https://example.com).",
+            )),
+            0,
+        );
+        let mut view = TranscriptView::from_snapshot(TranscriptSnapshot::new(vec![item]), 24, 80);
+        let row = view
+            .lines
+            .iter()
+            .position(|line| line_plain_text(line).contains("Read"))
+            .expect("link row");
+        view.move_cursor_to(row);
+        view.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        view.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        let request = view.take_action_request().expect("clipboard action");
+        assert!(matches!(
+            request.action,
+            BottomPaneViewAction::CopyToClipboard { text, .. }
+                if text == "  Read Astra."
+                    && !text.contains('\u{034f}')
+                    && !text.contains('\u{fe00}')
+        ));
+    }
+
+    #[test]
+    fn copying_long_autolink_preserves_one_unbroken_url() {
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let url = "https://example.com/long/path/to/file/that/needs/copying";
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta(&format!("<{url}>"));
+        let item =
+            TranscriptItem::assistant_preview(TranscriptItemId::from_widget_id(1), &cell, 24, 0);
+        let mut view = TranscriptView::from_snapshot(TranscriptSnapshot::new(vec![item]), 24, 24);
+        let matching = view
+            .lines
+            .iter()
+            .filter(|line| line_plain_text(line).contains(url))
+            .count();
+        assert_eq!(matching, 1, "the full URL must occupy one logical row");
+        let row = view
+            .lines
+            .iter()
+            .position(|line| line_plain_text(line).contains(url))
+            .expect("autolink row");
+        view.move_cursor_to(row);
+        view.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+
+        let request = view.take_action_request().expect("clipboard action");
+        assert!(matches!(
+            request.action,
+            BottomPaneViewAction::CopyToClipboard { text, .. }
+                if text.trim() == url && !text.contains('\n')
+        ));
     }
 
     #[test]

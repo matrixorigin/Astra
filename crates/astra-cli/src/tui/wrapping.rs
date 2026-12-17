@@ -30,7 +30,7 @@ use ratatui::text::Span;
 use std::borrow::Cow;
 
 use crate::cli::terminal_hyperlinks::{
-    is_absolute_path_like, is_relative_path_like, split_optional_line_suffix,
+    is_absolute_path_like, is_relative_path_like, split_optional_line_suffix, strip_link_markers,
 };
 use std::ops::Range;
 use textwrap::Options;
@@ -319,7 +319,13 @@ fn text_contains_wrapping_protected_token(text: &str) -> bool {
 }
 
 fn is_wrapping_protected_token(raw_token: &str) -> bool {
-    is_osc8_token(raw_token) || is_url_like_token(raw_token) || is_file_path_like_token(raw_token)
+    // Structured link markers are zero-width metadata and can be interleaved
+    // between every grapheme. Detect URL/path protection on visible text while
+    // retaining raw indices for ordinary, unprotected words.
+    let visible = strip_link_markers(raw_token);
+    is_osc8_token(raw_token)
+        || is_url_like_token(visible.as_ref())
+        || is_file_path_like_token(visible.as_ref())
 }
 
 fn is_osc8_token(raw_token: &str) -> bool {

@@ -9837,6 +9837,23 @@ async fn dispatch_bottom_pane_view_action(
             });
             frame_requester.schedule_frame();
         }
+        BottomPaneViewAction::DismissBackgroundTask { task_id } => {
+            if !background_registry.dismiss_terminal(&task_id) {
+                chat_widget.commit_concurrent_system(history_cell::system::SystemCell::warning(
+                    format!(
+                        "Shell warning for {task_id} was not dismissed because it no longer has a dismissible terminal warning. Task history and model delivery are unchanged."
+                    ),
+                ));
+            }
+            refresh_background_tasks_after_action(
+                background_registry,
+                backends.agent_spawner.as_ref(),
+                restored_local_agents,
+                bottom_pane,
+                frame_requester,
+            )
+            .await;
+        }
         BottomPaneViewAction::StopBackgroundTask { task_id } => {
             dispatch_background_task_stop(
                 &task_id,
@@ -25349,6 +25366,153 @@ mod tests {
             row.output_tail.as_deref(),
             Some("line from previous session")
         );
+        assert!(
+            !row.can_dismiss(),
+            "a stale running projection has no confirmed terminal result"
+        );
+        assert!(!registry.dismiss_terminal("bg-shell-restored"));
+        assert_eq!(
+            status_line::BackgroundTaskCounts::from_rows(&rows).unsettled_shells,
+            1,
+            "a rejected dismissal must leave the warning visible"
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_unsettled_completed_shell_dismisses_through_view_action() {
+        use bottom_pane::background_task_view::BackgroundTaskView;
+        use bottom_pane::view::BottomPaneView;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let temp = crate::tests::test_temp_dir();
+        let stdout = temp.path().join("completed.stdout");
+        let stderr = temp.path().join("completed.stderr");
+        std::fs::write(&stdout, "saved output\n").unwrap();
+        std::fs::write(&stderr, "").unwrap();
+        let id = "bg-shell-completed-unsettled";
+        let mut registry = crate::edge_tools::background_tasks::BackgroundTaskRegistry::new(
+            temp.path().join("registry"),
+        );
+        registry
+            .restore_shell_task_projection(
+                astra_services::session_workspace::BackgroundShellTaskProjection {
+                    terminal_facts: Some(
+                        astra_services::session_workspace::BackgroundShellTerminalFacts {
+                            unobserved: true,
+                            outcome_unknown: true,
+                            cleanup_unconfirmed: true,
+                        },
+                    ),
+                    id: id.into(),
+                    status: "completed".into(),
+                    title: "restored completed task".into(),
+                    started_at_ms: 1,
+                    ended_at_ms: Some(2),
+                    stdout_path: stdout.display().to_string(),
+                    stderr_path: stderr.display().to_string(),
+                    exit_code: Some(0),
+                    terminal_reason: None,
+                },
+            )
+            .unwrap();
+        wait_for_background_shell_preview(&mut registry, id).await;
+
+        let rows = background_task_rows(&mut registry);
+        assert!(rows[0].can_dismiss());
+        assert_eq!(
+            status_line::BackgroundTaskCounts::from_rows(&rows).unsettled_shells,
+            1
+        );
+        let output_ref = registry.get(id).unwrap().output_reference();
+        let mut source_view = BackgroundTaskView::new(rows.clone());
+        source_view.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        let action = source_view
+            .take_action_request()
+            .expect("registry-projected dismissible row should emit an action")
+            .action;
+        assert!(matches!(
+            &action,
+            BottomPaneViewAction::DismissBackgroundTask { task_id } if task_id == id
+        ));
+
+        let mut pane = BottomPane::new();
+        let restored = [restored_local_agent_projection("running")];
+        let mixed_rows = background_task_rows_with_agents(&mut registry, None, &restored).await;
+        sync_background_task_footer_from_rows(&mut pane, &mixed_rows);
+        pane.push_view(Box::new(BackgroundTaskView::new_with_selected(
+            mixed_rows,
+            Some(id),
+        )));
+        let list = render_bottom_pane_text(&pane, 120, 20);
+        assert!(list.contains("review auth flow"), "{list}");
+        let _ = pane.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let before = render_bottom_pane_text(&pane, 120, 14);
+        assert!(before.contains("d dismiss"), "{before}");
+
+        let mut widget = chat_widget::ChatWidget::new("session");
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let observer = crate::tui::server_agent_observer::ServerAgentObserver::new(
+            api.clone(),
+            None,
+            Some("session"),
+        );
+        let (agent_workbench_tx, _rx) = tokio::sync::mpsc::channel(1);
+        dispatch_bottom_pane_view_action(
+            action,
+            &mut registry,
+            &observer,
+            &mut None,
+            ViewActionBackends {
+                agent_spawner: None,
+                api,
+                profile: None,
+                session_id: Some("session".into()),
+                session_attachment_epoch: 0,
+                turn_auth: None,
+                file_writer: None,
+                agent_workbench_tx,
+                native_delivery_refresh: Default::default(),
+            },
+            &restored,
+            &mut widget,
+            &mut pane,
+            &FrameRequester::test_dummy(),
+            120,
+            24,
+        )
+        .await;
+
+        let handle = registry.get(id).expect("dismissal retains task history");
+        assert!(handle.dismissed());
+        assert!(
+            handle.terminal_unobserved(),
+            "UI dismissal must not acknowledge model delivery"
+        );
+        assert_eq!(handle.exit_code, Some(0));
+        assert_eq!(handle.output_reference(), output_ref);
+        let rows = background_task_rows(&mut registry);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].dismissed);
+        assert!(!rows[0].can_dismiss());
+        assert!(
+            rows[0]
+                .output_tail
+                .as_deref()
+                .is_some_and(|tail| tail.contains("saved output"))
+        );
+        assert!(status_line::BackgroundTaskCounts::from_rows(&rows).is_empty());
+        let after = render_bottom_pane_text(&pane, 120, 14);
+        assert!(after.contains("restored completed task"), "{after}");
+        assert!(!after.contains("d dismiss"), "{after}");
+        let _ = pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let list = render_bottom_pane_text(&pane, 120, 20);
+        assert!(list.contains("review auth flow"), "{list}");
+        let counts = pane
+            .footer
+            .bg_task_counts
+            .expect("restored agent remains visible");
+        assert_eq!(counts.unsettled_shells, 0);
+        assert_eq!(counts.unavailable_local_agents, 1);
     }
 
     #[tokio::test]
@@ -30103,6 +30267,39 @@ mod tests {
         let rendered = rendered_transcript_overlay(&chat_widget, 100);
         assert!(!rendered.contains("still reading 12 files"), "{rendered:?}");
         assert!(!rendered.contains("Message from reviewer"), "{rendered:?}");
+    }
+
+    #[test]
+    fn streaming_root_transcript_preview_owns_markdown_link_leases() {
+        use crate::tui::bottom_pane::transcript_view::{
+            TranscriptItemId, TranscriptSnapshot, TranscriptView,
+        };
+        use crate::tui::history_cell::assistant::AssistantCell;
+
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        let mut cell = AssistantCell::new_streaming();
+        cell.push_delta("Read [Astra](https://example.com).");
+        let item =
+            super::transcript_item_for_cell(TranscriptItemId::from_widget_id(1), &cell, 0, 80);
+        // The preview must own its rows' leases rather than relying on the
+        // source cell's replaceable live Markdown cache.
+        drop(cell);
+        let view = TranscriptView::from_snapshot(TranscriptSnapshot::new(vec![item]), 24, 80);
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        crate::tui::bottom_pane::view::BottomPaneView::render(&view, area, &mut buffer);
+        let uris = buffer
+            .content
+            .iter()
+            .filter_map(|cell| crate::cli::terminal_hyperlinks::split_link_marker(cell.symbol()).1)
+            .filter_map(|marker| crate::cli::terminal_hyperlinks::link_uri(marker.token))
+            .collect::<Vec<_>>();
+        assert!(
+            uris.iter().any(|uri| uri == "https://example.com"),
+            "the main-session preview must retain its own link lease: {uris:?}"
+        );
+        let visible = crate::tui::testing::render::buffer_to_string(&buffer);
+        assert!(visible.contains("Read Astra."), "{visible}");
     }
 
     #[test]

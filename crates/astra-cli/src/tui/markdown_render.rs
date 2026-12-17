@@ -4,6 +4,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 use ratatui::style::Style;
 use ratatui::text::{Line, Span, Text};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
 struct MarkdownStyles {
@@ -47,7 +48,10 @@ pub(crate) fn render_markdown_text_with_width_and_cwd(
     width: Option<usize>,
     cwd: Option<&Path>,
 ) -> Text<'static> {
-    write_markdown(input, width, cwd).into_text()
+    // A plain Text has no owner that can keep LinkLease values alive. These
+    // consumers retain the readable URL fallback; row-based TUI rendering
+    // below carries structured links and their leases.
+    write_markdown(input, width, cwd, MarkdownOutput::Text).into_text()
 }
 
 /// One rendered Markdown row. `verbatim` prevents presentation wrapping
@@ -56,14 +60,63 @@ pub(crate) fn render_markdown_text_with_width_and_cwd(
 pub(crate) struct MarkdownRow {
     pub line: Line<'static>,
     pub verbatim: bool,
+    table_export: Option<Arc<TableRowExport>>,
+    // Any row keeps the document's links registered while it is queued or
+    // cloned for viewport/scrollback output. This is a drop guard, not data.
+    _link_leases: Arc<Vec<crate::cli::terminal_hyperlinks::LinkLease>>,
+}
+
+#[derive(Debug)]
+struct TableRowExport {
+    height: usize,
+    text: String,
+}
+
+/// The preview is a bounded suffix. Only the first visual line owns the
+/// logical row, so clipping the start cannot bring hidden cells back.
+pub(crate) fn preview_export_lines(mut rows: &[MarkdownRow]) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    while let Some(row) = rows.first() {
+        if let Some(export) = &row.table_export
+            && export.height <= rows.len()
+        {
+            lines.push(Line::from(export.text.clone()));
+            rows = &rows[export.height..];
+        } else {
+            lines.push(row.line.clone());
+            rows = &rows[1..];
+        }
+    }
+    lines
+}
+
+impl MarkdownRow {
+    pub(crate) fn new(line: Line<'static>, verbatim: bool) -> Self {
+        Self {
+            line,
+            verbatim,
+            table_export: None,
+            _link_leases: Arc::new(Vec::new()),
+        }
+    }
+
+    fn with_link_leases(
+        line: Line<'static>,
+        verbatim: bool,
+        leases: Arc<Vec<crate::cli::terminal_hyperlinks::LinkLease>>,
+    ) -> Self {
+        Self {
+            line,
+            verbatim,
+            table_export: None,
+            _link_leases: leases,
+        }
+    }
 }
 
 impl From<Line<'static>> for MarkdownRow {
     fn from(line: Line<'static>) -> Self {
-        Self {
-            line,
-            verbatim: false,
-        }
+        Self::new(line, false)
     }
 }
 
@@ -72,18 +125,53 @@ pub(crate) fn render_markdown_rows_with_width(
     width: Option<usize>,
 ) -> Vec<MarkdownRow> {
     let cwd = std::env::current_dir().ok();
-    write_markdown(input, width, cwd.as_deref()).into_rows()
+    write_markdown(input, width, cwd.as_deref(), MarkdownOutput::Rows).into_rows()
 }
 
-fn write_markdown(input: &str, width: Option<usize>, cwd: Option<&Path>) -> Writer {
+pub(crate) fn render_live_markdown_rows(input: &str, width: usize) -> Vec<MarkdownRow> {
+    let cwd = std::env::current_dir().ok();
+    write_markdown(
+        input,
+        Some(width),
+        cwd.as_deref(),
+        MarkdownOutput::LivePreview,
+    )
+    .into_rows()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownOutput {
+    Text,
+    Rows,
+    LivePreview,
+}
+
+fn write_markdown(
+    input: &str,
+    width: Option<usize>,
+    cwd: Option<&Path>,
+    output: MarkdownOutput,
+) -> Writer {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TABLES);
-    let parser = Parser::new_ext(input, options);
-    let mut writer = Writer::new(width, cwd.map(Path::to_path_buf));
+    // Markdown is model-originated text. Remove terminal controls and private
+    // marker syntax before parsing; wrapping can otherwise split an escape
+    // sequence across spans and leave its printable payload behind. Only
+    // destinations parsed from Markdown may create structured links.
+    let input = crate::tui::render::line_utils::sanitize_terminal_text(input);
+    let parser = Parser::new_ext(input.as_ref(), options);
+    let mut writer = Writer::new(width, cwd.map(Path::to_path_buf), output);
     writer.styles = MarkdownStyles::from_theme();
     writer.run(parser);
     writer
+}
+
+struct ActiveMarkdownLink {
+    destination: String,
+    span_start: usize,
+    line_start: usize,
+    lease: Option<crate::cli::terminal_hyperlinks::LinkLease>,
 }
 
 struct Writer {
@@ -98,7 +186,10 @@ struct Writer {
     list_stack: Vec<Option<u64>>,
     in_heading: Option<HeadingLevel>,
     in_blockquote: bool,
-    link_url: Option<String>,
+    active_link: Option<ActiveMarkdownLink>,
+    link_leases: Vec<crate::cli::terminal_hyperlinks::LinkLease>,
+    output: MarkdownOutput,
+    table_exports: Vec<(usize, TableRowExport)>,
     /// Total render width, used for horizontal rules and wrap-aware
     /// tables. `None` means "no hint — fall back to a reasonable default".
     width: Option<usize>,
@@ -137,7 +228,7 @@ impl TableBuilder {
 }
 
 impl Writer {
-    fn new(width: Option<usize>, cwd: Option<PathBuf>) -> Self {
+    fn new(width: Option<usize>, cwd: Option<PathBuf>, output: MarkdownOutput) -> Self {
         Self {
             styles: MarkdownStyles::from_theme(),
             lines: Vec::new(),
@@ -149,7 +240,10 @@ impl Writer {
             list_stack: Vec::new(),
             in_heading: None,
             in_blockquote: false,
-            link_url: None,
+            active_link: None,
+            link_leases: Vec::new(),
+            output,
+            table_exports: Vec::new(),
             width,
             cwd,
             table: None,
@@ -324,22 +418,41 @@ impl Writer {
 
         self.lines.push(border_line(&col_widths, '┌', '┬', '┐'));
         if !t.header.is_empty() {
-            for line in wrap_row(&t.header, &col_widths, &t.alignments, true, &self.styles) {
-                self.lines.push(line);
-            }
+            self.push_table_row(&t.header, &col_widths, &t.alignments, true);
             self.lines.push(border_line(&col_widths, '├', '┼', '┤'));
         }
-        for (i, row) in t.rows.iter().enumerate() {
-            for line in wrap_row(row, &col_widths, &t.alignments, false, &self.styles) {
-                self.lines.push(line);
-            }
-            if i + 1 < t.rows.len() {
-                // Rule between body rows is skipped to keep the grid
-                // compact; header/body boundary keeps its separator.
-            }
+        for row in &t.rows {
+            self.push_table_row(row, &col_widths, &t.alignments, false);
         }
         self.lines.push(border_line(&col_widths, '└', '┴', '┘'));
         self.lines.push(Line::default());
+    }
+
+    fn push_table_row(
+        &mut self,
+        cells: &[Vec<Span<'static>>],
+        col_widths: &[usize],
+        alignments: &[Alignment],
+        is_header: bool,
+    ) {
+        let cell_texts: Vec<String> = cells
+            .iter()
+            .map(|c| c.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect();
+
+        let lines = wrap_row(&cell_texts, col_widths, alignments, is_header, &self.styles);
+        // Screen wrapping splits URLs even when OSC 8 is disabled. Keep the
+        // pre-wrap cells only for the bounded, exportable live preview.
+        if self.output == MarkdownOutput::LivePreview && lines.len() > 1 {
+            self.table_exports.push((
+                self.lines.len(),
+                TableRowExport {
+                    height: lines.len(),
+                    text: format!("│ {} │", cell_texts.join(" │ ")),
+                },
+            ));
+        }
+        self.lines.extend(lines);
     }
 
     fn flush_code_block(&mut self) {
@@ -487,7 +600,23 @@ impl Writer {
                 self.push_style(self.styles.strikethrough);
             }
             Tag::Link { dest_url, .. } => {
-                self.link_url = Some(dest_url.to_string());
+                let destination = dest_url.to_string();
+                let lease = if self.output != MarkdownOutput::Text
+                    && crate::cli::terminal_hyperlinks::terminal_hyperlinks_enabled()
+                {
+                    crate::cli::terminal_hyperlinks::register_link(&destination)
+                } else {
+                    None
+                };
+                self.active_link = Some(ActiveMarkdownLink {
+                    destination,
+                    span_start: self
+                        .table
+                        .as_ref()
+                        .map_or(self.current_spans.len(), |table| table.current_cell.len()),
+                    line_start: self.lines.len(),
+                    lease,
+                });
                 self.push_style(self.styles.link);
             }
             Tag::BlockQuote(_) => {
@@ -555,12 +684,62 @@ impl Writer {
             }
             TagEnd::Link => {
                 self.pop_style();
-                if let Some(url) = self.link_url.take() {
-                    if !url.is_empty() {
-                        self.current_spans.push(Span::styled(
-                            format!(" ({url})"),
-                            Style::default().dark_gray(),
-                        ));
+                if let Some(link) = self.active_link.take() {
+                    let ActiveMarkdownLink {
+                        destination,
+                        span_start,
+                        line_start,
+                        lease,
+                    } = link;
+                    let label_matches_destination = if let Some(table) = self.table.as_ref() {
+                        table.current_cell.get(span_start..).is_some_and(|spans| {
+                            spans
+                                .iter()
+                                .map(|span| span.content.as_ref())
+                                .collect::<String>()
+                                == destination
+                        })
+                    } else {
+                        self.lines.len() == line_start
+                            && self.current_spans.get(span_start..).is_some_and(|spans| {
+                                spans
+                                    .iter()
+                                    .map(|span| span.content.as_ref())
+                                    .collect::<String>()
+                                    == destination
+                            })
+                    };
+                    let target_spans = if let Some(table) = self.table.as_mut() {
+                        table.current_cell.get_mut(span_start..)
+                    } else if self.lines.len() == line_start {
+                        self.current_spans.get_mut(span_start..)
+                    } else {
+                        None
+                    };
+                    let mut linked = false;
+                    if let (Some(spans), Some(lease)) = (target_spans, lease) {
+                        for span in spans {
+                            let marked = crate::cli::terminal_hyperlinks::mark_link_label(
+                                lease.token(),
+                                &span.content,
+                            );
+                            let has_marker =
+                                crate::cli::terminal_hyperlinks::contains_link_marker(&marked);
+                            span.content = marked.into();
+                            linked |= has_marker;
+                        }
+                        if linked {
+                            self.link_leases.push(lease);
+                        }
+                    }
+                    if !linked && !destination.is_empty() && !label_matches_destination {
+                        let fallback =
+                            Span::styled(format!(" ({destination})"), Style::default().dark_gray());
+                        if let Some(table) = self.table.as_mut() {
+                            table.current_cell.push(fallback);
+                        } else {
+                            self.current_spans.push(fallback);
+                        }
                     }
                 }
             }
@@ -614,7 +793,9 @@ impl Writer {
     }
 
     fn into_rows(mut self) -> Vec<MarkdownRow> {
+        let table_exports = std::mem::take(&mut self.table_exports);
         let code_rows = std::mem::take(&mut self.code_rows);
+        let link_leases = Arc::new(std::mem::take(&mut self.link_leases));
         let lines = self.into_text().lines;
         let mut verbatim = vec![false; lines.len()];
         for row in code_rows.into_iter().flatten() {
@@ -622,11 +803,17 @@ impl Writer {
                 *flag = true;
             }
         }
-        lines
+        let mut rows: Vec<_> = lines
             .into_iter()
             .zip(verbatim)
-            .map(|(line, verbatim)| MarkdownRow { line, verbatim })
-            .collect()
+            .map(|(line, verbatim)| {
+                MarkdownRow::with_link_leases(line, verbatim, Arc::clone(&link_leases))
+            })
+            .collect();
+        for (start, export) in table_exports {
+            rows[start].table_export = Some(Arc::new(export));
+        }
+        rows
     }
 }
 
@@ -649,23 +836,13 @@ fn border_line(col_widths: &[usize], left: char, mid: char, right: char) -> Line
 /// grid. Cells are clipped to their column width; longer cells spill
 /// into additional wrap lines (word-aware, whitespace split).
 fn wrap_row(
-    cells: &[Vec<Span<'static>>],
+    cell_texts: &[String],
     col_widths: &[usize],
     alignments: &[Alignment],
     is_header: bool,
     styles: &MarkdownStyles,
 ) -> Vec<Line<'static>> {
-    // Concatenate each cell's spans into one string for wrap math, but
-    // keep the original span list to preserve styling. Wrapping by
-    // characters is the simplest correct thing for a first pass and
-    // keeps alignment math predictable — per-span colour fidelity can
-    // come later.
     let dim = Style::default().dark_gray();
-    let cell_texts: Vec<String> = cells
-        .iter()
-        .map(|c| c.iter().map(|s| s.content.to_string()).collect::<String>())
-        .collect();
-
     let wrapped: Vec<Vec<String>> = cell_texts
         .iter()
         .enumerate()
@@ -754,7 +931,12 @@ fn list_item_hang_wrap(spans: &[Span<'static>], width: usize) -> Option<Vec<Line
     }
     // `word_wrap_line` returns `Vec<Line<'a>>` tied to the input
     // lifetimes; convert to `'static` via `line_to_static`.
-    Some(wrapped.iter().map(line_to_static).collect())
+    Some(
+        wrapped
+            .iter()
+            .map(super::render::line_utils::sanitize_line_for_terminal_with_links)
+            .collect(),
+    )
 }
 
 /// Wrap a blockquote line so every wrapped row carries the `│ `
@@ -790,7 +972,12 @@ fn blockquote_wrap(
     if wrapped.is_empty() {
         return None;
     }
-    Some(wrapped.iter().map(line_to_static).collect())
+    Some(
+        wrapped
+            .iter()
+            .map(super::render::line_utils::sanitize_line_for_terminal_with_links)
+            .collect(),
+    )
 }
 
 /// Wrap a paragraph line (no list marker, no block quote) to the
@@ -815,7 +1002,12 @@ fn paragraph_wrap(spans: &[Span<'static>], width: usize) -> Option<Vec<Line<'sta
     if wrapped.is_empty() {
         return None;
     }
-    Some(wrapped.iter().map(line_to_static).collect())
+    Some(
+        wrapped
+            .iter()
+            .map(super::render::line_utils::sanitize_line_for_terminal_with_links)
+            .collect(),
+    )
 }
 
 fn wrap_cell(text: &str, width: usize) -> Vec<String> {
@@ -896,6 +1088,11 @@ mod polish_tests {
     use super::*;
     use std::path::Path;
 
+    fn linked_rows(md: &str, width: Option<usize>) -> Vec<MarkdownRow> {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
+        super::render_markdown_rows_with_width(md, width)
+    }
+
     fn lines(md: &str) -> Vec<String> {
         render_markdown_text_with_width(md, None)
             .lines
@@ -923,6 +1120,7 @@ mod polish_tests {
     }
 
     fn lines_at_cwd(md: &str, width: usize, cwd: &Path) -> Vec<String> {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(true);
         render_markdown_text_with_width_and_cwd(md, Some(width), Some(cwd))
             .lines
             .iter()
@@ -1139,6 +1337,87 @@ mod polish_tests {
     }
 
     #[test]
+    fn table_links_keep_destinations_in_their_cells() {
+        let url = "https://example.com/docs";
+        let md = "| Name | Documentation |\n|------|-----------------|\n| Astra | [Read docs](https://example.com/docs) |\n";
+        let rows = linked_rows(md, Some(80));
+        let visible = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        assert!(visible.contains("Read docs"), "{visible}");
+        assert!(
+            !visible.contains(url),
+            "a linked label must not leak a plain-text fallback: {visible}"
+        );
+        let linked = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(
+            linked.contains(&format!("\x1b]8;;{url}\x1b\\Read docs\x1b]8;;\x1b\\")),
+            "the table cell must retain its clickable label: {linked:?}"
+        );
+
+        let text = render_markdown_text_with_width(md, Some(80));
+        let rendered = text
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        let fallback_row = rendered
+            .iter()
+            .find(|line| line.contains("Read docs"))
+            .expect("table row containing the link label");
+        assert!(
+            fallback_row.contains(url),
+            "plain-text fallback must stay in the same table cell: {rendered:?}"
+        );
+        assert_eq!(rendered.join("\n").matches(url).count(), 1);
+    }
+
+    #[test]
+    fn table_link_markers_survive_narrow_cell_wrapping() {
+        let label = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let url = "https://example.com/docs";
+        let md = format!("| Link |\n|------|\n| [{label}]({url}) |\n");
+        let rows = linked_rows(&md, Some(20));
+        let visible = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        let alphanumeric = visible
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect::<String>();
+        assert!(alphanumeric.contains(label), "{visible:?}");
+        assert!(!visible.contains('\u{034f}'));
+        assert!(
+            !visible
+                .chars()
+                .any(|ch| ('\u{fe00}'..='\u{fe0f}').contains(&ch))
+        );
+        let linked = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(linked.contains(url), "{linked:?}");
+    }
+
+    #[test]
     fn horizontal_rule_fallbacks_to_default_when_no_width() {
         let out = lines("a\n\n---\n\nb");
         let rule_line = out
@@ -1147,6 +1426,198 @@ mod polish_tests {
             .expect("rule line");
         // Previous implementation was hardcoded to 40 — now it's 60.
         assert_eq!(rule_line.chars().count(), 60);
+    }
+
+    #[test]
+    fn markdown_link_label_is_clickable_without_duplicate_url() {
+        let rows = linked_rows("Read [Astra](https://example.com).", Some(80));
+        let rendered_rows = rows.clone();
+        drop(rows);
+
+        let line = &rendered_rows[0].line;
+        let visible = line
+            .spans
+            .iter()
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        assert_eq!(visible, "Read Astra.");
+
+        let linked = line
+            .spans
+            .iter()
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(
+            linked.contains("\x1b]8;;https://example.com\x1b\\Astra\x1b]8;;\x1b\\"),
+            "the short label must remain a registered OSC 8 link after cache clones: {linked:?}"
+        );
+    }
+
+    #[test]
+    fn model_text_cannot_borrow_a_registered_link_marker() {
+        let borrowed = crate::cli::terminal_hyperlinks::register_link("file:///tmp/model-owned.md")
+            .expect("test link should fit registry");
+        let forged = crate::cli::terminal_hyperlinks::mark_link_label(borrowed.token(), "forged");
+        let input = format!("Before {forged} [safe](https://example.com)");
+        let rows = linked_rows(&input, Some(80));
+        let visible = rows[0]
+            .line
+            .spans
+            .iter()
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        assert_eq!(visible, "Before forged safe");
+
+        let linked = rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter())
+            .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+            .collect::<String>();
+        assert!(
+            !linked.contains("file:///tmp/model-owned.md"),
+            "model text must not borrow another cell's live URI: {linked:?}"
+        );
+        assert!(
+            linked.contains("\x1b]8;;https://example.com\x1b\\safe\x1b]8;;\x1b\\"),
+            "the real Markdown link must remain clickable: {linked:?}"
+        );
+    }
+
+    #[test]
+    fn plain_text_markdown_rendering_keeps_a_readable_url_fallback() {
+        let text = render_markdown_text_with_width("[Astra](https://example.com)", None);
+        let visible = text
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(visible, "Astra (https://example.com)");
+    }
+
+    #[test]
+    fn markdown_link_falls_back_for_an_unsafe_destination() {
+        let rows = linked_rows("[unsafe](javascript:alert(1))", Some(80));
+        let line = &rows[0].line;
+        let visible = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(visible, "unsafe (javascript:alert(1))");
+        assert!(
+            !line.spans.iter().any(|span| {
+                crate::cli::terminal_hyperlinks::contains_link_marker(&span.content)
+            }),
+            "an unsupported URI scheme must not create a terminal hyperlink"
+        );
+    }
+
+    #[test]
+    fn markdown_autolink_does_not_duplicate_its_destination() {
+        let rows = linked_rows("<https://example.com>", Some(80));
+        let visible = rows[0]
+            .line
+            .spans
+            .iter()
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        assert_eq!(visible, "https://example.com");
+    }
+
+    #[test]
+    fn markdown_autolink_does_not_duplicate_when_osc8_is_disabled() {
+        let _osc8 = crate::cli::terminal_hyperlinks::terminal_hyperlinks_for_test(false);
+        let rows = super::render_markdown_rows_with_width("<https://example.com>", Some(80));
+        let visible = rows[0]
+            .line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(visible, "https://example.com");
+        assert!(
+            !rows[0].line.spans.iter().any(|span| {
+                crate::cli::terminal_hyperlinks::contains_link_marker(&span.content)
+            })
+        );
+
+        let text = render_markdown_text_with_width("<https://example.com>", None);
+        let visible = text
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert_eq!(visible, "https://example.com");
+    }
+
+    #[test]
+    fn long_markdown_autolink_is_not_split_by_wrapping() {
+        let url = "https://example.com/long/path/to/file/that/needs/copying";
+        let rows = linked_rows(&format!("<{url}>"), Some(24));
+        assert_eq!(rows.len(), 1, "URL-preserving wrap must keep one row");
+        let visible = rows[0]
+            .line
+            .spans
+            .iter()
+            .map(|span| {
+                crate::cli::terminal_hyperlinks::strip_link_markers(&span.content).into_owned()
+            })
+            .collect::<String>();
+        assert_eq!(visible, url);
+    }
+
+    #[test]
+    fn long_markdown_link_keeps_its_label_linked_across_wrapping() {
+        let rows = linked_rows(
+            "Read [a fairly long Astra documentation link](https://example.com) after wrapping.",
+            Some(20),
+        );
+        let visible = rows
+            .iter()
+            .map(|row| {
+                row.line
+                    .spans
+                    .iter()
+                    .map(|span| {
+                        crate::cli::terminal_hyperlinks::strip_link_markers(&span.content)
+                            .into_owned()
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visible,
+            [
+                "Read a fairly long",
+                "Astra documentation",
+                "link after wrapping."
+            ]
+        );
+
+        for (index, row) in rows.iter().enumerate() {
+            let linked = row
+                .line
+                .spans
+                .iter()
+                .map(|span| crate::cli::terminal_hyperlinks::render_link_markers(&span.content))
+                .collect::<String>();
+            assert!(
+                linked.contains("\x1b]8;;https://example.com\x1b\\"),
+                "wrapped row {index} lost its registered URI: {linked:?}"
+            );
+            assert!(
+                !linked.contains('\u{034f}') && !linked.contains('\u{fe00}'),
+                "wrapped row {index} leaked private marker syntax: {linked:?}"
+            );
+        }
     }
 
     #[test]
