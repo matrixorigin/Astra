@@ -349,7 +349,7 @@ pub(super) fn incomplete(records: &[ToolCallRecord]) -> bool {
                         !astra_tools::memoria::memory_write_arguments_rejected(&args, &value)
                     });
             }
-            !astra_memoria::usable_read(&value) || !value["astra_memory_reconciliation"].is_null()
+            !astra_memoria::usable_read(&value) || astra_memoria::working_recall_incomplete(&value)
         })
 }
 

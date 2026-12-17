@@ -408,3 +408,90 @@ async fn memory_organization_e2e_distinguishes_rejected_arguments_from_unconfirm
         }
     }
 }
+
+#[tokio::test]
+async fn memory_organization_e2e_requires_complete_working_recall_before_writing() {
+    for available in [true, false] {
+        let session = format!("refresh-{}", uuid::Uuid::new_v4());
+        let writes = Arc::new(AtomicUsize::new(0));
+        let row = |id: &str, content: &str| {
+            json!({
+                "memory_id":id, "content":content, "memory_type":"working",
+                "user_id":"provider-fixture-user", "session_id":session
+            })
+        };
+        let ranked = json!([row("first", "stale")]);
+        let page =
+            json!({"items":[row("first","current"),row("second","added")],"next_cursor":null});
+        let list = move |axum::extract::Query(q): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >| async move {
+            if !q.contains_key("memory_type") {
+                return Ok(axum::Json(json!({"items":[],"next_cursor":null})));
+            }
+            if available {
+                Ok(axum::Json(page))
+            } else {
+                Err(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+            }
+        };
+        let count = writes.clone();
+        let db = axum::Router::new()
+            .route(
+                "/v1/memories/retrieve",
+                axum::routing::post(move || async move { axum::Json(ranked) }),
+            )
+            .route(
+                "/v1/memories",
+                axum::routing::get(list).post(move || async move {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    axum::Json(json!({"memory_id":"saved"}))
+                }),
+            );
+        let responses = vec![
+            tool(
+                "lookup",
+                json!({
+                    "action": "recall", "scope": "session", "query": "summary", "top_k": 4
+                }),
+            ),
+            tool(
+                "save",
+                json!({
+                    "action": "remember", "memory_type": "profile", "content": "Prefer short summaries."
+                }),
+            ),
+            answer(if available {
+                "Saved."
+            } else {
+                "Could not check all notes."
+            }),
+        ];
+        let mut chat = Chat::new(session, db, responses).await;
+        chat.history
+            .push(json!({"role":"user","content":"I prefer short summaries."}));
+        let events = chat.send(ORGANIZE_MEMORY_REQUEST).await.unwrap();
+        chat.assert_complete();
+        assert_eq!(writes.load(Ordering::Relaxed), usize::from(available));
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| e["code"] == "memory_organization_incomplete"),
+            !available
+        );
+        let requests = chat.gateway.requests.lock().await;
+        let result = requests[1].body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["tool_call_id"] == "lookup")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(result.contains("astra_memory_reconciliation"), "{result}");
+        assert_eq!(
+            result.contains("current") && result.contains("added"),
+            available
+        );
+    }
+}

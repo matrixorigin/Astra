@@ -394,6 +394,19 @@ fn refreshed_working_memory(ranked: &Value, listed: &Value) -> (Value, bool) {
     (current, same)
 }
 
+/// A refresh can explain changed rankings even when every row was returned.
+/// Unknown notices, missing fields and omissions cannot confirm completeness.
+pub fn working_recall_incomplete(payload: &Value) -> bool {
+    payload
+        .get("astra_memory_reconciliation")
+        .is_some_and(|notice| {
+            notice["more_working_memories_may_exist"] != false
+                || notice["omitted_ids"]
+                    .as_array()
+                    .is_none_or(|ids| !ids.is_empty())
+        })
+}
+
 /// Report that the optional current-working-memory read did not complete.
 /// The ranked response remains usable, but may be stale or incomplete.
 pub fn note_strict_recall_working_unavailable(payload: &mut Value) -> bool {
@@ -1459,6 +1472,7 @@ mod tests {
             &working,
             1
         ));
+        assert!(working_recall_incomplete(&response));
         assert_eq!(response["memories"][0]["memory_id"], "ranked");
         assert_eq!(response["memories"].as_array().unwrap().len(), 1);
         assert_eq!(

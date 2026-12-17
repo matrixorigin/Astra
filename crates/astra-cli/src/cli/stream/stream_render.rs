@@ -7753,7 +7753,7 @@ pub(crate) fn memory_completion(args: &Value, status: &str, output: &str) -> Str
         ("forget", Some("not_found")) => "Memory not found".into(),
         ("forget", Some("partial")) => "Some memories remain · /memory".into(),
         ("recall" | "profile", None) => {
-            if !receipt["astra_memory_reconciliation"].is_null() {
+            if astra_memoria::working_recall_incomplete(&receipt) {
                 return "Memory search incomplete".into();
             }
             let Some(rows) = astra_memoria::strict_recall_entries_mut(&mut receipt) else {
@@ -21184,6 +21184,12 @@ mod tests {
                 "recall",
                 "completed",
                 r#"{"items":[{"memory_id":"p1","content":"private"}]}"#,
+                "Found 1 memory",
+            ),
+            (
+                "recall",
+                "completed",
+                r#"{"items":[{"memory_id":"p1","content":"private"}],"astra_memory_reconciliation":{"omitted_ids":[],"more_working_memories_may_exist":false}}"#,
                 "Found 1 memory",
             ),
             (
