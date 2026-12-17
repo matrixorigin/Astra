@@ -341,6 +341,18 @@ fn parse_literal_bash_commands(
 }
 
 fn literal_redirect_target(node: Node<'_>, source: &str) -> Option<Option<(String, bool)>> {
+    // The strict argv parser cannot discard arguments after a redirect.
+    if node
+        .children_by_field_name("destination", &mut node.walk())
+        .nth(1)
+        .is_some()
+    {
+        return None;
+    }
+    redirect_operand(node, source)
+}
+
+fn redirect_operand(node: Node<'_>, source: &str) -> Option<Option<(String, bool)>> {
     if let Some(descriptor) = node.child_by_field_name("descriptor") {
         let descriptor = descriptor.utf8_text(source.as_bytes()).ok()?;
         if descriptor.is_empty() || !descriptor.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -360,9 +372,6 @@ fn literal_redirect_target(node: Node<'_>, source: &str) -> Option<Option<(Strin
     let mut cursor = node.walk();
     let mut destinations = node.children_by_field_name("destination", &mut cursor);
     let target = parse_plain_word(destinations.next()?, source)?;
-    if destinations.next().is_some() {
-        return None;
-    }
     match operator.kind() {
         ">" | ">>" | ">|" | "&>" | "&>>" => Some(Some((target, true))),
         ">&" if target == "-" || target.bytes().all(|byte| byte.is_ascii_digit()) => Some(None),
@@ -371,36 +380,6 @@ fn literal_redirect_target(node: Node<'_>, source: &str) -> Option<Option<(Strin
         "<&" if target == "-" || target.bytes().all(|byte| byte.is_ascii_digit()) => Some(None),
         _ => None,
     }
-}
-
-/// Return whether the parsed shell contains an actual invocation of one of
-/// `names`. Unlike substring matching, quoted data and comments cannot mint a
-/// command. This is used only to fail closed when dynamic shell syntax makes
-/// literal argv reconstruction impossible.
-pub fn contains_command_named(command: &str, names: &[&str]) -> bool {
-    let Some(tree) = parse_bash(command) else {
-        return false;
-    };
-    let root = tree.root_node();
-    if root.has_error() {
-        return false;
-    }
-    let ctx = RiskCtx::new(command);
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if matches!(node.kind(), "command" | "simple_command")
-            && command_name(node, &ctx).is_some_and(|name| {
-                names
-                    .iter()
-                    .any(|candidate| name.eq_ignore_ascii_case(candidate))
-            })
-        {
-            return true;
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    false
 }
 
 /// A backslash-newline is removed by Bash before tokenization. Tree-sitter can
@@ -510,23 +489,33 @@ fn parse_plain_command(node: Node<'_>, source: &str, allow_redirects: bool) -> O
 }
 
 #[derive(Debug, Clone)]
-enum CommandWord {
+pub(crate) enum CommandWord {
     Literal(String),
     Dynamic {
+        spelling: String,
         may_split: bool,
         proven_find_path: bool,
     },
 }
 
 impl CommandWord {
-    fn literal(&self) -> Option<&str> {
+    // For recognizing known risks only. Dynamic spelling can never
+    // establish a literal argv value for authorization.
+    pub(crate) fn risk_text(&self) -> &str {
+        match self {
+            Self::Literal(value) => value,
+            Self::Dynamic { spelling, .. } => spelling.trim_matches('"'),
+        }
+    }
+
+    pub(crate) fn literal(&self) -> Option<&str> {
         match self {
             Self::Literal(value) => Some(value),
             Self::Dynamic { .. } => None,
         }
     }
 
-    fn may_split(&self) -> bool {
+    pub(crate) fn may_split(&self) -> bool {
         matches!(
             self,
             Self::Dynamic {
@@ -547,6 +536,19 @@ impl CommandWord {
     }
 }
 
+fn command_word(node: Node<'_>, source: &str) -> CommandWord {
+    parse_plain_word(node, source)
+        .map(CommandWord::Literal)
+        .unwrap_or_else(|| CommandWord::Dynamic {
+            spelling: node
+                .utf8_text(source.as_bytes())
+                .unwrap_or_default()
+                .to_owned(),
+            may_split: dynamic_word_may_split(node, source),
+            proven_find_path: dynamic_word_has_proven_find_path_prefix(node, source),
+        })
+}
+
 fn command_words(node: Node<'_>, source: &str) -> Option<Vec<CommandWord>> {
     if node.kind() != "command" || node.has_error() {
         return None;
@@ -556,27 +558,28 @@ fn command_words(node: Node<'_>, source: &str) -> Option<Vec<CommandWord>> {
     for child in node.named_children(&mut cursor) {
         let word_node = match child.kind() {
             "command_name" => child.named_child(0)?,
-            "word" | "number" | "string" | "raw_string" | "concatenation" => child,
             "variable_assignment"
             | "file_redirect"
             | "heredoc_redirect"
             | "herestring_redirect" => continue,
-            _ => {
-                words.push(CommandWord::Dynamic {
-                    may_split: dynamic_word_may_split(child, source),
-                    proven_find_path: dynamic_word_has_proven_find_path_prefix(child, source),
-                });
-                continue;
-            }
+            _ => child,
         };
-        words.push(
-            parse_plain_word(word_node, source)
-                .map(CommandWord::Literal)
-                .unwrap_or_else(|| CommandWord::Dynamic {
-                    may_split: dynamic_word_may_split(word_node, source),
-                    proven_find_path: dynamic_word_has_proven_find_path_prefix(word_node, source),
-                }),
-        );
+        words.push(command_word(word_node, source));
+    }
+    // Tree-sitter attaches argv following a redirect to the redirect node.
+    // Only the first destination is the path; later words remain arguments.
+    if let Some(parent) = node.parent().filter(|n| n.kind() == "redirected_statement") {
+        for redirect in parent
+            .named_children(&mut parent.walk())
+            .filter(|n| n.kind() == "file_redirect")
+        {
+            for arg in redirect
+                .children_by_field_name("destination", &mut redirect.walk())
+                .skip(1)
+            {
+                words.push(command_word(arg, source));
+            }
+        }
     }
     (!words.is_empty()).then_some(words)
 }
@@ -774,24 +777,182 @@ fn decode_double_quoted_content(raw: &str) -> Option<String> {
 /// This is intentionally conservative: it focuses on high-signal primitives
 /// (pipelines, command substitutions, redirections, privilege escalation, network tools)
 /// and avoids false positives from string literals.
-/// Returns detected risks. If the shell cannot be parsed, returns an empty vector (no substring fallback).
-pub fn analyze_bash_risks_ast(command: &str) -> Vec<CommandRisk> {
+#[cfg(test)]
+fn analyze_bash_risks_ast(command: &str) -> Vec<CommandRisk> {
+    analyze_shell(command).risks
+}
+
+/// Observations used by the turn permission layer, independent of the
+/// execution policy and its workspace boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BashSafetyFinding {
+    DeleteRootOrHome,
+    RecursiveRemoval,
+    ForkBomb,
+    WriteDevice,
+    FormatDevice,
+    WorldWritableRoot,
+    IndirectExpansion,
+    PromptExpansion,
+    IfsExpansion,
+    ProcEnvironment,
+    ShellPipeline,
+    DynamicEval,
+}
+
+pub struct BashSafetyReport<'a> {
+    pub findings: Vec<BashSafetyFinding>,
+    pub risks: Vec<CommandRisk>,
+    /// Original syntax excluding comments and inert heredoc text.
+    pub syntax: std::borrow::Cow<'a, str>,
+}
+
+/// Only discard plain data fed directly to cat. Interpreter input, pipelines,
+/// nested commands and expansions must still undergo protected-path checks.
+pub fn bash_path_syntax(command: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !command.contains("<<") {
+        return Cow::Borrowed(command);
+    }
+    let Some(tree) = parse_bash(command) else {
+        return Cow::Borrowed(command);
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return Cow::Borrowed(command);
+    }
+    let mut ranges = Vec::new();
+    for stmt in root.named_children(&mut root.walk()) {
+        if stmt.kind() == "redirected_statement"
+            && stmt.named_child_count() == 2
+            && let Some(cmd) = stmt.child_by_field_name("body")
+            && cmd.kind() == "command"
+            && cmd.utf8_text(command.as_bytes()) == Ok("cat")
+            && let Some(redir) = stmt.child_by_field_name("redirect")
+            && redir.kind() == "heredoc_redirect"
+            && redir.named_child_count() == 3
+            && let Some(body) = redir.named_child(1)
+            && body.kind() == "heredoc_body"
+            && body
+                .named_children(&mut body.walk())
+                .all(|n| n.kind() == "heredoc_content")
+        {
+            ranges.push(body.byte_range());
+        }
+    }
+    without_data(command, ranges)
+}
+
+fn without_data(
+    command: &str,
+    mut spans: Vec<std::ops::Range<usize>>,
+) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if spans.is_empty() {
+        return Cow::Borrowed(command);
+    }
+    let mut text = String::with_capacity(command.len());
+    let mut offset = 0;
+    spans.sort_unstable_by_key(|s| s.start);
+    for span in spans {
+        if span.start >= offset {
+            text.push_str(&command[offset..span.start]);
+            text.push(' ');
+        }
+        offset = offset.max(span.end);
+    }
+    text.push_str(&command[offset..]);
+    Cow::Owned(text)
+}
+
+pub fn bash_safety_findings(command: &str) -> BashSafetyReport<'_> {
+    let analysis = analyze_shell(command);
+    let syntax = without_data(command, analysis.data);
+    BashSafetyReport {
+        findings: analysis.findings,
+        risks: analysis.risks,
+        syntax,
+    }
+}
+
+/// Locate an actual command, including the incomplete call syntax emitted
+/// when a tool name is mistaken for a shell function.
+pub fn first_bash_command_named<'a>(command: &str, names: &[&'a str]) -> Option<&'a str> {
+    let tree = parse_bash(command)?;
+    let mut cursor = tree.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "command_name"
+            && let Some(word) = node.named_child(0)
+            && let Some(name) = parse_plain_word(word, command)
+            && let Some(found) = names.iter().find(|n| name.eq_ignore_ascii_case(n))
+        {
+            return Some(*found);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return None;
+            }
+        }
+    }
+}
+
+// Retain parsed write operands across shell boundaries. Only the caller
+// knows the workspace root and execution directory for resolving them.
+#[derive(Default)]
+pub(crate) struct BashAnalysis {
+    pub catastrophic_rm: bool,
+    pub git: Vec<super::git_safety::GitSafetyViolation>,
+    // Offsets belong to this script only, never merge nested offsets.
+    data: Vec<std::ops::Range<usize>>,
+    pub findings: Vec<BashSafetyFinding>,
+    pub risks: Vec<CommandRisk>,
+    pub writes: Vec<String>,
+}
+
+impl BashAnalysis {
+    fn is_empty(&self) -> bool {
+        self.git.is_empty()
+            && self.risks.is_empty()
+            && self.writes.is_empty()
+            && self.findings.is_empty()
+    }
+
+    fn extend(&mut self, other: Self) {
+        for risk in other.risks {
+            if !self.risks.contains(&risk) {
+                self.risks.push(risk);
+            }
+        }
+        self.catastrophic_rm |= other.catastrophic_rm;
+        self.git.extend(other.git);
+        self.writes.extend(other.writes);
+        self.findings.extend(other.findings);
+    }
+}
+
+pub(crate) fn analyze_shell(command: &str) -> BashAnalysis {
     analyze_bash_risks_ast_inner(command, 0)
 }
 
-fn analyze_bash_risks_ast_inner(command: &str, shell_depth: usize) -> Vec<CommandRisk> {
-    let Some(tree) = parse_bash(command) else {
-        return Vec::new();
-    };
-    let root = tree.root_node();
+fn analyze_bash_risks_ast_inner(command: &str, shell_depth: usize) -> BashAnalysis {
     let mut ctx = RiskCtx::with_shell_depth(command, shell_depth);
-
-    visit_node(root, &mut ctx);
-    ctx.into_risks()
+    if let Some(tree) = parse_bash(command) {
+        visit_node(tree.root_node(), &mut ctx);
+    } else {
+        ctx.push(CommandRisk::RemoteCodeExecution);
+    }
+    ctx.analysis
 }
+
+const MAX_SHELL_DEPTH: usize = 16;
 
 enum NestedShellScript<'a> {
     None,
+    Stdin,
     Script(&'a str),
     Ambiguous,
 }
@@ -904,7 +1065,7 @@ fn nested_shell_script(words: &[CommandWord]) -> NestedShellScript<'_> {
             };
         }
     }
-    NestedShellScript::None
+    NestedShellScript::Stdin
 }
 
 const DESTRUCTIVE_COMMANDS: &[&str] = &[
@@ -930,11 +1091,240 @@ const DESTRUCTIVE_COMMANDS: &[&str] = &[
     "telinit",
 ];
 
+fn analyze_removal(args: &[CommandWord], analysis: &mut BashAnalysis) {
+    let mut no_preserve_root = false;
+    let (mut recursive, mut force) = (false, false);
+    for arg in args.iter().filter_map(CommandWord::literal) {
+        match arg {
+            "--" => break,
+            "--recursive" => recursive = true,
+            "--no-preserve-root" => no_preserve_root = true,
+            "--force" => force = true,
+            _ if arg.starts_with('-') && !arg.starts_with("--") => {
+                recursive |= arg.contains(['r', 'R']);
+                force |= arg.contains('f');
+            }
+            _ => {}
+        }
+    }
+    if recursive && force {
+        analysis
+            .risks
+            .push(CommandRisk::DestructiveCommand("rm -rf".into()));
+        classify_rm_targets(args, analysis);
+    } else if recursive || no_preserve_root {
+        // Interactive shell passthrough asks about recursive deletion even
+        // without force. Other executors keep their own policy for rm -r.
+        analysis.findings.push(BashSafetyFinding::RecursiveRemoval);
+    }
+}
+
+// The public path classifier covers system directories as well as root/home.
+// Only the latter trigger the narrower absolute permission circuit breaker.
+fn classify_rm_targets(args: &[CommandWord], analysis: &mut BashAnalysis) {
+    const SYSTEM_DIRS: &[&str] = &[
+        "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/boot", "/dev", "/proc", "/sys", "/opt",
+        "/root", "/tmp", "/home",
+    ];
+    let mut options = true;
+    let mut has_target = false;
+    for arg in args {
+        let target = arg.risk_text();
+        if options && target.starts_with('-') && target != "-" {
+            options = target != "--";
+            continue;
+        }
+        has_target = true;
+        let target = target.to_ascii_lowercase();
+        if matches!(
+            target.as_str(),
+            "/" | "/*" | "/home" | "/home/" | "/root" | "/root/" | "~" | "~/" | "$home" | "${home}"
+        ) {
+            analysis.findings.push(BashSafetyFinding::DeleteRootOrHome);
+            analysis.catastrophic_rm = true;
+            return;
+        }
+        analysis.catastrophic_rm |= target.is_empty()
+            || target.starts_with("$home")
+            || target.starts_with("${home}/")
+            || SYSTEM_DIRS.iter().any(|dir| {
+                target
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            });
+    }
+    analysis.catastrophic_rm |= !has_target;
+}
+
+fn collect_download_targets(exe: &str, args: &[CommandWord], analysis: &mut BashAnalysis) {
+    let mut args = args.iter();
+    while let Some(word) = args.next() {
+        let Some(arg) = word.literal() else { continue };
+        if arg == "--" {
+            break;
+        }
+        let options: &[&str] = if exe == "curl" {
+            &["-o", "--output", "--output-dir"]
+        } else {
+            &[
+                "-O",
+                "-o",
+                "--output-document",
+                "--output-file",
+                "--directory-prefix",
+                "-P",
+            ]
+        };
+        for opt in options {
+            if arg == *opt {
+                if let Some(value) = args.next() {
+                    match value.literal() {
+                        Some(target) => analysis.writes.push(target.to_owned()),
+                        None => analysis.risks.push(CommandRisk::WorkspaceOutWrite(
+                            "dynamic write target".into(),
+                        )),
+                    }
+                }
+                break;
+            }
+            if let Some(rest) = arg.strip_prefix(opt) {
+                if opt.starts_with("--") {
+                    if let Some(value) = rest.strip_prefix('=') {
+                        analysis.writes.push(value.to_owned());
+                        break;
+                    }
+                } else {
+                    analysis.writes.push(rest.to_owned());
+                    break;
+                }
+            }
+        }
+    }
+}
+
 enum DestructiveCommandResolution {
     Safe,
     Destructive(String),
-    ChildRisks(Vec<CommandRisk>),
+    ChildRisks(BashAnalysis),
     Ambiguous,
+}
+
+fn block_device(path: &str) -> bool {
+    ["/dev/sd", "/dev/disk", "/dev/nvme", "/dev/hd"]
+        .iter()
+        .any(|prefix| {
+            path.get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        })
+}
+
+fn proc_environment(value: &str) -> bool {
+    value
+        .to_ascii_lowercase()
+        .split("/proc/")
+        .skip(1)
+        .any(|tail| tail.find("/environ").is_some_and(|idx| idx > 0))
+}
+
+// An option taking a pattern does not open a file. Unknown options and
+// dynamic arguments cannot prove that an operand is just a search term.
+fn grep_reads_environment(command: &str, args: &[CommandWord]) -> bool {
+    use super::grep_options::{GrepFlagValue, grep_option};
+    let mut args = args.iter();
+    let mut positional = false;
+    let mut implicit = None;
+    let mut explicit = false;
+    while let Some(word) = args.next() {
+        let Some(value) = word.literal() else {
+            return true;
+        };
+        if !positional && value == "--" {
+            positional = true;
+        } else if !positional && value.starts_with('-') && value != "-" {
+            match grep_option(command, value, &mut false) {
+                Some(Some((kind, attached))) => {
+                    let Some(operand) = attached.or_else(|| args.next()?.literal()) else {
+                        return true;
+                    };
+                    explicit |= matches!(kind, GrepFlagValue::Pattern | GrepFlagValue::PatternFile);
+                    if !matches!(kind, GrepFlagValue::Pattern) && proc_environment(operand) {
+                        return true;
+                    }
+                }
+                Some(None) if !proc_environment(value) => {}
+                _ => return true,
+            }
+        } else if implicit.is_none() {
+            implicit = Some(value);
+        } else if proc_environment(value) {
+            return true;
+        }
+    }
+    explicit && implicit.is_some_and(proc_environment)
+}
+
+// Only a standalone print of plain Python strings is proven to be text.
+// Expressions, interpolation and additional statements remain opaque.
+fn prints_only_literals(source: &str) -> bool {
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .is_err()
+    {
+        return false;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if !root.has_error()
+        && root.named_child_count() == 1
+        && let Some(stmt) = root.named_child(0)
+        && stmt.kind() == "expression_statement"
+        && stmt.named_child_count() == 1
+        && let Some(call) = stmt.named_child(0)
+        && call.kind() == "call"
+        && call
+            .child_by_field_name("function")
+            .is_some_and(|n| n.utf8_text(source.as_bytes()) == Ok("print"))
+        && let Some(args) = call.child_by_field_name("arguments")
+        && args.kind() == "argument_list"
+    {
+        return args.named_children(&mut args.walk()).all(|n| {
+            n.kind() == "string"
+                && n.named_children(&mut n.walk())
+                    .all(|child| child.kind() != "interpolation")
+        });
+    }
+    false
+}
+
+fn reads_proc_environment(name: Option<&str>, args: &[CommandWord]) -> bool {
+    if !args.iter().any(|arg| proc_environment(arg.risk_text())) {
+        return false;
+    }
+    match name {
+        Some("echo" | "printf") => false,
+        Some(cmd @ ("grep" | "egrep" | "fgrep" | "rg")) => grep_reads_environment(cmd, args),
+        Some("git") => match args.first().and_then(CommandWord::literal) {
+            Some("grep") => grep_reads_environment("git grep", &args[1..]),
+            Some("log") => {
+                let mut options = true;
+                args[1..].iter().any(|arg| {
+                    let Some(value) = arg.literal() else {
+                        return true;
+                    };
+                    options &= value != "--";
+                    proc_environment(value) && !(options && value.starts_with("--grep="))
+                })
+            }
+            _ => true,
+        },
+        Some("python" | "python3") if args.len() == 2 && args[0].literal() == Some("-c") => {
+            !args[1].literal().is_some_and(prints_only_literals)
+        }
+        _ => true,
+    }
 }
 
 fn resolve_destructive_command(
@@ -950,6 +1340,61 @@ fn resolve_destructive_command(
         return DestructiveCommandResolution::Ambiguous;
     };
     let executable = command_basename(executable);
+    let args = &words[index + 1..];
+    let mut analysis = BashAnalysis::default();
+    match executable.as_str() {
+        "git" => super::git_safety::inspect_git_argv(args, &mut analysis.git),
+        "rm" | "rm.exe" => analyze_removal(args, &mut analysis),
+        "dd" if args.iter().any(|arg| {
+            arg.risk_text()
+                .strip_prefix("of=")
+                .is_some_and(block_device)
+        }) =>
+        {
+            analysis
+                .risks
+                .push(CommandRisk::DestructiveCommand("dd".into()));
+            analysis.findings.push(BashSafetyFinding::WriteDevice);
+        }
+        name if (name == "mkfs" || name.starts_with("mkfs."))
+            && args.iter().any(|a| block_device(a.risk_text())) =>
+        {
+            analysis
+                .risks
+                .push(CommandRisk::DestructiveCommand("mkfs".into()));
+            analysis.findings.push(BashSafetyFinding::FormatDevice);
+        }
+        "chmod"
+            if args.first().and_then(CommandWord::literal) == Some("777")
+                && args.iter().any(|arg| arg.literal() == Some("/")) =>
+        {
+            analysis.findings.push(BashSafetyFinding::WorldWritableRoot);
+        }
+        "nc" | "netcat" | "ncat" | "socat" | "telnet" => {
+            analysis.risks.push(CommandRisk::NetworkAccess);
+            analysis
+                .risks
+                .push(CommandRisk::RestrictedNetworkCommand(executable.clone()));
+        }
+        "kill" | "pkill" | "killall" => analysis.risks.push(CommandRisk::ProcessControl),
+        "zmodload" | "sysopen" | "ztcp" | "zsocket" | "zselect" => analysis
+            .risks
+            .push(CommandRisk::ZshDangerous(format!("{executable} builtin"))),
+        "curl" | "wget" => {
+            analysis.risks.push(CommandRisk::NetworkAccess);
+            collect_download_targets(&executable, args, &mut analysis);
+        }
+        "eval" => {
+            analysis.risks.push(CommandRisk::Eval);
+            if args.iter().any(|arg| arg.risk_text().contains('$')) {
+                analysis.findings.push(BashSafetyFinding::DynamicEval);
+            }
+        }
+        _ => {}
+    }
+    if !analysis.is_empty() {
+        return DestructiveCommandResolution::ChildRisks(analysis);
+    }
     if executable == "mkfs" || executable.starts_with("mkfs.") {
         return DestructiveCommandResolution::Destructive("mkfs".to_string());
     }
@@ -961,7 +1406,7 @@ fn resolve_destructive_command(
         return DestructiveCommandResolution::Destructive(name.to_string());
     }
     match nested_shell_script(words) {
-        NestedShellScript::Script(_) if shell_depth >= 16 => {
+        NestedShellScript::Script(_) if shell_depth >= MAX_SHELL_DEPTH => {
             return DestructiveCommandResolution::Ambiguous;
         }
         NestedShellScript::Script(script) => {
@@ -971,7 +1416,7 @@ fn resolve_destructive_command(
             }
         }
         NestedShellScript::Ambiguous => return DestructiveCommandResolution::Ambiguous,
-        NestedShellScript::None => {}
+        NestedShellScript::None | NestedShellScript::Stdin => {}
     }
 
     match executable.as_str() {
@@ -982,7 +1427,12 @@ fn resolve_destructive_command(
     }
 }
 
-enum LauncherResolution {
+pub(crate) fn literal_dispatch(words: &[String]) -> LauncherResolution {
+    let argv: Vec<_> = words.iter().cloned().map(CommandWord::Literal).collect();
+    resolve_transparent_launcher(&argv, 0)
+}
+
+pub(crate) enum LauncherResolution {
     Dispatch(usize),
     NoDispatch,
     Ambiguous,
@@ -1014,6 +1464,7 @@ fn resolve_transparent_launcher_index(
         let executable = command_basename(word.literal().ok_or(())?);
         index += 1;
         match executable.as_str() {
+            "noglob" | "nocorrect" => continue,
             "command" => {
                 let Some(next) = skip_launcher_options(
                     words,
@@ -1672,6 +2123,7 @@ fn resolve_xargs_command(
                 // complete an unfinished launcher or shell option boundary.
                 let mut child = words[index..].to_vec();
                 child.push(CommandWord::Dynamic {
+                    spelling: String::new(),
                     may_split: true,
                     proven_find_path: false,
                 });
@@ -1699,6 +2151,7 @@ fn resolve_replaced_command(
         .map(|(index, word)| match word.literal() {
             Some(value) if (replace_executable || index > 0) && value.contains(marker) => {
                 CommandWord::Dynamic {
+                    spelling: String::new(),
                     may_split: false,
                     proven_find_path: false,
                 }
@@ -1715,7 +2168,7 @@ fn resolve_find_commands(
 ) -> DestructiveCommandResolution {
     let mut index = 0;
     let mut expression_started = false;
-    let mut child_risks = Vec::new();
+    let mut child_risks = BashAnalysis::default();
     while index < words.len() {
         let Some(argument) = words[index].literal() else {
             // Quoting proves one argv entry, but not that its value is a path:
@@ -1762,7 +2215,12 @@ fn resolve_find_commands(
         {
             DestructiveCommandResolution::Safe => {}
             DestructiveCommandResolution::ChildRisks(risks) => child_risks.extend(risks),
-            result => return result,
+            DestructiveCommandResolution::Destructive(name) => child_risks
+                .risks
+                .push(CommandRisk::DestructiveCommand(name)),
+            DestructiveCommandResolution::Ambiguous => {
+                child_risks.risks.push(CommandRisk::RemoteCodeExecution)
+            }
         }
         index = command_end + 1;
     }
@@ -1817,30 +2275,22 @@ fn is_assignment(raw: &str) -> bool {
 struct RiskCtx<'a> {
     src: &'a str,
     shell_depth: usize,
-    hits: Vec<CommandRisk>,
+    analysis: BashAnalysis,
 }
 
 impl<'a> RiskCtx<'a> {
-    fn new(src: &'a str) -> Self {
-        Self::with_shell_depth(src, 0)
-    }
-
     fn with_shell_depth(src: &'a str, shell_depth: usize) -> Self {
         Self {
             src,
             shell_depth,
-            hits: vec![],
+            analysis: BashAnalysis::default(),
         }
     }
 
     fn push(&mut self, risk: CommandRisk) {
-        if !self.hits.contains(&risk) {
-            self.hits.push(risk);
+        if !self.analysis.risks.contains(&risk) {
+            self.analysis.risks.push(risk);
         }
-    }
-
-    fn into_risks(self) -> Vec<CommandRisk> {
-        self.hits
     }
 
     fn text(&self, n: Node<'_>) -> &'a str {
@@ -1849,10 +2299,75 @@ impl<'a> RiskCtx<'a> {
 }
 
 fn visit_node(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
-    // High-signal nodes we can reason about structurally.
+    // Bash grammar reports zsh word splitting as a syntax error at the dollar.
+    if node.is_error() && ctx.src[node.start_byte()..].starts_with("$=") {
+        ctx.push(CommandRisk::ZshDangerous("$=cmd word-splitting".into()));
+    }
     match node.kind() {
+        "comment" => ctx.analysis.data.push(node.byte_range()),
+        "function_definition"
+            if node
+                .child_by_field_name("name")
+                .is_some_and(|n| ctx.text(n) == ":") =>
+        {
+            ctx.analysis.findings.push(BashSafetyFinding::ForkBomb);
+            ctx.push(CommandRisk::DestructiveCommand("fork bomb".into()));
+        }
+        "expansion" | "simple_expansion" => {
+            let text = ctx.text(node);
+            if text.starts_with("${!") {
+                ctx.analysis
+                    .findings
+                    .push(BashSafetyFinding::IndirectExpansion);
+            }
+            if text.ends_with("@P}") {
+                ctx.analysis
+                    .findings
+                    .push(BashSafetyFinding::PromptExpansion);
+            }
+            if node
+                .named_children(&mut node.walk())
+                .any(|n| n.kind() == "variable_name" && ctx.text(n) == "IFS")
+            {
+                ctx.analysis.findings.push(BashSafetyFinding::IfsExpansion);
+            }
+        }
+        "file_redirect" => {
+            if node
+                .child_by_field_name("destination")
+                .is_some_and(|dest| proc_environment(command_word(dest, ctx.src).risk_text()))
+            {
+                ctx.analysis
+                    .findings
+                    .push(BashSafetyFinding::ProcEnvironment);
+            }
+            if node
+                .children(&mut node.walk())
+                .any(|n| !n.is_named() && n.kind().contains('>'))
+            {
+                ctx.push(CommandRisk::OutputRedirection);
+                match redirect_operand(node, ctx.src) {
+                    Some(Some((target, true))) => ctx.analysis.writes.push(target),
+                    None => ctx.push(CommandRisk::WorkspaceOutWrite(
+                        "dynamic write target".into(),
+                    )),
+                    _ => {}
+                }
+            }
+        }
         "word" => {
             analyze_word_risks(node, ctx);
+        }
+        "declaration_command" => {
+            for child in node.named_children(&mut node.walk()) {
+                if child.kind() == "variable_assignment" {
+                    continue;
+                }
+                let value = ctx.text(child).trim_matches(['\'', '"']);
+                if sensitive_env(value.split('=').next().unwrap_or_default()) {
+                    ctx.push(CommandRisk::EnvManipulation);
+                }
+            }
         }
         "variable_assignment" => {
             analyze_variable_assignment(node, ctx);
@@ -1869,10 +2384,7 @@ fn visit_node(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
         "pipeline" => {
             analyze_pipeline(node, ctx);
         }
-        // Any form of redirection (`>`, `>>`, `<`, `2>`, `<<EOF`, etc.)
-        "redirected_statement" | "redirection" | "herestring_redirect" | "heredoc_redirect" => {
-            analyze_redirection(node, ctx);
-        }
+        "herestring_redirect" | "heredoc_redirect" => analyze_shell_input(node, ctx),
         // A command invocation (simple_command includes assignments + command name).
         "command" | "simple_command" => {
             analyze_command_invocation(node, ctx);
@@ -1887,12 +2399,16 @@ fn visit_node(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
     }
 }
 
+fn sensitive_env(name: &str) -> bool {
+    name.eq_ignore_ascii_case("PATH")
+        || name.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("LD_"))
+}
+
 fn analyze_variable_assignment(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
     let Some(name_node) = node.child_by_field_name("name") else {
         return;
     };
-    let name = ctx.text(name_node).to_lowercase();
-    if name == "path" || name.starts_with("ld_") {
+    if sensitive_env(ctx.text(name_node)) {
         ctx.push(CommandRisk::EnvManipulation);
     }
 }
@@ -1903,59 +2419,162 @@ fn analyze_word_risks(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
     if lower.contains("../") || lower.contains("..\\") {
         ctx.push(CommandRisk::PathTraversal);
     }
-    // Simple `VAR=value` prefix assignments (e.g. `PATH=/evil cmd`).
-    if let Some((k, _)) = t.split_once('=') {
-        let kl = k.to_lowercase();
-        if kl == "path" || kl.starts_with("ld_") {
-            ctx.push(CommandRisk::EnvManipulation);
-        }
-    }
 }
 
 fn analyze_pipeline(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
-    // Heuristic: detect `curl|wget ... | sh|bash|zsh` without matching strings.
-    // tree-sitter-bash represents pipelines as a sequence of commands.
-    let mut commands = Vec::new();
+    let mut download = false;
     let mut cursor = node.walk();
+    // In a heredoc, the parser stores the producer outside the pipeline.
+    let mut has_input = node
+        .parent()
+        .is_some_and(|p| p.kind() == "heredoc_redirect");
     for child in node.named_children(&mut cursor) {
-        if (child.kind() == "command" || child.kind() == "simple_command")
-            && let Some(name) = command_name(child, ctx)
-        {
-            commands.push((name, child));
+        let piped = has_input;
+        has_input = true;
+        let command = child.child_by_field_name("body").unwrap_or(child);
+        let Some(words) = command_words(command, ctx.src) else {
+            continue;
+        };
+        let LauncherResolution::Dispatch(index) = resolve_transparent_launcher(&words, 0) else {
+            continue;
+        };
+        let Some(name) = words
+            .get(index)
+            .and_then(CommandWord::literal)
+            .map(command_basename)
+        else {
+            continue;
+        };
+        if piped && matches!(name.as_str(), "sh" | "bash") {
+            ctx.analysis.findings.push(BashSafetyFinding::ShellPipeline);
         }
-    }
-    if commands.is_empty() {
-        return;
-    }
-
-    let has_network = commands
-        .iter()
-        .any(|(n, _)| matches!(n.as_str(), "curl" | "wget" | "nc" | "ncat" | "netcat"));
-    if has_network {
-        ctx.push(CommandRisk::NetworkAccess);
-    }
-
-    // `curl ... | bash` / `wget ... | sh`
-    let last = commands.last().map(|(n, _)| n.as_str()).unwrap_or("");
-    if has_network && matches!(last, "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh") {
-        ctx.push(CommandRisk::RemoteCodeExecution);
+        match name.as_str() {
+            "curl" | "wget" | "nc" | "ncat" | "netcat" => download = true,
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" if download => {
+                ctx.push(CommandRisk::RemoteCodeExecution);
+            }
+            _ => {}
+        }
     }
 }
 
-fn analyze_redirection(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
-    // Path-sensitive access is assessed separately using operand roles.
-    let txt = ctx.text(node).to_lowercase();
-    if txt.contains("../") || txt.contains("..\\") {
-        ctx.push(CommandRisk::PathTraversal);
+// A heredoc is data for cat or an interpreter such as Python. When a shell
+// reads its program from stdin, its literal input is another Bash program.
+fn analyze_shell_input(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
+    let Some(parent) = node.parent() else { return };
+    let command = parent.child_by_field_name("body").unwrap_or(parent);
+    let Some(words) = command_words(command, ctx.src) else {
+        return;
+    };
+    let piped_to_shell = node
+        .named_children(&mut node.walk())
+        .filter(|n| n.kind() == "pipeline")
+        .any(|pipeline| {
+            pipeline
+                .named_children(&mut pipeline.walk())
+                .filter_map(|child| command_words(child, ctx.src))
+                .any(|argv| matches!(nested_shell_script(&argv), NestedShellScript::Stdin))
+        });
+    if !piped_to_shell && !matches!(nested_shell_script(&words), NestedShellScript::Stdin) {
+        // Keep expansions in unquoted heredocs visible to the shell guards.
+        if let Some(body) = node
+            .named_children(&mut node.walk())
+            .find(|n| n.kind() == "heredoc_body")
+        {
+            let mut start = body.start_byte();
+            for expansion in body
+                .named_children(&mut body.walk())
+                .filter(|n| n.kind() != "heredoc_content")
+            {
+                if start < expansion.start_byte() {
+                    ctx.analysis.data.push(start..expansion.start_byte());
+                }
+                start = expansion.end_byte();
+            }
+            if start < body.end_byte() {
+                ctx.analysis.data.push(start..body.end_byte());
+            }
+        }
+        return;
     }
-    // Any `>` / `>>` / `2>` is a write primitive; mark it.
-    if txt.contains('>') {
-        ctx.push(CommandRisk::OutputRedirection);
+    if ctx.shell_depth >= MAX_SHELL_DEPTH {
+        ctx.push(CommandRisk::RemoteCodeExecution);
+        return;
+    }
+    let mut cursor = node.walk();
+    let script = if node.kind() == "heredoc_redirect" {
+        node.named_children(&mut cursor)
+            .find(|child| child.kind() == "heredoc_body")
+            .map(|body| ctx.text(body).to_owned())
+    } else {
+        node.named_children(&mut cursor)
+            .last()
+            .and_then(|word| parse_plain_word(word, ctx.src))
+    };
+    if let Some(script) = script {
+        ctx.analysis
+            .extend(analyze_bash_risks_ast_inner(&script, ctx.shell_depth + 1));
+    } else {
+        ctx.push(CommandRisk::RemoteCodeExecution);
     }
 }
 
 fn analyze_command_invocation(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
     if let Some(words) = command_words(node, ctx.src) {
+        if let Some(name) = words
+            .first()
+            .and_then(CommandWord::literal)
+            .map(command_basename)
+        {
+            match name.as_str() {
+                "sudo" | "doas" => ctx.push(CommandRisk::PrivilegeEscalation),
+                "su" if words
+                    .get(1)
+                    .and_then(CommandWord::literal)
+                    .is_some_and(|arg| arg.starts_with('-')) =>
+                {
+                    ctx.push(CommandRisk::PrivilegeEscalation)
+                }
+                "chmod"
+                    if words[1..]
+                        .iter()
+                        .filter_map(CommandWord::literal)
+                        .find(|arg| !arg.starts_with('-'))
+                        .is_some_and(|mode| mode.contains("+s")) =>
+                {
+                    ctx.push(CommandRisk::PrivilegeEscalation)
+                }
+                "ssh" | "scp" => ctx.push(CommandRisk::NetworkAccess),
+                _ => {}
+            }
+        }
+        if let LauncherResolution::Dispatch(index) = resolve_transparent_launcher(&words, 0) {
+            if words[..index]
+                .iter()
+                .filter_map(CommandWord::literal)
+                .any(|arg| {
+                    arg.split_once('=')
+                        .is_some_and(|(name, _)| sensitive_env(name))
+                })
+            {
+                ctx.push(CommandRisk::EnvManipulation);
+            }
+            let executable = words
+                .get(index)
+                .and_then(CommandWord::literal)
+                .map(command_basename);
+            if index < words.len()
+                && (words[..=index]
+                    .iter()
+                    .any(|arg| proc_environment(arg.risk_text()))
+                    || (!matches!(nested_shell_script(&words), NestedShellScript::Script(_))
+                        && reads_proc_environment(executable.as_deref(), &words[index + 1..])))
+            {
+                ctx.analysis
+                    .findings
+                    .push(BashSafetyFinding::ProcEnvironment);
+            }
+        }
         match resolve_destructive_command(&words, ctx.shell_depth) {
             DestructiveCommandResolution::Destructive(name) => {
                 ctx.push(CommandRisk::DestructiveCommand(name));
@@ -1965,99 +2584,12 @@ fn analyze_command_invocation(node: Node<'_>, ctx: &mut RiskCtx<'_>) {
             }
             DestructiveCommandResolution::Safe => {}
             DestructiveCommandResolution::ChildRisks(risks) => {
-                for risk in risks {
-                    ctx.push(risk);
-                }
+                ctx.analysis.extend(risks);
             }
         }
+    } else if node.has_error() {
+        ctx.push(CommandRisk::RemoteCodeExecution);
     }
-
-    let Some(name) = command_name(node, ctx) else {
-        return;
-    };
-    let lower = name.to_ascii_lowercase();
-
-    // Privilege escalation: `su` only when invoking a login/root shell (`su -`), not bare `su`.
-    if matches!(lower.as_str(), "sudo" | "doas") {
-        ctx.push(CommandRisk::PrivilegeEscalation);
-    }
-    if lower == "su" {
-        let txt = ctx.text(node);
-        if txt.contains("su -") || txt.split_whitespace().nth(1) == Some("-") {
-            ctx.push(CommandRisk::PrivilegeEscalation);
-        }
-    }
-    if lower == "chmod" {
-        let txt = ctx.text(node);
-        if txt.contains("+s") || txt.contains("u+s") || txt.contains("g+s") || txt.contains("o+s") {
-            ctx.push(CommandRisk::PrivilegeEscalation);
-        }
-    }
-
-    // Network primitives (also caught via pipeline)
-    if matches!(
-        lower.as_str(),
-        "curl" | "wget" | "nc" | "ncat" | "netcat" | "ssh" | "scp"
-    ) {
-        ctx.push(CommandRisk::NetworkAccess);
-    }
-
-    // Environment manipulation (export PATH/LD_*)
-    if lower == "export" {
-        let txt = ctx.text(node).to_lowercase();
-        if txt.contains("path=") || txt.contains("ld_") {
-            ctx.push(CommandRisk::EnvManipulation);
-        }
-    }
-
-    // Process control
-    if matches!(lower.as_str(), "kill" | "pkill" | "killall") {
-        ctx.push(CommandRisk::ProcessControl);
-    }
-
-    // `eval ...` is a code-injection surface (esp. with substitutions)
-    if lower == "eval" {
-        ctx.push(CommandRisk::Eval);
-    }
-
-    // Zsh dangerous builtins (AST may parse these as simple commands)
-    if matches!(
-        lower.as_str(),
-        "zmodload" | "sysopen" | "ztcp" | "zsocket" | "zselect"
-    ) {
-        ctx.push(CommandRisk::ZshDangerous(format!("{lower} builtin")));
-    }
-}
-
-fn command_name(node: Node<'_>, ctx: &RiskCtx<'_>) -> Option<String> {
-    // For both `command` and `simple_command`, the "name" is in a "command_name" node
-    // containing a "word" child. In older tree-sitter-bash, it was directly a "word".
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "command_name" {
-            let mut inner = child.walk();
-            for grandchild in child.children(&mut inner) {
-                if grandchild.kind() == "word" {
-                    let w = ctx.text(grandchild).trim();
-                    if !w.is_empty() {
-                        return Some(w.to_string());
-                    }
-                }
-            }
-        }
-        if child.kind() == "word" {
-            let w = ctx.text(child).trim();
-            if w.is_empty() {
-                continue;
-            }
-            // Skip assignments like FOO=bar (but keep paths/flags that contain '=')
-            if w.contains('=') && !w.starts_with('=') && !w.starts_with('-') && !w.contains('/') {
-                continue;
-            }
-            return Some(w.to_string());
-        }
-    }
-    None
 }
 
 #[cfg(test)]
