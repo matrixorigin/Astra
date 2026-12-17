@@ -146,7 +146,10 @@ changes can add rounds.
 ### Inspecting saved excerpts
 
 The context binder records previews in the order selected after deduplication
-and budgeting. Only admitted text with a memory ID and type is eligible.
+and budgeting. The section budget includes the heading, evidence markers
+and separators. Excerpt counts estimate the admitted note text before
+display truncation, excluding runtime guidance and formatting.
+Only admitted text with a memory ID and type is eligible.
 Inventory warnings remain visible to the model and do not count as notes. When
 volatile delivery is suppressed the prompt report has no such entries.
 The existing context event carries the result and any opening read failure

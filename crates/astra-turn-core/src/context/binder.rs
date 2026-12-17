@@ -15,7 +15,7 @@ use crate::context_planner::ContextPlan;
 use crate::context_sources::ContextSources;
 use crate::section_types::{
     BYTES_PER_TOKEN_ESTIMATE, BoundSection, PlannedSection, SectionArtifact, SectionKind,
-    estimate_text_tokens,
+    estimate_text_tokens, text_token_units,
 };
 use crate::working_memory::WorkingMemoryState;
 
@@ -179,8 +179,11 @@ fn bind_memory(
     planned: &PlannedSection,
     sources: &ContextSources<'_>,
 ) -> (String, Vec<MemoryInjection>) {
-    let header_tokens = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1);
-    let mut remaining = planned.estimated_tokens.saturating_sub(header_tokens);
+    // The estimator rounds down once for the entire rendered section.
+    let mut remaining = (planned.estimated_tokens as usize)
+        .saturating_mul(BYTES_PER_TOKEN_ESTIMATE)
+        .saturating_add(BYTES_PER_TOKEN_ESTIMATE - 1)
+        .saturating_sub(MEMORY_SECTION_HEADER.len());
     if remaining == 0 || sources.external.memory_entries.is_empty() {
         return Default::default();
     }
@@ -197,7 +200,7 @@ fn bind_memory(
     });
 
     let mut seen = HashSet::new();
-    let mut selected = Vec::new();
+    let mut section = String::new();
     let mut memories = Vec::new();
     for entry in entries {
         if remaining == 0 {
@@ -212,50 +215,50 @@ fn bind_memory(
             .as_deref()
             .zip(entry.memory_type.as_deref())
             .filter(|(id, kind)| !id.trim().is_empty() && !kind.trim().is_empty());
-        let prompt_content = match identity {
-            Some((id, kind)) => format!("[Memory evidence id={id} type={kind}]\n{content}"),
-            None => content.to_owned(),
-        };
-        let estimate = entry
-            .token_estimate
-            .max(estimate_text_tokens(&prompt_content))
-            .max(1);
-        let body_start = prompt_content.len() - content.len();
-        let admitted = if estimate <= remaining {
-            prompt_content
-        } else if selected.is_empty() {
-            truncate_memory_to_budget(&prompt_content, remaining)
-        } else {
+        let first = section.is_empty();
+        let separator = if first { "" } else { "\n\n" };
+        let hint = (entry.token_estimate as usize).saturating_mul(BYTES_PER_TOKEN_ESTIMATE);
+        if !first && hint > remaining.saturating_sub(separator.len()) {
             continue;
+        }
+        let marker = match identity {
+            Some((id, kind)) => format!("[Memory evidence id={id} type={kind}]\n"),
+            None => String::new(),
         };
-        // Guidance without a record and clipped headers stay in the prompt
-        // but supply no saved excerpt to the trace.
+        let marker_units: usize = marker.chars().map(text_token_units).sum();
+        let available = remaining.saturating_sub(separator.len() + marker_units);
+        let (admitted, units) = memory_prefix(content, available);
+        // Only the leading entry may be clipped. Never emit a partial marker.
+        if admitted.is_empty() || (!first && admitted.len() != content.len()) {
+            continue;
+        }
+        if first {
+            section.push_str(MEMORY_SECTION_HEADER);
+        }
+        section.push_str(separator);
+        section.push_str(&marker);
+        section.push_str(admitted);
+        remaining = remaining.saturating_sub(separator.len() + hint.max(marker_units + units));
+
         let preview = &entry.preview_range;
         if let Some((id, kind)) = identity
             && let Some(body) = admitted
-                .get(body_start..)
-                .and_then(|body| body.get(preview.start..preview.end.min(body.len())))
+                .get(preview.start..preview.end.min(admitted.len()))
                 .filter(|body| !body.is_empty())
         {
             memories.push(MemoryInjection {
                 memory_id: id.to_owned(),
                 memory_type: kind.to_owned(),
-                tokens: entry.token_estimate.min(remaining),
+                tokens: estimate_text_tokens(body).max(1),
                 relevance_score: entry.relevance_score,
                 content_preview: preview_snippet(body, 100),
             });
         }
-        remaining = remaining.saturating_sub(estimate);
-        selected.push(admitted);
+        if admitted.len() != content.len() {
+            break;
+        }
     }
-
-    if selected.is_empty() {
-        return Default::default();
-    }
-    (
-        format!("{MEMORY_SECTION_HEADER}{}", selected.join("\n\n")),
-        memories,
-    )
+    (section, memories)
 }
 
 fn compare_score_desc(a: f64, b: f64) -> Ordering {
@@ -264,19 +267,16 @@ fn compare_score_desc(a: f64, b: f64) -> Ordering {
     b.partial_cmp(&a).unwrap_or(Ordering::Equal)
 }
 
-fn truncate_memory_to_budget(content: &str, budget_tokens: u32) -> String {
-    if budget_tokens == 0 {
-        return String::new();
+fn memory_prefix(content: &str, budget: usize) -> (&str, usize) {
+    let mut used = 0;
+    for (offset, ch) in content.char_indices() {
+        let cost = text_token_units(ch);
+        if cost > budget - used {
+            return (&content[..offset], used);
+        }
+        used += cost;
     }
-    let char_budget = (budget_tokens as usize).saturating_mul(BYTES_PER_TOKEN_ESTIMATE);
-    if content.len() <= char_budget {
-        return content.to_string();
-    }
-    let mut end = char_budget.min(content.len());
-    while !content.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    content[..end].to_string()
+    (content, used)
 }
 
 /// Bind first-class working memory: goal, decisions, blockers, next action.
@@ -913,11 +913,10 @@ mod tests {
         let sources = fixture.context();
 
         let header = "[Memory evidence id=m type=profile]\n";
-        let body_budget = estimate_text_tokens(header) + 1;
-        let budget = estimate_text_tokens(MEMORY_SECTION_HEADER).max(1) + body_budget;
+        let budget = estimate_text_tokens(&format!("{MEMORY_SECTION_HEADER}{header}éé"));
         let (content, trace) = bind_memory(&planned_memory(budget), &sources);
         assert_eq!(trace[0].content_preview, "éé");
-        assert_eq!(trace[0].tokens, body_budget);
+        assert_eq!(trace[0].tokens, 2);
 
         assert_eq!(content, format!("{MEMORY_SECTION_HEADER}{header}éé"));
         fixture.external.memory_entries[0].preview_range = 2..6;
@@ -929,6 +928,38 @@ mod tests {
                 .1
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn bind_memory_budgets_the_rendered_section_and_reports_only_admitted_note_text() {
+        let mut fixture = test_sources();
+        let budget = 256;
+        for unit in ["abc", "猫", "é", "a🚀猫"] {
+            let prefix = "Saved preference excerpt: ";
+            let body = unit.repeat(800);
+            let mut entry =
+                MemoryEntry::new(format!("{prefix}{body}")).with_memory_identity("m", "profile");
+            entry.preview_range = prefix.len()..entry.content.len();
+            fixture.external.memory_entries = vec![entry];
+            let (section, notes) = bind_memory(&planned_memory(budget), &fixture.context());
+            let (_, admitted) = section.split_once(prefix).unwrap();
+            assert!(body.starts_with(admitted));
+            assert!(estimate_text_tokens(&section) <= budget, "{unit}");
+            assert_eq!(notes[0].tokens, estimate_text_tokens(admitted));
+            assert_eq!(notes[0].content_preview, preview_snippet(admitted, 100));
+        }
+    }
+
+    #[test]
+    fn bind_memory_counts_separators_and_skips_oversized_followers() {
+        let mut fixture = test_sources();
+        fixture.external.memory_entries = vec![
+            MemoryEntry::scored("abcdefg", 3.0),
+            MemoryEntry::scored("hijklmn", 2.0),
+            MemoryEntry::scored("xy", 1.0),
+        ];
+        let (section, _) = bind_memory(&planned_memory(7), &fixture.context());
+        assert_eq!(section, "## User Memories\nabcdefg\n\nxy");
     }
 
     #[test]
